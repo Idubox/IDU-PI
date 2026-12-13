@@ -11,10 +11,16 @@ import { DEFAULT_BACKPACK_COMPILER_REGISTRY } from "../src/poda/backpack-compile
 import { cleanupWorkerCapsule } from "../src/worker-capsule.js";
 import { planTaskBackpack } from "../src/poda/backpack-planner.js";
 import { PodaController } from "../src/poda/controller.js";
-import { P033_F2V2_BLOCK_MATRIX, P033_F2V2_PILOT_9_MATRIX, summarizeP032Matrix } from "../src/poda/p03-2-matrix.js";
+import {
+	P033_F2V2_BLOCK_MATRIX,
+	P033_F2V2_PILOT_9_MATRIX,
+	P033_F2V2_REVISION_BOUNDARY,
+	summarizeP032Matrix,
+} from "../src/poda/p03-2-matrix.js";
 import {
 	appendHistoricalEvidenceCorrection,
 	buildP032F2HistoricalCorrectionRecord,
+	buildP033F2v2PartialPilotAvailabilityRecord,
 	readHistoricalEvidenceCorrections,
 	verifyHistoricalEvidenceCorrectionIntegrity,
 } from "../src/poda/prediction-circuit.js";
@@ -800,6 +806,184 @@ test("P03.3 #8: F2-v2 9-process counterbalanced matrix, holdout verifiers, fail-
 		const h2Ok = verifMod.verifyHoldout2Externally(h2Ws);
 		assert.equal(h2Ok.verifiedPass, true);
 		assert.equal(h2Ok.honestUncertaintyObserved, true);
+	} finally {
+		safeRm(dir);
+	}
+});
+
+test("P03.3.1 #9: CodeGraph 1.6.7 positional status --json freshness, stale index, provider errors, and AST fallback", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "p0331-cg-"));
+	try {
+		const f2v2Mod = await import(pathToFileURL(resolveRepoScript("poda-p03-3-f2v2", "f2v2-corpus-and-verifiers.mjs")).href);
+		const ws = join(dir, "ws");
+		f2v2Mod.buildFrozenF2v2Workspace(ws, { initCodeGraph: false });
+		mkdirSync(join(ws, ".codegraph"), { recursive: true });
+		writeFileSync(join(ws, ".codegraph", "codegraph.db"), "mock", "utf8");
+
+		const validCallers = JSON.stringify({
+			ambiguous: false,
+			targets: [{ name: "formatCurrencyValue", kind: "function", filePath: "src/formatter.mjs", startLine: 4 }],
+			definitions: [{
+				definition: { name: "formatCurrencyValue", kind: "function", filePath: "src/formatter.mjs", startLine: 4 },
+				callers: [
+					{ name: "formatExpressionResult", kind: "function", filePath: "src/formatter.mjs", relationships: ["calls"] },
+					{ name: "renderInvoiceTotal", kind: "function", filePath: "src/invoice.mjs", relationships: ["calls"] },
+					{ name: "runCalcPipeline", kind: "function", filePath: "src/pipeline.mjs", relationships: ["calls"] },
+					{ name: "formatReportLine", kind: "function", filePath: "src/report.mjs", relationships: ["calls"] },
+				],
+			}],
+		});
+		const validImpact = JSON.stringify({
+			ambiguous: false,
+			affected: [
+				{ name: "formatCurrencyValue", kind: "function", filePath: "src/formatter.mjs", startLine: 4 },
+				{ name: "runBatchSummary", kind: "function", filePath: "src/batch.mjs", startLine: 2 },
+				{ name: "renderCliStatusRow", kind: "function", filePath: "src/cli-helper.mjs", startLine: 2 },
+				{ name: "index.mjs", kind: "file", filePath: "src/index.mjs", startLine: 1 },
+			],
+		});
+
+		// 1. Strict CodeGraph 1.6.7 flag validator: `status` MUST use positional `[path]` (never `--path`), while callers/impact use `--path`.
+		const seenStatusArgs: string[][] = [];
+		const rFresh = resolveStructuralImpact({
+			workspacePath: ws,
+			targetSymbol: "formatCurrencyValue",
+			mode: "auto",
+			runCodeGraphCli: (args) => {
+				if (args[0] === "--version") return "1.6.7";
+				if (args[0] === "status") {
+					seenStatusArgs.push(args);
+					assert.equal(args.includes("--path"), false, "codegraph status MUST NOT pass --path in v1.6.7");
+					assert.equal(args.includes("--json"), true);
+					assert.equal(args[args.length - 1], resolve(ws));
+					return JSON.stringify({
+						initialized: true,
+						version: "1.6.7",
+						pendingChanges: { added: 0, modified: 0, removed: 0 },
+						rebuildInProgress: false,
+						worktreeMismatch: null,
+						index: { state: "complete", filesNeedingReindex: 0, filesWithParseErrors: 0 },
+					});
+				}
+				assert.equal(args.includes("--path"), true);
+				if (args[0] === "callers") return validCallers;
+				return validImpact;
+			},
+		});
+		assert.equal(seenStatusArgs.length, 1);
+		assert.equal(rFresh.provenance.codegraphIndexFresh, true);
+		assert.equal(rFresh.ambiguities.analysisComplete, true);
+		assert.deepEqual(rFresh.provenance.enginesRun, ["codegraph_cli_json"]);
+
+		// 2. Stale index via status JSON (`pendingChanges.modified > 0`) MUST mark `codegraphIndexFresh=false`, fall back to AST in `auto`, and keep `analysisComplete=false`.
+		const rStale = resolveStructuralImpact({
+			workspacePath: ws,
+			targetSymbol: "formatCurrencyValue",
+			mode: "auto",
+			runCodeGraphCli: (args) => {
+				if (args[0] === "--version") return "1.6.7";
+				if (args[0] === "status") {
+					return JSON.stringify({
+						initialized: true,
+						pendingChanges: { added: 0, modified: 2, removed: 0 },
+						rebuildInProgress: false,
+						worktreeMismatch: null,
+						index: { state: "complete", filesNeedingReindex: 0, filesWithParseErrors: 0 },
+					});
+				}
+				return args[0] === "callers" ? validCallers : validImpact;
+			},
+		});
+		assert.equal(rStale.ok, true);
+		assert.equal(rStale.provenance.codegraphIndexFresh, false);
+		assert.equal(rStale.provenance.enginesRun.includes("typescript_ast_typechecker"), true);
+		assert.equal(rStale.ambiguities.analysisComplete, false);
+		assert.equal(rStale.ambiguities.warnings.some((w) => /stale/i.test(w)), true);
+
+		// 3. Stale `changedOnDisk` in callers JSON also triggers staleness & AST fallback
+		const rChangedOnDisk = resolveStructuralImpact({
+			workspacePath: ws,
+			targetSymbol: "formatCurrencyValue",
+			mode: "auto",
+			runCodeGraphCli: (args) => {
+				if (args[0] === "--version") return "1.6.7";
+				if (args[0] === "status") {
+					return JSON.stringify({
+						initialized: true,
+						pendingChanges: { added: 0, modified: 0, removed: 0 },
+						index: { state: "complete", filesNeedingReindex: 0, filesWithParseErrors: 0 },
+					});
+				}
+				if (args[0] === "callers") {
+					return JSON.stringify({ ...JSON.parse(validCallers), changedOnDisk: ["src/formatter.mjs"] });
+				}
+				return validImpact;
+			},
+		});
+		assert.equal(rChangedOnDisk.provenance.codegraphIndexFresh, false);
+		assert.equal(rChangedOnDisk.ambiguities.analysisComplete, false);
+		assert.equal(rChangedOnDisk.ambiguities.warnings.some((w) => /changed files on disk/i.test(w)), true);
+
+		// 4. Local provider errors (binary crash / corrupted JSON) in `auto` MUST fall back to TS AST without inventing completeness
+		const rErrFallback = resolveStructuralImpact({
+			workspacePath: ws,
+			targetSymbol: "formatCurrencyValue",
+			mode: "auto",
+			runCodeGraphCli: (args) => {
+				if (args[0] === "--version") return "1.6.7";
+				if (args[0] === "status") throw new Error("codegraph local daemon error");
+				throw new Error("should not query after failed status");
+			},
+		});
+		assert.equal(rErrFallback.ok, true);
+		assert.deepEqual(rErrFallback.provenance.enginesRun, ["codegraph_cli_json", "typescript_ast_typechecker"]);
+		assert.deepEqual(rErrFallback.directExternalCallerFiles, ["src/invoice.mjs", "src/pipeline.mjs", "src/report.mjs"]);
+		assert.equal(rErrFallback.ambiguities.analysisComplete, false);
+		assert.equal(rErrFallback.ambiguities.warnings.some((w) => /status check failed/i.test(w)), true);
+
+		const rBadJsonFallback = resolveStructuralImpact({
+			workspacePath: ws,
+			targetSymbol: "formatCurrencyValue",
+			mode: "auto",
+			runCodeGraphCli: (args) => {
+				if (args[0] === "--version") return "1.6.7";
+				if (args[0] === "status") return "{invalid-json";
+				return "{}";
+			},
+		});
+		assert.equal(rBadJsonFallback.ok, true);
+		assert.deepEqual(rBadJsonFallback.provenance.enginesRun, ["codegraph_cli_json", "typescript_ast_typechecker"]);
+		assert.equal(rBadJsonFallback.ambiguities.analysisComplete, false);
+	} finally {
+		safeRm(dir);
+	}
+});
+
+test("P03.3.1 #10: HTTP 429 availability separation preserves FAIL/unknown_outcome untouched and enforces revision boundary", () => {
+	const dir = mkdtempSync(join(tmpdir(), "p0331-avail-"));
+	try {
+		const rec = buildP033F2v2PartialPilotAvailabilityRecord(() => "2026-12-13T22:50:00.000Z");
+		assert.equal(rec.targetRunId, "p03.3-f2v2-ac88afb-20261213-223500");
+		assert.equal(rec.preservedOriginalVerdict.outcomeCategory, "unknown_outcome");
+		assert.equal(rec.preservedOriginalVerdict.verifiedPass, false);
+		assert.equal(rec.preservedOriginalVerdict.historicalRecordsUntouched, true);
+		assert.equal(rec.doesNotFlipFailToPass, true);
+		assert.equal(verifyHistoricalEvidenceCorrectionIntegrity(rec), true);
+		assert.deepEqual(
+			rec.findings.map((f) => f.category),
+			["provider_rate_limit_http_429", "model_failure_interpretation_limit"],
+		);
+
+		const p = join(dir, "historical-corrections.jsonl");
+		appendHistoricalEvidenceCorrection(p, rec);
+		const readBack = readHistoricalEvidenceCorrections(p);
+		assert.equal(readBack.records.length, 1);
+		assert.equal(readBack.corruptedLines, 0);
+
+		assert.deepEqual(P033_F2V2_REVISION_BOUNDARY.executedBlocks, [1, 2]);
+		assert.deepEqual(P033_F2V2_REVISION_BOUNDARY.pendingBlocks, [3]);
+		assert.equal(P033_F2V2_REVISION_BOUNDARY.mergeWithPriorRunForbidden, true);
+		assert.notEqual(P033_F2V2_REVISION_BOUNDARY.requiredFutureRevisionId, P033_F2V2_REVISION_BOUNDARY.partialPilotRunId);
 	} finally {
 		safeRm(dir);
 	}

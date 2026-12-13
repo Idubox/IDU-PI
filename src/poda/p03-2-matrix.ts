@@ -393,6 +393,23 @@ export const P033_F2V2_PILOT_9_MATRIX: readonly P032MatrixUnitSpec[] = [
 	buildPilotUnit(3, "holdout_2_namespace_dyn", "D-L0-EXPOSE"),
 ];
 
+/**
+ * Revision boundary guard (P03.3 -> P03.3.1):
+ * Blocks 1 & 2 ran under commit `ac88afb` (`p03.3-f2v2-ac88afb-20261213-223500`, 6/9 processes).
+ * Block 3 remains pending and MUST NEVER be merged silently into `ac88afb` metrics after
+ * fixing `structural-resolver.ts` in P03.3.1; any future run must declare a distinct revision ID.
+ */
+export const P033_F2V2_REVISION_BOUNDARY = Object.freeze({
+	partialPilotRunId: "p03.3-f2v2-ac88afb-20261213-223500",
+	partialPilotCommitRef: "ac88afb9ecc7aa47189162adb9706cd7a1bd4040",
+	executedBlocks: [1, 2] as const,
+	pendingBlocks: [3] as const,
+	haltedUnitId: "F2v2-B2-B-r1",
+	providerAvailabilityCause: "opencode_zen_http_429_free_usage_limit",
+	requiredFutureRevisionId: "p03.3.1-f2v2.1",
+	mergeWithPriorRunForbidden: true as const,
+});
+
 export interface P032BlockContinuationDecision {
 	continueBlock: boolean;
 	haltReason: string | null;

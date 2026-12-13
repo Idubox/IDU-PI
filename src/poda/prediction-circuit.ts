@@ -436,7 +436,8 @@ export type HistoricalCorrectionCategory =
 	| "prompt_verifier_ambiguity"
 	| "execute_code_mode_telemetry_blindspot"
 	| "workspace_instruction_leak"
-	| "model_failure_interpretation_limit";
+	| "model_failure_interpretation_limit"
+	| "provider_rate_limit_http_429";
 
 export interface HistoricalEvidenceFinding {
 	readonly category: HistoricalCorrectionCategory;
@@ -573,6 +574,54 @@ export function buildP032F2HistoricalCorrectionRecord(nowFn?: () => string): His
 				summary:
 					"All 4 arms passed functional refactor + visible/hidden/new tests; impactPass=false stemmed partly from F2-v1 specification ambiguity and codegraph_explore 1-hop prose ('4 sites in 4 files') rather than pure code-generation failure. Original FAIL records remain preserved as FAIL.",
 				evidenceRefs: ["poda-p03-2-f2-report.md", "poda-p03-3-investigation-report.md"],
+			},
+		],
+		nowFn,
+	});
+}
+
+/**
+ * Append-only provider availability & functional defect separation record for partial
+ * P03.3 F2-v2 pilot (`p03.3-f2v2-ac88afb-20261213-223500`, commit `ac88afb`):
+ * - Preserves `F2v2-B2-B-r1` (`verifiedPass: false`, `unknown_outcome`) untouched.
+ * - Separates OpenCode Zen public free HTTP 429 (`FreeUsageLimitError`, `retryAfterMs: 4042000`)
+ *   availability exhaustion from the observed functional defect inside the model-authored test.
+ * - Preserves resolver CLI flag finding (`codegraph status --path`) so future fixed runs use a distinct revision.
+ */
+export function buildP033F2v2PartialPilotAvailabilityRecord(
+	nowFn?: () => string,
+): HistoricalEvidenceCorrectionRecord {
+	return createHistoricalEvidenceCorrectionRecord({
+		targetRunId: "p03.3-f2v2-ac88afb-20261213-223500",
+		targetCommitRef: "ac88afb9ecc7aa47189162adb9706cd7a1bd4040",
+		targetExperienceIds: ["exp-205a1725-1dd3-4379-954a-1898fec95c2f"],
+		preservedOriginalVerdict: {
+			outcomeCategory: "unknown_outcome",
+			verifiedPass: false,
+			historicalRecordsUntouched: true,
+		},
+		causalInterpretationCompromised: true,
+		findings: [
+			{
+				category: "provider_rate_limit_http_429",
+				affectedUnits: ["F2v2-B2-B-r1"],
+				summary:
+					"OpenCode Zen public free endpoint returned HTTP 429 FreeUsageLimitError (retryAfterMs=4042000) during follow-up turn in ses_d8e7038e6ffezDdiKiY5yKIA0Z, causing exit code 1 and fail-closed halt with zero auto-retry before Block 3.",
+				evidenceRefs: [
+					"poda-p03-3-pilot9-evidence/SUMMARY.json",
+					"poda-p03-3-pilot9-report.md",
+					"ses_d8e7038e6ffezDdiKiY5yKIA0Z:msg_271906575001J1pf0GPe9BV4dt",
+				],
+			},
+			{
+				category: "model_failure_interpretation_limit",
+				affectedUnits: ["F2v2-B2-B-r1"],
+				summary:
+					"Separately from the provider HTTP 429 interruption, F2v2-B2-B-r1 already achieved impactPass=true and hiddenPass=true while failing visiblePass=false due to a self-contradicting test assertion authored by the model (assert.notEqual(computeAdjustedTax(3, 0.21), 0.63)); Block 3 remains unexecuted and any future fixed-resolver run requires a distinct experimental revision ID.",
+				evidenceRefs: [
+					"poda-p03-3-pilot9-evidence/artifacts/f2v2-result.json",
+					"poda-p03-3-pilot9-evidence/poda-state/F2v2-B2-B-r1/experimental/p01-canary-real.jsonl",
+				],
 			},
 		],
 		nowFn,

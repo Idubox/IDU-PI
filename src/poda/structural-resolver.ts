@@ -595,8 +595,27 @@ function runTypeScriptAstEngine(
 	};
 }
 
+interface CodeGraphStatusJson {
+	initialized?: boolean;
+	version?: string;
+	rebuildInProgress?: boolean;
+	worktreeMismatch?: unknown;
+	pendingChanges?: {
+		added?: number;
+		modified?: number;
+		removed?: number;
+	};
+	index?: {
+		state?: string;
+		filesNeedingReindex?: number;
+		filesWithParseErrors?: number;
+	};
+}
+
 interface CodeGraphCallersJson {
+	symbol?: string;
 	ambiguous?: boolean;
+	changedOnDisk?: string[];
 	targets?: Array<{ name?: string; kind?: string; filePath?: string; startLine?: number }>;
 	definitions?: Array<{
 		definition?: { name?: string; kind?: string; filePath?: string; startLine?: number };
@@ -661,11 +680,46 @@ function runCodeGraphCliEngine(
 
 	let cgVersion: string | null = null;
 	let indexFresh: boolean | null = null;
+	let statusWarning: string | null = null;
 	try {
 		cgVersion = execFn(["--version"], rootAbs).trim() || null;
-		const statusOut = execFn(["status", "--path", rootAbs], rootAbs);
-		if (/up to date/i.test(statusOut)) indexFresh = true;
-		else if (/stale|outdated/i.test(statusOut)) indexFresh = false;
+		// CodeGraph 1.6.7 `status` takes `[path]` positionally (`--path` is rejected as an unknown option).
+		const statusOut = execFn(["status", "--json", rootAbs], rootAbs);
+		const trimmed = statusOut.replace(/^\uFEFF/, "").trim();
+		if (trimmed.startsWith("{")) {
+			try {
+				const stJson = JSON.parse(trimmed) as CodeGraphStatusJson;
+				if (!cgVersion && typeof stJson.version === "string" && stJson.version) {
+					cgVersion = stJson.version;
+				}
+				const pendingCount =
+					(stJson.pendingChanges?.added ?? 0) +
+					(stJson.pendingChanges?.modified ?? 0) +
+					(stJson.pendingChanges?.removed ?? 0);
+				const needingReindex = stJson.index?.filesNeedingReindex ?? 0;
+				const parseErrors = stJson.index?.filesWithParseErrors ?? 0;
+				if (stJson.initialized !== true || stJson.rebuildInProgress === true || stJson.worktreeMismatch != null) {
+					indexFresh = false;
+					statusWarning = "CodeGraph index uninitialized, rebuilding, or mismatched worktree.";
+				} else if (stJson.index?.state && stJson.index.state !== "complete") {
+					indexFresh = false;
+					statusWarning = `CodeGraph index state is "${stJson.index.state}" (incomplete).`;
+				} else if (pendingCount > 0 || needingReindex > 0 || parseErrors > 0) {
+					indexFresh = false;
+					statusWarning = `CodeGraph index is stale (pendingChanges=${pendingCount}, filesNeedingReindex=${needingReindex}, parseErrors=${parseErrors}).`;
+				} else {
+					indexFresh = true;
+				}
+			} catch {
+				return emptyFail("Invalid JSON from CodeGraph status --json.", cgVersion, null);
+			}
+		} else {
+			if (/up to date/i.test(statusOut)) indexFresh = true;
+			else if (/stale|outdated/i.test(statusOut)) {
+				indexFresh = false;
+				statusWarning = "CodeGraph index reported as stale.";
+			}
+		}
 	} catch (err) {
 		return emptyFail(`CodeGraph CLI status check failed: ${err instanceof Error ? err.message : String(err)}`, cgVersion, indexFresh);
 	}
@@ -701,7 +755,11 @@ function runCodeGraphCliEngine(
 	const directExternalSet = new Set<string>();
 	const directReexpOrImportOnlySet = new Set<string>();
 	const testSet = new Set<string>();
-	const warnings: string[] = [];
+	const warnings: string[] = statusWarning ? [statusWarning] : [];
+	if (Array.isArray(callersJson.changedOnDisk) && callersJson.changedOnDisk.length > 0) {
+		indexFresh = false;
+		warnings.push(`CodeGraph callers reported changed files on disk since indexing: ${callersJson.changedOnDisk.join(", ")}`);
+	}
 
 	for (const defBlock of callersJson.definitions ?? []) {
 		const defFile = (defBlock.definition?.filePath ?? "").replace(/\\/g, "/");
@@ -788,7 +846,7 @@ function runCodeGraphCliEngine(
 	if (callersJson.ambiguous || defFilesSet.size > 1) {
 		warnings.push(`CodeGraph flagged multiple definitions for "${targetSymbol}" (${[...defFilesSet].join(", ")}).`);
 	}
-	if (indexFresh === false) {
+	if (indexFresh === false && warnings.length === 0) {
 		warnings.push("CodeGraph index reported as stale.");
 	}
 
