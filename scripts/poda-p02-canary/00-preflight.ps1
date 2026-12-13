@@ -361,7 +361,10 @@ try {
   let sandboxBackendActive = false;
   let doctorMcpCount = null;
   let doctorWsOk = false;
-  if (docRes.status === 0 && docRes.stdout.trim()) {
+  // Note: `codex doctor --json` returns exit code 1 when `refresh_token` is intentionally stripped
+  // (`auth.credentials` status="fail" even while `login status` and `network.websocket_reachability` succeed).
+  // Parse stdout JSON whenever valid so we inspect `sandbox.helpers`, `mcp servers`, and `websocket` directly.
+  if (docRes.stdout.trim().startsWith("{")) {
     const doc = JSON.parse(docRes.stdout);
     const sb = doc.checks?.["sandbox.helpers"]?.details;
     sandboxBackendActive = Boolean(sb && sb["sandbox backend"] && sb["sandbox backend"] !== "disabled");
