@@ -1163,12 +1163,17 @@ export function validatePreventiveGates(params: {
 }
 
 const EMPIRICALLY_DISJOINT_OPENCODE_MODELS = new Set<string>([
-	// Verified empirically on session export `ses_d8f55ea74ffejRjhGjwU7eqpGY` (2026-12-13):
-	// MSG[10] reported `{ input: 1182, output: 287, reasoning: 1077, cache: { read: 17280, write: 0 } }`
-	// (no `total`), proving OpenCode DeepSeek reasoning tokens are disjoint/additive outside `output`.
+	// Corroborated by BOTH:
+	// 1) OpenCode CLI v2.5.1 binary implementation (`opencode.exe` bundle offsets @185345837, @186478030, @179727914):
+	//    `Ut.visibleOutputTokens(n) = Math.max(0, (n.outputTokens ?? 0) - (n.reasoningTokens ?? 0))`,
+	//    `Ah(H)` emits `{ input: nonCachedInputTokens, output: Ut.visibleOutputTokens(H), reasoning: reasoningTokens, cache }`,
+	//    and `gb(e)` sums `e.input + e.output + e.reasoning + e.cache.read + e.cache.write`.
+	// 2) Live telemetry export `ses_d8f55ea74ffejRjhGjwU7eqpGY` MSG[10] (`output=287 < reasoning=1077`, omitted `total`).
 	"opencode/deepseek-v4.1-flash-free",
 	"deepseek-v4.1-flash-free",
 ]);
+
+const CORROBORATED_ADDITIVE_OPENCODE_CLI_VERSIONS = new Set<string>(["2.5.1"]);
 
 /**
  * Classifies how `tokens.reasoningTokens` relates to `tokens.outputTokens` for a provider/stream
@@ -1179,6 +1184,7 @@ export function resolveReasoningAccountingMode(params: {
 	harness: string;
 	streamReasoningMode?: ReasoningAccountingMode;
 	model?: string | null;
+	cliVersion?: string | null;
 }): ReasoningAccountingMode {
 	const normHarness = params.harness.trim().toLowerCase();
 	if (normHarness === "codex") {
@@ -1196,8 +1202,12 @@ export function resolveReasoningAccountingMode(params: {
 		return "additive_disjoint";
 	}
 	const normModel = params.model?.trim().toLowerCase() ?? "";
+	const normCli = params.cliVersion?.trim().replace(/^v/i, "") ?? "";
+	const cliVersionUnverified =
+		normCli.length > 0 && !CORROBORATED_ADDITIVE_OPENCODE_CLI_VERSIONS.has(normCli);
 	if (
 		normHarness === "opencode" &&
+		!cliVersionUnverified &&
 		normModel &&
 		EMPIRICALLY_DISJOINT_OPENCODE_MODELS.has(normModel) &&
 		params.tokens.reasoningTokens !== null
@@ -2042,6 +2052,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 							harness: this.harness,
 							streamReasoningMode: liveUsage.reasoningAccountingMode,
 							model: this.config.modelAttestation.model,
+							cliVersion: this.cliVersion,
 						});
 						const rawObsTotal = computeObservedGrossTokens(
 							liveUsage.tokens,
@@ -2156,6 +2167,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				harness: this.harness,
 				streamReasoningMode: usage.reasoningAccountingMode,
 				model: this.config.modelAttestation.model,
+				cliVersion: this.cliVersion,
 			});
 
 			// Read-only Codex rollout telemetry inspection (extracts exact internal call count,
