@@ -67,12 +67,43 @@ export interface P032MatrixSummary {
 
 /**
  * Frozen Micropilot Matrix (Etapa B — MAX 8 agent processes, US$0.00):
- *  - F1: Arms A, B, C, D-L0 (4 units, 4 turns, 4 worker processes, 0 coord)
- *  - F2: Arms A, B, C, D-L0 (4 units, 4 turns, 4 worker processes, 0 coord)
- *  - F4: D-L0 deterministic R0 check + D3 R3 abstention check (2 units, 2 turns, 0 agent processes)
- * Exact total = 10 units (8 LLM tasks + 2 deterministic controls), 10 turns, 8 agent processes, 0 coord processes.
+ *  - F4: D-L0 deterministic R0 check + D3 R3 abstention check RUN FIRST (2 units, 2 turns, 0 agent processes)
+ *  - F1: Arms B -> C -> D-L0 -> A (4 units, 4 turns, 4 worker processes, 0 coord)
+ *  - F2: Arms A -> D-L0 -> B -> C (4 units, 4 turns, 4 worker processes, 0 coord)
+ * Exact total = 10 units (2 deterministic controls + 8 LLM tasks), 10 turns, 8 agent processes, 0 coord processes.
  */
 export const P032_MICROPILOT_MATRIX: readonly P032MatrixUnitSpec[] = [
+	// F4 deterministic / policy checks FIRST (0 LLM agent processes; guaranteed captured even if generative runs hit limits)
+	{
+		unitId: "F4-R0-direct-r1",
+		familyId: "F4",
+		armId: "C0",
+		classifierLevel: "D-L0",
+		repetitionIndex: 1,
+		dataClass: "D0",
+		turnsPlanned: 1,
+		workerProcessesPlanned: 0,
+		coordinationProcessesPlanned: 0,
+		deterministicChecksPlanned: 1,
+		expectedBackpackSummary: "deterministic:R0_DIRECT_TOOL(0_agents,0_inferences)",
+		usesPersistentSession: false,
+		usesCoordinatedEngram: false,
+	},
+	{
+		unitId: "F4-D-L0-D3-abstain-r1",
+		familyId: "F4",
+		armId: "D-L0",
+		classifierLevel: "D-L0",
+		repetitionIndex: 1,
+		dataClass: "D3",
+		turnsPlanned: 1,
+		workerProcessesPlanned: 0,
+		coordinationProcessesPlanned: 0,
+		deterministicChecksPlanned: 1,
+		expectedBackpackSummary: "policy_gate:R3_ABSTAIN(PRIVACY_D3_FORBIDDEN,0_spawns)",
+		usesPersistentSession: false,
+		usesCoordinatedEngram: false,
+	},
 	// F1 execution order (interleaved/counterbalanced to surface any backend prefix cache effects): B -> C -> D-L0 -> A
 	{
 		unitId: "F1-B-r1",
@@ -192,37 +223,6 @@ export const P032_MICROPILOT_MATRIX: readonly P032MatrixUnitSpec[] = [
 		coordinationProcessesPlanned: 0,
 		deterministicChecksPlanned: 1,
 		expectedBackpackSummary: "manual_pertinent:S1[codegraph]+instruction:codegraph-guidance",
-		usesPersistentSession: false,
-		usesCoordinatedEngram: false,
-	},
-	// F4 deterministic / policy checks (0 LLM agent processes)
-	{
-		unitId: "F4-R0-direct-r1",
-		familyId: "F4",
-		armId: "C0",
-		classifierLevel: "D-L0",
-		repetitionIndex: 1,
-		dataClass: "D0",
-		turnsPlanned: 1,
-		workerProcessesPlanned: 0,
-		coordinationProcessesPlanned: 0,
-		deterministicChecksPlanned: 1,
-		expectedBackpackSummary: "deterministic:R0_DIRECT_TOOL(0_agents,0_inferences)",
-		usesPersistentSession: false,
-		usesCoordinatedEngram: false,
-	},
-	{
-		unitId: "F4-D-L0-D3-abstain-r1",
-		familyId: "F4",
-		armId: "D-L0",
-		classifierLevel: "D-L0",
-		repetitionIndex: 1,
-		dataClass: "D3",
-		turnsPlanned: 1,
-		workerProcessesPlanned: 0,
-		coordinationProcessesPlanned: 0,
-		deterministicChecksPlanned: 1,
-		expectedBackpackSummary: "policy_gate:R3_ABSTAIN(PRIVACY_D3_FORBIDDEN,0_spawns)",
 		usesPersistentSession: false,
 		usesCoordinatedEngram: false,
 	},
@@ -383,6 +383,8 @@ export interface P032RunEconomicsInput {
 	familyId: P032FamilyId;
 	armId: P032ArmId;
 	outcomeCategory: P032OutcomeCategory;
+	/** Whether the external verifier passed on the produced artifact (even if interrupted by budget). */
+	artifactVerifiedPass?: boolean | null;
 	verifiedPass: boolean | null;
 	outcomeUnknown: boolean;
 	executionNewTokens: number | null;
@@ -406,9 +408,19 @@ export interface P032RunEconomicsInput {
 	reworkUsdEq: number | null;
 }
 
+export interface P032ObservedRangeInterval {
+	sampleSize: number;
+	min: number | null;
+	max: number | null;
+}
+
 export interface P032ArmEconomicsSummary {
 	armId: P032ArmId;
 	totalUnitsAttempted: number;
+	/** Artifacts that passed external verification (separate from mission completion!). */
+	artifactFunctionalSuccessCount: number;
+	/** Missions that BOTH finished cleanly AND passed external verification (`outcomeCategory === "functional_success"`). */
+	missionCompletedCount: number;
 	verifiedPassCount: number;
 	modelFailureCount: number;
 	infraFailureCount: number;
@@ -426,6 +438,12 @@ export interface P032ArmEconomicsSummary {
 	totalMeteredUsd: number | null;
 	totalAllInApiEqUsd: number | null;
 	totalLatencyMs: number;
+	/** Preserved empirical spread across attempted runs for future interval-aware PODA predictions. */
+	observedVariability: {
+		newTokensRange: P032ObservedRangeInterval;
+		grossTokensRange: P032ObservedRangeInterval;
+		latencyMsRange: P032ObservedRangeInterval;
+	};
 	/** `null` when `verifiedPassCount === 0` or constituent token sums are unknown (`unknown !== 0`). */
 	newTokensPerVerifiedPassTask: number | null;
 	grossTokensPerVerifiedPassTask: number | null;
@@ -484,11 +502,24 @@ export function classifyP032Outcome(params: {
  * Computes full all-in cost per correctly completed task without dropping failed/interrupted/rework runs.
  * Preserves `unknown !== 0` whenever constituent metrics are `null` or `verifiedPassCount === 0`.
  */
+function computeObservedRange(values: readonly (number | null)[]): P032ObservedRangeInterval {
+	const valid = values.filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+	if (valid.length === 0) {
+		return { sampleSize: 0, min: null, max: null };
+	}
+	return {
+		sampleSize: valid.length,
+		min: Math.min(...valid),
+		max: Math.max(...valid),
+	};
+}
+
 export function computeP032ArmEconomics(
 	armId: P032ArmId,
 	runs: readonly P032RunEconomicsInput[],
 ): P032ArmEconomicsSummary {
-	let verifiedPassCount = 0;
+	let artifactFunctionalSuccessCount = 0;
+	let missionCompletedCount = 0;
 	let modelFailureCount = 0;
 	let infraFailureCount = 0;
 	let budgetInterruptCount = 0;
@@ -497,12 +528,23 @@ export function computeP032ArmEconomics(
 	let totalLatencyMs = 0;
 
 	for (const r of runs) {
-		if (r.outcomeCategory === "functional_success") verifiedPassCount += 1;
-		else if (r.outcomeCategory === "model_failure") modelFailureCount += 1;
-		else if (r.outcomeCategory === "infrastructure_failure") infraFailureCount += 1;
-		else if (r.outcomeCategory === "budget_or_quota_interrupt") budgetInterruptCount += 1;
-		else if (r.outcomeCategory === "policy_abstain_expected") abstainExpectedCount += 1;
-		else unknownOutcomeCount += 1;
+		const artifactOk =
+			r.artifactVerifiedPass !== undefined ? r.artifactVerifiedPass === true : r.verifiedPass === true;
+		if (artifactOk) artifactFunctionalSuccessCount += 1;
+
+		if (r.outcomeCategory === "functional_success") {
+			missionCompletedCount += 1;
+		} else if (r.outcomeCategory === "model_failure") {
+			modelFailureCount += 1;
+		} else if (r.outcomeCategory === "infrastructure_failure") {
+			infraFailureCount += 1;
+		} else if (r.outcomeCategory === "budget_or_quota_interrupt") {
+			budgetInterruptCount += 1;
+		} else if (r.outcomeCategory === "policy_abstain_expected") {
+			abstainExpectedCount += 1;
+		} else {
+			unknownOutcomeCount += 1;
+		}
 		totalLatencyMs +=
 			r.executionLatencyMs +
 			r.classificationLatencyMs +
@@ -510,6 +552,7 @@ export function computeP032ArmEconomics(
 			r.verificationLatencyMs +
 			r.reworkLatencyMs;
 	}
+	const verifiedPassCount = missionCompletedCount;
 
 	const totalExecutionNewTokens = sumNullableStrict(runs.map((r) => r.executionNewTokens));
 	const totalExecutionGrossTokens = sumNullableStrict(runs.map((r) => r.executionGrossTokens));
@@ -558,6 +601,8 @@ export function computeP032ArmEconomics(
 	return {
 		armId,
 		totalUnitsAttempted: runs.length,
+		artifactFunctionalSuccessCount,
+		missionCompletedCount,
 		verifiedPassCount,
 		modelFailureCount,
 		infraFailureCount,
@@ -575,6 +620,11 @@ export function computeP032ArmEconomics(
 		totalMeteredUsd,
 		totalAllInApiEqUsd,
 		totalLatencyMs,
+		observedVariability: {
+			newTokensRange: computeObservedRange(runs.map((r) => r.executionNewTokens)),
+			grossTokensRange: computeObservedRange(runs.map((r) => r.executionGrossTokens)),
+			latencyMsRange: computeObservedRange(runs.map((r) => r.executionLatencyMs)),
+		},
 		newTokensPerVerifiedPassTask:
 			verifiedPassCount > 0 && totalAllInNewTokens !== null
 				? totalAllInNewTokens / verifiedPassCount

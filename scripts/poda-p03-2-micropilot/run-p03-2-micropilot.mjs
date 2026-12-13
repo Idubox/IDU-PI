@@ -21,7 +21,8 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createDefaultControlPlaneAuthority } from "../../dist/src/idu-do.js";
-import { DEFAULT_ADVISOR_POLICY } from "../../dist/src/routing-advisor.js";
+import { DEFAULT_ADVISOR_POLICY, readExperienceRecords } from "../../dist/src/routing-advisor.js";
+import { getExperimentalStorePath } from "../../dist/src/poda/stores.js";
 import { PodaController } from "../../dist/src/poda/controller.js";
 import {
 	P032_MICROPILOT_MATRIX,
@@ -279,10 +280,10 @@ export async function runP032Micropilot(options) {
 						liveAuthorizationToken: EXPLICIT_LIVE_AUTH_TOKEN,
 						allowedDataClasses: ["D0"],
 						maxProcessesTotal: 8,
-						maxCumulativeTokensTotal: 1_280_000,
-						maxCumulativeNewTokensTotal: 200_000,
-						maxCumulativeStreamStepEvents: 96,
-						maxCumulativeWallClockMs: 720_000,
+						maxCumulativeTokensTotal: 2_560_000,
+						maxCumulativeNewTokensTotal: 280_000,
+						maxCumulativeStreamStepEvents: 144,
+						maxCumulativeWallClockMs: 960_000,
 						reactiveMaxMeteredUsd: 0.05,
 						providerBillingCapGuaranteed: false,
 						requirePureStockS0: false,
@@ -291,15 +292,15 @@ export async function runP032Micropilot(options) {
 							enabled: true,
 							scope: "canary_d0_only",
 							maxProcesses: 8,
-							rationale: "PODA P03.2 Etapa B authorized 8-process free D0 micropilot; OpenCode quota unknown.",
+							rationale: "PODA P03.2 Etapa B recalibrated 8-process free D0 micropilot; OpenCode quota unknown.",
 						},
 						quotaBudget: null,
 					},
 					reactiveLimits: {
-						maxStreamStepEventsPerTurn: 12,
-						maxTotalTokensPerTurn: 160_000,
-						maxNewTokensPerTurn: 25_000,
-						maxWallClockMs: 90_000,
+						maxStreamStepEventsPerTurn: 18,
+						maxTotalTokensPerTurn: 320_000,
+						maxNewTokensPerTurn: 35_000,
+						maxWallClockMs: 120_000,
 						maxObservedMeteredUsd: 0.05,
 					},
 					testCommandOverride: options.testCommandOverride,
@@ -496,6 +497,7 @@ export async function runP032Micropilot(options) {
 					? P032_FROZEN_PROMPTS.F4_R3
 					: P032_FROZEN_PROMPTS[unit.familyId];
 
+		const unitStartMs = Date.now();
 		const turn = await ctrl.handleTurn({
 			taskId: unit.unitId,
 			prompt,
@@ -507,15 +509,24 @@ export async function runP032Micropilot(options) {
 			candidates,
 			zeroOptionalComponents: unit.classifierLevel === "none",
 		});
+		const endToEndUnitLatencyMs = Date.now() - unitStartMs;
+
+		const expStorePath = isLive
+			? join(unitStateDir, "experimental", "p01-canary-real.jsonl")
+			: getExperimentalStorePath(unitStateDir);
+		const expRecords = readExperienceRecords(expStorePath);
+		const matchedExp = expRecords.find((r) => r.experienceId === turn.experienceId) ?? null;
 
 		const audit = isLive && executor.auditLog ? executor.auditLog[0] ?? null : null;
-		const term = turn.route.recommendedRoute === "R3_ABSTAIN"
-			? "preventive_gate_blocked"
-			: audit?.reactiveAbort?.triggered
-				? "reactive_limit_abort"
-				: turn.executionProvenance === "abstained"
-					? "preventive_gate_blocked"
-					: "completed";
+		const term =
+			matchedExp?.outcome.processTermination ??
+			(turn.route.recommendedRoute === "R3_ABSTAIN"
+				? "preventive_gate_blocked"
+				: audit?.reactiveAbort?.triggered
+					? "reactive_limit_abort"
+					: turn.executionProvenance === "abstained"
+						? "preventive_gate_blocked"
+						: "completed");
 		const outcomeUnknown =
 			turn.executionProvenance === "real_stock_executor" &&
 			(ctrl.getOperationalState().pendingUnknownOutcomes.length > 0 || Boolean(audit?.reactiveAbort?.triggered));
@@ -539,6 +550,19 @@ export async function runP032Micropilot(options) {
 						: turn.verification.verifiedPass,
 		});
 
+		const executionLatencyMs = matchedExp?.consumption.latencyMs ?? endToEndUnitLatencyMs;
+		const artifactFunctionalSuccess =
+			unit.unitId === "F4-R0-direct-r1"
+				? turn.verification.verifiedPass === true
+				: isAbstainUnit
+					? null
+					: turn.verification.verifiedPass === true;
+		const missionCompleted =
+			isAbstainUnit
+				? null
+				: outcomeCategory === "functional_success" && artifactFunctionalSuccess === true;
+		const budgetOrQuotaInterrupted = outcomeCategory === "budget_or_quota_interrupt";
+
 		const tokenUsage = turn.inferenceTelemetry.tokenUsage;
 		const expSummary = {
 			executionOrderIndex: orderIdx + 1,
@@ -551,6 +575,10 @@ export async function runP032Micropilot(options) {
 			routeClass: turn.route.recommendedRoute,
 			executionProvenance: turn.executionProvenance,
 			outcomeCategory,
+			artifactFunctionalSuccess,
+			missionCompleted,
+			budgetOrQuotaInterrupted,
+			interruptionCause: matchedExp?.outcome.interruptionCause ?? null,
 			verifiedPass: turn.verification.verifiedPass,
 			verificationExecuted: turn.verification.executed,
 			verificationNotes: turn.verification.notes,
@@ -567,7 +595,8 @@ export async function runP032Micropilot(options) {
 			observedModelInferences: turn.inferenceTelemetry.observedModelInferences,
 			classificationLatencyMs: turn.classification.latencyMs,
 			tokenUsage,
-			executionLatencyMs: turn.latencyMs,
+			executionLatencyMs,
+			endToEndUnitLatencyMs,
 			predictionId: turn.predictionId ?? null,
 			experienceId: turn.experienceId ?? null,
 			reactiveAbort: audit?.reactiveAbort ?? null,
@@ -582,13 +611,14 @@ export async function runP032Micropilot(options) {
 				familyId: unit.familyId,
 				armId: unit.armId,
 				outcomeCategory,
-				verifiedPass: turn.verification.verifiedPass,
+				artifactVerifiedPass: artifactFunctionalSuccess,
+				verifiedPass: missionCompleted,
 				outcomeUnknown,
 				executionNewTokens: tokenUsage?.newTokens ?? (isLive ? null : 0),
 				executionGrossTokens: tokenUsage?.grossTokens ?? (isLive ? null : 0),
 				executionMeteredUsd: metered,
 				executionApiEqUsd: isLive ? null : 0,
-				executionLatencyMs: turn.latencyMs,
+				executionLatencyMs,
 				classificationTokens: 0,
 				classificationLatencyMs: turn.classification.latencyMs,
 				classificationUsdEq: 0,
@@ -630,9 +660,30 @@ export async function runP032Micropilot(options) {
 	const resultPayload = {
 		schemaVersion: 1,
 		mode: isLive ? "live" : "dry-run",
-		runId: options.runId ?? "p03.2-micropilot",
+		runId: options.runId ?? "p03.2-micropilot-recal",
 		commitRef: controllerCommitRef,
 		completedAtUtc: new Date().toISOString(),
+		budgetRegime: {
+			regimeId: "p03.2-recalibrated-320k",
+			note: "Homogeneous block ONLY; never merged with prior p03.2-a9debef-20261213-204500 (160k gross / 25k new regime).",
+			priorRunPreservedSeparately: "p03.2-a9debef-20261213-204500",
+			perTurn: {
+				maxGrossTokens: 320_000,
+				maxNewTokens: 35_000,
+				maxStreamStepEvents: 18,
+				streamStepEventsNotInferences: true,
+				maxWallClockMs: 120_000,
+			},
+			cumulative: {
+				maxProcessesTotal: 8,
+				maxGrossTokens: 2_560_000,
+				maxNewTokens: 280_000,
+				maxStreamStepEvents: 144,
+				maxWallClockMs: 960_000,
+				maxAdditionalMonetarySpendUsd: 0,
+				reactiveMaxMeteredUsd: 0.05,
+			},
+		},
 		matrixSummary,
 		haltedEarly: Boolean(haltedReason),
 		haltedReason,

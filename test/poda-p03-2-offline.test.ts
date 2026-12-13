@@ -69,12 +69,19 @@ async function loadRunnerModule(): Promise<{
 		unitsCompleted: number;
 		totalAgentProcessesStarted: number;
 		haltedEarly: boolean;
+		budgetRegime: {
+			regimeId: string;
+			perTurn: { maxGrossTokens: number; maxNewTokens: number; maxStreamStepEvents: number; maxWallClockMs: number };
+			cumulative: { maxProcessesTotal: number; maxGrossTokens: number; maxNewTokens: number; maxStreamStepEvents: number; maxWallClockMs: number };
+		};
 		unitResults: Array<{
 			unitId: string;
 			routeClass: string;
 			outcomeCategory: string;
 			agentProcessesStarted: number;
 			plannedBackpackIds: string[];
+			executionLatencyMs: number | null;
+			endToEndUnitLatencyMs: number | null;
 		}>;
 	}>;
 }> {
@@ -321,6 +328,48 @@ test("P03.2 Etapa A #6/#7 — Outcome taxonomy separation and full all-in cost p
 	assert.equal(zeroPass.budgetInterruptCount, 1);
 	assert.equal(zeroPass.newTokensPerVerifiedPassTask, null);
 	assert.equal(zeroPass.apiEqUsdPerVerifiedPassTask, null);
+
+	// Recalibration separation check: artifact fixed cleanly BEFORE reactive budget interrupt
+	// -> artifactFunctionalSuccessCount === 1, missionCompletedCount === 0, budgetInterruptCount === 1,
+	//    all-in consumption & variability interval still preserved cleanly!
+	const artifactPassedButInterrupted = computeP032ArmEconomics("C", [
+		{
+			unitId: "F1-C-r1",
+			familyId: "F1",
+			armId: "C",
+			outcomeCategory: "budget_or_quota_interrupt",
+			artifactVerifiedPass: true,
+			verifiedPass: false,
+			outcomeUnknown: true,
+			executionNewTokens: 20_928,
+			executionGrossTokens: 176_448,
+			executionMeteredUsd: 0,
+			executionApiEqUsd: null,
+			executionLatencyMs: 43_727,
+			classificationTokens: 0,
+			classificationLatencyMs: 0,
+			classificationUsdEq: 0,
+			coordinationTokens: 0,
+			coordinationLatencyMs: 0,
+			coordinationUsdEq: 0,
+			verificationCalls: 1,
+			verificationTokens: 0,
+			verificationLatencyMs: 0,
+			verificationUsdEq: 0,
+			reworkAttempts: 0,
+			reworkTokens: 0,
+			reworkLatencyMs: 0,
+			reworkUsdEq: 0,
+		},
+	]);
+	assert.equal(artifactPassedButInterrupted.artifactFunctionalSuccessCount, 1);
+	assert.equal(artifactPassedButInterrupted.missionCompletedCount, 0);
+	assert.equal(artifactPassedButInterrupted.budgetInterruptCount, 1);
+	assert.equal(artifactPassedButInterrupted.totalAllInNewTokens, 20_928);
+	assert.equal(artifactPassedButInterrupted.observedVariability.newTokensRange.min, 20_928);
+	assert.equal(artifactPassedButInterrupted.observedVariability.newTokensRange.max, 20_928);
+	assert.equal(artifactPassedButInterrupted.observedVariability.latencyMsRange.max, 43_727);
+	assert.equal(artifactPassedButInterrupted.newTokensPerVerifiedPassTask, null);
 });
 
 test("P03.2 Etapa A #5 — Frozen F1/F2 repos fail on initial target defect and pass external hidden verifiers only with valid fixes", async () => {
@@ -524,10 +573,12 @@ test("P03.2 Etapa A — Full offline dry-run micropilot verifies frozen order, 0
 		assert.equal(res.totalAgentProcessesStarted, 0);
 		assert.equal(res.haltedEarly, false);
 
-		// Verify frozen execution order
+		// Verify frozen execution order (F4 deterministic controls execute FIRST!)
 		assert.deepEqual(
 			res.unitResults.map((u) => u.unitId),
 			[
+				"F4-R0-direct-r1",
+				"F4-D-L0-D3-abstain-r1",
 				"F1-B-r1",
 				"F1-C-r1",
 				"F1-D-L0-r1",
@@ -536,10 +587,19 @@ test("P03.2 Etapa A — Full offline dry-run micropilot verifies frozen order, 0
 				"F2-D-L0-r1",
 				"F2-B-r1",
 				"F2-C-r1",
-				"F4-R0-direct-r1",
-				"F4-D-L0-D3-abstain-r1",
 			],
 		);
+		assert.equal(res.budgetRegime.regimeId, "p03.2-recalibrated-320k");
+		assert.equal(res.budgetRegime.perTurn.maxGrossTokens, 320_000);
+		assert.equal(res.budgetRegime.perTurn.maxNewTokens, 35_000);
+		assert.equal(res.budgetRegime.perTurn.maxStreamStepEvents, 18);
+		assert.equal(res.budgetRegime.perTurn.maxWallClockMs, 120_000);
+		assert.equal(res.budgetRegime.cumulative.maxProcessesTotal, 8);
+		assert.equal(res.budgetRegime.cumulative.maxGrossTokens, 2_560_000);
+		assert.equal(res.budgetRegime.cumulative.maxNewTokens, 280_000);
+		assert.equal(res.budgetRegime.cumulative.maxStreamStepEvents, 144);
+		assert.equal(res.budgetRegime.cumulative.maxWallClockMs, 960_000);
+		assert.equal(res.unitResults.every((u) => typeof u.executionLatencyMs === "number" && typeof u.endToEndUnitLatencyMs === "number"), true);
 
 		const f1D = res.unitResults.find((u) => u.unitId === "F1-D-L0-r1")!;
 		assert.equal(f1D.routeClass, "R1_SINGLE_EXECUTOR");
