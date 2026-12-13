@@ -372,8 +372,9 @@ test("P01 Simulated OpenCode child process validates S0 cleanup, step_finish sem
 		assert.equal(turn.inferenceTelemetry.tokenUsage.outputTokens, 200);
 		assert.equal(turn.inferenceTelemetry.tokenUsage.cacheReadTokens, 3000);
 		assert.equal(turn.inferenceTelemetry.tokenUsage.cacheWriteTokens, 0);
-		assert.equal(turn.inferenceTelemetry.tokenUsage.grossTokens, 4200);
-		assert.equal(turn.inferenceTelemetry.tokenUsage.newTokens, 1200);
+		// P03.1.1 Anomaly #5: opencode/deepseek-v4.1-flash-free emits additive disjoint reasoning (+150).
+		assert.equal(turn.inferenceTelemetry.tokenUsage.grossTokens, 4350);
+		assert.equal(turn.inferenceTelemetry.tokenUsage.newTokens, 1350);
 		assert.equal(turn.inferenceTelemetry.tokenUsage.semantics, "opencode_additive");
 
 		const sess = ctrl.getOperationalState().sessions[ctrl.getOperationalState().activeSessionId!];
@@ -754,8 +755,9 @@ test("P01.2 Supervised recalibration: separates gross vs new token limits, decou
 		assert.equal(t1.inferenceTelemetry.totalModelInferences, null);
 		assert.equal(t1.inferenceTelemetry.streamStepEventsObserved, 1);
 		assert.equal(t1.inferenceTelemetry.tokenUsage?.reasoningTokens, 110);
-		assert.equal(t1.inferenceTelemetry.tokenUsage?.newTokens, 3500);
-		assert.equal(adapter.getCumulativeUsage().newTokensObserved, 3500);
+		// P03.1.1 Anomaly #5: opencode/deepseek-v4.1-flash-free emits additive disjoint reasoning (+110).
+		assert.equal(t1.inferenceTelemetry.tokenUsage?.newTokens, 3610);
+		assert.equal(adapter.getCumulativeUsage().newTokensObserved, 3610);
 
 		const realStore = join(dir, "poda-state", "experimental", "p01-canary-real.jsonl");
 		const expRecs = readExperienceRecords(realStore);

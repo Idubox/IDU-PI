@@ -1,4 +1,4 @@
-import type { TokenUsage, UsageReport } from "./types.js";
+import type { ReasoningAccountingMode, TokenUsage, UsageReport } from "./types.js";
 
 /**
  * Normalises token usage out of a worker log.
@@ -365,10 +365,68 @@ export function extractUsage(stdout: string, harness = ""): UsageReport {
 		return { harness, tokens: empty, reportedCostUsd: null, captured: false, incomplete: true };
 	}
 
-	// Only synthesise a total when the harness gave us input and output. Reasoning
-	// is already included inside output tokens across providers, so never double-add it.
+	// Determine whether `reasoningTokens` is already included inside `outputTokens`
+	// or disjoint/additive. Empirically, OpenCode v2.5.1 + DeepSeek V4.1 Flash Free
+	// emitted per-step `reasoning=1077 > output=287` with no `total` field, proving
+	// disjoint additive accounting when reasoning exceeds output.
+	const primarySamples =
+		buckets.terminalSnapshots.length > 0
+			? buckets.terminalSnapshots
+			: buckets.stepDeltas.length > 0
+				? buckets.stepDeltas
+				: buckets.piMessageFallbacks.length > 0
+					? buckets.piMessageFallbacks
+					: buckets.genericFallbacks;
+
+	const anySampleReasoningExceedsOutput = primarySamples.some(
+		(s) =>
+			typeof s.tokens.reasoningTokens === "number" &&
+			typeof s.tokens.outputTokens === "number" &&
+			s.tokens.reasoningTokens > s.tokens.outputTokens,
+	);
+	const normHarness = harness.trim().toLowerCase();
+	let reasoningAccountingMode: ReasoningAccountingMode | undefined;
+	if (tokens.reasoningTokens !== null && tokens.reasoningTokens > 0) {
+		if (normHarness === "codex") {
+			reasoningAccountingMode = "inclusive_in_output";
+		} else if (
+			anySampleReasoningExceedsOutput ||
+			(tokens.outputTokens !== null && tokens.reasoningTokens > tokens.outputTokens)
+		) {
+			reasoningAccountingMode = "additive_disjoint";
+		} else if (
+			tokens.totalTokens !== null &&
+			tokens.inputTokens !== null &&
+			tokens.outputTokens !== null
+		) {
+			const withReasoning = tokens.inputTokens + tokens.outputTokens + tokens.reasoningTokens;
+			const withReasoningAndCache =
+				withReasoning + (tokens.cacheReadTokens ?? 0) + (tokens.cacheWriteTokens ?? 0);
+			const noReasoning = tokens.inputTokens + tokens.outputTokens;
+			const noReasoningWithCache =
+				noReasoning + (tokens.cacheReadTokens ?? 0) + (tokens.cacheWriteTokens ?? 0);
+			if (tokens.totalTokens === withReasoning || tokens.totalTokens === withReasoningAndCache) {
+				reasoningAccountingMode = "additive_disjoint";
+			} else if (tokens.totalTokens === noReasoning || tokens.totalTokens === noReasoningWithCache) {
+				reasoningAccountingMode = "inclusive_in_output";
+			} else {
+				reasoningAccountingMode = "unknown";
+			}
+		} else {
+			reasoningAccountingMode = "unknown";
+		}
+	}
+
+	// Only synthesise a total when the harness gave us input and output.
+	// If reasoning is mathematically/provider-proven additive_disjoint, include it;
+	// otherwise keep input + output to avoid double-adding inclusive reasoning.
 	if (tokens.totalTokens === null && tokens.inputTokens !== null && tokens.outputTokens !== null) {
-		tokens.totalTokens = tokens.inputTokens + tokens.outputTokens;
+		tokens.totalTokens =
+			tokens.inputTokens +
+			tokens.outputTokens +
+			(reasoningAccountingMode === "additive_disjoint" && tokens.reasoningTokens !== null
+				? tokens.reasoningTokens
+				: 0);
 	}
 
 	const reportedFields = Object.values(tokens).filter((v) => v !== null).length;
@@ -377,6 +435,7 @@ export function extractUsage(stdout: string, harness = ""): UsageReport {
 	return {
 		harness,
 		tokens,
+		...(reasoningAccountingMode ? { reasoningAccountingMode } : {}),
 		reportedCostUsd,
 		captured: true,
 		incomplete,

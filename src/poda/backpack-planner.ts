@@ -286,7 +286,7 @@ function selectExecutorProfileProposal(
 	};
 }
 
-function evaluateSessionContinuity(
+export function evaluateSessionContinuity(
 	existing: ExistingSessionSnapshot | null | undefined,
 	req: BackpackPlanRequest,
 	catalogById: Map<string, EcosystemCapabilityEntry>,
@@ -504,6 +504,10 @@ export async function planTaskBackpack(req: BackpackPlanRequest): Promise<Planne
 	}
 
 	for (const { entry, score } of optionalCandidates) {
+		// Transitive dependency resolution from earlier selected candidates may have already added this entry.
+		if (selectedMap.has(entry.id)) {
+			continue;
+		}
 		const isClassifierPick = classifierRecommendedIds.has(entry.id);
 		// Conditional instructions only load if their required capability is selected (or explicitly triggered).
 		const neededByScore = score >= 4 || (entry.domain === "direct_tool" && score >= 3);
@@ -532,6 +536,15 @@ export async function planTaskBackpack(req: BackpackPlanRequest): Promise<Planne
 
 	const selected = [...selectedMap.values()].sort((a, b) => a.id.localeCompare(b.id));
 	const selectedIds = new Set(selected.map((s) => s.id));
+	// Hard plan coherence invariant: a selected capability (including transitive dependencies)
+	// can NEVER appear simultaneously in `rejected`, nor should `rejected` contain duplicate IDs.
+	const seenRejected = new Set<string>();
+	const coherentRejected: RejectedCapabilityDecision[] = [];
+	for (const r of rejected) {
+		if (selectedIds.has(r.id) || seenRejected.has(r.id)) continue;
+		seenRejected.add(r.id);
+		coherentRejected.push(r);
+	}
 	const hasKnown = selected.some((s) => s.estimatedPromptTokens !== null);
 	const hasUnknownTokenCosts = selected.some((s) => s.estimatedPromptTokens === null);
 	const estimatedPromptTokensKnownSum = hasKnown
@@ -570,7 +583,7 @@ export async function planTaskBackpack(req: BackpackPlanRequest): Promise<Planne
 		projectId: req.projectId,
 		backpackFingerprint,
 		selected,
-		rejected,
+		rejected: coherentRejected,
 		estimatedPromptTokensKnownSum,
 		hasUnknownTokenCosts,
 		proposals: {

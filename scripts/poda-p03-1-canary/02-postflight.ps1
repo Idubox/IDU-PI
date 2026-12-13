@@ -50,9 +50,10 @@ try {
     # 2. Check for orphan processes excluding baseline PIDs
     $basePids = New-Object System.Collections.Generic.HashSet[int]
     foreach ($bp in $procBase.processes) { [void]$basePids.Add([int]$bp.pid) }
-    $curProcs = Get-CimInstance Win32_Process -Filter "Name='opencode.exe' OR Name='opencode-cli.exe' OR Name='codegraph.exe'" -ErrorAction SilentlyContinue
+    $curProcs = @(Get-CimInstance Win32_Process -Filter "Name='opencode.exe' OR Name='opencode-cli.exe' OR Name='codegraph.exe'" -ErrorAction SilentlyContinue)
     $orphans = New-Object System.Collections.ArrayList
     foreach ($cp in $curProcs) {
+        if ($null -eq $cp) { continue }
         $cpid = [int]$cp.ProcessId
         if (-not $basePids.Contains($cpid)) {
             [void]$orphans.Add([PSCustomObject]@{ pid = $cpid; name = [string]$cp.Name; commandLine = [string]$cp.CommandLine })
@@ -61,9 +62,13 @@ try {
 
     # 3. Check for leftover ephemeral capsules under isolated-idu-home
     $capRoot = Join-Path $runDir "isolated-idu-home\runtime\capsules"
-    $leftoverCapsules = if (Test-Path $capRoot) { @(Get-ChildItem -Path $capRoot -Force | Select-Object -ExpandProperty Name) } else { @() }
+    $leftoverCapsules = @(if (Test-Path $capRoot) { Get-ChildItem -Path $capRoot -Force | Select-Object -ExpandProperty Name })
 
-    $postflightClean = ($modifiedFiles.Count -eq 0) -and ($missingFiles.Count -eq 0) -and ($orphans.Count -eq 0) -and ($leftoverCapsules.Count -eq 0)
+    $modifiedCount = @($modifiedFiles).Count
+    $missingCount = @($missingFiles).Count
+    $orphanCount = @($orphans).Count
+    $leftoverCount = @($leftoverCapsules).Count
+    $postflightClean = ($modifiedCount -eq 0) -and ($missingCount -eq 0) -and ($orphanCount -eq 0) -and ($leftoverCount -eq 0)
 
     $postflightReport = [PSCustomObject]@{
         schemaVersion          = 1
@@ -96,9 +101,9 @@ try {
     Write-JsonNoBom -Path (Join-Path $runDir "SUMMARY.json") -Object $summary
 
     Write-Output "=== PODA P03.1-LIVE POSTFLIGHT ==="
-    Write-Output "Global files checked : $($baseline.fileCount) | modified=$($modifiedFiles.Count) | missing=$($missingFiles.Count)"
-    Write-Output "Orphan processes     : $($orphans.Count)"
-    Write-Output "Leftover capsules    : $($leftoverCapsules.Count)"
+    Write-Output "Global files checked : $($baseline.fileCount) | modified=$modifiedCount | missing=$missingCount"
+    Write-Output "Orphan processes     : $orphanCount"
+    Write-Output "Leftover capsules    : $leftoverCount"
     Write-Output "Postflight clean     : $postflightClean"
     if (-not $postflightClean) { $exitCode = 1 }
 } finally {

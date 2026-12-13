@@ -41,7 +41,7 @@ import type {
 	TaskClass,
 	TokenTelemetryBreakdown,
 } from "../routing-advisor.js";
-import type { CapsuleIsolationLevel, CapsuleMode } from "../types.js";
+import type { CapsuleIsolationLevel, CapsuleMode, ReasoningAccountingMode } from "../types.js";
 import type { CodexCapsuleProfile } from "../worker-capsule.js";
 import type {
 	DeliveredBackpackReport,
@@ -72,6 +72,8 @@ export interface PodaSessionIdentity {
 	harness: string;
 	cliVersion: string;
 	toolConfigHash: string;
+	/** Pre-launch backpack fingerprint bound into effective session identity (P03.1.1). */
+	backpackFingerprint?: string | null;
 	effectivePolicyHash: string;
 	capsuleIsolation: CapsuleIsolationLevel | "not_applicable";
 	fingerprintSha256: string;
@@ -159,12 +161,21 @@ export interface ClassificationStageResult {
 	warnings: string[];
 }
 
+export type SessionContinuityOutcome =
+	| "compatible_reuse"
+	| "authorized_hot_backpack_switch"
+	| "forced_fresh_session_mismatch"
+	| "forced_fresh_session_forbidden_prior"
+	| "new_session_no_prior";
+
 export interface RouteStageResult {
 	recommendedRoute: RouteClass;
 	recommendedMechanism: ExecutionMechanism;
 	selectedCandidateId: string | null;
 	reusedSessionId: string | null;
 	switchedFromSessionId: string | null;
+	/** Explicit P03.1.1 continuity classification (distinguishes compatible reuse, authorized hot-switch, and mandatory fresh sessions). */
+	sessionContinuityOutcome?: SessionContinuityOutcome;
 	cacheSwitchEconomics: CacheSwitchEconomicsResult | null;
 	absenceCatchup: AbsenceCatchupBrief | null;
 	rationale: string;
@@ -383,6 +394,8 @@ export interface PodaExecutorResponse {
 	requestedServiceTier?: string | null;
 	/** Effectively observed service/speed tier echoed by provider stream or rollout, or `null` when unknown. */
 	observedServiceTier?: string | null;
+	/** Resolved `reasoningAccountingMode` observed in stream/provider telemetry (`unknown` !== inclusive). */
+	observedReasoningAccountingMode?: ReasoningAccountingMode;
 	/** Effective runtime policies observed from rollout `turn_context`, when available. */
 	effectivePolicies?: {
 		sandboxPolicy: string | null;
@@ -533,6 +546,12 @@ export interface PodaTurnInput {
 	classificationTier?: ClassificationTier | null;
 	/** Force bypassing all optional classifiers, proxies, and idu_do. */
 	zeroOptionalComponents?: boolean;
+	/**
+	 * Explicit opt-in for experimental hot backpack switching on an existing session
+	 * when only capabilities differ and ZERO forbidden permissions/capabilities exist.
+	 * Default: `false` (forces a clean fresh session on `fresh_session_context_mismatch`).
+	 */
+	allowHotBackpackSwitch?: boolean;
 	/** Simulated or real account quota snapshots. */
 	accounts?: Record<string, AccountQuotaState>;
 }

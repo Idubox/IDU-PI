@@ -74,6 +74,7 @@ import type {
 	IduConfig,
 	IduProfile,
 	QuotaSnapshot,
+	ReasoningAccountingMode,
 	ReasoningEffort,
 	TokenUsage,
 } from "../types.js";
@@ -161,6 +162,7 @@ export interface SessionIncrementalTelemetryResult {
 	incrementalGrossTokens: number | null;
 	incrementalNewTokens: number | null;
 	incrementalModelCalls: number | null;
+	reasoningAccountingMode?: ReasoningAccountingMode;
 	firstStepOfTurnCacheReuseRatio: number | null;
 	updatedSnapshot: SessionCumulativeTelemetrySnapshot;
 }
@@ -1160,15 +1162,93 @@ export function validatePreventiveGates(params: {
 	};
 }
 
+const EMPIRICALLY_DISJOINT_OPENCODE_MODELS = new Set<string>([
+	// Verified empirically on session export `ses_d8f55ea74ffejRjhGjwU7eqpGY` (2026-12-13):
+	// MSG[10] reported `{ input: 1182, output: 287, reasoning: 1077, cache: { read: 17280, write: 0 } }`
+	// (no `total`), proving OpenCode DeepSeek reasoning tokens are disjoint/additive outside `output`.
+	"opencode/deepseek-v4.1-flash-free",
+	"deepseek-v4.1-flash-free",
+]);
+
 /**
- * Computes gross observed tokens (`input + cacheRead + cacheWrite + output`) respecting
- * provider accounting semantics without double-counting `cacheRead` or `reasoning`.
+ * Classifies how `tokens.reasoningTokens` relates to `tokens.outputTokens` for a provider/stream
+ * (`inclusive_in_output` vs `additive_disjoint` vs `unknown`) without guessing.
+ */
+export function resolveReasoningAccountingMode(params: {
+	tokens: TokenUsage;
+	harness: string;
+	streamReasoningMode?: ReasoningAccountingMode;
+	model?: string | null;
+}): ReasoningAccountingMode {
+	const normHarness = params.harness.trim().toLowerCase();
+	if (normHarness === "codex") {
+		return "inclusive_in_output";
+	}
+	if (
+		params.streamReasoningMode === "additive_disjoint" ||
+		params.streamReasoningMode === "inclusive_in_output"
+	) {
+		return params.streamReasoningMode;
+	}
+	const reasoning = params.tokens.reasoningTokens ?? 0;
+	const output = params.tokens.outputTokens;
+	if (output !== null && reasoning > output) {
+		return "additive_disjoint";
+	}
+	const normModel = params.model?.trim().toLowerCase() ?? "";
+	if (
+		normHarness === "opencode" &&
+		normModel &&
+		EMPIRICALLY_DISJOINT_OPENCODE_MODELS.has(normModel) &&
+		params.tokens.reasoningTokens !== null
+	) {
+		return "additive_disjoint";
+	}
+	// If `extractUsage()` explicitly marked `streamReasoningMode === "unknown"` (because the raw
+	// stream omitted `total` while `0 < reasoning <= output`), do NOT let `extractUsage()`'s
+	// synthesized `totalTokens = input + output` masquerade as `"inclusive_in_output"`.
+	if (params.streamReasoningMode === "unknown") {
+		return "unknown";
+	}
+	if (
+		params.tokens.totalTokens !== null &&
+		params.tokens.inputTokens !== null &&
+		output !== null &&
+		reasoning > 0
+	) {
+		const cRead = params.tokens.cacheReadTokens ?? 0;
+		const cWrite = params.tokens.cacheWriteTokens ?? 0;
+		const baseSum = params.tokens.inputTokens + output;
+		if (
+			params.tokens.totalTokens === baseSum + reasoning ||
+			params.tokens.totalTokens === baseSum + cRead + cWrite + reasoning
+		) {
+			return "additive_disjoint";
+		}
+		if (
+			params.tokens.totalTokens === baseSum ||
+			params.tokens.totalTokens === baseSum + cRead + cWrite
+		) {
+			return "inclusive_in_output";
+		}
+	}
+	return "unknown";
+}
+
+/**
+ * Computes gross observed tokens (`input + cacheRead + cacheWrite + output [+ reasoning if disjoint]`)
+ * respecting provider accounting semantics without double-counting `cacheRead` or `reasoning`.
  * Returns `null` when all constituent counters are unknown (`unknown !== 0`).
  */
-export function computeObservedGrossTokens(tokens: TokenUsage, harness: string): number | null {
+export function computeObservedGrossTokens(
+	tokens: TokenUsage,
+	harness: string,
+	reasoningMode?: ReasoningAccountingMode,
+): number | null {
 	const hasAny =
 		tokens.inputTokens !== null ||
 		tokens.outputTokens !== null ||
+		tokens.reasoningTokens !== null ||
 		tokens.cacheReadTokens !== null ||
 		tokens.cacheWriteTokens !== null ||
 		tokens.totalTokens !== null;
@@ -1179,26 +1259,34 @@ export function computeObservedGrossTokens(tokens: TokenUsage, harness: string):
 	const cRead = tokens.cacheReadTokens ?? 0;
 	const cWrite = tokens.cacheWriteTokens ?? 0;
 	const norm = harness.trim().toLowerCase();
+	const effectiveMode = reasoningMode ?? resolveReasoningAccountingMode({ tokens, harness });
+	const extraReasoning =
+		effectiveMode === "additive_disjoint" ? (tokens.reasoningTokens ?? 0) : 0;
 
 	if (norm === "opencode") {
-		return Math.max(tokens.totalTokens ?? 0, inp + out + cRead + cWrite);
+		return Math.max(tokens.totalTokens ?? 0, inp + out + extraReasoning + cRead + cWrite);
 	}
-	// Codex `inputTokens` ALREADY includes `cacheReadTokens` -> never double-count cacheRead!
+	// Codex `inputTokens` ALREADY includes `cacheReadTokens` and `output` includes `reasoning` -> never double-count!
 	if (norm === "codex") {
 		return Math.max(tokens.totalTokens ?? 0, inp + cWrite + out);
 	}
-	return tokens.totalTokens ?? inp + out;
+	return tokens.totalTokens ?? inp + out + extraReasoning;
 }
 
 /**
- * Computes new/uncached token consumption (`uncachedInput + cacheWrite + output`) respecting
- * provider semantics so cache hits are NOT conflated with fresh context/generation spend.
+ * Computes new/uncached token consumption (`uncachedInput + cacheWrite + output [+ reasoning if disjoint]`)
+ * respecting provider semantics so cache hits are NOT conflated with fresh context/generation spend.
  * Returns `null` when neither input nor output tokens were observed (`unknown !== 0`).
  */
-export function computeObservedNewTokens(tokens: TokenUsage, harness: string): number | null {
+export function computeObservedNewTokens(
+	tokens: TokenUsage,
+	harness: string,
+	reasoningMode?: ReasoningAccountingMode,
+): number | null {
 	if (
 		tokens.inputTokens === null &&
 		tokens.outputTokens === null &&
+		tokens.reasoningTokens === null &&
 		tokens.cacheWriteTokens === null
 	) {
 		return null;
@@ -1213,8 +1301,11 @@ export function computeObservedNewTokens(tokens: TokenUsage, harness: string): n
 		const uncachedInput = Math.max(0, inp - cRead);
 		return uncachedInput + cWrite + out;
 	}
-	// OpenCode `input` is already uncached; `output` includes `reasoning`.
-	return inp + cWrite + out;
+	const effectiveMode = reasoningMode ?? resolveReasoningAccountingMode({ tokens, harness });
+	const extraReasoning =
+		effectiveMode === "additive_disjoint" ? (tokens.reasoningTokens ?? 0) : 0;
+	// OpenCode `input` is already uncached; add `reasoning` ONLY when verified `additive_disjoint`.
+	return inp + cWrite + out + extraReasoning;
 }
 
 /**
@@ -1232,13 +1323,29 @@ export function computeSessionIncrementalTelemetry(params: {
 	priorSnapshot: SessionCumulativeTelemetrySnapshot | null;
 	observedTokens: TokenUsage;
 	observedModelCalls: number | null;
+	reasoningAccountingMode?: ReasoningAccountingMode;
+	model?: string | null;
 	rolloutTelemetry?: CodexRolloutTelemetrySummary | null;
 	isResumed: boolean;
 	capturedAt?: string;
 }): SessionIncrementalTelemetryResult {
 	const capturedAt = params.capturedAt ?? new Date().toISOString();
-	const curGross = computeObservedGrossTokens(params.observedTokens, params.harness);
-	const curNew = computeObservedNewTokens(params.observedTokens, params.harness);
+	const effectiveReasoningMode = resolveReasoningAccountingMode({
+		tokens: params.observedTokens,
+		harness: params.harness,
+		streamReasoningMode: params.reasoningAccountingMode,
+		model: params.model,
+	});
+	const curGross = computeObservedGrossTokens(
+		params.observedTokens,
+		params.harness,
+		effectiveReasoningMode,
+	);
+	const curNew = computeObservedNewTokens(
+		params.observedTokens,
+		params.harness,
+		effectiveReasoningMode,
+	);
 	const baseProvenance: SessionCumulativeTelemetrySnapshot["provenance"] =
 		params.harness === "codex"
 			? params.rolloutTelemetry?.rolloutFileFound
@@ -1282,6 +1389,7 @@ export function computeSessionIncrementalTelemetry(params: {
 			incrementalGrossTokens: curGross,
 			incrementalNewTokens: curNew,
 			incrementalModelCalls: params.observedModelCalls,
+			reasoningAccountingMode: effectiveReasoningMode,
 			firstStepOfTurnCacheReuseRatio: null,
 			updatedSnapshot,
 		};
@@ -1313,6 +1421,7 @@ export function computeSessionIncrementalTelemetry(params: {
 			incrementalGrossTokens: curGross,
 			incrementalNewTokens: curNew,
 			incrementalModelCalls: params.observedModelCalls,
+			reasoningAccountingMode: effectiveReasoningMode,
 			firstStepOfTurnCacheReuseRatio: params.rolloutTelemetry?.firstCallCacheReuseRatio ?? null,
 			updatedSnapshot,
 		};
@@ -1471,6 +1580,10 @@ export interface RealExecutorAuditArtifact {
 	capsuleIsolation: CapsuleIsolationLevel;
 	/** Active Codex capsule profile (`"stock_with_residuals"` vs `"isolated_codex_home"`), when applicable. */
 	codexCapsuleProfile?: CodexCapsuleProfile;
+	/** Effective runtime capsule label (`"S0"` vs `"S1[mcp,...]"`), never hardcoded. */
+	effectiveCapsuleProfile?: string;
+	/** Reasoning token accounting mode observed (`inclusive_in_output` | `additive_disjoint` | `unknown`). */
+	observedReasoningAccountingMode?: ReasoningAccountingMode;
 	/** Whether the capsule directory was preserved intentionally for subsequent `exec resume` turns. */
 	capsulePreservedForResume?: boolean;
 	/** Explicit documented residuals (e.g. Codex `~/.codex/AGENTS.md` under `--ignore-user-config`). */
@@ -1790,6 +1903,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 		let firstStepCacheReuseRatio: number | null = null;
 		const requestedServiceTier = this.config.modelAttestation.serviceTier ?? null;
 		let observedServiceTier: string | null = null;
+		let resolvedReasoningMode: ReasoningAccountingMode = "unknown";
 		const observedToolNamesSet = new Set<string>();
 		let child: ChildProcess | null = null;
 		let reactiveAbort: ReactiveAbortInfo = {
@@ -1923,8 +2037,22 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 							).cacheReuseRatio;
 						}
 
-						const rawObsTotal = computeObservedGrossTokens(liveUsage.tokens, this.harness);
-						const rawObsNew = computeObservedNewTokens(liveUsage.tokens, this.harness);
+						const liveReasoningMode = resolveReasoningAccountingMode({
+							tokens: liveUsage.tokens,
+							harness: this.harness,
+							streamReasoningMode: liveUsage.reasoningAccountingMode,
+							model: this.config.modelAttestation.model,
+						});
+						const rawObsTotal = computeObservedGrossTokens(
+							liveUsage.tokens,
+							this.harness,
+							liveReasoningMode,
+						);
+						const rawObsNew = computeObservedNewTokens(
+							liveUsage.tokens,
+							this.harness,
+							liveReasoningMode,
+						);
 						// On resumed Codex turns, subtract prior session cumulative baseline if monotonic so
 						// per-turn reactive limits evaluate THIS turn's incremental spend (not prior turns!).
 						const priorSnapForReactive =
@@ -2023,6 +2151,12 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			const latencyMs = Date.now() - startMs;
 			const usage = extractUsage(fullStdout, this.harness);
 			const nativeSessionId = extractNativeSessionId(fullStdout, this.harness) ?? null;
+			resolvedReasoningMode = resolveReasoningAccountingMode({
+				tokens: usage.tokens,
+				harness: this.harness,
+				streamReasoningMode: usage.reasoningAccountingMode,
+				model: this.config.modelAttestation.model,
+			});
 
 			// Read-only Codex rollout telemetry inspection (extracts exact internal call count,
 			// call #1 cache reuse, effective sandbox/approval/service_tier policies, and structural
@@ -2065,6 +2199,8 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 						priorSnapshot: priorSessionSnapshot,
 						observedTokens: usage.tokens,
 						observedModelCalls: rolloutTelemetry?.internalModelCallsObserved ?? null,
+						reasoningAccountingMode: resolvedReasoningMode,
+						model: this.config.modelAttestation.model,
 						rolloutTelemetry,
 						isResumed: plan.resumed,
 					})
@@ -2083,10 +2219,10 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			const cacheMetrics = computeCacheReuseMetrics(effectiveTurnTokens, this.harness);
 			const turnObservedGrossTokens = deltaEval
 				? deltaEval.incrementalGrossTokens
-				: computeObservedGrossTokens(usage.tokens, this.harness);
+				: computeObservedGrossTokens(usage.tokens, this.harness, resolvedReasoningMode);
 			const turnObservedNewTokens = deltaEval
 				? deltaEval.incrementalNewTokens
-				: computeObservedNewTokens(usage.tokens, this.harness);
+				: computeObservedNewTokens(usage.tokens, this.harness, resolvedReasoningMode);
 			const turnObservedModelInferences = deltaEval
 				? deltaEval.incrementalModelCalls
 				: (rolloutTelemetry?.internalModelCallsObserved ?? null);
@@ -2203,6 +2339,10 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				}
 			}
 
+			const resolvedMcps = capsule.manifest.resolvedMcps ?? [];
+			const effectiveCapsuleProfile =
+				resolvedMcps.length > 0 ? `S1[${resolvedMcps.join(",")}]` : "S0";
+
 			return {
 				ok: !failedOrAborted,
 				provenance: "real_stock_executor",
@@ -2222,8 +2362,8 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				summary: reactiveAbort.triggered
 					? `Reactive limit terminated process tree (${reactiveAbort.limitKind}): ${reactiveAbort.reason}`
 					: exitCode === 0
-						? `${this.harness} S0 (${capsule.manifest.isolation}) completed (${streamStepEvents} ${this.driver.streamEventType} event(s), cache=${cacheMetrics.cacheWarmth}, reuseRatio=${cacheMetrics.cacheReuseRatio ?? "unknown"}).`
-						: `${this.harness} S0 exited with code ${exitCode} (outcomeUnknown=true, no auto-retry). ${fullStderr.slice(0, 160)}`,
+						? `${this.harness} ${effectiveCapsuleProfile} (${capsule.manifest.isolation}) completed (${streamStepEvents} ${this.driver.streamEventType} event(s), cache=${cacheMetrics.cacheWarmth}, reuseRatio=${cacheMetrics.cacheReuseRatio ?? "unknown"}).`
+						: `${this.harness} ${effectiveCapsuleProfile} exited with code ${exitCode} (outcomeUnknown=true, no auto-retry). ${fullStderr.slice(0, 160)}`,
 				changedFiles: [],
 				commitRef: null,
 				observedCacheWarmth: cacheMetrics.cacheWarmth,
@@ -2236,6 +2376,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				observedInputTokens: effectiveTurnTokens.inputTokens,
 				observedOutputTokens: effectiveTurnTokens.outputTokens,
 				observedReasoningTokens: effectiveTurnTokens.reasoningTokens,
+				observedReasoningAccountingMode: resolvedReasoningMode,
 				observedGrossTokens: turnObservedGrossTokens,
 				observedNewTokens: turnObservedNewTokens,
 				agentProcessesStarted: 1,
@@ -2274,6 +2415,11 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				args: this.config.testCommandOverride ? finalArgs : spawnTarget.args,
 				capsuleIsolation: capsule.manifest.isolation,
 				codexCapsuleProfile: capsule.codexCapsuleProfile,
+				effectiveCapsuleProfile:
+					(capsule.manifest.resolvedMcps?.length ?? 0) > 0
+						? `S1[${capsule.manifest.resolvedMcps.join(",")}]`
+						: "S0",
+				observedReasoningAccountingMode: resolvedReasoningMode,
 				capsulePreservedForResume: preservedForResume,
 				capsuleResiduals: allResiduals,
 				osIsolation: {

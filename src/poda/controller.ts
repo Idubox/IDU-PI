@@ -60,6 +60,7 @@ import {
 } from "./stores.js";
 import {
 	buildVerifiedBackpackUsageReport,
+	evaluateSessionContinuity,
 	planTaskBackpack,
 	type DeliveredBackpackReport,
 	type ExistingSessionSnapshot,
@@ -91,6 +92,7 @@ import type {
 	PodaSessionRecord,
 	PodaTurnInput,
 	RouteStageResult,
+	SessionContinuityOutcome,
 	SubtractiveAnalysisReport,
 	VerificationStageResult,
 	WorkspaceDeltaEvent,
@@ -276,7 +278,10 @@ export class PodaController {
 		minEnabledCount?: number;
 		maxUsedRate?: number;
 	}): SubtractiveAnalysisReport {
-		const expPath = getExperimentalStorePath(this.config.stateRootDir);
+		// Keep real vs simulated experience stores strictly segregated: live (`dryRun: false`) reads ONLY real records.
+		const expPath = this.config.dryRun
+			? getExperimentalStorePath(this.config.stateRootDir)
+			: join(this.config.stateRootDir, "experimental", "p01-canary-real.jsonl");
 		const records = readExperienceRecords(expPath);
 		const realRecords = records.filter((r) => r.sourceKind !== "synthetic_fixture");
 		const syntheticCount = records.length - realRecords.length;
@@ -299,6 +304,7 @@ export class PodaController {
 	private computeCandidateIdentity(
 		candidate: RouteCandidate,
 		effectivePolicyHash: string,
+		backpackFingerprint?: string | null,
 	): PodaSessionIdentity {
 		const harness = candidate.harness ?? "none";
 		const adapter = this.config.executors[harness];
@@ -306,6 +312,7 @@ export class PodaController {
 			canonicalizeJson({
 				tools: candidate.tools.map((t) => ({ name: t.name, egress: t.egress })),
 				optionalCapabilities: candidate.optionalCapabilities ?? null,
+				backpackFingerprint: backpackFingerprint ?? null,
 			}),
 		);
 		return buildSessionIdentity({
@@ -317,6 +324,7 @@ export class PodaController {
 			cliVersion: adapter?.cliVersion ?? "unknown",
 			toolConfigHash,
 			effectivePolicyHash,
+			backpackFingerprint: backpackFingerprint ?? null,
 			capsuleIsolation: candidate.capsuleIsolation,
 		});
 	}
@@ -544,34 +552,31 @@ export class PodaController {
 		let plannedBackpack: PlannedBackpack | null = null;
 		let predictionRecord: PredictionRecord | null = null;
 		if (this.config.ecosystemCatalog) {
+			const toSnapshot = (rec: PodaSessionRecord): ExistingSessionSnapshot => {
+				const rawEffort = rec.identity.effort;
+				const typedEffort: ReasoningEffort | null =
+					rawEffort === "low" ||
+					rawEffort === "medium" ||
+					rawEffort === "high" ||
+					rawEffort === "xhigh"
+						? rawEffort
+						: null;
+				return {
+					sessionId: rec.sessionId,
+					nativeSessionId: rec.nativeSessionId,
+					projectId: rec.identity.projectId,
+					harness: rec.identity.harness,
+					model: rec.identity.model ?? "unknown",
+					effort: typedEffort,
+					effectiveDataClass: rec.stickyDataClass,
+					grantedIntent: rec.grantedIntent ?? stickyAuthority.maxAllowedIntent,
+					activeCapabilityIds: rec.activeCapabilityIds ?? [],
+					backpackFingerprint: rec.backpackFingerprint ?? "",
+				};
+			};
+
 			const prevActiveForBackpack = this.state.activeSessionId
 				? (this.state.sessions[this.state.activeSessionId] ?? null)
-				: null;
-			const targetIdentityPreview = selectedCandidate
-				? this.computeCandidateIdentity(selectedCandidate, effectivePolicyHash)
-				: null;
-			const matchingForBackpack = targetIdentityPreview
-				? this.findMatchingSession(targetIdentityPreview)
-				: null;
-			const inspectSessionRec = matchingForBackpack ?? prevActiveForBackpack;
-			const rawEffort = inspectSessionRec?.identity.effort;
-			const typedEffort: ReasoningEffort | null =
-				rawEffort === "low" || rawEffort === "medium" || rawEffort === "high" || rawEffort === "xhigh"
-					? rawEffort
-					: null;
-			const existingSessionSnap: ExistingSessionSnapshot | null = inspectSessionRec
-				? {
-						sessionId: inspectSessionRec.sessionId,
-						nativeSessionId: inspectSessionRec.nativeSessionId,
-						projectId: inspectSessionRec.identity.projectId,
-						harness: inspectSessionRec.identity.harness,
-						model: inspectSessionRec.identity.model ?? "unknown",
-						effort: typedEffort,
-						effectiveDataClass: inspectSessionRec.stickyDataClass,
-						grantedIntent: inspectSessionRec.grantedIntent ?? stickyAuthority.maxAllowedIntent,
-						activeCapabilityIds: inspectSessionRec.activeCapabilityIds ?? [],
-						backpackFingerprint: inspectSessionRec.backpackFingerprint ?? "",
-					}
 				: null;
 
 			plannedBackpack = await planTaskBackpack({
@@ -584,13 +589,55 @@ export class PodaController {
 				targetHarness: selectedCandidate?.harness ?? null,
 				isWorkerExecution: recommendation.recommendedRoute === "R1_SINGLE_EXECUTOR",
 				catalog: this.config.ecosystemCatalog,
-				existingSession: existingSessionSnap,
+				existingSession: prevActiveForBackpack ? toSnapshot(prevActiveForBackpack) : null,
 				maxOptionalPromptTokens: this.config.maxOptionalBackpackTokens ?? null,
 				classifierRegistry: input.zeroOptionalComponents
 					? null
 					: (this.config.classifierRegistry ?? null),
 				allowOptionalClassifier: Boolean(!input.zeroOptionalComponents && input.classificationTier),
 			});
+
+			// P03.1.1: Look up ANY stored session matching the planned `backpackFingerprint` + identity!
+			// If an earlier compatible session exists (e.g. Turn 1 S0 -> Turn 2 S1 -> Turn 3 S0),
+			// re-evaluate continuity directly against that compatible candidate session while still
+			// preserving any forbidden-prior guard.
+			const previewIdentityWithBackpack = selectedCandidate
+				? this.computeCandidateIdentity(
+						selectedCandidate,
+						effectivePolicyHash,
+						plannedBackpack.backpackFingerprint,
+					)
+				: null;
+			const matchingForBackpack = previewIdentityWithBackpack
+				? this.findMatchingSession(previewIdentityWithBackpack)
+				: null;
+			if (
+				matchingForBackpack &&
+				matchingForBackpack.sessionId !== prevActiveForBackpack?.sessionId
+			) {
+				const catalogById = new Map(
+					this.config.ecosystemCatalog.entries.map((e) => [e.id, e]),
+				);
+				plannedBackpack = {
+					...plannedBackpack,
+					sessionContinuity: evaluateSessionContinuity(
+						toSnapshot(matchingForBackpack),
+						{
+							taskId,
+							projectId: this.config.projectId,
+							prompt: input.prompt,
+							taskClass: input.taskClass,
+							effectiveDataClass,
+							effectiveIntent: effectiveMaxIntent,
+							targetHarness: selectedCandidate?.harness ?? null,
+							isWorkerExecution: recommendation.recommendedRoute === "R1_SINGLE_EXECUTOR",
+							catalog: this.config.ecosystemCatalog,
+						},
+						catalogById,
+						new Set(plannedBackpack.selected.map((s) => s.id)),
+					),
+				};
+			}
 
 			const rejectedAlts: RejectedAlternativeSummary[] = [];
 			for (const alt of recommendation.alternatives) {
@@ -890,17 +937,65 @@ export class PodaController {
 			});
 		}
 
-		const targetIdentity = this.computeCandidateIdentity(selectedCandidate, effectivePolicyHash);
-		const matchingSession = this.findMatchingSession(targetIdentity);
+		const targetIdentity = this.computeCandidateIdentity(
+			selectedCandidate,
+			effectivePolicyHash,
+			plannedBackpack?.backpackFingerprint ?? null,
+		);
+		const matchingExactSession = this.findMatchingSession(targetIdentity);
 		const prevActiveSession = this.state.activeSessionId
 			? this.state.sessions[this.state.activeSessionId] ?? null
 			: null;
+
+		const continuityStatus = plannedBackpack?.sessionContinuity.status ?? null;
+		let effectiveMatchingSession: PodaSessionRecord | null = null;
+		let sessionContinuityOutcome: SessionContinuityOutcome = "new_session_no_prior";
+		const routeWarnings = [...recommendation.warnings];
+
+		if (continuityStatus === "refused_forbidden_capability_or_permission") {
+			// NEVER reuse a session carrying now-forbidden capabilities, higher dataClass, or revoked intent,
+			// even if `allowHotBackpackSwitch: true` was explicitly requested.
+			effectiveMatchingSession = null;
+			sessionContinuityOutcome = "forced_fresh_session_forbidden_prior";
+			if (plannedBackpack) {
+				routeWarnings.push(plannedBackpack.sessionContinuity.reason);
+			}
+		} else if (matchingExactSession) {
+			effectiveMatchingSession = matchingExactSession;
+			sessionContinuityOutcome = "compatible_reuse";
+		} else if (prevActiveSession && plannedBackpack) {
+			const baseIdentityMatches =
+				prevActiveSession.identity.projectId === targetIdentity.projectId &&
+				prevActiveSession.identity.workspacePath === targetIdentity.workspacePath &&
+				prevActiveSession.identity.accountKey === targetIdentity.accountKey &&
+				prevActiveSession.identity.model === targetIdentity.model &&
+				prevActiveSession.identity.harness === targetIdentity.harness &&
+				prevActiveSession.identity.cliVersion === targetIdentity.cliVersion &&
+				prevActiveSession.identity.effectivePolicyHash === targetIdentity.effectivePolicyHash &&
+				prevActiveSession.identity.capsuleIsolation === targetIdentity.capsuleIsolation;
+			if (input.allowHotBackpackSwitch === true && baseIdentityMatches) {
+				effectiveMatchingSession = prevActiveSession;
+				sessionContinuityOutcome = "authorized_hot_backpack_switch";
+				routeWarnings.push(
+					`Experimental hot backpack switch authorized on session "${prevActiveSession.sessionId}": ${plannedBackpack.sessionContinuity.reason}`,
+				);
+			} else {
+				effectiveMatchingSession = null;
+				sessionContinuityOutcome = "forced_fresh_session_mismatch";
+				routeWarnings.push(
+					`Forced fresh session (backpack/context changed; hot switch disabled): ${plannedBackpack.sessionContinuity.reason}`,
+				);
+			}
+		} else if (prevActiveSession) {
+			effectiveMatchingSession = null;
+			sessionContinuityOutcome = "forced_fresh_session_mismatch";
+		}
 
 		let cacheSwitchEconomics = null;
 		let switchedFromSessionId: string | null = null;
 		if (
 			prevActiveSession &&
-			(!matchingSession || matchingSession.sessionId !== prevActiveSession.sessionId)
+			(!effectiveMatchingSession || effectiveMatchingSession.sessionId !== prevActiveSession.sessionId)
 		) {
 			switchedFromSessionId = prevActiveSession.sessionId;
 			const targetPricing = input.pricingByCandidateId?.[selectedCandidate.candidateId];
@@ -913,10 +1008,6 @@ export class PodaController {
 			}
 		}
 
-		const sessionRefusedByPolicy =
-			plannedBackpack?.sessionContinuity.status === "refused_forbidden_capability_or_permission";
-		const effectiveMatchingSession = sessionRefusedByPolicy ? null : matchingSession;
-
 		const resumed = Boolean(effectiveMatchingSession);
 		const sessionId = effectiveMatchingSession
 			? effectiveMatchingSession.sessionId
@@ -924,11 +1015,6 @@ export class PodaController {
 		const absenceCatchup = effectiveMatchingSession
 			? buildAbsenceCatchup(effectiveMatchingSession, turnNumber, this.state.workspaceDeltas)
 			: null;
-
-		const routeWarnings = [...recommendation.warnings];
-		if (sessionRefusedByPolicy && plannedBackpack) {
-			routeWarnings.push(plannedBackpack.sessionContinuity.reason);
-		}
 
 		let allowedMcps: string[];
 		if (mediation.mode === "idu_do") {
@@ -1017,6 +1103,7 @@ export class PodaController {
 					inputTokens: execRes.observedInputTokens ?? null,
 					outputTokens: execRes.observedOutputTokens ?? null,
 					reasoningTokens: execRes.observedReasoningTokens ?? null,
+					reasoningAccountingMode: execRes.observedReasoningAccountingMode,
 					cacheReadTokens: execRes.observedCacheReadTokens ?? null,
 					cacheWriteTokens: execRes.observedCacheWriteTokens ?? null,
 					grossTokens: execRes.observedGrossTokens ?? null,
@@ -1119,6 +1206,7 @@ export class PodaController {
 			selectedCandidateId: selectedCandidate.candidateId,
 			reusedSessionId: resumed ? sessionId : null,
 			switchedFromSessionId,
+			sessionContinuityOutcome,
 			cacheSwitchEconomics,
 			absenceCatchup,
 			rationale: recommendation.rationale,
@@ -1297,18 +1385,58 @@ export class PodaController {
 							? "executor_nonzero_exit"
 							: null;
 
+		const evidenceSource = params.usageEvidenceSource ?? "unavailable";
+		const catalogById = new Map(
+			(this.config.ecosystemCatalog?.entries ?? []).map((e) => [e.id, e]),
+		);
+		const usedSet = new Set(params.verifiedUsedCapabilityIds ?? []);
+		const unverifiableIds: string[] = [];
+		if (params.deliveredBackpack) {
+			if (
+				params.verifiedUsedCapabilityIds === null ||
+				params.verifiedUsedCapabilityIds === undefined ||
+				evidenceSource === "unavailable"
+			) {
+				unverifiableIds.push(...params.deliveredBackpack.deliveredCapabilityIds);
+			} else {
+				for (const id of params.deliveredBackpack.deliveredCapabilityIds) {
+					if (usedSet.has(id)) continue;
+					const domain =
+						catalogById.get(id)?.domain ??
+						params.plannedBackpack?.selected.find((s) => s.id === id)?.domain ??
+						null;
+					if (
+						domain === "instruction" ||
+						domain === "methodology" ||
+						domain === "cli_model_profile" ||
+						((evidenceSource === "opencode_stream" ||
+							evidenceSource === "codex_rollout" ||
+							evidenceSource === "deterministic_tool") &&
+							(domain === "skill" || domain === "memory" || domain === "auditor_or_strategy"))
+					) {
+						unverifiableIds.push(id);
+					}
+				}
+			}
+		}
+
 		const verifiedBackpackUsage: VerifiedBackpackUsageReport | null = params.deliveredBackpack
 			? buildVerifiedBackpackUsageReport({
 					delivered: params.deliveredBackpack,
 					experienceId,
 					verifiedUsedIds: params.verifiedUsedCapabilityIds ?? [],
-					unverifiableIds:
-						params.verifiedUsedCapabilityIds === null || params.verifiedUsedCapabilityIds === undefined
-							? params.deliveredBackpack.deliveredCapabilityIds
-							: [],
-					evidenceSource: params.usageEvidenceSource ?? "unavailable",
+					unverifiableIds,
+					evidenceSource,
 				})
 			: null;
+
+		const unverifiableSet = new Set(verifiedBackpackUsage?.unverifiableDeliveredIds ?? []);
+		const byDomainNameList = (domain: string, set: Set<string>): string[] =>
+			params.plannedBackpack
+				? params.plannedBackpack.selected
+						.filter((s) => s.domain === domain && set.has(s.id))
+						.map((s) => s.name)
+				: [];
 
 		const bpEnabledMcps = params.plannedBackpack
 			? params.plannedBackpack.selected.filter((s) => s.domain === "mcp_server").map((s) => s.name)
@@ -1335,6 +1463,18 @@ export class PodaController {
 					.filter((s) => s.domain === "instruction" && bpUsedIdSet.has(s.id))
 					.map((s) => s.name)
 			: [];
+		const bpUnverifiableMcps = verifiedBackpackUsage
+			? byDomainNameList("mcp_server", unverifiableSet)
+			: undefined;
+		const bpUnverifiableSkills = verifiedBackpackUsage
+			? byDomainNameList("skill", unverifiableSet)
+			: undefined;
+		const bpUnverifiableInstructions = verifiedBackpackUsage
+			? byDomainNameList("instruction", unverifiableSet)
+			: undefined;
+		const bpUnverifiableAuditors = verifiedBackpackUsage
+			? byDomainNameList("auditor_or_strategy", unverifiableSet)
+			: undefined;
 
 		const expRecord = createExperienceRecord({
 			experienceId,
@@ -1370,12 +1510,16 @@ export class PodaController {
 			capabilities: {
 				enabledMcps: bpEnabledMcps,
 				usedMcps: bpUsedMcps,
+				unverifiableMcps: bpUnverifiableMcps,
 				enabledSkills: bpEnabledSkills,
 				usedSkills: bpUsedSkills,
+				unverifiableSkills: bpUnverifiableSkills,
 				enabledInstructions: bpEnabledInstructions,
 				usedInstructions: bpUsedInstructions,
+				unverifiableInstructions: bpUnverifiableInstructions,
 				optionalAuditorsEnabled: cand?.optionalCapabilities?.optionalAuditors ?? [],
 				optionalAuditorsUsed: [],
+				unverifiableAuditors: bpUnverifiableAuditors,
 				enabledMediators: params.mediation.mode === "idu_do" ? ["idu_do"] : [],
 				usedMediators:
 					params.mediation.iduDoActionsExecuted.length > 0 ? ["idu_do"] : [],

@@ -205,9 +205,19 @@ export interface TokenUsage {
  * null unless a real price was known; a subscription plan has no per-token
  * price, and inventing one is how a cost figure turns into a lie.
  */
+export type ReasoningAccountingMode =
+	| "inclusive_in_output"
+	| "additive_disjoint"
+	| "unknown";
+
 export interface UsageReport {
 	harness: string;
 	tokens: TokenUsage;
+	/**
+	 * Accounting relationship between `tokens.reasoningTokens` and `tokens.outputTokens`
+	 * inferred from stream structure / provider totals (when `reasoningTokens > 0`).
+	 */
+	reasoningAccountingMode?: ReasoningAccountingMode;
 	/**
 	 * Dollar cost from the harness itself, or null when unknown. Never zero as
 	 * a stand-in for "not reported".

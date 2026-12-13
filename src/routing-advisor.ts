@@ -2,7 +2,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { getIduHome } from "./config-defaults.js";
-import type { CapsuleIsolationLevel } from "./types.js";
+import type { CapsuleIsolationLevel, ReasoningAccountingMode } from "./types.js";
 
 // ---------------------------------------------------------------------------
 // 1. Abstract Route Decisions vs. Execution Mechanisms (PODA & IDU-PI shared)
@@ -167,6 +167,8 @@ export interface TokenTelemetryBreakdown {
 	 */
 	firstStepCacheReuseRatio?: number | null;
 	semantics: "opencode_additive" | "codex_inclusive" | "unknown";
+	/** Whether `reasoningTokens` is already inside `outputTokens`, disjoint/additive, or unconfirmed. */
+	reasoningAccountingMode?: ReasoningAccountingMode;
 }
 
 export type QuotaAttributionStatus =
@@ -896,6 +898,11 @@ export interface CapabilityUsageTrace {
 	usedClassifiers?: string[];
 	enabledProxies?: string[];
 	usedProxies?: string[];
+	/** Capabilities delivered whose usage could not be observed (never treated as unused false negatives). */
+	unverifiableMcps?: string[];
+	unverifiableSkills?: string[];
+	unverifiableInstructions?: string[];
+	unverifiableAuditors?: string[];
 	/** Mandatory controls active during this run; subtractive proposals may NEVER remove them. */
 	mandatoryControls: string[];
 }
@@ -1198,13 +1205,22 @@ export function analyzeSubtractiveCandidates(
 	}
 
 	const stats = new Map<string, { kind: SubtractiveComponentKind; name: string; enabled: number; used: number }>();
-	const track = (kind: SubtractiveComponentKind, enabledList: string[], usedList: string[]) => {
+	const track = (
+		kind: SubtractiveComponentKind,
+		enabledList: string[],
+		usedList: string[],
+		unverifiableList: string[] = [],
+	) => {
 		const usedSet = new Set(usedList.map((s) => s.toLowerCase()));
+		const unvSet = new Set(unverifiableList.map((s) => s.toLowerCase()));
 		for (const raw of enabledList) {
 			const name = raw.trim();
 			if (!name) continue;
 			const lower = name.toLowerCase();
 			if (mandatorySet.has(lower)) continue;
+			// Non-observable capabilities (where neither usage nor non-usage could be observed)
+			// must NEVER feed false-negative ablation candidates unless proven used!
+			if (!usedSet.has(lower) && unvSet.has(lower)) continue;
 			const key = `${kind}:${lower}`;
 			const cur = stats.get(key) ?? { kind, name, enabled: 0, used: 0 };
 			cur.enabled += 1;
@@ -1214,13 +1230,19 @@ export function analyzeSubtractiveCandidates(
 	};
 
 	for (const rec of records) {
-		track("mcp", rec.capabilities.enabledMcps, rec.capabilities.usedMcps);
-		track("skill", rec.capabilities.enabledSkills, rec.capabilities.usedSkills);
-		track("instruction", rec.capabilities.enabledInstructions, rec.capabilities.usedInstructions);
+		track("mcp", rec.capabilities.enabledMcps, rec.capabilities.usedMcps, rec.capabilities.unverifiableMcps ?? []);
+		track("skill", rec.capabilities.enabledSkills, rec.capabilities.usedSkills, rec.capabilities.unverifiableSkills ?? []);
+		track(
+			"instruction",
+			rec.capabilities.enabledInstructions,
+			rec.capabilities.usedInstructions,
+			rec.capabilities.unverifiableInstructions ?? [],
+		);
 		track(
 			"optional_auditor",
 			rec.capabilities.optionalAuditorsEnabled,
 			rec.capabilities.optionalAuditorsUsed,
+			rec.capabilities.unverifiableAuditors ?? [],
 		);
 		track("mediator", rec.capabilities.enabledMediators ?? [], rec.capabilities.usedMediators ?? []);
 		track("classifier", rec.capabilities.enabledClassifiers ?? [], rec.capabilities.usedClassifiers ?? []);

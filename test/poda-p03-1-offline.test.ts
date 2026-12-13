@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	existsSync,
@@ -35,9 +36,13 @@ import {
 	CodexRealStockExecutorAdapter,
 	EXPLICIT_LIVE_AUTH_TOKEN,
 	OpenCodeRealStockExecutorAdapter,
+	computeObservedGrossTokens,
+	computeObservedNewTokens,
 	computeSessionIncrementalTelemetry,
+	resolveReasoningAccountingMode,
 	type RealStockExecutorConfig,
 } from "../src/poda/real-executor.js";
+import { extractUsage } from "../src/usage.js";
 import type {
 	PodaExecutorAdapter,
 	PodaExecutorPlan,
@@ -2073,5 +2078,828 @@ test("P03.1-Live OpenCodeRealStockExecutorAdapter captures non-secret observedTo
 		assert.deepEqual(res.verifiedUsedCapabilityIds, ["mcp:codegraph"]);
 	} finally {
 		safeRm(eco.rootDir);
+	}
+});
+
+// ===========================================================================
+// P03.1.1 Maintenance & Hardening Regressions (offline, US$0.00, 0 LLM calls)
+// ===========================================================================
+
+test("P03.1.1 Defect #1 — Session continuity binds backpackFingerprint, respects planner, allows explicit hot-switch opt-in, and blocks forbidden prior sessions", async () => {
+	const eco = buildSyntheticEcosystemFixture();
+	try {
+		const ocCand = makeRouteCandidates()[1];
+		const stateDir = join(eco.rootDir, "state-p0311-cont");
+		const ctrl = new PodaController({
+			conversationId: "p0311-continuity",
+			projectId: "poda-test",
+			workspacePath: eco.workspaceDir,
+			stateRootDir: stateDir,
+			dryRun: true,
+			authority: makeControlPlaneAuthority({ maxAllowedIntent: "read" }),
+			executors: {
+				opencode: createCompilingDryRunExecutor({
+					harness: "opencode",
+					homeDir: eco.homeDir,
+					iduHome: eco.iduHome,
+				}),
+			},
+			ecosystemCatalog: eco.catalog,
+		});
+
+		// Turn 1 (S0 — no codegraph) -> fresh session
+		const t1 = await ctrl.handleTurn({
+			taskId: "p0311-cont-t1",
+			prompt: "Check file list in workspace",
+			taskClass: "lookup",
+			requiresWrite: false,
+			divisible: false,
+			canResolveWithDirectTool: false,
+			candidates: [ocCand],
+		});
+		const s0SessionId = ctrl.getOperationalState().activeSessionId!;
+		assert.ok(s0SessionId);
+		assert.equal(t1.route.sessionContinuityOutcome, "new_session_no_prior");
+		assert.equal(t1.route.reusedSessionId, null);
+
+		// Turn 2 (S1 — codegraph selected, hot switch NOT authorized) -> MUST force fresh session!
+		const t2 = await ctrl.handleTurn({
+			taskId: "p0311-cont-t2",
+			prompt: "Explore callers and dependencies using codegraph",
+			taskClass: "lookup",
+			requiresWrite: false,
+			divisible: false,
+			canResolveWithDirectTool: false,
+			candidates: [ocCand],
+		});
+		const s1SessionId = ctrl.getOperationalState().activeSessionId!;
+		assert.notEqual(s1SessionId, s0SessionId);
+		assert.equal(t2.plannedBackpack?.sessionContinuity.status, "fresh_session_context_mismatch");
+		assert.equal(t2.route.reusedSessionId, null);
+		assert.equal(t2.route.sessionContinuityOutcome, "forced_fresh_session_mismatch");
+
+		// Turn 3 (S0 again) -> MUST locate & reuse Turn 1's compatible S0 session (no unnecessary fresh session)
+		const t3 = await ctrl.handleTurn({
+			taskId: "p0311-cont-t3",
+			prompt: "Check file list again",
+			taskClass: "lookup",
+			requiresWrite: false,
+			divisible: false,
+			canResolveWithDirectTool: false,
+			candidates: [ocCand],
+		});
+		assert.equal(t3.plannedBackpack?.sessionContinuity.status, "reuse_compatible_session");
+		assert.equal(t3.route.reusedSessionId, s0SessionId);
+		assert.equal(t3.route.sessionContinuityOutcome, "compatible_reuse");
+		assert.notEqual(
+			ctrl.getOperationalState().sessions[s0SessionId]?.identity.fingerprintSha256,
+			ctrl.getOperationalState().sessions[s1SessionId]?.identity.fingerprintSha256,
+		);
+
+		// Explicit experimental hot-switch controller: S0 -> S1 WITH allowHotBackpackSwitch=true
+		const ctrlHot = new PodaController({
+			conversationId: "p0311-hot-switch",
+			projectId: "poda-test",
+			workspacePath: eco.workspaceDir,
+			stateRootDir: join(eco.rootDir, "state-p0311-hot"),
+			dryRun: true,
+			authority: makeControlPlaneAuthority({ maxAllowedIntent: "read" }),
+			executors: {
+				opencode: createCompilingDryRunExecutor({
+					harness: "opencode",
+					homeDir: eco.homeDir,
+					iduHome: eco.iduHome,
+				}),
+			},
+			ecosystemCatalog: eco.catalog,
+		});
+		await ctrlHot.handleTurn({
+			taskId: "hot-1",
+			prompt: "Check file list in a module",
+			taskClass: "lookup",
+			requiresWrite: false,
+			divisible: false,
+			canResolveWithDirectTool: false,
+			candidates: [ocCand],
+		});
+		const hotBaseId = ctrlHot.getOperationalState().activeSessionId!;
+		const tHot2 = await ctrlHot.handleTurn({
+			taskId: "hot-2",
+			prompt: "Explore callers and dependencies with codegraph",
+			taskClass: "lookup",
+			requiresWrite: false,
+			divisible: false,
+			canResolveWithDirectTool: false,
+			allowHotBackpackSwitch: true,
+			candidates: [ocCand],
+		});
+		assert.equal(tHot2.route.reusedSessionId, hotBaseId);
+		assert.equal(tHot2.route.sessionContinuityOutcome, "authorized_hot_backpack_switch");
+
+		// Forbidden prior session MUST NEVER be reused even when allowHotBackpackSwitch=true!
+		const revokedCatalog: EcosystemCatalogSnapshot = {
+			...eco.catalog,
+			entries: eco.catalog.entries.map((e: EcosystemCapabilityEntry) =>
+				e.id === "mcp:codegraph" ? { ...e, deniedForWorkers: true } : e,
+			),
+		};
+		const stateForbidden = join(eco.rootDir, "state-p0311-forbidden");
+		const ctrlForb1 = new PodaController({
+			conversationId: "p0311-forbidden",
+			projectId: "poda-test",
+			workspacePath: eco.workspaceDir,
+			stateRootDir: stateForbidden,
+			dryRun: true,
+			authority: makeControlPlaneAuthority({ maxAllowedIntent: "write" }),
+			executors: {
+				opencode: createCompilingDryRunExecutor({
+					harness: "opencode",
+					homeDir: eco.homeDir,
+					iduHome: eco.iduHome,
+				}),
+			},
+			ecosystemCatalog: eco.catalog,
+		});
+		await ctrlForb1.handleTurn({
+			taskId: "forb-1",
+			prompt: "Explore callers using codegraph",
+			taskClass: "lookup",
+			requiresWrite: false,
+			divisible: false,
+			canResolveWithDirectTool: false,
+			candidates: [ocCand],
+		});
+		const forbSessId = ctrlForb1.getOperationalState().activeSessionId!;
+
+		const ctrlForb2 = new PodaController({
+			conversationId: "p0311-forbidden",
+			projectId: "poda-test",
+			workspacePath: eco.workspaceDir,
+			stateRootDir: stateForbidden,
+			dryRun: true,
+			authority: makeControlPlaneAuthority({ maxAllowedIntent: "read" }),
+			executors: {
+				opencode: createCompilingDryRunExecutor({
+					harness: "opencode",
+					homeDir: eco.homeDir,
+					iduHome: eco.iduHome,
+				}),
+			},
+			ecosystemCatalog: revokedCatalog,
+		});
+		const tForb2 = await ctrlForb2.handleTurn({
+			taskId: "forb-2",
+			prompt: "Simple edit in codebase",
+			taskClass: "lookup",
+			requiresWrite: false,
+			divisible: false,
+			canResolveWithDirectTool: false,
+			allowHotBackpackSwitch: true,
+			candidates: [ocCand],
+		});
+		assert.equal(tForb2.route.reusedSessionId, null);
+		assert.notEqual(ctrlForb2.getOperationalState().activeSessionId, forbSessId);
+		assert.equal(tForb2.route.sessionContinuityOutcome, "forced_fresh_session_forbidden_prior");
+	} finally {
+		safeRm(eco.rootDir);
+	}
+});
+
+test("P03.1.1 Defect #2 — Transitive dependency pulls remove duplicates from rejected and preserve selected∩rejected = ∅ across conflicts & missing deps", async () => {
+	const eco = buildSyntheticEcosystemFixture();
+	try {
+		// Reconstruct P03.1-Live exact mismatch trigger: prompt triggers `mcp:codegraph`
+		// WITHOUT containing `"codegraph-guidance"` keywords, so `instruction:codegraph-guidance`
+		// fails initial keyword match and gets pulled transitively by `mcp:codegraph`.
+		const plan = await planTaskBackpack({
+			taskId: "p0311-dep-coherence",
+			projectId: "poda-test",
+			prompt: "Explore dependencies of module alpha with codegraph",
+			taskClass: "lookup",
+			effectiveDataClass: "D0",
+			effectiveIntent: "read",
+			targetHarness: "opencode",
+			isWorkerExecution: true,
+			catalog: eco.catalog,
+		});
+		const selSet = new Set(plan.selected.map((s) => s.id));
+		const rejSet = new Set(plan.rejected.map((r) => r.id));
+		assert.equal(selSet.has("mcp:codegraph"), true);
+		assert.equal(selSet.has("instruction:codegraph-guidance"), true);
+		for (const id of selSet) {
+			assert.equal(rejSet.has(id), false, `Capability ${id} MUST NOT appear in both selected and rejected`);
+		}
+
+		// Conflicts + missing transitive deps must also keep selected ∩ rejected = ∅ and fail-closed
+		const conflictCatalog: EcosystemCatalogSnapshot = {
+			...eco.catalog,
+			entries: [
+				...eco.catalog.entries,
+				makeEntry({
+					id: "skill:alpha-opt",
+					domain: "skill",
+					name: "alpha-opt",
+					obligatoriness: "optional",
+					utility: {
+						description: "Alpha analysis skill",
+						taskClasses: ["lookup"],
+						triggerKeywords: ["alpha"],
+						fileExtensions: [],
+					},
+					dependencies: { requires: [], conflictsWith: ["mcp:codegraph"] },
+				}),
+				makeEntry({
+					id: "skill:broken-chain",
+					domain: "skill",
+					name: "broken-chain",
+					obligatoriness: "optional",
+					utility: {
+						description: "Depends on absent instruction",
+						taskClasses: ["lookup"],
+						triggerKeywords: ["alpha"],
+						fileExtensions: [],
+					},
+					dependencies: { requires: ["instruction:does-not-exist"], conflictsWith: [] },
+				}),
+			],
+		};
+		const planConflict = await planTaskBackpack({
+			taskId: "p0311-conflict-missing",
+			projectId: "poda-test",
+			prompt: "Explore dependencies of module alpha with codegraph",
+			taskClass: "lookup",
+			effectiveDataClass: "D0",
+			effectiveIntent: "read",
+			targetHarness: "opencode",
+			isWorkerExecution: true,
+			catalog: conflictCatalog,
+		});
+		const sel2 = new Set(planConflict.selected.map((s) => s.id));
+		const rej2 = new Map(planConflict.rejected.map((r) => [r.id, r]));
+		for (const id of sel2) {
+			assert.equal(rej2.has(id), false, `Coherence invariant violated for ${id}`);
+		}
+		assert.equal(rej2.get("skill:alpha-opt")?.reasonCode, "CONFLICT_WITH_SELECTED");
+		assert.equal(rej2.get("skill:broken-chain")?.reasonCode, "MISSING_DEPENDENCY");
+	} finally {
+		safeRm(eco.rootDir);
+	}
+});
+
+test("P03.1.1 Defect #3 — Instructions/skills without direct stream evidence stay unverifiableDeliveredIds and produce zero false-negative ablation proposals", async () => {
+	const eco = buildSyntheticEcosystemFixture();
+	try {
+		// Ensure `unused-helper` is configured in OpenCode user config so backpack-compiler delivers it.
+		const ocCfg = JSON.parse(readFileSync(eco.opencodeConfigPath, "utf8")) as {
+			mcp: Record<string, unknown>;
+		};
+		ocCfg.mcp["unused-helper"] = { type: "local", command: ["unused-helper", "--mcp"] };
+		writeFileSync(eco.opencodeConfigPath, JSON.stringify(ocCfg, null, 2), "utf8");
+
+		const mockScript = join(eco.rootDir, "mock-opencode-obs.mjs");
+		writeFileSync(
+			mockScript,
+			[
+				"console.log(JSON.stringify({ type: 'session.started', sessionID: 'ses_obs_check_001' }));",
+				"console.log(JSON.stringify({ type: 'tool_use', part: { tool: 'codegraph_codegraph_explore' } }));",
+				"console.log(JSON.stringify({ type: 'step_finish', part: { tokens: { input: 500, output: 120, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0 } }));",
+			].join("\n"),
+			"utf8",
+		);
+
+		const catalogWithExtraMcp: EcosystemCatalogSnapshot = {
+			...eco.catalog,
+			entries: [
+				...eco.catalog.entries,
+				makeEntry({
+					id: "mcp:unused-helper",
+					domain: "mcp_server",
+					name: "unused-helper",
+					obligatoriness: "optional",
+					utility: {
+						description: "Optional extra MCP never called by worker",
+						taskClasses: ["lookup"],
+						triggerKeywords: ["explore", "dependencies"],
+						fileExtensions: [],
+					},
+					cost: {
+						promptChars: 600,
+						estimatedPromptTokens: 150,
+						tokenEstimator: "chars_div_4",
+						startupLatencyMs: 0,
+						invokesModelInference: false,
+						billingKind: "none",
+					},
+				}),
+			],
+		};
+
+		const adapter = new OpenCodeRealStockExecutorAdapter({
+			harness: "opencode",
+			cliVersion: "2.5.1",
+			workspacePath: eco.workspaceDir,
+			homeDir: eco.homeDir,
+			iduHome: eco.iduHome,
+			dataClass: "D0",
+			quotaKnown: false,
+			modelAttestation: {
+				harness: "opencode",
+				model: "opencode/deepseek-v4.1-flash-free",
+				provider: "opencode",
+				account: "opencode-zen-free",
+				endpoint: "https://opencode.ai/inference/openai/v1/chat/completions",
+				billingKind: "free",
+				tariffVerifiedAt: "2026-12-13T18:00:00Z",
+				attestationSource: "operator_verified_preflight",
+				preflightEvidenceRef: "offline-obs-test",
+				noFallbackToUnapproved: true,
+				disallowPaidFallback: true,
+				internalDataTiersNotContractualProof: true,
+			},
+			preventiveLimits: {
+				allowLiveExecution: true,
+				liveAuthorizationToken: EXPLICIT_LIVE_AUTH_TOKEN,
+				allowedDataClasses: ["D0"],
+				maxProcessesTotal: 5,
+				maxCumulativeTokensTotal: 100_000,
+				maxCumulativeStreamStepEvents: 20,
+				maxCumulativeWallClockMs: 60_000,
+				reactiveMaxMeteredUsd: 0.05,
+				providerBillingCapGuaranteed: false,
+				requirePureStockS0: false,
+				unknownQuotaException: {
+					enabled: true,
+					scope: "canary_d0_only",
+					maxProcesses: 5,
+					rationale: "offline observability test",
+				},
+			},
+			reactiveLimits: {
+				maxStreamStepEventsPerTurn: 6,
+				maxTotalTokensPerTurn: 40_000,
+				maxWallClockMs: 20_000,
+				maxObservedMeteredUsd: 0.05,
+			},
+			testCommandOverride: { command: process.execPath, args: [mockScript] },
+		});
+
+		const ocCand: RouteCandidate = {
+			...makeRouteCandidates()[1],
+			model: "opencode/deepseek-v4.1-flash-free",
+		};
+		const ctrl = new PodaController({
+			conversationId: "p0311-observability",
+			projectId: "poda-test",
+			workspacePath: eco.workspaceDir,
+			stateRootDir: join(eco.rootDir, "state-p0311-obs"),
+			dryRun: false,
+			authority: makeControlPlaneAuthority({ maxAllowedIntent: "read" }),
+			executors: { opencode: adapter },
+			ecosystemCatalog: catalogWithExtraMcp,
+		});
+
+		for (let i = 1; i <= 3; i++) {
+			const turn = await ctrl.handleTurn({
+				taskId: `obs-turn-${i}`,
+				prompt: "Explore dependencies map-symbols-only and map call paths with codegraph",
+				taskClass: "lookup",
+				requiresWrite: false,
+				divisible: false,
+				canResolveWithDirectTool: false,
+				candidates: [ocCand],
+			});
+			assert.ok(turn.verifiedBackpackUsage);
+			assert.deepEqual(turn.verifiedBackpackUsage.verifiedUsedIds, ["mcp:codegraph"]);
+			assert.ok(
+				turn.verifiedBackpackUsage.unverifiableDeliveredIds.includes("instruction:mandatory-safety"),
+			);
+			assert.ok(
+				turn.verifiedBackpackUsage.unverifiableDeliveredIds.includes("instruction:codegraph-guidance"),
+			);
+			assert.ok(
+				turn.verifiedBackpackUsage.unverifiableDeliveredIds.includes("skill:code-explore"),
+			);
+			assert.equal(turn.verifiedBackpackUsage.deliveredButUnusedIds.includes("instruction:codegraph-guidance"), false);
+			assert.equal(turn.verifiedBackpackUsage.deliveredButUnusedIds.includes("skill:code-explore"), false);
+			assert.equal(turn.verifiedBackpackUsage.deliveredButUnusedIds.includes("mcp:unused-helper"), true);
+		}
+
+		const sub = ctrl.proposeSubtractiveAblations({ minEnabledCount: 2, maxUsedRate: 0.2 });
+		const proposedTargets = sub.proposals.map((p) => `${p.componentKind}:${p.componentName}`);
+		assert.deepEqual(proposedTargets, ["mcp:unused-helper"]);
+	} finally {
+		safeRm(eco.rootDir);
+	}
+});
+
+test("P03.1.1 Defect #4 — Postflight StrictMode works on empty/missing/populated capsule dirs and S1 reports dynamic profile instead of S0", async () => {
+	const eco = buildSyntheticEcosystemFixture();
+	try {
+		// 1) Dynamic S1[codegraph] vs S0 summary/audit reporting
+		const mockOk = join(eco.rootDir, "mock-s1-label.mjs");
+		writeFileSync(
+			mockOk,
+			[
+				"console.log(JSON.stringify({ type: 'session.started', sessionID: 'ses_label_001' }));",
+				"console.log(JSON.stringify({ type: 'tool_use', part: { tool: 'codegraph_codegraph_explore' } }));",
+				"console.log(JSON.stringify({ type: 'step_finish', part: { tokens: { input: 200, output: 50, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0 } }));",
+			].join("\n"),
+			"utf8",
+		);
+		const planS1 = await planTaskBackpack({
+			taskId: "label-s1",
+			projectId: "poda-test",
+			prompt: "Explore dependencies with codegraph",
+			taskClass: "lookup",
+			effectiveDataClass: "D0",
+			effectiveIntent: "read",
+			targetHarness: "opencode",
+			isWorkerExecution: true,
+			catalog: eco.catalog,
+		});
+		const adapter = new OpenCodeRealStockExecutorAdapter({
+			harness: "opencode",
+			cliVersion: "2.5.1",
+			workspacePath: eco.workspaceDir,
+			homeDir: eco.homeDir,
+			iduHome: eco.iduHome,
+			dataClass: "D0",
+			quotaKnown: false,
+			modelAttestation: {
+				harness: "opencode",
+				model: "opencode/deepseek-v4.1-flash-free",
+				provider: "opencode",
+				account: "opencode-zen-free",
+				endpoint: "https://opencode.ai/inference/openai/v1/chat/completions",
+				billingKind: "free",
+				tariffVerifiedAt: "2026-12-13T18:00:00Z",
+				attestationSource: "operator_verified_preflight",
+				preflightEvidenceRef: "offline-label",
+				noFallbackToUnapproved: true,
+				disallowPaidFallback: true,
+				internalDataTiersNotContractualProof: true,
+			},
+			preventiveLimits: {
+				allowLiveExecution: true,
+				liveAuthorizationToken: EXPLICIT_LIVE_AUTH_TOKEN,
+				allowedDataClasses: ["D0"],
+				maxProcessesTotal: 2,
+				maxCumulativeTokensTotal: 50_000,
+				maxCumulativeStreamStepEvents: 10,
+				maxCumulativeWallClockMs: 30_000,
+				reactiveMaxMeteredUsd: 0.05,
+				providerBillingCapGuaranteed: false,
+				requirePureStockS0: false,
+				unknownQuotaException: {
+					enabled: true,
+					scope: "canary_d0_only",
+					maxProcesses: 2,
+					rationale: "offline label check",
+				},
+			},
+			reactiveLimits: {
+				maxStreamStepEventsPerTurn: 6,
+				maxTotalTokensPerTurn: 40_000,
+				maxWallClockMs: 20_000,
+				maxObservedMeteredUsd: 0.05,
+			},
+			testCommandOverride: { command: process.execPath, args: [mockOk] },
+		});
+		const s1Res = await adapter.execute({
+			routeClass: "R1_SINGLE_EXECUTOR",
+			mechanism: "new_stock_session",
+			mediation: "none",
+			sessionId: "sess-label-s1",
+			nativeSessionId: null,
+			resumed: false,
+			parentSessionId: null,
+			identity: {
+				projectId: "poda-test",
+				workspacePath: eco.workspaceDir,
+				accountKey: "opencode-zen-free",
+				model: "opencode/deepseek-v4.1-flash-free",
+				harness: "opencode",
+				cliVersion: "2.5.1",
+				toolConfigHash: "tl1",
+				effectivePolicyHash: "pl1",
+				capsuleIsolation: "certified",
+				fingerprintSha256: "fp-l1",
+			},
+			prompt: "Explore callers",
+			absenceCatchup: null,
+			allowedMcps: ["codegraph"],
+			plannedBackpack: planS1,
+			ecosystemCatalog: eco.catalog,
+			dryRun: false,
+		});
+		assert.ok(s1Res.summary.includes("opencode S1[codegraph]"));
+		assert.equal(s1Res.summary.includes("opencode S0"), false);
+		assert.equal(adapter.auditLog[0]?.effectiveCapsuleProfile, "S1[codegraph]");
+
+		const s0Res = await adapter.execute({
+			routeClass: "R1_SINGLE_EXECUTOR",
+			mechanism: "new_stock_session",
+			mediation: "none",
+			sessionId: "sess-label-s0",
+			nativeSessionId: null,
+			resumed: false,
+			parentSessionId: null,
+			identity: {
+				projectId: "poda-test",
+				workspacePath: eco.workspaceDir,
+				accountKey: "opencode-zen-free",
+				model: "opencode/deepseek-v4.1-flash-free",
+				harness: "opencode",
+				cliVersion: "2.5.1",
+				toolConfigHash: "tl0",
+				effectivePolicyHash: "pl0",
+				capsuleIsolation: "certified",
+				fingerprintSha256: "fp-l0",
+			},
+			prompt: "Simple edit",
+			absenceCatchup: null,
+			allowedMcps: [],
+			dryRun: false,
+		});
+		assert.ok(s0Res.summary.includes("opencode S0"));
+		assert.equal(adapter.auditLog[1]?.effectiveCapsuleProfile, "S0");
+
+		// 2) PowerShell 5.1 StrictMode regression against scripts/poda-p03-1-canary/02-postflight.ps1
+		if (process.platform === "win32") {
+			const psOutRoot = join(eco.rootDir, "ps-runs");
+			const runId = "ps-strict-check";
+			const runDir = join(psOutRoot, runId);
+			const artifactsDir = join(runDir, "artifacts");
+			const capRoot = join(runDir, "isolated-idu-home", "runtime", "capsules");
+			mkdirSync(artifactsDir, { recursive: true });
+			mkdirSync(capRoot, { recursive: true }); // EMPTY capsules dir triggered PropertyNotFoundStrict before fix!
+
+			const sentinel = join(eco.rootDir, "global-sentinel.json");
+			writeFileSync(sentinel, '{"ok":true}\n', "utf8");
+			writeFileSync(
+				join(artifactsDir, "global-baseline.json"),
+				JSON.stringify({
+					fileCount: 1,
+					files: [{ path: sentinel, exists: true, sha256: sha256File(sentinel) }],
+				}),
+				"utf8",
+			);
+			const baseProcsRes = spawnSync(
+				"powershell.exe",
+				[
+					"-NoProfile",
+					"-NonInteractive",
+					"-Command",
+					"$p = @(Get-CimInstance Win32_Process -Filter \"Name='opencode.exe' OR Name='opencode-cli.exe' OR Name='codegraph.exe'\" -ErrorAction SilentlyContinue | ForEach-Object { @{ pid = [int]$_.ProcessId; name = [string]$_.Name } }); ConvertTo-Json @{ processes = @($p) } -Depth 4 -Compress",
+				],
+				{ encoding: "utf8" },
+			);
+			const procBaselineJson =
+				baseProcsRes.status === 0 && baseProcsRes.stdout.trim().startsWith("{")
+					? baseProcsRes.stdout.trim()
+					: JSON.stringify({ processes: [] });
+			writeFileSync(
+				join(artifactsDir, "process-baseline.json"),
+				procBaselineJson,
+				"utf8",
+			);
+			writeFileSync(
+				join(artifactsDir, "preflight-attestation.json"),
+				JSON.stringify({
+					commitRef: "offline",
+					harness: "opencode",
+					cliVersionObserved: "2.5.1",
+					model: "opencode/deepseek-v4.1-flash-free",
+					endpoint: "https://opencode.ai/inference/openai/v1/chat/completions",
+					preflightPassed: true,
+				}),
+				"utf8",
+			);
+			writeFileSync(
+				join(artifactsDir, "canary-result.json"),
+				JSON.stringify({
+					overallPassed: true,
+					cumulativeBudget: { totalTokensObserved: 100 },
+				}),
+				"utf8",
+			);
+
+			const scriptPath = join(process.cwd(), "scripts", "poda-p03-1-canary", "02-postflight.ps1");
+			const runPs = spawnSync(
+				"powershell.exe",
+				[
+					"-NoProfile",
+					"-NonInteractive",
+					"-ExecutionPolicy",
+					"Bypass",
+					"-File",
+					scriptPath,
+					"-RunId",
+					runId,
+					"-ResultsRoot",
+					psOutRoot,
+				],
+				{ encoding: "utf8" },
+			);
+			assert.equal(runPs.status, 0, `Postflight PS stderr: ${runPs.stderr}\nstdout: ${runPs.stdout}`);
+			const pfReport = JSON.parse(readFileSync(join(artifactsDir, "postflight-report.json"), "utf8")) as {
+				postflightClean: boolean;
+				leftoverCapsules: string[];
+			};
+			assert.equal(pfReport.postflightClean, true);
+			assert.deepEqual(pfReport.leftoverCapsules, []);
+
+			// With 1 leftover capsule directory, PS postflight must return non-zero & report it
+			mkdirSync(join(capRoot, "leftover-cap-1"), { recursive: true });
+			const runPsDirty = spawnSync(
+				"powershell.exe",
+				[
+					"-NoProfile",
+					"-NonInteractive",
+					"-ExecutionPolicy",
+					"Bypass",
+					"-File",
+					scriptPath,
+					"-RunId",
+					runId,
+					"-ResultsRoot",
+					psOutRoot,
+				],
+				{ encoding: "utf8" },
+			);
+			assert.equal(runPsDirty.status, 1);
+			const pfDirty = JSON.parse(readFileSync(join(artifactsDir, "postflight-report.json"), "utf8")) as {
+				postflightClean: boolean;
+				leftoverCapsules: string[];
+			};
+			assert.equal(pfDirty.postflightClean, false);
+			assert.deepEqual(pfDirty.leftoverCapsules, ["leftover-cap-1"]);
+		}
+	} finally {
+		safeRm(eco.rootDir);
+	}
+});
+
+test("P03.1.1 Anomaly #5 — OpenCode additive_disjoint reasoning classification, MSG[10] replay, unknown safety & append-only TelemetryCorrectionRecord", () => {
+	// 1. Empirical P03.1-Live session `ses_d8f55ea74ffejRjhGjwU7eqpGY` Turn 2 NDJSON replay
+	// MSG[10] proved `output=287, reasoning=1077` (total omitted), sum Turn 2 = 1008 output / 1246 reasoning.
+	const turn2Ndjson = [
+		JSON.stringify({
+			type: "step_finish",
+			part: { tokens: { input: 391, output: 327, reasoning: 94, cache: { read: 15872, write: 0 } }, cost: 0 },
+		}),
+		JSON.stringify({
+			type: "step_finish",
+			part: { tokens: { input: 454, output: 394, reasoning: 75, cache: { read: 16000, write: 0 } }, cost: 0 },
+		}),
+		JSON.stringify({
+			type: "step_finish",
+			part: { tokens: { input: 1182, output: 287, reasoning: 1077, cache: { read: 17280, write: 0 } }, cost: 0 },
+		}),
+	].join("\n");
+
+	const turn2Usage = extractUsage(turn2Ndjson, "opencode");
+	assert.equal(turn2Usage.reasoningAccountingMode, "additive_disjoint");
+	assert.equal(turn2Usage.tokens.outputTokens, 1008);
+	assert.equal(turn2Usage.tokens.reasoningTokens, 1246);
+	assert.equal(turn2Usage.tokens.totalTokens, 2027 + 1008 + 1246);
+
+	const turn2Mode = resolveReasoningAccountingMode({
+		tokens: turn2Usage.tokens,
+		harness: "opencode",
+		streamReasoningMode: turn2Usage.reasoningAccountingMode,
+		model: "opencode/deepseek-v4.1-flash-free",
+	});
+	assert.equal(turn2Mode, "additive_disjoint");
+
+	// Exact Turn 1 + Turn 2 P03.1-Live accounting (+299 Turn 1 + 1246 Turn 2 = +1545 reasoning)
+	const p031Turn1Tokens = {
+		inputTokens: 12_015,
+		outputTokens: 725,
+		reasoningTokens: 299,
+		cacheReadTokens: 37_760,
+		cacheWriteTokens: 0,
+		totalTokens: null,
+	};
+	const t1Mode = resolveReasoningAccountingMode({
+		tokens: p031Turn1Tokens,
+		harness: "opencode",
+		model: "opencode/deepseek-v4.1-flash-free",
+	});
+	assert.equal(t1Mode, "additive_disjoint");
+	const t1Gross = computeObservedGrossTokens(p031Turn1Tokens, "opencode", t1Mode);
+	const t1New = computeObservedNewTokens(p031Turn1Tokens, "opencode", t1Mode);
+	assert.equal(t1Gross, 50_799);
+	assert.equal(t1New, 13_039);
+
+	const p031Turn2Tokens = {
+		inputTokens: 11_782,
+		outputTokens: 1_008,
+		reasoningTokens: 1_246,
+		cacheReadTokens: 80_000,
+		cacheWriteTokens: 0,
+		totalTokens: null,
+	};
+	const t2Mode = resolveReasoningAccountingMode({
+		tokens: p031Turn2Tokens,
+		harness: "opencode",
+		model: "opencode/deepseek-v4.1-flash-free",
+	});
+	assert.equal(t2Mode, "additive_disjoint");
+	const t2Gross = computeObservedGrossTokens(p031Turn2Tokens, "opencode", t2Mode);
+	const t2New = computeObservedNewTokens(p031Turn2Tokens, "opencode", t2Mode);
+	assert.equal(t2Gross, 94_036);
+	assert.equal(t2New, 14_036);
+	assert.equal((t1Gross ?? 0) + (t2Gross ?? 0), 144_835);
+	assert.equal((t1New ?? 0) + (t2New ?? 0), 27_075);
+
+	// 2. Unknown provider/model when 0 < reasoning <= output & totalTokens === null -> MUST stay unknown (never silently double-added!)
+	const unknownStream = JSON.stringify({
+		type: "step_finish",
+		part: { tokens: { input: 100, output: 500, reasoning: 200, cache: { read: 0, write: 0 } } },
+	});
+	const unknownUsage = extractUsage(unknownStream, "opencode");
+	assert.equal(unknownUsage.reasoningAccountingMode, "unknown");
+	const unknownMode = resolveReasoningAccountingMode({
+		tokens: unknownUsage.tokens,
+		harness: "opencode",
+		streamReasoningMode: unknownUsage.reasoningAccountingMode,
+		model: "custom/unverified-model",
+	});
+	assert.equal(unknownMode, "unknown");
+	assert.equal(computeObservedNewTokens(unknownUsage.tokens, "opencode", unknownMode), 600);
+
+	// 3. Codex stays strictly inclusive_in_output (no double counting)
+	const codexTokens = {
+		inputTokens: 1_000,
+		outputTokens: 500,
+		reasoningTokens: 300,
+		cacheReadTokens: 600,
+		cacheWriteTokens: 0,
+		totalTokens: 1_500,
+	};
+	assert.equal(
+		resolveReasoningAccountingMode({ tokens: codexTokens, harness: "codex" }),
+		"inclusive_in_output",
+	);
+	assert.equal(computeObservedGrossTokens(codexTokens, "codex"), 1_500);
+	assert.equal(computeObservedNewTokens(codexTokens, "codex"), 900);
+
+	// 4. Append-only TelemetryCorrectionRecord preserves original P03.1-Live artifact untouched!
+	const dir = makeTempDir("p0311-telemetry-corr-");
+	try {
+		const originalPath = join(dir, "canary-result.json");
+		writeFileSync(
+			originalPath,
+			JSON.stringify({ runId: "p03.1-live-1492413-20261213-152800", cumulativeGross: 143_290, cumulativeNew: 25_530 }),
+			"utf8",
+		);
+		const origHashBefore = sha256File(originalPath);
+		const corrPath = join(dir, "telemetry-corrections.jsonl");
+		const corr = createTelemetryCorrectionRecord({
+			targetRunId: "p03.1-live-1492413-20261213-152800",
+			targetExperienceIds: ["exp-p031-turn1", "exp-p031-turn2"],
+			harness: "opencode",
+			nativeSessionId: "ses_d8f55ea74ffejRjhGjwU7eqpGY",
+			correctionReason:
+				"MSG[10] emitted output=287 < reasoning=1077 with omitted total, mathematically proving OpenCode opencode/deepseek-v4.1-flash-free emits disjoint additive reasoning tokens (+1,545 across Turn 1 & Turn 2).",
+			provenance: "opencode_session_export_ses_d8f55ea74ffejRjhGjwU7eqpGY_msg10_empirical_proof",
+			originalReported: {
+				cumulativeGrossTokens: 143_290,
+				cumulativeNewTokens: 25_530,
+				internalInferences: 0,
+			},
+			correctedValues: {
+				turnBreakdowns: [
+					{
+						stepLabel: "Turn 1",
+						incrementalGrossTokens: 50_799,
+						incrementalNewTokens: 13_039,
+						incrementalModelCalls: 0,
+					},
+					{
+						stepLabel: "Turn 2",
+						incrementalGrossTokens: 94_036,
+						incrementalNewTokens: 14_036,
+						incrementalModelCalls: 0,
+					},
+				],
+				cumulativeGrossTokens: 144_835,
+				cumulativeNewTokens: 27_075,
+				internalInferences: 0,
+			},
+		});
+		assert.equal(corr.originalRecordsPreservedUntouched, true);
+		assert.equal(verifyTelemetryCorrectionIntegrity(corr), true);
+		appendTelemetryCorrection(corrPath, corr);
+		const readBack = readTelemetryCorrections(corrPath);
+		assert.equal(readBack.corruptedLines, 0);
+		assert.equal(readBack.records.length, 1);
+		assert.equal(verifyTelemetryCorrectionIntegrity(readBack.records[0]!), true);
+		assert.equal(readBack.records[0]!.correctedValues.cumulativeGrossTokens, 144_835);
+		assert.equal(readBack.records[0]!.correctedValues.cumulativeNewTokens, 27_075);
+		assert.equal(sha256File(originalPath), origHashBefore);
+	} finally {
+		safeRm(dir);
 	}
 });
