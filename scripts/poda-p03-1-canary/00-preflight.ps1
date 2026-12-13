@@ -385,7 +385,7 @@ try {
         foreach ($f in $failures) { Write-Output "  - $f" }
         $exitCode = 1
     } else {
-        Write-Output "PREFLIGHT PASSED cleanly (US$0.00, 0 model calls)."
+        Write-Output "PREFLIGHT PASSED cleanly (USD 0.00, 0 model calls)."
     }
 } finally {
     if ($transcriptStarted) {
