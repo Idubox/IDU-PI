@@ -1069,6 +1069,82 @@ async function main(): Promise<void> {
 			break;
 		}
 
+		case "bench3b": {
+			if (args.includes("--help") || args.includes("-h")) {
+				console.log(
+					[
+						"Usage: idu-pi bench3b [--regime <cold_cache|warm_cache>] [--reps <n>] [--json]",
+						"",
+						"Phase 3B.0 dry-run experimental laboratory ($0.00, 0 real model calls).",
+						"Live Phase 3B.1 runs remain explicitly blocked until separate approval.",
+					].join("\n"),
+				);
+				break;
+			}
+			const {
+				buildDefaultPhase3BTaskCorpus,
+				freezeExperimentalBlock,
+				runLivePhase3B1,
+				runPhase3B0DryRun,
+			} = await import("./bench-phase3b.js");
+			if (args.includes("--live")) {
+				try {
+					runLivePhase3B1();
+				} catch (err) {
+					console.error(err instanceof Error ? err.message : String(err));
+					process.exitCode = 1;
+				}
+				break;
+			}
+			const getOpt = (flag: string): string | undefined => {
+				const idx = args.indexOf(flag);
+				return idx >= 0 && args[idx + 1] && !args[idx + 1].startsWith("-") ? args[idx + 1] : undefined;
+			};
+			const regime = getOpt("--regime") === "warm_cache" ? "warm_cache" : "cold_cache";
+			const reps = Number(getOpt("--reps") ?? "2") || 2;
+			const tasks = buildDefaultPhase3BTaskCorpus();
+			const block = freezeExperimentalBlock({
+				blockId: `p3b0-${regime}`,
+				harness: "codex",
+				cliVersion: "frozen-dryrun",
+				model: "frozen-model",
+				effort: "medium",
+				accountKey: "acct-pilot",
+				baseCommitSha: "84cbe29",
+				cacheRegime: regime,
+				tasks,
+			});
+			const report = runPhase3B0DryRun({
+				block,
+				tasks,
+				repetitionsPerTask: reps,
+				budgetCaps: {
+					maxMeteredUsd: 5.0,
+					circuitBreakerFraction: 0.8,
+					accountQuotaLimits: {
+						"acct-pilot": {
+							accountKey: "acct-pilot",
+							max5hDeltaPp: 20,
+							maxWeeklyDeltaPp: 15,
+							reserve5hPct: 20,
+							reserveWeeklyPct: 25,
+						},
+					},
+				},
+				accounts: {
+					"acct-pilot": {
+						accountKey: "acct-pilot",
+						remaining5hPct: 90,
+						remainingWeeklyPct: 85,
+						capturedAt: new Date().toISOString(),
+						stale: false,
+					},
+				},
+			});
+			console.log(JSON.stringify(report, null, 2));
+			break;
+		}
+
 		case "lab": {
 			const lab = await import("./lab.js");
 			const action = args[1] ?? "status";
