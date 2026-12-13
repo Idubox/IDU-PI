@@ -21,6 +21,8 @@ param(
     [string]$ExpectedModel = "gpt-6.3-astra",
     [string]$ExpectedEffort = "medium",
     [string]$ExpectedServiceTier = "fast",
+    [ValidateSet("isolated_codex_home", "stock_with_residuals")]
+    [string]$CodexCapsuleProfile = "isolated_codex_home",
     [switch]$ConfirmExternalCheck,
     [string]$ConfirmedBillingAtUtc = "",
     [string]$ConfirmedAccount = "",
@@ -188,15 +190,16 @@ try {
         [void]$failures.Add("Failed to invoke codex --version: $($_.Exception.Message)")
     }
 
-    # 3. Verify offline safe sandbox & approval flag compatibility on BOTH exec and exec resume
+    # 3. Verify offline subcommand -c sandbox/approval compatibility on BOTH exec and exec resume
     $safeExecOk = $false
     $safeResumeOk = $false
-    & codex --sandbox workspace-write --ask-for-approval never exec --help > $null 2>&1
-    if ($LASTEXITCODE -eq 0) { $safeExecOk = $true } else { [void]$failures.Add("codex --sandbox workspace-write --ask-for-approval never exec --help failed (exit $LASTEXITCODE).") }
-    & codex --sandbox workspace-write --ask-for-approval never exec resume --help > $null 2>&1
-    if ($LASTEXITCODE -eq 0) { $safeResumeOk = $true } else { [void]$failures.Add("codex --sandbox workspace-write --ask-for-approval never exec resume --help failed (exit $LASTEXITCODE).") }
+    & codex exec -c 'sandbox_mode="workspace-write"' -c 'approval_policy="never"' -c 'windows.sandbox="unelevated"' --help > $null 2>&1
+    if ($LASTEXITCODE -eq 0) { $safeExecOk = $true } else { [void]$failures.Add("codex exec -c sandbox_mode/approval_policy/windows.sandbox --help failed (exit $LASTEXITCODE).") }
+    & codex exec resume -c 'sandbox_mode="workspace-write"' -c 'approval_policy="never"' -c 'windows.sandbox="unelevated"' --help > $null 2>&1
+    if ($LASTEXITCODE -eq 0) { $safeResumeOk = $true } else { [void]$failures.Add("codex exec resume -c sandbox_mode/approval_policy/windows.sandbox --help failed (exit $LASTEXITCODE).") }
     Write-Output "SAFE_SANDBOX_EXEC_OK=$safeExecOk"
     Write-Output "SAFE_SANDBOX_RESUME_OK=$safeResumeOk"
+    Write-Output "CODEX_CAPSULE_PROFILE=$CodexCapsuleProfile"
 
     # 4. Build TypeScript worktree
     $buildPassed = $false
@@ -292,6 +295,138 @@ console.log(JSON.stringify(out));
         }
     }
 
+    # 5b. Offline effective sandbox + prompt-input + doctor + scoped auth verification (NEVER rely solely on --help!)
+    $offlineCapsuleCheck = $null
+    if ($failures.Count -eq 0) {
+        $verifyScript = @'
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { cleanupWorkerCapsule, prepareWorkerCapsule } from "./dist/src/worker-capsule.js";
+
+const profile = process.env.P02_PROFILE || "isolated_codex_home";
+const tempRepoRoot = mkdtempSync(join(tmpdir(), "p0212-preflight-repo-"));
+const fakeRepo = join(tempRepoRoot, "repo");
+mkdirSync(fakeRepo, { recursive: true });
+execFileSync("git", ["init", "-q"], { cwd: fakeRepo });
+writeFileSync(join(fakeRepo, "probe.js"), "export const ok = true;\n", "utf8");
+
+let cap = null;
+try {
+  cap = prepareWorkerCapsule({
+    harness: "codex",
+    runId: `preflight-verify-${Date.now()}`,
+    allowedMcps: [],
+    allowEngramWrite: false,
+    codexCapsuleProfile: profile,
+    codexCapsuleSessionKey: `preflight-${Date.now()}`,
+    codexModelConfig: { model: "gpt-6.3-astra", effort: "medium", serviceTier: "fast" },
+    requireCodexHomeOutsideTemp: profile === "isolated_codex_home",
+    requireCodexAuthLink: profile === "isolated_codex_home",
+    preserveForResume: false,
+  });
+
+  const env = { ...process.env, ...cap.envOverrides };
+  const promptArgs =
+    profile === "isolated_codex_home"
+      ? ["debug", "prompt-input", "hello"]
+      : ["debug", "prompt-input", "-c", 'sandbox_mode="workspace-write"', "-c", 'approval_policy="never"', "-c", 'windows.sandbox="unelevated"', "hello"];
+  const piRes = spawnSync("cmd.exe", ["/c", "codex", ...promptArgs], {
+    cwd: fakeRepo,
+    encoding: "utf8",
+    env,
+    timeout: 20000,
+  });
+  let workspaceWriteResolved = false;
+  let approvalNeverResolved = false;
+  let hasAgentsMd = false;
+  let hasCodexApps = false;
+  let promptChars = 0;
+  if (piRes.status === 0 && piRes.stdout.trim()) {
+    const blob = piRes.stdout;
+    promptChars = blob.length;
+    workspaceWriteResolved = blob.includes("`sandbox_mode` is `workspace-write`");
+    approvalNeverResolved = blob.includes("Approval policy is currently never.");
+    hasAgentsMd = blob.includes("# AGENTS.md instructions") || blob.includes("idu-pi:fleet");
+    hasCodexApps = blob.includes("codex_apps");
+  }
+
+  const docRes = spawnSync("cmd.exe", ["/c", "codex", "doctor", "--json"], {
+    cwd: fakeRepo,
+    encoding: "utf8",
+    env,
+    timeout: 20000,
+  });
+  let sandboxBackendActive = false;
+  let doctorMcpCount = null;
+  let doctorWsOk = false;
+  if (docRes.status === 0 && docRes.stdout.trim()) {
+    const doc = JSON.parse(docRes.stdout);
+    const sb = doc.checks?.["sandbox.helpers"]?.details;
+    sandboxBackendActive = Boolean(sb && sb["sandbox backend"] && sb["sandbox backend"] !== "disabled");
+    doctorMcpCount = doc.checks?.["config.load"]?.details?.["mcp servers"] ?? null;
+    doctorWsOk = doc.checks?.["network.websocket_reachability"]?.status === "ok";
+  }
+
+  const loginRes = spawnSync("cmd.exe", ["/c", "codex", "login", "status"], {
+    cwd: fakeRepo,
+    encoding: "utf8",
+    env,
+    timeout: 15000,
+  });
+  const loginOk = loginRes.status === 0 && (loginRes.stdout + loginRes.stderr).includes("Logged in using ChatGPT");
+
+  console.log(JSON.stringify({
+    profile,
+    capsuleIsolation: cap.manifest.isolation,
+    authLinkMode: cap.codexAuthLinkMode ?? null,
+    workspaceWriteResolved,
+    approvalNeverResolved,
+    sandboxBackendActive,
+    doctorMcpCount,
+    doctorWsOk,
+    loginOk,
+    hasAgentsMd,
+    hasCodexApps,
+    promptChars,
+    residuals: cap.manifest.residuals,
+  }));
+} finally {
+  if (cap?.capsuleDir) cleanupWorkerCapsule(cap.capsuleDir);
+  rmSync(tempRepoRoot, { recursive: true, force: true });
+}
+'@
+        $env:P02_PROFILE = $CodexCapsuleProfile
+        Push-Location $repoRoot
+        try {
+            $verifyRaw = $verifyScript | & node --input-type=module
+            if ($LASTEXITCODE -ne 0) {
+                [void]$failures.Add("Offline effective sandbox/doctor probe failed (exit $LASTEXITCODE).")
+            } else {
+                $offlineCapsuleCheck = $verifyRaw | ConvertFrom-Json
+                Write-JsonNoBom -Path (Join-Path $artifactsDir "preflight-offline-capsule-check.json") -Object $offlineCapsuleCheck
+                Write-Output "OFFLINE_WORKSPACE_WRITE_RESOLVED=$($offlineCapsuleCheck.workspaceWriteResolved)"
+                Write-Output "OFFLINE_APPROVAL_NEVER_RESOLVED=$($offlineCapsuleCheck.approvalNeverResolved)"
+                Write-Output "OFFLINE_SANDBOX_BACKEND_ACTIVE=$($offlineCapsuleCheck.sandboxBackendActive)"
+                Write-Output "OFFLINE_LOGIN_OK=$($offlineCapsuleCheck.loginOk)"
+                Write-Output "OFFLINE_DOCTOR_WS_OK=$($offlineCapsuleCheck.doctorWsOk)"
+                Write-Output "OFFLINE_PROMPT_CHARS=$($offlineCapsuleCheck.promptChars)"
+                if (-not $offlineCapsuleCheck.workspaceWriteResolved) { [void]$failures.Add("Offline debug prompt-input did NOT resolve sandbox_mode=workspace-write.") }
+                if (-not $offlineCapsuleCheck.approvalNeverResolved) { [void]$failures.Add("Offline debug prompt-input did NOT resolve approval_policy=never.") }
+                if (-not $offlineCapsuleCheck.sandboxBackendActive) { [void]$failures.Add("Offline codex doctor reported sandbox backend disabled.") }
+                if (-not $offlineCapsuleCheck.loginOk) { [void]$failures.Add("Offline codex login status failed inside capsule.") }
+                if ($CodexCapsuleProfile -eq "isolated_codex_home") {
+                    if ($offlineCapsuleCheck.hasAgentsMd) { [void]$failures.Add("isolated_codex_home unexpectedly loaded AGENTS.md.") }
+                    if ($offlineCapsuleCheck.hasCodexApps) { [void]$failures.Add("isolated_codex_home unexpectedly loaded codex_apps.") }
+                }
+            }
+        } finally {
+            Pop-Location
+            Remove-Item Env:P02_PROFILE -ErrorAction SilentlyContinue
+        }
+    }
+
     # 6. Capture broad global config hashes & pre-existing processes
     $globalHashes = Get-GlobalConfigInventory
     $procBaseline = Get-ProcessBaselineSnapshot
@@ -319,6 +454,9 @@ console.log(JSON.stringify(out));
         expectedEffort                       = $ExpectedEffort
         expectedServiceTier                  = $ExpectedServiceTier
         safeSandboxVerifiedOnExecAndResume   = [bool]($safeExecOk -and $safeResumeOk)
+        effectiveSandboxVerifiedOffline      = if ($null -ne $offlineCapsuleCheck) { [bool]($offlineCapsuleCheck.workspaceWriteResolved -and $offlineCapsuleCheck.approvalNeverResolved -and $offlineCapsuleCheck.sandboxBackendActive) } else { $false }
+        codexCapsuleProfile                  = $CodexCapsuleProfile
+        codexAuthWiringMode                  = if ($null -ne $offlineCapsuleCheck) { $offlineCapsuleCheck.authLinkMode } else { $null }
         ignoreRulesDisabled                  = $true
         configIsolationExpected              = "stock_with_residuals"
         buildPassed                          = $buildPassed

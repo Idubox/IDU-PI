@@ -758,16 +758,39 @@ test("P02.1.2 Quota regression with exact sanitized P02.1 records: distinguishes
 	assert.equal(wrongPlan.window5hPp, null);
 });
 
-test("P02.1.2 Isolated CODEX_HOME capsule hardlinks auth without copying, enforces workspace-write+never+windows.sandbox, disables codex_apps/plugins, preserves resume capsule, and stays non-certified", () => {
+test("P02.1.2 Isolated CODEX_HOME capsule uses write-isolated refresh-stripped auth, mirrors only restrictive rules, enforces workspace-write+never+windows.sandbox, disables codex_apps/plugins, preserves resume capsule, and stays non-certified", () => {
 	// Place isolated test root under ~/.idu/runtime/ to test outside-%TEMP% enforcement cleanly!
 	const probeRoot = join(homedir(), ".idu", "runtime", `_p0212-test-${Date.now()}-${process.pid}`);
 	const fakeHome = join(probeRoot, "home");
 	const fakeIduHome = join(probeRoot, "idu");
-	mkdirSync(join(fakeHome, ".codex"), { recursive: true });
+	mkdirSync(join(fakeHome, ".codex", "rules"), { recursive: true });
 	mkdirSync(fakeIduHome, { recursive: true });
-	const authContent = JSON.stringify({ auth_mode: "chatgpt", tokens: { access_token: "synthetic-not-a-secret" } });
+	const makeFakeJwt = (expSec: number) => {
+		const h = Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url");
+		const p = Buffer.from(JSON.stringify({ exp: expSec })).toString("base64url");
+		return `${h}.${p}.sig`;
+	};
+	const validExpSec = Math.floor(Date.now() / 1000) + 7200; // +2h remaining
+	const authContent = JSON.stringify({
+		auth_mode: "chatgpt",
+		OPENAI_API_KEY: "sk-must-never-leak",
+		tokens: {
+			id_token: "id-tok",
+			access_token: makeFakeJwt(validExpSec),
+			refresh_token: "rt-must-never-enter-capsule",
+			account_id: "acct-test",
+		},
+	});
 	const srcAuth = join(fakeHome, ".codex", "auth.json");
 	writeFileSync(srcAuth, authContent, "utf8");
+	writeFileSync(
+		join(fakeHome, ".codex", "rules", "default.rules"),
+		[
+			'prefix_rule(pattern=["git", "status"], decision="allow")',
+			'prefix_rule(pattern=["rm", "-rf", "/"], decision="forbidden")',
+		].join("\n") + "\n",
+		"utf8",
+	);
 	writeFileSync(
 		join(fakeHome, ".codex", "config.toml"),
 		'model = "gpt-6.3-astra"\n[windows]\nsandbox = "unelevated"\n[mcp_servers.engram]\ncommand = "engram"\nargs = ["mcp"]\n',
@@ -794,7 +817,31 @@ test("P02.1.2 Isolated CODEX_HOME capsule hardlinks auth without copying, enforc
 			rmSync(underTempIdu, { recursive: true, force: true });
 		}
 
-		// 2. Prepares isolated CODEX_HOME outside %TEMP% with hardlinked auth + optional read-only Engram compatibility!
+		// 1b. Fails closed when access_token expires in <30 min (prevents refresh inside isolated capsule)!
+		const expiringHome = join(probeRoot, "expiring-home");
+		mkdirSync(join(expiringHome, ".codex"), { recursive: true });
+		writeFileSync(
+			join(expiringHome, ".codex", "auth.json"),
+			JSON.stringify({
+				auth_mode: "chatgpt",
+				tokens: { access_token: makeFakeJwt(Math.floor(Date.now() / 1000) + 300), refresh_token: "rt" },
+			}),
+			"utf8",
+		);
+		const expRejected = prepareWorkerCapsule({
+			harness: "codex",
+			runId: "r-exp",
+			codexCapsuleProfile: "isolated_codex_home",
+			codexCapsuleSessionKey: "sess-exp",
+			homeDir: expiringHome,
+			iduHome: fakeIduHome,
+			requireCodexHomeOutsideTemp: true,
+			requireCodexAuthLink: true,
+		});
+		assert.equal(expRejected.manifest.isolation, "unsupported");
+		assert.ok(expRejected.manifest.residuals.some((r) => r.includes("<30m")));
+
+		// 2. Prepares isolated CODEX_HOME outside %TEMP% with write-isolated refresh-stripped auth + optional read-only Engram compatibility!
 		const cap = prepareWorkerCapsule({
 			harness: "codex",
 			runId: "r-iso-1",
@@ -813,15 +860,25 @@ test("P02.1.2 Isolated CODEX_HOME capsule hardlinks auth without copying, enforc
 		});
 		assert.equal(cap.codexCapsuleProfile, "isolated_codex_home");
 		assert.equal(cap.preserveCapsuleForResume, true);
-		assert.equal(cap.codexAuthLinkMode, "ntfs_or_posix_hardlink");
+		assert.equal(cap.codexAuthLinkMode, "scoped_readonly_no_refresh_token");
 		assert.equal(cap.manifest.isolation, "stock_with_residuals", "MUST NOT declare certified before live exposure verification");
 		assert.deepEqual(cap.manifest.deniedMcps, ["idu-pi"]);
 		assert.deepEqual(cap.manifest.resolvedMcps, ["engram"]);
 		assert.ok(cap.capsuleDir && cap.envOverrides.CODEX_HOME === cap.capsuleDir);
 
-		// Verify NTFS/POSIX hardlink shares inode with source auth.json (zero byte duplication!)
+		// Verify WRITE ISOLATION (separate inode!), stripped refresh_token, null OPENAI_API_KEY, and restrictive rules only!
 		const dstAuth = join(cap.capsuleDir!, "auth.json");
-		assert.equal(statSync(srcAuth).ino, statSync(dstAuth).ino);
+		assert.notEqual(statSync(srcAuth).ino, statSync(dstAuth).ino, "MUST NOT share physical inode with ~/.codex/auth.json");
+		const scopedParsed = JSON.parse(readFileSync(dstAuth, "utf8"));
+		assert.equal(scopedParsed.OPENAI_API_KEY, null);
+		assert.equal(scopedParsed.tokens.refresh_token, "");
+		assert.equal(scopedParsed.tokens.access_token.length > 10, true);
+
+		const mirroredRulesPath = join(cap.capsuleDir!, "rules", "mandatory-restrictive.rules");
+		assert.equal(existsSync(mirroredRulesPath), true);
+		const mirroredRules = readFileSync(mirroredRulesPath, "utf8");
+		assert.ok(mirroredRules.includes('decision="forbidden"'));
+		assert.equal(mirroredRules.includes('decision="allow"'), false, "Permissive user allow shortcuts must NOT be copied");
 
 		// Verify generated config.toml disables codex_apps/plugins/agents, keeps workspace-write+never+windows.sandbox, and forces Engram read-only!
 		const cfgToml = readFileSync(join(cap.capsuleDir!, "config.toml"), "utf8");
@@ -862,7 +919,7 @@ test("P02.1.2 Isolated CODEX_HOME capsule hardlinks auth without copying, enforc
 		assert.ok(transformed.includes('sandbox_mode="workspace-write"'));
 		assert.ok(transformed.includes('approval_policy="never"'));
 
-		// Cleanup removes capsuleDir WITHOUT affecting original ~/.codex/auth.json!
+		// Cleanup zero-wipes scoped auth.json and removes capsuleDir WITHOUT affecting original ~/.codex/auth.json!
 		assert.equal(cleanupWorkerCapsule(cap.capsuleDir, fakeIduHome), true);
 		assert.equal(existsSync(cap.capsuleDir!), false);
 		assert.equal(existsSync(srcAuth), true);

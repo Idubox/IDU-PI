@@ -173,8 +173,10 @@ try {
     $orphanCapsules = New-Object System.Collections.ArrayList
     foreach ($base in @((Join-Path $env:USERPROFILE ".idu\runtime\capsules"), $env:TEMP)) {
         if (Test-Path $base) {
-            $found = Get-ChildItem -Path $base -Directory -Filter "p01-poda-sess-*" -ErrorAction SilentlyContinue
-            foreach ($d in $found) { if ($d.FullName -ne $resolvedRunDir) { [void]$orphanCapsules.Add($d.FullName) } }
+            foreach ($pattern in @("p01-poda-sess-*", "codex-home-poda-sess-*", "codex-home-preflight-*")) {
+                $found = Get-ChildItem -Path $base -Directory -Filter $pattern -ErrorAction SilentlyContinue
+                foreach ($d in $found) { if ($d.FullName -ne $resolvedRunDir) { [void]$orphanCapsules.Add($d.FullName) } }
+            }
         }
     }
 

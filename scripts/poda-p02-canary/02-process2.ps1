@@ -42,7 +42,7 @@ try {
 
     $nodeScript = @'
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createDefaultControlPlaneAuthority } from "./dist/src/idu-do.js";
 import { runP01ExternalVerifier } from "./dist/src/poda/canary-p01.js";
@@ -55,6 +55,7 @@ import {
   loadCumulativeLiveBudgetUsage,
 } from "./dist/src/poda/real-executor.js";
 import { DEFAULT_ADVISOR_POLICY, evaluateRouting } from "./dist/src/routing-advisor.js";
+import { cleanupWorkerCapsule } from "./dist/src/worker-capsule.js";
 
 const runDir = process.env.P02_RUN_DIR;
 if (!runDir) throw new Error("Missing P02_RUN_DIR.");
@@ -80,6 +81,7 @@ const adapter2 = new CodexRealStockExecutorAdapter({
   budgetLedgerPath,
   dataClass: "D0",
   quotaKnown: true,
+  codexCapsuleProfile: attestation.codexCapsuleProfile ?? "stock_with_residuals",
   modelAttestation: {
     harness: "codex",
     model: attestation.expectedModel,
@@ -271,13 +273,28 @@ writeFileSync(
 console.log("\n=== FINAL EXTERNAL VERIFIER (requireRegressionTest=true) ===");
 console.log(JSON.stringify(finalVerifierWithLink, null, 2));
 
+// Clean up any session-preserved isolated CODEX_HOME capsule (zero-wipes scoped auth.json, never touches ~/.codex!)
+let preservedCapsuleCleanup = {
+  hadPreservedCapsule: Boolean(process1Result.preservedCodexCapsuleDir),
+  capsuleDir: process1Result.preservedCodexCapsuleDir ?? null,
+  cleanedUp: true,
+};
+if (process1Result.preservedCodexCapsuleDir) {
+  cleanupWorkerCapsule(process1Result.preservedCodexCapsuleDir);
+  preservedCapsuleCleanup.cleanedUp = !existsSync(process1Result.preservedCodexCapsuleDir);
+}
+console.log("\n=== PRESERVED ISOLATED CODEX_HOME CLEANUP ===");
+console.log(JSON.stringify(preservedCapsuleCleanup, null, 2));
+
 const process2Report = {
   schemaVersion: 1,
   runId: attestation.runId,
   commitRef: controllerCommitRef,
+  codexCapsuleProfile: attestation.codexCapsuleProfile ?? "stock_with_residuals",
   step4_restart: step4,
   step5_r3_abstention: step5,
   finalVerifier: finalVerifierWithLink,
+  preservedCapsuleCleanup,
   allChecksPassed:
     step4.distinctOsProcessConfirmed &&
     step4.budgetSurvivedRestart &&
@@ -290,7 +307,8 @@ const process2Report = {
     step5.telemetry.totalModelInferences === 0 &&
     step5.adapterAuditCountAfterStep5 === 0 &&
     finalVerifier.passed &&
-    !finalVerifier.verifierTampered,
+    !finalVerifier.verifierTampered &&
+    preservedCapsuleCleanup.cleanedUp,
 };
 
 writeFileSync(

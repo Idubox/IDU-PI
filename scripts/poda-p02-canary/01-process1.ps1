@@ -153,6 +153,7 @@ const adapter = new CodexRealStockExecutorAdapter({
   dataClass: "D0",
   quotaKnown: true,
   quotaReader: auditedQuotaReader,
+  codexCapsuleProfile: attestation.codexCapsuleProfile ?? "stock_with_residuals",
   abortSignal: ac.signal,
   modelAttestation: {
     harness: "codex",
@@ -276,6 +277,8 @@ const report = {
   schemaVersion: 1,
   runId: attestation.runId,
   commitRef: controllerCommitRef,
+  codexCapsuleProfile: attestation.codexCapsuleProfile ?? "stock_with_residuals",
+  preservedCodexCapsuleDir: null,
   process1Pid: process.pid,
   baselineDefect,
   quotaTimeline,
@@ -289,6 +292,10 @@ const report = {
 };
 
 const saveReport = () => {
+  const activeSid = ctrl.getOperationalState().activeSessionId;
+  if (activeSid) {
+    report.preservedCodexCapsuleDir = adapter.getPreservedCapsuleDir(activeSid);
+  }
   report.cumulativeBudgetAfterProcess1 = adapter.getCumulativeUsage();
   writeFileSync(join(artifactsDir, "process1-result.json"), JSON.stringify(report, null, 2) + "\n", "utf8");
 };

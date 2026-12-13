@@ -60,7 +60,7 @@ export const P02_1_2_ISOLATED_CODEX_PROFILE_SPEC = {
 	comparisonBaselineProfileId: "stock_with_residuals" as const,
 	declaredIsolationBeforeLiveVerification: "stock_with_residuals" as const,
 	mustResideOutsideSystemTemp: true as const,
-	authWiringMode: "ntfs_or_posix_hardlink_no_credential_copy" as const,
+	authWiringMode: "scoped_readonly_no_refresh_token_zero_wipe_cleanup" as const,
 	sandboxMode: "workspace-write" as const,
 	approvalPolicy: "never" as const,
 	forbidsDangerouslyBypass: true as const,

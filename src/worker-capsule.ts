@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { getIduHome } from "./config-defaults.js";
@@ -61,8 +61,8 @@ export interface PreparedWorkerCapsule {
 	codexCapsuleProfile?: CodexCapsuleProfile;
 	/** When true, caller MUST NOT delete `capsuleDir` at turn end so session resume remains functional. */
 	preserveCapsuleForResume?: boolean;
-	/** How auth was wired into `isolated_codex_home` (`"ntfs_or_posix_hardlink"` | `"absent"` | `"not_applicable"`). */
-	codexAuthLinkMode?: "ntfs_or_posix_hardlink" | "absent" | "not_applicable";
+	/** How auth was wired into `isolated_codex_home` (`"scoped_readonly_no_refresh_token"` | `"absent"` | `"not_applicable"`). */
+	codexAuthLinkMode?: "scoped_readonly_no_refresh_token" | "absent" | "not_applicable";
 	/** Harness environment overrides required to enforce the capsule. */
 	envOverrides: Record<string, string>;
 	/** Verifiable capsule metadata persisted on the run record. */
@@ -296,6 +296,71 @@ function renderCodexMcpServerTomlBlock(name: string, entry: CodexMcpEntry, allow
 	return lines.join("\n");
 }
 
+function parseJwtExpMs(jwt: unknown): number | null {
+	if (typeof jwt !== "string") return null;
+	const parts = jwt.split(".");
+	if (parts.length !== 3) return null;
+	try {
+		const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as Record<string, unknown>;
+		return typeof payload.exp === "number" && Number.isFinite(payload.exp) ? payload.exp * 1000 : null;
+	} catch {
+		return null;
+	}
+}
+
+function mirrorMandatoryRestrictiveCodexRules(homeDir: string, capsuleDir: string): number {
+	const srcRulesDir = join(homeDir, ".codex", "rules");
+	if (!existsSync(srcRulesDir)) return 0;
+	const restrictiveLines: string[] = [];
+	try {
+		for (const name of readdirSync(srcRulesDir)) {
+			if (!name.endsWith(".rules")) continue;
+			const content = readFileSync(join(srcRulesDir, name), "utf8");
+			for (const line of content.split(/\r?\n/)) {
+				const m = /decision\s*=\s*"([^"]+)"/.exec(line);
+				if (m && m[1].toLowerCase() !== "allow") {
+					restrictiveLines.push(line);
+				}
+			}
+		}
+	} catch {
+		return 0;
+	}
+	if (restrictiveLines.length === 0) return 0;
+	const dstRulesDir = join(capsuleDir, "rules");
+	mkdirSync(dstRulesDir, { recursive: true });
+	const dstPath = join(dstRulesDir, "mandatory-restrictive.rules");
+	writeFileSync(dstPath, `${restrictiveLines.join("\n")}\n`, "utf8");
+	try {
+		chmodSync(dstPath, 0o444);
+	} catch {
+		// best effort on restricted FS
+	}
+	return restrictiveLines.length;
+}
+
+function secureWipeFileIfExists(filePath: string): void {
+	if (!existsSync(filePath)) return;
+	try {
+		chmodSync(filePath, 0o600);
+	} catch {
+		// best effort
+	}
+	try {
+		const len = statSync(filePath).size;
+		if (len > 0) {
+			writeFileSync(filePath, Buffer.alloc(len, 0));
+		}
+	} catch {
+		// best effort
+	}
+	try {
+		unlinkSync(filePath);
+	} catch {
+		// best effort
+	}
+}
+
 function createCapsuleDir(iduHome: string, runId: string): string {
 	const root = resolve(iduHome, "runtime", "capsules");
 	const dir = resolve(root, sanitizeRunId(runId));
@@ -407,23 +472,81 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 					);
 				}
 
-				// Wire auth.json via OS hardlink (zero credential byte duplication, zero mutation of ~/.codex/auth.json!).
+				// Wire auth.json using a write-isolated, refresh-token-stripped, read-only (0o400)
+				// scoped credential file (NEVER hardlinked to `~/.codex/auth.json`!).
+				// Security guarantees:
+				//   1. Separate inode -> zero risk of mutating `~/.codex/auth.json` in place.
+				//   2. `refresh_token` is stripped (`""`) -> capsule CANNOT rotate or invalidate the
+				//      operator's global refresh token on the auth server.
+				//   3. `OPENAI_API_KEY` is forced to `null` -> prevents metered API fallback.
+				//   4. Fail-closed if JWT `access_token` expires in <30 min (operator refreshes via global `codex login`).
+				//   5. Zero-overwritten and unlinked on `cleanupWorkerCapsule`.
 				const sourceAuthPath = join(homeDir, ".codex", "auth.json");
 				const targetAuthPath = join(capsuleDir, "auth.json");
-				let codexAuthLinkMode: "ntfs_or_posix_hardlink" | "absent" = "absent";
+				let codexAuthLinkMode: "scoped_readonly_no_refresh_token" | "absent" = "absent";
 				if (existsSync(sourceAuthPath)) {
 					try {
-						if (existsSync(targetAuthPath)) {
-							const srcStat = statSync(sourceAuthPath);
-							const dstStat = statSync(targetAuthPath);
-							if (srcStat.ino !== dstStat.ino || srcStat.dev !== dstStat.dev) {
-								unlinkSync(targetAuthPath);
-								linkSync(sourceAuthPath, targetAuthPath);
+						const srcAuth = JSON.parse(readFileSync(sourceAuthPath, "utf8")) as Record<string, unknown>;
+						const tokens = asRecord(srcAuth.tokens);
+						const accessToken = typeof tokens?.access_token === "string" ? tokens.access_token : null;
+						const expMs = parseJwtExpMs(accessToken);
+						const minRemainingMs = 30 * 60 * 1000;
+						if (expMs !== null && expMs - Date.now() < minRemainingMs) {
+							const remMin = Math.round((expMs - Date.now()) / 60000);
+							if (options.requireCodexAuthLink) {
+								cleanupWorkerCapsule(capsuleDir, iduHome);
+								return {
+									codexCapsuleProfile: codexProfile,
+									codexAuthLinkMode: "absent",
+									envOverrides: baseEnv,
+									manifest: {
+										mode,
+										harness,
+										requestedMcps: requested,
+										deniedMcps: denied,
+										resolvedMcps,
+										missingMcps,
+										isolation: "unsupported",
+										residuals: [
+											`Codex access_token expires in ${remMin}m (<30m threshold); refresh via global codex login rather than inside isolated capsule.`,
+										],
+										configHash: computeConfigHash({ harness, mode, codexProfile, rejected: "access_token_expiring" }),
+									},
+								};
 							}
+							residuals.push(`Codex access_token expires in ${remMin}m (<30m threshold).`);
 						} else {
-							linkSync(sourceAuthPath, targetAuthPath);
+							const scopedAuth = {
+								auth_mode: srcAuth.auth_mode ?? "chatgpt",
+								OPENAI_API_KEY: null,
+								tokens: tokens
+									? {
+											id_token: tokens.id_token ?? null,
+											access_token: accessToken,
+											refresh_token: "",
+											account_id: tokens.account_id ?? null,
+										}
+									: null,
+								last_refresh: srcAuth.last_refresh ?? new Date().toISOString(),
+							};
+							if (existsSync(targetAuthPath)) {
+								try {
+									chmodSync(targetAuthPath, 0o600);
+								} catch {
+									// best effort
+								}
+							}
+							writeFileSync(targetAuthPath, JSON.stringify(scopedAuth, null, 2), {
+								encoding: "utf8",
+								mode: 0o600,
+							});
+							try {
+								chmodSync(targetAuthPath, 0o400);
+							} catch {
+								// best effort on restricted FS
+							}
+							codexAuthLinkMode = "scoped_readonly_no_refresh_token";
 						}
-						codexAuthLinkMode = "ntfs_or_posix_hardlink";
 					} catch (err) {
 						if (options.requireCodexAuthLink) {
 							cleanupWorkerCapsule(capsuleDir, iduHome);
@@ -440,15 +563,13 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 									missingMcps,
 									isolation: "unsupported",
 									residuals: [
-										`Failed to hardlink ~/.codex/auth.json without copying credentials: ${(err as Error).message}`,
+										`Failed to prepare write-isolated refresh-stripped auth.json: ${(err as Error).message}`,
 									],
-									configHash: computeConfigHash({ harness, mode, codexProfile, rejected: "auth_hardlink_failed" }),
+									configHash: computeConfigHash({ harness, mode, codexProfile, rejected: "auth_scope_failed" }),
 								},
 							};
 						}
-						residuals.push(
-							`Could not hardlink ~/.codex/auth.json (${(err as Error).message}); refused to copy credentials.`,
-						);
+						residuals.push(`Could not prepare scoped auth.json (${(err as Error).message}).`);
 					}
 				} else if (options.requireCodexAuthLink) {
 					cleanupWorkerCapsule(capsuleDir, iduHome);
@@ -464,10 +585,19 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 							resolvedMcps,
 							missingMcps,
 							isolation: "unsupported",
-							residuals: ["Missing ~/.codex/auth.json required for isolated CODEX_HOME hardlink."],
+							residuals: ["Missing ~/.codex/auth.json required for isolated CODEX_HOME scoped auth."],
 							configHash: computeConfigHash({ harness, mode, codexProfile, rejected: "auth_missing" }),
 						},
 					};
+				}
+
+				// Mirror ONLY mandatory restrictive (non-"allow") user rules into the isolated capsule,
+				// never copying permissive "allow" shortcuts; project `.rules` stay active via `--ignore-rules` off.
+				const restrictiveRulesMirrored = mirrorMandatoryRestrictiveCodexRules(homeDir, capsuleDir);
+				if (restrictiveRulesMirrored > 0) {
+					residuals.push(
+						`Mirrored ${restrictiveRulesMirrored} mandatory restrictive (non-allow) execpolicy rule(s) into isolated CODEX_HOME/rules/mandatory-restrictive.rules.`,
+					);
 				}
 
 				const winSandbox =
@@ -914,6 +1044,8 @@ export function cleanupWorkerCapsule(capsuleDir?: string, iduHome?: string): boo
 	}
 	if (!existsSync(target)) return false;
 	try {
+		// Secure zero-overwrite wipe of any scoped ephemeral auth.json before directory removal!
+		secureWipeFileIfExists(join(target, "auth.json"));
 		rmSync(target, { recursive: true, force: true });
 		return true;
 	} catch {
