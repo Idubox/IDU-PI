@@ -227,7 +227,7 @@ try {
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { prepareWorkerCapsule, cleanupWorkerCapsule } from "$workerCapUrl";
 import { buildFrozenP032Workspace, buildSanitizedHomeDir } from "$corpusUrl";
 
@@ -264,12 +264,34 @@ async function probeArm(label, allowedMcps, includeArmAHabitual) {
     child.stderr.on("data", onD);
     child.on("exit", (c) => { if (!url) { clearTimeout(t); reject(new Error("opencode serve exited " + c + ": " + buf)); } });
   });
-  const auth = Buffer.from("opencode:p032-preflight-pass").toString("base64");
-  const res = await fetch(url + "/mcp", { headers: { Authorization: "Basic " + auth } });
-  const mcpStatus = await res.json();
-  try { spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" }); } catch {}
-  cleanupWorkerCapsule(cap.capsuleDir, join(tmp, "idu"));
-  return { mcpStatus, envIsolatedHome: cap.envOverrides.XDG_DATA_HOME === join(sanHome, ".local", "share") };
+  try {
+    const auth = "Basic " + Buffer.from("opencode:p032-preflight-pass").toString("base64");
+    let apiMcp = [];
+    for (let i = 0; i < 8; i++) {
+      await new Promise((r) => setTimeout(r, 1000));
+      const r = await fetch(url + "/api/mcp?directory=" + encodeURIComponent(ws), {
+        headers: { Authorization: auth, Accept: "application/json" },
+      });
+      const j = await r.json();
+      apiMcp = Array.isArray(j.data) ? j.data : [];
+      if (allowedMcps.length === 0 && i >= 2) break;
+      if (allowedMcps.length > 0 && apiMcp.length >= allowedMcps.length && apiMcp.every((m) => m.status === "connected")) break;
+    }
+    const cliMcpList = execFileSync("cmd.exe", ["/c", "opencode", "mcp", "list", "--server", url], {
+      cwd: ws,
+      env,
+      encoding: "utf8",
+    }).trim();
+    return {
+      resolvedMcps: cap.manifest.resolvedMcps,
+      apiMcp,
+      cliMcpList,
+      envIsolatedHome: cap.envOverrides.XDG_DATA_HOME === join(sanHome, ".local", "share"),
+    };
+  } finally {
+    try { spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" }); } catch {}
+    if (cap.capsuleDir) cleanupWorkerCapsule(cap.capsuleDir, join(tmp, "idu"));
+  }
 }
 
 try {
@@ -289,24 +311,29 @@ try {
     } else {
         try {
             $exposureProbe = $probeRes.stdout.Trim() | ConvertFrom-Json
-            $bKeys = @($exposureProbe.armB.mcpStatus.PSObject.Properties | ForEach-Object { $_.Name })
-            $cKeys = @($exposureProbe.armC.mcpStatus.PSObject.Properties | ForEach-Object { $_.Name })
-            $aKeys = @($exposureProbe.armA.mcpStatus.PSObject.Properties | ForEach-Object { $_.Name })
-            if ($bKeys.Count -ne 0) {
-                [void]$failures.Add("Arm B S0 exposed unexpected MCPs: $($bKeys -join ',')")
+            $bKeys = @($exposureProbe.armB.apiMcp | Where-Object { $null -ne $_ } | ForEach-Object { $_.name })
+            $cMap = @{}
+            foreach ($m in @($exposureProbe.armC.apiMcp)) { if ($null -ne $m) { $cMap[$m.name] = $m.status } }
+            $aMap = @{}
+            foreach ($m in @($exposureProbe.armA.apiMcp)) { if ($null -ne $m) { $aMap[$m.name] = $m.status } }
+            if (@($bKeys).Count -ne 0 -or ($exposureProbe.armB.cliMcpList -notmatch "No MCP servers configured")) {
+                [void]$failures.Add("Arm B S0 exposed unexpected MCPs: keys=$($bKeys -join ',') cli=$($exposureProbe.armB.cliMcpList)")
             }
-            if (($cKeys -join ",") -ne "codegraph" -or $exposureProbe.armC.mcpStatus.codegraph.status -ne "connected") {
-                [void]$failures.Add("Arm C/D-L0 S1[codegraph] did not connect exclusively: keys=$($cKeys -join ',')")
+            if (@($cMap.Keys).Count -ne 1 -or $cMap["codegraph"] -ne "connected") {
+                [void]$failures.Add("Arm C/D-L0 S1[codegraph] did not connect exclusively: keys=$($cMap.Keys -join ',')")
             }
             foreach ($reqArmA in @("codegraph", "docs-helper", "memory-view")) {
-                if (-not ($aKeys -contains $reqArmA) -or $exposureProbe.armA.mcpStatus.$reqArmA.status -ne "connected") {
-                    [void]$failures.Add("Arm A sanitized MCP '$reqArmA' not connected via OpenCode CLI.")
+                if (-not $aMap.ContainsKey($reqArmA) -or $aMap[$reqArmA] -ne "connected") {
+                    [void]$failures.Add("Arm A sanitized MCP '$reqArmA' not connected via OpenCode CLI (status=$($aMap[$reqArmA])).")
                 }
+            }
+            if (@($aMap.Keys).Count -ne 3) {
+                [void]$failures.Add("Arm A expected exactly 3 sanitized MCPs, got $(@($aMap.Keys) -join ',')")
             }
             if (-not $exposureProbe.armA.envIsolatedHome) {
                 [void]$failures.Add("Arm A XDG_DATA_HOME not isolated inside sanitized-home.")
             }
-            Write-Output "Exposure verified -> ArmB=$($bKeys.Count) MCPs | ArmC=$($cKeys -join ',') | ArmA=$($aKeys -join ',')"
+            Write-Output "Exposure verified -> ArmB=$(@($bKeys).Count) MCPs | ArmC=$(@($cMap.Keys) -join ',') | ArmA=$(@($aMap.Keys) -join ',')"
         } catch {
             [void]$failures.Add("Failed parsing exposure probe JSON: $($_.Exception.Message)")
         }
