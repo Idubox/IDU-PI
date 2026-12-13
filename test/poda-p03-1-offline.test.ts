@@ -34,6 +34,7 @@ import {
 import {
 	CodexRealStockExecutorAdapter,
 	EXPLICIT_LIVE_AUTH_TOKEN,
+	OpenCodeRealStockExecutorAdapter,
 	computeSessionIncrementalTelemetry,
 	type RealStockExecutorConfig,
 } from "../src/poda/real-executor.js";
@@ -1959,6 +1960,117 @@ test("P03.1 Acceptance Cases A-H: R0, minimal stock edit, CodeGraph exploration,
 		assert.equal(delayed.autonomousLearningApplied, false);
 		assert.equal(delayed.autoEditForbidden, true);
 		assert.equal(ctrlHPrivacy.readPredictionDeviations().records.length, 2);
+	} finally {
+		safeRm(eco.rootDir);
+	}
+});
+
+test("P03.1-Live OpenCodeRealStockExecutorAdapter captures non-secret observedToolNames and maps matching MCPs into verifiedUsedCapabilityIds honestly", async () => {
+	const eco = buildSyntheticEcosystemFixture();
+	try {
+		const plan = await planTaskBackpack({
+			taskId: "oc-tool-capture",
+			projectId: "poda-test",
+			prompt: "Explore callers and dependencies with impact analysis",
+			taskClass: "lookup",
+			effectiveDataClass: "D0",
+			effectiveIntent: "read",
+			targetHarness: "opencode",
+			isWorkerExecution: true,
+			catalog: eco.catalog,
+		});
+		assert.ok(plan.selected.some((s) => s.id === "mcp:codegraph"));
+
+		const mockScript = join(eco.rootDir, "mock-oc-tool.mjs");
+		writeFileSync(
+			mockScript,
+			[
+				'console.log(JSON.stringify({ type: "tool_use", sessionID: "ses_tool_test_1", part: { type: "tool", tool: "codegraph_codegraph_explore", state: { status: "completed" } } }));',
+				'console.log(JSON.stringify({ type: "step_finish", sessionID: "ses_tool_test_1", part: { tokens: { input: 1000, output: 120, cache: { read: 200, write: 0 } } } }));',
+			].join("\n"),
+			"utf8",
+		);
+
+		const adapter = new OpenCodeRealStockExecutorAdapter({
+			cliVersion: "2.5.1",
+			workspacePath: eco.workspaceDir,
+			homeDir: eco.homeDir,
+			iduHome: eco.iduHome,
+			dataClass: "D0",
+			quotaKnown: false,
+			modelAttestation: {
+				harness: "opencode",
+				model: "opencode/deepseek-v4.1-flash-free",
+				provider: "opencode",
+				account: "opencode-zen-free",
+				endpoint: "https://opencode.ai/inference/openai/v1/chat/completions",
+				billingKind: "free",
+				tariffVerifiedAt: "2026-12-13T18:00:00Z",
+				attestationSource: "operator_verified_preflight",
+				preflightEvidenceRef: "offline-test",
+				noFallbackToUnapproved: true,
+				disallowPaidFallback: true,
+				internalDataTiersNotContractualProof: true,
+			},
+			preventiveLimits: {
+				allowLiveExecution: true,
+				liveAuthorizationToken: EXPLICIT_LIVE_AUTH_TOKEN,
+				allowedDataClasses: ["D0"],
+				maxProcessesTotal: 2,
+				maxCumulativeTokensTotal: 80_000,
+				maxCumulativeStreamStepEvents: 12,
+				maxCumulativeWallClockMs: 60_000,
+				reactiveMaxMeteredUsd: 0.05,
+				providerBillingCapGuaranteed: false,
+				requirePureStockS0: false,
+				unknownQuotaException: {
+					enabled: true,
+					scope: "canary_d0_only",
+					maxProcesses: 2,
+					rationale: "offline unit test",
+				},
+			},
+			reactiveLimits: {
+				maxStreamStepEventsPerTurn: 6,
+				maxTotalTokensPerTurn: 40_000,
+				maxWallClockMs: 20_000,
+				maxObservedMeteredUsd: 0.05,
+			},
+			testCommandOverride: { command: process.execPath, args: [mockScript] },
+		});
+
+		const res = await adapter.execute({
+			routeClass: "R1_SINGLE_EXECUTOR",
+			mechanism: "new_stock_session",
+			mediation: "none",
+			sessionId: "poda-oc-tool-sess",
+			nativeSessionId: null,
+			resumed: false,
+			parentSessionId: null,
+			identity: {
+				projectId: "poda-test",
+				workspacePath: eco.workspaceDir,
+				accountKey: "opencode-zen-free",
+				model: "opencode/deepseek-v4.1-flash-free",
+				harness: "opencode",
+				cliVersion: "2.5.1",
+				toolConfigHash: "t0",
+				effectivePolicyHash: "p0",
+				capsuleIsolation: "certified",
+				fingerprintSha256: "fp-oc-tool",
+			},
+			prompt: "Explore callers and dependencies",
+			absenceCatchup: null,
+			allowedMcps: ["codegraph"],
+			plannedBackpack: plan,
+			ecosystemCatalog: eco.catalog,
+			dryRun: false,
+		});
+
+		assert.equal(res.ok, true);
+		assert.equal(res.deliveredBackpack?.deliveredMatchesPlan, true);
+		assert.deepEqual(adapter.auditLog[0]?.observedToolNames, ["codegraph_codegraph_explore"]);
+		assert.deepEqual(res.verifiedUsedCapabilityIds, ["mcp:codegraph"]);
 	} finally {
 		safeRm(eco.rootDir);
 	}

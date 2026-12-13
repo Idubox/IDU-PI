@@ -1495,6 +1495,8 @@ export interface RealExecutorAuditArtifact {
 	rolloutTelemetry?: CodexRolloutTelemetrySummary | null;
 	/** Optional verified delivered backpack report when compiled from PlannedBackpack (P03.1). */
 	deliveredBackpack?: DeliveredBackpackReport | null;
+	/** Non-secret list of unique tool names observed in the provider JSON stream (P03.1-Live). */
+	observedToolNames?: string[];
 	/** True when resumed Codex cumulative telemetry was subtracted against a prior verified session snapshot. */
 	resumedCumulativeDeltaApplied?: boolean;
 	capsuleCleanedUp: boolean;
@@ -1788,6 +1790,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 		let firstStepCacheReuseRatio: number | null = null;
 		const requestedServiceTier = this.config.modelAttestation.serviceTier ?? null;
 		let observedServiceTier: string | null = null;
+		const observedToolNamesSet = new Set<string>();
 		let child: ChildProcess | null = null;
 		let reactiveAbort: ReactiveAbortInfo = {
 			triggered: false,
@@ -1850,6 +1853,32 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				try {
 					const parsed = JSON.parse(trimmed) as Record<string, unknown>;
 					const type = typeof parsed.type === "string" ? parsed.type : "";
+
+					// P03.1-Live: Record non-secret tool names observed in stream events (never tool args/outputs!).
+					const partObj = parsed.part as Record<string, unknown> | undefined;
+					const itemObj = parsed.item as Record<string, unknown> | undefined;
+					if (
+						(type === "tool_use" || partObj?.type === "tool") &&
+						typeof partObj?.tool === "string" &&
+						partObj.tool.trim()
+					) {
+						observedToolNamesSet.add(partObj.tool.trim());
+					} else if (
+						typeof parsed.tool === "string" &&
+						parsed.tool.trim() &&
+						type.includes("tool")
+					) {
+						observedToolNamesSet.add(parsed.tool.trim());
+					} else if (
+						itemObj &&
+						typeof itemObj.type === "string" &&
+						itemObj.type.includes("tool") &&
+						typeof itemObj.tool === "string" &&
+						itemObj.tool.trim()
+					) {
+						const srv = typeof itemObj.server === "string" && itemObj.server.trim() ? `${itemObj.server.trim()}:` : "";
+						observedToolNamesSet.add(`${srv}${itemObj.tool.trim()}`);
+					}
 
 					// P02.1 Correction #6: Record observed service_tier ONLY when explicitly echoed by provider stream!
 					const echoedTier =
@@ -2158,6 +2187,22 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 						: effectiveTurnTokens.inputTokens + (effectiveTurnTokens.cacheReadTokens ?? 0)
 					: null;
 
+			const observedToolNames = [...observedToolNamesSet].sort();
+			// Map observed tool invocations back to planned MCP capability IDs honestly
+			// (NEVER claim an MCP was used unless a matching tool name actually appeared in the stream!).
+			const verifiedUsedCapabilityIds: string[] = [];
+			if (plan.plannedBackpack && plan.ecosystemCatalog && observedToolNames.length > 0) {
+				const byId = new Map(plan.ecosystemCatalog.entries.map((e) => [e.id, e]));
+				for (const sel of plan.plannedBackpack.selected) {
+					const entry = byId.get(sel.id);
+					if (!entry || entry.domain !== "mcp_server") continue;
+					const normName = entry.name.toLowerCase();
+					if (observedToolNames.some((t) => t.toLowerCase().includes(normName))) {
+						verifiedUsedCapabilityIds.push(entry.id);
+					}
+				}
+			}
+
 			return {
 				ok: !failedOrAborted,
 				provenance: "real_stock_executor",
@@ -2172,6 +2217,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				effectivePolicies,
 				rolloutTelemetry,
 				deliveredBackpack,
+				verifiedUsedCapabilityIds,
 				nativeSessionId,
 				summary: reactiveAbort.triggered
 					? `Reactive limit terminated process tree (${reactiveAbort.limitKind}): ${reactiveAbort.reason}`
@@ -2242,6 +2288,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				effectivePolicies,
 				rolloutTelemetry,
 				deliveredBackpack,
+				observedToolNames: [...observedToolNamesSet].sort(),
 				resumedCumulativeDeltaApplied,
 				capsuleCleanedUp,
 				appliedUnknownQuotaException: gate.appliedUnknownQuotaException,
