@@ -499,18 +499,27 @@ export function computeObservedNewTokens(tokens: TokenUsage, harness: string): n
 	return inp + cWrite + out;
 }
 
+export type ReactiveLimitKind =
+	| "stream_step_events"
+	| "total_tokens"
+	| "new_tokens"
+	| "wall_clock"
+	| "observed_cost"
+	| "unexpected_model_fallback"
+	| "external_abort";
+
+export interface ReactiveLimitBreach {
+	limitKind: ReactiveLimitKind;
+	detail: string;
+}
+
 export interface ReactiveAbortInfo {
 	triggered: boolean;
 	reason: string | null;
-	limitKind:
-		| "stream_step_events"
-		| "total_tokens"
-		| "new_tokens"
-		| "wall_clock"
-		| "observed_cost"
-		| "unexpected_model_fallback"
-		| "external_abort"
-		| null;
+	/** Primary limit that triggered immediate process-tree termination. */
+	limitKind: ReactiveLimitKind | null;
+	/** All reactive limits simultaneously exceeded on the triggering event (distinguishes primary vs co-exceeded limits). */
+	exceededLimits: ReactiveLimitBreach[];
 }
 
 export interface RealExecutorAuditArtifact {
@@ -654,7 +663,12 @@ export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
 		let fullStderr = "";
 		let streamStepEvents = 0;
 		let child: ChildProcess | null = null;
-		let reactiveAbort: ReactiveAbortInfo = { triggered: false, reason: null, limitKind: null };
+		let reactiveAbort: ReactiveAbortInfo = {
+			triggered: false,
+			reason: null,
+			limitKind: null,
+			exceededLimits: [],
+		};
 
 		try {
 			// Persist process launch increment IMMEDIATELY before spawning so even a hard crash counts it!
@@ -669,11 +683,16 @@ export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
 			});
 
 			const triggerReactiveKill = (
-				limitKind: NonNullable<ReactiveAbortInfo["limitKind"]>,
+				limitKind: ReactiveLimitKind,
 				reason: string,
+				simultaneousBreaches?: ReactiveLimitBreach[],
 			) => {
 				if (reactiveAbort.triggered) return;
-				reactiveAbort = { triggered: true, reason, limitKind };
+				const breaches =
+					simultaneousBreaches && simultaneousBreaches.length > 0
+						? simultaneousBreaches
+						: [{ limitKind, detail: reason }];
+				reactiveAbort = { triggered: true, reason, limitKind, exceededLimits: breaches };
 				if (child) killProcessTree(child, reason);
 			};
 
@@ -721,42 +740,46 @@ export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
 
 					if (type === "step_finish" || type === "turn.completed") {
 						streamStepEvents += 1;
-						if (streamStepEvents > this.config.reactiveLimits.maxStreamStepEventsPerTurn) {
-							triggerReactiveKill(
-								"stream_step_events",
-								`Reactive step-event limit exceeded (${streamStepEvents} > ${this.config.reactiveLimits.maxStreamStepEventsPerTurn}).`,
-							);
-							return;
-						}
 						const liveUsage = extractUsage(fullStdout, this.harness);
 						const obsTotal = computeObservedGrossTokens(liveUsage.tokens, this.harness);
 						const obsNew = computeObservedNewTokens(liveUsage.tokens, this.harness);
+						const simultaneous: ReactiveLimitBreach[] = [];
+
+						if (streamStepEvents > this.config.reactiveLimits.maxStreamStepEventsPerTurn) {
+							simultaneous.push({
+								limitKind: "stream_step_events",
+								detail: `Reactive step-event limit exceeded (${streamStepEvents} > ${this.config.reactiveLimits.maxStreamStepEventsPerTurn}).`,
+							});
+						}
 						if (obsTotal !== null && obsTotal > this.config.reactiveLimits.maxTotalTokensPerTurn) {
-							triggerReactiveKill(
-								"total_tokens",
-								`Reactive gross-token limit exceeded (${obsTotal} > ${this.config.reactiveLimits.maxTotalTokensPerTurn}).`,
-							);
-							return;
+							simultaneous.push({
+								limitKind: "total_tokens",
+								detail: `Reactive gross-token limit exceeded (${obsTotal} > ${this.config.reactiveLimits.maxTotalTokensPerTurn}).`,
+							});
 						}
 						if (
 							this.config.reactiveLimits.maxNewTokensPerTurn !== undefined &&
 							obsNew !== null &&
 							obsNew > this.config.reactiveLimits.maxNewTokensPerTurn
 						) {
-							triggerReactiveKill(
-								"new_tokens",
-								`Reactive new/uncached-token limit exceeded (${obsNew} > ${this.config.reactiveLimits.maxNewTokensPerTurn}).`,
-							);
-							return;
+							simultaneous.push({
+								limitKind: "new_tokens",
+								detail: `Reactive new/uncached-token limit exceeded (${obsNew} > ${this.config.reactiveLimits.maxNewTokensPerTurn}).`,
+							});
 						}
 						if (
 							liveUsage.reportedCostUsd !== null &&
 							liveUsage.reportedCostUsd > this.config.reactiveLimits.maxObservedMeteredUsd
 						) {
-							triggerReactiveKill(
-								"observed_cost",
-								`Reactive metered cost limit exceeded ($${liveUsage.reportedCostUsd} > $${this.config.reactiveLimits.maxObservedMeteredUsd}).`,
-							);
+							simultaneous.push({
+								limitKind: "observed_cost",
+								detail: `Reactive metered cost limit exceeded ($${liveUsage.reportedCostUsd} > $${this.config.reactiveLimits.maxObservedMeteredUsd}).`,
+							});
+						}
+
+						if (simultaneous.length > 0) {
+							const primary = simultaneous[0];
+							triggerReactiveKill(primary.limitKind, primary.detail, simultaneous);
 						}
 					}
 				} catch {
@@ -827,7 +850,9 @@ export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
 					? "completed"
 					: "nonzero_exit";
 			const interruptionCause = reactiveAbort.triggered
-				? `controller_reactive_limit:${reactiveAbort.limitKind ?? "unknown"}`
+				? reactiveAbort.exceededLimits.length > 1
+					? `controller_reactive_limit:${reactiveAbort.limitKind ?? "unknown"}[simultaneous:${reactiveAbort.exceededLimits.map((b) => b.limitKind).join("+")}]`
+					: `controller_reactive_limit:${reactiveAbort.limitKind ?? "unknown"}`
 				: exitCode !== 0
 					? `executor_nonzero_exit:${exitCode ?? "null"}`
 					: null;

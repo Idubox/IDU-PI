@@ -818,6 +818,38 @@ test("P01.2 Supervised recalibration: separates gross vs new token limits, decou
 		assert.equal(t2.inferenceTelemetry.agentProcessesStarted, 0);
 		assert.equal(t2.inferenceTelemetry.observedModelInferences, 0);
 		assert.equal(t2.inferenceTelemetry.totalModelInferences, 0);
+
+		// 4. P01.3 simultaneous reactive limit telemetry: when a single step_finish breaches BOTH
+		//    step-events AND gross tokens simultaneously, primary trigger kills immediately AND
+		//    `exceededLimits` records ALL co-exceeded limits without weakening interruption!
+		const dualBreachScript = `
+			console.log(JSON.stringify({ type: "step_finish", sessionID: "ses_dual", part: { model: "deepseek-v4.1-flash-free", cost: 0, tokens: { input: 5000, output: 500, cache: { read: 85000, write: 0 } } } }));
+			console.log(JSON.stringify({ type: "step_finish", sessionID: "ses_dual", part: { model: "deepseek-v4.1-flash-free", cost: 0, tokens: { input: 5000, output: 500, cache: { read: 85000, write: 0 } } } }));
+			setTimeout(() => {}, 5000);
+		`;
+		const dualAdapter = new OpenCodeRealStockExecutorAdapter(
+			makeConfig(dir, join(dir, "h-dual"), {
+				reactiveLimits: {
+					maxStreamStepEventsPerTurn: 1,
+					maxTotalTokensPerTurn: 100_000,
+					maxNewTokensPerTurn: 25_000,
+					maxWallClockMs: 10_000,
+					maxObservedMeteredUsd: 0.05,
+				},
+				testCommandOverride: { command: process.execPath, args: ["-e", dualBreachScript] },
+			}),
+		);
+		const dualRes = await dualAdapter.execute(makePlan());
+		assert.equal(dualRes.ok, false);
+		assert.equal(dualRes.outcomeUnknown, true);
+		assert.equal(dualAdapter.auditLog[0].reactiveAbort.limitKind, "stream_step_events");
+		const breachKinds = dualAdapter.auditLog[0].reactiveAbort.exceededLimits.map((b) => b.limitKind);
+		assert.deepEqual(breachKinds, ["stream_step_events", "total_tokens"]);
+		assert.match(
+			dualRes.interruptionCause ?? "",
+			/controller_reactive_limit:stream_step_events\[simultaneous:stream_step_events\+total_tokens\]/,
+		);
+		assert.equal(dualAdapter.auditLog[0].capsuleCleanedUp, true);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
