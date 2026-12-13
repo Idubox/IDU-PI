@@ -39,6 +39,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { buildWorkerArgs, unwrapCmdExecutable } from "../cmdline.js";
 import { killProcessTree } from "../process-utils.js";
@@ -46,7 +47,16 @@ import { codexQuotaSource } from "../quota.js";
 import { buildWorkerSpawnEnv } from "../runner.js";
 import { extractNativeSessionId, isUuid } from "../session-ids.js";
 import { extractUsage } from "../usage.js";
-import { cleanupWorkerCapsule, prepareWorkerCapsule } from "../worker-capsule.js";
+import {
+	cleanupWorkerCapsule,
+	detectCodexWindowsSandboxMode,
+	prepareWorkerCapsule,
+	type CodexCapsuleProfile,
+} from "../worker-capsule.js";
+import {
+	inspectCodexRolloutForSession,
+	type CodexRolloutTelemetrySummary,
+} from "./codex-rollout.js";
 import { readJsonAtomicWithIntegrity, writeJsonAtomic } from "./stores.js";
 import type {
 	BillingKind,
@@ -208,6 +218,20 @@ export interface RealStockExecutorConfig {
 	/** Optional external AbortSignal for manual/controller cancellation. */
 	abortSignal?: AbortSignal;
 	/**
+	 * Optional Codex capsule profile (P02.1.2):
+	 * - `"stock_with_residuals"` (default): traditional `--ignore-user-config` over `~/.codex`.
+	 * - `"isolated_codex_home"`: session-persistent minimal `CODEX_HOME` outside `%TEMP%` with hardlinked `auth.json`.
+	 */
+	codexCapsuleProfile?: CodexCapsuleProfile;
+	/** Optional Windows sandbox backend for Codex (`"unelevated"` | `"elevated"` | `null`); auto-detected on win32 when omitted. */
+	codexWindowsSandboxMode?: "unelevated" | "elevated" | null;
+	/** Disable optional Codex connectors (`apps`, `plugins`, `remote_plugin`, `[agents].enabled=false`) in `isolated_codex_home` (default: true). */
+	codexDisableOptionalConnectors?: boolean;
+	/** Enforce `CODEX_HOME` outside `os.tmpdir()` when using `isolated_codex_home` (default: true on live runs, false if `testCommandOverride` set). */
+	requireCodexHomeOutsideTemp?: boolean;
+	/** Enforce hardlinking `~/.codex/auth.json` without copying credentials (default: true on live runs, false if `testCommandOverride` set). */
+	requireCodexAuthLink?: boolean;
+	/**
 	 * Test-only command override so offline unit tests can exercise real OS spawning,
 	 * streaming, reactive kill, quota gating, and capsule cleanup at $0.00 with zero real LLM calls.
 	 */
@@ -279,20 +303,43 @@ export const REAL_HARNESS_DRIVERS: Record<SupportedRealStockHarness, RealHarness
 		nativeSessionFormatHint: "UUID thread_id",
 		nativeCliSandboxFlag: "workspace-write",
 		buildExtraCodexConfigOverrides: (cfg) => {
-			const overrides: string[] = [];
+			// P02.1.2 empirical fix: `codex exec` and `codex exec resume` do NOT inherit top-level
+			// `--sandbox` / `--ask-for-approval` placed before `exec` (those silently fell back to
+			// `read-only` + `on-request` in P02.1). Both `exec` and `exec resume` DO accept `-c`
+			// config overrides AFTER `exec` / `exec resume`, and Windows requires `windows.sandbox`
+			// (`"unelevated"` | `"elevated"`) so `workspace-write` does not downgrade to `read-only`.
+			const overrides: string[] = [
+				'sandbox_mode="workspace-write"',
+				'approval_policy="never"',
+			];
+			const winSandbox =
+				cfg.codexWindowsSandboxMode !== undefined
+					? cfg.codexWindowsSandboxMode
+					: process.platform === "win32"
+						? detectCodexWindowsSandboxMode(cfg.homeDir)
+						: null;
+			if (winSandbox === "unelevated" || winSandbox === "elevated") {
+				overrides.push(`windows.sandbox=${JSON.stringify(winSandbox)}`);
+			}
 			const tier = cfg.modelAttestation.serviceTier?.trim();
 			if (tier) {
 				overrides.push(`service_tier=${JSON.stringify(tier)}`);
 			}
 			return overrides;
 		},
-		transformBuiltArgs: (args) => {
-			// P02.1 Correction #1 & #2: NEVER pass --dangerously-bypass-approvals-and-sandbox!
-			// On codex-cli 0.177.3, top-level `--sandbox workspace-write --ask-for-approval never`
-			// placed BEFORE `exec` works identically for both `exec` and `exec resume <UUID>`
-			// while preserving Codex's native restricted-token workspace-write sandbox.
-			const filtered = args.filter((a) => a !== "--dangerously-bypass-approvals-and-sandbox");
-			return ["--sandbox", "workspace-write", "--ask-for-approval", "never", ...filtered];
+		transformBuiltArgs: (args, cfg) => {
+			// P02.1 / P02.1.2 hard safety rule: NEVER pass --dangerously-bypass-approvals-and-sandbox!
+			// Never pass `--ignore-rules` either so mandatory project `.rules` stay active.
+			// When using `isolated_codex_home`, strip `--ignore-user-config` so Codex loads our
+			// minimal controlled `$CODEX_HOME/config.toml` (disabling apps/plugins/agents while
+			// keeping `~/.codex` untouched).
+			const isIsolated = cfg.codexCapsuleProfile === "isolated_codex_home";
+			return args.filter((a) => {
+				if (a === "--dangerously-bypass-approvals-and-sandbox") return false;
+				if (a === "--ignore-rules") return false;
+				if (isIsolated && a === "--ignore-user-config") return false;
+				return true;
+			});
 		},
 		collectKnownHostResiduals: collectCodexHostResiduals,
 		defaultQuotaReader: () => codexQuotaSource.read(),
@@ -426,6 +473,30 @@ export interface QuotaDeltaEvaluation {
 	attributionStatus: QuotaAttributionStatus;
 	resetsAt5h: string | null;
 	resetsAtWeekly: string | null;
+	/** Per-window diagnostic classification for auditability (never claims exclusive PODA attribution). */
+	window5hKind?:
+		| "normal_concurrent_possible"
+		| "idle_window_anchored_concurrent_possible"
+		| "window_reset"
+		| "anomalous_timestamp_shift"
+		| "telemetry_insufficient";
+	windowWeeklyKind?:
+		| "normal_concurrent_possible"
+		| "idle_window_anchored_concurrent_possible"
+		| "window_reset"
+		| "anomalous_timestamp_shift"
+		| "telemetry_insufficient";
+	diagnosticNote?: string;
+}
+
+export interface EvaluateQuotaDeltaOptions {
+	expectedHarness?: string;
+	expectedModel?: string;
+	expectedPlan?: string;
+	/** Observed wall-clock duration of the turn between pre- and post-turn snapshots (ms). */
+	elapsedWallClockMs?: number;
+	/** Maximum allowed staleness delta between snapshots before failing closed (default: 300_000 ms). */
+	maxSnapshotSpanMs?: number;
 }
 
 function extractPlanWindows(snapshot: QuotaSnapshot | null | undefined) {
@@ -552,14 +623,148 @@ export function validateLiveQuotaSnapshot(params: {
 	return violations;
 }
 
+type SingleWindowDeltaKind =
+	| "normal_concurrent_possible"
+	| "idle_window_anchored_concurrent_possible"
+	| "window_reset"
+	| "anomalous_timestamp_shift"
+	| "telemetry_insufficient";
+
+function evaluateSingleQuotaWindowDelta(params: {
+	before: { remainingPercent: number | null; resetsAt: string | null; windowSeconds?: number | null };
+	after: { remainingPercent: number | null; resetsAt: string | null; windowSeconds?: number | null };
+	beforeCapturedMs: number;
+	afterCapturedMs: number;
+	elapsedWallClockMs: number;
+	defaultWindowSeconds: number;
+}): { deltaPp: number | null; kind: SingleWindowDeltaKind; note: string } {
+	const { before, after, beforeCapturedMs, afterCapturedMs, elapsedWallClockMs, defaultWindowSeconds } =
+		params;
+	const bRem = before.remainingPercent;
+	const aRem = after.remainingPercent;
+	if (
+		bRem === null ||
+		aRem === null ||
+		!Number.isFinite(bRem) ||
+		!Number.isFinite(aRem) ||
+		bRem < 0 ||
+		bRem > 100 ||
+		aRem < 0 ||
+		aRem > 100
+	) {
+		return {
+			deltaPp: null,
+			kind: "telemetry_insufficient",
+			note: "Missing or out-of-range remainingPercent.",
+		};
+	}
+
+	const bWinSec = before.windowSeconds ?? defaultWindowSeconds;
+	const aWinSec = after.windowSeconds ?? defaultWindowSeconds;
+	if (bWinSec !== aWinSec || bWinSec <= 0) {
+		return {
+			deltaPp: null,
+			kind: "anomalous_timestamp_shift",
+			note: `Window duration changed (${bWinSec}s -> ${aWinSec}s); refusing attribution.`,
+		};
+	}
+
+	// Remaining quota increased -> unambiguous window reset!
+	if (aRem > bRem) {
+		return {
+			deltaPp: null,
+			kind: "window_reset",
+			note: `Remaining quota increased (${bRem}% -> ${aRem}%); window reset detected.`,
+		};
+	}
+
+	// Same resetsAt -> normal account-level delta (concurrent account activity still possible).
+	if (before.resetsAt === after.resetsAt) {
+		return {
+			deltaPp: Math.round((bRem - aRem) * 100) / 100,
+			kind: "normal_concurrent_possible",
+			note: "Stable resetsAt; account delta observed (concurrent account usage possible).",
+		};
+	}
+
+	// resetsAt changed while remainingPercent stayed <= before: parse timestamps strictly.
+	const bResetMs = before.resetsAt ? Date.parse(before.resetsAt) : Number.NaN;
+	const aResetMs = after.resetsAt ? Date.parse(after.resetsAt) : Number.NaN;
+	if (!Number.isFinite(bResetMs) || !Number.isFinite(aResetMs)) {
+		return {
+			deltaPp: null,
+			kind: "anomalous_timestamp_shift",
+			note: `Invalid resetsAt timestamp transition (${before.resetsAt} -> ${after.resetsAt}).`,
+		};
+	}
+
+	const shiftMs = aResetMs - bResetMs;
+	if (shiftMs < 0) {
+		return {
+			deltaPp: null,
+			kind: "anomalous_timestamp_shift",
+			note: `Backwards resetsAt shift (${shiftMs}ms); failing closed.`,
+		};
+	}
+
+	const turnSpanMs = Math.max(0, elapsedWallClockMs, afterCapturedMs - beforeCapturedMs);
+	const anchorToleranceMs = turnSpanMs + 30_000;
+	const winMs = bWinSec * 1000;
+
+	// P02.1.2 conservative recognition of initial idle-window anchoring:
+	// When a quota window is idle at 100%, ChatGPT `wham/usage` emits a floating
+	// `resetsAt ≈ capturedAt + windowSeconds`. The first billed call anchors the
+	// real window forward by a few seconds within the turn execution span.
+	const preWasFloatingIdleClock = Math.abs(bResetMs - (beforeCapturedMs + winMs)) <= 15_000;
+	const postAnchoredNearTurn = Math.abs(aResetMs - (afterCapturedMs + winMs)) <= anchorToleranceMs;
+
+	if (
+		bRem === 100 &&
+		aRem < 100 &&
+		preWasFloatingIdleClock &&
+		postAnchoredNearTurn &&
+		shiftMs > 0 &&
+		shiftMs <= anchorToleranceMs
+	) {
+		return {
+			deltaPp: Math.round((100 - aRem) * 100) / 100,
+			kind: "idle_window_anchored_concurrent_possible",
+			note: `Idle 100% window anchored during turn (+${Math.round(shiftMs / 1000)}s shift within ${Math.round(anchorToleranceMs / 1000)}s tolerance; concurrent account usage still possible).`,
+		};
+	}
+
+	// Large forward jump (>= 50% of window duration) or active window (<100%) whose resetsAt changed -> real reset!
+	if (shiftMs >= winMs * 0.5 || bRem < 100) {
+		return {
+			deltaPp: null,
+			kind: "window_reset",
+			note: `Active/rolled window resetsAt changed (+${Math.round(shiftMs / 1000)}s from ${bRem}%); failing closed.`,
+		};
+	}
+
+	// Remaining case: 100% -> 100% floating clock or incoherent shift outside turn span -> anomalous/unattributable!
+	return {
+		deltaPp: null,
+		kind: "anomalous_timestamp_shift",
+		note: `Incoherent resetsAt shift (+${Math.round(shiftMs / 1000)}s, ${bRem}% -> ${aRem}%, preFloating=${preWasFloatingIdleClock}, postNearTurn=${postAnchoredNearTurn}); failing closed.`,
+	};
+}
+
 /**
  * Computes account-level quota delta between pre-spawn and post-turn snapshots
- * WITHOUT ever claiming exclusive attribution to PODA under concurrent usage,
- * and marking window resets or insufficient telemetry honestly as `null`.
+ * WITHOUT ever claiming exclusive attribution to PODA under concurrent usage.
+ *
+ * Strictly distinguishes:
+ * 1. Normal account delta (`observed_account_delta_concurrent_possible`)
+ * 2. Initial idle 100% window anchoring (`idle_window_anchored_concurrent_possible`)
+ * 3. Real window reset (`window_reset_unattributable`, fail-closed)
+ * 4. Anomalous timestamp/duration shift (`anomalous_timestamp_shift_unattributable`, fail-closed)
+ * 5. Missing/stale/mismatched telemetry (`telemetry_insufficient`, fail-closed)
  */
 export function evaluateObservedQuotaDelta(
 	before: QuotaSnapshot | null,
 	after: QuotaSnapshot | null,
+	options?: EvaluateQuotaDeltaOptions,
 ): QuotaDeltaEvaluation {
 	const b = extractPlanWindows(before);
 	const a = extractPlanWindows(after);
@@ -570,14 +775,10 @@ export function evaluateObservedQuotaDelta(
 		after.stale ||
 		before.unknownReason ||
 		after.unknownReason ||
-		b.win5h?.remainingPercent === null ||
-		b.win5h?.remainingPercent === undefined ||
-		a.win5h?.remainingPercent === null ||
-		a.win5h?.remainingPercent === undefined ||
-		b.winWeek?.remainingPercent === null ||
-		b.winWeek?.remainingPercent === undefined ||
-		a.winWeek?.remainingPercent === null ||
-		a.winWeek?.remainingPercent === undefined
+		!b.win5h ||
+		!a.win5h ||
+		!b.winWeek ||
+		!a.winWeek
 	) {
 		return {
 			window5hPp: null,
@@ -585,34 +786,126 @@ export function evaluateObservedQuotaDelta(
 			attributionStatus: "telemetry_insufficient",
 			resetsAt5h: a.win5h?.resetsAt ?? b.win5h?.resetsAt ?? null,
 			resetsAtWeekly: a.winWeek?.resetsAt ?? b.winWeek?.resetsAt ?? null,
+			window5hKind: "telemetry_insufficient",
+			windowWeeklyKind: "telemetry_insufficient",
+			diagnosticNote: "Missing, stale, or incomplete pre/post quota snapshot.",
 		};
 	}
 
-	const reset5h =
-		(b.win5h.resetsAt !== null && a.win5h.resetsAt !== null && b.win5h.resetsAt !== a.win5h.resetsAt) ||
-		a.win5h.remainingPercent > b.win5h.remainingPercent;
-	const resetWeek =
-		(b.winWeek.resetsAt !== null &&
-			a.winWeek.resetsAt !== null &&
-			b.winWeek.resetsAt !== a.winWeek.resetsAt) ||
-		a.winWeek.remainingPercent > b.winWeek.remainingPercent;
+	// Validate harness, plan, and optional expected identity coherence.
+	if (
+		before.harness !== after.harness ||
+		before.plan !== after.plan ||
+		(options?.expectedHarness && before.harness !== options.expectedHarness) ||
+		(options?.expectedPlan && before.plan !== options.expectedPlan)
+	) {
+		return {
+			window5hPp: null,
+			windowWeeklyPp: null,
+			attributionStatus: "telemetry_insufficient",
+			resetsAt5h: a.win5h.resetsAt,
+			resetsAtWeekly: a.winWeek.resetsAt,
+			window5hKind: "telemetry_insufficient",
+			windowWeeklyKind: "telemetry_insufficient",
+			diagnosticNote: `Mismatched quota identity (before=${before.harness}/${before.plan}, after=${after.harness}/${after.plan}).`,
+		};
+	}
 
-	const delta5h = reset5h
-		? null
-		: Math.round((b.win5h.remainingPercent - a.win5h.remainingPercent) * 100) / 100;
-	const deltaWeek = resetWeek
-		? null
-		: Math.round((b.winWeek.remainingPercent - a.winWeek.remainingPercent) * 100) / 100;
+	// Validate model availability coherence when explicitly reported by provider.
+	if (options?.expectedModel) {
+		const targetNorm = options.expectedModel.toLowerCase();
+		for (const meter of [b.planMeter, a.planMeter]) {
+			if (!meter?.models) continue;
+			for (const [k, info] of Object.entries(meter.models)) {
+				if (
+					info.available === false &&
+					(targetNorm === k.toLowerCase() || targetNorm.includes(k.toLowerCase()))
+				) {
+					return {
+						window5hPp: null,
+						windowWeeklyPp: null,
+						attributionStatus: "telemetry_insufficient",
+						resetsAt5h: a.win5h.resetsAt,
+						resetsAtWeekly: a.winWeek.resetsAt,
+						window5hKind: "telemetry_insufficient",
+						windowWeeklyKind: "telemetry_insufficient",
+						diagnosticNote: `Model "${options.expectedModel}" marked unavailable in quota snapshot.`,
+					};
+				}
+			}
+		}
+	}
+
+	const beforeCapMs = Date.parse(before.capturedAt);
+	const afterCapMs = Date.parse(after.capturedAt);
+	const maxSpanMs = options?.maxSnapshotSpanMs ?? 300_000;
+	if (
+		!Number.isFinite(beforeCapMs) ||
+		!Number.isFinite(afterCapMs) ||
+		afterCapMs < beforeCapMs ||
+		afterCapMs - beforeCapMs > maxSpanMs
+	) {
+		return {
+			window5hPp: null,
+			windowWeeklyPp: null,
+			attributionStatus: "anomalous_timestamp_shift_unattributable",
+			resetsAt5h: a.win5h.resetsAt,
+			resetsAtWeekly: a.winWeek.resetsAt,
+			window5hKind: "anomalous_timestamp_shift",
+			windowWeeklyKind: "anomalous_timestamp_shift",
+			diagnosticNote: `Anomalous capturedAt ordering or span (${before.capturedAt} -> ${after.capturedAt}, maxSpanMs=${maxSpanMs}).`,
+		};
+	}
+
+	const elapsed = options?.elapsedWallClockMs ?? afterCapMs - beforeCapMs;
+	const eval5h = evaluateSingleQuotaWindowDelta({
+		before: b.win5h,
+		after: a.win5h,
+		beforeCapturedMs: beforeCapMs,
+		afterCapturedMs: afterCapMs,
+		elapsedWallClockMs: elapsed,
+		defaultWindowSeconds: 18_000,
+	});
+	const evalWeek = evaluateSingleQuotaWindowDelta({
+		before: b.winWeek,
+		after: a.winWeek,
+		beforeCapturedMs: beforeCapMs,
+		afterCapturedMs: afterCapMs,
+		elapsedWallClockMs: elapsed,
+		defaultWindowSeconds: 604_800,
+	});
+
+	let attributionStatus: QuotaAttributionStatus;
+	if (
+		eval5h.kind === "telemetry_insufficient" ||
+		evalWeek.kind === "telemetry_insufficient"
+	) {
+		attributionStatus = "telemetry_insufficient";
+	} else if (
+		eval5h.kind === "anomalous_timestamp_shift" ||
+		evalWeek.kind === "anomalous_timestamp_shift"
+	) {
+		attributionStatus = "anomalous_timestamp_shift_unattributable";
+	} else if (eval5h.kind === "window_reset" || evalWeek.kind === "window_reset") {
+		attributionStatus = "window_reset_unattributable";
+	} else if (
+		eval5h.kind === "idle_window_anchored_concurrent_possible" ||
+		evalWeek.kind === "idle_window_anchored_concurrent_possible"
+	) {
+		attributionStatus = "idle_window_anchored_concurrent_possible";
+	} else {
+		attributionStatus = "observed_account_delta_concurrent_possible";
+	}
 
 	return {
-		window5hPp: delta5h,
-		windowWeeklyPp: deltaWeek,
-		attributionStatus:
-			reset5h || resetWeek
-				? "window_reset_unattributable"
-				: "observed_account_delta_concurrent_possible",
+		window5hPp: eval5h.deltaPp,
+		windowWeeklyPp: evalWeek.deltaPp,
+		attributionStatus,
 		resetsAt5h: a.win5h.resetsAt,
 		resetsAtWeekly: a.winWeek.resetsAt,
+		window5hKind: eval5h.kind,
+		windowWeeklyKind: evalWeek.kind,
+		diagnosticNote: `5h: ${eval5h.note} | week: ${evalWeek.note}`,
 	};
 }
 
@@ -897,6 +1190,10 @@ export interface RealExecutorAuditArtifact {
 	args: string[];
 	/** Config-level capsule isolation (`certified` for OpenCode S0, `stock_with_residuals` for Codex S0). */
 	capsuleIsolation: CapsuleIsolationLevel;
+	/** Active Codex capsule profile (`"stock_with_residuals"` vs `"isolated_codex_home"`), when applicable. */
+	codexCapsuleProfile?: CodexCapsuleProfile;
+	/** Whether the capsule directory was preserved intentionally for subsequent `exec resume` turns. */
+	capsulePreservedForResume?: boolean;
 	/** Explicit documented residuals (e.g. Codex `~/.codex/AGENTS.md` under `--ignore-user-config`). */
 	capsuleResiduals: string[];
 	/** Explicit separation between config isolation and OS kernel sandboxing. */
@@ -905,9 +1202,18 @@ export interface RealExecutorAuditArtifact {
 		nativeCliSandboxFlag: string | null;
 		note: string;
 	};
-	/** Requested service/speed tier vs effectively observed tier from provider stream (`null` if unconfirmed). */
+	/** Requested service/speed tier vs effectively observed tier from provider stream or rollout (`null` if unconfirmed). */
 	requestedServiceTier: string | null;
 	observedServiceTier: string | null;
+	/** Effective runtime policies observed from rollout `turn_context`, when present. */
+	effectivePolicies?: {
+		sandboxPolicy: string | null;
+		approvalPolicy: string | null;
+		observedServiceTier: string | null;
+		source: string;
+	} | null;
+	/** Sanitized read-only rollout telemetry summary (no raw prompts or credentials). */
+	rolloutTelemetry?: CodexRolloutTelemetrySummary | null;
 	capsuleCleanedUp: boolean;
 	appliedUnknownQuotaException: boolean;
 	quotaAttribution: QuotaAttributionStatus;
@@ -932,6 +1238,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 	private readonly config: RealStockExecutorConfig;
 	private readonly driver: RealHarnessDriverSpec;
 	private cumulativeUsage: CumulativeLiveBudgetUsage;
+	private readonly preservedCapsulesBySession = new Map<string, string>();
 	public readonly auditLog: RealExecutorAuditArtifact[] = [];
 
 	constructor(config: RealStockExecutorConfig) {
@@ -943,6 +1250,32 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 		this.cumulativeUsage = config.budgetLedgerPath
 			? loadCumulativeLiveBudgetUsage(config.budgetLedgerPath)
 			: createEmptyCumulativeUsage();
+	}
+
+	/**
+	 * Explicitly cleans up a session-preserved isolated `CODEX_HOME` capsule once
+	 * the session is closed / experiment finished (never touches `~/.codex`).
+	 */
+	public cleanupSessionCapsule(sessionId: string): boolean {
+		const dir = this.preservedCapsulesBySession.get(sessionId);
+		if (!dir) return false;
+		const ok = cleanupWorkerCapsule(dir, this.config.iduHome);
+		this.preservedCapsulesBySession.delete(sessionId);
+		return ok;
+	}
+
+	/** Cleans up all session-preserved capsules created by this adapter instance. */
+	public cleanupAllPreservedCapsules(): number {
+		let cleaned = 0;
+		for (const [sid, dir] of this.preservedCapsulesBySession.entries()) {
+			if (cleanupWorkerCapsule(dir, this.config.iduHome)) cleaned += 1;
+			this.preservedCapsulesBySession.delete(sid);
+		}
+		return cleaned;
+	}
+
+	public getPreservedCapsuleDir(sessionId: string): string | null {
+		return this.preservedCapsulesBySession.get(sessionId) ?? null;
 	}
 
 	public getCumulativeUsage(): CumulativeLiveBudgetUsage {
@@ -1018,6 +1351,9 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 		}
 
 		// Prepare isolated S0 capsule (0 MCPs, zero global config mutation).
+		const isIsolatedCodexHome =
+			this.harness === "codex" && this.config.codexCapsuleProfile === "isolated_codex_home";
+		const isLiveNonTest = !this.config.testCommandOverride;
 		const capsule = prepareWorkerCapsule({
 			harness: this.harness,
 			runId: `p01-${plan.sessionId}-${Date.now()}`,
@@ -1025,7 +1361,24 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			allowEngramWrite: false,
 			homeDir: this.config.homeDir,
 			iduHome: this.config.iduHome,
+			codexCapsuleProfile: this.harness === "codex" ? this.config.codexCapsuleProfile : undefined,
+			codexCapsuleSessionKey: isIsolatedCodexHome ? plan.sessionId : undefined,
+			codexModelConfig: isIsolatedCodexHome
+				? {
+						model: this.config.modelAttestation.model,
+						effort: this.config.modelAttestation.effort ?? null,
+						serviceTier: this.config.modelAttestation.serviceTier ?? null,
+					}
+				: undefined,
+			codexWindowsSandboxMode: this.config.codexWindowsSandboxMode,
+			codexDisableOptionalConnectors: this.config.codexDisableOptionalConnectors,
+			requireCodexHomeOutsideTemp: this.config.requireCodexHomeOutsideTemp ?? isLiveNonTest,
+			requireCodexAuthLink: this.config.requireCodexAuthLink ?? isLiveNonTest,
+			preserveForResume: isIsolatedCodexHome,
 		});
+		if (capsule.preserveCapsuleForResume && capsule.capsuleDir) {
+			this.preservedCapsulesBySession.set(plan.sessionId, capsule.capsuleDir);
+		}
 
 		const minIso = this.config.preventiveLimits.minAllowedIsolation ?? this.driver.defaultMinIsolation;
 		if (ISOLATION_RANK[capsule.manifest.isolation] < ISOLATION_RANK[minIso]) {
@@ -1067,9 +1420,10 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			};
 		}
 
-		const hostResiduals = this.driver.collectKnownHostResiduals
-			? this.driver.collectKnownHostResiduals(this.config.homeDir)
-			: [];
+		const hostResiduals =
+			this.driver.collectKnownHostResiduals && !isIsolatedCodexHome
+				? this.driver.collectKnownHostResiduals(this.config.homeDir)
+				: [];
 		const allResiduals = [...new Set([...capsule.manifest.residuals, ...hostResiduals])];
 
 		const profile: IduProfile = {
@@ -1128,6 +1482,8 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			limitKind: null,
 			exceededLimits: [],
 		};
+		let rolloutTelemetry: CodexRolloutTelemetrySummary | null = null;
+		let effectivePolicies: RealExecutorAuditArtifact["effectivePolicies"] = null;
 		let quotaAttribution: QuotaAttributionStatus = this.config.quotaKnown
 			? "telemetry_insufficient"
 			: "unknown_quota_exception";
@@ -1307,11 +1663,43 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			const nativeSessionId = extractNativeSessionId(fullStdout, this.harness) ?? null;
 			const cacheMetrics = computeCacheReuseMetrics(usage.tokens, this.harness);
 
-			// Post-turn quota read for headless-quota harnesses (e.g. Codex) with window-reset & concurrency honesty.
+			// Read-only Codex rollout telemetry inspection (extracts exact internal call count,
+			// call #1 cache reuse, effective sandbox/approval/service_tier policies, and structural
+			// prompt inventory without persisting raw rollout transcripts or credentials).
+			if (this.harness === "codex" && nativeSessionId) {
+				const effectiveCodexHome =
+					capsule.envOverrides.CODEX_HOME ??
+					join(this.config.homeDir ?? homedir(), ".codex");
+				rolloutTelemetry = inspectCodexRolloutForSession(effectiveCodexHome, nativeSessionId);
+				if (rolloutTelemetry) {
+					effectivePolicies = {
+						sandboxPolicy: rolloutTelemetry.effectivePolicies.sandboxPolicy,
+						approvalPolicy: rolloutTelemetry.effectivePolicies.approvalPolicy,
+						observedServiceTier: rolloutTelemetry.effectivePolicies.observedServiceTier,
+						source: rolloutTelemetry.effectivePolicies.source,
+					};
+					if (!observedServiceTier && rolloutTelemetry.effectivePolicies.observedServiceTier) {
+						observedServiceTier = rolloutTelemetry.effectivePolicies.observedServiceTier;
+					}
+					if (
+						firstStepCacheReuseRatio === null &&
+						rolloutTelemetry.firstCallCacheReuseRatio !== null
+					) {
+						firstStepCacheReuseRatio = rolloutTelemetry.firstCallCacheReuseRatio;
+					}
+				}
+			}
+
+			// Post-turn quota read for headless-quota harnesses (e.g. Codex) with conservative
+			// idle-window anchoring recognition, window-reset detection, and concurrency honesty.
 			const afterQuota = await this.readQuotaSnapshotIfSupported();
 			let quotaDelta: PodaExecutorResponse["quotaDelta"] = null;
 			if (this.config.quotaKnown) {
-				const evaluated = evaluateObservedQuotaDelta(beforeQuota, afterQuota);
+				const evaluated = evaluateObservedQuotaDelta(beforeQuota, afterQuota, {
+					expectedHarness: this.harness,
+					expectedModel: this.config.modelAttestation.model,
+					elapsedWallClockMs: latencyMs,
+				});
 				quotaAttribution = evaluated.attributionStatus;
 				quotaDelta = {
 					accountKey: this.config.modelAttestation.account,
@@ -1325,12 +1713,13 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 					this.cumulativeUsage.observedWeeklyPpUsed =
 						Math.round((this.cumulativeUsage.observedWeeklyPpUsed + evaluated.windowWeeklyPp) * 100) / 100;
 				}
-				// P02.1 Correction #4: If post-turn quota is unknown/stale/reset/unattributable,
-				// block any subsequent spawn fail-closed so experiment budget cannot be silently exceeded!
+				// P02.1 / P02.1.2 Fail-Closed: block subsequent spawns whenever post-turn quota
+				// is unknown, stale, real-reset, or anomalous timestamp shift!
 				if (
 					evaluated.window5hPp === null ||
 					evaluated.windowWeeklyPp === null ||
 					evaluated.attributionStatus === "window_reset_unattributable" ||
+					evaluated.attributionStatus === "anomalous_timestamp_shift_unattributable" ||
 					evaluated.attributionStatus === "telemetry_insufficient"
 				) {
 					this.cumulativeUsage.quotaBudgetUncertainReason = `Post-turn quota attribution unverified (${evaluated.attributionStatus}; 5h=${evaluated.window5hPp}, week=${evaluated.windowWeeklyPp}); blocking subsequent spawns fail-closed.`;
@@ -1406,9 +1795,12 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				processTermination,
 				interruptionCause,
 				capsuleIsolation: capsule.manifest.isolation,
+				codexCapsuleProfile: capsule.codexCapsuleProfile,
 				capsuleResiduals: allResiduals,
 				requestedServiceTier,
 				observedServiceTier,
+				effectivePolicies,
+				rolloutTelemetry,
 				nativeSessionId,
 				summary: reactiveAbort.triggered
 					? `Reactive limit terminated process tree (${reactiveAbort.limitKind}): ${reactiveAbort.reason}`
@@ -1432,9 +1824,14 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				agentProcessesStarted: 1,
 				streamStepEventsObserved: streamStepEvents,
 				streamEventKind: this.driver.streamEventKind,
-				// Neither `step_finish` nor `turn.completed` is proven 1:1 with internal model calls!
-				observedModelInferences: null,
-				inferenceCountSemantics: this.driver.inferenceCountSemantics,
+				// Stdout stream events are NOT 1:1 with model calls; only when rollout inspection
+				// confirms exact deduplicated token_count records do we report observedModelInferences!
+				observedModelInferences: rolloutTelemetry?.internalModelCallsObserved ?? null,
+				inferenceCountSemantics:
+					rolloutTelemetry?.internalModelCallsObserved !== null &&
+					rolloutTelemetry?.internalModelCallsObserved !== undefined
+						? "exact_provider_calls"
+						: this.driver.inferenceCountSemantics,
 				meteredCostUsd,
 				additionalMonetarySpendUsd,
 				apiEquivalentUsd: null,
@@ -1442,26 +1839,37 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				latencyMs,
 			};
 		} finally {
-			// Guaranteed cleanup of ephemeral capsule directory even on abort/crash/kill.
-			if (capsule.capsuleDir) {
+			// Clean up ephemeral capsules immediately; preserve isolated CODEX_HOME capsules
+			// across turns when `preserveCapsuleForResume` is true so `exec resume <UUID>`
+			// can locate `sessions/` cleanly (cleaned via `cleanupSessionCapsule` at session close).
+			const preservedForResume = Boolean(capsule.preserveCapsuleForResume && capsule.capsuleDir);
+			if (capsule.capsuleDir && !preservedForResume) {
 				cleanupWorkerCapsule(capsule.capsuleDir, this.config.iduHome);
 			}
-			const capsuleCleanedUp = capsule.capsuleDir ? !existsSync(capsule.capsuleDir) : true;
+			const capsuleCleanedUp = preservedForResume
+				? false
+				: capsule.capsuleDir
+					? !existsSync(capsule.capsuleDir)
+					: true;
 			this.auditLog.push({
 				harness: this.harness,
 				command: spawnTarget.command,
 				args: this.config.testCommandOverride ? finalArgs : spawnTarget.args,
 				capsuleIsolation: capsule.manifest.isolation,
+				codexCapsuleProfile: capsule.codexCapsuleProfile,
+				capsulePreservedForResume: preservedForResume,
 				capsuleResiduals: allResiduals,
 				osIsolation: {
 					kernelSandboxActive: false,
 					nativeCliSandboxFlag: this.driver.nativeCliSandboxFlag ?? null,
 					note: this.driver.nativeCliSandboxFlag
-						? `CLI native sandbox flag "${this.driver.nativeCliSandboxFlag}" requested (never --dangerously-bypass-approvals-and-sandbox); external OS container/VM isolation is not active.`
+						? `CLI native sandbox flag "${this.driver.nativeCliSandboxFlag}" requested via subcommand -c overrides (never --dangerously-bypass-approvals-and-sandbox); external OS container/VM isolation is not active.`
 						: "Config-level capsule isolation is distinct from OS kernel sandboxing; child process runs under the current OS user without an AppContainer/VM.",
 				},
 				requestedServiceTier,
 				observedServiceTier,
+				effectivePolicies,
+				rolloutTelemetry,
 				capsuleCleanedUp,
 				appliedUnknownQuotaException: gate.appliedUnknownQuotaException,
 				quotaAttribution,

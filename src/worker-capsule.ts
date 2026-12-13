@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { getIduHome } from "./config-defaults.js";
 import { canonicalHarnessName } from "./session-policy.js";
@@ -9,6 +9,8 @@ import type { WorkerCapsuleManifest } from "./types.js";
 
 /** MCP server names that must never be exposed inside a delegated worker capsule. */
 const DENIED_WORKER_MCPS = new Set(["idu-pi", "idu_pi", "idu-pi-mcp", "idu-pi-mcp-server"]);
+
+export type CodexCapsuleProfile = "stock_with_residuals" | "isolated_codex_home";
 
 export interface PrepareWorkerCapsuleOptions {
 	harness: string;
@@ -21,15 +23,46 @@ export interface PrepareWorkerCapsuleOptions {
 	homeDir?: string;
 	/** Injectable IDU home directory for tests. */
 	iduHome?: string;
+	/**
+	 * Optional Codex capsule profile (P02.1.2):
+	 * - `"stock_with_residuals"` (default): traditional `--ignore-user-config` over `~/.codex` (preserved for comparisons).
+	 * - `"isolated_codex_home"`: minimal persistent `CODEX_HOME` capsule outside `%TEMP%` with hardlinked `auth.json`,
+	 *   `sandbox_mode = "workspace-write"`, `approval_policy = "never"`, `[windows] sandbox`, and optional connectors disabled.
+	 */
+	codexCapsuleProfile?: CodexCapsuleProfile;
+	/** Optional stable session key for `isolated_codex_home` so resume turns share the same `CODEX_HOME/sessions/`. */
+	codexCapsuleSessionKey?: string;
+	/** Optional Codex model/effort/serviceTier values written to isolated `CODEX_HOME/config.toml`. */
+	codexModelConfig?: {
+		model?: string;
+		effort?: string | null;
+		serviceTier?: string | null;
+	};
+	/** Windows sandbox backend (`"unelevated"` | `"elevated"`) for isolated `CODEX_HOME`; auto-read from `~/.codex/config.toml` on win32 when omitted. */
+	codexWindowsSandboxMode?: "unelevated" | "elevated" | null;
+	/** Disable optional built-in connectors (`apps`, `plugins`, `remote_plugin`, `[agents].enabled=false`) in isolated `CODEX_HOME` (default: true). */
+	codexDisableOptionalConnectors?: boolean;
+	/** Require `CODEX_HOME` to resolve outside `os.tmpdir()` (Codex CLI refuses PATH helpers under `%TEMP%`). */
+	requireCodexHomeOutsideTemp?: boolean;
+	/** Require hardlinking `~/.codex/auth.json` without duplicating credential bytes on disk. */
+	requireCodexAuthLink?: boolean;
+	/** Keep isolated `CODEX_HOME` directory intact after a turn so `exec resume <UUID>` can access `sessions/`. */
+	preserveForResume?: boolean;
 }
 
 export interface PreparedWorkerCapsule {
-	/** Ephemeral capsule directory under `<iduHome>/runtime/capsules/<runId>`, when created. */
+	/** Ephemeral or session-scoped capsule directory under `<iduHome>/runtime/capsules/<id>`, when created. */
 	capsuleDir?: string;
 	/** Generated MCP config path for Pi / Gentle Shell / Claude (`--mcp-config`). */
 	mcpConfigPath?: string;
 	/** Codex `-c` dotted overrides for selective MCP injection (`--ignore-user-config`). */
 	codexMcpOverrides?: string[];
+	/** Active Codex capsule profile when `harness === "codex"`. */
+	codexCapsuleProfile?: CodexCapsuleProfile;
+	/** When true, caller MUST NOT delete `capsuleDir` at turn end so session resume remains functional. */
+	preserveCapsuleForResume?: boolean;
+	/** How auth was wired into `isolated_codex_home` (`"ntfs_or_posix_hardlink"` | `"absent"` | `"not_applicable"`). */
+	codexAuthLinkMode?: "ntfs_or_posix_hardlink" | "absent" | "not_applicable";
 	/** Harness environment overrides required to enforce the capsule. */
 	envOverrides: Record<string, string>;
 	/** Verifiable capsule metadata persisted on the run record. */
@@ -206,6 +239,63 @@ function computeConfigHash(payload: unknown): string {
 	return createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 16);
 }
 
+/**
+ * Reads `[windows] sandbox = "unelevated" | "elevated"` from the user's `~/.codex/config.toml`
+ * so Windows isolated/stock Codex runs preserve native restricted-token `workspace-write`
+ * instead of silently downgrading to `read-only` (NEVER returns `danger-full-access`).
+ */
+export function detectCodexWindowsSandboxMode(
+	homeDir = homedir(),
+): "unelevated" | "elevated" | null {
+	const configPath = join(homeDir, ".codex", "config.toml");
+	if (!existsSync(configPath)) return null;
+	try {
+		const raw = readFileSync(configPath, "utf8");
+		let inWindows = false;
+		for (const line of raw.split(/\r?\n/)) {
+			const header = /^\s*\[([^\]]+)\]\s*$/.exec(line);
+			if (header) {
+				inWindows = header[1].trim() === "windows";
+				continue;
+			}
+			if (!inWindows) continue;
+			const m = /^\s*sandbox\s*=\s*"(unelevated|elevated)"\s*(?:#.*)?$/.exec(line);
+			if (m) return m[1] as "unelevated" | "elevated";
+		}
+	} catch {
+		return null;
+	}
+	return null;
+}
+
+function isPathInsideDir(candidate: string, parentDir: string): boolean {
+	const p = resolve(parentDir);
+	const c = resolve(candidate);
+	const pNorm = process.platform === "win32" ? p.toLowerCase() : p;
+	const cNorm = process.platform === "win32" ? c.toLowerCase() : c;
+	return cNorm === pNorm || cNorm.startsWith(`${pNorm}${sep}`);
+}
+
+function renderCodexMcpServerTomlBlock(name: string, entry: CodexMcpEntry, allowEngramWrite: boolean): string {
+	const lines: string[] = [`[mcp_servers.${tomlKeySegment(name)}]`];
+	if (entry.command) {
+		lines.push(`command = ${JSON.stringify(entry.command)}`);
+		const effectiveArgs =
+			isEngramName(name) && !allowEngramWrite
+				? ["mcp", `--tools=${ENGRAM_READ_ONLY_TOOLS_CSV}`]
+				: entry.args;
+		if (effectiveArgs && effectiveArgs.length > 0) {
+			lines.push(`args = [${effectiveArgs.map((a) => JSON.stringify(a)).join(", ")}]`);
+		}
+		if (entry.cwd) {
+			lines.push(`cwd = ${JSON.stringify(entry.cwd)}`);
+		}
+	} else if (entry.url) {
+		lines.push(`url = ${JSON.stringify(entry.url)}`);
+	}
+	return lines.join("\n");
+}
+
 function createCapsuleDir(iduHome: string, runId: string): string {
 	const root = resolve(iduHome, "runtime", "capsules");
 	const dir = resolve(root, sanitizeRunId(runId));
@@ -244,9 +334,11 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 
 	switch (harness) {
 		case "codex": {
+			const codexProfile: CodexCapsuleProfile = options.codexCapsuleProfile ?? "stock_with_residuals";
 			const codexMcpOverrides: string[] = [];
 			const resolvedMcps: string[] = [];
 			const missingMcps: string[] = [];
+			const resolvedEntries: Array<{ name: string; entry: CodexMcpEntry }> = [];
 
 			if (requested.length > 0) {
 				const configPath = join(homeDir, ".codex", "config.toml");
@@ -260,6 +352,7 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 						missingMcps.push(name);
 						continue;
 					}
+					resolvedEntries.push({ name: foundKey!, entry });
 					const seg = tomlKeySegment(foundKey!);
 					if (entry.command) {
 						codexMcpOverrides.push(`mcp_servers.${seg}.command=${JSON.stringify(entry.command)}`);
@@ -281,6 +374,191 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 			}
 
 			baseEnv.IDU_WORKER_ALLOWED_MCPS = resolvedMcps.join(",");
+
+			if (codexProfile === "isolated_codex_home") {
+				const sessionKey = options.codexCapsuleSessionKey?.trim() || options.runId;
+				const capsuleDir = createCapsuleDir(iduHome, `codex-home-${sessionKey}`);
+				const residuals: string[] = [];
+
+				if (isPathInsideDir(capsuleDir, tmpdir())) {
+					if (options.requireCodexHomeOutsideTemp) {
+						cleanupWorkerCapsule(capsuleDir, iduHome);
+						return {
+							codexCapsuleProfile: codexProfile,
+							codexAuthLinkMode: "absent",
+							envOverrides: baseEnv,
+							manifest: {
+								mode,
+								harness,
+								requestedMcps: requested,
+								deniedMcps: denied,
+								resolvedMcps,
+								missingMcps,
+								isolation: "unsupported",
+								residuals: [
+									`Refused isolated CODEX_HOME inside system temp directory ("${capsuleDir}"); codex-cli cannot create helper binaries under %TEMP%.`,
+								],
+								configHash: computeConfigHash({ harness, mode, codexProfile, rejected: "under_temp" }),
+							},
+						};
+					}
+					residuals.push(
+						"CODEX_HOME resides under system temp (acceptable for offline tests only; live codex-cli requires a directory outside %TEMP%).",
+					);
+				}
+
+				// Wire auth.json via OS hardlink (zero credential byte duplication, zero mutation of ~/.codex/auth.json!).
+				const sourceAuthPath = join(homeDir, ".codex", "auth.json");
+				const targetAuthPath = join(capsuleDir, "auth.json");
+				let codexAuthLinkMode: "ntfs_or_posix_hardlink" | "absent" = "absent";
+				if (existsSync(sourceAuthPath)) {
+					try {
+						if (existsSync(targetAuthPath)) {
+							const srcStat = statSync(sourceAuthPath);
+							const dstStat = statSync(targetAuthPath);
+							if (srcStat.ino !== dstStat.ino || srcStat.dev !== dstStat.dev) {
+								unlinkSync(targetAuthPath);
+								linkSync(sourceAuthPath, targetAuthPath);
+							}
+						} else {
+							linkSync(sourceAuthPath, targetAuthPath);
+						}
+						codexAuthLinkMode = "ntfs_or_posix_hardlink";
+					} catch (err) {
+						if (options.requireCodexAuthLink) {
+							cleanupWorkerCapsule(capsuleDir, iduHome);
+							return {
+								codexCapsuleProfile: codexProfile,
+								codexAuthLinkMode: "absent",
+								envOverrides: baseEnv,
+								manifest: {
+									mode,
+									harness,
+									requestedMcps: requested,
+									deniedMcps: denied,
+									resolvedMcps,
+									missingMcps,
+									isolation: "unsupported",
+									residuals: [
+										`Failed to hardlink ~/.codex/auth.json without copying credentials: ${(err as Error).message}`,
+									],
+									configHash: computeConfigHash({ harness, mode, codexProfile, rejected: "auth_hardlink_failed" }),
+								},
+							};
+						}
+						residuals.push(
+							`Could not hardlink ~/.codex/auth.json (${(err as Error).message}); refused to copy credentials.`,
+						);
+					}
+				} else if (options.requireCodexAuthLink) {
+					cleanupWorkerCapsule(capsuleDir, iduHome);
+					return {
+						codexCapsuleProfile: codexProfile,
+						codexAuthLinkMode: "absent",
+						envOverrides: baseEnv,
+						manifest: {
+							mode,
+							harness,
+							requestedMcps: requested,
+							deniedMcps: denied,
+							resolvedMcps,
+							missingMcps,
+							isolation: "unsupported",
+							residuals: ["Missing ~/.codex/auth.json required for isolated CODEX_HOME hardlink."],
+							configHash: computeConfigHash({ harness, mode, codexProfile, rejected: "auth_missing" }),
+						},
+					};
+				}
+
+				const winSandbox =
+					options.codexWindowsSandboxMode !== undefined
+						? options.codexWindowsSandboxMode
+						: process.platform === "win32"
+							? detectCodexWindowsSandboxMode(homeDir)
+							: null;
+				const disableOptional = options.codexDisableOptionalConnectors !== false;
+
+				const tomlLines: string[] = [
+					"# Managed by PODA/IDU-PI isolated CODEX_HOME capsule (global ~/.codex untouched).",
+				];
+				if (options.codexModelConfig?.model?.trim()) {
+					tomlLines.push(`model = ${JSON.stringify(options.codexModelConfig.model.trim())}`);
+				}
+				if (options.codexModelConfig?.effort?.trim()) {
+					tomlLines.push(
+						`model_reasoning_effort = ${JSON.stringify(options.codexModelConfig.effort.trim())}`,
+					);
+				}
+				if (options.codexModelConfig?.serviceTier?.trim()) {
+					tomlLines.push(
+						`service_tier = ${JSON.stringify(options.codexModelConfig.serviceTier.trim())}`,
+					);
+				}
+				tomlLines.push('sandbox_mode = "workspace-write"');
+				tomlLines.push('approval_policy = "never"');
+
+				if (winSandbox === "unelevated" || winSandbox === "elevated") {
+					tomlLines.push("", "[windows]", `sandbox = ${JSON.stringify(winSandbox)}`);
+				}
+
+				if (disableOptional) {
+					tomlLines.push(
+						"",
+						"[agents]",
+						"enabled = false",
+						"",
+						"[features]",
+						"apps = false",
+						"plugins = false",
+						"remote_plugin = false",
+					);
+				}
+
+				for (const item of resolvedEntries) {
+					tomlLines.push("", renderCodexMcpServerTomlBlock(item.name, item.entry, allowEngramWrite));
+				}
+
+				writeFileSync(join(capsuleDir, "config.toml"), `${tomlLines.join("\n")}\n`, "utf8");
+
+				// Honest classification: NEVER declare "certified" until live effective exposure is verified!
+				residuals.push(
+					"isolated_codex_home (unverified live; excludes ~/.codex/AGENTS.md, ~/.codex/skills, codex_apps & plugins, while 4 built-in Codex system skills remain and --ignore-rules stays disabled to preserve project .rules)",
+				);
+
+				const configHash = computeConfigHash({
+					harness,
+					mode,
+					codexProfile,
+					winSandbox,
+					disableOptional,
+					resolvedMcps,
+					modelConfig: options.codexModelConfig ?? null,
+				});
+
+				return {
+					capsuleDir,
+					codexMcpOverrides: [],
+					codexCapsuleProfile: codexProfile,
+					preserveCapsuleForResume: options.preserveForResume ?? true,
+					codexAuthLinkMode,
+					envOverrides: {
+						...baseEnv,
+						CODEX_HOME: capsuleDir,
+					},
+					manifest: {
+						mode,
+						harness,
+						requestedMcps: requested,
+						deniedMcps: denied,
+						resolvedMcps,
+						missingMcps,
+						isolation: "stock_with_residuals",
+						residuals,
+						configHash,
+					},
+				};
+			}
+
 			const residuals = ["~/.codex/AGENTS.md still loads under --ignore-user-config (R-06)"];
 			const configHash = computeConfigHash({
 				harness,
@@ -291,6 +569,9 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 
 			return {
 				codexMcpOverrides,
+				codexCapsuleProfile: "stock_with_residuals",
+				preserveCapsuleForResume: false,
+				codexAuthLinkMode: "not_applicable",
 				envOverrides: baseEnv,
 				manifest: {
 					mode,

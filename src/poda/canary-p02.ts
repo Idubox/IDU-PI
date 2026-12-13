@@ -50,6 +50,33 @@ export const P02_1_PROVISIONAL_CODEX_BUDGET = {
 	} satisfies QuotaBudgetControls,
 } as const;
 
+/**
+ * PODA P02.1.2 — Optional isolated `CODEX_HOME` capsule profile specification.
+ * Kept strictly separate from `stock_with_residuals` so future comparisons remain
+ * methodologically valid. NEVER declared `certified` before live exposure verification.
+ */
+export const P02_1_2_ISOLATED_CODEX_PROFILE_SPEC = {
+	profileId: "isolated_codex_home" as const,
+	comparisonBaselineProfileId: "stock_with_residuals" as const,
+	declaredIsolationBeforeLiveVerification: "stock_with_residuals" as const,
+	mustResideOutsideSystemTemp: true as const,
+	authWiringMode: "ntfs_or_posix_hardlink_no_credential_copy" as const,
+	sandboxMode: "workspace-write" as const,
+	approvalPolicy: "never" as const,
+	forbidsDangerouslyBypass: true as const,
+	preservesProjectExecpolicyRules: true as const,
+	windowsSandboxBackendMirroredFromOperator: ["unelevated", "elevated"] as const,
+	disabledOptionalConnectors: ["features.apps=false", "features.plugins=false", "features.remote_plugin=false", "agents.enabled=false"] as const,
+	preservesCapsuleAcrossResumeTurns: true as const,
+	supportsFutureReadOnlyEngramOptIn: true as const,
+	budgetUnchangedFromP021: {
+		maxProcesses: 2,
+		maxExperiment5hPp: 5,
+		maxExperimentWeeklyPp: 2,
+		additionalMonetarySpendUsd: 0,
+	},
+} as const;
+
 export interface IduPiReusableMechanism {
 	modulePath: string;
 	capability: string;

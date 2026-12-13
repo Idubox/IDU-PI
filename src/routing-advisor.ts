@@ -171,7 +171,9 @@ export interface TokenTelemetryBreakdown {
 
 export type QuotaAttributionStatus =
 	| "observed_account_delta_concurrent_possible"
+	| "idle_window_anchored_concurrent_possible"
 	| "window_reset_unattributable"
+	| "anomalous_timestamp_shift_unattributable"
 	| "telemetry_insufficient"
 	| "unknown_quota_exception"
 	| "not_applicable";

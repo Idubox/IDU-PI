@@ -42,6 +42,8 @@ import type {
 	TokenTelemetryBreakdown,
 } from "../routing-advisor.js";
 import type { CapsuleIsolationLevel, CapsuleMode } from "../types.js";
+import type { CodexCapsuleProfile } from "../worker-capsule.js";
+import type { CodexRolloutTelemetrySummary } from "./codex-rollout.js";
 
 // ---------------------------------------------------------------------------
 // 1. Session Identity, Cache State & Absence Catch-Up (Conditions 5 & 6)
@@ -350,12 +352,23 @@ export interface PodaExecutorResponse {
 	interruptionCause?: string | null;
 	/** Config-level capsule isolation actually achieved (kept distinct from OS kernel sandboxing). */
 	capsuleIsolation?: CapsuleIsolationLevel;
+	/** Active Codex capsule profile (`"stock_with_residuals"` vs `"isolated_codex_home"`). */
+	codexCapsuleProfile?: CodexCapsuleProfile;
 	/** Explicit config/prompt residuals (e.g. Codex `~/.codex/AGENTS.md` under `--ignore-user-config`). */
 	capsuleResiduals?: string[];
 	/** Requested provider service/speed tier (e.g. `"fast"`), strictly separate from `observedServiceTier`. */
 	requestedServiceTier?: string | null;
-	/** Effectively observed service/speed tier echoed by provider stream, or `null` when unknown. */
+	/** Effectively observed service/speed tier echoed by provider stream or rollout, or `null` when unknown. */
 	observedServiceTier?: string | null;
+	/** Effective runtime policies observed from rollout `turn_context`, when available. */
+	effectivePolicies?: {
+		sandboxPolicy: string | null;
+		approvalPolicy: string | null;
+		observedServiceTier: string | null;
+		source: string;
+	} | null;
+	/** Optional sanitized read-only rollout telemetry summary (never stores raw prompts or credentials). */
+	rolloutTelemetry?: CodexRolloutTelemetrySummary | null;
 	/** Number of actual OS agent processes spawned (0 for dry-run/simulated, 1 for real spawn). */
 	agentProcessesStarted?: number;
 	/** Raw provider stream events (`step_finish` for OpenCode, `turn.completed` for Codex). */

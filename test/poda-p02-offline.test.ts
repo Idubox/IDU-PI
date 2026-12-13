@@ -1,15 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildWorkerArgs } from "../src/cmdline.js";
 import { createDefaultControlPlaneAuthority } from "../src/idu-do.js";
 import {
 	buildP02ContinuityMatrixSpec,
 	describeIduPiReusableContinuityAndMemoryArchitecture,
+	P02_1_2_ISOLATED_CODEX_PROFILE_SPEC,
 	P02_1_PROVISIONAL_CODEX_BUDGET,
 } from "../src/poda/canary-p02.js";
+import { parseCodexRolloutJsonl } from "../src/poda/codex-rollout.js";
 import { PodaController } from "../src/poda/controller.js";
 import {
 	CodexRealStockExecutorAdapter,
@@ -28,6 +30,7 @@ import { buildSessionIdentity } from "../src/poda/stores.js";
 import type { PodaExecutorPlan } from "../src/poda/types.js";
 import { readExperienceRecords, type RouteCandidate } from "../src/routing-advisor.js";
 import type { IduConfig, QuotaSnapshot } from "../src/types.js";
+import { cleanupWorkerCapsule, prepareWorkerCapsule } from "../src/worker-capsule.js";
 
 const CODEX_ATTESTATION: LiveModelAttestation = {
 	harness: "codex",
@@ -171,9 +174,14 @@ test("P02.0 Codex driver preserves stock_with_residuals, documents AGENTS.md/ski
 		mkdirSync(join(codexDir, "rules"), { recursive: true });
 		writeFileSync(join(codexDir, "AGENTS.md"), "# residual instructions", "utf8");
 
-		const codexCfg = makeCodexConfig(dir, dir);
+		const codexCfg = makeCodexConfig(dir, dir, { codexWindowsSandboxMode: "unelevated" });
 		const extraOverrides = REAL_HARNESS_DRIVERS.codex.buildExtraCodexConfigOverrides!(codexCfg);
-		assert.deepEqual(extraOverrides, ['service_tier="fast"']);
+		assert.deepEqual(extraOverrides, [
+			'sandbox_mode="workspace-write"',
+			'approval_policy="never"',
+			'windows.sandbox="unelevated"',
+			'service_tier="fast"',
+		]);
 
 		const minimalCfg: IduConfig = {
 			version: "2.4.0",
@@ -200,15 +208,17 @@ test("P02.0 Codex driver preserves stock_with_residuals, documents AGENTS.md/ski
 		assert.equal(
 			safeArgs.includes("--dangerously-bypass-approvals-and-sandbox"),
 			false,
-			"P02.1 Correction #1: --dangerously-bypass-approvals-and-sandbox MUST be eliminated",
+			"P02.1/P02.1.2 hard rule: --dangerously-bypass-approvals-and-sandbox MUST be eliminated",
 		);
-		assert.deepEqual(safeArgs.slice(0, 5), [
-			"--sandbox",
-			"workspace-write",
-			"--ask-for-approval",
-			"never",
+		assert.equal(
+			safeArgs[0],
 			"exec",
-		]);
+			"P02.1.2 empirical fix: subcommand -c overrides must follow `exec` (never ignored top-level --sandbox/--ask-for-approval before exec)",
+		);
+		assert.equal(safeArgs.includes("--ask-for-approval"), false);
+		assert.ok(safeArgs.includes('sandbox_mode="workspace-write"'));
+		assert.ok(safeArgs.includes('approval_policy="never"'));
+		assert.ok(safeArgs.includes('windows.sandbox="unelevated"'));
 		assert.ok(safeArgs.includes("--ignore-user-config"));
 		assert.equal(
 			safeArgs.includes("--ignore-rules"),
@@ -218,6 +228,37 @@ test("P02.0 Codex driver preserves stock_with_residuals, documents AGENTS.md/ski
 		assert.ok(safeArgs.includes('service_tier="fast"'));
 		assert.ok(safeArgs.includes('model_reasoning_effort="medium"'));
 		assert.ok(safeArgs.includes("gpt-6.3-astra"));
+
+		// Verify identical subcommand -c placement on `exec resume <UUID>`!
+		const builtResume = buildWorkerArgs(
+			{
+				harness: "codex",
+				model: codexCfg.modelAttestation.model,
+				effort: codexCfg.modelAttestation.effort ?? undefined,
+				permissions: "workspace",
+				timeoutMs: 60_000,
+			},
+			"Add regression test",
+			[],
+			minimalCfg,
+			{
+				stock: true,
+				homeDir: dir,
+				isResumed: true,
+				nativeSessionId: "0194f2a4-7b1d-4d2c-9a51-6e3a2c4b9e11",
+				capsuleCodexMcpOverrides: extraOverrides,
+			},
+		);
+		const safeResumeArgs = REAL_HARNESS_DRIVERS.codex.transformBuiltArgs!(builtResume.args, codexCfg);
+		assert.deepEqual(safeResumeArgs.slice(0, 3), [
+			"exec",
+			"resume",
+			"0194f2a4-7b1d-4d2c-9a51-6e3a2c4b9e11",
+		]);
+		assert.ok(safeResumeArgs.includes('sandbox_mode="workspace-write"'));
+		assert.ok(safeResumeArgs.includes('approval_policy="never"'));
+		assert.ok(safeResumeArgs.includes('windows.sandbox="unelevated"'));
+		assert.equal(safeResumeArgs.includes("--dangerously-bypass-approvals-and-sandbox"), false);
 
 		const cfg = codexCfg;
 
@@ -595,6 +636,347 @@ test("P02.0 Simulated Codex + OpenCode shared PodaController validates codex_inc
 		assert.equal(matrix.regimes.length, 4);
 		assert.ok(matrix.regimes.every((r) => r.assumesNewSessionIsCold === false));
 		assert.equal(matrix.futureFourWayComparisonArms.length, 4);
+		assert.equal(P02_1_2_ISOLATED_CODEX_PROFILE_SPEC.budgetUnchangedFromP021.maxExperiment5hPp, 5);
+		assert.equal(P02_1_2_ISOLATED_CODEX_PROFILE_SPEC.budgetUnchangedFromP021.maxExperimentWeeklyPp, 2);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("P02.1.2 Quota regression with exact sanitized P02.1 records: distinguishes idle-window anchoring, real reset, anomalous shift, insufficient telemetry, and concurrent usage", () => {
+	// 1. Exact sanitized P02.1 records (RunId p02.1-dd38582-20261213-132624):
+	//    Pre-Step-2:  capturedAt=16:26:54.639Z, 5h=100% resetsAt=21:26:55.000Z (floating idle clock), week=94% resetsAt=2026-12-19T14:23:22.000Z
+	//    Post-Step-2: capturedAt=16:27:18.784Z, 5h=97%  resetsAt=21:27:02.000Z (+7s anchor shift),     week=93% resetsAt=2026-12-19T14:23:22.000Z
+	const p021Pre = makeQuotaSnapshot({
+		capturedAt: "2026-12-13T16:26:54.639Z",
+		rem5h: 100,
+		resets5h: "2026-12-13T21:26:55.000Z",
+		remWeek: 94,
+		resetsWeek: "2026-12-19T14:23:22.000Z",
+	});
+	const p021Post = makeQuotaSnapshot({
+		capturedAt: "2026-12-13T16:27:18.784Z",
+		rem5h: 97,
+		resets5h: "2026-12-13T21:27:02.000Z",
+		remWeek: 93,
+		resetsWeek: "2026-12-19T14:23:22.000Z",
+	});
+
+	const anchored = evaluateObservedQuotaDelta(p021Pre, p021Post, {
+		expectedHarness: "codex",
+		expectedModel: "gpt-6.3-astra",
+		expectedPlan: "plus",
+		elapsedWallClockMs: 23_496,
+	});
+	assert.equal(anchored.attributionStatus, "idle_window_anchored_concurrent_possible");
+	assert.equal(anchored.window5hKind, "idle_window_anchored_concurrent_possible");
+	assert.equal(anchored.windowWeeklyKind, "normal_concurrent_possible");
+	assert.equal(anchored.window5hPp, 3);
+	assert.equal(anchored.windowWeeklyPp, 1);
+
+	// Even with 3pp conservatively attributed, 3 + 2.5 = 5.5 > 5pp MUST STILL BLOCK Turn 2!
+	const dir = mkdtempSync(join(tmpdir(), "p0212-quota-cap-"));
+	try {
+		const cfg = makeCodexConfig(dir, dir);
+		const postAnchoredViolations = validateLiveQuotaSnapshot({
+			snapshot: p021Post,
+			config: cfg,
+			cumulativeUsage: {
+				...createEmptyCumulativeUsage(),
+				observed5hPpUsed: anchored.window5hPp!,
+				observedWeeklyPpUsed: anchored.windowWeeklyPp!,
+			},
+			nowMs: Date.parse("2026-12-13T16:27:20.000Z"),
+		});
+		assert.ok(
+			postAnchoredViolations.some((v) => v.detail.includes("Experiment 5h quota cap")),
+			"Unchanged 5pp cap MUST still block Turn 2 when Step 2 consumed 3pp + 2.5pp estimate = 5.5pp",
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+
+	// 2. Real reset on active window (<100% before, resetsAt changed) -> window_reset_unattributable (fail-closed!)
+	const activeReset = evaluateObservedQuotaDelta(
+		makeQuotaSnapshot({
+			capturedAt: "2026-12-13T16:26:54.639Z",
+			rem5h: 82,
+			resets5h: "2026-12-13T16:27:05.000Z",
+			remWeek: 94,
+			resetsWeek: "2026-12-19T14:23:22.000Z",
+		}),
+		makeQuotaSnapshot({
+			capturedAt: "2026-12-13T16:27:18.784Z",
+			rem5h: 98,
+			resets5h: "2026-12-13T21:27:10.000Z",
+			remWeek: 93,
+			resetsWeek: "2026-12-19T14:23:22.000Z",
+		}),
+		{ elapsedWallClockMs: 24_000 },
+	);
+	assert.equal(activeReset.attributionStatus, "window_reset_unattributable");
+	assert.equal(activeReset.window5hPp, null);
+
+	// 3. Anomalous timestamp shift: backwards resetsAt -> anomalous_timestamp_shift_unattributable (fail-closed!)
+	const backwardsShift = evaluateObservedQuotaDelta(
+		p021Pre,
+		makeQuotaSnapshot({
+			capturedAt: "2026-12-13T16:27:18.784Z",
+			rem5h: 97,
+			resets5h: "2026-12-13T21:25:00.000Z",
+			remWeek: 93,
+			resetsWeek: "2026-12-19T14:23:22.000Z",
+		}),
+		{ elapsedWallClockMs: 23_496 },
+	);
+	assert.equal(backwardsShift.attributionStatus, "anomalous_timestamp_shift_unattributable");
+	assert.equal(backwardsShift.window5hPp, null);
+
+	// 4. Anomalous timestamp shift: 100% -> 100% floating clock without consumption -> fail-closed!
+	const idleNoDropShift = evaluateObservedQuotaDelta(
+		p021Pre,
+		makeQuotaSnapshot({
+			capturedAt: "2026-12-13T16:27:18.784Z",
+			rem5h: 100,
+			resets5h: "2026-12-13T21:27:19.000Z",
+			remWeek: 94,
+			resetsWeek: "2026-12-19T14:23:22.000Z",
+		}),
+		{ elapsedWallClockMs: 23_496 },
+	);
+	assert.equal(idleNoDropShift.attributionStatus, "anomalous_timestamp_shift_unattributable");
+	assert.equal(idleNoDropShift.window5hPp, null);
+
+	// 5. Anomalous capturedAt ordering (after < before) -> fail-closed!
+	const reversedCaptured = evaluateObservedQuotaDelta(p021Post, p021Pre);
+	assert.equal(reversedCaptured.attributionStatus, "anomalous_timestamp_shift_unattributable");
+	assert.equal(reversedCaptured.window5hPp, null);
+
+	// 6. Mismatched plan/harness or stale snapshot -> telemetry_insufficient (fail-closed!)
+	const wrongPlan = evaluateObservedQuotaDelta(p021Pre, { ...p021Post, plan: "pro" });
+	assert.equal(wrongPlan.attributionStatus, "telemetry_insufficient");
+	assert.equal(wrongPlan.window5hPp, null);
+});
+
+test("P02.1.2 Isolated CODEX_HOME capsule hardlinks auth without copying, enforces workspace-write+never+windows.sandbox, disables codex_apps/plugins, preserves resume capsule, and stays non-certified", () => {
+	// Place isolated test root under ~/.idu/runtime/ to test outside-%TEMP% enforcement cleanly!
+	const probeRoot = join(homedir(), ".idu", "runtime", `_p0212-test-${Date.now()}-${process.pid}`);
+	const fakeHome = join(probeRoot, "home");
+	const fakeIduHome = join(probeRoot, "idu");
+	mkdirSync(join(fakeHome, ".codex"), { recursive: true });
+	mkdirSync(fakeIduHome, { recursive: true });
+	const authContent = JSON.stringify({ auth_mode: "chatgpt", tokens: { access_token: "synthetic-not-a-secret" } });
+	const srcAuth = join(fakeHome, ".codex", "auth.json");
+	writeFileSync(srcAuth, authContent, "utf8");
+	writeFileSync(
+		join(fakeHome, ".codex", "config.toml"),
+		'model = "gpt-6.3-astra"\n[windows]\nsandbox = "unelevated"\n[mcp_servers.engram]\ncommand = "engram"\nargs = ["mcp"]\n',
+		"utf8",
+	);
+
+	try {
+		// 1. Refuses CODEX_HOME inside %TEMP% when requireCodexHomeOutsideTemp=true!
+		const underTempIdu = mkdtempSync(join(tmpdir(), "p0212-under-temp-"));
+		try {
+			const rejected = prepareWorkerCapsule({
+				harness: "codex",
+				runId: "r-temp",
+				codexCapsuleProfile: "isolated_codex_home",
+				codexCapsuleSessionKey: "sess-temp",
+				homeDir: fakeHome,
+				iduHome: underTempIdu,
+				requireCodexHomeOutsideTemp: true,
+				requireCodexAuthLink: true,
+			});
+			assert.equal(rejected.manifest.isolation, "unsupported");
+			assert.ok(rejected.manifest.residuals.some((r) => r.includes("%TEMP%")));
+		} finally {
+			rmSync(underTempIdu, { recursive: true, force: true });
+		}
+
+		// 2. Prepares isolated CODEX_HOME outside %TEMP% with hardlinked auth + optional read-only Engram compatibility!
+		const cap = prepareWorkerCapsule({
+			harness: "codex",
+			runId: "r-iso-1",
+			allowedMcps: ["engram", "idu-pi"],
+			allowEngramWrite: false,
+			codexCapsuleProfile: "isolated_codex_home",
+			codexCapsuleSessionKey: "sess-iso-1",
+			codexModelConfig: { model: "gpt-6.3-astra", effort: "medium", serviceTier: "fast" },
+			codexWindowsSandboxMode: "unelevated",
+			codexDisableOptionalConnectors: true,
+			homeDir: fakeHome,
+			iduHome: fakeIduHome,
+			requireCodexHomeOutsideTemp: true,
+			requireCodexAuthLink: true,
+			preserveForResume: true,
+		});
+		assert.equal(cap.codexCapsuleProfile, "isolated_codex_home");
+		assert.equal(cap.preserveCapsuleForResume, true);
+		assert.equal(cap.codexAuthLinkMode, "ntfs_or_posix_hardlink");
+		assert.equal(cap.manifest.isolation, "stock_with_residuals", "MUST NOT declare certified before live exposure verification");
+		assert.deepEqual(cap.manifest.deniedMcps, ["idu-pi"]);
+		assert.deepEqual(cap.manifest.resolvedMcps, ["engram"]);
+		assert.ok(cap.capsuleDir && cap.envOverrides.CODEX_HOME === cap.capsuleDir);
+
+		// Verify NTFS/POSIX hardlink shares inode with source auth.json (zero byte duplication!)
+		const dstAuth = join(cap.capsuleDir!, "auth.json");
+		assert.equal(statSync(srcAuth).ino, statSync(dstAuth).ino);
+
+		// Verify generated config.toml disables codex_apps/plugins/agents, keeps workspace-write+never+windows.sandbox, and forces Engram read-only!
+		const cfgToml = readFileSync(join(cap.capsuleDir!, "config.toml"), "utf8");
+		assert.ok(cfgToml.includes('sandbox_mode = "workspace-write"'));
+		assert.ok(cfgToml.includes('approval_policy = "never"'));
+		assert.ok(cfgToml.includes('sandbox = "unelevated"'));
+		assert.ok(cfgToml.includes("[agents]\nenabled = false"));
+		assert.ok(cfgToml.includes("apps = false"));
+		assert.ok(cfgToml.includes("plugins = false"));
+		assert.ok(cfgToml.includes("remote_plugin = false"));
+		assert.ok(cfgToml.includes("--tools="));
+
+		// Verify isolated_codex_home strips --ignore-user-config while preserving subcommand -c overrides!
+		const isoCfg = makeCodexConfig(probeRoot, fakeHome, {
+			iduHome: fakeIduHome,
+			codexCapsuleProfile: "isolated_codex_home",
+			codexWindowsSandboxMode: "unelevated",
+		});
+		const extra = REAL_HARNESS_DRIVERS.codex.buildExtraCodexConfigOverrides!(isoCfg);
+		const minimalCfg: IduConfig = {
+			version: "2.4.0",
+			oneOrchestratorRule: { enabled: true, allowRecursiveDelegation: false },
+			defaultTimeoutMs: 60_000,
+			maxConcurrentWorkers: 1,
+			clis: {},
+		};
+		const built = buildWorkerArgs(
+			{ harness: "codex", model: "gpt-6.3-astra", effort: "medium", permissions: "workspace", timeoutMs: 60_000 },
+			"Fix bug",
+			[],
+			minimalCfg,
+			{ stock: true, homeDir: fakeHome, capsuleCodexMcpOverrides: extra },
+		);
+		const transformed = REAL_HARNESS_DRIVERS.codex.transformBuiltArgs!(built.args, isoCfg);
+		assert.equal(transformed.includes("--ignore-user-config"), false);
+		assert.equal(transformed.includes("--dangerously-bypass-approvals-and-sandbox"), false);
+		assert.equal(transformed.includes("--ignore-rules"), false);
+		assert.ok(transformed.includes('sandbox_mode="workspace-write"'));
+		assert.ok(transformed.includes('approval_policy="never"'));
+
+		// Cleanup removes capsuleDir WITHOUT affecting original ~/.codex/auth.json!
+		assert.equal(cleanupWorkerCapsule(cap.capsuleDir, fakeIduHome), true);
+		assert.equal(existsSync(cap.capsuleDir!), false);
+		assert.equal(existsSync(srcAuth), true);
+		assert.equal(readFileSync(srcAuth, "utf8"), authContent);
+	} finally {
+		rmSync(probeRoot, { recursive: true, force: true });
+	}
+});
+
+test("P02.1.2 Read-only Codex rollout reader extracts 6 deduplicated internal calls, firstCallCacheReuseRatio, effective policies, and structural context without storing raw prompts or credentials", async () => {
+	// Sanitized structural replay of P02.1 RunId p02.1-dd38582-20261213-132624 rollout + injected duplicate cumulative frame!
+	const lines = [
+		{ type: "session_meta", timestamp: "2026-12-13T16:26:56.000Z", payload: { id: "01a2703a-9077-70a2-bd4e-f8b72524f938", cli_version: "0.177.3" } },
+		{ type: "turn_context", timestamp: "2026-12-13T16:26:56.100Z", payload: { model: "gpt-6.3-astra", effort: "medium", service_tier: null, approval_policy: "on-request", sandbox_policy: { type: "read-only" } } },
+		{ type: "response_item", payload: { type: "message", role: "developer", content: [{ type: "input_text", text: "X".repeat(18141) }] } },
+		{ type: "response_item", payload: { type: "message", role: "developer", content: [{ type: "input_text", text: `<skills_instructions> ${"(a/SKILL.md) ".repeat(67)} </skills_instructions>` }] } },
+		{ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: `# AGENTS.md instructions <!-- idu-pi:fleet --> ${"A".repeat(13100)}` }] } },
+		{ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Fix the bug in src/duration.mjs so node --test passes and reject zero or negative values with RangeError. Do not add dependencies." }] } },
+		{ type: "event_msg", timestamp: "2026-12-13T16:27:02.626Z", payload: { type: "token_count", info: { last_token_usage: { input_tokens: 17719, cached_input_tokens: 9600, cache_write_input_tokens: 0, output_tokens: 190, reasoning_output_tokens: 0 }, total_token_usage: { input_tokens: 17719, output_tokens: 190 } }, rate_limits: { primary: { used_percent: 0, window_minutes: 300, resets_at: 1797197218 }, secondary: { used_percent: 6, window_minutes: 10080, resets_at: 1797690202 }, credits: { has_credits: false }, plan_type: "plus" } } },
+		// Duplicate cumulative frame (MUST be skipped so calls/tokens are NOT double-counted!)
+		{ type: "event_msg", timestamp: "2026-12-13T16:27:02.700Z", payload: { type: "token_count", info: { last_token_usage: { input_tokens: 17719, cached_input_tokens: 9600, cache_write_input_tokens: 0, output_tokens: 190, reasoning_output_tokens: 0 }, total_token_usage: { input_tokens: 17719, output_tokens: 190 } } } },
+		{ type: "event_msg", timestamp: "2026-12-13T16:27:06.424Z", payload: { type: "token_count", info: { last_token_usage: { input_tokens: 17954, cached_input_tokens: 17792, cache_write_input_tokens: 0, output_tokens: 140, reasoning_output_tokens: 0 }, total_token_usage: { input_tokens: 35673, output_tokens: 330 } } } },
+		{ type: "event_msg", timestamp: "2026-12-13T16:27:09.632Z", payload: { type: "token_count", info: { last_token_usage: { input_tokens: 18138, cached_input_tokens: 18048, cache_write_input_tokens: 0, output_tokens: 86, reasoning_output_tokens: 0 }, total_token_usage: { input_tokens: 53811, output_tokens: 416 } } } },
+		{ type: "response_item", payload: { type: "custom_tool_call_output", output: '[{"type":"input_text","text":"{\\"server\\":\\"codex_apps\\"}"}]' } },
+		{ type: "event_msg", timestamp: "2026-12-13T16:27:13.053Z", payload: { type: "token_count", info: { last_token_usage: { input_tokens: 18301, cached_input_tokens: 18176, cache_write_input_tokens: 0, output_tokens: 108, reasoning_output_tokens: 0 }, total_token_usage: { input_tokens: 72112, output_tokens: 524 } } } },
+		{ type: "event_msg", timestamp: "2026-12-13T16:27:15.251Z", payload: { type: "token_count", info: { last_token_usage: { input_tokens: 29355, cached_input_tokens: 18304, cache_write_input_tokens: 0, output_tokens: 66, reasoning_output_tokens: 0 }, total_token_usage: { input_tokens: 101467, output_tokens: 590 } } } },
+		{ type: "event_msg", timestamp: "2026-12-13T16:27:18.059Z", payload: { type: "token_count", info: { last_token_usage: { input_tokens: 29480, cached_input_tokens: 29312, cache_write_input_tokens: 0, output_tokens: 50, reasoning_output_tokens: 0 }, total_token_usage: { input_tokens: 130947, output_tokens: 640 } } } },
+	];
+
+	const parsed = parseCodexRolloutJsonl(lines.map((l) => JSON.stringify(l)).join("\n"));
+	assert.equal(parsed.sessionId, "01a2703a-9077-70a2-bd4e-f8b72524f938");
+	assert.equal(parsed.cliVersion, "0.177.3");
+	assert.equal(parsed.internalModelCallsObserved, 6, "Duplicate cumulative frame MUST be deduplicated (6 calls, not 7)");
+	assert.equal(parsed.internalModelCallsCertainty, "rollout_exact");
+	assert.equal(parsed.aggregatedTokens.inputTokens, 130947);
+	assert.equal(parsed.aggregatedTokens.cachedInputTokens, 111232);
+	assert.equal(parsed.aggregatedTokens.outputTokens, 640);
+	assert.equal(parsed.aggregatedTokens.grossTokens, 131587);
+	assert.equal(parsed.aggregatedTokens.newTokens, 20355);
+	assert.equal(parsed.aggregatedTokens.aggregateCacheReuseRatio, 0.8494);
+	assert.equal(parsed.firstCallCacheReuseRatio, 0.5418);
+	// Call #5 observed input increment (29355 - 18301 = 11054) reported strictly as observed delta, NOT causal claim!
+	assert.equal(parsed.perCallTokens[4].observedInputDeltaFromPreviousCall, 11054);
+	assert.equal(parsed.effectivePolicies.sandboxPolicy, "read-only");
+	assert.equal(parsed.effectivePolicies.approvalPolicy, "on-request");
+	assert.equal(parsed.effectivePolicies.observedServiceTier, null);
+	assert.equal(parsed.effectiveContext.rawContentStored, false);
+	assert.equal(parsed.effectiveContext.loadedSkillRefsCount, 67);
+	assert.equal(parsed.effectiveContext.loadedIduPiFleetInstructions, true);
+	assert.equal(parsed.effectiveContext.loadedEngramInstructions, false);
+	assert.equal(parsed.effectiveContext.codexAppsObservedInOutputs, true);
+	assert.equal(parsed.effectiveContext.userTaskPromptChars, 130);
+	assert.ok(parsed.notes.some((n) => n.includes("Deduplicated 1")));
+
+	// Verify end-to-end integration with CodexRealStockExecutorAdapter (preserving isolated capsule for resume & inspecting rollout)!
+	const dir = mkdtempSync(join(tmpdir(), "p0212-rollout-e2e-"));
+	try {
+		const fakeHome = join(dir, "home");
+		const fakeIduHome = join(dir, "idu");
+		mkdirSync(join(fakeHome, ".codex"), { recursive: true });
+		mkdirSync(fakeIduHome, { recursive: true });
+		writeFileSync(join(fakeHome, ".codex", "auth.json"), '{"auth_mode":"chatgpt"}', "utf8");
+
+		const threadId = "01a2703a-9077-70a2-bd4e-f8b72524f938";
+		// Simulated child writes a valid rollout inside process.env.CODEX_HOME/sessions/2026/12/13/ and emits stdout JSONL.
+		const fakeScript = `
+			const fs = require("node:fs");
+			const path = require("node:path");
+			const sessDir = path.join(process.env.CODEX_HOME, "sessions", "2026", "12", "13");
+			fs.mkdirSync(sessDir, { recursive: true });
+			const rollout = [
+				JSON.stringify({ type: "session_meta", payload: { id: "${threadId}", cli_version: "0.177.3" } }),
+				JSON.stringify({ type: "turn_context", payload: { model: "gpt-6.3-astra", effort: "medium", service_tier: null, approval_policy: "never", sandbox_policy: { type: "workspace-write" } } }),
+				JSON.stringify({ type: "event_msg", timestamp: "2026-12-13T16:30:01Z", payload: { type: "token_count", info: { last_token_usage: { input_tokens: 5000, cached_input_tokens: 2500, output_tokens: 100 }, total_token_usage: { input_tokens: 5000, output_tokens: 100 } } } }),
+			].join("\\n") + "\\n";
+			fs.writeFileSync(path.join(sessDir, "rollout-2026-12-13T13-30-00-${threadId}.jsonl"), rollout, "utf8");
+			console.log(JSON.stringify({ type: "thread.started", thread_id: "${threadId}" }));
+			console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 5000, cached_input_tokens: 2500, output_tokens: 100 } }));
+		`;
+		let q = 0;
+		const adapter = new CodexRealStockExecutorAdapter(
+			makeCodexConfig(dir, fakeHome, {
+				iduHome: fakeIduHome,
+				codexCapsuleProfile: "isolated_codex_home",
+				codexWindowsSandboxMode: "unelevated",
+				requireCodexHomeOutsideTemp: false,
+				requireCodexAuthLink: true,
+				nowMsFn: () => Date.parse("2026-12-13T16:30:01.000Z"),
+				quotaReader: async () => {
+					q += 1;
+					return q === 1
+						? makeQuotaSnapshot({ rem5h: 100, remWeek: 94, capturedAt: "2026-12-13T16:30:00.000Z", resets5h: "2026-12-13T21:30:00.000Z" })
+						: makeQuotaSnapshot({ rem5h: 99, remWeek: 94, capturedAt: "2026-12-13T16:30:05.000Z", resets5h: "2026-12-13T21:30:04.000Z" });
+				},
+				testCommandOverride: { command: process.execPath, args: ["-e", fakeScript] },
+			}),
+		);
+
+		const res = await adapter.execute(makeCodexPlan({ sessionId: "sess-rollout-1" }));
+		assert.equal(res.ok, true);
+		assert.equal(res.codexCapsuleProfile, "isolated_codex_home");
+		assert.equal(res.observedModelInferences, 1);
+		assert.equal(res.inferenceCountSemantics, "exact_provider_calls");
+		assert.equal(res.firstStepCacheReuseRatio, 0.5);
+		assert.equal(res.effectivePolicies?.sandboxPolicy, "workspace-write");
+		assert.equal(res.effectivePolicies?.approvalPolicy, "never");
+		assert.equal(res.effectivePolicies?.observedServiceTier, null);
+		assert.equal(res.quotaDelta?.attributionStatus, "idle_window_anchored_concurrent_possible");
+		assert.equal(res.quotaDelta?.window5hPp, 1);
+		assert.equal(adapter.auditLog[0].capsulePreservedForResume, true);
+		const preservedDir = adapter.getPreservedCapsuleDir("sess-rollout-1");
+		assert.ok(preservedDir && existsSync(preservedDir), "Isolated CODEX_HOME MUST stay preserved for resume turns");
+		assert.equal(adapter.cleanupSessionCapsule("sess-rollout-1"), true);
+		assert.equal(existsSync(preservedDir!), false);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
