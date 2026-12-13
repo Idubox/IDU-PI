@@ -1,51 +1,80 @@
 /**
- * PODA P01 — Controlled Real Stock Executor Adapter (OpenCode first, contract agnostic).
+ * PODA P01 / P02.0 — Harness-Agnostic Controlled Real Stock Executor Adapter
+ * (Shared core with thin drivers for OpenCode and Codex; zero duplication).
  *
- * Reuses existing IDU-PI modules without duplication:
+ * Reuses existing IDU-PI modules directly:
  * - `prepareWorkerCapsule` / `cleanupWorkerCapsule` (`src/worker-capsule.ts`)
  * - `buildWorkerArgs` / `unwrapCmdExecutable` (`src/cmdline.ts`)
  * - `buildWorkerSpawnEnv` (`src/runner.ts`)
+ * - `codexQuotaSource` (`src/quota.ts`)
  * - `extractUsage` (`src/usage.ts`)
- * - `extractNativeSessionId` (`src/session-ids.ts`)
+ * - `extractNativeSessionId` / `isUuid` (`src/session-ids.ts`)
  * - `killProcessTree` (`src/process-utils.ts`, Windows `taskkill /T /F` + POSIX pgkill)
  *
- * Strict guarantees:
- * 1. S0 capsule only (0 external MCPs, no `idu_do`, no proxies, no external classifiers).
+ * Architectural guarantees:
+ * 1. Separates config-level capsule isolation (`certified` for OpenCode S0 vs
+ *    `stock_with_residuals` for Codex S0 with explicit residuals) from OS kernel
+ *    sandboxing (`osKernelSandboxActive: false` unless externally containerized).
  * 2. Dry-run by default; live execution requires explicit authorization + valid budget.
- * 3. Unknown OpenCode quota is NEVER treated as 0 or unlimited; requires an explicit,
- *    bounded experimental exception (`scope: "canary_d0_only"`, capped process count).
- * 4. Separates preventive limits (enforced BEFORE spawn) from reactive limits (enforced
- *    during stream; cannot retroactively prevent provider consumption already incurred).
- * 5. Never equates `step_finish` / `turn.completed` 1:1 with individual model calls:
- *    reports `streamStepEventsObserved` separately from `observedModelInferences` (`null`
- *    when provider semantics are aggregated/unproven).
- * 6. Forbids silent fallback to paid models or other providers.
- * 7. D0 synthetic ONLY in P01; internal `data-tiers.ts` tables are explicitly flagged as
- *    NOT contractual legal proof of privacy or ZDR.
- * 8. Full Windows process-tree termination + guaranteed capsule cleanup in `finally` +
- *    `outcomeUnknown: true` without automatic retries on interruption/failure.
+ * 3. Preserves provider-specific stream & token semantics:
+ *    - OpenCode `step_finish` (`opencode_additive`): emits per-step deltas; captures
+ *      `firstStepCacheReuseRatio` as a prior-prefix reuse indicator (NOT exclusive
+ *      proof of inter-turn cache).
+ *    - Codex `turn.completed` (`codex_inclusive`): emits aggregated turn totals;
+ *      NEVER equated with `step_finish`, NEVER infers internal call count, and
+ *      NEVER double-counts `cached_input_tokens`.
+ * 4. Strictly separates 6 economic dimensions:
+ *    - `meteredCostUsd` (`null` for flat subscriptions when no pay-per-use exists)
+ *    - `additionalMonetarySpendUsd` (`0` when no overage on flat plan)
+ *    - `apiEquivalentUsd` (shadow reference, never invoice)
+ *    - quota opportunity cost (advisor preference weight, never invoice)
+ *    - minimum availability reserve floor (`reserve5hPct`, `reserveWeeklyPct`)
+ *    - maximum experiment quota budget (`maxExperiment5hPp`, `maxExperimentWeeklyPp`)
+ * 5. Validates quota account, model availability, windows, reset timestamps, and
+ *    freshness BEFORE spawn; protects reserve floor with conservative pre-spawn
+ *    estimates; marks deltas `null` on window resets or missing telemetry; and
+ *    never assumes exclusive PODA attribution under concurrent account usage.
+ * 6. Prohibits silent fallback to paid models or unapproved providers, and never
+ *    auto-retries operations with unknown outcomes.
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { buildWorkerArgs, unwrapCmdExecutable } from "../cmdline.js";
 import { killProcessTree } from "../process-utils.js";
+import { codexQuotaSource } from "../quota.js";
 import { buildWorkerSpawnEnv } from "../runner.js";
-import { extractNativeSessionId } from "../session-ids.js";
+import { extractNativeSessionId, isUuid } from "../session-ids.js";
 import { extractUsage } from "../usage.js";
 import { cleanupWorkerCapsule, prepareWorkerCapsule } from "../worker-capsule.js";
 import { readJsonAtomicWithIntegrity, writeJsonAtomic } from "./stores.js";
-import type { BillingKind, DataClass, GateViolation } from "../routing-advisor.js";
-import type { IduConfig, IduProfile, TokenUsage } from "../types.js";
+import type {
+	BillingKind,
+	DataClass,
+	GateViolation,
+	QuotaAttributionStatus,
+} from "../routing-advisor.js";
+import type {
+	CapsuleIsolationLevel,
+	IduConfig,
+	IduProfile,
+	QuotaSnapshot,
+	ReasoningEffort,
+	TokenUsage,
+} from "../types.js";
 import type {
 	CacheReuseDenominatorKind,
 	CacheWarmthState,
+	InferenceCountSemantics,
 	PodaExecutorAdapter,
 	PodaExecutorPlan,
 	PodaExecutorResponse,
+	StreamEventKind,
 } from "./types.js";
 
 export const EXPLICIT_LIVE_AUTH_TOKEN = "EXPLICIT_LIVE_AUTHORIZED" as const;
+
+export type SupportedRealStockHarness = "opencode" | "codex";
 
 export interface UnknownQuotaCanaryException {
 	enabled: boolean;
@@ -54,9 +83,27 @@ export interface UnknownQuotaCanaryException {
 	rationale: string;
 }
 
+export interface QuotaBudgetControls {
+	/** Minimum availability reserve floors protected BEFORE spawn (percentage points remaining). */
+	reserve5hPct: number;
+	reserveWeeklyPct: number;
+	/** Maximum authorized consumption for THIS experiment across turns/restarts (percentage points). */
+	maxExperiment5hPp: number;
+	maxExperimentWeeklyPp: number;
+	/** Conservative pre-spawn per-turn estimates deducted virtually when checking reserve floors. */
+	conservativeEstimated5hPpPerTurn: number;
+	conservativeEstimatedWeeklyPpPerTurn: number;
+	/** Maximum allowed age of quota snapshot before failing closed (default: 120_000 ms). */
+	maxQuotaStalenessMs?: number;
+}
+
 export interface LiveModelAttestation {
 	harness: string;
 	model: string;
+	/** Optional reasoning effort, strictly distinct from `model` and `serviceTier`. */
+	effort?: ReasoningEffort | null;
+	/** Optional speed/service tier (e.g. Codex `service_tier = "fast"`), strictly distinct from `model` and `effort`. */
+	serviceTier?: string | null;
 	provider: string;
 	account: string;
 	endpoint: string;
@@ -84,6 +131,10 @@ export interface CumulativeLiveBudgetUsage {
 	streamStepEventsObserved: number;
 	cumulativeWallClockMs: number;
 	observedMeteredUsd: number;
+	/** Cumulative account quota delta observed on 5h window during this experiment (concurrent usage possible). */
+	observed5hPpUsed: number;
+	/** Cumulative account quota delta observed on weekly window during this experiment (concurrent usage possible). */
+	observedWeeklyPpUsed: number;
 	lastUpdatedAt: string | null;
 }
 
@@ -96,7 +147,7 @@ export interface PreventiveLimits {
 	maxCumulativeTokensTotal: number;
 	/** Optional cumulative new/uncached token budget across turns/restarts (`uncachedInput + cacheWrite + output`). */
 	maxCumulativeNewTokensTotal?: number;
-	/** Cumulative stream step events across turns/restarts. */
+	/** Cumulative stream events across turns/restarts. */
 	maxCumulativeStreamStepEvents: number;
 	/** Cumulative wall-clock ms across turns/restarts. */
 	maxCumulativeWallClockMs: number;
@@ -107,15 +158,23 @@ export interface PreventiveLimits {
 	reactiveMaxMeteredUsd: number;
 	/** Honest marker: controller-side USD limit is reactive, NOT a provider billing cap. */
 	providerBillingCapGuaranteed: false;
-	requirePureStockS0: true;
+	requirePureStockS0: boolean;
+	/**
+	 * Minimum acceptable config-level capsule isolation.
+	 * Defaults to `"certified"` for OpenCode and `"stock_with_residuals"` for Codex
+	 * (Codex MUST NOT be misclassified as `"certified"`).
+	 */
+	minAllowedIsolation?: "certified" | "stock_with_residuals";
 	/** Explicit bounded exception required when harness does not expose headless quota (e.g. OpenCode). */
 	unknownQuotaException: UnknownQuotaCanaryException | null;
+	/** Explicit reserve floors and experiment quota caps when harness exposes headless quota (e.g. Codex). */
+	quotaBudget?: QuotaBudgetControls | null;
 }
 
 export interface ReactiveLimits {
-	/** Max provider stream step events (`step_finish` / `turn.completed`) before killing process tree. */
+	/** Max provider stream events (`step_finish` for OpenCode, `turn.completed` for Codex) before killing process tree. */
 	maxStreamStepEventsPerTurn: number;
-	/** Max cumulative gross observed tokens (input+output+cache) per turn before killing process tree. */
+	/** Max cumulative gross observed tokens per turn before killing process tree. */
 	maxTotalTokensPerTurn: number;
 	/** Optional max new/uncached tokens (`uncachedInput + cacheWrite + output`) per turn before killing process tree. */
 	maxNewTokensPerTurn?: number;
@@ -127,7 +186,7 @@ export interface ReactiveLimits {
 
 export interface RealStockExecutorConfig {
 	adapterId?: string;
-	harness: "opencode";
+	harness: SupportedRealStockHarness;
 	cliVersion: string;
 	workspacePath: string;
 	/** Optional persistent ledger file path so cumulative limits survive controller process restarts. */
@@ -138,17 +197,93 @@ export interface RealStockExecutorConfig {
 	modelAttestation: LiveModelAttestation;
 	preventiveLimits: PreventiveLimits;
 	reactiveLimits: ReactiveLimits;
-	/** Known headless quota snapshot; `null` for harnesses like OpenCode that do not expose headless quota. */
+	/** Known headless quota snapshot capability (`true` for Codex, `false` for OpenCode). */
 	quotaKnown: boolean;
+	/** Optional injectable quota reader (defaults to `codexQuotaSource.read()` on Codex; injectable for offline tests). */
+	quotaReader?: () => Promise<QuotaSnapshot>;
+	/** Optional clock override for deterministic freshness testing. */
+	nowMsFn?: () => number;
 	/** Optional external AbortSignal for manual/controller cancellation. */
 	abortSignal?: AbortSignal;
 	/**
-	 * Test-only command override (e.g. `{ command: process.execPath, prefixArgs: ["-e", script] }`)
-	 * so offline unit tests can exercise real OS spawning, streaming, reactive kill, and capsule
-	 * cleanup at $0.00 with zero real LLM calls.
+	 * Test-only command override so offline unit tests can exercise real OS spawning,
+	 * streaming, reactive kill, quota gating, and capsule cleanup at $0.00 with zero real LLM calls.
 	 */
 	testCommandOverride?: { command: string; args: string[] };
 }
+
+/**
+ * Thin harness driver contract encapsulating ONLY harness-specific mechanics so
+ * OpenCode, Codex, and future CLIs share one controller, budget ledger, and gate core.
+ */
+export interface RealHarnessDriverSpec {
+	readonly harness: SupportedRealStockHarness;
+	readonly defaultMinIsolation: "certified" | "stock_with_residuals";
+	readonly streamEventType: "step_finish" | "turn.completed";
+	readonly streamEventKind: StreamEventKind;
+	readonly inferenceCountSemantics: InferenceCountSemantics;
+	readonly supportsPerStepFirstStepCache: boolean;
+	isValidNativeSessionId(nativeId: string): boolean;
+	nativeSessionFormatHint: string;
+	buildExtraCodexConfigOverrides?(config: RealStockExecutorConfig): string[];
+	collectKnownHostResiduals?(homeDir: string | undefined): string[];
+	defaultQuotaReader?: () => Promise<QuotaSnapshot>;
+}
+
+const ISOLATION_RANK: Record<CapsuleIsolationLevel, number> = {
+	unsupported: 0,
+	partial: 1,
+	stock_with_residuals: 2,
+	certified: 3,
+};
+
+function collectCodexHostResiduals(homeDir: string | undefined): string[] {
+	const out: string[] = [];
+	const base = homeDir ? join(homeDir, ".codex") : null;
+	if (base && existsSync(join(base, "AGENTS.md"))) {
+		out.push("~/.codex/AGENTS.md present and loaded even under --ignore-user-config (R-06)");
+	}
+	if (base && existsSync(join(base, "skills"))) {
+		out.push("~/.codex/skills directory present (must verify whether skill metadata loads under --ignore-user-config)");
+	}
+	if (base && existsSync(join(base, "rules"))) {
+		out.push("~/.codex/rules present (--ignore-rules intentionally NOT forced so mandatory project execpolicy .rules are never stripped)");
+	}
+	return out;
+}
+
+export const REAL_HARNESS_DRIVERS: Record<SupportedRealStockHarness, RealHarnessDriverSpec> = {
+	opencode: {
+		harness: "opencode",
+		defaultMinIsolation: "certified",
+		streamEventType: "step_finish",
+		streamEventKind: "opencode_step_finish",
+		inferenceCountSemantics: "step_events_not_proven_1to1_model_calls",
+		supportsPerStepFirstStepCache: true,
+		isValidNativeSessionId: (id) => /^ses[A-Za-z0-9_-]+$/.test(id),
+		nativeSessionFormatHint: "ses...",
+	},
+	codex: {
+		harness: "codex",
+		defaultMinIsolation: "stock_with_residuals",
+		streamEventType: "turn.completed",
+		streamEventKind: "codex_turn_completed",
+		inferenceCountSemantics: "aggregated_turn_event_not_model_calls",
+		supportsPerStepFirstStepCache: false,
+		isValidNativeSessionId: (id) => isUuid(id),
+		nativeSessionFormatHint: "UUID thread_id",
+		buildExtraCodexConfigOverrides: (cfg) => {
+			const overrides: string[] = [];
+			const tier = cfg.modelAttestation.serviceTier?.trim();
+			if (tier) {
+				overrides.push(`service_tier=${JSON.stringify(tier)}`);
+			}
+			return overrides;
+		},
+		collectKnownHostResiduals: collectCodexHostResiduals,
+		defaultQuotaReader: () => codexQuotaSource.read(),
+	},
+};
 
 export function createEmptyCumulativeUsage(): CumulativeLiveBudgetUsage {
 	return {
@@ -159,6 +294,8 @@ export function createEmptyCumulativeUsage(): CumulativeLiveBudgetUsage {
 		streamStepEventsObserved: 0,
 		cumulativeWallClockMs: 0,
 		observedMeteredUsd: 0,
+		observed5hPpUsed: 0,
+		observedWeeklyPpUsed: 0,
 		lastUpdatedAt: null,
 	};
 }
@@ -176,6 +313,14 @@ export function loadCumulativeLiveBudgetUsage(filePath: string): CumulativeLiveB
 		newTokensObserved:
 			typeof read.data.newTokensObserved === "number" && Number.isFinite(read.data.newTokensObserved)
 				? read.data.newTokensObserved
+				: 0,
+		observed5hPpUsed:
+			typeof read.data.observed5hPpUsed === "number" && Number.isFinite(read.data.observed5hPpUsed)
+				? read.data.observed5hPpUsed
+				: 0,
+		observedWeeklyPpUsed:
+			typeof read.data.observedWeeklyPpUsed === "number" && Number.isFinite(read.data.observedWeeklyPpUsed)
+				? read.data.observedWeeklyPpUsed
 				: 0,
 	};
 }
@@ -256,15 +401,197 @@ export function computeCacheReuseMetrics(
 	};
 }
 
+export interface QuotaDeltaEvaluation {
+	window5hPp: number | null;
+	windowWeeklyPp: number | null;
+	attributionStatus: QuotaAttributionStatus;
+	resetsAt5h: string | null;
+	resetsAtWeekly: string | null;
+}
+
+function extractPlanWindows(snapshot: QuotaSnapshot | null | undefined) {
+	const planMeter = snapshot?.meters?.plan ?? Object.values(snapshot?.meters ?? {})[0];
+	const win5h = planMeter?.windows?.["5h"] ?? null;
+	const winWeek = planMeter?.windows?.week ?? null;
+	return { planMeter, win5h, winWeek };
+}
+
 /**
- * Enforces ALL preventive gates BEFORE spawning any child process (Conditions 1-7).
+ * Validates a live quota snapshot (account/model availability, window presence,
+ * reset timestamp validity, freshness, conservative reserve protection, and
+ * cumulative experiment cap) BEFORE spawning a child process.
+ */
+export function validateLiveQuotaSnapshot(params: {
+	snapshot: QuotaSnapshot | null;
+	config: RealStockExecutorConfig;
+	cumulativeUsage: CumulativeLiveBudgetUsage;
+	nowMs?: number;
+}): GateViolation[] {
+	const { snapshot, config, cumulativeUsage } = params;
+	const nowMs = params.nowMs ?? Date.now();
+	const violations: GateViolation[] = [];
+	const qb = config.preventiveLimits.quotaBudget;
+
+	if (!qb) {
+		violations.push({
+			code: "QUOTA_UNKNOWN_FAIL_CLOSED",
+			detail: `Harness "${config.harness}" exposes headless quota, so preventiveLimits.quotaBudget (reserve floors + experiment caps) is mandatory.`,
+		});
+		return violations;
+	}
+
+	if (!snapshot || snapshot.unknownReason) {
+		violations.push({
+			code: "QUOTA_UNKNOWN_FAIL_CLOSED",
+			detail: `Quota telemetry unavailable for "${config.harness}" (${snapshot?.unknownReason ?? "missing snapshot"}); failing closed.`,
+		});
+		return violations;
+	}
+
+	const maxStaleMs = qb.maxQuotaStalenessMs ?? 120_000;
+	const capturedMs = Date.parse(snapshot.capturedAt);
+	if (snapshot.stale || !Number.isFinite(capturedMs) || Math.abs(nowMs - capturedMs) > maxStaleMs) {
+		violations.push({
+			code: "QUOTA_UNKNOWN_FAIL_CLOSED",
+			detail: `Quota snapshot for "${config.harness}" is stale or has invalid capturedAt="${snapshot.capturedAt}" (stale=${snapshot.stale}, maxAgeMs=${maxStaleMs}).`,
+		});
+		return violations;
+	}
+
+	const { planMeter, win5h, winWeek } = extractPlanWindows(snapshot);
+	const rem5h = win5h?.remainingPercent ?? null;
+	const remWeek = winWeek?.remainingPercent ?? null;
+	if (rem5h === null || remWeek === null) {
+		violations.push({
+			code: "QUOTA_UNKNOWN_FAIL_CLOSED",
+			detail: `Incomplete quota windows for "${config.harness}" (5h=${rem5h}, week=${remWeek}); failing closed.`,
+		});
+		return violations;
+	}
+
+	// Check model availability when provider reports explicit per-model availability.
+	if (planMeter?.models) {
+		const targetNorm = config.modelAttestation.model.toLowerCase();
+		for (const [modelKey, info] of Object.entries(planMeter.models)) {
+			if (
+				info.available === false &&
+				(targetNorm === modelKey.toLowerCase() || targetNorm.includes(modelKey.toLowerCase()))
+			) {
+				violations.push({
+					code: "QUOTA_EXHAUSTED_OR_BELOW_RESERVE",
+					detail: `Model "${config.modelAttestation.model}" reported unavailable in quota snapshot (${info.note ?? "unavailable"}).`,
+				});
+			}
+		}
+	}
+
+	// Protect minimum availability reserve floor using conservative pre-spawn estimate!
+	if (rem5h - qb.conservativeEstimated5hPpPerTurn < qb.reserve5hPct) {
+		violations.push({
+			code: "QUOTA_EXHAUSTED_OR_BELOW_RESERVE",
+			detail: `5h quota (${rem5h}%) minus conservative turn estimate (${qb.conservativeEstimated5hPpPerTurn}pp) would breach reserve floor (${qb.reserve5hPct}%).`,
+		});
+	}
+	if (remWeek - qb.conservativeEstimatedWeeklyPpPerTurn < qb.reserveWeeklyPct) {
+		violations.push({
+			code: "QUOTA_EXHAUSTED_OR_BELOW_RESERVE",
+			detail: `Weekly quota (${remWeek}%) minus conservative turn estimate (${qb.conservativeEstimatedWeeklyPpPerTurn}pp) would breach reserve floor (${qb.reserveWeeklyPct}%).`,
+		});
+	}
+
+	// Enforce maximum authorized quota consumption for THIS experiment across restarts!
+	if (cumulativeUsage.observed5hPpUsed >= qb.maxExperiment5hPp) {
+		violations.push({
+			code: "QUOTA_EXHAUSTED_OR_BELOW_RESERVE",
+			detail: `Experiment 5h quota cap (${qb.maxExperiment5hPp}pp) reached (${cumulativeUsage.observed5hPpUsed}pp observed).`,
+		});
+	}
+	if (cumulativeUsage.observedWeeklyPpUsed >= qb.maxExperimentWeeklyPp) {
+		violations.push({
+			code: "QUOTA_EXHAUSTED_OR_BELOW_RESERVE",
+			detail: `Experiment weekly quota cap (${qb.maxExperimentWeeklyPp}pp) reached (${cumulativeUsage.observedWeeklyPpUsed}pp observed).`,
+		});
+	}
+
+	return violations;
+}
+
+/**
+ * Computes account-level quota delta between pre-spawn and post-turn snapshots
+ * WITHOUT ever claiming exclusive attribution to PODA under concurrent usage,
+ * and marking window resets or insufficient telemetry honestly as `null`.
+ */
+export function evaluateObservedQuotaDelta(
+	before: QuotaSnapshot | null,
+	after: QuotaSnapshot | null,
+): QuotaDeltaEvaluation {
+	const b = extractPlanWindows(before);
+	const a = extractPlanWindows(after);
+	if (
+		!before ||
+		!after ||
+		before.stale ||
+		after.stale ||
+		before.unknownReason ||
+		after.unknownReason ||
+		b.win5h?.remainingPercent === null ||
+		b.win5h?.remainingPercent === undefined ||
+		a.win5h?.remainingPercent === null ||
+		a.win5h?.remainingPercent === undefined ||
+		b.winWeek?.remainingPercent === null ||
+		b.winWeek?.remainingPercent === undefined ||
+		a.winWeek?.remainingPercent === null ||
+		a.winWeek?.remainingPercent === undefined
+	) {
+		return {
+			window5hPp: null,
+			windowWeeklyPp: null,
+			attributionStatus: "telemetry_insufficient",
+			resetsAt5h: a.win5h?.resetsAt ?? b.win5h?.resetsAt ?? null,
+			resetsAtWeekly: a.winWeek?.resetsAt ?? b.winWeek?.resetsAt ?? null,
+		};
+	}
+
+	const reset5h =
+		(b.win5h.resetsAt !== null && a.win5h.resetsAt !== null && b.win5h.resetsAt !== a.win5h.resetsAt) ||
+		a.win5h.remainingPercent > b.win5h.remainingPercent;
+	const resetWeek =
+		(b.winWeek.resetsAt !== null &&
+			a.winWeek.resetsAt !== null &&
+			b.winWeek.resetsAt !== a.winWeek.resetsAt) ||
+		a.winWeek.remainingPercent > b.winWeek.remainingPercent;
+
+	const delta5h = reset5h
+		? null
+		: Math.round((b.win5h.remainingPercent - a.win5h.remainingPercent) * 100) / 100;
+	const deltaWeek = resetWeek
+		? null
+		: Math.round((b.winWeek.remainingPercent - a.winWeek.remainingPercent) * 100) / 100;
+
+	return {
+		window5hPp: delta5h,
+		windowWeeklyPp: deltaWeek,
+		attributionStatus:
+			reset5h || resetWeek
+				? "window_reset_unattributable"
+				: "observed_account_delta_concurrent_possible",
+		resetsAt5h: a.win5h.resetsAt,
+		resetsAtWeekly: a.winWeek.resetsAt,
+	};
+}
+
+/**
+ * Enforces ALL preventive gates BEFORE spawning any child process.
  */
 export function validatePreventiveGates(params: {
 	plan: PodaExecutorPlan;
 	config: RealStockExecutorConfig;
 	cumulativeUsage: CumulativeLiveBudgetUsage;
+	liveQuotaSnapshot?: QuotaSnapshot | null;
+	nowMs?: number;
 }): PreventiveGateResult {
 	const { plan, config, cumulativeUsage } = params;
+	const driver = REAL_HARNESS_DRIVERS[config.harness];
 	const violations: GateViolation[] = [];
 	let appliedUnknownQuotaException = false;
 
@@ -313,23 +640,23 @@ export function validatePreventiveGates(params: {
 		});
 	}
 
-	// Condition 1: Pure S0 capsule (0 MCPs, mediation="none").
+	// Condition 1: Stock S0 only (0 external MCPs, mediation="none").
 	if (plan.allowedMcps.length > 0 || plan.mediation !== "none") {
 		violations.push({
 			code: "SECURITY_PERMISSION_MISMATCH",
-			detail: `P01 requires pure S0 stock capsule (0 MCPs, mediation="none"); got allowedMcps=[${plan.allowedMcps.join(",")}], mediation="${plan.mediation}".`,
+			detail: `Real stock S0 adapter requires 0 MCPs and mediation="none"; got allowedMcps=[${plan.allowedMcps.join(",")}], mediation="${plan.mediation}".`,
 		});
 	}
 
-	// Condition 7: D0 synthetic ONLY in P01.
+	// Condition 7: Allowed data classes (D0 synthetic ONLY in P01/P02).
 	if (!config.preventiveLimits.allowedDataClasses.includes(config.dataClass)) {
 		violations.push({
 			code: "PRIVACY_D3_FORBIDDEN",
-			detail: `P01 real executor only allows dataClass in [${config.preventiveLimits.allowedDataClasses.join(",")}]; got "${config.dataClass}".`,
+			detail: `Real stock executor only allows dataClass in [${config.preventiveLimits.allowedDataClasses.join(",")}]; got "${config.dataClass}".`,
 		});
 	}
 
-	// Condition 6 + Check 5: Verified model/provider/account/endpoint attestation from external preflight (NOT executor self-declaration).
+	// External preflight model/provider/account/endpoint attestation (NEVER solely executor self-declaration).
 	const att = config.modelAttestation;
 	if (
 		!att.model.trim() ||
@@ -353,13 +680,13 @@ export function validatePreventiveGates(params: {
 		});
 	}
 
-	// Condition 7 (operational): Resuming an OpenCode session MUST carry a valid native `ses...` ID.
+	// Native session validation on resume (driver-specific: `ses...` for OpenCode, UUID for Codex).
 	if (plan.resumed) {
 		const nativeId = plan.nativeSessionId?.trim() ?? "";
-		if (!nativeId || (config.harness === "opencode" && !/^ses[A-Za-z0-9_-]+$/.test(nativeId))) {
+		if (!nativeId || !driver.isValidNativeSessionId(nativeId)) {
 			violations.push({
 				code: "SECURITY_MISSING_MANDATORY_CONTROL",
-				detail: `Cannot resume ${config.harness} session without a valid native session ID (expected "ses...", got "${nativeId || "none"}").`,
+				detail: `Cannot resume ${config.harness} session without a valid native session ID (expected "${driver.nativeSessionFormatHint}", got "${nativeId || "none"}").`,
 			});
 		}
 	}
@@ -392,7 +719,7 @@ export function validatePreventiveGates(params: {
 	) {
 		violations.push({
 			code: "BUDGET_METERED_EXCEEDED",
-			detail: `Cumulative stream step-event budget (${config.preventiveLimits.maxCumulativeStreamStepEvents}) reached (${cumulativeUsage.streamStepEventsObserved}).`,
+			detail: `Cumulative stream event budget (${config.preventiveLimits.maxCumulativeStreamStepEvents}) reached (${cumulativeUsage.streamStepEventsObserved}).`,
 		});
 	}
 	if (cumulativeUsage.cumulativeWallClockMs >= config.preventiveLimits.maxCumulativeWallClockMs) {
@@ -411,7 +738,7 @@ export function validatePreventiveGates(params: {
 		});
 	}
 
-	// Condition 3: Unknown quota is NEVER treated as 0 or unlimited!
+	// Quota check: unknown quota requires bounded exception; known quota validates reserve + freshness + experiment cap!
 	if (!config.quotaKnown) {
 		const exc = config.preventiveLimits.unknownQuotaException;
 		const excValid =
@@ -430,6 +757,15 @@ export function validatePreventiveGates(params: {
 		} else {
 			appliedUnknownQuotaException = true;
 		}
+	} else {
+		violations.push(
+			...validateLiveQuotaSnapshot({
+				snapshot: params.liveQuotaSnapshot ?? null,
+				config,
+				cumulativeUsage,
+				nowMs: params.nowMs,
+			}),
+		);
 	}
 
 	return {
@@ -459,9 +795,6 @@ export function computeObservedGrossTokens(tokens: TokenUsage, harness: string):
 	const cWrite = tokens.cacheWriteTokens ?? 0;
 	const norm = harness.trim().toLowerCase();
 
-	// OpenCode emits uncached `input` separately from `cache.read` and `cache.write`,
-	// whereas `usage.ts` synthesizes `totalTokens = input + output`. Sum all prompt +
-	// output components without double-counting `reasoning` (included inside output).
 	if (norm === "opencode") {
 		return Math.max(tokens.totalTokens ?? 0, inp + out + cRead + cWrite);
 	}
@@ -523,12 +856,21 @@ export interface ReactiveAbortInfo {
 }
 
 export interface RealExecutorAuditArtifact {
-	harness: string;
+	harness: SupportedRealStockHarness;
 	command: string;
 	args: string[];
-	capsuleIsolation: string;
+	/** Config-level capsule isolation (`certified` for OpenCode S0, `stock_with_residuals` for Codex S0). */
+	capsuleIsolation: CapsuleIsolationLevel;
+	/** Explicit documented residuals (e.g. Codex `~/.codex/AGENTS.md` under `--ignore-user-config`). */
+	capsuleResiduals: string[];
+	/** Explicit separation between config isolation and OS kernel sandboxing. */
+	osIsolation: {
+		kernelSandboxActive: false;
+		note: string;
+	};
 	capsuleCleanedUp: boolean;
 	appliedUnknownQuotaException: boolean;
+	quotaAttribution: QuotaAttributionStatus;
 	reactiveAbort: ReactiveAbortInfo;
 	/** Honest note: reactive limits cannot undo remote spend already incurred before stream event arrival. */
 	reactiveLimitNote: string;
@@ -536,23 +878,26 @@ export interface RealExecutorAuditArtifact {
 }
 
 /**
- * OpenCode Real Stock Executor Adapter implementing the agnostic `PodaExecutorAdapter`.
+ * Shared harness-agnostic Real Stock Executor Adapter (`opencode` | `codex`).
  * Keeps `dryRunSafe = false` so a `PodaController` in `dryRun: true` mode can NEVER
- * accidentally invoke this live adapter!
+ * accidentally invoke a live adapter.
  */
-export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
+export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 	public readonly adapterId: string;
-	public readonly harness = "opencode";
+	public readonly harness: SupportedRealStockHarness;
 	public readonly cliVersion: string;
 	public readonly dryRunSafe = false;
 	public readonly canApproveSecurity = false as const;
 
 	private readonly config: RealStockExecutorConfig;
+	private readonly driver: RealHarnessDriverSpec;
 	private cumulativeUsage: CumulativeLiveBudgetUsage;
 	public readonly auditLog: RealExecutorAuditArtifact[] = [];
 
 	constructor(config: RealStockExecutorConfig) {
 		this.config = config;
+		this.harness = config.harness;
+		this.driver = REAL_HARNESS_DRIVERS[config.harness];
 		this.cliVersion = config.cliVersion;
 		this.adapterId = config.adapterId ?? `real-stock:${config.harness}`;
 		this.cumulativeUsage = config.budgetLedgerPath
@@ -574,14 +919,28 @@ export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
 		}
 	}
 
+	private async readQuotaSnapshotIfSupported(): Promise<QuotaSnapshot | null> {
+		if (!this.config.quotaKnown) return null;
+		const reader = this.config.quotaReader ?? this.driver.defaultQuotaReader;
+		if (!reader) return null;
+		try {
+			return await reader();
+		} catch {
+			return null;
+		}
+	}
+
 	public async execute(plan: PodaExecutorPlan): Promise<PodaExecutorResponse> {
-		// Always reload persisted cumulative usage before checking preventive gates (Check 4).
 		const currentCumulative = this.getCumulativeUsage();
+		const beforeQuota = await this.readQuotaSnapshotIfSupported();
 		const gate = validatePreventiveGates({
 			plan,
 			config: this.config,
 			cumulativeUsage: currentCumulative,
+			liveQuotaSnapshot: beforeQuota,
+			nowMs: this.config.nowMsFn ? this.config.nowMsFn() : Date.now(),
 		});
+
 		if (!gate.allowed) {
 			return {
 				ok: false,
@@ -593,6 +952,7 @@ export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
 				commitRef: null,
 				observedCacheWarmth: "unknown",
 				observedCacheReuseRatio: null,
+				firstStepCacheReuseRatio: null,
 				cacheReuseDenominatorKind: "unknown",
 				observedPrefixTokens: null,
 				observedCacheReadTokens: null,
@@ -606,10 +966,13 @@ export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
 				interruptionCause: `controller_preventive_gate:${gate.violations.map((v) => v.code).join(",")}`,
 				agentProcessesStarted: 0,
 				streamStepEventsObserved: 0,
+				streamEventKind: this.driver.streamEventKind,
 				observedModelInferences: 0,
 				inferenceCountSemantics: "deterministic_zero",
-				meteredCostUsd: 0,
+				meteredCostUsd: this.config.modelAttestation.billingKind === "subscription" ? null : 0,
+				additionalMonetarySpendUsd: 0,
 				apiEquivalentUsd: 0,
+				quotaDelta: null,
 				latencyMs: 0,
 			};
 		}
@@ -624,9 +987,55 @@ export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
 			iduHome: this.config.iduHome,
 		});
 
+		const minIso = this.config.preventiveLimits.minAllowedIsolation ?? this.driver.defaultMinIsolation;
+		if (ISOLATION_RANK[capsule.manifest.isolation] < ISOLATION_RANK[minIso]) {
+			if (capsule.capsuleDir) cleanupWorkerCapsule(capsule.capsuleDir, this.config.iduHome);
+			return {
+				ok: false,
+				provenance: "real_stock_executor",
+				outcomeUnknown: false,
+				nativeSessionId: null,
+				summary: `Preventive gate refused live execution: SECURITY_INSUFFICIENT_ISOLATION (${capsule.manifest.isolation} < ${minIso}).`,
+				changedFiles: [],
+				commitRef: null,
+				observedCacheWarmth: "unknown",
+				observedCacheReuseRatio: null,
+				firstStepCacheReuseRatio: null,
+				cacheReuseDenominatorKind: "unknown",
+				observedPrefixTokens: null,
+				observedCacheReadTokens: null,
+				observedCacheWriteTokens: null,
+				observedInputTokens: null,
+				observedOutputTokens: null,
+				observedReasoningTokens: null,
+				observedGrossTokens: null,
+				observedNewTokens: null,
+				processTermination: "preventive_gate_blocked",
+				interruptionCause: "controller_preventive_gate:SECURITY_INSUFFICIENT_ISOLATION",
+				capsuleIsolation: capsule.manifest.isolation,
+				capsuleResiduals: capsule.manifest.residuals,
+				agentProcessesStarted: 0,
+				streamStepEventsObserved: 0,
+				streamEventKind: this.driver.streamEventKind,
+				observedModelInferences: 0,
+				inferenceCountSemantics: "deterministic_zero",
+				meteredCostUsd: this.config.modelAttestation.billingKind === "subscription" ? null : 0,
+				additionalMonetarySpendUsd: 0,
+				apiEquivalentUsd: 0,
+				quotaDelta: null,
+				latencyMs: 0,
+			};
+		}
+
+		const hostResiduals = this.driver.collectKnownHostResiduals
+			? this.driver.collectKnownHostResiduals(this.config.homeDir)
+			: [];
+		const allResiduals = [...new Set([...capsule.manifest.residuals, ...hostResiduals])];
+
 		const profile: IduProfile = {
 			harness: this.harness,
 			model: this.config.modelAttestation.model,
+			effort: this.config.modelAttestation.effort ?? undefined,
 			permissions: "workspace",
 			timeoutMs: this.config.reactiveLimits.maxWallClockMs,
 		};
@@ -637,12 +1046,16 @@ export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
 			maxConcurrentWorkers: 1,
 			clis: {},
 		};
+		const extraCodexOverrides = this.driver.buildExtraCodexConfigOverrides
+			? this.driver.buildExtraCodexConfigOverrides(this.config)
+			: [];
 		const built = buildWorkerArgs(profile, plan.prompt, [], minimalConfig, {
 			sessionId: plan.sessionId,
 			nativeSessionId: plan.resumed ? (plan.nativeSessionId ?? undefined) : undefined,
 			isResumed: plan.resumed,
 			stock: true,
 			homeDir: this.config.homeDir,
+			capsuleCodexMcpOverrides: [...(capsule.codexMcpOverrides ?? []), ...extraCodexOverrides],
 		});
 
 		const env = buildWorkerSpawnEnv({
@@ -662,6 +1075,7 @@ export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
 		let fullStdout = "";
 		let fullStderr = "";
 		let streamStepEvents = 0;
+		let firstStepCacheReuseRatio: number | null = null;
 		let child: ChildProcess | null = null;
 		let reactiveAbort: ReactiveAbortInfo = {
 			triggered: false,
@@ -669,6 +1083,9 @@ export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
 			limitKind: null,
 			exceededLimits: [],
 		};
+		let quotaAttribution: QuotaAttributionStatus = this.config.quotaKnown
+			? "telemetry_insufficient"
+			: "unknown_quota_exception";
 
 		try {
 			// Persist process launch increment IMMEDIATELY before spawning so even a hard crash counts it!
@@ -738,9 +1155,18 @@ export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
 						return;
 					}
 
-					if (type === "step_finish" || type === "turn.completed") {
+					if (type === this.driver.streamEventType) {
 						streamStepEvents += 1;
 						const liveUsage = extractUsage(fullStdout, this.harness);
+						// Capture first-step prior-prefix cache reuse indicator on per-step harnesses (OpenCode ONLY;
+						// null on Codex aggregated turn.completed; NOT exclusive proof of inter-turn cache!).
+						if (streamStepEvents === 1 && this.driver.supportsPerStepFirstStepCache) {
+							firstStepCacheReuseRatio = computeCacheReuseMetrics(
+								liveUsage.tokens,
+								this.harness,
+							).cacheReuseRatio;
+						}
+
 						const obsTotal = computeObservedGrossTokens(liveUsage.tokens, this.harness);
 						const obsNew = computeObservedNewTokens(liveUsage.tokens, this.harness);
 						const simultaneous: ReactiveLimitBreach[] = [];
@@ -748,7 +1174,7 @@ export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
 						if (streamStepEvents > this.config.reactiveLimits.maxStreamStepEventsPerTurn) {
 							simultaneous.push({
 								limitKind: "stream_step_events",
-								detail: `Reactive step-event limit exceeded (${streamStepEvents} > ${this.config.reactiveLimits.maxStreamStepEventsPerTurn}).`,
+								detail: `Reactive ${this.driver.streamEventType} event limit exceeded (${streamStepEvents} > ${this.config.reactiveLimits.maxStreamStepEventsPerTurn}).`,
 							});
 						}
 						if (obsTotal !== null && obsTotal > this.config.reactiveLimits.maxTotalTokensPerTurn) {
@@ -823,7 +1249,27 @@ export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
 			const nativeSessionId = extractNativeSessionId(fullStdout, this.harness) ?? null;
 			const cacheMetrics = computeCacheReuseMetrics(usage.tokens, this.harness);
 
-			// Persist cumulative gross tokens, new/uncached tokens, stream step events, wall-clock ms, and observed spend across restarts!
+			// Post-turn quota read for headless-quota harnesses (e.g. Codex) with window-reset & concurrency honesty.
+			const afterQuota = await this.readQuotaSnapshotIfSupported();
+			let quotaDelta: PodaExecutorResponse["quotaDelta"] = null;
+			if (this.config.quotaKnown) {
+				const evaluated = evaluateObservedQuotaDelta(beforeQuota, afterQuota);
+				quotaAttribution = evaluated.attributionStatus;
+				quotaDelta = {
+					accountKey: this.config.modelAttestation.account,
+					...evaluated,
+				};
+				if (evaluated.window5hPp !== null) {
+					this.cumulativeUsage.observed5hPpUsed =
+						Math.round((this.cumulativeUsage.observed5hPpUsed + evaluated.window5hPp) * 100) / 100;
+				}
+				if (evaluated.windowWeeklyPp !== null) {
+					this.cumulativeUsage.observedWeeklyPpUsed =
+						Math.round((this.cumulativeUsage.observedWeeklyPpUsed + evaluated.windowWeeklyPp) * 100) / 100;
+				}
+			}
+
+			// Persist cumulative gross tokens, new/uncached tokens, stream events, wall-clock ms, and spend across restarts!
 			const turnObservedGrossTokens = computeObservedGrossTokens(usage.tokens, this.harness);
 			const turnObservedNewTokens = computeObservedNewTokens(usage.tokens, this.harness);
 			if (turnObservedGrossTokens !== null) {
@@ -857,27 +1303,55 @@ export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
 					? `executor_nonzero_exit:${exitCode ?? "null"}`
 					: null;
 
+			// Section 5 billing distinction:
+			// - Flat subscriptions (`subscription`): `meteredCostUsd` is `null` (no per-use billing),
+			//   while `additionalMonetarySpendUsd` records incremental spend (`0` if no overage).
+			// - Free tiers (`free`): `meteredCostUsd: 0`, `additionalMonetarySpendUsd: 0`.
+			// - Metered APIs (`metered_api`): both reflect observed metered USD (or `null` if unknown).
+			const billingKind = this.config.modelAttestation.billingKind;
+			const meteredCostUsd =
+				billingKind === "subscription"
+					? null
+					: usage.reportedCostUsd !== null
+						? usage.reportedCostUsd
+						: billingKind === "free"
+							? 0
+							: null;
+			const additionalMonetarySpendUsd =
+				usage.reportedCostUsd !== null
+					? usage.reportedCostUsd
+					: billingKind === "subscription" || billingKind === "free"
+						? 0
+						: null;
+
+			const observedPrefixTokens =
+				usage.tokens.inputTokens !== null
+					? this.harness === "codex"
+						? usage.tokens.inputTokens
+						: usage.tokens.inputTokens + (usage.tokens.cacheReadTokens ?? 0)
+					: null;
+
 			return {
 				ok: !failedOrAborted,
 				provenance: "real_stock_executor",
 				outcomeUnknown: failedOrAborted,
 				processTermination,
 				interruptionCause,
+				capsuleIsolation: capsule.manifest.isolation,
+				capsuleResiduals: allResiduals,
 				nativeSessionId,
 				summary: reactiveAbort.triggered
 					? `Reactive limit terminated process tree (${reactiveAbort.limitKind}): ${reactiveAbort.reason}`
 					: exitCode === 0
-						? `OpenCode S0 completed (${streamStepEvents} step_finish event(s), cache=${cacheMetrics.cacheWarmth}, reuseRatio=${cacheMetrics.cacheReuseRatio ?? "unknown"}).`
-						: `OpenCode S0 exited with code ${exitCode} (outcomeUnknown=true, no auto-retry). ${fullStderr.slice(0, 160)}`,
+						? `${this.harness} S0 (${capsule.manifest.isolation}) completed (${streamStepEvents} ${this.driver.streamEventType} event(s), cache=${cacheMetrics.cacheWarmth}, reuseRatio=${cacheMetrics.cacheReuseRatio ?? "unknown"}).`
+						: `${this.harness} S0 exited with code ${exitCode} (outcomeUnknown=true, no auto-retry). ${fullStderr.slice(0, 160)}`,
 				changedFiles: [],
 				commitRef: null,
 				observedCacheWarmth: cacheMetrics.cacheWarmth,
 				observedCacheReuseRatio: cacheMetrics.cacheReuseRatio,
+				firstStepCacheReuseRatio,
 				cacheReuseDenominatorKind: cacheMetrics.denominatorKind,
-				observedPrefixTokens:
-					usage.tokens.inputTokens !== null
-						? usage.tokens.inputTokens + (usage.tokens.cacheReadTokens ?? 0)
-						: null,
+				observedPrefixTokens,
 				observedCacheReadTokens: usage.tokens.cacheReadTokens,
 				observedCacheWriteTokens: usage.tokens.cacheWriteTokens,
 				observedInputTokens: usage.tokens.inputTokens,
@@ -887,16 +1361,14 @@ export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
 				observedNewTokens: turnObservedNewTokens,
 				agentProcessesStarted: 1,
 				streamStepEventsObserved: streamStepEvents,
-				// Condition 4: step_finish events are NOT proven 1:1 with individual model calls!
+				streamEventKind: this.driver.streamEventKind,
+				// Neither `step_finish` nor `turn.completed` is proven 1:1 with internal model calls!
 				observedModelInferences: null,
-				inferenceCountSemantics: "step_events_not_proven_1to1_model_calls",
-				meteredCostUsd:
-					usage.reportedCostUsd !== null
-						? usage.reportedCostUsd
-						: this.config.modelAttestation.billingKind === "free"
-							? 0
-							: null,
+				inferenceCountSemantics: this.driver.inferenceCountSemantics,
+				meteredCostUsd,
+				additionalMonetarySpendUsd,
 				apiEquivalentUsd: null,
+				quotaDelta,
 				latencyMs,
 			};
 		} finally {
@@ -910,13 +1382,63 @@ export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
 				command: spawnTarget.command,
 				args: spawnTarget.args,
 				capsuleIsolation: capsule.manifest.isolation,
+				capsuleResiduals: allResiduals,
+				osIsolation: {
+					kernelSandboxActive: false,
+					note: "Config-level capsule isolation is distinct from OS kernel sandboxing; child process runs under the current OS user without an AppContainer/VM.",
+				},
 				capsuleCleanedUp,
 				appliedUnknownQuotaException: gate.appliedUnknownQuotaException,
+				quotaAttribution,
 				reactiveAbort,
 				reactiveLimitNote:
 					"Reactive limits terminate the local child process tree upon stream event arrival; tokens/spend already billed remotely prior to event emission cannot be undone by the controller.",
 				internalDataTiersNotContractualProof: true,
 			});
 		}
+	}
+}
+
+/**
+ * Backward-compatible thin wrapper for OpenCode S0 (validated in PODA P01.3).
+ */
+export class OpenCodeRealStockExecutorAdapter extends RealStockExecutorAdapter {
+	public override readonly harness = "opencode" as const;
+
+	constructor(config: Omit<RealStockExecutorConfig, "harness"> & { harness?: SupportedRealStockHarness }) {
+		if (config.harness && config.harness !== "opencode") {
+			throw new Error(`OpenCodeRealStockExecutorAdapter requires harness="opencode", got "${config.harness}".`);
+		}
+		super({
+			...config,
+			harness: "opencode",
+			preventiveLimits: {
+				...config.preventiveLimits,
+				minAllowedIsolation: config.preventiveLimits.minAllowedIsolation ?? "certified",
+			},
+		});
+	}
+}
+
+/**
+ * Thin wrapper for Codex S0 (`stock_with_residuals` — NEVER misclassified as `certified`).
+ * Preserves project `.rules` security controls (does NOT pass `--ignore-rules`),
+ * separates `model`, `effort`, and `serviceTier`, and enforces live 5h/weekly quota safety.
+ */
+export class CodexRealStockExecutorAdapter extends RealStockExecutorAdapter {
+	public override readonly harness = "codex" as const;
+
+	constructor(config: Omit<RealStockExecutorConfig, "harness"> & { harness?: SupportedRealStockHarness }) {
+		if (config.harness && config.harness !== "codex") {
+			throw new Error(`CodexRealStockExecutorAdapter requires harness="codex", got "${config.harness}".`);
+		}
+		super({
+			...config,
+			harness: "codex",
+			preventiveLimits: {
+				...config.preventiveLimits,
+				minAllowedIsolation: config.preventiveLimits.minAllowedIsolation ?? "stock_with_residuals",
+			},
+		});
 	}
 }

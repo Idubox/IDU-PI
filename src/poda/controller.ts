@@ -43,6 +43,8 @@ import {
 	type FunctionalQualityStatus,
 	type GateViolation,
 	type ProcessTerminationStatus,
+	type QuotaAttributionStatus,
+	type QuotaDelta,
 	type RouteCandidate,
 	type RouteClass,
 	type TokenTelemetryBreakdown,
@@ -757,6 +759,9 @@ export class PodaController {
 		telemetry.agentProcessesStarted +=
 			execRes.agentProcessesStarted ?? (execRes.provenance === "real_stock_executor" ? 1 : 0);
 		telemetry.streamStepEventsObserved += execRes.streamStepEventsObserved ?? 0;
+		if (execRes.streamEventKind) {
+			telemetry.streamEventKind = execRes.streamEventKind;
+		}
 
 		if (execRes.provenance === "real_stock_executor") {
 			telemetry.inferenceCountSemantics =
@@ -797,6 +802,7 @@ export class PodaController {
 					grossTokens: execRes.observedGrossTokens ?? null,
 					newTokens: execRes.observedNewTokens ?? null,
 					cacheReuseRatio: execRes.observedCacheReuseRatio ?? null,
+					firstStepCacheReuseRatio: execRes.firstStepCacheReuseRatio ?? null,
 					semantics: execRes.cacheReuseDenominatorKind ?? "unknown",
 				}
 			: null;
@@ -916,7 +922,22 @@ export class PodaController {
 			experienceMeta: {
 				candidate: selectedCandidate,
 				meteredCostUsd: execRes.meteredCostUsd,
+				additionalMonetarySpendUsd:
+					execRes.additionalMonetarySpendUsd !== undefined
+						? execRes.additionalMonetarySpendUsd
+						: execRes.meteredCostUsd,
 				apiEquivalentUsd: execRes.apiEquivalentUsd,
+				quotaDeltaByAccount: execRes.quotaDelta
+					? {
+							[execRes.quotaDelta.accountKey]: {
+								window5hPp: execRes.quotaDelta.window5hPp,
+								windowWeeklyPp: execRes.quotaDelta.windowWeeklyPp,
+							},
+						}
+					: {},
+				quotaAttribution: execRes.quotaDelta?.attributionStatus,
+				capsuleIsolation: execRes.capsuleIsolation ?? selectedCandidate.capsuleIsolation,
+				capsuleResiduals: execRes.capsuleResiduals ?? [],
 				latencyMs: execRes.latencyMs,
 				changedFiles: execRes.changedFiles,
 				commitRef: execRes.commitRef ?? this.config.controllerCommitRef ?? null,
@@ -945,7 +966,12 @@ export class PodaController {
 		experienceMeta: {
 			candidate: RouteCandidate;
 			meteredCostUsd: number | null;
+			additionalMonetarySpendUsd?: number | null;
 			apiEquivalentUsd: number | null;
+			quotaDeltaByAccount?: Record<string, QuotaDelta>;
+			quotaAttribution?: QuotaAttributionStatus;
+			capsuleIsolation?: RouteCandidate["capsuleIsolation"];
+			capsuleResiduals?: string[];
 			latencyMs: number;
 			changedFiles: string[];
 			commitRef: string | null;
@@ -1054,7 +1080,8 @@ export class PodaController {
 				effectiveProvider: cand?.privacy.effectiveProvider ?? null,
 				effectiveEndpoint: cand?.privacy.effectiveEndpoint ?? null,
 				effectiveAccount: cand?.privacy.effectiveAccount ?? null,
-				capsuleIsolation: cand?.capsuleIsolation ?? "not_applicable",
+				capsuleIsolation:
+					params.experienceMeta?.capsuleIsolation ?? cand?.capsuleIsolation ?? "not_applicable",
 				configHash: this.state.activeSessionId
 					? this.state.sessions[this.state.activeSessionId]?.identity.fingerprintSha256 ?? null
 					: null,
@@ -1080,8 +1107,13 @@ export class PodaController {
 			},
 			consumption: {
 				meteredCostUsd: params.experienceMeta?.meteredCostUsd ?? null,
+				additionalMonetarySpendUsd:
+					params.experienceMeta?.additionalMonetarySpendUsd !== undefined
+						? params.experienceMeta.additionalMonetarySpendUsd
+						: params.experienceMeta?.meteredCostUsd ?? null,
 				apiEquivalentUsd: params.experienceMeta?.apiEquivalentUsd ?? null,
-				quotaDeltaByAccount: {},
+				quotaDeltaByAccount: params.experienceMeta?.quotaDeltaByAccount ?? {},
+				quotaAttribution: params.experienceMeta?.quotaAttribution ?? "not_applicable",
 				latencyMs: params.experienceMeta?.latencyMs ?? params.classification.latencyMs,
 				tokens: params.telemetry.tokenUsage ?? null,
 				overhead: {
@@ -1120,9 +1152,14 @@ export class PodaController {
 				diffLinesAdded: null,
 				diffLinesRemoved: null,
 				evidenceRefs: params.verification.evidenceRefs,
-				limitations: this.config.dryRun
-					? ["PODA P00 dry-run/simulated execution ($0.00, 0 real model calls)."]
-					: [],
+				limitations: [
+					...(this.config.dryRun
+						? ["PODA P00 dry-run/simulated execution ($0.00, 0 real model calls)."]
+						: []),
+					...(params.experienceMeta?.capsuleResiduals ?? []).map(
+						(r) => `Capsule isolation residual: ${r}`,
+					),
+				],
 			},
 		});
 		// Condition 12: Keep real production experiences strictly segregated from simulated/dry-run stores!

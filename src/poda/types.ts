@@ -34,6 +34,7 @@ import type {
 	GateViolation,
 	ProcessTerminationStatus,
 	ProviderCachePricing,
+	QuotaAttributionStatus,
 	RouteCandidate,
 	RouteClass,
 	SubtractiveProposal,
@@ -56,6 +57,10 @@ export interface PodaSessionIdentity {
 	workspacePath: string;
 	accountKey: string | null;
 	model: string | null;
+	/** Optional reasoning effort (distinct from model and speed/service tier). */
+	effort?: string | null;
+	/** Optional provider speed/service tier (e.g. Codex `service_tier = "fast"`). */
+	serviceTier?: string | null;
 	harness: string;
 	cliVersion: string;
 	toolConfigHash: string;
@@ -171,9 +176,17 @@ export interface VerificationStageResult {
 
 export type InferenceCountSemantics =
 	| "step_events_not_proven_1to1_model_calls"
+	| "aggregated_turn_event_not_model_calls"
 	| "exact_provider_calls"
 	| "deterministic_zero"
 	| "simulated_only"
+	| "unknown";
+
+export type StreamEventKind =
+	| "opencode_step_finish"
+	| "codex_turn_completed"
+	| "deterministic_none"
+	| "simulated"
 	| "unknown";
 
 /**
@@ -192,8 +205,10 @@ export interface InferenceTelemetry {
 	semanticClassifierCalls: number;
 	executorCalls: number;
 	verifierCalls: number;
-	/** Count of provider stream step events (e.g. `step_finish` / `turn.completed`); NOT assumed 1:1 with model calls. */
+	/** Count of provider stream events (`step_finish` for OpenCode, `turn.completed` for Codex); NOT assumed 1:1 with model calls. */
 	streamStepEventsObserved: number;
+	/** Provider-specific stream event kind so `turn.completed` is never equated with `step_finish`. */
+	streamEventKind?: StreamEventKind;
 	/** Exact observed model inferences when proven, or `null` when provider only emits aggregated step events. */
 	observedModelInferences: number | null;
 	inferenceCountSemantics: InferenceCountSemantics;
@@ -320,6 +335,8 @@ export interface PodaExecutorResponse {
 	observedCacheWarmth: CacheWarmthState;
 	/** Observed fraction of prompt tokens served from cache in [0, 1], or `null` when unknown. */
 	observedCacheReuseRatio?: number | null;
+	/** Prior-prefix cache reuse indicator on the first step event (NOT exclusive proof of inter-turn cache). */
+	firstStepCacheReuseRatio?: number | null;
 	cacheReuseDenominatorKind?: CacheReuseDenominatorKind;
 	observedPrefixTokens: number | null;
 	observedCacheReadTokens: number | null;
@@ -331,15 +348,32 @@ export interface PodaExecutorResponse {
 	observedNewTokens?: number | null;
 	processTermination?: ProcessTerminationStatus;
 	interruptionCause?: string | null;
+	/** Config-level capsule isolation actually achieved (kept distinct from OS kernel sandboxing). */
+	capsuleIsolation?: CapsuleIsolationLevel;
+	/** Explicit config/prompt residuals (e.g. Codex `~/.codex/AGENTS.md` under `--ignore-user-config`). */
+	capsuleResiduals?: string[];
 	/** Number of actual OS agent processes spawned (0 for dry-run/simulated, 1 for real spawn). */
 	agentProcessesStarted?: number;
-	/** Raw provider stream step events (`step_finish` / `turn.completed`). */
+	/** Raw provider stream events (`step_finish` for OpenCode, `turn.completed` for Codex). */
 	streamStepEventsObserved?: number;
-	/** Proven model call count, or `null` when step events are not proven 1:1 with model calls. */
+	streamEventKind?: StreamEventKind;
+	/** Proven model call count, or `null` when step/turn events are not proven 1:1 with model calls. */
 	observedModelInferences?: number | null;
 	inferenceCountSemantics?: InferenceCountSemantics;
+	/** Pay-per-use metered cost (`null` for flat subscriptions without per-use billing). */
 	meteredCostUsd: number | null;
+	/** Incremental monetary spend on top of any flat subscription (`0` when no overage, `null` if unknown). */
+	additionalMonetarySpendUsd?: number | null;
 	apiEquivalentUsd: number | null;
+	/** Observed account quota delta + honest attribution (never claims exclusive attribution under concurrency). */
+	quotaDelta?: {
+		accountKey: string;
+		window5hPp: number | null;
+		windowWeeklyPp: number | null;
+		attributionStatus: QuotaAttributionStatus;
+		resetsAt5h: string | null;
+		resetsAtWeekly: string | null;
+	} | null;
 	latencyMs: number;
 	/** Planned CLI command/capsule info when running in dry-run mode (0 processes spawned). */
 	dryRunArtifact?: {

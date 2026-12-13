@@ -158,17 +158,42 @@ export interface TokenTelemetryBreakdown {
 	grossTokens: number | null;
 	/** New/uncached consumption (`uncachedInput + cacheWrite + output`), or `null` if unknown. */
 	newTokens: number | null;
+	/** Full-turn aggregate cache reuse ratio (combines prior-prefix + intra-turn reuse), or `null` if unknown. */
 	cacheReuseRatio: number | null;
+	/**
+	 * Indicator of prior-prefix cache reuse on the first step event of a turn (when provider emits
+	 * per-step deltas), or `null` when unavailable. NOT exclusive proof of inter-turn session cache
+	 * because providers may also reuse shared prefixes on new sessions.
+	 */
+	firstStepCacheReuseRatio?: number | null;
 	semantics: "opencode_additive" | "codex_inclusive" | "unknown";
 }
 
+export type QuotaAttributionStatus =
+	| "observed_account_delta_concurrent_possible"
+	| "window_reset_unattributable"
+	| "telemetry_insufficient"
+	| "unknown_quota_exception"
+	| "not_applicable";
+
 export interface EconomicBreakdown {
-	/** Real billed monetary spend (USD). `null` for unknown or subscription-only runs with no metered invoice. */
+	/**
+	 * Pay-per-use metered billing (USD).
+	 * Strictly `null` for flat-rate subscriptions (e.g. ChatGPT Plus) when no per-use billing exists,
+	 * `0` for verified free-tier routes reporting $0, and real USD only for metered API billing.
+	 */
 	meteredCostUsd: number | null;
-	/** Reference list-price API equivalent (USD), kept strictly separate from `meteredCostUsd`. */
+	/**
+	 * Incremental monetary spend observed on top of any existing flat subscription (`0` if no overage,
+	 * `null` if unknown). Kept strictly distinct from `meteredCostUsd` and `apiEquivalentUsd`.
+	 */
+	additionalMonetarySpendUsd?: number | null;
+	/** Reference list-price API equivalent (USD), kept strictly separate from `meteredCostUsd` and `additionalMonetarySpendUsd`. */
 	apiEquivalentUsd: number | null;
 	/** Quota delta per account and window. Missing entries or `null` fields remain unknown, never 0. */
 	quotaDeltaByAccount: Record<string, QuotaDelta>;
+	/** Explicit attribution honesty for account quota deltas (never assumes exclusive PODA attribution under concurrency). */
+	quotaAttribution?: QuotaAttributionStatus;
 	/** End-to-end wall-clock latency in milliseconds, or `null` when unknown. */
 	latencyMs: number | null;
 	/** Optional fine-grained token telemetry (`null` fields mean unknown, NEVER coerced to 0). */
