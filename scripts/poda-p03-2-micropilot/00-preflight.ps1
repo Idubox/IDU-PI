@@ -275,7 +275,7 @@ async function probeArm(label, allowedMcps, includeArmAHabitual) {
       const j = await r.json();
       apiMcp = Array.isArray(j.data) ? j.data : [];
       if (allowedMcps.length === 0 && i >= 2) break;
-      if (allowedMcps.length > 0 && apiMcp.length >= allowedMcps.length && apiMcp.every((m) => m.status === "connected")) break;
+      if (allowedMcps.length > 0 && apiMcp.length >= allowedMcps.length && apiMcp.every((m) => (typeof m.status === "string" ? m.status : m.status?.status) === "connected")) break;
     }
     const cliMcpList = execFileSync("cmd.exe", ["/c", "opencode", "mcp", "list", "--server", url], {
       cwd: ws,
@@ -313,9 +313,19 @@ try {
             $exposureProbe = $probeRes.stdout.Trim() | ConvertFrom-Json
             $bKeys = @($exposureProbe.armB.apiMcp | Where-Object { $null -ne $_ } | ForEach-Object { $_.name })
             $cMap = @{}
-            foreach ($m in @($exposureProbe.armC.apiMcp)) { if ($null -ne $m) { $cMap[$m.name] = $m.status } }
+            foreach ($m in @($exposureProbe.armC.apiMcp)) {
+                if ($null -ne $m) {
+                    $st = if ($m.status -is [string]) { $m.status } else { $m.status.status }
+                    $cMap[$m.name] = $st
+                }
+            }
             $aMap = @{}
-            foreach ($m in @($exposureProbe.armA.apiMcp)) { if ($null -ne $m) { $aMap[$m.name] = $m.status } }
+            foreach ($m in @($exposureProbe.armA.apiMcp)) {
+                if ($null -ne $m) {
+                    $st = if ($m.status -is [string]) { $m.status } else { $m.status.status }
+                    $aMap[$m.name] = $st
+                }
+            }
             if (@($bKeys).Count -ne 0 -or ($exposureProbe.armB.cliMcpList -notmatch "No MCP servers configured")) {
                 [void]$failures.Add("Arm B S0 exposed unexpected MCPs: keys=$($bKeys -join ',') cli=$($exposureProbe.armB.cliMcpList)")
             }
