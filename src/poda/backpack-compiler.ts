@@ -91,6 +91,11 @@ function extractPlannedItemsByDomain(
 	for (const sel of plan.selected) {
 		const entry = byId.get(sel.id);
 		if (!entry) continue;
+		if (sel.deliveryModality === "resolve" || sel.deliveryModality === "omit") {
+			// `resolve` capabilities execute deterministically pre-launch and MUST NOT be exposed inside the worker capsule.
+			nonMaterializedControlIds.push(entry.id);
+			continue;
+		}
 		if (entry.domain === "mcp_server") {
 			mcps.push(entry);
 		} else if (entry.domain === "skill") {

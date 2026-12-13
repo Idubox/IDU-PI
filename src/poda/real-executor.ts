@@ -1590,6 +1590,206 @@ export interface MaterializedSurfaceStats {
 	mcpConfigBytes: number;
 }
 
+export type NestedToolExecutionStatus = "attempted" | "succeeded" | "failed" | "unverifiable";
+
+export interface NestedExecuteInvocation {
+	server: string;
+	tool: string;
+	qualifiedName: string;
+	status: NestedToolExecutionStatus;
+	corroboration: "stream_tool_state_and_output" | "stream_error_text" | "code_match_uncorroborated";
+	outerStatus: string | null;
+	errorSnippet: string | null;
+}
+
+function stripJsCommentsPreserveCode(code: string): string {
+	let out = "";
+	let i = 0;
+	let quote: string | null = null;
+	while (i < code.length) {
+		const ch = code[i];
+		const next = code[i + 1] ?? "";
+		if (quote) {
+			out += ch;
+			if (ch === "\\") {
+				out += next;
+				i += 2;
+				continue;
+			}
+			if (ch === quote) quote = null;
+			i += 1;
+			continue;
+		}
+		if (ch === "'" || ch === '"' || ch === "`") {
+			quote = ch;
+			out += ch;
+			i += 1;
+			continue;
+		}
+		if (ch === "/" && next === "/") {
+			while (i < code.length && code[i] !== "\n") i += 1;
+			continue;
+		}
+		if (ch === "/" && next === "*") {
+			i += 2;
+			while (i < code.length && !(code[i] === "*" && code[i + 1] === "/")) i += 1;
+			i += 2;
+			continue;
+		}
+		out += ch;
+		i += 1;
+	}
+	return out;
+}
+
+function isStringLiteralQuotedAt(text: string, idx: number): boolean {
+	let inQuote: string | null = null;
+	for (let i = 0; i < idx; i += 1) {
+		const ch = text[i];
+		if (inQuote) {
+			if (ch === "\\") {
+				i += 1;
+				continue;
+			}
+			if (ch === inQuote) inQuote = null;
+		} else if (ch === "'" || ch === '"' || ch === "`") {
+			inQuote = ch;
+		}
+	}
+	return inQuote !== null;
+}
+
+/**
+ * Classifies nested MCP tool calls inside OpenCode `execute` JS code-mode.
+ * NEVER treats raw text inside `input.code` alone as proof of execution:
+ * requires corroboration from `outerStatus` and non-empty `outputVal` without runtime tool errors.
+ */
+export function classifyOpenCodeExecuteToolCalls(
+	inputVal: unknown,
+	outputVal: unknown,
+	outerStatus: string | null = null,
+): NestedExecuteInvocation[] {
+	const rawCode =
+		typeof inputVal === "string"
+			? inputVal
+			: inputVal && typeof inputVal === "object" && typeof (inputVal as Record<string, unknown>).code === "string"
+				? String((inputVal as Record<string, unknown>).code)
+				: "";
+	if (!rawCode.trim()) return [];
+
+	const cleaned = stripJsCommentsPreserveCode(rawCode);
+	const candidates: Array<{ server: string; tool: string; rawToken: string }> = [];
+	const seenTokens = new Set<string>();
+
+	const nestedRe =
+		/\btools\s*(?:\.\s*([A-Za-z_$][A-Za-z0-9_$-]*)|\[\s*(['"])([A-Za-z0-9_$-]+)\2\s*\])\s*(?:\.\s*([A-Za-z_$][A-Za-z0-9_$-]*)|\[\s*(['"])([A-Za-z0-9_$-]+)\5\s*\])\s*\(/g;
+	for (const m of cleaned.matchAll(nestedRe)) {
+		if (m.index !== undefined && isStringLiteralQuotedAt(cleaned, m.index)) continue;
+		const server = (m[1] ?? m[3] ?? "").trim();
+		const tool = (m[4] ?? m[6] ?? "").trim();
+		if (!server || !tool) continue;
+		const key = `${server}:${tool}`;
+		if (!seenTokens.has(key)) {
+			seenTokens.add(key);
+			candidates.push({ server, tool, rawToken: `${server}.${tool}` });
+		}
+	}
+
+	const flatRe = /\btools\s*(?:\.\s*([A-Za-z_$][A-Za-z0-9_$-]*)|\[\s*(['"])([A-Za-z0-9_$-]+)\2\s*\])\s*\(/g;
+	for (const m of cleaned.matchAll(flatRe)) {
+		if (m.index !== undefined && isStringLiteralQuotedAt(cleaned, m.index)) continue;
+		const combined = (m[1] ?? m[3] ?? "").trim();
+		if (!combined) continue;
+		const us = combined.indexOf("_");
+		const server = us > 0 ? combined.slice(0, us) : combined;
+		const tool = us > 0 ? combined.slice(us + 1) : combined;
+		const key = `${server}:${tool}:${combined}`;
+		if (!seenTokens.has(key)) {
+			seenTokens.add(key);
+			candidates.push({ server, tool, rawToken: combined });
+		}
+	}
+
+	if (candidates.length === 0) return [];
+
+	const outputStr =
+		typeof outputVal === "string"
+			? outputVal
+			: outputVal !== undefined && outputVal !== null
+				? JSON.stringify(outputVal)
+				: "";
+	const normOut = outputStr.trim();
+	const hasExplicitUnknownToolError = /Unknown tool\s+'([^']+)'/i.exec(outputStr);
+	const hasErrorHeader =
+		outerStatus === "error" ||
+		/\bError:\s*Unknown tool\b/i.test(outputStr) ||
+		/^\s*(?:Error|TypeError|ReferenceError|SyntaxError):/m.test(outputStr) ||
+		/"isError"\s*:\s*true/i.test(outputStr);
+
+	return candidates.map((c) => {
+		const qualifiedName = `${c.server}:${c.tool}`;
+		if (hasExplicitUnknownToolError) {
+			const errTarget = hasExplicitUnknownToolError[1] ?? "";
+			if (
+				errTarget === c.rawToken ||
+				errTarget === `${c.server}_${c.tool}` ||
+				errTarget === c.tool ||
+				candidates.length === 1
+			) {
+				return {
+					server: c.server,
+					tool: c.tool,
+					qualifiedName,
+					status: "failed",
+					corroboration: "stream_error_text",
+					outerStatus,
+					errorSnippet: outputStr.slice(0, 160),
+				};
+			}
+			return {
+				server: c.server,
+				tool: c.tool,
+				qualifiedName,
+				status: "unverifiable",
+				corroboration: "code_match_uncorroborated",
+				outerStatus,
+				errorSnippet: null,
+			};
+		}
+		if (hasErrorHeader) {
+			return {
+				server: c.server,
+				tool: c.tool,
+				qualifiedName,
+				status: candidates.length === 1 ? "failed" : "unverifiable",
+				corroboration: candidates.length === 1 ? "stream_error_text" : "code_match_uncorroborated",
+				outerStatus,
+				errorSnippet: outputStr.slice(0, 160) || null,
+			};
+		}
+		if (outerStatus === "completed" && normOut.length > 0 && normOut !== "[]" && normOut !== "{}") {
+			return {
+				server: c.server,
+				tool: c.tool,
+				qualifiedName,
+				status: "succeeded",
+				corroboration: "stream_tool_state_and_output",
+				outerStatus,
+				errorSnippet: null,
+			};
+		}
+		return {
+			server: c.server,
+			tool: c.tool,
+			qualifiedName,
+			status: "unverifiable",
+			corroboration: "code_match_uncorroborated",
+			outerStatus,
+			errorSnippet: null,
+		};
+	});
+}
+
 export interface ToolStreamSizeTelemetry {
 	toolCallCount: number;
 	observedInputEvents: number;
@@ -1638,6 +1838,8 @@ export interface RealExecutorAuditArtifact {
 	deliveredBackpack?: DeliveredBackpackReport | null;
 	/** Non-secret list of unique tool names observed in the provider JSON stream (P03.1-Live). */
 	observedToolNames?: string[];
+	/** Corroborated nested MCP invocations inside OpenCode JS `execute` code-mode (P03.3). */
+	observedNestedExecuteCalls?: NestedExecuteInvocation[];
 	/** Non-secret materialized capsule file byte/char sizes before cleanup (P03.2 F2 instrumentation). */
 	materializedSurfaceStats?: MaterializedSurfaceStats | null;
 	/** Non-secret integer char/call counts from stream tool_use events without raw payload leakage (P03.2). */
@@ -1963,6 +2165,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 		let observedServiceTier: string | null = null;
 		let resolvedReasoningMode: ReasoningAccountingMode = "unknown";
 		const observedToolNamesSet = new Set<string>();
+		const observedNestedExecuteCalls: NestedExecuteInvocation[] = [];
 		const toolSizeTracker = {
 			toolCallCount: 0,
 			observedInputEvents: 0,
@@ -1971,10 +2174,24 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			totalOutputChars: 0,
 			byTool: new Map<string, { calls: number; inputChars: number | null; outputChars: number | null }>(),
 		};
-		const recordObservedToolEvent = (toolNameRaw: string, inputVal: unknown, outputVal: unknown) => {
+		const recordObservedToolEvent = (
+			toolNameRaw: string,
+			inputVal: unknown,
+			outputVal: unknown,
+			statusVal: string | null = null,
+		) => {
 			const toolName = toolNameRaw.trim();
 			if (!toolName) return;
 			observedToolNamesSet.add(toolName);
+			if (toolName.toLowerCase() === "execute") {
+				const nested = classifyOpenCodeExecuteToolCalls(inputVal, outputVal, statusVal);
+				for (const inv of nested) {
+					observedNestedExecuteCalls.push(inv);
+					if (inv.status === "succeeded") {
+						observedToolNamesSet.add(inv.qualifiedName);
+					}
+				}
+			}
 			toolSizeTracker.toolCallCount += 1;
 			const inChars =
 				typeof inputVal === "string"
@@ -2074,13 +2291,24 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 						partObj.tool.trim()
 					) {
 						const st = partObj.state as Record<string, unknown> | undefined;
-						recordObservedToolEvent(partObj.tool, st?.input ?? partObj.input, st?.output ?? partObj.output);
+						const stStatus = typeof st?.status === "string" ? st.status : null;
+						recordObservedToolEvent(
+							partObj.tool,
+							st?.input ?? partObj.input,
+							st?.output ?? st?.content ?? partObj.output,
+							stStatus,
+						);
 					} else if (
 						typeof parsed.tool === "string" &&
 						parsed.tool.trim() &&
 						type.includes("tool")
 					) {
-						recordObservedToolEvent(parsed.tool, parsed.input, parsed.output);
+						recordObservedToolEvent(
+							parsed.tool,
+							parsed.input,
+							parsed.output ?? parsed.content,
+							typeof parsed.status === "string" ? parsed.status : null,
+						);
 					} else if (
 						itemObj &&
 						typeof itemObj.type === "string" &&
@@ -2089,7 +2317,12 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 						itemObj.tool.trim()
 					) {
 						const srv = typeof itemObj.server === "string" && itemObj.server.trim() ? `${itemObj.server.trim()}:` : "";
-						recordObservedToolEvent(`${srv}${itemObj.tool.trim()}`, itemObj.input, itemObj.output);
+						recordObservedToolEvent(
+							`${srv}${itemObj.tool.trim()}`,
+							itemObj.input,
+							itemObj.output ?? itemObj.content,
+							typeof itemObj.status === "string" ? itemObj.status : null,
+						);
 					}
 
 					// P02.1 Correction #6: Record observed service_tier ONLY when explicitly echoed by provider stream!
@@ -2424,17 +2657,31 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 					: null;
 
 			const observedToolNames = [...observedToolNamesSet].sort();
-			// Map observed tool invocations back to planned MCP capability IDs honestly
-			// (NEVER claim an MCP was used unless a matching tool name actually appeared in the stream!).
+			// Map observed tool invocations back to planned MCP capability IDs honestly:
+			// ONLY directly observed tools OR corroborated `succeeded` nested `execute` calls mark verifiedUsed!
+			// Failed or uncorroborated nested `execute` calls go into `unverifiableUsageIds` rather than false-negative unused.
 			const verifiedUsedCapabilityIds: string[] = [];
+			const unverifiableUsageIds: string[] = [];
 			if (plan.plannedBackpack && plan.ecosystemCatalog && observedToolNames.length > 0) {
 				const byId = new Map(plan.ecosystemCatalog.entries.map((e) => [e.id, e]));
 				for (const sel of plan.plannedBackpack.selected) {
 					const entry = byId.get(sel.id);
 					if (!entry || entry.domain !== "mcp_server") continue;
+					if (sel.deliveryModality === "resolve" || sel.deliveryModality === "omit") continue;
 					const normName = entry.name.toLowerCase();
-					if (observedToolNames.some((t) => t.toLowerCase().includes(normName))) {
+					const directMatch = observedToolNames.some(
+						(t) => t.toLowerCase() !== "execute" && t.toLowerCase().includes(normName),
+					);
+					const nestedMatches = observedNestedExecuteCalls.filter(
+						(n) =>
+							n.server.toLowerCase() === normName ||
+							n.qualifiedName.toLowerCase().includes(normName),
+					);
+					const anyNestedSucceeded = nestedMatches.some((n) => n.status === "succeeded");
+					if (directMatch || anyNestedSucceeded) {
 						verifiedUsedCapabilityIds.push(entry.id);
+					} else if (nestedMatches.length > 0 || observedToolNames.some((t) => t.toLowerCase() === "execute")) {
+						unverifiableUsageIds.push(entry.id);
 					}
 				}
 			}
@@ -2458,6 +2705,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				rolloutTelemetry,
 				deliveredBackpack,
 				verifiedUsedCapabilityIds,
+				unverifiableUsageIds,
 				nativeSessionId,
 				summary: reactiveAbort.triggered
 					? `Reactive limit terminated process tree (${reactiveAbort.limitKind}): ${reactiveAbort.reason}`
@@ -2535,6 +2783,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				rolloutTelemetry,
 				deliveredBackpack,
 				observedToolNames: [...observedToolNamesSet].sort(),
+				observedNestedExecuteCalls,
 				materializedSurfaceStats,
 				toolResultTelemetry: {
 					toolCallCount: toolSizeTracker.toolCallCount,

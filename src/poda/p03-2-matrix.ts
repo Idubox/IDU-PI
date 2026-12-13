@@ -15,7 +15,7 @@
  */
 import type { DataClass } from "../routing-advisor.js";
 
-export type P032ArmId = "A" | "B" | "C" | "D-L0" | "D-L1" | "E" | "C0";
+export type P032ArmId = "A" | "B" | "C" | "D-L0" | "D-L0-EXPOSE" | "D-L0-RESOLVE" | "D-L1" | "E" | "C0";
 
 export type P032FamilyId = "F1" | "F2" | "F3" | "F4";
 
@@ -46,7 +46,7 @@ export interface P032MatrixUnitSpec {
 }
 
 export interface P032MatrixSummary {
-	scope: "micropilot_etapa_b" | "f2_block_4arm" | "full_p03_2_future";
+	scope: "micropilot_etapa_b" | "f2_block_4arm" | "f2v2_block_3arm" | "full_p03_2_future";
 	unitCount: number;
 	totalTurnsPlanned: number;
 	totalWorkerProcessesPlanned: number;
@@ -291,6 +291,60 @@ export const P032_F2_BLOCK_MATRIX: readonly P032MatrixUnitSpec[] = [
 		coordinationProcessesPlanned: 0,
 		deterministicChecksPlanned: 1,
 		expectedBackpackSummary: "manual_pertinent:S1[codegraph]+instruction:codegraph-guidance",
+		usesPersistentSession: false,
+		usesCoordinatedEngram: false,
+	},
+];
+
+/**
+ * P03.3 F2-v2 Comparative Matrix (3 comparable arms, strictly DRY-RUN / unexecuted until approved):
+ *  - B:            stock minimal S0 (0 MCPs, zero CodeGraph instruction leakage)
+ *  - D-L0-EXPOSE:  S1[codegraph] + codegraph-guidance exposed to executor
+ *  - D-L0-RESOLVE: R0 deterministic resolution (0 LLM tokens) + R1 stock S0 capsule
+ */
+export const P033_F2V2_BLOCK_MATRIX: readonly P032MatrixUnitSpec[] = [
+	{
+		unitId: "F2v2-B-r1",
+		familyId: "F2",
+		armId: "B",
+		classifierLevel: "none",
+		repetitionIndex: 1,
+		dataClass: "D0",
+		turnsPlanned: 1,
+		workerProcessesPlanned: 1,
+		coordinationProcessesPlanned: 0,
+		deterministicChecksPlanned: 1,
+		expectedBackpackSummary: "stock_minimal:S0(0_mcp,zero_s1_instruction_leak)",
+		usesPersistentSession: false,
+		usesCoordinatedEngram: false,
+	},
+	{
+		unitId: "F2v2-D-L0-EXPOSE-r1",
+		familyId: "F2",
+		armId: "D-L0-EXPOSE",
+		classifierLevel: "D-L0",
+		repetitionIndex: 1,
+		dataClass: "D0",
+		turnsPlanned: 1,
+		workerProcessesPlanned: 1,
+		coordinationProcessesPlanned: 0,
+		deterministicChecksPlanned: 1,
+		expectedBackpackSummary: "poda_expose:S1[codegraph]+instruction:codegraph-guidance",
+		usesPersistentSession: false,
+		usesCoordinatedEngram: false,
+	},
+	{
+		unitId: "F2v2-D-L0-RESOLVE-r1",
+		familyId: "F2",
+		armId: "D-L0-RESOLVE",
+		classifierLevel: "D-L0",
+		repetitionIndex: 1,
+		dataClass: "D0",
+		turnsPlanned: 1,
+		workerProcessesPlanned: 1,
+		coordinationProcessesPlanned: 0,
+		deterministicChecksPlanned: 2,
+		expectedBackpackSummary: "poda_resolve_r0_plus_r1:S0(0_mcp,verified_compact_r0_artifact)",
 		usesPersistentSession: false,
 		usesCoordinatedEngram: false,
 	},

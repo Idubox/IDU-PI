@@ -427,3 +427,154 @@ export function readTelemetryCorrections(filePath: string): {
 		corruptedLines: res.recoveredSkippedLines + (res.records.length - valid.length),
 	};
 }
+
+// ---------------------------------------------------------------------------
+// Append-Only Historical Evidence Corrections (P03.3)
+// ---------------------------------------------------------------------------
+
+export type HistoricalCorrectionCategory =
+	| "prompt_verifier_ambiguity"
+	| "execute_code_mode_telemetry_blindspot"
+	| "workspace_instruction_leak"
+	| "model_failure_interpretation_limit";
+
+export interface HistoricalEvidenceFinding {
+	readonly category: HistoricalCorrectionCategory;
+	readonly affectedUnits: readonly string[];
+	readonly summary: string;
+	readonly evidenceRefs: readonly string[];
+}
+
+/**
+ * Append-only historical interpretation correction record (P03.3):
+ * - NEVER mutates original ExperienceRecord / PredictionRecord / micropilot-result artifacts.
+ * - NEVER flips historical `FAIL` (`verifiedPass: false` / `model_failure`) to `PASS`.
+ * - Explicitly documents causal/observability caveats that compromise naive interpretation.
+ */
+export interface HistoricalEvidenceCorrectionRecord {
+	readonly schemaVersion: 1;
+	readonly correctionId: string;
+	readonly recordedAt: string;
+	readonly targetRunId: string;
+	readonly targetCommitRef: string;
+	readonly targetExperienceIds: readonly string[];
+	readonly preservedOriginalVerdict: {
+		readonly outcomeCategory: string;
+		readonly verifiedPass: false;
+		readonly historicalRecordsUntouched: true;
+	};
+	readonly doesNotFlipFailToPass: true;
+	readonly causalInterpretationCompromised: true;
+	readonly findings: readonly HistoricalEvidenceFinding[];
+	readonly recordHashSha256: string;
+}
+
+export function createHistoricalEvidenceCorrectionRecord(
+	input: Omit<
+		HistoricalEvidenceCorrectionRecord,
+		"schemaVersion" | "correctionId" | "recordedAt" | "doesNotFlipFailToPass" | "recordHashSha256"
+	> & { nowFn?: () => string },
+): HistoricalEvidenceCorrectionRecord {
+	const { nowFn, ...rest } = input;
+	if (rest.preservedOriginalVerdict.verifiedPass !== false) {
+		throw new Error("Historical evidence correction MUST preserve historical verifiedPass=false untouched.");
+	}
+	const unsignedBody = {
+		schemaVersion: 1 as const,
+		correctionId: `hcorr-${randomUUID()}`,
+		recordedAt: nowFn ? nowFn() : new Date().toISOString(),
+		...rest,
+		doesNotFlipFailToPass: true as const,
+	};
+	const recordHashSha256 = createHash("sha256").update(JSON.stringify(unsignedBody)).digest("hex");
+	return Object.freeze({ ...unsignedBody, recordHashSha256 });
+}
+
+export function verifyHistoricalEvidenceCorrectionIntegrity(
+	record: HistoricalEvidenceCorrectionRecord,
+): boolean {
+	if (record.doesNotFlipFailToPass !== true || record.preservedOriginalVerdict.verifiedPass !== false) {
+		return false;
+	}
+	const { recordHashSha256, ...unsignedBody } = record;
+	const recomputed = createHash("sha256").update(JSON.stringify(unsignedBody)).digest("hex");
+	return recomputed === recordHashSha256;
+}
+
+export function appendHistoricalEvidenceCorrection(
+	filePath: string,
+	record: HistoricalEvidenceCorrectionRecord,
+): void {
+	if (!verifyHistoricalEvidenceCorrectionIntegrity(record)) {
+		throw new Error("Refusing to append invalid HistoricalEvidenceCorrectionRecord.");
+	}
+	appendCheckedJsonl(filePath, record);
+}
+
+export function readHistoricalEvidenceCorrections(filePath: string): {
+	records: HistoricalEvidenceCorrectionRecord[];
+	corruptedLines: number;
+} {
+	const res = readCheckedJsonlWithRecovery<HistoricalEvidenceCorrectionRecord>(filePath);
+	const valid = res.records.filter((r: HistoricalEvidenceCorrectionRecord) =>
+		verifyHistoricalEvidenceCorrectionIntegrity(r),
+	);
+	return {
+		records: valid,
+		corruptedLines: res.recoveredSkippedLines + (res.records.length - valid.length),
+	};
+}
+
+/**
+ * Canonical append-only correction entry for PODA P03.2 F2 run `p03.2-f2-785f207-20261213-210600`
+ * preserving all historical `model_failure` / `verifiedPass: false` verdicts intact.
+ */
+export function buildP032F2HistoricalCorrectionRecord(nowFn?: () => string): HistoricalEvidenceCorrectionRecord {
+	return createHistoricalEvidenceCorrectionRecord({
+		targetRunId: "p03.2-f2-785f207-20261213-210600",
+		targetCommitRef: "785f207b6bac3896d2f2a747b81d8df488d60f0e",
+		targetExperienceIds: [
+			"exp-ff7fc3a0-21e1-4728-845e-20d2498bc18d",
+			"exp-5bc98e9b-019a-4774-8e02-0e15c26a468a",
+			"exp-d22d7a15-eccf-451e-b9ed-9d7dd5bebb52",
+			"exp-39d62146-0eed-4c33-923a-41c5e8463b8e",
+		],
+		preservedOriginalVerdict: {
+			outcomeCategory: "model_failure",
+			verifiedPass: false,
+			historicalRecordsUntouched: true,
+		},
+		causalInterpretationCompromised: true,
+		findings: [
+			{
+				category: "prompt_verifier_ambiguity",
+				affectedUnits: ["F2-A-r1", "F2-D-L0-r1", "F2-B-r1", "F2-C-r1"],
+				summary:
+					"F2-v1 prompt requested directCallerFiles without excluding defining module src/formatter.mjs (which contains intra-file caller formatExpressionResult), and expected re-export barrel src/index.mjs inside transitiveCallerFiles despite zero call expressions.",
+				evidenceRefs: ["scripts/poda-p03-2-micropilot/corpus-and-verifiers.mjs#L33-L48", "scripts/poda-p03-2-micropilot/corpus-and-verifiers.mjs#L239-L334"],
+			},
+			{
+				category: "execute_code_mode_telemetry_blindspot",
+				affectedUnits: ["F2-D-L0-r1", "F2-C-r1"],
+				summary:
+					"OpenCode v2.5.1 session exports proved F2-D-L0-r1 (1x) and F2-C-r1 (2x) DID invoke codegraph_explore via JS execute sandbox (tools.codegraph.codegraph_explore); stream parser only saw outer tool 'execute', causing false-negative deliveredButUnusedIds=['mcp:codegraph']. F2-A-r1 truly had 0 calls.",
+				evidenceRefs: ["ses_d8ec402a8ffelzLrFlrSQIItpN:msg_2713c43b2001Fq5uUpRonipOoz", "ses_d8ec17791ffeU5ECv9tquyjDyp:msg_2713e9bb0001xFXWkushdm5yMi"],
+			},
+			{
+				category: "workspace_instruction_leak",
+				affectedUnits: ["F2-B-r1"],
+				summary:
+					"F2-v1 workspace AGENTS.md embedded gentle-ai:codegraph-guidance on disk, exposing CodeGraph instructions inside Arm B (S0, 0 MCPs).",
+				evidenceRefs: ["scripts/poda-p03-2-micropilot/corpus-and-verifiers.mjs#L391-L410", "ses_d8ec2bc78ffeZ81WYbYMWUTagi:msg_2713d86ee001jGp0dbHwx9LX4x"],
+			},
+			{
+				category: "model_failure_interpretation_limit",
+				affectedUnits: ["F2-A-r1", "F2-D-L0-r1", "F2-B-r1", "F2-C-r1"],
+				summary:
+					"All 4 arms passed functional refactor + visible/hidden/new tests; impactPass=false stemmed partly from F2-v1 specification ambiguity and codegraph_explore 1-hop prose ('4 sites in 4 files') rather than pure code-generation failure. Original FAIL records remain preserved as FAIL.",
+				evidenceRefs: ["poda-p03-2-f2-report.md", "poda-p03-3-investigation-report.md"],
+			},
+		],
+		nowFn,
+	});
+}

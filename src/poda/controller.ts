@@ -68,6 +68,11 @@ import {
 	type VerifiedBackpackUsageReport,
 } from "./backpack-planner.js";
 import {
+	createStructuralImpactDirectResolver,
+	isStructuralImpactArtifactFresh,
+	type StructuralImpactResult,
+} from "./structural-resolver.js";
+import {
 	appendPredictionDeviation,
 	appendPredictionRecord,
 	computePredictionDeviation,
@@ -595,6 +600,7 @@ export class PodaController {
 					? null
 					: (this.config.classifierRegistry ?? null),
 				allowOptionalClassifier: Boolean(!input.zeroOptionalComponents && input.classificationTier),
+				preferredModalities: input.preferredModalities,
 			});
 
 			// P03.1.1: Look up ANY stored session matching the planned `backpackFingerprint` + identity!
@@ -632,6 +638,7 @@ export class PodaController {
 							targetHarness: selectedCandidate?.harness ?? null,
 							isWorkerExecution: recommendation.recommendedRoute === "R1_SINGLE_EXECUTOR",
 							catalog: this.config.ecosystemCatalog,
+							preferredModalities: input.preferredModalities,
 						},
 						catalogById,
 						new Set(plannedBackpack.selected.map((s) => s.id)),
@@ -1024,6 +1031,9 @@ export class PodaController {
 			const mcpNames: string[] = [];
 			const seen = new Set<string>();
 			for (const sel of plannedBackpack.selected) {
+				if (sel.deliveryModality === "resolve" || sel.deliveryModality === "omit") {
+					continue;
+				}
 				const entry = byId.get(sel.id);
 				if (entry?.domain === "mcp_server" && !entry.deniedForWorkers) {
 					const k = entry.name.toLowerCase();
@@ -1041,6 +1051,131 @@ export class PodaController {
 			allowedMcps = selectedCandidate.optionalCapabilities?.mcps ?? [];
 		}
 
+		// P03.3 R0 + R1 Composition: when structural pre-resolution (`RESOLVE`) is active,
+		// run deterministic resolution under privacy/control-plane gates BEFORE launching R1,
+		// verify source freshness/invalidation right before R1 launch, and inject the compact
+		// verified artifact (never hidden verifier answers!) into the minimal R1 prompt.
+		let execPrompt = input.prompt;
+		const resolvedPreLaunchIds: string[] = [];
+		const resolvedModalityIds = (plannedBackpack?.selected ?? [])
+			.filter((s) => s.deliveryModality === "resolve")
+			.map((s) => s.id);
+		if (input.structuralPreResolve) {
+			const resolvers = [...(this.config.directResolvers ?? [])];
+			if (!resolvers.some((r) => r.id === "r0:structural-impact")) {
+				resolvers.push(
+					createStructuralImpactDirectResolver({
+						workspacePath: this.config.workspacePath,
+						mode: input.structuralPreResolve.mode,
+						depth: input.structuralPreResolve.depth,
+						runCodeGraphCli: input.structuralPreResolve.runCodeGraphCli,
+					}),
+				);
+			}
+			const r0Args = {
+				targetSymbol: input.structuralPreResolve.targetSymbol,
+				targetFileHint: input.structuralPreResolve.targetFileHint ?? null,
+			};
+			let directRes = await executeIduDo(
+				{
+					action: "resolve_direct",
+					taskId,
+					capabilityId: "r0:structural-impact",
+					query: input.prompt,
+					arguments: r0Args,
+				},
+				{
+					authority: stickyAuthority,
+					catalog: this.catalog,
+					securityCore: this.securityCore,
+					directResolvers: resolvers,
+					verifiedArtifacts: this.config.verifiedArtifacts ?? [],
+				},
+			);
+			if (!directRes.ok) {
+				if (directRes.violations.length > 0) {
+					return this.finalizeAndPersistTurn({
+						turnNumber,
+						timestamp,
+						taskId,
+						input,
+						effectiveDataClass,
+						classification,
+						route: {
+							recommendedRoute: "R3_ABSTAIN",
+							recommendedMechanism: "abstain",
+							selectedCandidateId: selectedCandidate.candidateId,
+							reusedSessionId: null,
+							switchedFromSessionId: null,
+							cacheSwitchEconomics: null,
+							absenceCatchup: null,
+							rationale: `Abstained during R0 structural pre-resolution (${directRes.status}).`,
+							violations: directRes.violations,
+							warnings: routeWarnings,
+						},
+						mediation,
+						verification,
+						telemetry,
+						responseSummary: `Abstained before R1: R0 structural pre-resolution blocked (${directRes.status}).`,
+						executionProvenance: "abstained",
+						experienceMeta: null,
+						predictionRecord,
+						plannedBackpack,
+					});
+				}
+				routeWarnings.push(`R0 structural pre-resolution did not resolve (${directRes.status}); proceeding without R0 brief.`);
+			} else {
+				const extractArtifact = (payload: unknown): StructuralImpactResult | null => {
+					if (!payload || typeof payload !== "object") return null;
+					const p = payload as Record<string, unknown>;
+					const candidate = (p.output && typeof p.output === "object" ? p.output : p) as Record<string, unknown>;
+					return candidate?.provenance && typeof candidate.compactContextArtifact === "string"
+						? (candidate as unknown as StructuralImpactResult)
+						: null;
+				};
+				let artifact = extractArtifact(directRes.payload);
+				if (artifact) {
+					telemetry.deterministicToolProcesses += 1;
+					input.structuralPreResolve.beforeR1FreshnessCheck?.(artifact);
+					let freshness = isStructuralImpactArtifactFresh(this.config.workspacePath, artifact);
+					if (!freshness.fresh) {
+						routeWarnings.push(
+							`R0 structural artifact invalidated before R1 launch (${freshness.reason ?? "stale"}); re-resolving deterministically.`,
+						);
+						directRes = await executeIduDo(
+							{
+								action: "resolve_direct",
+								taskId,
+								capabilityId: "r0:structural-impact",
+								query: input.prompt,
+								arguments: r0Args,
+							},
+							{
+								authority: stickyAuthority,
+								catalog: this.catalog,
+								securityCore: this.securityCore,
+								directResolvers: resolvers,
+								verifiedArtifacts: this.config.verifiedArtifacts ?? [],
+							},
+						);
+						if (directRes.ok) {
+							telemetry.deterministicToolProcesses += 1;
+							artifact = extractArtifact(directRes.payload);
+							if (artifact) {
+								freshness = isStructuralImpactArtifactFresh(this.config.workspacePath, artifact);
+							}
+						}
+					}
+					if (directRes.ok && artifact && freshness.fresh && artifact.compactContextArtifact) {
+						execPrompt = `${artifact.compactContextArtifact}\n\n---\n\n${input.prompt}`;
+						resolvedPreLaunchIds.push(...resolvedModalityIds);
+					} else {
+						routeWarnings.push("R0 structural artifact remained stale after re-resolution and was withheld from R1.");
+					}
+				}
+			}
+		}
+
 		telemetry.plannedExecutorRuns += 1;
 		const execRes = await executor.execute({
 			routeClass: recommendation.recommendedRoute,
@@ -1054,7 +1189,7 @@ export class PodaController {
 					? this.state.activeSessionId
 					: null,
 			identity: targetIdentity,
-			prompt: input.prompt,
+			prompt: execPrompt,
 			absenceCatchup,
 			allowedMcps,
 			plannedBackpack,
@@ -1263,12 +1398,16 @@ export class PodaController {
 			predictionRecord,
 			plannedBackpack,
 			deliveredBackpack: execRes.deliveredBackpack ?? null,
-			verifiedUsedCapabilityIds: execRes.verifiedUsedCapabilityIds ?? null,
+			verifiedUsedCapabilityIds:
+				execRes.verifiedUsedCapabilityIds || resolvedPreLaunchIds.length > 0
+					? [...new Set([...(execRes.verifiedUsedCapabilityIds ?? []), ...resolvedPreLaunchIds])]
+					: null,
+			unverifiableUsageIds: execRes.unverifiableUsageIds ?? null,
 			usageEvidenceSource: execRes.rolloutTelemetry
 				? "codex_rollout"
 				: execRes.provenance === "real_stock_executor"
 					? "opencode_stream"
-					: execRes.verifiedUsedCapabilityIds
+					: execRes.verifiedUsedCapabilityIds || resolvedPreLaunchIds.length > 0
 						? "mixed"
 						: "unavailable",
 		});
@@ -1291,6 +1430,7 @@ export class PodaController {
 		plannedBackpack?: PlannedBackpack | null;
 		deliveredBackpack?: DeliveredBackpackReport | null;
 		verifiedUsedCapabilityIds?: string[] | null;
+		unverifiableUsageIds?: string[] | null;
 		usageEvidenceSource?: VerifiedBackpackUsageReport["evidenceSource"];
 		experienceMeta: {
 			candidate: RouteCandidate;
@@ -1414,6 +1554,8 @@ export class PodaController {
 							evidenceSource === "deterministic_tool") &&
 							(domain === "skill" || domain === "memory" || domain === "auditor_or_strategy"))
 					) {
+						unverifiableIds.push(id);
+					} else if (params.unverifiableUsageIds?.includes(id)) {
 						unverifiableIds.push(id);
 					}
 				}

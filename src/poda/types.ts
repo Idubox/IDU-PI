@@ -22,6 +22,8 @@ import type {
 	ScoreKind,
 	VerifiedArtifactEntry,
 } from "../idu-do.js";
+import type { DeliveryModality } from "./backpack-planner.js";
+import type { StructuralResolutionMode, StructuralImpactResult } from "./structural-resolver.js";
 import type { McpSecurityCore } from "../mcp-security-core.js";
 import type {
 	AccountQuotaState,
@@ -409,6 +411,8 @@ export interface PodaExecutorResponse {
 	deliveredBackpack?: DeliveredBackpackReport | null;
 	/** Optional list of capability IDs proven used during execution (from rollout/stream/simulator). */
 	verifiedUsedCapabilityIds?: string[];
+	/** Capability IDs whose execution was attempted/failed/uncorroborated inside nested sandbox execution (P03.3). */
+	unverifiableUsageIds?: string[];
 	/** Number of actual OS agent processes spawned (0 for dry-run/simulated, 1 for real spawn). */
 	agentProcessesStarted?: number;
 	/** Raw provider stream events (`step_finish` for OpenCode, `turn.completed` for Codex). */
@@ -554,6 +558,18 @@ export interface PodaTurnInput {
 	allowHotBackpackSwitch?: boolean;
 	/** Simulated or real account quota snapshots. */
 	accounts?: Record<string, AccountQuotaState>;
+	/** P03.3: Optional explicit delivery modality overrides per capability ID (`omit | expose | resolve | specialize`). */
+	preferredModalities?: Record<string, DeliveryModality>;
+	/** P03.3: Optional deterministic structural pre-resolution config (`R0 + R1` composition). */
+	structuralPreResolve?: {
+		targetSymbol: string;
+		targetFileHint?: string | null;
+		mode?: StructuralResolutionMode;
+		depth?: number;
+		runCodeGraphCli?: (args: string[], cwd: string) => string;
+		/** Optional test/simulation callback fired after R0 resolves, before R1 freshness check. */
+		beforeR1FreshnessCheck?: (artifact: StructuralImpactResult) => void;
+	};
 }
 
 export interface PodaControllerConfig {

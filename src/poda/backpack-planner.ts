@@ -25,6 +25,8 @@ import {
 	type EcosystemCatalogSnapshot,
 } from "./ecosystem-catalog.js";
 
+export type DeliveryModality = "omit" | "expose" | "resolve" | "specialize";
+
 const DATA_CLASS_RANK: Record<DataClass, number> = { D0: 0, D1: 1, D2: 2, D3: 3 };
 const INTENT_RANK: Record<OperationIntent, number> = { read: 0, write: 1, destructive: 2 };
 
@@ -62,12 +64,20 @@ export interface BackpackPlanRequest {
 	/** Optional classifier registry (NEVER mandatory; bypassed unless explicitly enabled and eligible). */
 	classifierRegistry?: ClassifierRegistry | null;
 	allowOptionalClassifier?: boolean;
+	/**
+	 * P03.3: Optional per-capability delivery modality preference (`omit | expose | resolve | specialize`),
+	 * kept strictly orthogonal to execution route (`R0`–`R3`) and classification tier (`L0`–`L2`).
+	 */
+	preferredModalities?: Record<string, DeliveryModality>;
+	/** When true, capabilities flagged `supportsDirectResolve` default to `"resolve"` instead of `"expose"`. */
+	preferResolveForDirectTools?: boolean;
 }
 
 export interface SelectedCapabilityDecision {
 	id: string;
 	domain: EcosystemCapabilityDomain;
 	name: string;
+	deliveryModality?: DeliveryModality;
 	reason:
 		| "mandatory_control"
 		| "preserved_unknown_obligatoriness_no_auto_prune"
@@ -82,6 +92,7 @@ export interface SelectedCapabilityDecision {
 export interface RejectedCapabilityDecision {
 	id: string;
 	domain: EcosystemCapabilityDomain;
+	deliveryModality?: "omit";
 	reasonCode:
 		| "DATA_CLASS_EXCEEDED"
 		| "INTENT_EXCEEDED"
@@ -114,6 +125,8 @@ export interface PlannedBackpack {
 	backpackFingerprint: string;
 	selected: SelectedCapabilityDecision[];
 	rejected: RejectedCapabilityDecision[];
+	/** Effective delivery modality chosen per capability ID (including `omit` for rejected/pruned entries). */
+	modalityByCapabilityId?: Record<string, DeliveryModality>;
 	/** Estimated prompt token sum ONLY over selected items with known token estimates (`null` if any selected item has unknown tokens and none known). */
 	estimatedPromptTokensKnownSum: number | null;
 	hasUnknownTokenCosts: boolean;
@@ -391,11 +404,48 @@ export async function planTaskBackpack(req: BackpackPlanRequest): Promise<Planne
 		eligible.push(entry);
 	}
 
+	const resolveEntryModality = (entry: EcosystemCapabilityEntry): DeliveryModality => {
+		const pref = req.preferredModalities?.[entry.id];
+		const isUnprunable =
+			entry.obligatoriness === "mandatory" ||
+			(entry.domain === "instruction" && entry.obligatoriness === "unknown");
+		if (pref) {
+			if (pref === "omit" && isUnprunable) return "expose";
+			return pref;
+		}
+		if (entry.domain === "direct_tool") return "resolve";
+		if (
+			entry.domain === "auditor_or_strategy" ||
+			(entry.domain === "cli_model_profile" && entry.metadata?.specialist === true)
+		) {
+			return "specialize";
+		}
+		if (
+			entry.domain === "mcp_server" &&
+			req.preferResolveForDirectTools &&
+			entry.metadata?.supportsDirectResolve === true
+		) {
+			return "resolve";
+		}
+		return "expose";
+	};
+
 	const trySelect = (
 		entry: EcosystemCapabilityEntry,
 		reason: SelectedCapabilityDecision["reason"],
 	): boolean => {
 		if (selectedMap.has(entry.id)) return true;
+		const modality = resolveEntryModality(entry);
+		if (modality === "omit") {
+			rejected.push({
+				id: entry.id,
+				domain: entry.domain,
+				deliveryModality: "omit",
+				reasonCode: "NOT_NEEDED_FOR_TASK",
+				detail: `Explicitly assigned delivery modality OMIT for "${entry.id}".`,
+			});
+			return false;
+		}
 		for (const conflictId of entry.dependencies.conflictsWith) {
 			if (selectedMap.has(conflictId)) {
 				rejected.push({
@@ -407,29 +457,35 @@ export async function planTaskBackpack(req: BackpackPlanRequest): Promise<Planne
 				return false;
 			}
 		}
-		// Resolve transitive dependencies first (fail closed if a required dependency is ineligible/missing).
-		for (const depId of entry.dependencies.requires) {
-			const dep = catalogById.get(depId);
-			if (!dep || !eligible.some((e) => e.id === depId)) {
-				rejected.push({
-					id: entry.id,
-					domain: entry.domain,
-					reasonCode: "MISSING_DEPENDENCY",
-					detail: `Required dependency "${depId}" is missing or ineligible under active policy.`,
-				});
-				return false;
+		// Resolve transitive dependencies first (unless capability runs in `resolve` mode,
+		// where the MCP tool is NOT exposed in the worker capsule and its MCP-usage guidance is omitted).
+		if (modality !== "resolve") {
+			for (const depId of entry.dependencies.requires) {
+				const dep = catalogById.get(depId);
+				if (!dep || !eligible.some((e) => e.id === depId)) {
+					rejected.push({
+						id: entry.id,
+						domain: entry.domain,
+						reasonCode: "MISSING_DEPENDENCY",
+						detail: `Required dependency "${depId}" is missing or ineligible under active policy.`,
+					});
+					return false;
+				}
 			}
 		}
 		selectedMap.set(entry.id, {
 			id: entry.id,
 			domain: entry.domain,
 			name: entry.name,
+			deliveryModality: modality,
 			reason,
-			estimatedPromptTokens: entry.cost.estimatedPromptTokens,
+			estimatedPromptTokens: modality === "resolve" ? 0 : entry.cost.estimatedPromptTokens,
 		});
-		for (const depId of entry.dependencies.requires) {
-			const dep = catalogById.get(depId)!;
-			trySelect(dep, "transitive_dependency");
+		if (modality !== "resolve") {
+			for (const depId of entry.dependencies.requires) {
+				const dep = catalogById.get(depId)!;
+				trySelect(dep, "transitive_dependency");
+			}
 		}
 		return true;
 	};
@@ -508,23 +564,38 @@ export async function planTaskBackpack(req: BackpackPlanRequest): Promise<Planne
 		if (selectedMap.has(entry.id)) {
 			continue;
 		}
-		const isClassifierPick = classifierRecommendedIds.has(entry.id);
-		// Conditional instructions only load if their required capability is selected (or explicitly triggered).
-		const neededByScore = score >= 4 || (entry.domain === "direct_tool" && score >= 3);
-		if (!neededByScore && !isClassifierPick) {
+		const prefMod = req.preferredModalities?.[entry.id];
+		if (prefMod === "omit") {
 			rejected.push({
 				id: entry.id,
 				domain: entry.domain,
+				deliveryModality: "omit",
+				reasonCode: "NOT_NEEDED_FOR_TASK",
+				detail: `Explicitly assigned delivery modality OMIT for "${entry.id}".`,
+			});
+			continue;
+		}
+		const isClassifierPick = classifierRecommendedIds.has(entry.id);
+		const isForcedResolveOrExpose = prefMod === "resolve" || prefMod === "expose" || prefMod === "specialize";
+		// Conditional instructions only load if their required capability is selected (or explicitly triggered).
+		const neededByScore = score >= 4 || (entry.domain === "direct_tool" && score >= 3);
+		if (!neededByScore && !isClassifierPick && !isForcedResolveOrExpose) {
+			rejected.push({
+				id: entry.id,
+				domain: entry.domain,
+				deliveryModality: "omit",
 				reasonCode: "NOT_NEEDED_FOR_TASK",
 				detail: `Deterministic L0 score (${score}) below threshold; pruned from minimal backpack.`,
 			});
 			continue;
 		}
-		const est = entry.cost.estimatedPromptTokens ?? 0;
+		const modalityForBudget = resolveEntryModality(entry);
+		const est = modalityForBudget === "resolve" ? 0 : (entry.cost.estimatedPromptTokens ?? 0);
 		if (maxOptTokens !== null && optionalTokensUsed + est > maxOptTokens) {
 			rejected.push({
 				id: entry.id,
 				domain: entry.domain,
+				deliveryModality: "omit",
 				reasonCode: "OVER_OPTIONAL_TOKEN_BUDGET",
 				detail: `Adding ~${est} tokens would exceed optional backpack budget (${maxOptTokens}).`,
 			});
@@ -540,10 +611,15 @@ export async function planTaskBackpack(req: BackpackPlanRequest): Promise<Planne
 	// can NEVER appear simultaneously in `rejected`, nor should `rejected` contain duplicate IDs.
 	const seenRejected = new Set<string>();
 	const coherentRejected: RejectedCapabilityDecision[] = [];
+	const modalityByCapabilityId: Record<string, DeliveryModality> = {};
+	for (const s of selected) {
+		modalityByCapabilityId[s.id] = s.deliveryModality ?? "expose";
+	}
 	for (const r of rejected) {
 		if (selectedIds.has(r.id) || seenRejected.has(r.id)) continue;
 		seenRejected.add(r.id);
-		coherentRejected.push(r);
+		coherentRejected.push({ ...r, deliveryModality: "omit" });
+		modalityByCapabilityId[r.id] = "omit";
 	}
 	const hasKnown = selected.some((s) => s.estimatedPromptTokens !== null);
 	const hasUnknownTokenCosts = selected.some((s) => s.estimatedPromptTokens === null);
@@ -564,6 +640,7 @@ export async function planTaskBackpack(req: BackpackPlanRequest): Promise<Planne
 				dataClass: req.effectiveDataClass,
 				intent: req.effectiveIntent,
 				selectedIds: [...selectedIds].sort(),
+				modalities: [...selectedIds].sort().map((id) => `${id}:${modalityByCapabilityId[id]}`),
 			}),
 		)
 		.digest("hex")
@@ -584,6 +661,7 @@ export async function planTaskBackpack(req: BackpackPlanRequest): Promise<Planne
 		backpackFingerprint,
 		selected,
 		rejected: coherentRejected,
+		modalityByCapabilityId,
 		estimatedPromptTokensKnownSum,
 		hasUnknownTokenCosts,
 		proposals: {
