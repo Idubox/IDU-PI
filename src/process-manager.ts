@@ -43,6 +43,7 @@ import {
 	hasCodexEngramServer,
 	WORKER_ENGRAM_READONLY_DIRECTIVE,
 } from "./worker-memory.js";
+import { cleanupWorkerCapsule, prepareWorkerCapsule, type PreparedWorkerCapsule } from "./worker-capsule.js";
 import { readQuotaSnapshots } from "./quota.js";
 import { fitOpenCodeEffort } from "./opencode-efforts.js";
 import { chooseAvailableSlot, slotProblem } from "./slot-availability.js";
@@ -485,9 +486,33 @@ export class CrossCliProcessManager {
 			: !allowEngramWrite && !baseTask.includes("[IDU Memory Policy]")
 				? `${baseTask}\n\n${WORKER_ENGRAM_READONLY_DIRECTIVE}`
 				: baseTask;
+		const runId = generateRunId(fallback ? profileName : request.profile);
+		const stockMode = Boolean(request.stock || (request.allowedMcps && request.allowedMcps.length > 0));
+		let capsule: PreparedWorkerCapsule | undefined;
+		if (stockMode) {
+			capsule = prepareWorkerCapsule({
+				harness: canonicalHarness,
+				runId,
+				allowedMcps: request.allowedMcps,
+				allowEngramWrite,
+			});
+			if (capsule.manifest.isolation === "unsupported") {
+				cleanupWorkerCapsule(capsule.capsuleDir);
+				throw new Error(
+					`Stock capsule (--stock) is not supported for harness "${canonicalHarness}". Supported: codex, claude, pi, gentle-shell, opencode, commandcode (partial).`,
+				);
+			}
+			if (capsule.manifest.missingMcps.length > 0) {
+				cleanupWorkerCapsule(capsule.capsuleDir);
+				throw new Error(
+					`Stock capsule cannot selectively inject requested MCP(s) for harness "${canonicalHarness}": ${capsule.manifest.missingMcps.join(", ")}. Refusing to fall back to the global MCP collection.`,
+				);
+			}
+		}
+
 		let readOnlyEngramMcpPath: string | undefined;
 		let enforceCodexEngramReadOnly = false;
-		if (!allowEngramWrite) {
+		if (!allowEngramWrite && !stockMode) {
 			if (canonicalHarness === "pi" || canonicalHarness === "gentle-shell") {
 				try {
 					readOnlyEngramMcpPath =
@@ -499,27 +524,38 @@ export class CrossCliProcessManager {
 				enforceCodexEngramReadOnly = hasCodexEngramServer();
 			}
 		}
-		const runId = generateRunId(fallback ? profileName : request.profile);
-		const { command: rawCommand, args: rawArgs } = buildWorkerArgs(
-			profile,
-			effectiveTask,
-			request.contextFiles,
-			config,
-			{
-				sessionId: effectiveSessionId,
-				parentSessionId,
-				nativeSessionId,
-				parentNativeSessionId,
-				isResumed,
-				fork: Boolean(request.fork),
-				allowEngramWrite,
-				readOnlyEngramMcpPath,
-				enforceCodexEngramReadOnly,
-			},
-		);
-		const { command, args } = lab
-			? { command: process.execPath, args: [join(dirname(getRunnerScriptPath()), "lab-runner.js"), runId, ownProject ? workingDir : request.repo!, request.tools ?? "", canonicalHarness, ...rawArgs] }
-			: unwrapCmdExecutable(rawCommand, rawArgs);
+		let command: string;
+		let args: string[];
+		try {
+			const { command: rawCommand, args: rawArgs } = buildWorkerArgs(
+				profile,
+				effectiveTask,
+				request.contextFiles,
+				config,
+				{
+					sessionId: effectiveSessionId,
+					parentSessionId,
+					nativeSessionId,
+					parentNativeSessionId,
+					isResumed,
+					fork: Boolean(request.fork),
+					allowEngramWrite,
+					readOnlyEngramMcpPath,
+					enforceCodexEngramReadOnly,
+					stock: stockMode,
+					capsuleMcpConfigPath: capsule?.mcpConfigPath,
+					capsuleCodexMcpOverrides: capsule?.codexMcpOverrides,
+				},
+			);
+			const unwrapped = lab
+				? { command: process.execPath, args: [join(dirname(getRunnerScriptPath()), "lab-runner.js"), runId, ownProject ? workingDir : request.repo!, request.tools ?? "", canonicalHarness, ...rawArgs] }
+				: unwrapCmdExecutable(rawCommand, rawArgs);
+			command = unwrapped.command;
+			args = unwrapped.args;
+		} catch (buildErr) {
+			cleanupWorkerCapsule(capsule?.capsuleDir);
+			throw buildErr;
+		}
 
 		const startedAt = new Date().toISOString();
 		const logPath = join(IDU_LOGS_DIR, `${runId}.log`);
@@ -563,6 +599,9 @@ export class CrossCliProcessManager {
 			if (admission) record.admission = admission;
 		} catch {
 			/* admission is advisory and must never break delegation */
+		}
+		if (capsule) {
+			record.capsule = capsule.manifest;
 		}
 
 		// 7.5 Pre-run SHA256 binary canary (fires at most 1 minimal probe ONLY when
@@ -664,6 +703,7 @@ export class CrossCliProcessManager {
 			noRules,
 		});
 		if (remediationVerdict.blockedBy) {
+			cleanupWorkerCapsule(capsule?.capsuleDir);
 			const b = remediationVerdict.blockedBy;
 			const label =
 				b.kind === "account_breaker"
@@ -679,10 +719,17 @@ export class CrossCliProcessManager {
 		}
 
 		// 8. Acquire session concurrency lock (prevent race conditions on the same session in workingDir)
-		const sessionLock = acquireSessionLock(effectiveSessionId, workingDir, process.pid);
+		let sessionLock: ReturnType<typeof acquireSessionLock>;
+		try {
+			sessionLock = acquireSessionLock(effectiveSessionId, workingDir, process.pid);
+		} catch (lockErr) {
+			cleanupWorkerCapsule(capsule?.capsuleDir);
+			throw lockErr;
+		}
 
 		// 9. Setup environment overrides with ONE ORCHESTRATOR RULE markers
 		const runnerEnv: Record<string, string> = {
+			...(capsule?.envOverrides ?? {}),
 			IDU_WORKER: "true",
 			IDU_PARENT: request.parentOrchestrator || "idu-router",
 			IDU_ALLOW_DELEGATION: "false",
@@ -732,6 +779,7 @@ export class CrossCliProcessManager {
 			verbose: request.verbose,
 			noRules,
 			...(lab ? { lab } : {}),
+			...(capsule?.capsuleDir ? { capsuleDir: capsule.capsuleDir } : {}),
 		};
 
 		// 11. Spawn detached runner daemon. Until it runs, only this process can free
@@ -756,6 +804,7 @@ export class CrossCliProcessManager {
 			}
 			runnerProcess.unref();
 		} catch (spawnErr) {
+			cleanupWorkerCapsule(capsule?.capsuleDir);
 			try {
 				unlinkSync(specPath);
 			} catch {
@@ -792,6 +841,7 @@ export class CrossCliProcessManager {
 				summary: "Worker started in background.",
 				startedAt,
 				logPath,
+				...(capsule ? { capsule: capsule.manifest } : {}),
 			};
 		}
 
@@ -1152,6 +1202,7 @@ export class CrossCliProcessManager {
 		};
 		if (record.resourceFootprint) res.resourceFootprint = record.resourceFootprint;
 		if (record.admission) res.admission = record.admission;
+		if (record.capsule) res.capsule = record.capsule;
 		// A hostile repo could write its own "memories"; none leave the lab.
 		const candidates = record.request.repo ? [] : extractMemoryCandidates(cleanSummary || safeStdout);
 		const memoryCandidates = candidates.map((candidate) => ({

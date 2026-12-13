@@ -136,6 +136,29 @@ export interface DelegateRequest {
 	repo?: string;
 	/** Extra Debian packages for the lab, comma-separated. */
 	tools?: string;
+	/** Opt-in stock worker capsule (S0: zero unrequested MCPs, no global skills/plugins/extensions). */
+	stock?: boolean;
+	/** Selective MCP server allowlist for S1 stock capsule mode (`idu-pi` is always stripped). */
+	allowedMcps?: string[];
+}
+
+export type CapsuleIsolationLevel =
+	| "certified"
+	| "stock_with_residuals"
+	| "partial"
+	| "unsupported";
+export type CapsuleMode = "stock" | "stock+mcp";
+
+export interface WorkerCapsuleManifest {
+	mode: CapsuleMode;
+	harness: string;
+	requestedMcps: string[];
+	deniedMcps: string[];
+	resolvedMcps: string[];
+	missingMcps: string[];
+	isolation: CapsuleIsolationLevel;
+	residuals: string[];
+	configHash: string;
 }
 
 export interface MemoryCandidateProvenance {
@@ -280,6 +303,8 @@ export interface DelegateResult {
 	resourceFootprint?: ResourceFootprint;
 	/** Advisory machine-admission decision attached at delegate time, when available. */
 	admission?: AdmissionDecision;
+	/** Verified stock capsule manifest when the run launched under `--stock` / `allowed_mcps`. */
+	capsule?: WorkerCapsuleManifest;
 }
 
 /**
@@ -354,6 +379,8 @@ export interface RunRecord {
 	resourceFootprint?: ResourceFootprint;
 	/** Advisory machine-admission decision attached when the delegate started. */
 	admission?: AdmissionDecision;
+	/** Verified stock capsule manifest when the run launched under `--stock` / `allowed_mcps`. */
+	capsule?: WorkerCapsuleManifest;
 }
 
 export interface RunnerSpec {
@@ -383,6 +410,8 @@ export interface RunnerSpec {
 	noRules?: boolean;
 	/** Isolated lab run: the runner removes its containers on every exit. */
 	lab?: boolean;
+	/** Ephemeral stock capsule directory under `<iduHome>/runtime/capsules/` cleaned up on exit. */
+	capsuleDir?: string;
 }
 
 export interface SessionTreeEntry {

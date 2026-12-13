@@ -331,6 +331,8 @@ export async function handleDelegate(args: HandlerArgs): Promise<unknown> {
 	const fork = Boolean(args.fork);
 	const force = Boolean(args.force);
 	const allowEngramWrite = Boolean(args.allow_engram_write);
+	const allowedMcps = Array.isArray(args.allowed_mcps) ? args.allowed_mcps.map(String) : undefined;
+	const stock = Boolean(args.stock) || Boolean(allowedMcps && allowedMcps.length > 0);
 
 	const result = await manager.delegate(
 		{
@@ -350,6 +352,8 @@ export async function handleDelegate(args: HandlerArgs): Promise<unknown> {
 			parentSessionId,
 			fork,
 			allowEngramWrite,
+			...(stock ? { stock } : {}),
+			...(allowedMcps ? { allowedMcps } : {}),
 			...(args.repo !== undefined ? { repo: String(args.repo) } : {}),
 			...(args.tools !== undefined ? { tools: String(args.tools) } : {}),
 		},
@@ -382,6 +386,19 @@ export async function handleDelegateParallel(args: HandlerArgs): Promise<unknown
 				parentSessionId: t.parent_session_id ? String(t.parent_session_id) : undefined,
 				fork: Boolean(t.fork),
 				allowEngramWrite: Boolean(t.allow_engram_write ?? args.allow_engram_write),
+				...(() => {
+					const itemAllowed = Array.isArray(t.allowed_mcps)
+						? t.allowed_mcps.map(String)
+						: Array.isArray(args.allowed_mcps)
+							? args.allowed_mcps.map(String)
+							: undefined;
+					const itemStock =
+						Boolean(t.stock ?? args.stock) || Boolean(itemAllowed && itemAllowed.length > 0);
+					return {
+						...(itemStock ? { stock: itemStock } : {}),
+						...(itemAllowed ? { allowedMcps: itemAllowed } : {}),
+					};
+				})(),
 				...(t.repo !== undefined ? { repo: String(t.repo) } : {}),
 				...(t.tools !== undefined ? { tools: String(t.tools) } : {}),
 			},

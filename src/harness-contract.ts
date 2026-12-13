@@ -18,7 +18,22 @@ export interface HarnessCliContract {
 	flags: string[];
 }
 
-const PI_FLAGS = ["--mode", "--tools", "--provider", "--model", "--mcp-config", "--exclude-tools", "--fork", "--session", "--session-id", "-p"];
+const PI_FLAGS = [
+	"--mode",
+	"--tools",
+	"--provider",
+	"--model",
+	"--mcp-config",
+	"--no-mcp",
+	"--no-extensions",
+	"--no-skills",
+	"--no-context-files",
+	"--exclude-tools",
+	"--fork",
+	"--session",
+	"--session-id",
+	"-p",
+];
 
 export const HARNESS_CLI_CONTRACTS: HarnessCliContract[] = [
 	{
@@ -27,7 +42,20 @@ export const HARNESS_CLI_CONTRACTS: HarnessCliContract[] = [
 		bin: "claude",
 		help: [["--help"]],
 		subcommands: [],
-		flags: ["--disallowedTools", "--fork-session", "--model", "--output-format", "--permission-mode", "--resume", "--session-id", "--verbose", "-p"],
+		flags: [
+			"--disable-slash-commands",
+			"--disallowedTools",
+			"--fork-session",
+			"--mcp-config",
+			"--model",
+			"--output-format",
+			"--permission-mode",
+			"--resume",
+			"--session-id",
+			"--strict-mcp-config",
+			"--verbose",
+			"-p",
+		],
 	},
 	{
 		cases: ["opencode"],
@@ -35,7 +63,7 @@ export const HARNESS_CLI_CONTRACTS: HarnessCliContract[] = [
 		bin: "opencode",
 		help: [["run", "--help"]],
 		subcommands: ["run"],
-		flags: ["--auto", "--fork", "--format", "--model", "--session", "--standalone"],
+		flags: ["--agent", "--auto", "--fork", "--format", "--model", "--session", "--standalone"],
 	},
 	{
 		cases: ["codex"],
@@ -43,7 +71,7 @@ export const HARNESS_CLI_CONTRACTS: HarnessCliContract[] = [
 		bin: "codex",
 		help: [["exec", "--help"]],
 		subcommands: ["exec", "fork", "resume"],
-		flags: ["--dangerously-bypass-approvals-and-sandbox", "--json", "--skip-git-repo-check", "-c", "-m", "-s"],
+		flags: ["--dangerously-bypass-approvals-and-sandbox", "--ignore-user-config", "--json", "--skip-git-repo-check", "-c", "-m", "-s"],
 	},
 	{ cases: ["pi", "pi-cli"], npm: "@earendil-works/pi-coding-agent", bin: "pi", help: [["--help"]], subcommands: [], flags: PI_FLAGS },
 	{ cases: ["gentle-shell"], npm: "gentle-pi", bin: "gentle-shell", help: [["--help"]], subcommands: [], flags: PI_FLAGS },
@@ -53,7 +81,19 @@ export const HARNESS_CLI_CONTRACTS: HarnessCliContract[] = [
 		bin: "cmdc",
 		help: [["--help"]],
 		subcommands: [],
-		flags: ["--fork-session", "--no-auto-update", "--output-format", "--session", "--skip-onboarding", "--yolo", "-m", "-p"],
+		flags: [
+			"--fork-session",
+			"--no-auto-update",
+			"--no-plugins",
+			"--no-skills",
+			"--output-format",
+			"--safe-mode",
+			"--session",
+			"--skip-onboarding",
+			"--yolo",
+			"-m",
+			"-p",
+		],
 	},
 	{
 		cases: ["qwen", "qwen-code"],

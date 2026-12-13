@@ -647,6 +647,27 @@ async function main(): Promise<void> {
 		}
 
 		case "delegate": {
+			if (args.includes("--help") || args.includes("-h")) {
+				console.log(
+					[
+						"Uso: idu-pi delegate <task> [opciones]",
+						"",
+						"Opciones:",
+						"  --profile <p>         Rol (explore, audit, work...) o slot exacto (audit-2). Default: explore-1",
+						"  --fleet <name>        Flota nombrada (omitir para auto-tier)",
+						"  --working-dir <dir>   Carpeta de trabajo del worker (alias: --cwd)",
+						"  --timeout <ms>        Timeout en milisegundos (alias: --timeout-ms)",
+						"  --session <id>        Reanudar sesion existente (--fork para ramificar, --force entre CLIs)",
+						"  --parent <id>         ID de sesion padre",
+						"  --stock               Lanzar worker en capsula stock (0 MCPs/skills globales; fail-closed)",
+						"  --mcp <a,b>           Activar capsula stock e inyectar solo los MCPs nombrados (nunca idu-pi)",
+						"  --engram-write        Permitir escritura en Engram (default: solo lectura)",
+						"  --repo <url|.>        Ejecutar en laboratorio Docker aislado (--tools a,b para paquetes Debian)",
+						"  --verbose             Incluir salida cruda",
+					].join("\n"),
+				);
+				break;
+			}
 			const profileIndex = args.indexOf("--profile");
 			const profileExplicit = profileIndex !== -1;
 			const profile = profileExplicit ? args[profileIndex + 1] : "explore-1";
@@ -666,6 +687,20 @@ async function main(): Promise<void> {
 			// Off by default: a cross-harness resume drops the native session.
 			const force = args.includes("--force");
 			const allowEngramWrite = args.includes("--engram-write");
+			const stockFlag = args.includes("--stock");
+			const mcpIndex = args.indexOf("--mcp");
+			if (mcpIndex !== -1 && (!args[mcpIndex + 1] || args[mcpIndex + 1].startsWith("--"))) {
+				console.error("Error: Falta la lista de MCPs después de --mcp. Ejemplo: --mcp codegraph");
+				process.exit(1);
+			}
+			const allowedMcps =
+				mcpIndex !== -1
+					? args[mcpIndex + 1]
+							.split(",")
+							.map((s) => s.trim())
+							.filter(Boolean)
+					: undefined;
+			const stock = stockFlag || Boolean(allowedMcps && allowedMcps.length > 0);
 
 			let workingDirIndex = args.indexOf("--working-dir");
 			if (workingDirIndex === -1) workingDirIndex = args.indexOf("--cwd");
@@ -689,16 +724,18 @@ async function main(): Promise<void> {
 				parentIndex, parentIndex !== -1 ? parentIndex + 1 : -1,
 				workingDirIndex, workingDirIndex !== -1 ? workingDirIndex + 1 : -1,
 				timeoutIndex, timeoutIndex !== -1 ? timeoutIndex + 1 : -1,
+				mcpIndex, mcpIndex !== -1 ? mcpIndex + 1 : -1,
 				args.indexOf("--fork"),
 				args.indexOf("--verbose"),
 				args.indexOf("--force"),
 				args.indexOf("--engram-write"),
+				args.indexOf("--stock"),
 			]);
 
 			const taskArgs = args.slice(1).filter((_, i) => !flagsToFilter.has(i + 1));
 			const task = taskArgs.join(" ") || "Status probe";
 
-			console.log(`Delegating task to profile: ${profile}${fleet ? ` [fleet: ${fleet}]` : ""}${sessionId ? ` (session: ${sessionId})` : ""}${workingDir ? ` in ${workingDir}` : ""}...`);
+			console.log(`Delegating task to profile: ${profile}${fleet ? ` [fleet: ${fleet}]` : ""}${stock ? ` [stock${allowedMcps?.length ? ` +mcp:${allowedMcps.join(",")}` : ""}]` : ""}${sessionId ? ` (session: ${sessionId})` : ""}${workingDir ? ` in ${workingDir}` : ""}...`);
 			const result = await CrossCliProcessManager.getInstance().delegate({
 				task,
 				profile,
@@ -713,6 +750,8 @@ async function main(): Promise<void> {
 				timeoutMs,
 				verbose,
 				allowEngramWrite,
+				...(stock ? { stock } : {}),
+				...(allowedMcps ? { allowedMcps } : {}),
 				...(repo !== undefined ? { repo } : {}),
 				...(tools !== undefined ? { tools } : {}),
 			});
@@ -1672,6 +1711,7 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi delegate <task> --session <id> --force Resume across harnesses (drops native continuity)");
 	out("  idu-pi delegate <task> --working-dir <dir> Set target working directory");
 	out("  idu-pi delegate <task> --timeout <ms>      Set timeout in milliseconds");
+	out("  idu-pi delegate <task> --stock [--mcp a,b] Launch worker in a stock capsule (0 MCPs or selective allowlist)");
 	out("  idu-pi delegate <task> --repo <url>        Download a public repo and run it in isolated Docker containers (free models, no access to your PC)");
 	out("  idu-pi delegate <task> --repo .            Send a free or Command Code model to attack a disposable copy of this project in that lab (keys and databases stay out)");
 	out("  idu-pi delegate <task> --repo <url> --tools <a,b>   Add Debian packages to that lab (e.g. ffmpeg,chromium)");
