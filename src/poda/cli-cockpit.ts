@@ -32,7 +32,7 @@ export class CliReplCockpitAdapter implements PodaCockpitAdapter {
 			`  classification: ${turn.classification.status} (adapter=${turn.classification.adapterId ?? "none"}, tier=${turn.classification.tierExecuted ?? "none"}, modelInference=${turn.classification.usedModelInference})`,
 			`  route:          ${turn.route.recommendedRoute} via ${turn.route.recommendedMechanism}${turn.route.reusedSessionId ? ` [reused=${turn.route.reusedSessionId}]` : ""}`,
 			`  mediation:      ${turn.mediation.mode}`,
-			`  inferences:     executors=${turn.inferenceTelemetry.executorCalls}, semanticClassifiers=${turn.inferenceTelemetry.semanticClassifierCalls}, l0=${turn.inferenceTelemetry.l0DeterministicClassifierCalls}, totalModelInferences=${turn.inferenceTelemetry.totalModelInferences}`,
+			`  inferences:     deterministicTools=${turn.inferenceTelemetry.deterministicToolProcesses}, plannedExecutors=${turn.inferenceTelemetry.plannedExecutorRuns}, agentProcesses=${turn.inferenceTelemetry.agentProcessesStarted}, semanticClassifiers=${turn.inferenceTelemetry.semanticClassifierCalls}, l0=${turn.inferenceTelemetry.l0DeterministicClassifierCalls}, stepEvents=${turn.inferenceTelemetry.streamStepEventsObserved}, observedModelInferences=${turn.inferenceTelemetry.observedModelInferences ?? "unknown"} (${turn.inferenceTelemetry.inferenceCountSemantics})`,
 			`  provenance:     ${turn.executionProvenance}`,
 			`  summary:        ${turn.responseSummary}`,
 		];

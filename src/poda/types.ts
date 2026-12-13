@@ -68,8 +68,16 @@ export interface PodaSessionIdentity {
  */
 export type CacheWarmthState = "observed_warm" | "observed_cold" | "unknown";
 
+export type CacheReuseDenominatorKind =
+	| "opencode_additive"
+	| "codex_inclusive"
+	| "unknown";
+
 export interface SessionCacheState {
 	cacheWarmth: CacheWarmthState;
+	/** Observed fraction of prompt tokens served from cache in [0, 1], or `null` when unknown. */
+	observedCacheReuseRatio: number | null;
+	cacheReuseDenominatorKind: CacheReuseDenominatorKind;
 	observedPrefixTokens: number | null;
 	lastObservedCacheReadTokens: number | null;
 	lastObservedCacheWriteTokens: number | null;
@@ -156,17 +164,35 @@ export interface VerificationStageResult {
 	notes: string[];
 }
 
+export type InferenceCountSemantics =
+	| "step_events_not_proven_1to1_model_calls"
+	| "exact_provider_calls"
+	| "deterministic_zero"
+	| "simulated_only"
+	| "unknown";
+
 /**
- * Strictly separates classifier calls, executor calls, and verifier calls.
- * Zero executor launches NEVER implies zero model inferences if an L1/L2
- * classifier or verifier used a model.
+ * Strictly separates deterministic local tool processes, planned executors,
+ * actual OS agent processes started, classifier calls, and observed stream
+ * step events vs. model inferences (Conditions 4 & 9).
  */
 export interface InferenceTelemetry {
+	/** Local deterministic non-LLM tool processes invoked (e.g. `git status` in R0). */
+	deterministicToolProcesses: number;
+	/** Executor runs planned by the controller. */
+	plannedExecutorRuns: number;
+	/** Actual OS agent CLI processes started (`spawn` succeeded). */
+	agentProcessesStarted: number;
 	l0DeterministicClassifierCalls: number;
 	semanticClassifierCalls: number;
 	executorCalls: number;
 	verifierCalls: number;
-	/** Total calls that invoked an LLM/learned model (semantic classifiers + executors + model verifiers). */
+	/** Count of provider stream step events (e.g. `step_finish` / `turn.completed`); NOT assumed 1:1 with model calls. */
+	streamStepEventsObserved: number;
+	/** Exact observed model inferences when proven, or `null` when provider only emits aggregated step events. */
+	observedModelInferences: number | null;
+	inferenceCountSemantics: InferenceCountSemantics;
+	/** Legacy/summary counter for simulated/deterministic runs (`0` when dry-run/R0 with no semantic classifier). */
 	totalModelInferences: number;
 }
 
@@ -191,8 +217,13 @@ export interface PodaConversationTurn {
 	verification: VerificationStageResult;
 	inferenceTelemetry: InferenceTelemetry;
 	dryRun: boolean;
-	/** Explicit provenance separating real deterministic decisions from simulated executor output. */
-	executionProvenance: "deterministic_local" | "simulated_adapter" | "dry_run_plan" | "abstained";
+	/** Explicit provenance separating real deterministic decisions from simulated or real stock executor output. */
+	executionProvenance:
+		| "deterministic_local"
+		| "simulated_adapter"
+		| "dry_run_plan"
+		| "real_stock_executor"
+		| "abstained";
 }
 
 export interface PendingUnknownOutcome {
@@ -264,8 +295,8 @@ export interface PodaExecutorPlan {
 
 export interface PodaExecutorResponse {
 	ok: boolean;
-	/** Explicitly marks whether output came from a dry-run plan or simulated adapter. */
-	provenance: "dry_run_plan" | "simulated_adapter";
+	/** Explicitly marks whether output came from a dry-run plan, simulated adapter, or real stock executor. */
+	provenance: "dry_run_plan" | "simulated_adapter" | "real_stock_executor";
 	/** True when post-dispatch failure left external side-effect state unknown (forbids auto-retry/re-exec). */
 	outcomeUnknown?: boolean;
 	nativeSessionId: string | null;
@@ -273,9 +304,22 @@ export interface PodaExecutorResponse {
 	changedFiles: string[];
 	commitRef: string | null;
 	observedCacheWarmth: CacheWarmthState;
+	/** Observed fraction of prompt tokens served from cache in [0, 1], or `null` when unknown. */
+	observedCacheReuseRatio?: number | null;
+	cacheReuseDenominatorKind?: CacheReuseDenominatorKind;
 	observedPrefixTokens: number | null;
 	observedCacheReadTokens: number | null;
 	observedCacheWriteTokens: number | null;
+	observedInputTokens?: number | null;
+	observedOutputTokens?: number | null;
+	observedReasoningTokens?: number | null;
+	/** Number of actual OS agent processes spawned (0 for dry-run/simulated, 1 for real spawn). */
+	agentProcessesStarted?: number;
+	/** Raw provider stream step events (`step_finish` / `turn.completed`). */
+	streamStepEventsObserved?: number;
+	/** Proven model call count, or `null` when step events are not proven 1:1 with model calls. */
+	observedModelInferences?: number | null;
+	inferenceCountSemantics?: InferenceCountSemantics;
 	meteredCostUsd: number | null;
 	apiEquivalentUsd: number | null;
 	latencyMs: number;

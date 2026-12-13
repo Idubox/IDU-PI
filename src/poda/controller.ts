@@ -15,6 +15,7 @@
  *   workspace absence deltas when another executor mutated files while a session was inactive.
  * - Keeps subtractive self-improvement strictly read-only (`observational_proposal_only`).
  */
+import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import {
 	buildPassiveCatalogSnapshot,
@@ -254,10 +255,16 @@ export class PodaController {
 		);
 
 		const telemetry: InferenceTelemetry = {
+			deterministicToolProcesses: 0,
+			plannedExecutorRuns: 0,
+			agentProcessesStarted: 0,
 			l0DeterministicClassifierCalls: 0,
 			semanticClassifierCalls: 0,
 			executorCalls: 0,
 			verifierCalls: 0,
+			streamStepEventsObserved: 0,
+			observedModelInferences: 0,
+			inferenceCountSemantics: "deterministic_zero",
 			totalModelInferences: 0,
 		};
 
@@ -369,6 +376,8 @@ export class PodaController {
 			if (usedSemantic) {
 				telemetry.semanticClassifierCalls += 1;
 				telemetry.totalModelInferences += 1;
+				telemetry.observedModelInferences = (telemetry.observedModelInferences ?? 0) + 1;
+				telemetry.inferenceCountSemantics = "exact_provider_calls";
 			} else {
 				telemetry.l0DeterministicClassifierCalls += 1;
 			}
@@ -511,6 +520,9 @@ export class PodaController {
 					verifiedArtifacts: this.config.verifiedArtifacts ?? [],
 				},
 			);
+			if (directRes.ok) {
+				telemetry.deterministicToolProcesses += 1;
+			}
 			if (mediation.mode === "idu_do") {
 				mediation.iduDoActionsExecuted.push("resolve_direct");
 			}
@@ -670,6 +682,7 @@ export class PodaController {
 				? []
 				: selectedCandidate.optionalCapabilities?.mcps ?? [];
 
+		telemetry.plannedExecutorRuns += 1;
 		const execRes = await executor.execute({
 			routeClass: recommendation.recommendedRoute,
 			mechanism: resumed ? "existing_session" : recommendation.recommendedMechanism,
@@ -687,11 +700,23 @@ export class PodaController {
 			dryRun: this.config.dryRun,
 		});
 		telemetry.executorCalls += 1;
-		if (execRes.provenance !== "dry_run_plan") {
+		telemetry.agentProcessesStarted +=
+			execRes.agentProcessesStarted ?? (execRes.provenance === "real_stock_executor" ? 1 : 0);
+		telemetry.streamStepEventsObserved += execRes.streamStepEventsObserved ?? 0;
+
+		if (execRes.provenance === "real_stock_executor") {
+			telemetry.inferenceCountSemantics =
+				execRes.inferenceCountSemantics ?? "step_events_not_proven_1to1_model_calls";
+			telemetry.observedModelInferences =
+				execRes.observedModelInferences !== undefined ? execRes.observedModelInferences : null;
+			telemetry.totalModelInferences +=
+				execRes.observedModelInferences ?? execRes.streamStepEventsObserved ?? 1;
+		} else if (execRes.provenance === "simulated_adapter") {
+			telemetry.inferenceCountSemantics = "simulated_only";
 			telemetry.totalModelInferences += 1;
 		}
 
-		// Update operational session record (Condition 5 & 6).
+		// Update operational session record (Condition 5, 6, 10).
 		const existingRec = this.state.sessions[sessionId];
 		this.state.sessions[sessionId] = {
 			sessionId,
@@ -705,6 +730,8 @@ export class PodaController {
 			cache: {
 				// Resuming NEVER forces warm cache: strictly record observed warmth or unknown!
 				cacheWarmth: execRes.observedCacheWarmth,
+				observedCacheReuseRatio: execRes.observedCacheReuseRatio ?? null,
+				cacheReuseDenominatorKind: execRes.cacheReuseDenominatorKind ?? "unknown",
 				observedPrefixTokens:
 					execRes.observedPrefixTokens ?? existingRec?.cache.observedPrefixTokens ?? null,
 				lastObservedCacheReadTokens: execRes.observedCacheReadTokens,
@@ -970,7 +997,11 @@ export class PodaController {
 					: [],
 			},
 		});
-		appendExperienceRecord(expRecord, getExperimentalStorePath(this.config.stateRootDir));
+		// Condition 12: Keep real production experiences strictly segregated from simulated/dry-run stores!
+		const targetExpStore = isSimulatedOrDryRun
+			? getExperimentalStorePath(this.config.stateRootDir)
+			: join(this.config.stateRootDir, "experimental", "p01-canary-real.jsonl");
+		appendExperienceRecord(expRecord, targetExpStore);
 
 		return turn;
 	}
