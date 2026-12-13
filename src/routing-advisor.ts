@@ -1,0 +1,1098 @@
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { getIduHome } from "./config-defaults.js";
+import type { CapsuleIsolationLevel } from "./types.js";
+
+// ---------------------------------------------------------------------------
+// 1. Abstract Route Decisions vs. Execution Mechanisms (PODA & IDU-PI shared)
+// ---------------------------------------------------------------------------
+
+/**
+ * Abstract routing decision, intentionally decoupled from the concrete harness,
+ * CLI, or active-session topology so both IDU-PI (from inside an active parent)
+ * and PODA (externally, before launching any agent) share one evaluator core.
+ */
+export type RouteClass =
+	| "R0_DIRECT_TOOL"
+	| "R1_SINGLE_EXECUTOR"
+	| "R2_COMPOSITE_DELEGATE"
+	| "R3_ABSTAIN";
+
+/** Concrete execution mechanism selected beneath an abstract RouteClass. */
+export type ExecutionMechanism =
+	| "local_cli"
+	| "local_mcp"
+	| "remote_mcp"
+	| "cached_verified_artifact"
+	| "existing_session"
+	| "new_stock_session"
+	| "delegated_stock_and_verify"
+	| "abstain";
+
+export type TaskClass =
+	| "lookup"
+	| "small_edit"
+	| "multi_module"
+	| "architecture"
+	| "large_impl";
+
+/**
+ * Data classification tiers aligned with PODA §9 & IDU-PI data tiers:
+ * - D0: public / synthetic (no secrets or third-party private data)
+ * - D1: internal / confidential (local-only or verified no-training + ZDR)
+ * - D2: sensitive / restricted (local isolated by default; remote only with explicit authorization + verified guarantees)
+ * - D3: secrets / credentials (never sent to prompts, remote endpoints, or semantic memory)
+ */
+export type DataClass = "D0" | "D1" | "D2" | "D3";
+
+export type BillingKind =
+	| "none"
+	| "free"
+	| "local"
+	| "low_cost_api"
+	| "subscription"
+	| "premium_api";
+
+export type EgressKind = "local_only" | "remote_endpoint" | "unknown";
+export type TrainingPolicy = "deny" | "allow" | "unknown";
+export type RetentionPolicy = "zero" | "bounded" | "unknown";
+
+export type ConfidenceGrade =
+	| "none"
+	| "exploratory_low_n"
+	| "pilot"
+	| "confirmatory";
+
+export type ExperienceSourceKind =
+	| "observed_experiment"
+	| "observed_production"
+	| "synthetic_fixture";
+
+// ---------------------------------------------------------------------------
+// 2. Privacy, Security & Account Quota Contracts (unknown !== 0)
+// ---------------------------------------------------------------------------
+
+export interface PrivacyAttestation {
+	egress: EgressKind;
+	training: TrainingPolicy;
+	retention: RetentionPolicy;
+	/** True only when terms, account/plan, and endpoint activation were verified documentally/operationally. */
+	policyVerified: boolean;
+	effectiveProvider: string | null;
+	effectiveAccount: string | null;
+	effectiveEndpoint: string | null;
+	/** True when unapproved provider/tier fallback is explicitly disabled. */
+	noFallbackToUnapproved: boolean;
+	/** Required for remote endpoints on D2 (sensitive/restricted) data. */
+	explicitRemoteAuthorization?: boolean;
+	/** True only for local mechanisms proven never to expose D3 secrets into prompts/telemetry. */
+	secretSafeMechanism?: boolean;
+}
+
+/**
+ * Privacy/egress descriptor for any tool or MCP server — including R0 direct tools
+ * and intermediary MCPs attached to R1/R2 executors.
+ */
+export interface ToolEndpointPolicy {
+	name: string;
+	egress: EgressKind;
+	training: TrainingPolicy;
+	retention: RetentionPolicy;
+	policyVerified: boolean;
+	effectiveEndpoint: string | null;
+	/** Mandatory security tools/guards cannot be removed by subtractive optimization. */
+	mandatory?: boolean;
+}
+
+/** Quota snapshot for a single account. `null` means unknown and MUST NEVER be read as 0. */
+export interface AccountQuotaState {
+	accountKey: string;
+	remaining5hPct: number | null;
+	remainingWeeklyPct: number | null;
+	capturedAt: string | null;
+	stale: boolean;
+	/** Reserve floor in percentage points that must remain available after execution. */
+	reserve5hPct?: number;
+	reserveWeeklyPct?: number;
+}
+
+/** Expected or observed quota consumption in percentage points. `null` = unknown, NEVER 0. */
+export interface QuotaDelta {
+	window5hPp: number | null;
+	windowWeeklyPp: number | null;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Separated Economic Breakdown (Zero Double-Counting, unknown !== 0)
+// ---------------------------------------------------------------------------
+
+export interface OverheadComponents {
+	startupMs: number | null;
+	startupUsdEq: number | null;
+	sessionSwitchUsdEq: number | null;
+	cacheLossUsdEq: number | null;
+	/** Overhead of global MCP schemas, skills, and prompt instructions on the active path. */
+	toolSurfaceUsdEq: number | null;
+	/** Cost of running the classifier/evaluator itself. */
+	classificationUsdEq: number | null;
+	/** Cost of independent verification, diff review, or secondary audit. */
+	auditAndReviewUsdEq: number | null;
+	/** Expected redo/rework cost when a delegated or direct attempt fails verification. */
+	expectedReworkUsdEq: number | null;
+	/**
+	 * Anti-double-counting flag: when true, parent coordination / EV cost is
+	 * already captured inside the parent's `apiEquivalentUsd` / `meteredCostUsd`
+	 * telemetry and MUST NOT be added a second time.
+	 */
+	coordinationIncludedInParentTelemetry: boolean;
+}
+
+export interface EconomicBreakdown {
+	/** Real billed monetary spend (USD). `null` for unknown or subscription-only runs with no metered invoice. */
+	meteredCostUsd: number | null;
+	/** Reference list-price API equivalent (USD), kept strictly separate from `meteredCostUsd`. */
+	apiEquivalentUsd: number | null;
+	/** Quota delta per account and window. Missing entries or `null` fields remain unknown, never 0. */
+	quotaDeltaByAccount: Record<string, QuotaDelta>;
+	/** End-to-end wall-clock latency in milliseconds, or `null` when unknown. */
+	latencyMs: number | null;
+	overhead: OverheadComponents;
+}
+
+export interface QualityEvidence {
+	sampleSize: number;
+	verifiedPasses: number;
+	verifiedFailures: number;
+	/** Observed fraction of runs requiring parent rework / redo after failed verification. */
+	reworkRate: number | null;
+	/** Mean verified defect count per run, or `null` when unmeasured. */
+	meanDefects: number | null;
+	/** True when this evidence comes from synthetic fixtures rather than real experimental/production runs. */
+	fromSyntheticFixtures?: boolean;
+}
+
+export interface RouteCandidate {
+	candidateId: string;
+	routeClass: Exclude<RouteClass, "R3_ABSTAIN">;
+	mechanism: ExecutionMechanism;
+	label: string;
+	harness: string | null;
+	model: string | null;
+	billingKind: BillingKind;
+	permissions: "read-only" | "workspace";
+	capsuleIsolation: CapsuleIsolationLevel | "not_applicable";
+	privacy: PrivacyAttestation;
+	/** Intermediary MCPs/tools invoked on this route (also subject to privacy/security hard gates). */
+	tools: ToolEndpointPolicy[];
+	/** Security controls active on this route (e.g. "sandbox", "independent_verifier", "read_only_engram"). */
+	activeControls: string[];
+	/** Optional capabilities enabled on this route (tracked for subtractive analysis). */
+	optionalCapabilities?: {
+		mcps?: string[];
+		skills?: string[];
+		instructions?: string[];
+		optionalAuditors?: string[];
+	};
+	economics: EconomicBreakdown;
+	quality: QualityEvidence;
+}
+
+export interface TaskSignals {
+	taskId: string;
+	description: string;
+	taskClass: TaskClass;
+	dataClass: DataClass;
+	requiresWrite: boolean;
+	/** True when independent sub-blocks can be delegated cleanly without tight coupling. */
+	divisible: boolean;
+	/** True when a deterministic local tool (R0) can answer the request without LLM inference. */
+	canResolveWithDirectTool: boolean;
+	/** Estimated changed lines or inspection footprint, when available. */
+	estimatedScopeLines?: number | null;
+}
+
+export interface AdvisorPolicy {
+	policyVersion: string;
+	/** Hard monetary cap on `meteredCostUsd` (never compared against `apiEquivalentUsd`). */
+	maxMeteredSpendUsd: number | null;
+	/** Hard latency ceiling in milliseconds, if any. */
+	maxLatencyMs: number | null;
+	/** Minimum acceptable quality lower bound (0..1) when sample evidence exists. */
+	minQualityBar: number;
+	/** Require verified zero data retention (ZDR) on D1/D2 remote routes (default: true). */
+	requireZdrForPrivate: boolean;
+	/** Minimum capsule isolation required for LLM executors (R1/R2). */
+	minIsolationForExecutors: CapsuleIsolationLevel | "any";
+	/** Security controls that MUST be present on every eligible route; never monetized or dropped. */
+	mandatoryControls: string[];
+	/** Default reserve floors when an account does not declare its own reserve. */
+	defaultReserve5hPct: number;
+	defaultReserveWeeklyPct: number;
+	/** When true, unknown quota on a subscription account blocks selection rather than warning. */
+	failClosedOnUnknownQuota: boolean;
+	/** When false, candidates with `sampleSize === 0` cannot be auto-selected and escalate to abstain. */
+	allowUnobservedCandidates: boolean;
+	/**
+	 * Explicit opportunity-cost weights (preferences, NOT invoices):
+	 * - `quotaShadowUsdPerPp`: USD opportunity weight per percentage point on the binding window
+	 *   (uses the binding window per account so overlapping 5h/weekly windows are NOT double-counted).
+	 * - `latencyUsdPerSecond`: USD opportunity weight per second.
+	 * - `apiEquivalentWeight`: weight placed on API-equivalent reference cost when comparing plans.
+	 */
+	weights: {
+		quotaShadowUsdPerPp: number;
+		latencyUsdPerSecond: number;
+		apiEquivalentWeight: number;
+	};
+}
+
+export const DEFAULT_ADVISOR_POLICY: AdvisorPolicy = {
+	policyVersion: "poda-advisor/v0.2",
+	maxMeteredSpendUsd: 0.5,
+	maxLatencyMs: null,
+	minQualityBar: 0.6,
+	requireZdrForPrivate: true,
+	minIsolationForExecutors: "stock_with_residuals",
+	mandatoryControls: ["independent_verifier"],
+	defaultReserve5hPct: 20,
+	defaultReserveWeeklyPct: 25,
+	failClosedOnUnknownQuota: false,
+	allowUnobservedCandidates: true,
+	weights: {
+		quotaShadowUsdPerPp: 0.25,
+		latencyUsdPerSecond: 0.002,
+		apiEquivalentWeight: 1.0,
+	},
+};
+
+export interface GateViolation {
+	code:
+		| "PRIVACY_D3_FORBIDDEN"
+		| "PRIVACY_TRAINING_NOT_DENIED"
+		| "PRIVACY_ZDR_REQUIRED"
+		| "PRIVACY_UNVERIFIED_POLICY"
+		| "PRIVACY_MISSING_ENDPOINT_IDENTITY"
+		| "PRIVACY_FALLBACK_UNRESTRICTED"
+		| "PRIVACY_D2_REMOTE_UNAUTHORISED"
+		| "PRIVACY_INTERMEDIARY_TOOL_DENIED"
+		| "SECURITY_MISSING_MANDATORY_CONTROL"
+		| "SECURITY_INSUFFICIENT_ISOLATION"
+		| "SECURITY_PERMISSION_MISMATCH"
+		| "CAPABILITY_R0_NOT_APPLICABLE"
+		| "BUDGET_METERED_EXCEEDED"
+		| "BUDGET_UNKNOWN_METERED_COST"
+		| "LATENCY_EXCEEDED"
+		| "QUOTA_EXHAUSTED_OR_BELOW_RESERVE"
+		| "QUOTA_UNKNOWN_FAIL_CLOSED"
+		| "QUALITY_BELOW_BAR"
+		| "QUALITY_UNOBSERVED_FORBIDDEN";
+	detail: string;
+}
+
+export interface EvaluatedCandidate {
+	candidateId: string;
+	routeClass: Exclude<RouteClass, "R3_ABSTAIN">;
+	mechanism: ExecutionMechanism;
+	label: string;
+	eligible: boolean;
+	violations: GateViolation[];
+	warnings: string[];
+	/** Effective total API-equivalent reference cost after anti-double-counting. `null` if unknown. */
+	effectiveApiEquivalentUsd: number | null;
+	/** Effective metered spend (USD). `null` if unknown. */
+	effectiveMeteredCostUsd: number | null;
+	/** Composite preference score J(a) used ONLY among hard-gate-eligible candidates. */
+	score: number | null;
+	qualityStats: {
+		sampleSize: number;
+		observedPassRate: number | null;
+		wilsonLowerBound95: number | null;
+		confidenceGrade: ConfidenceGrade;
+		reworkRate: number | null;
+	};
+	unknownFields: string[];
+}
+
+export interface RoutingRecommendation {
+	policyVersion: string;
+	taskId: string;
+	recommendedRoute: RouteClass;
+	recommendedMechanism: ExecutionMechanism;
+	selectedCandidateId: string | null;
+	rationale: string;
+	/** Explicit runner-up / rejected alternatives with reasons (issue #795 requirement). */
+	alternatives: EvaluatedCandidate[];
+	/** Honest epistemic warnings (low sample size, unknown quota/cost, synthetic evidence). */
+	warnings: string[];
+}
+
+// ---------------------------------------------------------------------------
+// 4. Honest Small-Sample Statistics & Isolation Ordering
+// ---------------------------------------------------------------------------
+
+const ISOLATION_RANK: Record<CapsuleIsolationLevel, number> = {
+	unsupported: 0,
+	partial: 1,
+	stock_with_residuals: 2,
+	certified: 3,
+};
+
+export function classifyConfidenceGrade(sampleSize: number): ConfidenceGrade {
+	if (sampleSize <= 0) return "none";
+	if (sampleSize < 5) return "exploratory_low_n";
+	if (sampleSize < 20) return "pilot";
+	return "confirmatory";
+}
+
+/**
+ * Wilson score 95% lower bound for binomial proportions.
+ * Returns `null` when `n === 0` (unknown is never coerced to 0 or 1).
+ * Rounded to 2 decimals when `n < 10` to avoid false precision on tiny samples.
+ */
+export function computeWilsonLowerBound95(passes: number, total: number): number | null {
+	if (!Number.isFinite(total) || total <= 0) return null;
+	const clampedPasses = Math.max(0, Math.min(passes, total));
+	const p = clampedPasses / total;
+	const z = 1.96;
+	const z2 = z * z;
+	const denom = 1 + z2 / total;
+	const center = p + z2 / (2 * total);
+	const margin = z * Math.sqrt((p * (1 - p) + z2 / (4 * total)) / total);
+	const raw = Math.max(0, (center - margin) / denom);
+	return total < 10 ? Math.round(raw * 100) / 100 : Math.round(raw * 1000) / 1000;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Hard Privacy, Security, Quota, Budget & Quality Gates
+// ---------------------------------------------------------------------------
+
+function checkPrivacyAttestation(
+	dataClass: DataClass,
+	privacy: PrivacyAttestation,
+	requireZdrForPrivate: boolean,
+): GateViolation[] {
+	const violations: GateViolation[] = [];
+
+	if (dataClass === "D3") {
+		if (!(privacy.egress === "local_only" && privacy.secretSafeMechanism === true)) {
+			violations.push({
+				code: "PRIVACY_D3_FORBIDDEN",
+				detail: "D3 secrets/credentials cannot enter prompts, remote endpoints, or non-secret-safe tools.",
+			});
+		}
+		return violations;
+	}
+
+	if (dataClass === "D0") {
+		if (!privacy.policyVerified && privacy.egress !== "local_only") {
+			violations.push({
+				code: "PRIVACY_UNVERIFIED_POLICY",
+				detail: "Remote D0 route still requires reviewed provider terms (policyVerified=true).",
+			});
+		}
+		return violations;
+	}
+
+	// D1 (internal/confidential) and D2 (sensitive/restricted): fail-closed!
+	if (privacy.egress === "unknown") {
+		violations.push({
+			code: "PRIVACY_UNVERIFIED_POLICY",
+			detail: `Data egress is unknown; fail-closed on ${dataClass}.`,
+		});
+		return violations;
+	}
+
+	if (privacy.egress === "local_only") {
+		if (!privacy.policyVerified) {
+			violations.push({
+				code: "PRIVACY_UNVERIFIED_POLICY",
+				detail: `Local-only egress must still be verified (no hidden telemetry/egress) for ${dataClass}.`,
+			});
+		}
+		return violations;
+	}
+
+	// Remote endpoint on D1 or D2
+	if (dataClass === "D2" && !privacy.explicitRemoteAuthorization) {
+		violations.push({
+			code: "PRIVACY_D2_REMOTE_UNAUTHORISED",
+			detail: "D2 sensitive/restricted data stays local by default unless explicitRemoteAuthorization=true.",
+		});
+	}
+	if (!privacy.policyVerified) {
+		violations.push({
+			code: "PRIVACY_UNVERIFIED_POLICY",
+			detail: `Remote provider policy is not verified for ${dataClass} (fail-closed).`,
+		});
+	}
+	if (!privacy.effectiveProvider || !privacy.effectiveAccount || !privacy.effectiveEndpoint) {
+		violations.push({
+			code: "PRIVACY_MISSING_ENDPOINT_IDENTITY",
+			detail: "Effective provider, account, and endpoint must all be declared and verified for private remote routes.",
+		});
+	}
+	if (!privacy.noFallbackToUnapproved) {
+		violations.push({
+			code: "PRIVACY_FALLBACK_UNRESTRICTED",
+			detail: "Remote private route must prohibit fallback to unapproved providers/endpoints.",
+		});
+	}
+	if (privacy.training !== "deny") {
+		violations.push({
+			code: "PRIVACY_TRAINING_NOT_DENIED",
+			detail: `Remote route training policy is "${privacy.training}"; "deny" is required for ${dataClass}.`,
+		});
+	}
+	if (requireZdrForPrivate && privacy.retention !== "zero") {
+		violations.push({
+			code: "PRIVACY_ZDR_REQUIRED",
+			detail: `Remote route retention policy is "${privacy.retention}"; verified zero data retention ("zero") is required for ${dataClass}.`,
+		});
+	}
+
+	return violations;
+}
+
+function checkIntermediaryTools(
+	dataClass: DataClass,
+	tools: ToolEndpointPolicy[],
+	requireZdrForPrivate: boolean,
+): GateViolation[] {
+	const violations: GateViolation[] = [];
+	if (dataClass === "D0") return violations;
+
+	for (const tool of tools) {
+		if (dataClass === "D3" && tool.egress !== "local_only") {
+			violations.push({
+				code: "PRIVACY_INTERMEDIARY_TOOL_DENIED",
+				detail: `Tool "${tool.name}" has egress="${tool.egress}" and is denied on D3 data.`,
+			});
+			continue;
+		}
+		if (tool.egress === "local_only") {
+			if (!tool.policyVerified) {
+				violations.push({
+					code: "PRIVACY_INTERMEDIARY_TOOL_DENIED",
+					detail: `Local tool "${tool.name}" has unverified egress/telemetry policy on ${dataClass}.`,
+				});
+			}
+			continue;
+		}
+		// Remote or unknown tool egress on D1/D2: apply the same fail-closed bar!
+		const failsRemote =
+			tool.egress === "unknown" ||
+			!tool.policyVerified ||
+			!tool.effectiveEndpoint ||
+			tool.training !== "deny" ||
+			(requireZdrForPrivate && tool.retention !== "zero");
+		if (failsRemote) {
+			violations.push({
+				code: "PRIVACY_INTERMEDIARY_TOOL_DENIED",
+				detail: `Intermediary/direct tool "${tool.name}" fails ${dataClass} privacy gate (egress=${tool.egress}, training=${tool.training}, retention=${tool.retention}, verified=${tool.policyVerified}).`,
+			});
+		}
+	}
+	return violations;
+}
+
+/**
+ * Sums known overhead components in USD-equivalent while preventing double-counting
+ * when parent coordination/classification is already included in parent telemetry.
+ */
+export function computeKnownOverheadUsdEq(ov: OverheadComponents): number {
+	const parts: Array<number | null> = [
+		ov.startupUsdEq,
+		ov.sessionSwitchUsdEq,
+		ov.cacheLossUsdEq,
+		ov.toolSurfaceUsdEq,
+		ov.auditAndReviewUsdEq,
+		ov.expectedReworkUsdEq,
+		// Never add classification/coordination twice if already captured in parent telemetry!
+		ov.coordinationIncludedInParentTelemetry ? 0 : ov.classificationUsdEq,
+	];
+	let sum = 0;
+	for (const part of parts) {
+		if (part !== null) sum += part;
+	}
+	return Math.round(sum * 1_000_000) / 1_000_000;
+}
+
+/**
+ * Computes effective API-equivalent cost while preventing double-counting when
+ * parent coordination/classification is already included in parent telemetry.
+ * Strictly preserves `null` when base `apiEquivalentUsd` is unknown (unknown !== 0).
+ */
+export function computeEffectiveApiEquivalentUsd(econ: EconomicBreakdown): number | null {
+	if (econ.apiEquivalentUsd === null) return null;
+	const total = econ.apiEquivalentUsd + computeKnownOverheadUsdEq(econ.overhead);
+	return Math.round(total * 1_000_000) / 1_000_000;
+}
+
+/**
+ * Evaluates all candidates deterministically against hard privacy, security,
+ * quota, budget, and quality gates BEFORE comparing economic preference scores.
+ *
+ * Works completely standalone (zero LLM calls, zero active parent session needed).
+ */
+export function evaluateRouting(params: {
+	task: TaskSignals;
+	candidates: RouteCandidate[];
+	accounts: Record<string, AccountQuotaState>;
+	policy?: Partial<AdvisorPolicy>;
+}): RoutingRecommendation {
+	const policy: AdvisorPolicy = {
+		...DEFAULT_ADVISOR_POLICY,
+		...params.policy,
+		weights: {
+			...DEFAULT_ADVISOR_POLICY.weights,
+			...(params.policy?.weights ?? {}),
+		},
+	};
+
+	const evaluated: EvaluatedCandidate[] = [];
+	const globalWarnings: string[] = [];
+
+	for (const candidate of params.candidates) {
+		const violations: GateViolation[] = [];
+		const warnings: string[] = [];
+		const unknownFields: string[] = [];
+
+		// Gate 0: Applicability & permissions
+		if (candidate.routeClass === "R0_DIRECT_TOOL" && !params.task.canResolveWithDirectTool) {
+			violations.push({
+				code: "CAPABILITY_R0_NOT_APPLICABLE",
+				detail: "Task cannot be resolved deterministically by a direct tool without LLM reasoning.",
+			});
+		}
+		if (params.task.requiresWrite && candidate.permissions !== "workspace") {
+			violations.push({
+				code: "SECURITY_PERMISSION_MISMATCH",
+				detail: `Task requires workspace writes, but candidate "${candidate.candidateId}" is read-only.`,
+			});
+		}
+
+		// Gate 1: Privacy (applies equally to R0 direct tools, R1 single executors, and R2 composite routes!)
+		violations.push(
+			...checkPrivacyAttestation(params.task.dataClass, candidate.privacy, policy.requireZdrForPrivate),
+		);
+		violations.push(
+			...checkIntermediaryTools(params.task.dataClass, candidate.tools, policy.requireZdrForPrivate),
+		);
+
+		// Gate 2: Mandatory security controls & capsule isolation
+		const activeControlSet = new Set(candidate.activeControls);
+		for (const reqCtrl of policy.mandatoryControls) {
+			if (!activeControlSet.has(reqCtrl)) {
+				violations.push({
+					code: "SECURITY_MISSING_MANDATORY_CONTROL",
+					detail: `Missing mandatory security control "${reqCtrl}".`,
+				});
+			}
+		}
+		if (
+			candidate.routeClass !== "R0_DIRECT_TOOL" &&
+			policy.minIsolationForExecutors !== "any"
+		) {
+			if (candidate.capsuleIsolation === "not_applicable") {
+				violations.push({
+					code: "SECURITY_INSUFFICIENT_ISOLATION",
+					detail: "Executor route must declare capsule isolation level.",
+				});
+			} else if (
+				ISOLATION_RANK[candidate.capsuleIsolation] < ISOLATION_RANK[policy.minIsolationForExecutors]
+			) {
+				violations.push({
+					code: "SECURITY_INSUFFICIENT_ISOLATION",
+					detail: `Capsule isolation "${candidate.capsuleIsolation}" is below required "${policy.minIsolationForExecutors}".`,
+				});
+			}
+		}
+
+		// Gate 3: Account quota & reserve floor (unknown !== 0)
+		let bindingQuotaDeltaSum = 0;
+		for (const [accountKey, delta] of Object.entries(candidate.economics.quotaDeltaByAccount)) {
+			const acc = params.accounts[accountKey];
+			const reserve5h = acc?.reserve5hPct ?? policy.defaultReserve5hPct;
+			const reserveWeek = acc?.reserveWeeklyPct ?? policy.defaultReserveWeeklyPct;
+
+			const rem5h = acc?.remaining5hPct ?? null;
+			const remWeek = acc?.remainingWeeklyPct ?? null;
+
+			if (rem5h === null && remWeek === null) {
+				unknownFields.push(`quota.${accountKey}`);
+				if (policy.failClosedOnUnknownQuota && candidate.billingKind === "subscription") {
+					violations.push({
+						code: "QUOTA_UNKNOWN_FAIL_CLOSED",
+						detail: `Quota for subscription account "${accountKey}" is unknown (never treated as 0).`,
+					});
+				} else {
+					warnings.push(`Quota for account "${accountKey}" is unknown (preserved as null, not 0).`);
+				}
+				continue;
+			}
+
+			if (rem5h !== null) {
+				if (rem5h <= 0 || rem5h < reserve5h) {
+					violations.push({
+						code: "QUOTA_EXHAUSTED_OR_BELOW_RESERVE",
+						detail: `Account "${accountKey}" 5h remaining (${rem5h}%) is already exhausted or below reserve (${reserve5h}%).`,
+					});
+				} else if (delta.window5hPp !== null && rem5h - delta.window5hPp < reserve5h) {
+					violations.push({
+						code: "QUOTA_EXHAUSTED_OR_BELOW_RESERVE",
+						detail: `Account "${accountKey}" 5h remaining (${rem5h}% - ${delta.window5hPp}pp) would breach reserve (${reserve5h}%).`,
+					});
+				}
+			}
+			if (remWeek !== null) {
+				if (remWeek <= 0 || remWeek < reserveWeek) {
+					violations.push({
+						code: "QUOTA_EXHAUSTED_OR_BELOW_RESERVE",
+						detail: `Account "${accountKey}" weekly remaining (${remWeek}%) is already exhausted or below reserve (${reserveWeek}%).`,
+					});
+				} else if (delta.windowWeeklyPp !== null && remWeek - delta.windowWeeklyPp < reserveWeek) {
+					violations.push({
+						code: "QUOTA_EXHAUSTED_OR_BELOW_RESERVE",
+						detail: `Account "${accountKey}" weekly remaining (${remWeek}% - ${delta.windowWeeklyPp}pp) would breach reserve (${reserveWeek}%).`,
+					});
+				}
+			}
+
+			// Single binding window per account so overlapping 5h/weekly windows are NEVER double-counted!
+			const bindingDelta = Math.max(delta.window5hPp ?? 0, delta.windowWeeklyPp ?? 0);
+			if (delta.window5hPp === null && delta.windowWeeklyPp === null) {
+				unknownFields.push(`quotaDelta.${accountKey}`);
+			} else {
+				bindingQuotaDeltaSum += bindingDelta;
+			}
+		}
+
+		// Gate 4: Hard spending cap (strictly on meteredCostUsd, never mixing apiEquivalentUsd)
+		const metered = candidate.economics.meteredCostUsd;
+		if (metered === null) {
+			if (candidate.billingKind === "low_cost_api" || candidate.billingKind === "premium_api") {
+				unknownFields.push("meteredCostUsd");
+				violations.push({
+					code: "BUDGET_UNKNOWN_METERED_COST",
+					detail: `Metered billing route "${candidate.candidateId}" has unknown meteredCostUsd (never treated as 0).`,
+				});
+			} else if (candidate.billingKind === "subscription") {
+				unknownFields.push("meteredCostUsd");
+			}
+		} else if (policy.maxMeteredSpendUsd !== null && metered > policy.maxMeteredSpendUsd) {
+			violations.push({
+				code: "BUDGET_METERED_EXCEEDED",
+				detail: `Metered cost $${metered.toFixed(4)} exceeds hard cap $${policy.maxMeteredSpendUsd.toFixed(4)}.`,
+			});
+		}
+
+		// Gate 5: Hard latency cap
+		const latencyMs = candidate.economics.latencyMs;
+		if (latencyMs === null) {
+			unknownFields.push("latencyMs");
+		} else if (policy.maxLatencyMs !== null && latencyMs > policy.maxLatencyMs) {
+			violations.push({
+				code: "LATENCY_EXCEEDED",
+				detail: `Expected latency ${latencyMs}ms exceeds cap ${policy.maxLatencyMs}ms.`,
+			});
+		}
+
+		// Gate 6: Quality floor & honest small-sample reporting
+		const { sampleSize, verifiedPasses, reworkRate } = candidate.quality;
+		const confidenceGrade = classifyConfidenceGrade(sampleSize);
+		const observedPassRate =
+			sampleSize > 0 ? Math.round((verifiedPasses / sampleSize) * 1000) / 1000 : null;
+		const wilsonLowerBound95 = computeWilsonLowerBound95(verifiedPasses, sampleSize);
+
+		if (sampleSize === 0) {
+			unknownFields.push("quality.passRate");
+			if (!policy.allowUnobservedCandidates) {
+				violations.push({
+					code: "QUALITY_UNOBSERVED_FORBIDDEN",
+					detail: "Candidate has n=0 verified samples and allowUnobservedCandidates=false.",
+				});
+			} else {
+				warnings.push("Unobserved candidate (n=0); no empirical pass rate available.");
+			}
+		} else {
+			if (confidenceGrade === "exploratory_low_n") {
+				warnings.push(`Small sample (n=${sampleSize}, exploratory_low_n): pass estimate is not statistically confirmatory.`);
+			}
+			if (candidate.quality.fromSyntheticFixtures) {
+				warnings.push("Quality evidence originates from synthetic fixtures, not production runs.");
+			}
+			// Compare Wilson lower bound when n >= 5; for exploratory n < 5 compare observed rate
+			// while warning explicitly so small exploratory trials don't get falsely rejected purely by sample-size penalty
+			// unless they actually have failures!
+			const effectiveQualityCheck =
+				sampleSize >= 5 ? wilsonLowerBound95! : observedPassRate!;
+			if (effectiveQualityCheck < policy.minQualityBar) {
+				violations.push({
+					code: "QUALITY_BELOW_BAR",
+					detail: `Quality metric ${effectiveQualityCheck} (n=${sampleSize}, grade=${confidenceGrade}) is below minQualityBar=${policy.minQualityBar}.`,
+				});
+			}
+		}
+
+		const effectiveApiEq = computeEffectiveApiEquivalentUsd(candidate.economics);
+		if (effectiveApiEq === null && candidate.billingKind !== "none") {
+			unknownFields.push("apiEquivalentUsd");
+		}
+
+		const eligible = violations.length === 0;
+		let score: number | null = null;
+		if (eligible) {
+			// J(a) = metered + apiEqWeight * effectiveApiEq + shadowQuota * bindingQuotaDelta + latencyWeight * sec
+			// Note: rework cost is already included in `effectiveApiEq` via `overhead.expectedReworkUsdEq`,
+			// plus if metered route has reworkRate > 0, inflate metered expected spend proportionally.
+			const expectedMetered =
+				metered === null
+					? 0
+					: reworkRate !== null && reworkRate > 0
+						? metered * (1 + reworkRate)
+						: metered;
+			const apiTerm =
+				(effectiveApiEq ?? computeKnownOverheadUsdEq(candidate.economics.overhead)) *
+				policy.weights.apiEquivalentWeight;
+			const quotaTerm = bindingQuotaDeltaSum * policy.weights.quotaShadowUsdPerPp;
+			const latencyTerm =
+				latencyMs !== null ? (latencyMs / 1000) * policy.weights.latencyUsdPerSecond : 0;
+			score = Math.round((expectedMetered + apiTerm + quotaTerm + latencyTerm) * 1_000_000) / 1_000_000;
+		}
+
+		evaluated.push({
+			candidateId: candidate.candidateId,
+			routeClass: candidate.routeClass,
+			mechanism: candidate.mechanism,
+			label: candidate.label,
+			eligible,
+			violations,
+			warnings,
+			effectiveApiEquivalentUsd: effectiveApiEq,
+			effectiveMeteredCostUsd: metered,
+			score,
+			qualityStats: {
+				sampleSize,
+				observedPassRate,
+				wilsonLowerBound95,
+				confidenceGrade,
+				reworkRate,
+			},
+			unknownFields,
+		});
+	}
+
+	const eligibleOnes = evaluated
+		.filter((e) => e.eligible && e.score !== null)
+		.sort((a, b) => {
+			if (a.score! !== b.score!) return a.score! - b.score!;
+			// Deterministic tie-break: prefer simpler route (R0 < R1 < R2)
+			const order: Record<string, number> = {
+				R0_DIRECT_TOOL: 0,
+				R1_SINGLE_EXECUTOR: 1,
+				R2_COMPOSITE_DELEGATE: 2,
+			};
+			return (order[a.routeClass] ?? 9) - (order[b.routeClass] ?? 9);
+		});
+
+	if (eligibleOnes.length === 0) {
+		const reasons = evaluated
+			.map((e) => `${e.candidateId}: ${[...new Set(e.violations.map((v) => v.code))].join(",")}`)
+			.join("; ");
+		return {
+			policyVersion: policy.policyVersion,
+			taskId: params.task.taskId,
+			recommendedRoute: "R3_ABSTAIN",
+			recommendedMechanism: "abstain",
+			selectedCandidateId: null,
+			rationale:
+				evaluated.length === 0
+					? "Abstaining: no candidate routes were supplied."
+					: `Abstaining: all ${evaluated.length} candidate route(s) failed hard constraints (${reasons}).`,
+			alternatives: evaluated,
+			warnings: [...globalWarnings, "No route satisfied all hard security, privacy, quota, budget, and quality constraints."],
+		};
+	}
+
+	const winner = eligibleOnes[0];
+	const runnerUp = eligibleOnes[1];
+	const runnerUpNote = runnerUp
+		? ` Runner-up "${runnerUp.candidateId}" (${runnerUp.routeClass}) scored ${runnerUp.score}.`
+		: "";
+
+	return {
+		policyVersion: policy.policyVersion,
+		taskId: params.task.taskId,
+		recommendedRoute: winner.routeClass,
+		recommendedMechanism: winner.mechanism,
+		selectedCandidateId: winner.candidateId,
+		rationale: `Selected "${winner.candidateId}" (${winner.routeClass} via ${winner.mechanism}) with preference score ${winner.score} after passing all hard privacy, security, quota, budget, and quality gates.${runnerUpNote}`,
+		alternatives: evaluated,
+		warnings: [...globalWarnings, ...winner.warnings],
+	};
+}
+
+// ---------------------------------------------------------------------------
+// 6. Persistent Experience Contract (Independent of Engram, Append-Only)
+// ---------------------------------------------------------------------------
+
+export interface CapabilityUsageTrace {
+	enabledMcps: string[];
+	usedMcps: string[];
+	enabledSkills: string[];
+	usedSkills: string[];
+	enabledInstructions: string[];
+	usedInstructions: string[];
+	optionalAuditorsEnabled: string[];
+	optionalAuditorsUsed: string[];
+	/** Mandatory controls active during this run; subtractive proposals may NEVER remove them. */
+	mandatoryControls: string[];
+}
+
+export interface ExperienceOutcome {
+	verifiedPass: boolean | null;
+	visiblePass: boolean | null;
+	hiddenPass: boolean | null;
+	defectsCount: number | null;
+	reworkAttempts: number;
+	delegationsCompleted: number;
+	blockedAttempts: number;
+	failureClass: string | null;
+}
+
+/**
+ * Versioned, immutable, independent experience record.
+ * Each execution gets its own unique `experienceId` so episodes NEVER collide
+ * or overwrite each other via shared `topic_key`s.
+ */
+export interface ExperienceRecord {
+	experienceId: string;
+	schemaVersion: 1;
+	recordedAt: string;
+	sourceKind: ExperienceSourceKind;
+	task: {
+		taskId: string;
+		taskClass: TaskClass;
+		dataClass: DataClass;
+		divisible: boolean;
+		requiresWrite: boolean;
+	};
+	configuration: {
+		routeClass: RouteClass;
+		mechanism: ExecutionMechanism;
+		harness: string | null;
+		cliVersion: string | null;
+		model: string | null;
+		billingKind: BillingKind;
+		effectiveProvider: string | null;
+		effectiveEndpoint: string | null;
+		effectiveAccount: string | null;
+		capsuleIsolation: CapsuleIsolationLevel | "not_applicable";
+		configHash: string | null;
+		policyVersion: string;
+	};
+	capabilities: CapabilityUsageTrace;
+	consumption: EconomicBreakdown;
+	outcome: ExperienceOutcome;
+	evidence: {
+		runId: string;
+		commitRef: string | null;
+		diffLinesAdded: number | null;
+		diffLinesRemoved: number | null;
+		evidenceRefs: string[];
+		limitations: string[];
+	};
+}
+
+export function getExperienceStorePath(iduHome?: string): string {
+	return join(iduHome ?? getIduHome(), "experience", "experiences.jsonl");
+}
+
+export function createExperienceRecord(
+	input: Omit<ExperienceRecord, "experienceId" | "schemaVersion" | "recordedAt"> & {
+		experienceId?: string;
+		recordedAt?: string;
+	},
+): ExperienceRecord {
+	return {
+		...input,
+		experienceId: input.experienceId ?? `exp-${randomUUID()}`,
+		schemaVersion: 1,
+		recordedAt: input.recordedAt ?? new Date().toISOString(),
+	};
+}
+
+/**
+ * Appends a single immutable ExperienceRecord to a local JSONL store.
+ * Completely decoupled from Engram so worker/executor contexts stay stock.
+ */
+export function appendExperienceRecord(
+	record: ExperienceRecord,
+	storePath = getExperienceStorePath(),
+): ExperienceRecord {
+	mkdirSync(dirname(storePath), { recursive: true });
+	appendFileSync(storePath, `${JSON.stringify(record)}\n`, "utf8");
+	return record;
+}
+
+export function readExperienceRecords(
+	storePath = getExperienceStorePath(),
+	filter?: { sourceKind?: ExperienceSourceKind; taskClass?: TaskClass },
+): ExperienceRecord[] {
+	if (!existsSync(storePath)) return [];
+	const lines = readFileSync(storePath, "utf8")
+		.split(/\r?\n/)
+		.map((l) => l.trim())
+		.filter(Boolean);
+	const out: ExperienceRecord[] = [];
+	for (const line of lines) {
+		try {
+			const parsed = JSON.parse(line) as ExperienceRecord;
+			if (parsed?.schemaVersion !== 1 || typeof parsed.experienceId !== "string") continue;
+			if (filter?.sourceKind && parsed.sourceKind !== filter.sourceKind) continue;
+			if (filter?.taskClass && parsed.task?.taskClass !== filter.taskClass) continue;
+			out.push(parsed);
+		} catch {
+			// Skip malformed lines without corrupting valid history
+		}
+	}
+	return out;
+}
+
+/**
+ * Aggregates empirical quality evidence from prior ExperienceRecords without
+ * mixing synthetic fixtures into real observations unless explicitly requested.
+ */
+export function summarizeExperienceForQuality(
+	records: ExperienceRecord[],
+	options: { includeSynthetic?: boolean } = {},
+): QualityEvidence {
+	const filtered = options.includeSynthetic
+		? records
+		: records.filter((r) => r.sourceKind !== "synthetic_fixture");
+	let sampleSize = 0;
+	let verifiedPasses = 0;
+	let verifiedFailures = 0;
+	let reworkRuns = 0;
+	let defectSum = 0;
+	let defectSamples = 0;
+
+	for (const rec of filtered) {
+		if (rec.outcome.verifiedPass === null) continue;
+		sampleSize++;
+		if (rec.outcome.verifiedPass) verifiedPasses++;
+		else verifiedFailures++;
+		if (rec.outcome.reworkAttempts > 0) reworkRuns++;
+		if (rec.outcome.defectsCount !== null) {
+			defectSum += rec.outcome.defectsCount;
+			defectSamples++;
+		}
+	}
+
+	return {
+		sampleSize,
+		verifiedPasses,
+		verifiedFailures,
+		reworkRate: sampleSize > 0 ? Math.round((reworkRuns / sampleSize) * 1000) / 1000 : null,
+		meanDefects: defectSamples > 0 ? Math.round((defectSum / defectSamples) * 1000) / 1000 : null,
+		fromSyntheticFixtures:
+			filtered.length > 0 && filtered.every((r) => r.sourceKind === "synthetic_fixture"),
+	};
+}
+
+// ---------------------------------------------------------------------------
+// 7. Subtractive Self-Improvement Proposals (Read-Only, Never Auto-Edits Security)
+// ---------------------------------------------------------------------------
+
+export type SubtractiveComponentKind =
+	| "mcp"
+	| "skill"
+	| "instruction"
+	| "optional_auditor";
+
+export interface SubtractiveProposal {
+	componentKind: SubtractiveComponentKind;
+	componentName: string;
+	enabledCount: number;
+	usedCount: number;
+	unusedRate: number;
+	sampleSize: number;
+	confidenceGrade: ConfidenceGrade;
+	/** Guaranteed invariant: mandatory controls are never targeted by subtractive ablation. */
+	preservesMandatoryControls: true;
+	/** Phase 2 guardrail: no autonomous editing of the security core or production config. */
+	autoEditForbidden: true;
+	rationale: string;
+}
+
+/**
+ * Identifies optional capabilities (MCPs, skills, instructions, optional auditors)
+ * that were enabled across recorded runs without being used, producing read-only
+ * ablation proposals for human review / controlled experiments.
+ *
+ * Never targets any component listed in `mandatoryControls`.
+ */
+export function analyzeSubtractiveCandidates(
+	records: ExperienceRecord[],
+	options: { minEnabledCount?: number; maxUsedRate?: number } = {},
+): SubtractiveProposal[] {
+	const minEnabled = options.minEnabledCount ?? 1;
+	const maxUsedRate = options.maxUsedRate ?? 0.1;
+
+	const mandatorySet = new Set<string>();
+	for (const rec of records) {
+		for (const ctrl of rec.capabilities.mandatoryControls) {
+			mandatorySet.add(ctrl.toLowerCase());
+		}
+	}
+
+	const stats = new Map<string, { kind: SubtractiveComponentKind; name: string; enabled: number; used: number }>();
+	const track = (kind: SubtractiveComponentKind, enabledList: string[], usedList: string[]) => {
+		const usedSet = new Set(usedList.map((s) => s.toLowerCase()));
+		for (const raw of enabledList) {
+			const name = raw.trim();
+			if (!name) continue;
+			const lower = name.toLowerCase();
+			if (mandatorySet.has(lower)) continue;
+			const key = `${kind}:${lower}`;
+			const cur = stats.get(key) ?? { kind, name, enabled: 0, used: 0 };
+			cur.enabled += 1;
+			if (usedSet.has(lower)) cur.used += 1;
+			stats.set(key, cur);
+		}
+	};
+
+	for (const rec of records) {
+		track("mcp", rec.capabilities.enabledMcps, rec.capabilities.usedMcps);
+		track("skill", rec.capabilities.enabledSkills, rec.capabilities.usedSkills);
+		track("instruction", rec.capabilities.enabledInstructions, rec.capabilities.usedInstructions);
+		track(
+			"optional_auditor",
+			rec.capabilities.optionalAuditorsEnabled,
+			rec.capabilities.optionalAuditorsUsed,
+		);
+	}
+
+	const proposals: SubtractiveProposal[] = [];
+	for (const entry of stats.values()) {
+		if (entry.enabled < minEnabled) continue;
+		const usedRate = entry.used / entry.enabled;
+		if (usedRate > maxUsedRate) continue;
+		const unusedRate = Math.round((1 - usedRate) * 1000) / 1000;
+		proposals.push({
+			componentKind: entry.kind,
+			componentName: entry.name,
+			enabledCount: entry.enabled,
+			usedCount: entry.used,
+			unusedRate,
+			sampleSize: entry.enabled,
+			confidenceGrade: classifyConfidenceGrade(entry.enabled),
+			preservesMandatoryControls: true,
+			autoEditForbidden: true,
+			rationale: `Optional ${entry.kind} "${entry.name}" was enabled in ${entry.enabled} run(s) and used in ${entry.used} (unused rate ${(unusedRate * 100).toFixed(1)}%). Candidate for controlled ablation experiment without removing mandatory controls.`,
+		});
+	}
+
+	return proposals.sort((a, b) => b.enabledCount - a.enabledCount || a.componentName.localeCompare(b.componentName));
+}

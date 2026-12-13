@@ -759,6 +759,185 @@ async function main(): Promise<void> {
 			break;
 		}
 
+		case "advise": {
+			if (args.includes("--help") || args.includes("-h")) {
+				console.log(
+					[
+						"Uso: idu-pi advise [--input <file.json> | --scenario <id>] [opciones]",
+						"",
+						"Evaluador determinista opt-in de 4 rutas (R0/R1/R2/R3). Cero llamadas a LLM, sin cambios de flota.",
+						"",
+						"Opciones:",
+						"  --input <file.json>   Payload JSON { task, candidates, accounts, policy? }",
+						"  --scenario <id>       Evaluar un escenario integrado (ej. EXP-T02-contracts-4mod, SYN-01-lookup-r0-direct-tool)",
+						"  --budget-usd <n>      Tope duro de gasto monetario metrado (USD)",
+						"  --reserve-5h <n>      Reserva minima de cuota 5h en pp (default: 20)",
+						"  --reserve-week <n>    Reserva minima de cuota semanal en pp (default: 25)",
+						"  --min-quality <0..1>  Umbral minimo de calidad verificada (default: 0.6)",
+						"  --fail-closed-quota   Bloquear cuentas de suscripcion con cuota desconocida",
+						"  --json                Salida estructurada JSON",
+					].join("\n"),
+				);
+				break;
+			}
+			const { evaluateRouting } = await import("./routing-advisor.js");
+			const {
+				buildExperimentalReplayScenarios,
+				buildSyntheticFixtureScenarios,
+				loadAdviseInputFile,
+			} = await import("./offline-replay.js");
+
+			const getFlag = (name: string): string | undefined => {
+				const idx = args.indexOf(name);
+				return idx !== -1 && args[idx + 1] && !args[idx + 1].startsWith("--") ? args[idx + 1] : undefined;
+			};
+			const parseNum = (name: string): number | undefined => {
+				const raw = getFlag(name);
+				if (raw === undefined) return undefined;
+				const n = Number(raw);
+				if (!Number.isFinite(n)) {
+					console.error(`Error: ${name} requiere un numero valido (recibido: ${raw}).`);
+					process.exit(1);
+				}
+				return n;
+			};
+
+			const inputPath = getFlag("--input");
+			const scenarioId = getFlag("--scenario");
+			const budgetUsd = parseNum("--budget-usd");
+			const reserve5h = parseNum("--reserve-5h");
+			const reserveWeek = parseNum("--reserve-week");
+			const minQuality = parseNum("--min-quality");
+			const failClosedQuota = args.includes("--fail-closed-quota");
+			const asJson = args.includes("--json");
+
+			const policyOverrides: Record<string, unknown> = {};
+			if (budgetUsd !== undefined) policyOverrides.maxMeteredSpendUsd = budgetUsd;
+			if (reserve5h !== undefined) policyOverrides.defaultReserve5hPct = reserve5h;
+			if (reserveWeek !== undefined) policyOverrides.defaultReserveWeeklyPct = reserveWeek;
+			if (minQuality !== undefined) policyOverrides.minQualityBar = minQuality;
+			if (failClosedQuota) policyOverrides.failClosedOnUnknownQuota = true;
+
+			let rec;
+			if (inputPath) {
+				const loaded = loadAdviseInputFile(inputPath);
+				rec = evaluateRouting({
+					task: loaded.task,
+					candidates: loaded.candidates,
+					accounts: loaded.accounts,
+					policy: { ...(loaded.policy ?? {}), ...policyOverrides },
+				});
+			} else {
+				const allScenarios = [
+					...buildExperimentalReplayScenarios(),
+					...buildSyntheticFixtureScenarios(),
+				];
+				const targetId = scenarioId ?? allScenarios[0].scenarioId;
+				const sc = allScenarios.find((s) => s.scenarioId === targetId);
+				if (!sc) {
+					console.error(
+						`Error: Escenario "${targetId}" no encontrado. Disponibles: ${allScenarios.map((s) => s.scenarioId).join(", ")}`,
+					);
+					process.exit(1);
+				}
+				rec = evaluateRouting({
+					task: sc.task,
+					candidates: sc.candidates,
+					accounts: sc.accounts,
+					policy: policyOverrides,
+				});
+			}
+
+			if (asJson) {
+				console.log(JSON.stringify(rec, null, 2));
+			} else {
+				console.log(`Task: ${rec.taskId} (${rec.policyVersion})`);
+				console.log(`Route: ${rec.recommendedRoute} [${rec.recommendedMechanism}]`);
+				console.log(`Selected: ${rec.selectedCandidateId ?? "none (abstain)"}`);
+				console.log(`Rationale: ${rec.rationale}`);
+				if (rec.warnings.length > 0) {
+					console.log(`Warnings:\n${rec.warnings.map((w) => `  - ${w}`).join("\n")}`);
+				}
+				console.log("Alternatives:");
+				for (const alt of rec.alternatives) {
+					const status = alt.eligible
+						? `eligible score=${alt.score}`
+						: `DENIED (${alt.violations.map((v) => v.code).join(", ")})`;
+					console.log(
+						`  - ${alt.candidateId} [${alt.routeClass}/${alt.mechanism}]: ${status} | metered=${alt.effectiveMeteredCostUsd ?? "N/D"} apiEq=${alt.effectiveApiEquivalentUsd ?? "N/D"} n=${alt.qualityStats.sampleSize} (${alt.qualityStats.confidenceGrade})`,
+					);
+				}
+			}
+			break;
+		}
+
+		case "replay": {
+			if (args.includes("--help") || args.includes("-h")) {
+				console.log(
+					[
+						"Uso: idu-pi replay [opciones]",
+						"",
+						"Replay offline reproducible (T01/T02/T02b separados de fixtures sinteticos). Cero llamadas a LLM.",
+						"",
+						"Opciones:",
+						"  --dataset <all|experimental|synthetic>  Subconjunto a evaluar (default: all)",
+						"  --experience <file.jsonl>               Registros externos de experiencia para analisis sustractivo",
+						"  --budget-usd <n>                        Tope duro de gasto monetario metrado (USD)",
+						"  --reserve-5h <n>                        Reserva minima de cuota 5h en pp (default: 20)",
+						"  --reserve-week <n>                      Reserva minima de cuota semanal en pp (default: 25)",
+						"  --min-quality <0..1>                    Umbral minimo de calidad verificada (default: 0.6)",
+						"  --fail-closed-quota                     Bloquear cuentas de suscripcion con cuota desconocida",
+						"  --json                                  Salida estructurada JSON",
+					].join("\n"),
+				);
+				break;
+			}
+			const { formatReplayReportMarkdown, runOfflineReplay } = await import("./offline-replay.js");
+
+			const getFlag = (name: string): string | undefined => {
+				const idx = args.indexOf(name);
+				return idx !== -1 && args[idx + 1] && !args[idx + 1].startsWith("--") ? args[idx + 1] : undefined;
+			};
+			const parseNum = (name: string): number | undefined => {
+				const raw = getFlag(name);
+				if (raw === undefined) return undefined;
+				const n = Number(raw);
+				if (!Number.isFinite(n)) {
+					console.error(`Error: ${name} requiere un numero valido (recibido: ${raw}).`);
+					process.exit(1);
+				}
+				return n;
+			};
+
+			const rawDataset = getFlag("--dataset") ?? "all";
+			if (rawDataset !== "all" && rawDataset !== "experimental" && rawDataset !== "synthetic") {
+				console.error(`Error: --dataset debe ser all | experimental | synthetic (recibido: ${rawDataset}).`);
+				process.exit(1);
+			}
+			const experiencePath = getFlag("--experience");
+			const budgetUsd = parseNum("--budget-usd");
+			const reserve5h = parseNum("--reserve-5h");
+			const reserveWeek = parseNum("--reserve-week");
+			const minQuality = parseNum("--min-quality");
+			const failClosedQuota = args.includes("--fail-closed-quota");
+			const asJson = args.includes("--json");
+
+			const policyOverrides: Record<string, unknown> = {};
+			if (budgetUsd !== undefined) policyOverrides.maxMeteredSpendUsd = budgetUsd;
+			if (reserve5h !== undefined) policyOverrides.defaultReserve5hPct = reserve5h;
+			if (reserveWeek !== undefined) policyOverrides.defaultReserveWeeklyPct = reserveWeek;
+			if (minQuality !== undefined) policyOverrides.minQualityBar = minQuality;
+			if (failClosedQuota) policyOverrides.failClosedOnUnknownQuota = true;
+
+			const report = runOfflineReplay({
+				dataset: rawDataset,
+				policy: policyOverrides,
+				externalExperiencePath: experiencePath,
+			});
+			console.log(asJson ? JSON.stringify(report, null, 2) : formatReplayReportMarkdown(report));
+			break;
+		}
+
 		case "lab": {
 			const lab = await import("./lab.js");
 			const action = args[1] ?? "status";
@@ -1712,6 +1891,8 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi delegate <task> --working-dir <dir> Set target working directory");
 	out("  idu-pi delegate <task> --timeout <ms>      Set timeout in milliseconds");
 	out("  idu-pi delegate <task> --stock [--mcp a,b] Launch worker in a stock capsule (0 MCPs or selective allowlist)");
+	out("  idu-pi advise [--input <json>|--scenario <id>] [--json] Opt-in 4-route deterministic routing advisor ($0, no LLM)");
+	out("  idu-pi replay [--dataset all|experimental|synthetic] [--json] Reproducible offline replay over T01/T02/T02b & synthetic fixtures ($0)");
 	out("  idu-pi delegate <task> --repo <url>        Download a public repo and run it in isolated Docker containers (free models, no access to your PC)");
 	out("  idu-pi delegate <task> --repo .            Send a free or Command Code model to attack a disposable copy of this project in that lab (keys and databases stay out)");
 	out("  idu-pi delegate <task> --repo <url> --tools <a,b>   Add Debian packages to that lab (e.g. ffmpeg,chromium)");
