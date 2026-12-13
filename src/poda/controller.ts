@@ -688,6 +688,7 @@ export class PodaController {
 			mechanism: resumed ? "existing_session" : recommendation.recommendedMechanism,
 			mediation: mediation.mode,
 			sessionId,
+			nativeSessionId: matchingSession?.nativeSessionId ?? null,
 			resumed,
 			parentSessionId:
 				recommendation.recommendedRoute === "R2_COMPOSITE_DELEGATE"

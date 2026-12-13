@@ -332,6 +332,17 @@ export function validatePreventiveGates(params: {
 		});
 	}
 
+	// Condition 7 (operational): Resuming an OpenCode session MUST carry a valid native `ses...` ID.
+	if (plan.resumed) {
+		const nativeId = plan.nativeSessionId?.trim() ?? "";
+		if (!nativeId || (config.harness === "opencode" && !/^ses[A-Za-z0-9_-]+$/.test(nativeId))) {
+			violations.push({
+				code: "SECURITY_MISSING_MANDATORY_CONTROL",
+				detail: `Cannot resume ${config.harness} session without a valid native session ID (expected "ses...", got "${nativeId || "none"}").`,
+			});
+		}
+	}
+
 	// Cumulative preventive caps (persisted across restarts so restarts NEVER reset authorized budgets!).
 	if (cumulativeUsage.processesStarted >= config.preventiveLimits.maxProcessesTotal) {
 		violations.push({
@@ -535,7 +546,7 @@ export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
 		};
 		const built = buildWorkerArgs(profile, plan.prompt, [], minimalConfig, {
 			sessionId: plan.sessionId,
-			nativeSessionId: plan.resumed ? plan.sessionId : undefined,
+			nativeSessionId: plan.resumed ? (plan.nativeSessionId ?? undefined) : undefined,
 			isResumed: plan.resumed,
 			stock: true,
 			homeDir: this.config.homeDir,

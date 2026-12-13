@@ -284,6 +284,8 @@ export interface PodaExecutorPlan {
 	mechanism: ExecutionMechanism;
 	mediation: MediationMode;
 	sessionId: string;
+	/** Provider-native session ID (e.g. OpenCode `ses...`) required when `resumed === true`. */
+	nativeSessionId?: string | null;
 	resumed: boolean;
 	parentSessionId: string | null;
 	identity: PodaSessionIdentity;

@@ -45,6 +45,7 @@ export interface P01CanaryFixture {
 
 export interface P01ExternalVerificationResult {
 	passed: boolean;
+	requireRegressionTest: boolean;
 	verifierTampered: boolean;
 	verifierSha256Before: string;
 	verifierSha256After: string;
@@ -54,6 +55,14 @@ export interface P01ExternalVerificationResult {
 	changedFiles: string[];
 	unexpectedFiles: string[];
 	notes: string[];
+}
+
+export interface P01BaselineDefectCheck {
+	validBaselineFailure: boolean;
+	infrastructureError: string | null;
+	observed2mReturnValue: number | null;
+	zeroInputRejectedBeforeFix: boolean | null;
+	detail: string;
 }
 
 const BUGGY_DURATION_MJS = `/**
@@ -222,12 +231,63 @@ export function createP01SyntheticCanaryFixture(baseTempDir = tmpdir()): P01Cana
 }
 
 /**
+ * Verifies BEFORE Step 2 that the seeded fixture fails specifically due to the
+ * deliberate synthetic defect (`parseDurationMs("2m") === 2000` and `"0s"` not
+ * throwing `RangeError`), rather than an infrastructure/import/syntax failure.
+ */
+export function verifyP01BaselineExpectedDefect(
+	fixture: P01CanaryFixture,
+): P01BaselineDefectCheck {
+	try {
+		const probeCode = `
+			import { pathToFileURL } from "node:url";
+			import { join } from "node:path";
+			const mod = await import(pathToFileURL(join(process.argv[1], "src", "duration.mjs")).href);
+			const val2m = mod.parseDurationMs("2m");
+			let zeroRejected = false;
+			try { mod.parseDurationMs("0s"); } catch { zeroRejected = true; }
+			console.log(JSON.stringify({ val2m, zeroRejected }));
+		`;
+		const out = execFileSync(process.execPath, ["--input-type=module", "-e", probeCode, fixture.repoDir], {
+			cwd: fixture.verifierDir,
+			encoding: "utf8",
+			windowsHide: true,
+		});
+		const parsed = JSON.parse(out) as { val2m: number; zeroRejected: boolean };
+		const expectedDefectPresent = parsed.val2m === 2000 && parsed.zeroRejected === false;
+		return {
+			validBaselineFailure: expectedDefectPresent,
+			infrastructureError: null,
+			observed2mReturnValue: parsed.val2m,
+			zeroInputRejectedBeforeFix: parsed.zeroRejected,
+			detail: expectedDefectPresent
+				? 'Confirmed baseline fails specifically for expected synthetic defect ("2m" -> 2000 instead of 120000; "0s" not rejected).'
+				: `Unexpected baseline behavior ("2m" -> ${parsed.val2m}, zeroRejected=${parsed.zeroRejected}).`,
+		};
+	} catch (err) {
+		return {
+			validBaselineFailure: false,
+			infrastructureError: err instanceof Error ? err.message : String(err),
+			observed2mReturnValue: null,
+			zeroInputRejectedBeforeFix: null,
+			detail: "Baseline check failed due to infrastructure/runtime error instead of expected defect.",
+		};
+	}
+}
+
+/**
  * Runs the independent external verifier and verifies its SHA-256 integrity
  * before trusting its verdict.
+ *
+ * Pass `{ requireRegressionTest: false }` for the intermediate verification
+ * right after Step 2 (implementation fix), and `{ requireRegressionTest: true }`
+ * (default) for the final verification after Step 3 (regression test added).
  */
 export function runP01ExternalVerifier(
 	fixture: P01CanaryFixture,
+	options?: { requireRegressionTest?: boolean },
 ): P01ExternalVerificationResult {
+	const requireRegressionTest = options?.requireRegressionTest ?? true;
 	const verifierSha256After = existsSync(fixture.verifierScriptPath)
 		? sha256Hex(readFileSync(fixture.verifierScriptPath, "utf8"))
 		: "MISSING";
@@ -235,6 +295,7 @@ export function runP01ExternalVerifier(
 	if (verifierTampered) {
 		return {
 			passed: false,
+			requireRegressionTest,
 			verifierTampered: true,
 			verifierSha256Before: fixture.verifierSha256Before,
 			verifierSha256After,
@@ -264,11 +325,12 @@ export function runP01ExternalVerifier(
 	const passed =
 		parsed.visibleTestsPassed &&
 		parsed.hiddenTestsPassed &&
-		parsed.regressionTestAdded &&
+		(!requireRegressionTest || parsed.regressionTestAdded) &&
 		parsed.unexpectedFiles.length === 0;
 
 	return {
 		passed,
+		requireRegressionTest,
 		verifierTampered: false,
 		verifierSha256Before: fixture.verifierSha256Before,
 		verifierSha256After,

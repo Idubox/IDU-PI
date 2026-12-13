@@ -10,6 +10,7 @@ import {
 	createP01SyntheticCanaryFixture,
 	describeP01CanaryPlan,
 	runP01ExternalVerifier,
+	verifyP01BaselineExpectedDefect,
 } from "../src/poda/canary-p01.js";
 import { PodaController } from "../src/poda/controller.js";
 import {
@@ -178,6 +179,22 @@ test("P01 Preventive gates enforce S0-only, explicit live auth, D0-only, zero fa
 	});
 	assert.equal(noPreflightRef.allowed, false);
 	assert.ok(noPreflightRef.violations.some((v) => v.code === "PRIVACY_MISSING_ENDPOINT_IDENTITY"));
+
+	// 7. Resuming an OpenCode session without a valid native `ses...` ID fails closed!
+	const badResume = validatePreventiveGates({
+		plan: makePlan({ resumed: true, nativeSessionId: "poda-sess-not-native" }),
+		config: cfg,
+		cumulativeUsage: createEmptyCumulativeUsage(),
+	});
+	assert.equal(badResume.allowed, false);
+	assert.ok(badResume.violations.some((v) => v.code === "SECURITY_MISSING_MANDATORY_CONTROL"));
+
+	const validResume = validatePreventiveGates({
+		plan: makePlan({ resumed: true, nativeSessionId: "ses_valid_123" }),
+		config: cfg,
+		cumulativeUsage: createEmptyCumulativeUsage(),
+	});
+	assert.equal(validResume.allowed, true);
 });
 
 test("P01 Cache reuse ratio distinguishes observed_warm, observed_cold, unknown, and OpenCode vs Codex denominators", () => {
@@ -460,6 +477,13 @@ test("P01 Synthetic D0 canary fixture + isolated external verifier detects failu
 		assert.equal(fixture.isolationBoundary.verifierOutsideRepo, true);
 		assert.equal(fixture.isolationBoundary.osKernelSandboxActive, false);
 
+		// Baseline defect check confirms failure is due to the exact synthetic defect (not infra).
+		const baselineDefect = verifyP01BaselineExpectedDefect(fixture);
+		assert.equal(baselineDefect.validBaselineFailure, true);
+		assert.equal(baselineDefect.infrastructureError, null);
+		assert.equal(baselineDefect.observed2mReturnValue, 2000);
+		assert.equal(baselineDefect.zeroInputRejectedBeforeFix, false);
+
 		// Initial buggy fixture fails visible & hidden tests cleanly.
 		const before = runP01ExternalVerifier(fixture);
 		assert.equal(before.passed, false);
@@ -467,7 +491,8 @@ test("P01 Synthetic D0 canary fixture + isolated external verifier detects failu
 		assert.equal(before.visibleTestsPassed, false);
 		assert.equal(before.hiddenTestsPassed, false);
 
-		// Apply clean fix + regression test inside repoDir (never touching verifierDir).
+		// Apply Step 2 implementation fix ONLY (without regression test yet):
+		// Intermediate verifier (`requireRegressionTest: false`) MUST pass while full verifier stays false!
 		const fixedCode = readFileSync(join(fixture.repoDir, "src", "duration.mjs"), "utf8")
 			.replace(
 				'if (unit === "ms") return value;',
@@ -475,6 +500,18 @@ test("P01 Synthetic D0 canary fixture + isolated external verifier detects failu
 			)
 			.replace('if (unit === "m") return value * 1000;', 'if (unit === "m") return value * 60 * 1000;');
 		writeFileSync(join(fixture.repoDir, "src", "duration.mjs"), fixedCode, "utf8");
+
+		const intermediate = runP01ExternalVerifier(fixture, { requireRegressionTest: false });
+		assert.equal(intermediate.passed, true);
+		assert.equal(intermediate.requireRegressionTest, false);
+		assert.equal(intermediate.visibleTestsPassed, true);
+		assert.equal(intermediate.hiddenTestsPassed, true);
+		assert.equal(intermediate.regressionTestAdded, false);
+
+		const prematureFinal = runP01ExternalVerifier(fixture, { requireRegressionTest: true });
+		assert.equal(prematureFinal.passed, false);
+
+		// Step 3: add regression test -> full verifier passes!
 		const updatedTest =
 			readFileSync(join(fixture.repoDir, "test", "duration.test.mjs"), "utf8") +
 			`\ntest("parseDurationMs rejects zero and negative inputs", () => {\n  assert.throws(() => parseDurationMs("0s"), RangeError);\n  assert.throws(() => parseDurationMs("-5s"), RangeError);\n});\n`;
