@@ -1,0 +1,977 @@
+/**
+ * PODA P00 — Minimum External Pre-Launch Controller.
+ *
+ * Reuses existing IDU-PI modules (`routing-advisor.ts`, `worker-capsule.ts`,
+ * `classifier-registry.ts`, `capability-catalog.ts`, `mcp-security-core.ts`,
+ * `idu-do.ts`, `cmdline.ts`) without duplicating their logic.
+ *
+ * Enforces all 12 PODA P00 invariants:
+ * - Decides BEFORE starting any agent; runs with 0 external classifiers/proxies/idu_do/parent.
+ * - Separates classification, route, mediation, and verification stages.
+ * - Keeps conversational, experimental, and operational memory planes strictly distinct.
+ * - Enforces control-plane privacy/permission/budget gates BEFORE calling classifiers or executors.
+ * - Tracks classifier vs executor vs verifier calls separately (0 executors != 0 inferences).
+ * - Matches full session identity before resuming; never assumes warm cache; delivers
+ *   workspace absence deltas when another executor mutated files while a session was inactive.
+ * - Keeps subtractive self-improvement strictly read-only (`observational_proposal_only`).
+ */
+import { randomUUID } from "node:crypto";
+import {
+	buildPassiveCatalogSnapshot,
+	canonicalizeJson,
+	sha256Hex,
+} from "../capability-catalog.js";
+import {
+	executeIduDo,
+	resolveEffectiveControlPlanePolicy,
+	type MediationMode,
+} from "../idu-do.js";
+import { McpSecurityCore } from "../mcp-security-core.js";
+import {
+	analyzeSubtractiveCandidates,
+	appendExperienceRecord,
+	computeCacheSwitchEconomics,
+	createExperienceRecord,
+	evaluateAdaptiveBypass,
+	evaluateRouting,
+	readExperienceRecords,
+	type DataClass,
+	type GateViolation,
+	type RouteCandidate,
+	type RouteClass,
+} from "../routing-advisor.js";
+import {
+	appendConversationTurn,
+	buildSessionIdentity,
+	getExperimentalStorePath,
+	loadConversationHistory,
+	loadOperationalState,
+	saveOperationalState,
+	scrubTextForPersistence,
+} from "./stores.js";
+import type {
+	AbsenceCatchupBrief,
+	ClassificationStageResult,
+	InferenceTelemetry,
+	MediationStageResult,
+	PodaControllerConfig,
+	PodaConversationTurn,
+	PodaOperationalState,
+	PodaSessionIdentity,
+	PodaSessionRecord,
+	PodaTurnInput,
+	RouteStageResult,
+	SubtractiveAnalysisReport,
+	VerificationStageResult,
+	WorkspaceDeltaEvent,
+} from "./types.js";
+
+const DATA_CLASS_RANK: Record<DataClass, number> = {
+	D0: 0,
+	D1: 1,
+	D2: 2,
+	D3: 3,
+};
+
+function higherDataClass(a: DataClass, b: DataClass): DataClass {
+	return DATA_CLASS_RANK[a] >= DATA_CLASS_RANK[b] ? a : b;
+}
+
+function buildAbsenceCatchup(
+	session: PodaSessionRecord,
+	currentTurn: number,
+	deltas: WorkspaceDeltaEvent[],
+): AbsenceCatchupBrief | null {
+	const missed = deltas.filter(
+		(d) =>
+			d.turnNumber > session.lastActiveTurn &&
+			d.actorSessionId !== session.sessionId &&
+			(d.changedFiles.length > 0 || d.summary.trim().length > 0),
+	);
+	if (missed.length === 0) return null;
+	const lines = missed.map(
+		(m) =>
+			`- Turn ${m.turnNumber} (${m.actorRoute}${m.actorHarness ? `/${m.actorHarness}` : ""}): ${m.summary}${m.changedFiles.length > 0 ? ` [files: ${m.changedFiles.join(", ")}]` : ""}`,
+	);
+	return {
+		sessionId: session.sessionId,
+		lastActiveTurn: session.lastActiveTurn,
+		currentTurn,
+		missedEvents: missed,
+		summaryText: `Workspace changes observed while session "${session.sessionId}" was inactive (turns ${session.lastActiveTurn + 1}..${currentTurn - 1}):\n${lines.join("\n")}`,
+	};
+}
+
+export class PodaController {
+	private readonly config: PodaControllerConfig;
+	private readonly nowFn: () => string;
+	private readonly catalog;
+	private readonly securityCore: McpSecurityCore;
+	private state: PodaOperationalState;
+
+	constructor(config: PodaControllerConfig) {
+		this.config = config;
+		this.nowFn = config.nowFn ?? (() => new Date().toISOString());
+		this.catalog =
+			config.catalog ?? buildPassiveCatalogSnapshot({ providers: [], capabilities: [] });
+		this.securityCore =
+			config.securityCore ?? new McpSecurityCore({ approvalAuthority: null });
+
+		const loaded = loadOperationalState(config.stateRootDir, config.conversationId);
+		if (loaded.state) {
+			this.state = {
+				...loaded.state,
+				pendingUnknownOutcomes: loaded.state.pendingUnknownOutcomes ?? [],
+				stickyDataClass: higherDataClass(
+					loaded.state.stickyDataClass,
+					config.authority.floorDataClass,
+				),
+			};
+			// Restart safety (Check 6): NEVER auto-re-execute any pendingUnknownOutcomes on load!
+		} else {
+			const now = this.nowFn();
+			this.state = {
+				schemaVersion: 1,
+				conversationId: config.conversationId,
+				projectId: config.projectId,
+				workspacePath: config.workspacePath,
+				createdAt: now,
+				updatedAt: now,
+				turnCount: 0,
+				stickyDataClass: config.authority.floorDataClass,
+				activeSessionId: null,
+				sessions: {},
+				workspaceDeltas: [],
+				pendingUnknownOutcomes: [],
+			};
+			saveOperationalState(config.stateRootDir, this.state);
+		}
+	}
+
+	public getOperationalState(): PodaOperationalState {
+		return this.state;
+	}
+
+	public getConversationHistory() {
+		return loadConversationHistory(this.config.stateRootDir, this.config.conversationId);
+	}
+
+	public proposeSubtractiveAblations(options?: {
+		minEnabledCount?: number;
+		maxUsedRate?: number;
+	}): SubtractiveAnalysisReport {
+		const expPath = getExperimentalStorePath(this.config.stateRootDir);
+		const records = readExperienceRecords(expPath);
+		const realRecords = records.filter((r) => r.sourceKind !== "synthetic_fixture");
+		const syntheticCount = records.length - realRecords.length;
+		const proposals = analyzeSubtractiveCandidates(records, options);
+		return {
+			conversationId: this.config.conversationId,
+			experienceCount: records.length,
+			realObservationCount: realRecords.length,
+			syntheticFixtureCount: syntheticCount,
+			realPerformanceEstimatesUntouched: true,
+			proposals,
+			autoEditForbidden: true,
+			learningStatus: "observational_proposal_only",
+			epistemicNote:
+				"Recording experiences and generating read-only ablation proposals does NOT constitute effective autonomous learning; simulated/dry-run fixtures are segregated (sourceKind=synthetic_fixture) and never feed real performance estimates.",
+		};
+	}
+
+	private computeCandidateIdentity(
+		candidate: RouteCandidate,
+		effectivePolicyHash: string,
+	): PodaSessionIdentity {
+		const harness = candidate.harness ?? "none";
+		const adapter = this.config.executors[harness];
+		const toolConfigHash = sha256Hex(
+			canonicalizeJson({
+				tools: candidate.tools.map((t) => ({ name: t.name, egress: t.egress })),
+				optionalCapabilities: candidate.optionalCapabilities ?? null,
+			}),
+		);
+		return buildSessionIdentity({
+			projectId: this.config.projectId,
+			workspacePath: this.config.workspacePath,
+			accountKey: candidate.privacy.effectiveAccount,
+			model: candidate.model,
+			harness,
+			cliVersion: adapter?.cliVersion ?? "unknown",
+			toolConfigHash,
+			effectivePolicyHash,
+			capsuleIsolation: candidate.capsuleIsolation,
+		});
+	}
+
+	private findMatchingSession(identity: PodaSessionIdentity): PodaSessionRecord | null {
+		// Exact full-identity match ONLY (Condition 5).
+		const matches = Object.values(this.state.sessions)
+			.filter((s) => s.identity.fingerprintSha256 === identity.fingerprintSha256)
+			.sort((a, b) => b.lastActiveTurn - a.lastActiveTurn);
+		return matches[0] ?? null;
+	}
+
+	/**
+	 * Executes one complete pre-launch decision & (dry-run/simulated) execution turn.
+	 */
+	public async handleTurn(input: PodaTurnInput): Promise<PodaConversationTurn> {
+		const turnNumber = this.state.turnCount + 1;
+		const taskId = input.taskId ?? `${this.config.conversationId}-turn-${turnNumber}`;
+		const timestamp = this.nowFn();
+
+		// -----------------------------------------------------------------------
+		// STAGE 0: Control-Plane Authority Gate FIRST (Condition 7)
+		// Runs BEFORE invoking ANY classifier or executor.
+		// -----------------------------------------------------------------------
+		const stickyAuthority = {
+			...this.config.authority,
+			floorDataClass: higherDataClass(
+				this.state.stickyDataClass,
+				this.config.authority.floorDataClass,
+			),
+		};
+		const authorityResolution = resolveEffectiveControlPlanePolicy(stickyAuthority, {
+			action: "discover",
+			taskId,
+			query: input.prompt,
+			requestedDataClass: input.requestedDataClass,
+			requestedIntent: input.requestedIntent ?? (input.requiresWrite ? "write" : "read"),
+		});
+
+		const effectiveDataClass = authorityResolution.effectiveDataClass;
+		const effectivePolicy = authorityResolution.effectivePolicy;
+		const effectivePolicyHash = sha256Hex(
+			canonicalizeJson({
+				policyVersion: effectivePolicy.policyVersion,
+				maxMeteredSpendUsd: effectivePolicy.maxMeteredSpendUsd,
+				requireZdrForPrivate: effectivePolicy.requireZdrForPrivate,
+				mandatoryControls: effectivePolicy.mandatoryControls,
+				effectiveDataClass,
+				// Session policy identity reflects control-plane ceiling (not a per-turn read-only query).
+				controlPlaneMaxIntent: stickyAuthority.maxAllowedIntent,
+			}),
+		);
+
+		const telemetry: InferenceTelemetry = {
+			l0DeterministicClassifierCalls: 0,
+			semanticClassifierCalls: 0,
+			executorCalls: 0,
+			verifierCalls: 0,
+			totalModelInferences: 0,
+		};
+
+		// Fail-closed BEFORE calling any classifier or executor if authority gate fails!
+		if (!authorityResolution.allowed) {
+			const turn = this.finalizeAndPersistTurn({
+				turnNumber,
+				timestamp,
+				taskId,
+				input,
+				effectiveDataClass,
+				classification: {
+					invoked: false,
+					adapterId: null,
+					tierExecuted: null,
+					scoreKind: null,
+					status: "blocked",
+					recommendedIds: [],
+					usedModelInference: false,
+					latencyMs: 0,
+					meteredCostUsd: 0,
+					apiEquivalentUsd: 0,
+					warnings: ["Blocked by control-plane gate before classification."],
+				},
+				route: {
+					recommendedRoute: "R3_ABSTAIN",
+					recommendedMechanism: "abstain",
+					selectedCandidateId: null,
+					reusedSessionId: null,
+					switchedFromSessionId: null,
+					cacheSwitchEconomics: null,
+					absenceCatchup: null,
+					rationale: `Blocked before classifier/executor by control-plane gate: ${authorityResolution.violations.map((v) => v.detail).join("; ")}`,
+					violations: authorityResolution.violations,
+					warnings: [],
+				},
+				mediation: {
+					mode: "none",
+					bypassDecision: null,
+					iduDoActionsExecuted: [],
+					rationale: "Abstained at control-plane gate.",
+				},
+				verification: {
+					executed: false,
+					verifierId: null,
+					verifiedPass: null,
+					defectsCount: null,
+					evidenceRefs: [],
+					notes: [],
+				},
+				telemetry,
+				responseSummary: "Abstained: control-plane privacy/permission/budget gate refused request.",
+				executionProvenance: "abstained",
+				experienceMeta: null,
+			});
+			return turn;
+		}
+
+		// Optional out-of-band semantic memory lookup (controller-side ONLY, NEVER injected as executor MCP).
+		if (this.config.semanticMemory && effectiveDataClass !== "D3") {
+			await this.config.semanticMemory.search({
+				projectId: this.config.projectId,
+				query: scrubTextForPersistence(input.prompt, effectiveDataClass, 200).scrubbed,
+				dataClass: effectiveDataClass,
+				limit: 3,
+			});
+		}
+
+		// -----------------------------------------------------------------------
+		// STAGE 1: Optional Classification (Condition 1, 2, 7, 8)
+		// Operates with 0 external classifiers when `zeroOptionalComponents` or no registry.
+		// -----------------------------------------------------------------------
+		let classification: ClassificationStageResult = {
+			invoked: false,
+			adapterId: null,
+			tierExecuted: null,
+			scoreKind: null,
+			status: "skipped",
+			recommendedIds: [],
+			usedModelInference: false,
+			latencyMs: 0,
+			meteredCostUsd: 0,
+			apiEquivalentUsd: 0,
+			warnings: [],
+		};
+
+		if (
+			!input.zeroOptionalComponents &&
+			this.config.classifierRegistry &&
+			input.classificationTier &&
+			this.catalog.capabilities.length > 0
+		) {
+			const cOut = await this.config.classifierRegistry.classify({
+				taskId,
+				dataClass: effectiveDataClass,
+				requiredTier: input.classificationTier,
+				intentText: input.prompt,
+				candidates: this.catalog.capabilities.map((c) => ({
+					id: c.id,
+					summary: c.routingHint ?? c.description,
+					groupId: c.providerId,
+				})),
+				policy: effectivePolicy,
+				accounts: input.accounts,
+				explicitRemoteAuthorizationForD2:
+					this.config.authority.explicitRemoteAuthorizationForD2,
+			});
+			const usedSemantic = cOut.tierExecuted !== "L0_DETERMINISTIC";
+			if (usedSemantic) {
+				telemetry.semanticClassifierCalls += 1;
+				telemetry.totalModelInferences += 1;
+			} else {
+				telemetry.l0DeterministicClassifierCalls += 1;
+			}
+			classification = {
+				invoked: true,
+				adapterId: cOut.adapterId,
+				tierExecuted: cOut.tierExecuted,
+				scoreKind: cOut.scoreKind,
+				status: cOut.status === "unavailable" ? "abstain" : cOut.status,
+				recommendedIds: cOut.selections.map((s) => s.id),
+				usedModelInference: usedSemantic,
+				latencyMs: cOut.latencyMs,
+				meteredCostUsd: cOut.meteredCostUsd,
+				apiEquivalentUsd: cOut.apiEquivalentUsd,
+				warnings: cOut.warnings,
+			};
+		}
+
+		// -----------------------------------------------------------------------
+		// STAGE 2: Real Deterministic Route Selection (routing-advisor.ts)
+		// -----------------------------------------------------------------------
+		const recommendation = evaluateRouting({
+			task: {
+				taskId,
+				description: input.prompt,
+				taskClass: input.taskClass,
+				dataClass: effectiveDataClass,
+				requiresWrite: input.requiresWrite,
+				divisible: input.divisible,
+				canResolveWithDirectTool: input.canResolveWithDirectTool,
+			},
+			candidates: input.candidates,
+			accounts: input.accounts ?? {},
+			policy: effectivePolicy,
+		});
+
+		const selectedCandidate = recommendation.selectedCandidateId
+			? input.candidates.find((c) => c.candidateId === recommendation.selectedCandidateId) ?? null
+			: null;
+
+		// -----------------------------------------------------------------------
+		// STAGE 3: Orthogonal Mediation & Adaptive Bypass (Condition 1 & 2)
+		// -----------------------------------------------------------------------
+		let mediation: MediationStageResult;
+		if (input.zeroOptionalComponents || recommendation.recommendedRoute === "R3_ABSTAIN") {
+			mediation = {
+				mode: "none",
+				bypassDecision: null,
+				iduDoActionsExecuted: [],
+				rationale: input.zeroOptionalComponents
+					? "Zero-optional-components mode active: bypassing idu_do, proxies, and external classifiers."
+					: "Route abstained; no mediation activated.",
+			};
+		} else {
+			const selectedPricing =
+				(selectedCandidate && input.pricingByCandidateId?.[selectedCandidate.candidateId]) ?? null;
+			const bypass = evaluateAdaptiveBypass({
+				directSchemaTokens: input.directSchemaTokens ?? null,
+				mediatedFacadeTokens: input.mediatedFacadeTokens ?? null,
+				mediatedRetrievedTokens: input.mediatedRetrievedTokens ?? null,
+				expectedTurns: input.expectedTurns ?? null,
+				expectedDiscoveryTurns: input.expectedDiscoveryTurns ?? null,
+				expectedCacheHitRate: input.expectedCacheHitRate ?? null,
+				pricing: selectedPricing,
+				classificationCostUsdEq: classification.apiEquivalentUsd,
+				classificationLatencyMs: classification.latencyMs,
+				startupDeltaUsdEq: 0,
+				directReworkRate: selectedCandidate?.quality.reworkRate ?? null,
+				mediatedReworkRate: selectedCandidate?.quality.reworkRate ?? null,
+				reworkUnitCostUsdEq: null,
+				clientDefersToolsNatively: Boolean(input.clientDefersToolsNatively),
+				contextWindowTokens: input.contextWindowTokens ?? null,
+			});
+			mediation = {
+				mode: bypass.recommendedMediation,
+				bypassDecision: bypass,
+				iduDoActionsExecuted: [],
+				rationale: bypass.rationale,
+			};
+		}
+
+		// -----------------------------------------------------------------------
+		// STAGE 4: Execute Selected Route (R0 / R1 / R2 / R3) + Verification
+		// -----------------------------------------------------------------------
+		let verification: VerificationStageResult = {
+			executed: false,
+			verifierId: null,
+			verifiedPass: null,
+			defectsCount: null,
+			evidenceRefs: [],
+			notes: [],
+		};
+
+		// CASE R3: Abstain fail-closed (0 executors launched).
+		if (recommendation.recommendedRoute === "R3_ABSTAIN" || !selectedCandidate) {
+			const allViolations: GateViolation[] = recommendation.alternatives.flatMap(
+				(a) => a.violations,
+			);
+			return this.finalizeAndPersistTurn({
+				turnNumber,
+				timestamp,
+				taskId,
+				input,
+				effectiveDataClass,
+				classification,
+				route: {
+					recommendedRoute: "R3_ABSTAIN",
+					recommendedMechanism: "abstain",
+					selectedCandidateId: null,
+					reusedSessionId: null,
+					switchedFromSessionId: null,
+					cacheSwitchEconomics: null,
+					absenceCatchup: null,
+					rationale: recommendation.rationale,
+					violations: allViolations,
+					warnings: recommendation.warnings,
+				},
+				mediation,
+				verification,
+				telemetry,
+				responseSummary: `Abstained (R3): ${recommendation.rationale}`,
+				executionProvenance: "abstained",
+				experienceMeta: null,
+			});
+		}
+
+		// CASE R0: Direct deterministic tool WITHOUT launching any executor agent!
+		if (recommendation.recommendedRoute === "R0_DIRECT_TOOL") {
+			const directRes = await executeIduDo(
+				{
+					action: "resolve_direct",
+					taskId,
+					query: input.prompt,
+				},
+				{
+					authority: stickyAuthority,
+					catalog: this.catalog,
+					securityCore: this.securityCore,
+					directResolvers: this.config.directResolvers ?? [],
+					verifiedArtifacts: this.config.verifiedArtifacts ?? [],
+				},
+			);
+			if (mediation.mode === "idu_do") {
+				mediation.iduDoActionsExecuted.push("resolve_direct");
+			}
+			const summary = directRes.ok
+				? `Resolved directly without executor agent: ${JSON.stringify(directRes.payload)}`
+				: `R0 direct resolution abstained/failed (${directRes.status}).`;
+
+			return this.finalizeAndPersistTurn({
+				turnNumber,
+				timestamp,
+				taskId,
+				input,
+				effectiveDataClass,
+				classification,
+				route: {
+					recommendedRoute: "R0_DIRECT_TOOL",
+					recommendedMechanism: recommendation.recommendedMechanism,
+					selectedCandidateId: selectedCandidate.candidateId,
+					reusedSessionId: null,
+					switchedFromSessionId: null,
+					cacheSwitchEconomics: null,
+					absenceCatchup: null,
+					rationale: recommendation.rationale,
+					violations: directRes.violations,
+					warnings: recommendation.warnings,
+				},
+				mediation,
+				verification: {
+					executed: true,
+					verifierId: "deterministic:r0-direct",
+					verifiedPass: directRes.ok,
+					defectsCount: directRes.ok ? 0 : 1,
+					evidenceRefs: [`r0:${taskId}`],
+					notes: [],
+				},
+				telemetry,
+				responseSummary: summary,
+				executionProvenance: "deterministic_local",
+				experienceMeta: {
+					candidate: selectedCandidate,
+					meteredCostUsd: 0,
+					apiEquivalentUsd: 0,
+					latencyMs: directRes.telemetry.latencyMs,
+					changedFiles: [],
+					commitRef: null,
+					verifiedPass: directRes.ok,
+					defectsCount: directRes.ok ? 0 : 1,
+				},
+			});
+		}
+
+		// CASE R1 / R2: Resolve full session identity, cache economics, absence catch-up & executor adapter.
+		const targetHarness = selectedCandidate.harness ?? "";
+		const executor = this.config.executors[targetHarness];
+		if (!executor) {
+			return this.finalizeAndPersistTurn({
+				turnNumber,
+				timestamp,
+				taskId,
+				input,
+				effectiveDataClass,
+				classification,
+				route: {
+					recommendedRoute: "R3_ABSTAIN",
+					recommendedMechanism: "abstain",
+					selectedCandidateId: selectedCandidate.candidateId,
+					reusedSessionId: null,
+					switchedFromSessionId: null,
+					cacheSwitchEconomics: null,
+					absenceCatchup: null,
+					rationale: `Abstained: no executor adapter registered for harness "${targetHarness}".`,
+					violations: [
+						{
+							code: "CAPABILITY_R0_NOT_APPLICABLE",
+							detail: `No PodaExecutorAdapter registered for harness "${targetHarness}".`,
+						},
+					],
+					warnings: recommendation.warnings,
+				},
+				mediation,
+				verification,
+				telemetry,
+				responseSummary: `Abstained: missing executor adapter for "${targetHarness}".`,
+				executionProvenance: "abstained",
+				experienceMeta: null,
+			});
+		}
+
+		// Dry-run safety guard (Condition 7 + P00 dry-run guarantee).
+		if (this.config.dryRun && !executor.dryRunSafe) {
+			return this.finalizeAndPersistTurn({
+				turnNumber,
+				timestamp,
+				taskId,
+				input,
+				effectiveDataClass,
+				classification,
+				route: {
+					recommendedRoute: "R3_ABSTAIN",
+					recommendedMechanism: "abstain",
+					selectedCandidateId: selectedCandidate.candidateId,
+					reusedSessionId: null,
+					switchedFromSessionId: null,
+					cacheSwitchEconomics: null,
+					absenceCatchup: null,
+					rationale: `Blocked by dry-run guard: executor "${executor.adapterId}" is not dryRunSafe.`,
+					violations: [
+						{
+							code: "SECURITY_MISSING_MANDATORY_CONTROL",
+							detail: `Executor "${executor.adapterId}" cannot run under dryRun=true.`,
+						},
+					],
+					warnings: recommendation.warnings,
+				},
+				mediation,
+				verification,
+				telemetry,
+				responseSummary: "Blocked by P00 dry-run safety guard.",
+				executionProvenance: "abstained",
+				experienceMeta: null,
+			});
+		}
+
+		const targetIdentity = this.computeCandidateIdentity(selectedCandidate, effectivePolicyHash);
+		const matchingSession = this.findMatchingSession(targetIdentity);
+		const prevActiveSession = this.state.activeSessionId
+			? this.state.sessions[this.state.activeSessionId] ?? null
+			: null;
+
+		let cacheSwitchEconomics = null;
+		let switchedFromSessionId: string | null = null;
+		if (
+			prevActiveSession &&
+			(!matchingSession || matchingSession.sessionId !== prevActiveSession.sessionId)
+		) {
+			switchedFromSessionId = prevActiveSession.sessionId;
+			const targetPricing = input.pricingByCandidateId?.[selectedCandidate.candidateId];
+			if (targetPricing) {
+				cacheSwitchEconomics = computeCacheSwitchEconomics({
+					prefixTokens: prevActiveSession.cache.observedPrefixTokens,
+					currentPricing: targetPricing,
+					targetPricing,
+				});
+			}
+		}
+
+		const resumed = Boolean(matchingSession);
+		const sessionId = matchingSession
+			? matchingSession.sessionId
+			: `poda-sess-${randomUUID().slice(0, 8)}`;
+		const absenceCatchup = matchingSession
+			? buildAbsenceCatchup(matchingSession, turnNumber, this.state.workspaceDeltas)
+			: null;
+
+		const allowedMcps =
+			mediation.mode === "idu_do"
+				? []
+				: selectedCandidate.optionalCapabilities?.mcps ?? [];
+
+		const execRes = await executor.execute({
+			routeClass: recommendation.recommendedRoute,
+			mechanism: resumed ? "existing_session" : recommendation.recommendedMechanism,
+			mediation: mediation.mode,
+			sessionId,
+			resumed,
+			parentSessionId:
+				recommendation.recommendedRoute === "R2_COMPOSITE_DELEGATE"
+					? this.state.activeSessionId
+					: null,
+			identity: targetIdentity,
+			prompt: input.prompt,
+			absenceCatchup,
+			allowedMcps,
+			dryRun: this.config.dryRun,
+		});
+		telemetry.executorCalls += 1;
+		if (execRes.provenance !== "dry_run_plan") {
+			telemetry.totalModelInferences += 1;
+		}
+
+		// Update operational session record (Condition 5 & 6).
+		const existingRec = this.state.sessions[sessionId];
+		this.state.sessions[sessionId] = {
+			sessionId,
+			nativeSessionId: execRes.nativeSessionId ?? existingRec?.nativeSessionId ?? null,
+			parentSessionId:
+				existingRec?.parentSessionId ??
+				(recommendation.recommendedRoute === "R2_COMPOSITE_DELEGATE"
+					? this.state.activeSessionId
+					: null),
+			identity: targetIdentity,
+			cache: {
+				// Resuming NEVER forces warm cache: strictly record observed warmth or unknown!
+				cacheWarmth: execRes.observedCacheWarmth,
+				observedPrefixTokens:
+					execRes.observedPrefixTokens ?? existingRec?.cache.observedPrefixTokens ?? null,
+				lastObservedCacheReadTokens: execRes.observedCacheReadTokens,
+				lastObservedCacheWriteTokens: execRes.observedCacheWriteTokens,
+				lastUpdatedAt: timestamp,
+			},
+			createdAt: existingRec?.createdAt ?? timestamp,
+			lastActiveAt: timestamp,
+			lastActiveTurn: turnNumber,
+			resumedCount: existingRec ? existingRec.resumedCount + 1 : 0,
+			stickyDataClass: higherDataClass(
+				existingRec?.stickyDataClass ?? effectiveDataClass,
+				effectiveDataClass,
+			),
+		};
+		this.state.activeSessionId = sessionId;
+
+		// Record unknown-outcome operation so a restart surfaces it without EVER auto-re-executing (Check 6).
+		if (execRes.outcomeUnknown) {
+			this.state.pendingUnknownOutcomes.push({
+				turnNumber,
+				taskId,
+				routeClass: recommendation.recommendedRoute,
+				capabilityOrHarness: targetHarness,
+				recordedAt: timestamp,
+				retrySafe: false,
+				reason: execRes.summary,
+			});
+		}
+
+		// Record workspace deltas if files changed (so any other resumed session receives catch-up!).
+		if (execRes.changedFiles.length > 0) {
+			this.state.workspaceDeltas.push({
+				eventId: `delta-${turnNumber}-${randomUUID().slice(0, 6)}`,
+				turnNumber,
+				timestamp,
+				actorSessionId: sessionId,
+				actorRoute: recommendation.recommendedRoute,
+				actorHarness: targetHarness,
+				summary: scrubTextForPersistence(execRes.summary, effectiveDataClass, 200).scrubbed,
+				changedFiles: [...execRes.changedFiles],
+				commitRef: execRes.commitRef,
+			});
+		}
+
+		// Independent verification stage (Condition 2).
+		if (this.config.verifier) {
+			verification = await this.config.verifier.verify({
+				taskId,
+				routeClass: recommendation.recommendedRoute,
+				changedFiles: execRes.changedFiles,
+				summary: execRes.summary,
+				dryRun: this.config.dryRun,
+			});
+			telemetry.verifierCalls += 1;
+			if (this.config.verifier.usesModelInference) {
+				telemetry.totalModelInferences += 1;
+			}
+		}
+
+		const routeStage: RouteStageResult = {
+			recommendedRoute: recommendation.recommendedRoute,
+			recommendedMechanism: resumed ? "existing_session" : recommendation.recommendedMechanism,
+			selectedCandidateId: selectedCandidate.candidateId,
+			reusedSessionId: resumed ? sessionId : null,
+			switchedFromSessionId,
+			cacheSwitchEconomics,
+			absenceCatchup,
+			rationale: recommendation.rationale,
+			violations: [],
+			warnings: recommendation.warnings,
+		};
+
+		return this.finalizeAndPersistTurn({
+			turnNumber,
+			timestamp,
+			taskId,
+			input,
+			effectiveDataClass,
+			classification,
+			route: routeStage,
+			mediation,
+			verification,
+			telemetry,
+			responseSummary: execRes.summary,
+			executionProvenance: execRes.provenance,
+			experienceMeta: {
+				candidate: selectedCandidate,
+				meteredCostUsd: execRes.meteredCostUsd,
+				apiEquivalentUsd: execRes.apiEquivalentUsd,
+				latencyMs: execRes.latencyMs,
+				changedFiles: execRes.changedFiles,
+				commitRef: execRes.commitRef,
+				verifiedPass: verification.executed ? verification.verifiedPass : execRes.ok,
+				defectsCount: verification.executed ? verification.defectsCount : null,
+			},
+		});
+	}
+
+	private finalizeAndPersistTurn(params: {
+		turnNumber: number;
+		timestamp: string;
+		taskId: string;
+		input: PodaTurnInput;
+		effectiveDataClass: DataClass;
+		classification: ClassificationStageResult;
+		route: RouteStageResult;
+		mediation: MediationStageResult;
+		verification: VerificationStageResult;
+		telemetry: InferenceTelemetry;
+		responseSummary: string;
+		executionProvenance: PodaConversationTurn["executionProvenance"];
+		experienceMeta: {
+			candidate: RouteCandidate;
+			meteredCostUsd: number | null;
+			apiEquivalentUsd: number | null;
+			latencyMs: number;
+			changedFiles: string[];
+			commitRef: string | null;
+			verifiedPass: boolean | null;
+			defectsCount: number | null;
+		} | null;
+	}): PodaConversationTurn {
+		// 1. Operational memory update (sticky data class never downgrades).
+		this.state.turnCount = params.turnNumber;
+		this.state.updatedAt = params.timestamp;
+		this.state.stickyDataClass = higherDataClass(
+			this.state.stickyDataClass,
+			params.effectiveDataClass,
+		);
+		saveOperationalState(this.config.stateRootDir, this.state);
+
+		// 2. Conversational memory turn (checksummed + policy-scrubbed).
+		const turn: PodaConversationTurn = {
+			schemaVersion: 1,
+			conversationId: this.config.conversationId,
+			turnNumber: params.turnNumber,
+			timestamp: params.timestamp,
+			dataClass: params.effectiveDataClass,
+			redactedPrompt: scrubTextForPersistence(params.input.prompt, params.effectiveDataClass)
+				.scrubbed,
+			responseSummary: scrubTextForPersistence(
+				params.responseSummary,
+				params.effectiveDataClass,
+			).scrubbed,
+			classification: params.classification,
+			route: params.route,
+			mediation: params.mediation,
+			verification: params.verification,
+			inferenceTelemetry: params.telemetry,
+			dryRun: this.config.dryRun,
+			executionProvenance: params.executionProvenance,
+		};
+		appendConversationTurn(this.config.stateRootDir, turn);
+
+		// 3. Experimental memory episode (immutable append-only ExperienceRecord).
+		const cand = params.experienceMeta?.candidate ?? null;
+		const enabledClassifiers =
+			this.config.classifierRegistry && !params.input.zeroOptionalComponents
+				? this.config.classifierRegistry
+						.listDescriptors()
+						.filter((d) => d.optional)
+						.map((d) => d.adapterId)
+				: [];
+		const usedClassifiers =
+			params.classification.invoked &&
+			params.classification.adapterId &&
+			enabledClassifiers.includes(params.classification.adapterId)
+				? [params.classification.adapterId]
+				: [];
+
+		// Check 4: EVERY experience recorded under dryRun or simulated/dry-run provenance
+		// is unambiguously tagged `synthetic_fixture` so it NEVER feeds real performance estimates!
+		const isSimulatedOrDryRun =
+			this.config.dryRun ||
+			params.executionProvenance === "simulated_adapter" ||
+			params.executionProvenance === "dry_run_plan";
+
+		const expRecord = createExperienceRecord({
+			recordedAt: params.timestamp,
+			sourceKind: isSimulatedOrDryRun ? "synthetic_fixture" : "observed_production",
+			task: {
+				taskId: params.taskId,
+				taskClass: params.input.taskClass,
+				dataClass: params.effectiveDataClass,
+				divisible: params.input.divisible,
+				requiresWrite: params.input.requiresWrite,
+			},
+			configuration: {
+				routeClass: params.route.recommendedRoute,
+				mechanism: params.route.recommendedMechanism,
+				harness: cand?.harness ?? null,
+				cliVersion:
+					cand?.harness && this.config.executors[cand.harness]
+						? this.config.executors[cand.harness].cliVersion
+						: null,
+				model: cand?.model ?? null,
+				billingKind: cand?.billingKind ?? "none",
+				effectiveProvider: cand?.privacy.effectiveProvider ?? null,
+				effectiveEndpoint: cand?.privacy.effectiveEndpoint ?? null,
+				effectiveAccount: cand?.privacy.effectiveAccount ?? null,
+				capsuleIsolation: cand?.capsuleIsolation ?? "not_applicable",
+				configHash: this.state.activeSessionId
+					? this.state.sessions[this.state.activeSessionId]?.identity.fingerprintSha256 ?? null
+					: null,
+				policyVersion: this.config.authority.policy.policyVersion,
+			},
+			capabilities: {
+				enabledMcps: cand?.optionalCapabilities?.mcps ?? [],
+				usedMcps: [],
+				enabledSkills: cand?.optionalCapabilities?.skills ?? [],
+				usedSkills: [],
+				enabledInstructions: cand?.optionalCapabilities?.instructions ?? [],
+				usedInstructions: [],
+				optionalAuditorsEnabled: cand?.optionalCapabilities?.optionalAuditors ?? [],
+				optionalAuditorsUsed: [],
+				enabledMediators: params.mediation.mode === "idu_do" ? ["idu_do"] : [],
+				usedMediators:
+					params.mediation.iduDoActionsExecuted.length > 0 ? ["idu_do"] : [],
+				enabledClassifiers,
+				usedClassifiers,
+				enabledProxies: [],
+				usedProxies: [],
+				mandatoryControls: this.config.authority.policy.mandatoryControls,
+			},
+			consumption: {
+				meteredCostUsd: params.experienceMeta?.meteredCostUsd ?? null,
+				apiEquivalentUsd: params.experienceMeta?.apiEquivalentUsd ?? null,
+				quotaDeltaByAccount: {},
+				latencyMs: params.experienceMeta?.latencyMs ?? params.classification.latencyMs,
+				overhead: {
+					startupMs: null,
+					startupUsdEq: null,
+					sessionSwitchUsdEq: null,
+					cacheLossUsdEq: params.route.cacheSwitchEconomics?.cacheLossUsdEq ?? null,
+					toolSurfaceUsdEq: null,
+					classificationUsdEq: params.classification.apiEquivalentUsd,
+					auditAndReviewUsdEq: null,
+					expectedReworkUsdEq: null,
+					coordinationIncludedInParentTelemetry: true,
+				},
+			},
+			outcome: {
+				verifiedPass: params.experienceMeta?.verifiedPass ?? null,
+				visiblePass: params.experienceMeta?.verifiedPass ?? null,
+				hiddenPass: null,
+				defectsCount: params.experienceMeta?.defectsCount ?? null,
+				reworkAttempts: 0,
+				delegationsCompleted:
+					params.route.recommendedRoute === "R2_COMPOSITE_DELEGATE" ? 1 : 0,
+				blockedAttempts: params.route.recommendedRoute === "R3_ABSTAIN" ? 1 : 0,
+				failureClass:
+					params.route.recommendedRoute === "R3_ABSTAIN" ? "abstained" : null,
+			},
+			evidence: {
+				runId: params.taskId,
+				commitRef: params.experienceMeta?.commitRef ?? null,
+				diffLinesAdded: null,
+				diffLinesRemoved: null,
+				evidenceRefs: params.verification.evidenceRefs,
+				limitations: this.config.dryRun
+					? ["PODA P00 dry-run/simulated execution ($0.00, 0 real model calls)."]
+					: [],
+			},
+		});
+		appendExperienceRecord(expRecord, getExperimentalStorePath(this.config.stateRootDir));
+
+		return turn;
+	}
+}

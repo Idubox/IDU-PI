@@ -1,0 +1,415 @@
+/**
+ * PODA P00 — Shared contracts for the external pre-launch meta-harness controller.
+ *
+ * Architectural invariants:
+ * - Core is 100% independent of Pi, TUI, browser/web, and any single model/provider.
+ * - Strictly separates classification, execution route, capability mediation, and verification.
+ * - Separates conversational, experimental, and operational memory planes.
+ * - Preserves `unknown !== 0` (`null` is never coerced to `0`).
+ */
+import type {
+	CapabilityCatalogSnapshot,
+	CapabilityDescriptor,
+	OperationIntent,
+} from "../capability-catalog.js";
+import type { ClassificationTier, ClassifierRegistry } from "../classifier-registry.js";
+import type {
+	ControlPlaneAuthority,
+	DirectResolverSpec,
+	IduDoAction,
+	IduDoResult,
+	MediationMode,
+	ScoreKind,
+	VerifiedArtifactEntry,
+} from "../idu-do.js";
+import type { McpSecurityCore } from "../mcp-security-core.js";
+import type {
+	AccountQuotaState,
+	AdaptiveBypassDecision,
+	AdvisorPolicy,
+	BillingKind,
+	CacheSwitchEconomicsResult,
+	DataClass,
+	ExecutionMechanism,
+	GateViolation,
+	ProviderCachePricing,
+	RouteCandidate,
+	RouteClass,
+	SubtractiveProposal,
+	TaskClass,
+} from "../routing-advisor.js";
+import type { CapsuleIsolationLevel, CapsuleMode } from "../types.js";
+
+// ---------------------------------------------------------------------------
+// 1. Session Identity, Cache State & Absence Catch-Up (Conditions 5 & 6)
+// ---------------------------------------------------------------------------
+
+/**
+ * Complete session identity: a session is ONLY resumable when every field
+ * matches (`fingerprintSha256` identical). Never conflates sessions across
+ * workspace, account, model, harness, CLI version, tool config, or policy.
+ */
+export interface PodaSessionIdentity {
+	projectId: string;
+	workspacePath: string;
+	accountKey: string | null;
+	model: string | null;
+	harness: string;
+	cliVersion: string;
+	toolConfigHash: string;
+	effectivePolicyHash: string;
+	capsuleIsolation: CapsuleIsolationLevel | "not_applicable";
+	fingerprintSha256: string;
+}
+
+/**
+ * Resuming a session NEVER guarantees a warm prompt cache.
+ * Observed warmth and unknown state are tracked separately.
+ */
+export type CacheWarmthState = "observed_warm" | "observed_cold" | "unknown";
+
+export interface SessionCacheState {
+	cacheWarmth: CacheWarmthState;
+	observedPrefixTokens: number | null;
+	lastObservedCacheReadTokens: number | null;
+	lastObservedCacheWriteTokens: number | null;
+	lastUpdatedAt: string | null;
+}
+
+export interface WorkspaceDeltaEvent {
+	eventId: string;
+	turnNumber: number;
+	timestamp: string;
+	actorSessionId: string | null;
+	actorRoute: RouteClass;
+	actorHarness: string | null;
+	summary: string;
+	changedFiles: string[];
+	commitRef: string | null;
+}
+
+export interface AbsenceCatchupBrief {
+	sessionId: string;
+	lastActiveTurn: number;
+	currentTurn: number;
+	missedEvents: WorkspaceDeltaEvent[];
+	summaryText: string;
+}
+
+export interface PodaSessionRecord {
+	sessionId: string;
+	nativeSessionId: string | null;
+	parentSessionId: string | null;
+	identity: PodaSessionIdentity;
+	cache: SessionCacheState;
+	createdAt: string;
+	lastActiveAt: string;
+	lastActiveTurn: number;
+	resumedCount: number;
+	stickyDataClass: DataClass;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Separated Four-Stage Decisions & Inference Telemetry (Conditions 2 & 8)
+// ---------------------------------------------------------------------------
+
+export interface ClassificationStageResult {
+	invoked: boolean;
+	adapterId: string | null;
+	tierExecuted: ClassificationTier | null;
+	scoreKind: ScoreKind | null;
+	status: "selected" | "ambiguous" | "abstain" | "skipped" | "blocked";
+	recommendedIds: string[];
+	usedModelInference: boolean;
+	latencyMs: number;
+	meteredCostUsd: number | null;
+	apiEquivalentUsd: number | null;
+	warnings: string[];
+}
+
+export interface RouteStageResult {
+	recommendedRoute: RouteClass;
+	recommendedMechanism: ExecutionMechanism;
+	selectedCandidateId: string | null;
+	reusedSessionId: string | null;
+	switchedFromSessionId: string | null;
+	cacheSwitchEconomics: CacheSwitchEconomicsResult | null;
+	absenceCatchup: AbsenceCatchupBrief | null;
+	rationale: string;
+	violations: GateViolation[];
+	warnings: string[];
+}
+
+export interface MediationStageResult {
+	mode: MediationMode;
+	bypassDecision: AdaptiveBypassDecision | null;
+	iduDoActionsExecuted: IduDoAction[];
+	rationale: string;
+}
+
+export interface VerificationStageResult {
+	executed: boolean;
+	verifierId: string | null;
+	verifiedPass: boolean | null;
+	defectsCount: number | null;
+	evidenceRefs: string[];
+	notes: string[];
+}
+
+/**
+ * Strictly separates classifier calls, executor calls, and verifier calls.
+ * Zero executor launches NEVER implies zero model inferences if an L1/L2
+ * classifier or verifier used a model.
+ */
+export interface InferenceTelemetry {
+	l0DeterministicClassifierCalls: number;
+	semanticClassifierCalls: number;
+	executorCalls: number;
+	verifierCalls: number;
+	/** Total calls that invoked an LLM/learned model (semantic classifiers + executors + model verifiers). */
+	totalModelInferences: number;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Three Distinct Memory Planes + Optional Semantic Memory (Condition 3)
+// ---------------------------------------------------------------------------
+
+/** Conversational memory turn (stored checksummed & scrubbed in conversations/<id>.jsonl). */
+export interface PodaConversationTurn {
+	schemaVersion: 1;
+	conversationId: string;
+	turnNumber: number;
+	timestamp: string;
+	dataClass: DataClass;
+	/** Redacted/policy-scrubbed prompt summary (D3 content NEVER stored verbatim). */
+	redactedPrompt: string;
+	/** Redacted/policy-scrubbed outcome summary. */
+	responseSummary: string;
+	classification: ClassificationStageResult;
+	route: RouteStageResult;
+	mediation: MediationStageResult;
+	verification: VerificationStageResult;
+	inferenceTelemetry: InferenceTelemetry;
+	dryRun: boolean;
+	/** Explicit provenance separating real deterministic decisions from simulated executor output. */
+	executionProvenance: "deterministic_local" | "simulated_adapter" | "dry_run_plan" | "abstained";
+}
+
+export interface PendingUnknownOutcome {
+	turnNumber: number;
+	taskId: string;
+	routeClass: RouteClass;
+	capabilityOrHarness: string;
+	recordedAt: string;
+	/** Guaranteed false: restarts MUST NEVER auto-re-execute unknown-outcome operations. */
+	retrySafe: false;
+	reason: string;
+}
+
+/** Operational memory state persisted atomically per conversation. */
+export interface PodaOperationalState {
+	schemaVersion: 1;
+	conversationId: string;
+	projectId: string;
+	workspacePath: string;
+	createdAt: string;
+	updatedAt: string;
+	turnCount: number;
+	stickyDataClass: DataClass;
+	activeSessionId: string | null;
+	sessions: Record<string, PodaSessionRecord>;
+	workspaceDeltas: WorkspaceDeltaEvent[];
+	/** Operations that terminated with unknown outcome; never auto-re-executed on restart. */
+	pendingUnknownOutcomes: PendingUnknownOutcome[];
+}
+
+/**
+ * Optional out-of-band semantic memory provider (e.g. Engram on the controller side).
+ * NEVER injected into stock executor MCP schemas unless explicitly authorized.
+ */
+export interface OptionalSemanticMemoryProvider {
+	readonly providerId: string;
+	readonly injectedIntoExecutors: false;
+	search(params: {
+		projectId: string;
+		query: string;
+		dataClass: DataClass;
+		limit: number;
+	}): Promise<Array<{ id: string; summary: string; dataClass: DataClass }>>;
+	recordNote?(params: {
+		projectId: string;
+		conversationId: string;
+		summary: string;
+		dataClass: DataClass;
+	}): Promise<void>;
+}
+
+// ---------------------------------------------------------------------------
+// 4. Pluggable Executors, Verifiers, Broker & Cockpits (Conditions 2, 7, 9, 11)
+// ---------------------------------------------------------------------------
+
+export interface PodaExecutorPlan {
+	routeClass: Exclude<RouteClass, "R0_DIRECT_TOOL" | "R3_ABSTAIN">;
+	mechanism: ExecutionMechanism;
+	mediation: MediationMode;
+	sessionId: string;
+	resumed: boolean;
+	parentSessionId: string | null;
+	identity: PodaSessionIdentity;
+	prompt: string;
+	absenceCatchup: AbsenceCatchupBrief | null;
+	allowedMcps: string[];
+	dryRun: boolean;
+}
+
+export interface PodaExecutorResponse {
+	ok: boolean;
+	/** Explicitly marks whether output came from a dry-run plan or simulated adapter. */
+	provenance: "dry_run_plan" | "simulated_adapter";
+	/** True when post-dispatch failure left external side-effect state unknown (forbids auto-retry/re-exec). */
+	outcomeUnknown?: boolean;
+	nativeSessionId: string | null;
+	summary: string;
+	changedFiles: string[];
+	commitRef: string | null;
+	observedCacheWarmth: CacheWarmthState;
+	observedPrefixTokens: number | null;
+	observedCacheReadTokens: number | null;
+	observedCacheWriteTokens: number | null;
+	meteredCostUsd: number | null;
+	apiEquivalentUsd: number | null;
+	latencyMs: number;
+	/** Planned CLI command/capsule info when running in dry-run mode (0 processes spawned). */
+	dryRunArtifact?: {
+		capsuleMode: CapsuleMode;
+		capsuleIsolation: CapsuleIsolationLevel;
+		plannedArgs: string[];
+		globalConfigTouched: false;
+	};
+}
+
+export interface PodaExecutorAdapter {
+	readonly adapterId: string;
+	readonly harness: string;
+	readonly cliVersion: string;
+	readonly dryRunSafe: boolean;
+	/** Adapters can NEVER claim administrative security approval authority (Condition 7). */
+	readonly canApproveSecurity: false;
+	execute(plan: PodaExecutorPlan): Promise<PodaExecutorResponse>;
+}
+
+export interface PodaVerifierAdapter {
+	readonly verifierId: string;
+	readonly usesModelInference: boolean;
+	verify(params: {
+		taskId: string;
+		routeClass: RouteClass;
+		changedFiles: string[];
+		summary: string;
+		dryRun: boolean;
+	}): Promise<VerificationStageResult>;
+}
+
+/**
+ * Condition 9: Minimal contract for a future external broker allowing delegated
+ * workers (`IDU_WORKER=true`) to request authorized capabilities WITHOUT acquiring
+ * recursive delegation (`prepare_specialist`) or administrative approval rights.
+ * Simulation-only in PODA P00.
+ */
+export interface WorkerBrokerCapabilityRequest {
+	workerRunId: string;
+	taskId: string;
+	action: Exclude<IduDoAction, "prepare_specialist"> | "prepare_specialist";
+	query?: string;
+	capabilityId?: string;
+	capabilityIds?: string[];
+	arguments?: Record<string, unknown>;
+	requestedDataClass?: DataClass;
+	requestedIntent?: OperationIntent;
+}
+
+export interface WorkerCapabilityBroker {
+	readonly brokerId: string;
+	readonly simulatedOnly: boolean;
+	requestCapability(req: WorkerBrokerCapabilityRequest): Promise<IduDoResult>;
+}
+
+/**
+ * Decoupled cockpit contract so P00 runs in minimal REPL/CLI today while
+ * preserving clean hooks for Pi, existing ANSI TUI (`src/tui.ts`), and
+ * secure ephemeral loopback Web UI (`src/ecosystem/disk/map.ts`).
+ */
+export interface PodaCockpitAdapter {
+	readonly cockpitId: string;
+	readonly kind: "cli_repl" | "ansi_tui" | "web_loopback" | "pi_extension";
+	renderTurnResult(turn: PodaConversationTurn): string;
+	renderAblationReport(report: SubtractiveAnalysisReport): string;
+}
+
+export interface SubtractiveAnalysisReport {
+	conversationId: string;
+	experienceCount: number;
+	realObservationCount: number;
+	syntheticFixtureCount: number;
+	/** Confirms simulated/dry-run episodes never feed real performance estimates. */
+	realPerformanceEstimatesUntouched: true;
+	proposals: SubtractiveProposal[];
+	/** Condition 12: analysis and proposal only; NEVER auto-edits or claims effective learning. */
+	autoEditForbidden: true;
+	learningStatus: "observational_proposal_only";
+	epistemicNote: string;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Controller Turn Input & Configuration
+// ---------------------------------------------------------------------------
+
+export interface PodaTurnInput {
+	taskId?: string;
+	prompt: string;
+	taskClass: TaskClass;
+	requiresWrite: boolean;
+	divisible: boolean;
+	canResolveWithDirectTool: boolean;
+	/** Optional caller hint ONLY; control plane owns effective authority (Condition 7). */
+	requestedDataClass?: DataClass;
+	requestedIntent?: OperationIntent;
+	/** Explicit candidate set supplied by caller/configuration (evaluated by real routing-advisor.ts). */
+	candidates: RouteCandidate[];
+	/** Optional pricing table by candidateId for cache-switch economics & adaptive bypass. */
+	pricingByCandidateId?: Record<string, ProviderCachePricing>;
+	/** Optional schema footprint for adaptive bypass evaluation (`null` = unknown, NEVER 0). */
+	directSchemaTokens?: number | null;
+	mediatedFacadeTokens?: number | null;
+	mediatedRetrievedTokens?: number | null;
+	expectedTurns?: number | null;
+	expectedDiscoveryTurns?: number | null;
+	expectedCacheHitRate?: number | null;
+	clientDefersToolsNatively?: boolean;
+	contextWindowTokens?: number | null;
+	/** Optional classification need (if omitted, L0 deterministic or skipped). */
+	classificationTier?: ClassificationTier | null;
+	/** Force bypassing all optional classifiers, proxies, and idu_do. */
+	zeroOptionalComponents?: boolean;
+	/** Simulated or real account quota snapshots. */
+	accounts?: Record<string, AccountQuotaState>;
+}
+
+export interface PodaControllerConfig {
+	conversationId: string;
+	projectId: string;
+	workspacePath: string;
+	stateRootDir: string;
+	/** Dry-run MUST stay `true` in P00 to guarantee $0.00 and zero real model calls. */
+	dryRun: boolean;
+	authority: ControlPlaneAuthority;
+	catalog?: CapabilityCatalogSnapshot;
+	securityCore?: McpSecurityCore;
+	classifierRegistry?: ClassifierRegistry | null;
+	directResolvers?: DirectResolverSpec[];
+	verifiedArtifacts?: VerifiedArtifactEntry[];
+	executors: Record<string, PodaExecutorAdapter>;
+	verifier?: PodaVerifierAdapter | null;
+	semanticMemory?: OptionalSemanticMemoryProvider | null;
+	nowFn?: () => string;
+}

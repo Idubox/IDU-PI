@@ -1062,6 +1062,13 @@ async function main(): Promise<void> {
 			break;
 		}
 
+		case "poda": {
+			const { runPodaCli } = await import("./poda/cli-cockpit.js");
+			const code = await runPodaCli(args.slice(1));
+			if (code !== 0) process.exitCode = code;
+			break;
+		}
+
 		case "lab": {
 			const lab = await import("./lab.js");
 			const action = args[1] ?? "status";
