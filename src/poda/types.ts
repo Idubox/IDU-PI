@@ -32,11 +32,13 @@ import type {
 	DataClass,
 	ExecutionMechanism,
 	GateViolation,
+	ProcessTerminationStatus,
 	ProviderCachePricing,
 	RouteCandidate,
 	RouteClass,
 	SubtractiveProposal,
 	TaskClass,
+	TokenTelemetryBreakdown,
 } from "../routing-advisor.js";
 import type { CapsuleIsolationLevel, CapsuleMode } from "../types.js";
 
@@ -79,6 +81,9 @@ export interface SessionCacheState {
 	observedCacheReuseRatio: number | null;
 	cacheReuseDenominatorKind: CacheReuseDenominatorKind;
 	observedPrefixTokens: number | null;
+	lastObservedInputTokens?: number | null;
+	lastObservedOutputTokens?: number | null;
+	lastObservedReasoningTokens?: number | null;
 	lastObservedCacheReadTokens: number | null;
 	lastObservedCacheWriteTokens: number | null;
 	lastUpdatedAt: string | null;
@@ -192,8 +197,13 @@ export interface InferenceTelemetry {
 	/** Exact observed model inferences when proven, or `null` when provider only emits aggregated step events. */
 	observedModelInferences: number | null;
 	inferenceCountSemantics: InferenceCountSemantics;
-	/** Legacy/summary counter for simulated/deterministic runs (`0` when dry-run/R0 with no semantic classifier). */
-	totalModelInferences: number;
+	/**
+	 * Total exact model inferences across classifier + executor + verifier, or `null` whenever
+	 * any component has `observedModelInferences === null` (NEVER substituted with `streamStepEventsObserved`).
+	 */
+	totalModelInferences: number | null;
+	/** Fine-grained token usage telemetry (`null` fields = unknown, never coerced to 0). */
+	tokenUsage?: TokenTelemetryBreakdown | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -206,6 +216,8 @@ export interface PodaConversationTurn {
 	conversationId: string;
 	turnNumber: number;
 	timestamp: string;
+	/** Unique immutable ExperienceRecord ID emitted for this turn (used to link append-only post-verifications). */
+	experienceId?: string;
 	dataClass: DataClass;
 	/** Redacted/policy-scrubbed prompt summary (D3 content NEVER stored verbatim). */
 	redactedPrompt: string;
@@ -315,6 +327,10 @@ export interface PodaExecutorResponse {
 	observedInputTokens?: number | null;
 	observedOutputTokens?: number | null;
 	observedReasoningTokens?: number | null;
+	observedGrossTokens?: number | null;
+	observedNewTokens?: number | null;
+	processTermination?: ProcessTerminationStatus;
+	interruptionCause?: string | null;
 	/** Number of actual OS agent processes spawned (0 for dry-run/simulated, 1 for real spawn). */
 	agentProcessesStarted?: number;
 	/** Raw provider stream step events (`step_finish` / `turn.completed`). */
@@ -446,6 +462,10 @@ export interface PodaControllerConfig {
 	projectId: string;
 	workspacePath: string;
 	stateRootDir: string;
+	/** Optional experimental RunId persisted on every ExperienceRecord and post-verification record. */
+	experimentRunId?: string | null;
+	/** Optional git commit SHA of the controller/harness build running this experiment. */
+	controllerCommitRef?: string | null;
 	/** Dry-run MUST stay `true` in P00 to guarantee $0.00 and zero real model calls. */
 	dryRun: boolean;
 	authority: ControlPlaneAuthority;

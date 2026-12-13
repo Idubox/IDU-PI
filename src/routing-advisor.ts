@@ -148,6 +148,20 @@ export interface OverheadComponents {
 	coordinationIncludedInParentTelemetry: boolean;
 }
 
+export interface TokenTelemetryBreakdown {
+	inputTokens: number | null;
+	outputTokens: number | null;
+	reasoningTokens: number | null;
+	cacheReadTokens: number | null;
+	cacheWriteTokens: number | null;
+	/** Gross tokens across prompt + cache + output without double-counting, or `null` if unknown. */
+	grossTokens: number | null;
+	/** New/uncached consumption (`uncachedInput + cacheWrite + output`), or `null` if unknown. */
+	newTokens: number | null;
+	cacheReuseRatio: number | null;
+	semantics: "opencode_additive" | "codex_inclusive" | "unknown";
+}
+
 export interface EconomicBreakdown {
 	/** Real billed monetary spend (USD). `null` for unknown or subscription-only runs with no metered invoice. */
 	meteredCostUsd: number | null;
@@ -157,6 +171,8 @@ export interface EconomicBreakdown {
 	quotaDeltaByAccount: Record<string, QuotaDelta>;
 	/** End-to-end wall-clock latency in milliseconds, or `null` when unknown. */
 	latencyMs: number | null;
+	/** Optional fine-grained token telemetry (`null` fields mean unknown, NEVER coerced to 0). */
+	tokens?: TokenTelemetryBreakdown | null;
 	overhead: OverheadComponents;
 }
 
@@ -857,7 +873,22 @@ export interface CapabilityUsageTrace {
 	mandatoryControls: string[];
 }
 
+export type ProcessTerminationStatus =
+	| "completed"
+	| "reactive_limit_abort"
+	| "preventive_gate_blocked"
+	| "nonzero_exit"
+	| "abstained"
+	| "not_applicable";
+
+export type FunctionalQualityStatus =
+	| "verified_pass"
+	| "verified_fail"
+	| "unverified"
+	| "not_applicable";
+
 export interface ExperienceOutcome {
+	/** Strictly `null` when no verification executed; NEVER conflated with controller budget aborts. */
 	verifiedPass: boolean | null;
 	visiblePass: boolean | null;
 	hiddenPass: boolean | null;
@@ -866,6 +897,42 @@ export interface ExperienceOutcome {
 	delegationsCompleted: number;
 	blockedAttempts: number;
 	failureClass: string | null;
+	/** Whether an independent or deterministic verifier actually ran for this episode. */
+	verificationExecuted?: boolean;
+	/** Decoupled process/execution termination state (separate from model functional quality). */
+	processTermination?: ProcessTerminationStatus;
+	/** Whether the turn's end-to-end mission completed (`false` on policy/budget abort, `null` if unverified). */
+	missionCompleted?: boolean | null;
+	/** Explicit cause when interrupted (e.g. `controller_reactive_limit:total_tokens`), never misattributed to model defect. */
+	interruptionCause?: string | null;
+	/** Decoupled functional quality classification independent of controller policy interrupts. */
+	functionalQualityStatus?: FunctionalQualityStatus;
+}
+
+/**
+ * Append-only post-verification evidence linked to an existing immutable ExperienceRecord.
+ * Never overwrites or mutates the original ExperienceRecord.
+ */
+export interface ExperiencePostVerificationRecord {
+	verificationRecordId: string;
+	schemaVersion: 1;
+	recordedAt: string;
+	linkedExperienceId: string;
+	taskId: string;
+	experimentRunId: string | null;
+	commitRef: string | null;
+	verifierId: string;
+	requireRegressionTest: boolean;
+	passed: boolean;
+	visiblePass: boolean;
+	hiddenPass: boolean;
+	regressionTestAdded: boolean;
+	verifierTampered: boolean;
+	verifierSha256Before: string;
+	verifierSha256After: string;
+	changedFiles: string[];
+	unexpectedFiles: string[];
+	notes: string[];
 }
 
 /**
@@ -904,7 +971,9 @@ export interface ExperienceRecord {
 	outcome: ExperienceOutcome;
 	evidence: {
 		runId: string;
+		experimentRunId?: string | null;
 		commitRef: string | null;
+		verifierRef?: string | null;
 		diffLinesAdded: number | null;
 		diffLinesRemoved: number | null;
 		evidenceRefs: string[];
@@ -941,6 +1010,50 @@ export function appendExperienceRecord(
 	mkdirSync(dirname(storePath), { recursive: true });
 	appendFileSync(storePath, `${JSON.stringify(record)}\n`, "utf8");
 	return record;
+}
+
+export function createExperiencePostVerificationRecord(
+	input: Omit<ExperiencePostVerificationRecord, "verificationRecordId" | "schemaVersion" | "recordedAt"> & {
+		verificationRecordId?: string;
+		recordedAt?: string;
+	},
+): ExperiencePostVerificationRecord {
+	return {
+		...input,
+		verificationRecordId: input.verificationRecordId ?? `ver-${randomUUID()}`,
+		schemaVersion: 1,
+		recordedAt: input.recordedAt ?? new Date().toISOString(),
+	};
+}
+
+export function appendExperienceVerificationRecord(
+	record: ExperiencePostVerificationRecord,
+	storePath: string,
+): ExperiencePostVerificationRecord {
+	mkdirSync(dirname(storePath), { recursive: true });
+	appendFileSync(storePath, `${JSON.stringify(record)}\n`, "utf8");
+	return record;
+}
+
+export function readExperienceVerificationRecords(
+	storePath: string,
+): ExperiencePostVerificationRecord[] {
+	if (!existsSync(storePath)) return [];
+	const lines = readFileSync(storePath, "utf8")
+		.split(/\r?\n/)
+		.map((l) => l.trim())
+		.filter(Boolean);
+	const out: ExperiencePostVerificationRecord[] = [];
+	for (const line of lines) {
+		try {
+			const parsed = JSON.parse(line) as ExperiencePostVerificationRecord;
+			if (parsed?.schemaVersion !== 1 || typeof parsed.verificationRecordId !== "string") continue;
+			out.push(parsed);
+		} catch {
+			// Skip malformed lines without corrupting valid append-only history
+		}
+	}
+	return out;
 }
 
 export function readExperienceRecords(

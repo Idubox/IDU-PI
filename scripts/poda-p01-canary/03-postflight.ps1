@@ -230,13 +230,18 @@ try {
         }
     }
 
-    # 4. Read experimental telemetry & budget ledger
+    # 4. Read experimental telemetry, post-verifications & budget ledger
     $budgetLedgerPath = Join-Path $resolvedRunDir "poda-state\operational\p01-live-canary.live-budget.json"
     $realExpPath = Join-Path $resolvedRunDir "poda-state\experimental\p01-canary-real.jsonl"
+    $postVerifPath = Join-Path $resolvedRunDir "poda-state\experimental\p01-canary-verifications.jsonl"
     $budgetLedger = Read-JsonIfExists $budgetLedgerPath
     $realExpCount = 0
     if (Test-Path $realExpPath -PathType Leaf) {
         $realExpCount = @(Get-Content -LiteralPath $realExpPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count
+    }
+    $postVerifCount = 0
+    if (Test-Path $postVerifPath -PathType Leaf) {
+        $postVerifCount = @(Get-Content -LiteralPath $postVerifPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count
     }
 
     $postflightReport = [PSCustomObject]@{
@@ -258,8 +263,10 @@ try {
         }
         orphanP01Capsules                = @($orphanCapsules)
         realExperienceRecordsCount       = $realExpCount
+        postVerificationRecordsCount     = $postVerifCount
         budgetLedgerPath                 = $budgetLedgerPath
         realExperiencesPath              = $realExpPath
+        postVerificationsPath            = $postVerifPath
         hygienePassed                    = (
             $globalConfigUnchanged -and
             $newOrphanOpencode.Count -eq 0 -and
@@ -294,6 +301,7 @@ try {
     Write-Output "NEW_ORPHAN_CANARY_NODE=$($newOrphanCanaryNode.Count)"
     Write-Output "ORPHAN_P01_CAPSULES=$($orphanCapsules.Count)"
     Write-Output "REAL_EXPERIENCE_RECORDS=$realExpCount"
+    Write-Output "POST_VERIFICATION_RECORDS=$postVerifCount"
     Write-Output "SUMMARY_PATH=$summaryPath"
 
     if ($CleanupCanaryWorkspace) {

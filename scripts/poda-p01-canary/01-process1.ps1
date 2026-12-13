@@ -41,7 +41,10 @@ if (-not $att.preflightPassed -or -not $att.operatorConfirmed -or -not $att.cliV
 }
 
 New-Item -ItemType Directory -Force -Path $logsDir, $artifactsDir | Out-Null
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $logPath = Join-Path $logsDir "01-process1.log"
+$nodeLogPath = Join-Path $logsDir "01-process1-node.log"
+[System.IO.File]::WriteAllText($nodeLogPath, "", $utf8NoBom)
 $transcriptStarted = $false
 try {
     Start-Transcript -Path $logPath -Force | Out-Null
@@ -108,6 +111,10 @@ const stateRootDir = join(runDir, "poda-state");
 const convId = "p01-live-canary";
 const budgetLedgerPath = getDefaultBudgetLedgerPath(stateRootDir, convId);
 const model = attestation.expectedModel;
+const controllerCommitRef = execFileSync("git", ["rev-parse", "HEAD"], {
+  cwd: attestation.worktreePath,
+  encoding: "utf8",
+}).trim();
 
 writeFileSync(join(artifactsDir, "fixture-meta.json"), JSON.stringify(fixture, null, 2) + "\n", "utf8");
 console.log("CANARY_REPO_DIR=" + fixture.repoDir);
@@ -153,7 +160,8 @@ const adapter = new OpenCodeRealStockExecutorAdapter({
     liveAuthorizationToken: EXPLICIT_LIVE_AUTH_TOKEN,
     allowedDataClasses: ["D0"],
     maxProcessesTotal: 2,
-    maxCumulativeTokensTotal: 80000,
+    maxCumulativeTokensTotal: 160000,
+    maxCumulativeNewTokensTotal: 50000,
     maxCumulativeStreamStepEvents: 12,
     maxCumulativeWallClockMs: 240000,
     reactiveMaxMeteredUsd: 0.05,
@@ -168,7 +176,8 @@ const adapter = new OpenCodeRealStockExecutorAdapter({
   },
   reactiveLimits: {
     maxStreamStepEventsPerTurn: 6,
-    maxTotalTokensPerTurn: 40000,
+    maxTotalTokensPerTurn: 80000,
+    maxNewTokensPerTurn: 25000,
     maxWallClockMs: 90000,
     maxObservedMeteredUsd: 0.05,
   },
@@ -179,6 +188,8 @@ const ctrl = new PodaController({
   projectId: "p01-synthetic-d0",
   workspacePath: fixture.repoDir,
   stateRootDir,
+  experimentRunId: attestation.runId,
+  controllerCommitRef,
   dryRun: false,
   authority: createDefaultControlPlaneAuthority({
     projectId: "p01-synthetic-d0",
@@ -256,6 +267,7 @@ const r1Cand = {
 const report = {
   schemaVersion: 1,
   runId: attestation.runId,
+  commitRef: controllerCommitRef,
   process1Pid: process.pid,
   baselineDefect,
   step1_r0: null,
@@ -279,6 +291,7 @@ const t1 = await ctrl.handleTurn({
   candidates: [r0Cand, r1Cand], zeroOptionalComponents: true,
 });
 report.step1_r0 = {
+  experienceId: t1.experienceId ?? null,
   route: t1.route.recommendedRoute,
   telemetry: t1.inferenceTelemetry,
   summary: t1.responseSummary,
@@ -305,6 +318,7 @@ const step2NativeSessionId = step2Session?.nativeSessionId ?? null;
 const step2Audit = adapter.auditLog.at(-1) ?? null;
 
 report.step2_r1_new = {
+  experienceId: t2.experienceId ?? null,
   route: t2.route,
   executionProvenance: t2.executionProvenance,
   telemetry: t2.inferenceTelemetry,
@@ -348,7 +362,28 @@ if (step2AbortReasons.length > 0) {
 
 // Operational Check #5: Intermediate external verifier right after Step 2 (implementation ONLY; regression test NOT required yet).
 const intermediateVerifier = runP01ExternalVerifier(fixture, { requireRegressionTest: false });
-report.intermediateVerifier = intermediateVerifier;
+const intermediateVerificationRecord = ctrl.recordPostVerificationEvidence({
+  linkedExperienceId: t2.experienceId ?? "unknown",
+  taskId: "p01-live-canary-turn-2",
+  verifierId: "p01-external-verifier:intermediate",
+  requireRegressionTest: false,
+  passed: intermediateVerifier.passed,
+  visiblePass: intermediateVerifier.visibleTestsPassed,
+  hiddenPass: intermediateVerifier.hiddenTestsPassed,
+  regressionTestAdded: intermediateVerifier.regressionTestAdded,
+  verifierTampered: intermediateVerifier.verifierTampered,
+  verifierSha256Before: intermediateVerifier.verifierSha256Before,
+  verifierSha256After: intermediateVerifier.verifierSha256After,
+  changedFiles: intermediateVerifier.changedFiles,
+  unexpectedFiles: intermediateVerifier.unexpectedFiles,
+  notes: intermediateVerifier.notes,
+  commitRef: controllerCommitRef,
+});
+report.intermediateVerifier = {
+  ...intermediateVerifier,
+  verificationRecordId: intermediateVerificationRecord.verificationRecordId,
+  linkedExperienceId: intermediateVerificationRecord.linkedExperienceId,
+};
 writeFileSync(
   join(artifactsDir, "intermediate-verifier.json"),
   JSON.stringify(intermediateVerifier, null, 2) + "\n",
@@ -399,6 +434,7 @@ const exactNativeSessionResumed =
   step3Session?.nativeSessionId === step2NativeSessionId;
 
 report.step3_r1_resume = {
+  experienceId: t3.experienceId ?? null,
   reusedSessionId: t3.route.reusedSessionId,
   expectedStep2SessionId: step2SessionId,
   expectedStep2NativeSessionId: step2NativeSessionId,
@@ -431,11 +467,21 @@ console.log("\nPROCESS 1 COMPLETED CLEANLY. Terminating OS process PID=" + proce
     $env:P01_RUN_DIR = $resolvedRunDir
     Push-Location $repoRoot
     try {
-        $nodeScript | & node --input-type=module
-        $nodeExit = $LASTEXITCODE
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $nodeScript | & node --input-type=module 2>&1 | ForEach-Object {
+                $line = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.ToString() } else { [string]$_ }
+                [System.IO.File]::AppendAllText($nodeLogPath, $line + "`r`n", $utf8NoBom)
+                Write-Output $line
+            }
+            $nodeExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
         if ($nodeExit -ne 0) {
             $exitCode = $nodeExit
-            Write-Error "Process 1 exited with code $nodeExit. Inspect $logPath and $(Join-Path $artifactsDir 'process1-result.json')."
+            Write-Error "Process 1 exited with code $nodeExit. Inspect $logPath, $nodeLogPath, and $(Join-Path $artifactsDir 'process1-result.json')."
         } else {
             Write-Output ""
             Write-Output "NEXT_COMMAND=.\scripts\poda-p01-canary\02-process2.ps1 -RunDir `"$resolvedRunDir`""

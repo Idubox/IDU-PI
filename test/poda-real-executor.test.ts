@@ -4,7 +4,11 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDefaultControlPlaneAuthority } from "../src/idu-do.js";
-import { readExperienceRecords, type RouteCandidate } from "../src/routing-advisor.js";
+import {
+	readExperienceRecords,
+	readExperienceVerificationRecords,
+	type RouteCandidate,
+} from "../src/routing-advisor.js";
 import {
 	cleanupP01CanaryFixture,
 	createP01SyntheticCanaryFixture,
@@ -15,6 +19,8 @@ import {
 import { PodaController } from "../src/poda/controller.js";
 import {
 	computeCacheReuseMetrics,
+	computeObservedGrossTokens,
+	computeObservedNewTokens,
 	createEmptyCumulativeUsage,
 	EXPLICIT_LIVE_AUTH_TOKEN,
 	getDefaultBudgetLedgerPath,
@@ -352,12 +358,23 @@ test("P01 Simulated OpenCode child process validates S0 cleanup, step_finish sem
 		assert.equal(turn.inferenceTelemetry.plannedExecutorRuns, 1);
 		assert.equal(turn.inferenceTelemetry.agentProcessesStarted, 1);
 		assert.equal(turn.inferenceTelemetry.streamStepEventsObserved, 2);
-		// Condition 4: step_finish events are NOT assumed 1:1 with model calls -> null + explicit semantics!
+		// Condition 4 + P01.2 #6: step_finish events are NOT assumed 1:1 with model calls ->
+		// observedModelInferences AND totalModelInferences MUST both stay `null` (never substituted with step events)!
 		assert.equal(turn.inferenceTelemetry.observedModelInferences, null);
+		assert.equal(turn.inferenceTelemetry.totalModelInferences, null);
 		assert.equal(
 			turn.inferenceTelemetry.inferenceCountSemantics,
 			"step_events_not_proven_1to1_model_calls",
 		);
+		// P01.2 #2: Fine-grained token breakdown persisted directly without coercing unknown to 0!
+		assert.ok(turn.inferenceTelemetry.tokenUsage);
+		assert.equal(turn.inferenceTelemetry.tokenUsage.inputTokens, 1000);
+		assert.equal(turn.inferenceTelemetry.tokenUsage.outputTokens, 200);
+		assert.equal(turn.inferenceTelemetry.tokenUsage.cacheReadTokens, 3000);
+		assert.equal(turn.inferenceTelemetry.tokenUsage.cacheWriteTokens, 0);
+		assert.equal(turn.inferenceTelemetry.tokenUsage.grossTokens, 4200);
+		assert.equal(turn.inferenceTelemetry.tokenUsage.newTokens, 1200);
+		assert.equal(turn.inferenceTelemetry.tokenUsage.semantics, "opencode_additive");
 
 		const sess = ctrl.getOperationalState().sessions[ctrl.getOperationalState().activeSessionId!];
 		assert.equal(sess.nativeSessionId, "ses_fake_p01");
@@ -542,4 +559,266 @@ test("P01 Synthetic D0 canary fixture + isolated external verifier detects failu
 		cleanupP01CanaryFixture(fixture);
 	}
 	assert.equal(existsSync(fixture.rootDir), false);
+});
+
+test("P01.2 Supervised recalibration: separates gross vs new token limits, decouples controller budget interrupts from model failure, appends post-verification links, and blocks concrete D3 candidates with PRIVACY_D3_FORBIDDEN", async () => {
+	// 1. Provider-aware gross vs new token accounting without double-counting (unknown !== 0).
+	assert.equal(
+		computeObservedGrossTokens(
+			{
+				inputTokens: 11705,
+				outputTokens: 688,
+				reasoningTokens: 120,
+				cacheReadTokens: 36096,
+				cacheWriteTokens: 0,
+				totalTokens: 12393,
+			},
+			"opencode",
+		),
+		48489,
+	);
+	assert.equal(
+		computeObservedNewTokens(
+			{
+				inputTokens: 11705,
+				outputTokens: 688,
+				reasoningTokens: 120,
+				cacheReadTokens: 36096,
+				cacheWriteTokens: 0,
+				totalTokens: 12393,
+			},
+			"opencode",
+		),
+		12393,
+	);
+	// Codex inclusive semantics: inputTokens (10000) ALREADY includes cacheReadTokens (7500) -> no double-counting!
+	assert.equal(
+		computeObservedGrossTokens(
+			{
+				inputTokens: 10000,
+				outputTokens: 500,
+				reasoningTokens: null,
+				cacheReadTokens: 7500,
+				cacheWriteTokens: 0,
+				totalTokens: 10500,
+			},
+			"codex",
+		),
+		10500,
+	);
+	assert.equal(
+		computeObservedNewTokens(
+			{
+				inputTokens: 10000,
+				outputTokens: 500,
+				reasoningTokens: null,
+				cacheReadTokens: 7500,
+				cacheWriteTokens: 0,
+				totalTokens: 10500,
+			},
+			"codex",
+		),
+		3000,
+	);
+	// Unknown stays null, NEVER 0.
+	assert.equal(
+		computeObservedGrossTokens(
+			{
+				inputTokens: null,
+				outputTokens: null,
+				reasoningTokens: null,
+				cacheReadTokens: null,
+				cacheWriteTokens: null,
+				totalTokens: null,
+			},
+			"opencode",
+		),
+		null,
+	);
+	assert.equal(
+		computeObservedNewTokens(
+			{
+				inputTokens: null,
+				outputTokens: null,
+				reasoningTokens: null,
+				cacheReadTokens: null,
+				cacheWriteTokens: null,
+				totalTokens: null,
+			},
+			"opencode",
+		),
+		null,
+	);
+
+	// 2. Reactive `new_tokens` kill fires independently while ExperienceRecord decouples
+	//    controller budget interruption from model functional failure, and supports append-only post-verification!
+	const dir = mkdtempSync(join(tmpdir(), "p01-recal-"));
+	try {
+		const budgetLedgerPath = getDefaultBudgetLedgerPath(join(dir, "poda-state"), "p01-recal-conv");
+		// Emits 3000 uncached input + 500 output = 3500 new tokens (> maxNewTokensPerTurn=2000),
+		// even though gross tokens (3500) is well under maxTotalTokensPerTurn (80000)!
+		const newTokenOverflowScript = `
+			console.log(JSON.stringify({ type: "step_finish", sessionID: "ses_recal_test", part: { model: "deepseek-v4.1-flash-free", cost: 0, tokens: { input: 3000, output: 500, reasoning: 110, cache: { read: 0, write: 0 } } } }));
+			setTimeout(() => {}, 5000);
+		`;
+		const adapter = new OpenCodeRealStockExecutorAdapter(
+			makeConfig(dir, join(dir, "home"), {
+				budgetLedgerPath,
+				preventiveLimits: {
+					...makeConfig(dir, join(dir, "home")).preventiveLimits,
+					maxCumulativeTokensTotal: 160_000,
+					maxCumulativeNewTokensTotal: 50_000,
+				},
+				reactiveLimits: {
+					maxStreamStepEventsPerTurn: 6,
+					maxTotalTokensPerTurn: 80_000,
+					maxNewTokensPerTurn: 2_000,
+					maxWallClockMs: 10_000,
+					maxObservedMeteredUsd: 0.05,
+				},
+				testCommandOverride: { command: process.execPath, args: ["-e", newTokenOverflowScript] },
+			}),
+		);
+
+		const ctrl = new PodaController({
+			conversationId: "p01-recal-conv",
+			projectId: "p01-synthetic-d0",
+			workspacePath: dir,
+			stateRootDir: join(dir, "poda-state"),
+			experimentRunId: "p01.2-unit-run",
+			controllerCommitRef: "deadbeef1234",
+			dryRun: false,
+			authority: createDefaultControlPlaneAuthority({
+				projectId: "p01-synthetic-d0",
+				floorDataClass: "D0",
+				maxAllowedIntent: "write",
+				autoEscalateDataFloorFromQuery: false,
+			}),
+			executors: { opencode: adapter },
+		});
+
+		const concreteRemoteCand: RouteCandidate = {
+			candidateId: "r1-opencode-s0",
+			routeClass: "R1_SINGLE_EXECUTOR",
+			mechanism: "new_stock_session",
+			label: "OpenCode S0",
+			harness: "opencode",
+			model: SAMPLE_ATTESTATION.model,
+			billingKind: "free",
+			permissions: "workspace",
+			capsuleIsolation: "certified",
+			privacy: {
+				egress: "remote_endpoint",
+				training: "unknown",
+				retention: "unknown",
+				policyVerified: true,
+				effectiveProvider: "opencode",
+				effectiveAccount: "opencode-default-stored",
+				effectiveEndpoint: "https://opencode.ai/inference/openai/v1/chat/completions",
+				noFallbackToUnapproved: true,
+			},
+			tools: [],
+			activeControls: ["independent_verifier"],
+			economics: {
+				meteredCostUsd: 0,
+				apiEquivalentUsd: 0.01,
+				quotaDeltaByAccount: {},
+				latencyMs: 1000,
+				overhead: {
+					startupMs: 0,
+					startupUsdEq: 0,
+					sessionSwitchUsdEq: 0,
+					cacheLossUsdEq: 0,
+					toolSurfaceUsdEq: 0,
+					classificationUsdEq: 0,
+					auditAndReviewUsdEq: 0,
+					expectedReworkUsdEq: 0,
+					coordinationIncludedInParentTelemetry: true,
+				},
+			},
+			quality: { sampleSize: 0, verifiedPasses: 0, verifiedFailures: 0, reworkRate: null, meanDefects: null },
+		};
+
+		const t1 = await ctrl.handleTurn({
+			prompt: "fix duration parser",
+			taskClass: "small_edit",
+			requiresWrite: true,
+			divisible: false,
+			canResolveWithDirectTool: false,
+			candidates: [concreteRemoteCand],
+			zeroOptionalComponents: true,
+		});
+
+		assert.equal(adapter.auditLog[0].reactiveAbort.limitKind, "new_tokens");
+		assert.equal(t1.inferenceTelemetry.observedModelInferences, null);
+		assert.equal(t1.inferenceTelemetry.totalModelInferences, null);
+		assert.equal(t1.inferenceTelemetry.streamStepEventsObserved, 1);
+		assert.equal(t1.inferenceTelemetry.tokenUsage?.reasoningTokens, 110);
+		assert.equal(t1.inferenceTelemetry.tokenUsage?.newTokens, 3500);
+		assert.equal(adapter.getCumulativeUsage().newTokensObserved, 3500);
+
+		const realStore = join(dir, "poda-state", "experimental", "p01-canary-real.jsonl");
+		const expRecs = readExperienceRecords(realStore);
+		assert.equal(expRecs.length, 1);
+		const exp1 = expRecs[0];
+		assert.equal(exp1.experienceId, t1.experienceId);
+		// Must NOT misattribute controller budget interrupt as a model verification failure!
+		assert.equal(exp1.outcome.verifiedPass, null);
+		assert.equal(exp1.outcome.verificationExecuted, false);
+		assert.equal(exp1.outcome.processTermination, "reactive_limit_abort");
+		assert.equal(exp1.outcome.missionCompleted, false);
+		assert.equal(exp1.outcome.interruptionCause, "controller_reactive_limit:new_tokens");
+		assert.equal(exp1.outcome.functionalQualityStatus, "unverified");
+		assert.equal(exp1.outcome.failureClass, "controller_budget_interrupt");
+		assert.equal(exp1.evidence.experimentRunId, "p01.2-unit-run");
+		assert.equal(exp1.evidence.commitRef, "deadbeef1234");
+		assert.equal(exp1.consumption.tokens?.reasoningTokens, 110);
+
+		// Append-only post-verification links cleanly without mutating the original ExperienceRecord!
+		const verRec = ctrl.recordPostVerificationEvidence({
+			linkedExperienceId: exp1.experienceId,
+			taskId: "p01-recal-conv-turn-1",
+			verifierId: "p01-external-verifier:final",
+			requireRegressionTest: false,
+			passed: true,
+			visiblePass: true,
+			hiddenPass: true,
+			regressionTestAdded: false,
+			verifierTampered: false,
+			verifierSha256Before: "abc",
+			verifierSha256After: "abc",
+			changedFiles: ["src/duration.mjs"],
+			unexpectedFiles: [],
+			notes: [],
+		});
+		const verStore = join(dir, "poda-state", "experimental", "p01-canary-verifications.jsonl");
+		const verRecs = readExperienceVerificationRecords(verStore);
+		assert.equal(verRecs.length, 1);
+		assert.equal(verRecs[0].verificationRecordId, verRec.verificationRecordId);
+		assert.equal(verRecs[0].linkedExperienceId, exp1.experienceId);
+		// Original experience record remains untouched/immutable!
+		assert.equal(readExperienceRecords(realStore)[0].outcome.verifiedPass, null);
+
+		// 3. Concrete D3 abstention actively rejects `concreteRemoteCand` with PRIVACY_D3_FORBIDDEN!
+		const t2 = await ctrl.handleTurn({
+			prompt: "rotate production secrets",
+			taskClass: "small_edit",
+			requiresWrite: true,
+			divisible: false,
+			canResolveWithDirectTool: false,
+			requestedDataClass: "D3",
+			candidates: [concreteRemoteCand],
+			zeroOptionalComponents: true,
+		});
+		assert.equal(t2.route.recommendedRoute, "R3_ABSTAIN");
+		assert.ok(
+			t2.route.violations.some((v) => v.code === "PRIVACY_D3_FORBIDDEN"),
+			"Expected PRIVACY_D3_FORBIDDEN when evaluating a concrete D0-eligible remote candidate under D3",
+		);
+		assert.equal(t2.inferenceTelemetry.agentProcessesStarted, 0);
+		assert.equal(t2.inferenceTelemetry.observedModelInferences, 0);
+		assert.equal(t2.inferenceTelemetry.totalModelInferences, 0);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

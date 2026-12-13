@@ -31,15 +31,21 @@ import { McpSecurityCore } from "../mcp-security-core.js";
 import {
 	analyzeSubtractiveCandidates,
 	appendExperienceRecord,
+	appendExperienceVerificationRecord,
 	computeCacheSwitchEconomics,
+	createExperiencePostVerificationRecord,
 	createExperienceRecord,
 	evaluateAdaptiveBypass,
 	evaluateRouting,
 	readExperienceRecords,
 	type DataClass,
+	type ExperiencePostVerificationRecord,
+	type FunctionalQualityStatus,
 	type GateViolation,
+	type ProcessTerminationStatus,
 	type RouteCandidate,
 	type RouteClass,
+	type TokenTelemetryBreakdown,
 } from "../routing-advisor.js";
 import {
 	appendConversationTurn,
@@ -155,6 +161,52 @@ export class PodaController {
 
 	public getConversationHistory() {
 		return loadConversationHistory(this.config.stateRootDir, this.config.conversationId);
+	}
+
+	/**
+	 * Appends an immutable post-verification record linked to an existing ExperienceRecord
+	 * without ever mutating or overwriting the original experience.
+	 */
+	public recordPostVerificationEvidence(params: {
+		linkedExperienceId: string;
+		taskId: string;
+		verifierId: string;
+		requireRegressionTest: boolean;
+		passed: boolean;
+		visiblePass: boolean;
+		hiddenPass: boolean;
+		regressionTestAdded: boolean;
+		verifierTampered: boolean;
+		verifierSha256Before: string;
+		verifierSha256After: string;
+		changedFiles: string[];
+		unexpectedFiles: string[];
+		notes: string[];
+		commitRef?: string | null;
+	}): ExperiencePostVerificationRecord {
+		const record = createExperiencePostVerificationRecord({
+			recordedAt: this.nowFn(),
+			linkedExperienceId: params.linkedExperienceId,
+			taskId: params.taskId,
+			experimentRunId: this.config.experimentRunId ?? null,
+			commitRef: params.commitRef ?? this.config.controllerCommitRef ?? null,
+			verifierId: params.verifierId,
+			requireRegressionTest: params.requireRegressionTest,
+			passed: params.passed,
+			visiblePass: params.visiblePass,
+			hiddenPass: params.hiddenPass,
+			regressionTestAdded: params.regressionTestAdded,
+			verifierTampered: params.verifierTampered,
+			verifierSha256Before: params.verifierSha256Before,
+			verifierSha256After: params.verifierSha256After,
+			changedFiles: [...params.changedFiles],
+			unexpectedFiles: [...params.unexpectedFiles],
+			notes: [...params.notes],
+		});
+		const storePath = this.config.dryRun
+			? join(this.config.stateRootDir, "experimental", "experience-verifications.jsonl")
+			: join(this.config.stateRootDir, "experimental", "p01-canary-verifications.jsonl");
+		return appendExperienceVerificationRecord(record, storePath);
 	}
 
 	public proposeSubtractiveAblations(options?: {
@@ -375,7 +427,8 @@ export class PodaController {
 			const usedSemantic = cOut.tierExecuted !== "L0_DETERMINISTIC";
 			if (usedSemantic) {
 				telemetry.semanticClassifierCalls += 1;
-				telemetry.totalModelInferences += 1;
+				telemetry.totalModelInferences =
+					telemetry.totalModelInferences === null ? null : telemetry.totalModelInferences + 1;
 				telemetry.observedModelInferences = (telemetry.observedModelInferences ?? 0) + 1;
 				telemetry.inferenceCountSemantics = "exact_provider_calls";
 			} else {
@@ -710,12 +763,44 @@ export class PodaController {
 				execRes.inferenceCountSemantics ?? "step_events_not_proven_1to1_model_calls";
 			telemetry.observedModelInferences =
 				execRes.observedModelInferences !== undefined ? execRes.observedModelInferences : null;
-			telemetry.totalModelInferences +=
-				execRes.observedModelInferences ?? execRes.streamStepEventsObserved ?? 1;
+			// Requirement #6: NEVER substitute `streamStepEventsObserved` when `observedModelInferences === null`!
+			if (telemetry.observedModelInferences === null) {
+				telemetry.totalModelInferences = null;
+			} else {
+				telemetry.totalModelInferences =
+					telemetry.totalModelInferences === null
+						? null
+						: telemetry.totalModelInferences + telemetry.observedModelInferences;
+			}
 		} else if (execRes.provenance === "simulated_adapter") {
 			telemetry.inferenceCountSemantics = "simulated_only";
-			telemetry.totalModelInferences += 1;
+			telemetry.totalModelInferences =
+				telemetry.totalModelInferences === null ? null : telemetry.totalModelInferences + 1;
 		}
+
+		// Requirement #2: Preserve fine-grained token telemetry directly (`null` = unknown, NEVER 0).
+		const hasAnyTokenTelemetry =
+			execRes.observedInputTokens !== undefined ||
+			execRes.observedOutputTokens !== undefined ||
+			execRes.observedReasoningTokens !== undefined ||
+			execRes.observedCacheReadTokens !== null ||
+			execRes.observedCacheWriteTokens !== null ||
+			execRes.observedGrossTokens !== undefined ||
+			execRes.observedNewTokens !== undefined;
+		const tokenUsage: TokenTelemetryBreakdown | null = hasAnyTokenTelemetry
+			? {
+					inputTokens: execRes.observedInputTokens ?? null,
+					outputTokens: execRes.observedOutputTokens ?? null,
+					reasoningTokens: execRes.observedReasoningTokens ?? null,
+					cacheReadTokens: execRes.observedCacheReadTokens ?? null,
+					cacheWriteTokens: execRes.observedCacheWriteTokens ?? null,
+					grossTokens: execRes.observedGrossTokens ?? null,
+					newTokens: execRes.observedNewTokens ?? null,
+					cacheReuseRatio: execRes.observedCacheReuseRatio ?? null,
+					semantics: execRes.cacheReuseDenominatorKind ?? "unknown",
+				}
+			: null;
+		telemetry.tokenUsage = tokenUsage;
 
 		// Update operational session record (Condition 5, 6, 10).
 		const existingRec = this.state.sessions[sessionId];
@@ -735,6 +820,9 @@ export class PodaController {
 				cacheReuseDenominatorKind: execRes.cacheReuseDenominatorKind ?? "unknown",
 				observedPrefixTokens:
 					execRes.observedPrefixTokens ?? existingRec?.cache.observedPrefixTokens ?? null,
+				lastObservedInputTokens: execRes.observedInputTokens ?? null,
+				lastObservedOutputTokens: execRes.observedOutputTokens ?? null,
+				lastObservedReasoningTokens: execRes.observedReasoningTokens ?? null,
 				lastObservedCacheReadTokens: execRes.observedCacheReadTokens,
 				lastObservedCacheWriteTokens: execRes.observedCacheWriteTokens,
 				lastUpdatedAt: timestamp,
@@ -789,7 +877,8 @@ export class PodaController {
 			});
 			telemetry.verifierCalls += 1;
 			if (this.config.verifier.usesModelInference) {
-				telemetry.totalModelInferences += 1;
+				telemetry.totalModelInferences =
+					telemetry.totalModelInferences === null ? null : telemetry.totalModelInferences + 1;
 			}
 		}
 
@@ -805,6 +894,11 @@ export class PodaController {
 			violations: [],
 			warnings: recommendation.warnings,
 		};
+
+		const processTermination: ProcessTerminationStatus =
+			execRes.processTermination ??
+			(execRes.ok ? "completed" : execRes.outcomeUnknown ? "nonzero_exit" : "preventive_gate_blocked");
+		const interruptionCause = execRes.interruptionCause ?? null;
 
 		return this.finalizeAndPersistTurn({
 			turnNumber,
@@ -825,9 +919,12 @@ export class PodaController {
 				apiEquivalentUsd: execRes.apiEquivalentUsd,
 				latencyMs: execRes.latencyMs,
 				changedFiles: execRes.changedFiles,
-				commitRef: execRes.commitRef,
-				verifiedPass: verification.executed ? verification.verifiedPass : execRes.ok,
+				commitRef: execRes.commitRef ?? this.config.controllerCommitRef ?? null,
+				// Requirement #5: `verifiedPass` is STRICTLY `null` when no verification executed!
+				verifiedPass: verification.executed ? verification.verifiedPass : null,
 				defectsCount: verification.executed ? verification.defectsCount : null,
+				processTermination,
+				interruptionCause,
 			},
 		});
 	}
@@ -854,6 +951,8 @@ export class PodaController {
 			commitRef: string | null;
 			verifiedPass: boolean | null;
 			defectsCount: number | null;
+			processTermination?: ProcessTerminationStatus;
+			interruptionCause?: string | null;
 		} | null;
 	}): PodaConversationTurn {
 		// 1. Operational memory update (sticky data class never downgrades).
@@ -865,30 +964,8 @@ export class PodaController {
 		);
 		saveOperationalState(this.config.stateRootDir, this.state);
 
-		// 2. Conversational memory turn (checksummed + policy-scrubbed).
-		const turn: PodaConversationTurn = {
-			schemaVersion: 1,
-			conversationId: this.config.conversationId,
-			turnNumber: params.turnNumber,
-			timestamp: params.timestamp,
-			dataClass: params.effectiveDataClass,
-			redactedPrompt: scrubTextForPersistence(params.input.prompt, params.effectiveDataClass)
-				.scrubbed,
-			responseSummary: scrubTextForPersistence(
-				params.responseSummary,
-				params.effectiveDataClass,
-			).scrubbed,
-			classification: params.classification,
-			route: params.route,
-			mediation: params.mediation,
-			verification: params.verification,
-			inferenceTelemetry: params.telemetry,
-			dryRun: this.config.dryRun,
-			executionProvenance: params.executionProvenance,
-		};
-		appendConversationTurn(this.config.stateRootDir, turn);
-
-		// 3. Experimental memory episode (immutable append-only ExperienceRecord).
+		// 2. Experimental memory episode (immutable append-only ExperienceRecord).
+		const experienceId = `exp-${randomUUID()}`;
 		const cand = params.experienceMeta?.candidate ?? null;
 		const enabledClassifiers =
 			this.config.classifierRegistry && !params.input.zeroOptionalComponents
@@ -911,7 +988,50 @@ export class PodaController {
 			params.executionProvenance === "simulated_adapter" ||
 			params.executionProvenance === "dry_run_plan";
 
+		const resolvedProcessTermination: ProcessTerminationStatus =
+			params.route.recommendedRoute === "R3_ABSTAIN"
+				? "abstained"
+				: params.experienceMeta?.processTermination ??
+					(params.route.recommendedRoute === "R0_DIRECT_TOOL"
+						? params.verification.verifiedPass
+							? "completed"
+							: "nonzero_exit"
+						: "not_applicable");
+		const resolvedInterruptionCause = params.experienceMeta?.interruptionCause ?? null;
+		const verifiedPass = params.verification.executed ? params.verification.verifiedPass : null;
+		const functionalQualityStatus: FunctionalQualityStatus =
+			params.route.recommendedRoute === "R3_ABSTAIN"
+				? "not_applicable"
+				: params.verification.executed
+					? verifiedPass === true
+						? "verified_pass"
+						: verifiedPass === false
+							? "verified_fail"
+							: "unverified"
+					: "unverified";
+		const missionCompleted: boolean | null =
+			params.route.recommendedRoute === "R3_ABSTAIN"
+				? false
+				: resolvedProcessTermination === "reactive_limit_abort" ||
+					  resolvedProcessTermination === "preventive_gate_blocked" ||
+					  resolvedProcessTermination === "nonzero_exit"
+					? false
+					: params.verification.executed
+						? verifiedPass
+						: null;
+		const failureClass: string | null =
+			params.route.recommendedRoute === "R3_ABSTAIN"
+				? "abstained"
+				: resolvedProcessTermination === "reactive_limit_abort"
+					? "controller_budget_interrupt"
+					: resolvedProcessTermination === "preventive_gate_blocked"
+						? "controller_preventive_gate"
+						: resolvedProcessTermination === "nonzero_exit"
+							? "executor_nonzero_exit"
+							: null;
+
 		const expRecord = createExperienceRecord({
+			experienceId,
 			recordedAt: params.timestamp,
 			sourceKind: isSimulatedOrDryRun ? "synthetic_fixture" : "observed_production",
 			task: {
@@ -963,6 +1083,7 @@ export class PodaController {
 				apiEquivalentUsd: params.experienceMeta?.apiEquivalentUsd ?? null,
 				quotaDeltaByAccount: {},
 				latencyMs: params.experienceMeta?.latencyMs ?? params.classification.latencyMs,
+				tokens: params.telemetry.tokenUsage ?? null,
 				overhead: {
 					startupMs: null,
 					startupUsdEq: null,
@@ -976,20 +1097,26 @@ export class PodaController {
 				},
 			},
 			outcome: {
-				verifiedPass: params.experienceMeta?.verifiedPass ?? null,
-				visiblePass: params.experienceMeta?.verifiedPass ?? null,
+				verifiedPass,
+				visiblePass: verifiedPass,
 				hiddenPass: null,
 				defectsCount: params.experienceMeta?.defectsCount ?? null,
 				reworkAttempts: 0,
 				delegationsCompleted:
 					params.route.recommendedRoute === "R2_COMPOSITE_DELEGATE" ? 1 : 0,
 				blockedAttempts: params.route.recommendedRoute === "R3_ABSTAIN" ? 1 : 0,
-				failureClass:
-					params.route.recommendedRoute === "R3_ABSTAIN" ? "abstained" : null,
+				failureClass,
+				verificationExecuted: params.verification.executed,
+				processTermination: resolvedProcessTermination,
+				missionCompleted,
+				interruptionCause: resolvedInterruptionCause,
+				functionalQualityStatus,
 			},
 			evidence: {
 				runId: params.taskId,
-				commitRef: params.experienceMeta?.commitRef ?? null,
+				experimentRunId: this.config.experimentRunId ?? null,
+				commitRef: params.experienceMeta?.commitRef ?? this.config.controllerCommitRef ?? null,
+				verifierRef: params.verification.verifierId ?? null,
 				diffLinesAdded: null,
 				diffLinesRemoved: null,
 				evidenceRefs: params.verification.evidenceRefs,
@@ -1003,6 +1130,30 @@ export class PodaController {
 			? getExperimentalStorePath(this.config.stateRootDir)
 			: join(this.config.stateRootDir, "experimental", "p01-canary-real.jsonl");
 		appendExperienceRecord(expRecord, targetExpStore);
+
+		// 3. Conversational memory turn (checksummed + policy-scrubbed), carrying `experienceId`.
+		const turn: PodaConversationTurn = {
+			schemaVersion: 1,
+			conversationId: this.config.conversationId,
+			turnNumber: params.turnNumber,
+			timestamp: params.timestamp,
+			experienceId,
+			dataClass: params.effectiveDataClass,
+			redactedPrompt: scrubTextForPersistence(params.input.prompt, params.effectiveDataClass)
+				.scrubbed,
+			responseSummary: scrubTextForPersistence(
+				params.responseSummary,
+				params.effectiveDataClass,
+			).scrubbed,
+			classification: params.classification,
+			route: params.route,
+			mediation: params.mediation,
+			verification: params.verification,
+			inferenceTelemetry: params.telemetry,
+			dryRun: this.config.dryRun,
+			executionProvenance: params.executionProvenance,
+		};
+		appendConversationTurn(this.config.stateRootDir, turn);
 
 		return turn;
 	}

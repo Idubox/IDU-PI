@@ -77,7 +77,10 @@ export interface LiveModelAttestation {
 export interface CumulativeLiveBudgetUsage {
 	schemaVersion: 1;
 	processesStarted: number;
+	/** Cumulative gross tokens observed (`input + cacheRead + cacheWrite + output`, provider-aware). */
 	totalTokensObserved: number;
+	/** Cumulative new/uncached tokens observed (`uncachedInput + cacheWrite + output`). */
+	newTokensObserved: number;
 	streamStepEventsObserved: number;
 	cumulativeWallClockMs: number;
 	observedMeteredUsd: number;
@@ -89,8 +92,10 @@ export interface PreventiveLimits {
 	liveAuthorizationToken: string;
 	allowedDataClasses: readonly DataClass[];
 	maxProcessesTotal: number;
-	/** Cumulative token budget across turns/restarts (checked before spawn using persisted ledger). */
+	/** Cumulative gross token budget across turns/restarts (checked before spawn using persisted ledger). */
 	maxCumulativeTokensTotal: number;
+	/** Optional cumulative new/uncached token budget across turns/restarts (`uncachedInput + cacheWrite + output`). */
+	maxCumulativeNewTokensTotal?: number;
 	/** Cumulative stream step events across turns/restarts. */
 	maxCumulativeStreamStepEvents: number;
 	/** Cumulative wall-clock ms across turns/restarts. */
@@ -110,8 +115,10 @@ export interface PreventiveLimits {
 export interface ReactiveLimits {
 	/** Max provider stream step events (`step_finish` / `turn.completed`) before killing process tree. */
 	maxStreamStepEventsPerTurn: number;
-	/** Max cumulative observed tokens (input+output+cache) per turn before killing process tree. */
+	/** Max cumulative gross observed tokens (input+output+cache) per turn before killing process tree. */
 	maxTotalTokensPerTurn: number;
+	/** Optional max new/uncached tokens (`uncachedInput + cacheWrite + output`) per turn before killing process tree. */
+	maxNewTokensPerTurn?: number;
 	/** Hard wall-clock timeout per turn in milliseconds. */
 	maxWallClockMs: number;
 	/** Reactive monetary ceiling if provider emits cost fields during stream. */
@@ -148,6 +155,7 @@ export function createEmptyCumulativeUsage(): CumulativeLiveBudgetUsage {
 		schemaVersion: 1,
 		processesStarted: 0,
 		totalTokensObserved: 0,
+		newTokensObserved: 0,
 		streamStepEventsObserved: 0,
 		cumulativeWallClockMs: 0,
 		observedMeteredUsd: 0,
@@ -162,7 +170,14 @@ export function loadCumulativeLiveBudgetUsage(filePath: string): CumulativeLiveB
 			`Corrupted cumulative budget ledger at "${filePath}" (${read.error ?? "integrity failure"}); failing closed to avoid resetting authorized budget.`,
 		);
 	}
-	return read.data ?? createEmptyCumulativeUsage();
+	if (!read.data) return createEmptyCumulativeUsage();
+	return {
+		...read.data,
+		newTokensObserved:
+			typeof read.data.newTokensObserved === "number" && Number.isFinite(read.data.newTokensObserved)
+				? read.data.newTokensObserved
+				: 0,
+	};
 }
 
 export function saveCumulativeLiveBudgetUsage(
@@ -275,12 +290,18 @@ export function validatePreventiveGates(params: {
 		config.preventiveLimits.reactiveMaxMeteredUsd < 0 ||
 		!Number.isFinite(config.preventiveLimits.maxCumulativeTokensTotal) ||
 		config.preventiveLimits.maxCumulativeTokensTotal <= 0 ||
+		(config.preventiveLimits.maxCumulativeNewTokensTotal !== undefined &&
+			(!Number.isFinite(config.preventiveLimits.maxCumulativeNewTokensTotal) ||
+				config.preventiveLimits.maxCumulativeNewTokensTotal <= 0)) ||
 		!Number.isFinite(config.preventiveLimits.maxCumulativeStreamStepEvents) ||
 		config.preventiveLimits.maxCumulativeStreamStepEvents <= 0 ||
 		!Number.isFinite(config.preventiveLimits.maxCumulativeWallClockMs) ||
 		config.preventiveLimits.maxCumulativeWallClockMs <= 0 ||
 		!Number.isFinite(config.reactiveLimits.maxTotalTokensPerTurn) ||
 		config.reactiveLimits.maxTotalTokensPerTurn <= 0 ||
+		(config.reactiveLimits.maxNewTokensPerTurn !== undefined &&
+			(!Number.isFinite(config.reactiveLimits.maxNewTokensPerTurn) ||
+				config.reactiveLimits.maxNewTokensPerTurn <= 0)) ||
 		!Number.isFinite(config.reactiveLimits.maxStreamStepEventsPerTurn) ||
 		config.reactiveLimits.maxStreamStepEventsPerTurn <= 0 ||
 		!Number.isFinite(config.reactiveLimits.maxWallClockMs) ||
@@ -353,7 +374,16 @@ export function validatePreventiveGates(params: {
 	if (cumulativeUsage.totalTokensObserved >= config.preventiveLimits.maxCumulativeTokensTotal) {
 		violations.push({
 			code: "BUDGET_METERED_EXCEEDED",
-			detail: `Cumulative token budget (${config.preventiveLimits.maxCumulativeTokensTotal}) reached (${cumulativeUsage.totalTokensObserved}).`,
+			detail: `Cumulative gross token budget (${config.preventiveLimits.maxCumulativeTokensTotal}) reached (${cumulativeUsage.totalTokensObserved}).`,
+		});
+	}
+	if (
+		config.preventiveLimits.maxCumulativeNewTokensTotal !== undefined &&
+		cumulativeUsage.newTokensObserved >= config.preventiveLimits.maxCumulativeNewTokensTotal
+	) {
+		violations.push({
+			code: "BUDGET_METERED_EXCEEDED",
+			detail: `Cumulative new/uncached token budget (${config.preventiveLimits.maxCumulativeNewTokensTotal}) reached (${cumulativeUsage.newTokensObserved}).`,
 		});
 	}
 	if (
@@ -409,18 +439,64 @@ export function validatePreventiveGates(params: {
 	};
 }
 
-function computeObservedTurnTokens(tokens: TokenUsage, harness: string): number {
+/**
+ * Computes gross observed tokens (`input + cacheRead + cacheWrite + output`) respecting
+ * provider accounting semantics without double-counting `cacheRead` or `reasoning`.
+ * Returns `null` when all constituent counters are unknown (`unknown !== 0`).
+ */
+export function computeObservedGrossTokens(tokens: TokenUsage, harness: string): number | null {
+	const hasAny =
+		tokens.inputTokens !== null ||
+		tokens.outputTokens !== null ||
+		tokens.cacheReadTokens !== null ||
+		tokens.cacheWriteTokens !== null ||
+		tokens.totalTokens !== null;
+	if (!hasAny) return null;
+
 	const inp = tokens.inputTokens ?? 0;
 	const out = tokens.outputTokens ?? 0;
 	const cRead = tokens.cacheReadTokens ?? 0;
 	const cWrite = tokens.cacheWriteTokens ?? 0;
+	const norm = harness.trim().toLowerCase();
+
 	// OpenCode emits uncached `input` separately from `cache.read` and `cache.write`,
 	// whereas `usage.ts` synthesizes `totalTokens = input + output`. Sum all prompt +
 	// output components without double-counting `reasoning` (included inside output).
-	if (harness.trim().toLowerCase() === "opencode") {
+	if (norm === "opencode") {
 		return Math.max(tokens.totalTokens ?? 0, inp + out + cRead + cWrite);
 	}
+	// Codex `inputTokens` ALREADY includes `cacheReadTokens` -> never double-count cacheRead!
+	if (norm === "codex") {
+		return Math.max(tokens.totalTokens ?? 0, inp + cWrite + out);
+	}
 	return tokens.totalTokens ?? inp + out;
+}
+
+/**
+ * Computes new/uncached token consumption (`uncachedInput + cacheWrite + output`) respecting
+ * provider semantics so cache hits are NOT conflated with fresh context/generation spend.
+ * Returns `null` when neither input nor output tokens were observed (`unknown !== 0`).
+ */
+export function computeObservedNewTokens(tokens: TokenUsage, harness: string): number | null {
+	if (
+		tokens.inputTokens === null &&
+		tokens.outputTokens === null &&
+		tokens.cacheWriteTokens === null
+	) {
+		return null;
+	}
+	const inp = tokens.inputTokens ?? 0;
+	const out = tokens.outputTokens ?? 0;
+	const cRead = tokens.cacheReadTokens ?? 0;
+	const cWrite = tokens.cacheWriteTokens ?? 0;
+	const norm = harness.trim().toLowerCase();
+
+	if (norm === "codex") {
+		const uncachedInput = Math.max(0, inp - cRead);
+		return uncachedInput + cWrite + out;
+	}
+	// OpenCode `input` is already uncached; `output` includes `reasoning`.
+	return inp + cWrite + out;
 }
 
 export interface ReactiveAbortInfo {
@@ -429,6 +505,7 @@ export interface ReactiveAbortInfo {
 	limitKind:
 		| "stream_step_events"
 		| "total_tokens"
+		| "new_tokens"
 		| "wall_clock"
 		| "observed_cost"
 		| "unexpected_model_fallback"
@@ -511,6 +588,13 @@ export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
 				observedPrefixTokens: null,
 				observedCacheReadTokens: null,
 				observedCacheWriteTokens: null,
+				observedInputTokens: null,
+				observedOutputTokens: null,
+				observedReasoningTokens: null,
+				observedGrossTokens: null,
+				observedNewTokens: null,
+				processTermination: "preventive_gate_blocked",
+				interruptionCause: `controller_preventive_gate:${gate.violations.map((v) => v.code).join(",")}`,
 				agentProcessesStarted: 0,
 				streamStepEventsObserved: 0,
 				observedModelInferences: 0,
@@ -645,11 +729,23 @@ export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
 							return;
 						}
 						const liveUsage = extractUsage(fullStdout, this.harness);
-						const obsTotal = computeObservedTurnTokens(liveUsage.tokens, this.harness);
-						if (obsTotal > this.config.reactiveLimits.maxTotalTokensPerTurn) {
+						const obsTotal = computeObservedGrossTokens(liveUsage.tokens, this.harness);
+						const obsNew = computeObservedNewTokens(liveUsage.tokens, this.harness);
+						if (obsTotal !== null && obsTotal > this.config.reactiveLimits.maxTotalTokensPerTurn) {
 							triggerReactiveKill(
 								"total_tokens",
-								`Reactive total-token limit exceeded (${obsTotal} > ${this.config.reactiveLimits.maxTotalTokensPerTurn}).`,
+								`Reactive gross-token limit exceeded (${obsTotal} > ${this.config.reactiveLimits.maxTotalTokensPerTurn}).`,
+							);
+							return;
+						}
+						if (
+							this.config.reactiveLimits.maxNewTokensPerTurn !== undefined &&
+							obsNew !== null &&
+							obsNew > this.config.reactiveLimits.maxNewTokensPerTurn
+						) {
+							triggerReactiveKill(
+								"new_tokens",
+								`Reactive new/uncached-token limit exceeded (${obsNew} > ${this.config.reactiveLimits.maxNewTokensPerTurn}).`,
 							);
 							return;
 						}
@@ -704,9 +800,15 @@ export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
 			const nativeSessionId = extractNativeSessionId(fullStdout, this.harness) ?? null;
 			const cacheMetrics = computeCacheReuseMetrics(usage.tokens, this.harness);
 
-			// Persist cumulative tokens, stream step events, wall-clock ms, and observed spend across restarts!
-			const turnObservedTokens = computeObservedTurnTokens(usage.tokens, this.harness);
-			this.cumulativeUsage.totalTokensObserved += turnObservedTokens;
+			// Persist cumulative gross tokens, new/uncached tokens, stream step events, wall-clock ms, and observed spend across restarts!
+			const turnObservedGrossTokens = computeObservedGrossTokens(usage.tokens, this.harness);
+			const turnObservedNewTokens = computeObservedNewTokens(usage.tokens, this.harness);
+			if (turnObservedGrossTokens !== null) {
+				this.cumulativeUsage.totalTokensObserved += turnObservedGrossTokens;
+			}
+			if (turnObservedNewTokens !== null) {
+				this.cumulativeUsage.newTokensObserved += turnObservedNewTokens;
+			}
 			this.cumulativeUsage.streamStepEventsObserved += streamStepEvents;
 			this.cumulativeUsage.cumulativeWallClockMs += latencyMs;
 			if (usage.reportedCostUsd !== null) {
@@ -719,11 +821,23 @@ export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
 			// Condition 11: Any reactive kill, timeout, external abort, or non-zero exit
 			// leaves side-effect state uncertain -> outcomeUnknown = true, NEVER auto-retry!
 			const failedOrAborted = reactiveAbort.triggered || exitCode !== 0;
+			const processTermination = reactiveAbort.triggered
+				? "reactive_limit_abort"
+				: exitCode === 0
+					? "completed"
+					: "nonzero_exit";
+			const interruptionCause = reactiveAbort.triggered
+				? `controller_reactive_limit:${reactiveAbort.limitKind ?? "unknown"}`
+				: exitCode !== 0
+					? `executor_nonzero_exit:${exitCode ?? "null"}`
+					: null;
 
 			return {
 				ok: !failedOrAborted,
 				provenance: "real_stock_executor",
 				outcomeUnknown: failedOrAborted,
+				processTermination,
+				interruptionCause,
 				nativeSessionId,
 				summary: reactiveAbort.triggered
 					? `Reactive limit terminated process tree (${reactiveAbort.limitKind}): ${reactiveAbort.reason}`
@@ -744,6 +858,8 @@ export class OpenCodeRealStockExecutorAdapter implements PodaExecutorAdapter {
 				observedInputTokens: usage.tokens.inputTokens,
 				observedOutputTokens: usage.tokens.outputTokens,
 				observedReasoningTokens: usage.tokens.reasoningTokens,
+				observedGrossTokens: turnObservedGrossTokens,
+				observedNewTokens: turnObservedNewTokens,
 				agentProcessesStarted: 1,
 				streamStepEventsObserved: streamStepEvents,
 				// Condition 4: step_finish events are NOT proven 1:1 with individual model calls!
