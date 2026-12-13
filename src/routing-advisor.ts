@@ -846,6 +846,13 @@ export interface CapabilityUsageTrace {
 	usedInstructions: string[];
 	optionalAuditorsEnabled: string[];
 	optionalAuditorsUsed: string[];
+	/** Optional mediators (e.g. `idu_do`), proxies, and classifiers tracked for subtractive ablation. */
+	enabledMediators?: string[];
+	usedMediators?: string[];
+	enabledClassifiers?: string[];
+	usedClassifiers?: string[];
+	enabledProxies?: string[];
+	usedProxies?: string[];
 	/** Mandatory controls active during this run; subtractive proposals may NEVER remove them. */
 	mandatoryControls: string[];
 }
@@ -1009,7 +1016,10 @@ export type SubtractiveComponentKind =
 	| "mcp"
 	| "skill"
 	| "instruction"
-	| "optional_auditor";
+	| "optional_auditor"
+	| "mediator"
+	| "classifier"
+	| "proxy";
 
 export interface SubtractiveProposal {
 	componentKind: SubtractiveComponentKind;
@@ -1072,6 +1082,9 @@ export function analyzeSubtractiveCandidates(
 			rec.capabilities.optionalAuditorsEnabled,
 			rec.capabilities.optionalAuditorsUsed,
 		);
+		track("mediator", rec.capabilities.enabledMediators ?? [], rec.capabilities.usedMediators ?? []);
+		track("classifier", rec.capabilities.enabledClassifiers ?? [], rec.capabilities.usedClassifiers ?? []);
+		track("proxy", rec.capabilities.enabledProxies ?? [], rec.capabilities.usedProxies ?? []);
 	}
 
 	const proposals: SubtractiveProposal[] = [];
@@ -1095,4 +1108,351 @@ export function analyzeSubtractiveCandidates(
 	}
 
 	return proposals.sort((a, b) => b.enabledCount - a.enabledCount || a.componentName.localeCompare(b.componentName));
+}
+
+// ---------------------------------------------------------------------------
+// 8. Provider-Aware Cache Switch Economics & Adaptive Bypass (Phase 3A.4)
+// ---------------------------------------------------------------------------
+
+/**
+ * Explicit cache-write tariff semantics per provider so we NEVER double-count
+ * base input + cache write on providers where cacheWrite is a replacement rate
+ * (e.g. Anthropic's 1.25x/2x replacement rate vs additive surcharge models).
+ * Adapted from TheoOliveira/pi-jev (MIT) without assuming universality.
+ */
+export type CacheWritePricingMode =
+	| "replacement_rate"
+	| "additive_surcharge"
+	| "included_in_input"
+	| "unknown";
+
+export interface ProviderCachePricing {
+	provider: string;
+	model: string;
+	inputUsdPerMTok: number | null;
+	cacheReadUsdPerMTok: number | null;
+	cacheWriteUsdPerMTok: number | null;
+	cacheWriteMode: CacheWritePricingMode;
+	/** True when changing thinking/effort level invalidates prompt cache (e.g. Anthropic budget_tokens). */
+	effortChangeInvalidatesCache: boolean | "unknown";
+	pricingVerifiedAt: string | null;
+}
+
+export interface CacheSwitchEconomicsInput {
+	prefixTokens: number | null;
+	currentPricing: ProviderCachePricing;
+	targetPricing: ProviderCachePricing;
+	startupUsdEq?: number | null;
+	sessionSwitchUsdEq?: number | null;
+	contextRebuildUsdEq?: number | null;
+	classificationUsdEq?: number | null;
+	expectedReworkDeltaUsdEq?: number | null;
+	/** Configurable confidence curve parameters (minConf..maxConf scaled by marginUsd / scaleUsd). */
+	confidenceCurve?: {
+		minConfidence: number;
+		maxConfidence: number;
+		scaleUsd: number;
+	};
+}
+
+export interface CacheSwitchEconomicsResult {
+	stayPrefixCostUsdEq: number | null;
+	switchPrefixCostUsdEq: number | null;
+	cacheLossUsdEq: number | null;
+	totalSwitchMarginUsdEq: number | null;
+	requiredConfidence: number | null;
+	effortChangePreservesCache: boolean | "unknown";
+	unknownFields: string[];
+}
+
+function computePrefixWriteUsd(tokens: number, pricing: ProviderCachePricing): number | null {
+	switch (pricing.cacheWriteMode) {
+		case "replacement_rate":
+			if (pricing.cacheWriteUsdPerMTok === null) return null;
+			return (tokens / 1_000_000) * pricing.cacheWriteUsdPerMTok;
+		case "additive_surcharge":
+			if (pricing.inputUsdPerMTok === null || pricing.cacheWriteUsdPerMTok === null) return null;
+			return (tokens / 1_000_000) * (pricing.inputUsdPerMTok + pricing.cacheWriteUsdPerMTok);
+		case "included_in_input":
+			if (pricing.inputUsdPerMTok === null) return null;
+			return (tokens / 1_000_000) * pricing.inputUsdPerMTok;
+		case "unknown":
+		default:
+			return null;
+	}
+}
+
+export function computeCacheSwitchEconomics(
+	input: CacheSwitchEconomicsInput,
+): CacheSwitchEconomicsResult {
+	const unknownFields: string[] = [];
+	const round6 = (n: number) => Math.round(n * 1_000_000) / 1_000_000;
+
+	const effortChangePreservesCache: boolean | "unknown" =
+		input.currentPricing.effortChangeInvalidatesCache === "unknown"
+			? "unknown"
+			: !input.currentPricing.effortChangeInvalidatesCache;
+
+	if (input.prefixTokens === null) {
+		unknownFields.push("prefixTokens");
+	}
+	if (input.currentPricing.cacheReadUsdPerMTok === null) {
+		unknownFields.push("currentPricing.cacheReadUsdPerMTok");
+	}
+	if (input.targetPricing.cacheWriteMode === "unknown") {
+		unknownFields.push("targetPricing.cacheWriteMode");
+	}
+
+	const stayPrefixCostUsdEq =
+		input.prefixTokens !== null && input.currentPricing.cacheReadUsdPerMTok !== null
+			? round6((input.prefixTokens / 1_000_000) * input.currentPricing.cacheReadUsdPerMTok)
+			: null;
+
+	const rawSwitchPrefix =
+		input.prefixTokens !== null ? computePrefixWriteUsd(input.prefixTokens, input.targetPricing) : null;
+	const switchPrefixCostUsdEq = rawSwitchPrefix !== null ? round6(rawSwitchPrefix) : null;
+	if (input.prefixTokens !== null && switchPrefixCostUsdEq === null) {
+		unknownFields.push("targetPricing.cacheWriteTariff");
+	}
+
+	const cacheLossUsdEq =
+		stayPrefixCostUsdEq !== null && switchPrefixCostUsdEq !== null
+			? round6(Math.max(0, switchPrefixCostUsdEq - stayPrefixCostUsdEq))
+			: null;
+
+	// Track explicit extra switching costs without treating null as 0.
+	const extraEntries: Array<[string, number | null | undefined]> = [
+		["startupUsdEq", input.startupUsdEq],
+		["sessionSwitchUsdEq", input.sessionSwitchUsdEq],
+		["contextRebuildUsdEq", input.contextRebuildUsdEq],
+		["classificationUsdEq", input.classificationUsdEq],
+		["expectedReworkDeltaUsdEq", input.expectedReworkDeltaUsdEq],
+	];
+	let extraSum = 0;
+	let hasUnknownExtra = false;
+	for (const [name, val] of extraEntries) {
+		if (val === undefined) continue;
+		if (val === null) {
+			hasUnknownExtra = true;
+			unknownFields.push(name);
+		} else {
+			extraSum += val;
+		}
+	}
+
+	const totalSwitchMarginUsdEq =
+		cacheLossUsdEq !== null && !hasUnknownExtra
+			? round6(Math.max(0, cacheLossUsdEq + extraSum))
+			: null;
+
+	const curve = input.confidenceCurve ?? {
+		minConfidence: 0.65,
+		maxConfidence: 0.95,
+		scaleUsd: 0.05,
+	};
+	const requiredConfidence =
+		totalSwitchMarginUsdEq !== null && curve.scaleUsd > 0
+			? Math.round(
+					(curve.minConfidence +
+						(curve.maxConfidence - curve.minConfidence) *
+							(1 - Math.exp(-totalSwitchMarginUsdEq / curve.scaleUsd))) *
+						10_000,
+				) / 10_000
+			: null;
+
+	return {
+		stayPrefixCostUsdEq,
+		switchPrefixCostUsdEq,
+		cacheLossUsdEq,
+		totalSwitchMarginUsdEq,
+		requiredConfidence,
+		effortChangePreservesCache,
+		unknownFields: [...new Set(unknownFields)],
+	};
+}
+
+export interface AdaptiveBypassInput {
+	/** Real serialized schema tokens for direct Stock exposure (`null` if unknown). */
+	directSchemaTokens: number | null;
+	/** Fixed per-turn tokens of the `idu_do` / proxy facade (`null` if unknown). */
+	mediatedFacadeTokens: number | null;
+	/** On-demand schema/signature tokens retrieved during the task (`null` if unknown). */
+	mediatedRetrievedTokens: number | null;
+	expectedTurns: number | null;
+	expectedDiscoveryTurns: number | null;
+	/** Expected prefix cache hit fraction in [0, 1] after turn 1 (`null` if unknown). */
+	expectedCacheHitRate: number | null;
+	pricing: ProviderCachePricing | null;
+	classificationCostUsdEq: number | null;
+	classificationLatencyMs: number | null;
+	/** Net startup/lazy-spawn cost delta (`mediated - direct`, negative when lazy spawn saves). */
+	startupDeltaUsdEq: number | null;
+	directReworkRate: number | null;
+	mediatedReworkRate: number | null;
+	reworkUnitCostUsdEq: number | null;
+	/** True when host client already defers tools natively (double-search risk). */
+	clientDefersToolsNatively: boolean;
+	/** True when `idu_do` is explicitly configured as always-loaded (`alwaysLoad` / `idu_do_only`). */
+	mediatorAlwaysLoaded?: boolean;
+	contextWindowTokens: number | null;
+	/** Safe fraction of context window usable by static tool schemas (default: 0.25). */
+	maxSchemaContextFraction?: number;
+	latencyUsdPerSecond?: number;
+}
+
+export interface AdaptiveBypassDecision {
+	recommendedMediation: "none" | "idu_do";
+	evidenceStatus: "computed" | "context_limit_forced" | "insufficient_evidence";
+	directExpectedUsdEq: number | null;
+	mediatedExpectedUsdEq: number | null;
+	/** Positive when `idu_do` is expected to save cost over direct exposure. */
+	netSavingsUsdEq: number | null;
+	doubleSearchRisk: boolean;
+	unknownFields: string[];
+	rationale: string;
+}
+
+/**
+ * Adaptive, threshold-free bypass evaluator for PODA and IDU-PI.
+ * NEVER uses a hardcoded tool-count threshold (such as 30-45 tools); instead
+ * models real serialized schema tokens, cache pricing semantics, turn count,
+ * discovery turns, classification overhead, latency, and rework rates.
+ */
+export function evaluateAdaptiveBypass(input: AdaptiveBypassInput): AdaptiveBypassDecision {
+	const unknownFields: string[] = [];
+	const doubleSearchRisk = input.clientDefersToolsNatively && !input.mediatorAlwaysLoaded;
+	const maxFrac = input.maxSchemaContextFraction ?? 0.25;
+	const round6 = (n: number) => Math.round(n * 1_000_000) / 1_000_000;
+
+	// 1. Hard context-window ceiling check when both values are known.
+	if (
+		input.directSchemaTokens !== null &&
+		input.contextWindowTokens !== null &&
+		input.directSchemaTokens > input.contextWindowTokens * maxFrac
+	) {
+		return {
+			recommendedMediation: "idu_do",
+			evidenceStatus: "context_limit_forced",
+			directExpectedUsdEq: null,
+			mediatedExpectedUsdEq: null,
+			netSavingsUsdEq: null,
+			doubleSearchRisk,
+			unknownFields,
+			rationale: `Direct schema footprint (${input.directSchemaTokens} tokens) exceeds ${(maxFrac * 100).toFixed(0)}% of context window (${input.contextWindowTokens}); mediation via idu_do or capsule pruning is required.`,
+		};
+	}
+
+	const requiredNumerics: Array<[string, number | null]> = [
+		["directSchemaTokens", input.directSchemaTokens],
+		["mediatedFacadeTokens", input.mediatedFacadeTokens],
+		["mediatedRetrievedTokens", input.mediatedRetrievedTokens],
+		["expectedTurns", input.expectedTurns],
+		["expectedDiscoveryTurns", input.expectedDiscoveryTurns],
+		["expectedCacheHitRate", input.expectedCacheHitRate],
+		["classificationCostUsdEq", input.classificationCostUsdEq],
+		["startupDeltaUsdEq", input.startupDeltaUsdEq],
+	];
+	for (const [field, val] of requiredNumerics) {
+		if (val === null) unknownFields.push(field);
+	}
+	if (!input.pricing) {
+		unknownFields.push("pricing");
+	} else {
+		if (input.pricing.inputUsdPerMTok === null) unknownFields.push("pricing.inputUsdPerMTok");
+		if (input.pricing.cacheReadUsdPerMTok === null) unknownFields.push("pricing.cacheReadUsdPerMTok");
+		if (input.pricing.cacheWriteMode === "unknown") unknownFields.push("pricing.cacheWriteMode");
+	}
+
+	if (unknownFields.length > 0) {
+		return {
+			recommendedMediation: "none",
+			evidenceStatus: "insufficient_evidence",
+			directExpectedUsdEq: null,
+			mediatedExpectedUsdEq: null,
+			netSavingsUsdEq: null,
+			doubleSearchRisk,
+			unknownFields: [...new Set(unknownFields)],
+			rationale: `Insufficient economic inputs (${unknownFields.join(", ")}); defaulting conservatively to subtractive bypass (none / Stock S0-S1) without fabricating unknown costs as zero.`,
+		};
+	}
+
+	const pricing = input.pricing!;
+	const turns = Math.max(1, input.expectedTurns!);
+	const discoveryTurns = Math.max(0, input.expectedDiscoveryTurns!) + (doubleSearchRisk ? 1 : 0);
+	const hitRate = Math.min(1, Math.max(0, input.expectedCacheHitRate!));
+	const inputRate = pricing.inputUsdPerMTok!;
+	const cacheReadRate = pricing.cacheReadUsdPerMTok!;
+
+	const surfaceCostOverTurns = (tokens: number, totalTurns: number): number | null => {
+		const turn1 = computePrefixWriteUsd(tokens, pricing);
+		if (turn1 === null) return null;
+		const followUpTurns = Math.max(0, totalTurns - 1);
+		const perFollowUp =
+			(tokens / 1_000_000) * (hitRate * cacheReadRate + (1 - hitRate) * inputRate);
+		return turn1 + followUpTurns * perFollowUp;
+	};
+
+	const directSurface = surfaceCostOverTurns(input.directSchemaTokens!, turns);
+	const mediatedSurface = surfaceCostOverTurns(
+		input.mediatedFacadeTokens!,
+		turns + discoveryTurns,
+	);
+	if (directSurface === null || mediatedSurface === null) {
+		return {
+			recommendedMediation: "none",
+			evidenceStatus: "insufficient_evidence",
+			directExpectedUsdEq: null,
+			mediatedExpectedUsdEq: null,
+			netSavingsUsdEq: null,
+			doubleSearchRisk,
+			unknownFields: ["pricing.cacheWriteTariff"],
+			rationale: "Target provider cache-write tariff is unknown; defaulting to bypass (none).",
+		};
+	}
+
+	// Retrieved on-demand schema tokens are injected after discovery (charged at input rate).
+	const retrievedCost = (input.mediatedRetrievedTokens! / 1_000_000) * inputRate;
+	const latencyWeight = input.latencyUsdPerSecond ?? DEFAULT_ADVISOR_POLICY.weights.latencyUsdPerSecond;
+	const classificationLatencyPenalty =
+		input.classificationLatencyMs !== null
+			? (input.classificationLatencyMs / 1000) * latencyWeight
+			: 0;
+
+	const reworkUnit = input.reworkUnitCostUsdEq ?? 0;
+	const directRework =
+		input.directReworkRate !== null && input.reworkUnitCostUsdEq !== null
+			? input.directReworkRate * reworkUnit
+			: 0;
+	const mediatedRework =
+		input.mediatedReworkRate !== null && input.reworkUnitCostUsdEq !== null
+			? input.mediatedReworkRate * reworkUnit
+			: 0;
+
+	const directExpectedUsdEq = round6(directSurface + directRework);
+	const mediatedExpectedUsdEq = round6(
+		mediatedSurface +
+			retrievedCost +
+			input.classificationCostUsdEq! +
+			classificationLatencyPenalty +
+			input.startupDeltaUsdEq! +
+			mediatedRework,
+	);
+	const netSavingsUsdEq = round6(directExpectedUsdEq - mediatedExpectedUsdEq);
+
+	const recommendedMediation: "none" | "idu_do" =
+		mediatedExpectedUsdEq < directExpectedUsdEq ? "idu_do" : "none";
+
+	return {
+		recommendedMediation,
+		evidenceStatus: "computed",
+		directExpectedUsdEq,
+		mediatedExpectedUsdEq,
+		netSavingsUsdEq,
+		doubleSearchRisk,
+		unknownFields: [],
+		rationale:
+			recommendedMediation === "idu_do"
+				? `idu_do expected cost ($${mediatedExpectedUsdEq}) beats direct exposure ($${directExpectedUsdEq}) by $${netSavingsUsdEq} across ${turns} turn(s) (discovery=${discoveryTurns}, cacheHit=${(hitRate * 100).toFixed(0)}%).`
+				: `Bypassing idu_do/proxy (Stock direct $${directExpectedUsdEq} <= mediated $${mediatedExpectedUsdEq}) saves $${Math.abs(netSavingsUsdEq)} across ${turns} turn(s)${doubleSearchRisk ? " and avoids native client double-search overhead" : ""}.`,
+	};
 }

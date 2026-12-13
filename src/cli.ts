@@ -938,6 +938,130 @@ async function main(): Promise<void> {
 			break;
 		}
 
+		case "do": {
+			if (args.includes("--help") || args.includes("-h")) {
+				console.log(
+					[
+						"Usage: idu-pi do <discover|resolve_direct|retrieve|invoke|prepare_specialist> [options]",
+						"",
+						"Opt-in capability manager ($0 offline by default; control plane owns authority).",
+						"Options:",
+						"  --catalog <file.json>     Passive capability catalog snapshot",
+						"  --query <text>            Query for discover/resolve_direct/retrieve",
+						"  --capability <id>         Canonical '<provider>::<name>' for invoke/retrieve",
+						"  --deterministic-only      Force L0 deterministic discovery",
+						"  --json                    Print JSON result",
+					].join("\n"),
+				);
+				break;
+			}
+			const { buildPassiveCatalogSnapshot, loadCatalogSnapshot } = await import("./capability-catalog.js");
+			const { createDefaultControlPlaneAuthority, executeIduDo } = await import("./idu-do.js");
+			const { loadTrustLedger, McpSecurityCore } = await import("./mcp-security-core.js");
+			const action = (args[1] ?? "discover") as
+				| "resolve_direct"
+				| "invoke"
+				| "retrieve"
+				| "discover"
+				| "prepare_specialist";
+			const getOpt = (flag: string): string | undefined => {
+				const idx = args.indexOf(flag);
+				return idx >= 0 && args[idx + 1] && !args[idx + 1].startsWith("-") ? args[idx + 1] : undefined;
+			};
+			const catalogPath = getOpt("--catalog");
+			const catalog = catalogPath
+				? loadCatalogSnapshot(catalogPath)
+				: buildPassiveCatalogSnapshot({ providers: [], capabilities: [] });
+			const securityCore = new McpSecurityCore({
+				ledger: loadTrustLedger(),
+				approvalAuthority: null,
+			});
+			const authority = createDefaultControlPlaneAuthority({
+				isWorker: process.env.IDU_WORKER === "true",
+			});
+			const res = await executeIduDo(
+				{
+					action,
+					taskId: getOpt("--task-id") ?? "cli-idu-do",
+					query: getOpt("--query"),
+					capabilityId: getOpt("--capability"),
+					deterministicOnly: args.includes("--deterministic-only"),
+				},
+				{ authority, catalog, securityCore },
+			);
+			console.log(JSON.stringify(res, null, 2));
+			if (!res.ok) process.exitCode = 1;
+			break;
+		}
+
+		case "security": {
+			const {
+				getSecurityLedgerPath,
+				loadTrustLedger,
+				McpSecurityCore,
+				saveTrustLedger,
+			} = await import("./mcp-security-core.js");
+			const sub = args[1] ?? "status";
+			if (sub === "--help" || sub === "-h") {
+				console.log(
+					[
+						"Usage: idu-pi security <status|quarantine|approve> [args]",
+						"",
+						"  status                              Inspect capability trust ledger",
+						"  quarantine <capabilityId> [--reason] Revoke/quarantine a capability",
+						"  approve <capabilityId>              Disabled in live mode until independent out-of-band authority exists",
+					].join("\n"),
+				);
+				break;
+			}
+			const ledgerPath = getSecurityLedgerPath();
+			const ledger = loadTrustLedger(ledgerPath);
+			const core = new McpSecurityCore({ ledger, approvalAuthority: null });
+			if (sub === "status") {
+				console.log(JSON.stringify({ ledgerPath, liveApprovalEnabled: false, ledger }, null, 2));
+				break;
+			}
+			if (sub === "quarantine") {
+				const capId = args[2];
+				if (!capId) {
+					console.error("Usage: idu-pi security quarantine <capabilityId> [--reason <text>]");
+					process.exitCode = 1;
+					break;
+				}
+				const rIdx = args.indexOf("--reason");
+				const reason = rIdx >= 0 && args[rIdx + 1] ? args[rIdx + 1] : "Manual CLI quarantine";
+				const entry = core.quarantineCapability({
+					capabilityId: capId,
+					actor: process.env.IDU_WORKER === "true" ? "worker:cli" : "operator:cli",
+					reason,
+				});
+				saveTrustLedger(core.getLedger(), ledgerPath);
+				console.log(JSON.stringify({ ok: true, entry }, null, 2));
+				break;
+			}
+			if (sub === "approve") {
+				// Condition 3: live approval stays disabled until an agent-independent
+				// authorization authority and out-of-band protected policy store exist.
+				console.log(
+					JSON.stringify(
+						{
+							ok: false,
+							code: "APPROVAL_DISABLED_NO_INDEPENDENT_AUTH",
+							reason:
+								"Live security approval is disabled: neither IDU_WORKER nor interactive CLI alone provides agent-independent authorization or tamper-resistant policy storage.",
+						},
+						null,
+						2,
+					),
+				);
+				process.exitCode = 1;
+				break;
+			}
+			console.error(`Unknown security subcommand "${sub}". Expected: status | quarantine | approve.`);
+			process.exitCode = 1;
+			break;
+		}
+
 		case "lab": {
 			const lab = await import("./lab.js");
 			const action = args[1] ?? "status";

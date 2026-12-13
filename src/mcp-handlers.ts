@@ -43,6 +43,9 @@ import type { EcosystemClaimKind } from "./ecosystem/types.js";
 import { listFleets, resolveEffectiveFleet } from "./fleets.js";
 import { CrossCliProcessManager } from "./process-manager.js";
 import { runPostflight, runPreflight, type ChangeMode } from "./quality.js";
+import { buildPassiveCatalogSnapshot } from "./capability-catalog.js";
+import { createDefaultControlPlaneAuthority, executeIduDo, type IduDoAction } from "./idu-do.js";
+import { loadTrustLedger, McpSecurityCore } from "./mcp-security-core.js";
 import { DEFAULT_DELEGATE_TIMEOUT_MS } from "./timeouts.js";
 
 /**
@@ -1020,4 +1023,67 @@ export const TOOL_HANDLERS: Record<string, (args: HandlerArgs) => Promise<unknow
 	idu_machine_inspect: handleMachineInspect,
 	idu_machine_lease: handleMachineLease,
 	idu_machine_reap: handleMachineReapDomain,
+};
+
+export async function handleIduDo(args: HandlerArgs): Promise<unknown> {
+	const action = String(args.action ?? "") as IduDoAction;
+	const validActions: readonly IduDoAction[] = [
+		"resolve_direct",
+		"invoke",
+		"retrieve",
+		"discover",
+		"prepare_specialist",
+	];
+	if (!validActions.includes(action)) {
+		return toolError(`Unknown idu_do action '${action}'. Expected: ${validActions.join(" | ")}.`);
+	}
+	const authority = createDefaultControlPlaneAuthority({
+		isWorker: process.env.IDU_WORKER === "true",
+	});
+	const catalog = buildPassiveCatalogSnapshot({ providers: [], capabilities: [] });
+	const securityCore = new McpSecurityCore({
+		ledger: loadTrustLedger(),
+		approvalAuthority: null, // Live approval stays disabled without out-of-band independent authority.
+	});
+	const result = await executeIduDo(
+		{
+			action,
+			taskId: typeof args.task_id === "string" && args.task_id.trim() ? args.task_id.trim() : "mcp-idu-do",
+			query: typeof args.query === "string" ? args.query : undefined,
+			capabilityId: typeof args.capability_id === "string" ? args.capability_id : undefined,
+			capabilityIds: Array.isArray(args.capability_ids)
+				? args.capability_ids.map((x) => String(x))
+				: undefined,
+			providerId: typeof args.provider_id === "string" ? args.provider_id : undefined,
+			deterministicOnly: Boolean(args.deterministic_only),
+			arguments:
+				args.arguments && typeof args.arguments === "object" && !Array.isArray(args.arguments)
+					? (args.arguments as Record<string, unknown>)
+					: undefined,
+			specialist:
+				typeof args.harness === "string" && typeof args.run_id === "string"
+					? {
+							harness: args.harness,
+							runId: args.run_id,
+							allowedMcps: Array.isArray(args.allowed_mcps)
+								? args.allowed_mcps.map((x) => String(x))
+								: undefined,
+						}
+					: undefined,
+		},
+		{
+			authority,
+			catalog,
+			securityCore,
+		},
+	);
+	return result.ok ? toolText(result) : toolError(JSON.stringify(result, null, 2));
+}
+
+/**
+ * Opt-in experimental handlers kept separate from canonical `TOOL_HANDLERS`
+ * so the 7-tool canonical surface remains untouched by default.
+ */
+export const EXPERIMENTAL_TOOL_HANDLERS: Record<string, (args: HandlerArgs) => Promise<unknown>> = {
+	idu_do: handleIduDo,
 };

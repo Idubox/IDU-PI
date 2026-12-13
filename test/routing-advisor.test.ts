@@ -13,8 +13,11 @@ import {
 	evaluateRouting,
 	readExperienceRecords,
 	summarizeExperienceForQuality,
+	computeCacheSwitchEconomics,
+	evaluateAdaptiveBypass,
 	type AccountQuotaState,
 	type EconomicBreakdown,
+	type ProviderCachePricing,
 	type RouteCandidate,
 	type TaskSignals,
 } from "../src/routing-advisor.js";
@@ -446,4 +449,205 @@ test("Persistent experience ledger appends versioned independent records (no Eng
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("3A.4 cache switch economics respects replacement_rate vs additive_surcharge and keeps unknown !== 0", () => {
+	const anthropicReplacement: ProviderCachePricing = {
+		provider: "anthropic",
+		model: "claude-sonnet",
+		inputUsdPerMTok: 3.0,
+		cacheReadUsdPerMTok: 0.3,
+		cacheWriteUsdPerMTok: 3.75, // 1.25x replacement rate (MUST NOT add 3.0 + 3.75 = 6.75!)
+		cacheWriteMode: "replacement_rate",
+		effortChangeInvalidatesCache: true,
+		pricingVerifiedAt: "2026-12-13T00:00:00.000Z",
+	};
+
+	const repRes = computeCacheSwitchEconomics({
+		prefixTokens: 100_000,
+		currentPricing: anthropicReplacement,
+		targetPricing: anthropicReplacement,
+	});
+	// Stay: 0.1 * 0.30 = $0.03; Switch: 0.1 * 3.75 = $0.375 (NOT $0.675!)
+	assert.equal(repRes.stayPrefixCostUsdEq, 0.03);
+	assert.equal(repRes.switchPrefixCostUsdEq, 0.375);
+	assert.equal(repRes.cacheLossUsdEq, 0.345);
+	assert.equal(repRes.effortChangePreservesCache, false);
+	assert.ok(repRes.requiredConfidence !== null && repRes.requiredConfidence > 0.9);
+
+	// Additive surcharge provider DOES sum input + surcharge.
+	const additivePricing: ProviderCachePricing = {
+		...anthropicReplacement,
+		provider: "additive-sim",
+		cacheWriteUsdPerMTok: 0.75,
+		cacheWriteMode: "additive_surcharge",
+		effortChangeInvalidatesCache: false,
+	};
+	const addRes = computeCacheSwitchEconomics({
+		prefixTokens: 100_000,
+		currentPricing: additivePricing,
+		targetPricing: additivePricing,
+	});
+	assert.equal(addRes.switchPrefixCostUsdEq, 0.375);
+	assert.equal(addRes.effortChangePreservesCache, true);
+
+	// Unknown cacheWriteMode returns null (never coerced to 0).
+	const unknownPricing: ProviderCachePricing = {
+		...anthropicReplacement,
+		cacheWriteMode: "unknown",
+	};
+	const unkRes = computeCacheSwitchEconomics({
+		prefixTokens: 100_000,
+		currentPricing: anthropicReplacement,
+		targetPricing: unknownPricing,
+	});
+	assert.equal(unkRes.switchPrefixCostUsdEq, null);
+	assert.equal(unkRes.totalSwitchMarginUsdEq, null);
+	assert.equal(unkRes.requiredConfidence, null);
+	assert.ok(unkRes.unknownFields.includes("targetPricing.cacheWriteMode"));
+});
+
+test("3A.4 adaptive bypass models real tokens/cache/rework without hardcoded tool counts and supports subtractive ablation of mediators/classifiers", () => {
+	const pricing: ProviderCachePricing = {
+		provider: "anthropic",
+		model: "claude-sonnet",
+		inputUsdPerMTok: 3.0,
+		cacheReadUsdPerMTok: 0.3,
+		cacheWriteUsdPerMTok: 3.75,
+		cacheWriteMode: "replacement_rate",
+		effortChangeInvalidatesCache: true,
+		pricingVerifiedAt: "2026-12-13T00:00:00.000Z",
+	};
+
+	// Small direct schema (2,000 tokens) vs facade (1,500 tokens + 1 discovery turn + rework risk) -> bypass!
+	const smallBypass = evaluateAdaptiveBypass({
+		directSchemaTokens: 2_000,
+		mediatedFacadeTokens: 1_500,
+		mediatedRetrievedTokens: 900,
+		expectedTurns: 4,
+		expectedDiscoveryTurns: 1,
+		expectedCacheHitRate: 0.85,
+		pricing,
+		classificationCostUsdEq: 0.001,
+		classificationLatencyMs: 500,
+		startupDeltaUsdEq: 0,
+		directReworkRate: 0.05,
+		mediatedReworkRate: 0.08,
+		reworkUnitCostUsdEq: 0.2,
+		clientDefersToolsNatively: false,
+		contextWindowTokens: 200_000,
+	});
+	assert.equal(smallBypass.evidenceStatus, "computed");
+	assert.equal(smallBypass.recommendedMediation, "none");
+
+	// Massive direct schema (40,000 tokens) vs lean idu_do_only facade (400 tokens) -> use idu_do!
+	const largeMediate = evaluateAdaptiveBypass({
+		directSchemaTokens: 40_000,
+		mediatedFacadeTokens: 400,
+		mediatedRetrievedTokens: 1_000,
+		expectedTurns: 6,
+		expectedDiscoveryTurns: 1,
+		expectedCacheHitRate: 0.8,
+		pricing,
+		classificationCostUsdEq: 0,
+		classificationLatencyMs: 5,
+		startupDeltaUsdEq: 0,
+		directReworkRate: 0.05,
+		mediatedReworkRate: 0.05,
+		reworkUnitCostUsdEq: 0.2,
+		clientDefersToolsNatively: false,
+		mediatorAlwaysLoaded: true,
+		contextWindowTokens: 200_000,
+	});
+	assert.equal(largeMediate.evidenceStatus, "computed");
+	assert.equal(largeMediate.recommendedMediation, "idu_do");
+	assert.ok((largeMediate.netSavingsUsdEq ?? 0) > 0);
+
+	// Unknown inputs stay honest ("insufficient_evidence", conservative bypass).
+	const unkBypass = evaluateAdaptiveBypass({
+		directSchemaTokens: null,
+		mediatedFacadeTokens: 400,
+		mediatedRetrievedTokens: null,
+		expectedTurns: 3,
+		expectedDiscoveryTurns: 1,
+		expectedCacheHitRate: null,
+		pricing,
+		classificationCostUsdEq: 0,
+		classificationLatencyMs: 5,
+		startupDeltaUsdEq: 0,
+		directReworkRate: null,
+		mediatedReworkRate: null,
+		reworkUnitCostUsdEq: null,
+		clientDefersToolsNatively: false,
+		contextWindowTokens: 200_000,
+	});
+	assert.equal(unkBypass.evidenceStatus, "insufficient_evidence");
+	assert.equal(unkBypass.recommendedMediation, "none");
+	assert.equal(unkBypass.netSavingsUsdEq, null);
+
+	// Subtractive ablation can target unused mediators, proxies, and classifiers!
+	const rec = createExperienceRecord({
+		sourceKind: "observed_production",
+		task: { taskId: "t-sub-3a4", taskClass: "small_edit", dataClass: "D1", divisible: false, requiresWrite: true },
+		configuration: {
+			routeClass: "R1_SINGLE_EXECUTOR",
+			mechanism: "new_stock_session",
+			harness: "codex",
+			cliVersion: "0.1.0",
+			model: "gpt-5",
+			billingKind: "subscription",
+			effectiveProvider: "openai",
+			effectiveEndpoint: "openai",
+			effectiveAccount: "acct-1",
+			capsuleIsolation: "certified",
+			configHash: "h1",
+			policyVersion: "poda-advisor/v0.2",
+		},
+		capabilities: {
+			enabledMcps: [],
+			usedMcps: [],
+			enabledSkills: [],
+			usedSkills: [],
+			enabledInstructions: [],
+			usedInstructions: [],
+			optionalAuditorsEnabled: [],
+			optionalAuditorsUsed: [],
+			enabledMediators: ["idu_do"],
+			usedMediators: [],
+			enabledClassifiers: ["optional-l1-classifier"],
+			usedClassifiers: [],
+			enabledProxies: ["external-mcp-proxy"],
+			usedProxies: [],
+			mandatoryControls: ["independent_verifier"],
+		},
+		consumption: {
+			meteredCostUsd: null,
+			apiEquivalentUsd: 0.1,
+			quotaDeltaByAccount: {},
+			latencyMs: 5_000,
+			overhead: baseOverhead({ coordinationIncludedInParentTelemetry: true }),
+		},
+		outcome: {
+			verifiedPass: true,
+			visiblePass: true,
+			hiddenPass: true,
+			defectsCount: 0,
+			reworkAttempts: 0,
+			delegationsCompleted: 0,
+			blockedAttempts: 0,
+			failureClass: null,
+		},
+		evidence: {
+			runId: "r-sub-1",
+			commitRef: null,
+			diffLinesAdded: 1,
+			diffLinesRemoved: 0,
+			evidenceRefs: [],
+			limitations: [],
+		},
+	});
+	const proposals = analyzeSubtractiveCandidates([rec]);
+	assert.ok(proposals.some((p) => p.componentKind === "mediator" && p.componentName === "idu_do"));
+	assert.ok(proposals.some((p) => p.componentKind === "classifier" && p.componentName === "optional-l1-classifier"));
+	assert.ok(proposals.some((p) => p.componentKind === "proxy" && p.componentName === "external-mcp-proxy"));
 });
