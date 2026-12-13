@@ -1,0 +1,348 @@
+/**
+ * PODA P03.0 — Predictive Circuit (Versioned Immutable PredictionRecord + Append-Only Deviations)
+ *
+ * Records explicit pre-execution predictions BEFORE running any model or tool,
+ * preserving `unknown` strictly as `null` (NEVER fabricating estimates without
+ * sufficient evidence), and links post-execution experiences as well as defects
+ * discovered AFTER task completion via append-only deviation records.
+ *
+ * Hard epistemic guardrails:
+ *  - `PredictionRecord` is versioned (`schemaVersion: 1`), checksummed, and immutable.
+ *  - No autonomous learning, auto-editing, or self-repair is implemented here.
+ */
+import { createHash, randomUUID } from "node:crypto";
+import type { ConfidenceGrade, DataClass, ExperienceRecord } from "../routing-advisor.js";
+import type { PlannedBackpack } from "./backpack-planner.js";
+import { appendCheckedJsonl, readCheckedJsonlWithRecovery } from "./stores.js";
+
+export interface PredictionEstimates {
+	grossTokens: number | null;
+	newTokens: number | null;
+	window5hPp: number | null;
+	windowWeeklyPp: number | null;
+	meteredCostUsd: number | null;
+	additionalMonetarySpendUsd: number | null;
+	apiEquivalentUsd: number | null;
+	latencyMs: number | null;
+}
+
+export interface PredictionQualityExpectation {
+	/** Expected verified pass probability in [0, 1], or `null` when evidence is insufficient. */
+	expectedPassRate: number | null;
+	confidenceGrade: ConfidenceGrade;
+	evidenceSampleSize: number;
+	uncertaintyNote: string;
+}
+
+export interface PredictionRiskAssessment {
+	riskLevel: "low" | "medium" | "high" | "unknown";
+	predictedImpact: string;
+	dataClass: DataClass;
+	requiresWrite: boolean;
+}
+
+export interface RejectedAlternativeSummary {
+	alternativeId: string;
+	kind: "route" | "model" | "capability" | "methodology" | "session";
+	reason: string;
+}
+
+export interface PredictionRecord {
+	readonly schemaVersion: 1;
+	readonly predictionId: string;
+	readonly recordedAt: string;
+	readonly taskId: string;
+	readonly projectId: string;
+	readonly planId: string;
+	readonly experimentRunId: string | null;
+	readonly commitRef: string | null;
+	/** False when empirical evidence is absent/insufficient; guarantees numeric estimates stay `null` rather than invented. */
+	readonly evidenceSufficientForNumericEstimates: boolean;
+	readonly estimates: Readonly<PredictionEstimates>;
+	readonly expectedQuality: Readonly<PredictionQualityExpectation>;
+	readonly expectedRisk: Readonly<PredictionRiskAssessment>;
+	readonly plannedCapabilities: ReadonlyArray<{ id: string; reason: string }>;
+	readonly plannedMethodology: string | null;
+	readonly plannedVerification: string[];
+	readonly rejectedAlternatives: ReadonlyArray<Readonly<RejectedAlternativeSummary>>;
+	/** SHA-256 over the immutable prediction payload for tamper/corruption detection. */
+	readonly recordHashSha256: string;
+}
+
+export interface CreatePredictionRecordInput {
+	taskId: string;
+	projectId: string;
+	plan: PlannedBackpack;
+	dataClass: DataClass;
+	requiresWrite: boolean;
+	predictedImpact: string;
+	riskLevel?: "low" | "medium" | "high" | "unknown";
+	plannedVerification?: string[];
+	rejectedAlternatives?: RejectedAlternativeSummary[];
+	experimentRunId?: string | null;
+	commitRef?: string | null;
+	/** Empirical sample size backing numeric estimates (`0` => insufficient evidence => numeric estimates MUST stay `null`!). */
+	evidenceSampleSize: number;
+	confidenceGrade?: ConfidenceGrade;
+	uncertaintyNote?: string;
+	estimates?: Partial<PredictionEstimates>;
+	expectedPassRate?: number | null;
+	nowFn?: () => string;
+}
+
+export interface PredictionDeviationDeltas {
+	grossTokensDelta: number | null;
+	newTokensDelta: number | null;
+	window5hPpDelta: number | null;
+	windowWeeklyPpDelta: number | null;
+	additionalMonetarySpendUsdDelta: number | null;
+	latencyMsDelta: number | null;
+}
+
+export interface PredictionDeviationRecord {
+	readonly schemaVersion: 1;
+	readonly deviationId: string;
+	readonly recordedAt: string;
+	readonly predictionId: string;
+	readonly experienceId: string;
+	readonly taskId: string;
+	readonly discoveryTiming: "immediate_post_execution" | "post_completion_delayed";
+	readonly deltas: Readonly<PredictionDeviationDeltas>;
+	readonly verifiedPassActual: boolean | null;
+	readonly defectsDiscovered: number | null;
+	readonly defectSummary: string | null;
+	readonly notes: string[];
+	/** Hard P03.0 invariant: deviations are observational records only (zero autonomous learning/auto-edit). */
+	readonly autonomousLearningApplied: false;
+	readonly autoEditForbidden: true;
+}
+
+function nullableDelta(actual: number | null | undefined, predicted: number | null | undefined): number | null {
+	if (
+		typeof actual !== "number" ||
+		!Number.isFinite(actual) ||
+		typeof predicted !== "number" ||
+		!Number.isFinite(predicted)
+	) {
+		return null;
+	}
+	return Math.round((actual - predicted) * 10000) / 10000;
+}
+
+/**
+ * Constructs a versioned, checksummed, deeply frozen `PredictionRecord`.
+ * Enforces epistemic honesty: when `evidenceSampleSize <= 0`, numeric predictions
+ * are forced to `null` (`unknown !== 0`) so the system never invents fake numbers.
+ */
+export function createPredictionRecord(input: CreatePredictionRecordInput): PredictionRecord {
+	const recordedAt = input.nowFn ? input.nowFn() : new Date().toISOString();
+	const predictionId = `pred-${randomUUID()}`;
+	const sufficient = Number.isFinite(input.evidenceSampleSize) && input.evidenceSampleSize > 0;
+
+	const rawEst = input.estimates ?? {};
+	const estimates: PredictionEstimates = sufficient
+		? {
+				grossTokens: rawEst.grossTokens ?? null,
+				newTokens: rawEst.newTokens ?? null,
+				window5hPp: rawEst.window5hPp ?? null,
+				windowWeeklyPp: rawEst.windowWeeklyPp ?? null,
+				meteredCostUsd: rawEst.meteredCostUsd ?? null,
+				additionalMonetarySpendUsd: rawEst.additionalMonetarySpendUsd ?? null,
+				apiEquivalentUsd: rawEst.apiEquivalentUsd ?? null,
+				latencyMs: rawEst.latencyMs ?? null,
+			}
+		: {
+				grossTokens: null,
+				newTokens: null,
+				window5hPp: null,
+				windowWeeklyPp: null,
+				meteredCostUsd: null,
+				additionalMonetarySpendUsd: null,
+				apiEquivalentUsd: null,
+				latencyMs: null,
+			};
+
+	const expectedQuality: PredictionQualityExpectation = {
+		expectedPassRate: sufficient ? (input.expectedPassRate ?? null) : null,
+		confidenceGrade: sufficient ? (input.confidenceGrade ?? "exploratory_low_n") : "none",
+		evidenceSampleSize: Math.max(0, Math.floor(input.evidenceSampleSize)),
+		uncertaintyNote:
+			input.uncertaintyNote ??
+			(sufficient
+				? `Backed by n=${Math.floor(input.evidenceSampleSize)} prior observation(s); uncertainty remains non-zero.`
+				: "Insufficient empirical evidence (n=0); numeric predictions intentionally left null (unknown !== 0)."),
+	};
+
+	const rejectedAlternatives: RejectedAlternativeSummary[] = [
+		...(input.rejectedAlternatives ?? []),
+		...input.plan.rejected.map((r) => ({
+			alternativeId: r.id,
+			kind: "capability" as const,
+			reason: `${r.reasonCode}: ${r.detail}`,
+		})),
+	];
+
+	const unsignedBody = {
+		schemaVersion: 1 as const,
+		predictionId,
+		recordedAt,
+		taskId: input.taskId,
+		projectId: input.projectId,
+		planId: input.plan.planId,
+		experimentRunId: input.experimentRunId ?? null,
+		commitRef: input.commitRef ?? null,
+		evidenceSufficientForNumericEstimates: sufficient,
+		estimates,
+		expectedQuality,
+		expectedRisk: {
+			riskLevel: input.riskLevel ?? (input.requiresWrite ? "medium" : "low"),
+			predictedImpact: input.predictedImpact,
+			dataClass: input.dataClass,
+			requiresWrite: input.requiresWrite,
+		},
+		plannedCapabilities: input.plan.selected.map((s) => ({ id: s.id, reason: s.reason })),
+		plannedMethodology: input.plan.proposals.methodologyId,
+		plannedVerification: input.plannedVerification ?? [input.plan.proposals.auditLevel],
+		rejectedAlternatives,
+	};
+
+	const recordHashSha256 = createHash("sha256").update(JSON.stringify(unsignedBody)).digest("hex");
+	const record: PredictionRecord = { ...unsignedBody, recordHashSha256 };
+
+	Object.freeze(record.estimates);
+	Object.freeze(record.expectedQuality);
+	Object.freeze(record.expectedRisk);
+	Object.freeze(record.plannedCapabilities);
+	Object.freeze(record.plannedVerification);
+	Object.freeze(record.rejectedAlternatives);
+	return Object.freeze(record);
+}
+
+/**
+ * Verifies the SHA-256 hash of a persisted `PredictionRecord` to detect corruption or tampering.
+ */
+export function verifyPredictionRecordIntegrity(record: PredictionRecord): boolean {
+	const { recordHashSha256, ...unsignedBody } = record;
+	const recomputed = createHash("sha256").update(JSON.stringify(unsignedBody)).digest("hex");
+	return recomputed === recordHashSha256;
+}
+
+/**
+ * Computes an append-only `PredictionDeviationRecord` linking a pre-execution `PredictionRecord`
+ * with an observed `ExperienceRecord` (`actual - predicted`, preserving `unknown` as `null`).
+ */
+export function computePredictionDeviation(params: {
+	prediction: PredictionRecord;
+	experience: ExperienceRecord;
+	accountKey?: string;
+	notes?: string[];
+	nowFn?: () => string;
+}): PredictionDeviationRecord {
+	const { prediction, experience } = params;
+	const qDelta =
+		params.accountKey && experience.consumption.quotaDeltaByAccount[params.accountKey]
+			? experience.consumption.quotaDeltaByAccount[params.accountKey]
+			: Object.values(experience.consumption.quotaDeltaByAccount)[0] ?? null;
+
+	const deltas: PredictionDeviationDeltas = {
+		grossTokensDelta: nullableDelta(
+			experience.consumption.tokens?.grossTokens,
+			prediction.estimates.grossTokens,
+		),
+		newTokensDelta: nullableDelta(
+			experience.consumption.tokens?.newTokens,
+			prediction.estimates.newTokens,
+		),
+		window5hPpDelta: nullableDelta(qDelta?.window5hPp, prediction.estimates.window5hPp),
+		windowWeeklyPpDelta: nullableDelta(qDelta?.windowWeeklyPp, prediction.estimates.windowWeeklyPp),
+		additionalMonetarySpendUsdDelta: nullableDelta(
+			experience.consumption.additionalMonetarySpendUsd,
+			prediction.estimates.additionalMonetarySpendUsd,
+		),
+		latencyMsDelta: nullableDelta(experience.consumption.latencyMs, prediction.estimates.latencyMs),
+	};
+
+	return Object.freeze({
+		schemaVersion: 1 as const,
+		deviationId: `dev-${randomUUID()}`,
+		recordedAt: params.nowFn ? params.nowFn() : new Date().toISOString(),
+		predictionId: prediction.predictionId,
+		experienceId: experience.experienceId,
+		taskId: prediction.taskId,
+		discoveryTiming: "immediate_post_execution" as const,
+		deltas: Object.freeze(deltas),
+		verifiedPassActual: experience.outcome.verifiedPass,
+		defectsDiscovered: experience.outcome.defectsCount,
+		defectSummary: experience.outcome.failureClass ?? null,
+		notes: params.notes ?? [],
+		autonomousLearningApplied: false as const,
+		autoEditForbidden: true as const,
+	});
+}
+
+/**
+ * Records a defect discovered AFTER task completion (e.g., regression found in review,
+ * CI, or production) linked back to both the original `PredictionRecord` and `ExperienceRecord`.
+ */
+export function createDelayedDefectDeviation(params: {
+	predictionId: string;
+	experienceId: string;
+	taskId: string;
+	defectsDiscovered: number;
+	defectSummary: string;
+	notes?: string[];
+	nowFn?: () => string;
+}): PredictionDeviationRecord {
+	return Object.freeze({
+		schemaVersion: 1 as const,
+		deviationId: `dev-${randomUUID()}`,
+		recordedAt: params.nowFn ? params.nowFn() : new Date().toISOString(),
+		predictionId: params.predictionId,
+		experienceId: params.experienceId,
+		taskId: params.taskId,
+		discoveryTiming: "post_completion_delayed" as const,
+		deltas: Object.freeze({
+			grossTokensDelta: null,
+			newTokensDelta: null,
+			window5hPpDelta: null,
+			windowWeeklyPpDelta: null,
+			additionalMonetarySpendUsdDelta: null,
+			latencyMsDelta: null,
+		}),
+		verifiedPassActual: false,
+		defectsDiscovered: params.defectsDiscovered,
+		defectSummary: params.defectSummary,
+		notes: params.notes ?? [],
+		autonomousLearningApplied: false as const,
+		autoEditForbidden: true as const,
+	});
+}
+
+export function appendPredictionRecord(filePath: string, record: PredictionRecord): void {
+	appendCheckedJsonl(filePath, record);
+}
+
+export function readPredictionRecords(filePath: string): {
+	records: PredictionRecord[];
+	corruptedLines: number;
+} {
+	const res = readCheckedJsonlWithRecovery<PredictionRecord>(filePath);
+	const valid = res.records.filter((r: PredictionRecord) => verifyPredictionRecordIntegrity(r));
+	const tamperedCount = res.records.length - valid.length;
+	return { records: valid, corruptedLines: res.recoveredSkippedLines + tamperedCount };
+}
+
+export function appendPredictionDeviation(
+	filePath: string,
+	deviation: PredictionDeviationRecord,
+): void {
+	appendCheckedJsonl(filePath, deviation);
+}
+
+export function readPredictionDeviations(filePath: string): {
+	records: PredictionDeviationRecord[];
+	corruptedLines: number;
+} {
+	const res = readCheckedJsonlWithRecovery<PredictionDeviationRecord>(filePath);
+	return { records: res.records, corruptedLines: res.recoveredSkippedLines };
+}
