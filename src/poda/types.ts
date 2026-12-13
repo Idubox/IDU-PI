@@ -352,6 +352,10 @@ export interface PodaExecutorResponse {
 	capsuleIsolation?: CapsuleIsolationLevel;
 	/** Explicit config/prompt residuals (e.g. Codex `~/.codex/AGENTS.md` under `--ignore-user-config`). */
 	capsuleResiduals?: string[];
+	/** Requested provider service/speed tier (e.g. `"fast"`), strictly separate from `observedServiceTier`. */
+	requestedServiceTier?: string | null;
+	/** Effectively observed service/speed tier echoed by provider stream, or `null` when unknown. */
+	observedServiceTier?: string | null;
 	/** Number of actual OS agent processes spawned (0 for dry-run/simulated, 1 for real spawn). */
 	agentProcessesStarted?: number;
 	/** Raw provider stream events (`step_finish` for OpenCode, `turn.completed` for Codex). */

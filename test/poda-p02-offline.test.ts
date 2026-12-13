@@ -171,8 +171,8 @@ test("P02.0 Codex driver preserves stock_with_residuals, documents AGENTS.md/ski
 		mkdirSync(join(codexDir, "rules"), { recursive: true });
 		writeFileSync(join(codexDir, "AGENTS.md"), "# residual instructions", "utf8");
 
-		const cfg = makeCodexConfig(dir, dir);
-		const extraOverrides = REAL_HARNESS_DRIVERS.codex.buildExtraCodexConfigOverrides!(cfg);
+		const codexCfg = makeCodexConfig(dir, dir);
+		const extraOverrides = REAL_HARNESS_DRIVERS.codex.buildExtraCodexConfigOverrides!(codexCfg);
 		assert.deepEqual(extraOverrides, ['service_tier="fast"']);
 
 		const minimalCfg: IduConfig = {
@@ -185,8 +185,8 @@ test("P02.0 Codex driver preserves stock_with_residuals, documents AGENTS.md/ski
 		const built = buildWorkerArgs(
 			{
 				harness: "codex",
-				model: cfg.modelAttestation.model,
-				effort: cfg.modelAttestation.effort ?? undefined,
+				model: codexCfg.modelAttestation.model,
+				effort: codexCfg.modelAttestation.effort ?? undefined,
 				permissions: "workspace",
 				timeoutMs: 60_000,
 			},
@@ -195,16 +195,31 @@ test("P02.0 Codex driver preserves stock_with_residuals, documents AGENTS.md/ski
 			minimalCfg,
 			{ stock: true, homeDir: dir, capsuleCodexMcpOverrides: extraOverrides },
 		);
+		const safeArgs = REAL_HARNESS_DRIVERS.codex.transformBuiltArgs!(built.args, codexCfg);
 
-		assert.ok(built.args.includes("--ignore-user-config"));
 		assert.equal(
-			built.args.includes("--ignore-rules"),
+			safeArgs.includes("--dangerously-bypass-approvals-and-sandbox"),
+			false,
+			"P02.1 Correction #1: --dangerously-bypass-approvals-and-sandbox MUST be eliminated",
+		);
+		assert.deepEqual(safeArgs.slice(0, 5), [
+			"--sandbox",
+			"workspace-write",
+			"--ask-for-approval",
+			"never",
+			"exec",
+		]);
+		assert.ok(safeArgs.includes("--ignore-user-config"));
+		assert.equal(
+			safeArgs.includes("--ignore-rules"),
 			false,
 			"Must NOT force --ignore-rules unconditionally (would strip mandatory project execpolicy .rules)",
 		);
-		assert.ok(built.args.includes('service_tier="fast"'));
-		assert.ok(built.args.includes('model_reasoning_effort="medium"'));
-		assert.ok(built.args.includes("gpt-6.3-astra"));
+		assert.ok(safeArgs.includes('service_tier="fast"'));
+		assert.ok(safeArgs.includes('model_reasoning_effort="medium"'));
+		assert.ok(safeArgs.includes("gpt-6.3-astra"));
+
+		const cfg = codexCfg;
 
 		const residuals = REAL_HARNESS_DRIVERS.codex.collectKnownHostResiduals!(dir);
 		assert.ok(residuals.some((r) => r.includes("AGENTS.md")));
@@ -278,17 +293,42 @@ test("P02.0 Quota safety validates freshness, model availability, conservative r
 		});
 		assert.ok(reserveViolations.some((v) => v.detail.includes("reserve floor")));
 
-		// 4. Experiment quota cap (5pp 5h / 2pp weekly) blocks when reached.
+		// 4. Experiment quota cap (5pp 5h / 2pp weekly) enforces cumulative + conservative next-turn estimate!
+		//    3.0pp observed < 5pp max, YET 3.0 + 2.5 = 5.5 > 5pp -> MUST block BEFORE Turn 2 (Correction #3)!
+		const expCap5hViolations = validateLiveQuotaSnapshot({
+			snapshot: makeQuotaSnapshot({ capturedAt: "2026-12-13T16:09:30.000Z" }),
+			config: cfg,
+			cumulativeUsage: {
+				...createEmptyCumulativeUsage(),
+				observed5hPpUsed: 3.0,
+			},
+			nowMs,
+		});
+		assert.ok(expCap5hViolations.some((v) => v.detail.includes("Experiment 5h quota cap")));
+
+		//    1.2pp observed < 2pp max, YET 1.2 + 1.0 = 2.2 > 2pp -> MUST block BEFORE Turn 2!
 		const expCapViolations = validateLiveQuotaSnapshot({
 			snapshot: makeQuotaSnapshot({ capturedAt: "2026-12-13T16:09:30.000Z" }),
 			config: cfg,
 			cumulativeUsage: {
 				...createEmptyCumulativeUsage(),
-				observedWeeklyPpUsed: 2,
+				observedWeeklyPpUsed: 1.2,
 			},
 			nowMs,
 		});
 		assert.ok(expCapViolations.some((v) => v.detail.includes("Experiment weekly quota cap")));
+
+		// 4b. Uncertain/reset post-turn quota fails closed BEFORE Turn 2 (Correction #4)!
+		const uncertainViolations = validateLiveQuotaSnapshot({
+			snapshot: makeQuotaSnapshot({ capturedAt: "2026-12-13T16:09:30.000Z" }),
+			config: cfg,
+			cumulativeUsage: {
+				...createEmptyCumulativeUsage(),
+				quotaBudgetUncertainReason: "Post-turn quota attribution unverified (window_reset_unattributable).",
+			},
+			nowMs,
+		});
+		assert.ok(uncertainViolations.some((v) => v.code === "QUOTA_UNKNOWN_FAIL_CLOSED"));
 
 		// 5. Window reset mid-turn -> delta MUST be `null` (`window_reset_unattributable`), NEVER negative or bogus!
 		const resetDelta = evaluateObservedQuotaDelta(
@@ -499,6 +539,14 @@ test("P02.0 Simulated Codex + OpenCode shared PodaController validates codex_inc
 		assert.equal(tCodex.inferenceTelemetry.tokenUsage?.firstStepCacheReuseRatio, null);
 		assert.equal(codexAdapter.auditLog[0].capsuleIsolation, "stock_with_residuals");
 		assert.equal(codexAdapter.auditLog[0].osIsolation.kernelSandboxActive, false);
+		assert.equal(codexAdapter.auditLog[0].osIsolation.nativeCliSandboxFlag, "workspace-write");
+		assert.equal(
+			codexAdapter.auditLog[0].args.includes("--dangerously-bypass-approvals-and-sandbox"),
+			false,
+		);
+		assert.equal(codexAdapter.auditLog[0].requestedServiceTier, "fast");
+		// P02.1 Correction #6: stream did not echo service_tier -> observedServiceTier MUST stay null (unknown)!
+		assert.equal(codexAdapter.auditLog[0].observedServiceTier, null);
 		assert.equal(codexAdapter.getCumulativeUsage().observed5hPpUsed, 1.8);
 		assert.equal(codexAdapter.getCumulativeUsage().observedWeeklyPpUsed, 0.4);
 

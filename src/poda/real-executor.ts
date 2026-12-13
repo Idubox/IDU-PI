@@ -135,6 +135,8 @@ export interface CumulativeLiveBudgetUsage {
 	observed5hPpUsed: number;
 	/** Cumulative account quota delta observed on weekly window during this experiment (concurrent usage possible). */
 	observedWeeklyPpUsed: number;
+	/** Non-null when a previous turn's post-turn quota delta was unknown/stale/reset, blocking subsequent spawns fail-closed. */
+	quotaBudgetUncertainReason?: string | null;
 	lastUpdatedAt: string | null;
 }
 
@@ -226,6 +228,9 @@ export interface RealHarnessDriverSpec {
 	isValidNativeSessionId(nativeId: string): boolean;
 	nativeSessionFormatHint: string;
 	buildExtraCodexConfigOverrides?(config: RealStockExecutorConfig): string[];
+	/** Optional post-processor for CLI args (e.g. enforcing Codex safe native sandbox flags without mutating traditional cmdline.ts). */
+	transformBuiltArgs?(args: string[], config: RealStockExecutorConfig): string[];
+	nativeCliSandboxFlag?: string | null;
 	collectKnownHostResiduals?(homeDir: string | undefined): string[];
 	defaultQuotaReader?: () => Promise<QuotaSnapshot>;
 }
@@ -272,6 +277,7 @@ export const REAL_HARNESS_DRIVERS: Record<SupportedRealStockHarness, RealHarness
 		supportsPerStepFirstStepCache: false,
 		isValidNativeSessionId: (id) => isUuid(id),
 		nativeSessionFormatHint: "UUID thread_id",
+		nativeCliSandboxFlag: "workspace-write",
 		buildExtraCodexConfigOverrides: (cfg) => {
 			const overrides: string[] = [];
 			const tier = cfg.modelAttestation.serviceTier?.trim();
@@ -279,6 +285,14 @@ export const REAL_HARNESS_DRIVERS: Record<SupportedRealStockHarness, RealHarness
 				overrides.push(`service_tier=${JSON.stringify(tier)}`);
 			}
 			return overrides;
+		},
+		transformBuiltArgs: (args) => {
+			// P02.1 Correction #1 & #2: NEVER pass --dangerously-bypass-approvals-and-sandbox!
+			// On codex-cli 0.177.3, top-level `--sandbox workspace-write --ask-for-approval never`
+			// placed BEFORE `exec` works identically for both `exec` and `exec resume <UUID>`
+			// while preserving Codex's native restricted-token workspace-write sandbox.
+			const filtered = args.filter((a) => a !== "--dangerously-bypass-approvals-and-sandbox");
+			return ["--sandbox", "workspace-write", "--ask-for-approval", "never", ...filtered];
 		},
 		collectKnownHostResiduals: collectCodexHostResiduals,
 		defaultQuotaReader: () => codexQuotaSource.read(),
@@ -296,6 +310,7 @@ export function createEmptyCumulativeUsage(): CumulativeLiveBudgetUsage {
 		observedMeteredUsd: 0,
 		observed5hPpUsed: 0,
 		observedWeeklyPpUsed: 0,
+		quotaBudgetUncertainReason: null,
 		lastUpdatedAt: null,
 	};
 }
@@ -322,6 +337,10 @@ export function loadCumulativeLiveBudgetUsage(filePath: string): CumulativeLiveB
 			typeof read.data.observedWeeklyPpUsed === "number" && Number.isFinite(read.data.observedWeeklyPpUsed)
 				? read.data.observedWeeklyPpUsed
 				: 0,
+		quotaBudgetUncertainReason:
+			typeof read.data.quotaBudgetUncertainReason === "string"
+				? read.data.quotaBudgetUncertainReason
+				: null,
 	};
 }
 
@@ -499,17 +518,34 @@ export function validateLiveQuotaSnapshot(params: {
 		});
 	}
 
-	// Enforce maximum authorized quota consumption for THIS experiment across restarts!
-	if (cumulativeUsage.observed5hPpUsed >= qb.maxExperiment5hPp) {
+	// P02.1 Correction #4: If a prior turn left post-turn quota unknown/stale/reset/unattributable,
+	// fail closed BEFORE spawning another turn because remaining experiment budget cannot be verified!
+	if (cumulativeUsage.quotaBudgetUncertainReason) {
 		violations.push({
-			code: "QUOTA_EXHAUSTED_OR_BELOW_RESERVE",
-			detail: `Experiment 5h quota cap (${qb.maxExperiment5hPp}pp) reached (${cumulativeUsage.observed5hPpUsed}pp observed).`,
+			code: "QUOTA_UNKNOWN_FAIL_CLOSED",
+			detail: cumulativeUsage.quotaBudgetUncertainReason,
 		});
 	}
-	if (cumulativeUsage.observedWeeklyPpUsed >= qb.maxExperimentWeeklyPp) {
+
+	// P02.1 Correction #3: Enforce BOTH already-reached cap AND cumulative + conservative next-turn estimate
+	// inside authorized experiment caps (not merely checking that prior consumption < max!).
+	if (
+		cumulativeUsage.observed5hPpUsed >= qb.maxExperiment5hPp ||
+		cumulativeUsage.observed5hPpUsed + qb.conservativeEstimated5hPpPerTurn > qb.maxExperiment5hPp
+	) {
 		violations.push({
 			code: "QUOTA_EXHAUSTED_OR_BELOW_RESERVE",
-			detail: `Experiment weekly quota cap (${qb.maxExperimentWeeklyPp}pp) reached (${cumulativeUsage.observedWeeklyPpUsed}pp observed).`,
+			detail: `Experiment 5h quota cap (${qb.maxExperiment5hPp}pp) would be exceeded: observed (${cumulativeUsage.observed5hPpUsed}pp) + conservative next-turn estimate (${qb.conservativeEstimated5hPpPerTurn}pp) > ${qb.maxExperiment5hPp}pp.`,
+		});
+	}
+	if (
+		cumulativeUsage.observedWeeklyPpUsed >= qb.maxExperimentWeeklyPp ||
+		cumulativeUsage.observedWeeklyPpUsed + qb.conservativeEstimatedWeeklyPpPerTurn >
+			qb.maxExperimentWeeklyPp
+	) {
+		violations.push({
+			code: "QUOTA_EXHAUSTED_OR_BELOW_RESERVE",
+			detail: `Experiment weekly quota cap (${qb.maxExperimentWeeklyPp}pp) would be exceeded: observed (${cumulativeUsage.observedWeeklyPpUsed}pp) + conservative next-turn estimate (${qb.conservativeEstimatedWeeklyPpPerTurn}pp) > ${qb.maxExperimentWeeklyPp}pp.`,
 		});
 	}
 
@@ -866,8 +902,12 @@ export interface RealExecutorAuditArtifact {
 	/** Explicit separation between config isolation and OS kernel sandboxing. */
 	osIsolation: {
 		kernelSandboxActive: false;
+		nativeCliSandboxFlag: string | null;
 		note: string;
 	};
+	/** Requested service/speed tier vs effectively observed tier from provider stream (`null` if unconfirmed). */
+	requestedServiceTier: string | null;
+	observedServiceTier: string | null;
 	capsuleCleanedUp: boolean;
 	appliedUnknownQuotaException: boolean;
 	quotaAttribution: QuotaAttributionStatus;
@@ -1057,10 +1097,13 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			homeDir: this.config.homeDir,
 			capsuleCodexMcpOverrides: [...(capsule.codexMcpOverrides ?? []), ...extraCodexOverrides],
 		});
+		const finalArgs = this.driver.transformBuiltArgs
+			? this.driver.transformBuiltArgs(built.args, this.config)
+			: built.args;
 
 		const env = buildWorkerSpawnEnv({
 			harness: this.harness,
-			args: built.args,
+			args: finalArgs,
 			env: {
 				...capsule.envOverrides,
 				IDU_WORKER: "true",
@@ -1069,13 +1112,15 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 
 		const spawnTarget = this.config.testCommandOverride
 			? { command: this.config.testCommandOverride.command, args: this.config.testCommandOverride.args }
-			: unwrapCmdExecutable(built.command, built.args);
+			: unwrapCmdExecutable(built.command, finalArgs);
 
 		const startMs = Date.now();
 		let fullStdout = "";
 		let fullStderr = "";
 		let streamStepEvents = 0;
 		let firstStepCacheReuseRatio: number | null = null;
+		const requestedServiceTier = this.config.modelAttestation.serviceTier ?? null;
+		let observedServiceTier: string | null = null;
 		let child: ChildProcess | null = null;
 		let reactiveAbort: ReactiveAbortInfo = {
 			triggered: false,
@@ -1136,6 +1181,19 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				try {
 					const parsed = JSON.parse(trimmed) as Record<string, unknown>;
 					const type = typeof parsed.type === "string" ? parsed.type : "";
+
+					// P02.1 Correction #6: Record observed service_tier ONLY when explicitly echoed by provider stream!
+					const echoedTier =
+						typeof parsed.service_tier === "string"
+							? parsed.service_tier
+							: typeof (parsed.response as Record<string, unknown> | undefined)?.service_tier === "string"
+								? String((parsed.response as Record<string, unknown>).service_tier)
+								: typeof (parsed.part as Record<string, unknown> | undefined)?.service_tier === "string"
+									? String((parsed.part as Record<string, unknown>).service_tier)
+									: null;
+					if (echoedTier && echoedTier.trim()) {
+						observedServiceTier = echoedTier.trim();
+					}
 
 					// Condition 6: Detect unexpected model fallback in stream!
 					const echoedModel =
@@ -1267,6 +1325,16 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 					this.cumulativeUsage.observedWeeklyPpUsed =
 						Math.round((this.cumulativeUsage.observedWeeklyPpUsed + evaluated.windowWeeklyPp) * 100) / 100;
 				}
+				// P02.1 Correction #4: If post-turn quota is unknown/stale/reset/unattributable,
+				// block any subsequent spawn fail-closed so experiment budget cannot be silently exceeded!
+				if (
+					evaluated.window5hPp === null ||
+					evaluated.windowWeeklyPp === null ||
+					evaluated.attributionStatus === "window_reset_unattributable" ||
+					evaluated.attributionStatus === "telemetry_insufficient"
+				) {
+					this.cumulativeUsage.quotaBudgetUncertainReason = `Post-turn quota attribution unverified (${evaluated.attributionStatus}; 5h=${evaluated.window5hPp}, week=${evaluated.windowWeeklyPp}); blocking subsequent spawns fail-closed.`;
+				}
 			}
 
 			// Persist cumulative gross tokens, new/uncached tokens, stream events, wall-clock ms, and spend across restarts!
@@ -1339,6 +1407,8 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				interruptionCause,
 				capsuleIsolation: capsule.manifest.isolation,
 				capsuleResiduals: allResiduals,
+				requestedServiceTier,
+				observedServiceTier,
 				nativeSessionId,
 				summary: reactiveAbort.triggered
 					? `Reactive limit terminated process tree (${reactiveAbort.limitKind}): ${reactiveAbort.reason}`
@@ -1380,13 +1450,18 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			this.auditLog.push({
 				harness: this.harness,
 				command: spawnTarget.command,
-				args: spawnTarget.args,
+				args: this.config.testCommandOverride ? finalArgs : spawnTarget.args,
 				capsuleIsolation: capsule.manifest.isolation,
 				capsuleResiduals: allResiduals,
 				osIsolation: {
 					kernelSandboxActive: false,
-					note: "Config-level capsule isolation is distinct from OS kernel sandboxing; child process runs under the current OS user without an AppContainer/VM.",
+					nativeCliSandboxFlag: this.driver.nativeCliSandboxFlag ?? null,
+					note: this.driver.nativeCliSandboxFlag
+						? `CLI native sandbox flag "${this.driver.nativeCliSandboxFlag}" requested (never --dangerously-bypass-approvals-and-sandbox); external OS container/VM isolation is not active.`
+						: "Config-level capsule isolation is distinct from OS kernel sandboxing; child process runs under the current OS user without an AppContainer/VM.",
 				},
+				requestedServiceTier,
+				observedServiceTier,
 				capsuleCleanedUp,
 				appliedUnknownQuotaException: gate.appliedUnknownQuotaException,
 				quotaAttribution,
