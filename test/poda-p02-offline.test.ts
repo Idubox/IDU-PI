@@ -29,6 +29,7 @@ import {
 import { buildSessionIdentity } from "../src/poda/stores.js";
 import type { PodaExecutorPlan } from "../src/poda/types.js";
 import { readExperienceRecords, type RouteCandidate } from "../src/routing-advisor.js";
+import { aliasToUuid, isUuid } from "../src/session-ids.js";
 import type { IduConfig, QuotaSnapshot } from "../src/types.js";
 import { cleanupWorkerCapsule, prepareWorkerCapsule } from "../src/worker-capsule.js";
 
@@ -866,9 +867,15 @@ test("P02.1.2 Isolated CODEX_HOME capsule uses write-isolated refresh-stripped a
 		assert.deepEqual(cap.manifest.resolvedMcps, ["engram"]);
 		assert.ok(cap.capsuleDir && cap.envOverrides.CODEX_HOME === cap.capsuleDir);
 
-		// Verify WRITE ISOLATION (separate inode!), stripped refresh_token, null OPENAI_API_KEY, and restrictive rules only!
+		// Verify WRITE ISOLATION (separate inode!), stripped refresh_token, null OPENAI_API_KEY, OS read-only enforcement, and restrictive rules only!
 		const dstAuth = join(cap.capsuleDir!, "auth.json");
 		assert.notEqual(statSync(srcAuth).ino, statSync(dstAuth).ino, "MUST NOT share physical inode with ~/.codex/auth.json");
+		// Verify OS-level write denial (Windows NTFS icacls DACL + POSIX 0o400)!
+		assert.throws(
+			() => writeFileSync(dstAuth, '{"tampered":true}', "utf8"),
+			/EPERM|EACCES/,
+			"Scoped auth.json MUST reject direct writes at OS ACL/mode level",
+		);
 		const scopedParsed = JSON.parse(readFileSync(dstAuth, "utf8"));
 		assert.equal(scopedParsed.OPENAI_API_KEY, null);
 		assert.equal(scopedParsed.tokens.refresh_token, "");
@@ -1037,4 +1044,41 @@ test("P02.1.2 Read-only Codex rollout reader extracts 6 deduplicated internal ca
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("P02.1.3 RFC 9562 UUIDv7 validation in isUuid() accepts v1-v8 (including real Codex UUIDv7) without weakening RFC variant bits or rejecting aliasToUuid", () => {
+	// Real Codex UUIDv7 observed in P02.1.2 RunId p02.1.2-67a30ea-20261213-141301
+	assert.equal(isUuid("01a27065-1c30-7543-b075-77037ddec0c2"), true);
+	// Real Codex UUIDv7 observed in P02.1 RunId p02.1-dd38582-20261213-132624
+	assert.equal(isUuid("01a2703a-9077-70a2-bd4e-f8b72524f938"), true);
+	// RFC versions 1..8 with valid variants 8/9/a/b
+	for (const ver of ["1", "2", "3", "4", "5", "6", "7", "8"]) {
+		for (const variant of ["8", "9", "a", "b", "A", "B"]) {
+			assert.equal(
+				isUuid(`0194f2a4-7b1d-${ver}d2c-${variant}a51-6e3a2c4b9e11`),
+				true,
+				`Expected valid UUIDv${ver} variant ${variant}`,
+			);
+		}
+	}
+	// Invalid versions (0, 9, f) MUST be rejected!
+	assert.equal(isUuid("0194f2a4-7b1d-0d2c-8a51-6e3a2c4b9e11"), false);
+	assert.equal(isUuid("0194f2a4-7b1d-9d2c-8a51-6e3a2c4b9e11"), false);
+	assert.equal(isUuid("0194f2a4-7b1d-fd2c-8a51-6e3a2c4b9e11"), false);
+	// Invalid RFC variant nibble (0..7, c..f) MUST STILL be rejected (variant check NOT weakened)!
+	for (const badVar of ["0", "1", "7", "c", "d", "e", "f"]) {
+		assert.equal(
+			isUuid(`01a27065-1c30-7543-${badVar}075-77037ddec0c2`),
+			false,
+			`Expected invalid variant ${badVar} rejected`,
+		);
+	}
+	// Malformed / wrong harness / empty strings MUST be rejected!
+	assert.equal(isUuid("ses_d9010b283ffesJ07X8f80j4dz1"), false);
+	assert.equal(isUuid(""), false);
+	assert.equal(isUuid("01a27065-1c30-7543-b075-77037ddec0c"), false);
+	assert.equal(isUuid("01a27065-1c30-7543-b075-77037ddec0c2-extra"), false);
+	// Deterministic aliasToUuid stays valid and idempotent for UUIDv7!
+	assert.equal(aliasToUuid("01a27065-1c30-7543-b075-77037ddec0c2"), "01a27065-1c30-7543-b075-77037ddec0c2");
+	assert.equal(isUuid(aliasToUuid("my-readable-alias")), true);
 });

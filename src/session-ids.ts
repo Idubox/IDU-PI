@@ -2,8 +2,12 @@ import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import type { SessionTreeEntry } from "./types.js";
 
+/**
+ * Validates RFC 4122 / RFC 9562 UUID versions 1-8 (including time-ordered UUIDv7
+ * emitted by Codex CLI) while preserving strict RFC variant bits (`[89ab]`).
+ */
 export function isUuid(str: string): boolean {
-	return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(str);
+	return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(str);
 }
 
 export function aliasToUuid(alias: string): string {

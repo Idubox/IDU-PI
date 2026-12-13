@@ -280,11 +280,18 @@ const report = {
   codexCapsuleProfile: attestation.codexCapsuleProfile ?? "stock_with_residuals",
   preservedCodexCapsuleDir: null,
   process1Pid: process.pid,
+  historicalP02CumulativeQuotaNote: {
+    priorRunsIncluded: ["p02.1-dd38582-20261213-132624 (3pp 5h apparent, 1pp week)", "p02.1.2-67a30ea-20261213-141301 (1pp 5h, 0pp week)"],
+    priorCumulative5hPpObservedOrApparent: 4,
+    priorCumulativeWeeklyPpObserved: 1,
+    thisRunFreshBudgetCaps: { maxProcesses: 2, maxExperiment5hPp: 5, maxExperimentWeeklyPp: 2, additionalMonetarySpendUsd: 0 },
+  },
   baselineDefect,
   quotaTimeline,
   step1_r0: null,
   step2_r1_new: null,
   intermediateVerifier: null,
+  step2AlreadyAddedRegressionTest: false,
   step3_r1_resume: null,
   stoppedBeforeStep3: false,
   stopReason: null,
@@ -416,12 +423,20 @@ if (!step2SessionId || !step2NativeSessionId || !isUuid(step2NativeSessionId)) {
   process.exit(1);
 }
 
-// STEP 3: R1 resume exact Codex UUID session
+report.step2AlreadyAddedRegressionTest = Boolean(intermediateVerifier.regressionTestAdded);
+const diffBeforeStep3 = execFileSync("git", ["diff"], { cwd: fixture.repoDir, encoding: "utf8" });
+
+// STEP 3: R1 resume exact Codex UUIDv7 session
+const step3Prompt = report.step2AlreadyAddedRegressionTest
+  ? "Verify the existing regression tests in test/duration.test.mjs covering zero and negative inputs, add an edge-case assertion for negative minute input (e.g. '-2m') if not already covered, and confirm node --test passes."
+  : "Add a regression test in test/duration.test.mjs covering zero and negative inputs, and verify node --test passes.";
 const t3 = await ctrl.handleTurn({
-  prompt: "Add a regression test in test/duration.test.mjs covering zero and negative inputs, and verify node --test passes.",
+  prompt: step3Prompt,
   taskClass: "small_edit", requiresWrite: true, divisible: false, canResolveWithDirectTool: false,
   candidates: [r1CodexCand], zeroOptionalComponents: true,
 });
+const diffAfterStep3 = execFileSync("git", ["diff"], { cwd: fixture.repoDir, encoding: "utf8" });
+const step3ModifiedWorkspace = diffAfterStep3 !== diffBeforeStep3;
 const opAfterStep3 = ctrl.getOperationalState();
 const step3Session = opAfterStep3.activeSessionId
   ? opAfterStep3.sessions[opAfterStep3.activeSessionId]
@@ -445,6 +460,11 @@ report.step3_r1_resume = {
   passedUuidArg,
   observedStep3NativeSessionId: step3Session?.nativeSessionId ?? null,
   exactNativeSessionResumed,
+  step2AlreadyAddedRegressionTest: report.step2AlreadyAddedRegressionTest,
+  step3ModifiedWorkspace,
+  step3WorkClassification: step3ModifiedWorkspace
+    ? "new_edit_applied_in_resumed_session"
+    : "verification_only_work_already_done_in_step2",
   cache: step3Session?.cache ?? null,
   telemetry: t3.inferenceTelemetry,
   summary: t3.responseSummary,

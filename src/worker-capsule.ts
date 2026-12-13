@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -339,13 +340,69 @@ function mirrorMandatoryRestrictiveCodexRules(homeDir: string, capsuleDir: strin
 	return restrictiveLines.length;
 }
 
-function secureWipeFileIfExists(filePath: string): void {
-	if (!existsSync(filePath)) return;
+function currentWindowsPrincipal(): string | null {
+	const user = process.env.USERNAME?.trim();
+	if (!user) return null;
+	const domain = process.env.USERDOMAIN?.trim();
+	return domain ? `${domain}\\${user}` : user;
+}
+
+/**
+ * Applies OS-enforced read-only protection on a scoped auth file:
+ * - POSIX: `chmod 0o400`
+ * - Windows: `chmod 0o400` PLUS explicit NTFS DACL via `icacls /inheritance:r /grant:r "<user>:(R)"`
+ *   (because `chmod 0o400` alone only sets the DOS read-only bit and does not restrict NTFS ACLs).
+ * Note: Same-user processes retain the OS right to modify ACLs of files they own; this provides
+ * write-isolation against accidental in-place mutation and cross-user reads, not an OS user boundary.
+ */
+function applyReadOnlyFileAcl(filePath: string): boolean {
+	try {
+		chmodSync(filePath, 0o400);
+	} catch {
+		// best effort
+	}
+	if (process.platform !== "win32") return true;
+	const principal = currentWindowsPrincipal();
+	if (!principal) return false;
+	try {
+		execFileSync("icacls", [filePath, "/inheritance:r", "/grant:r", `${principal}:(R)`], {
+			stdio: "ignore",
+			windowsHide: true,
+		});
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function unlockFileAclForCleanup(filePath: string): void {
+	if (process.platform === "win32") {
+		const principal = currentWindowsPrincipal();
+		if (principal) {
+			try {
+				execFileSync("icacls", [filePath, "/grant:r", `${principal}:(F)`], {
+					stdio: "ignore",
+					windowsHide: true,
+				});
+			} catch {
+				// best effort
+			}
+		}
+	}
 	try {
 		chmodSync(filePath, 0o600);
 	} catch {
 		// best effort
 	}
+}
+
+/**
+ * Best-effort logical overwrite + unlink for ephemeral scoped auth files.
+ * Explicitly NOT presented as an absolute physical erasure guarantee on SSD/NVMe/COW/NTFS filesystems.
+ */
+function bestEffortOverwriteAndUnlink(filePath: string): void {
+	if (!existsSync(filePath)) return;
+	unlockFileAclForCleanup(filePath);
 	try {
 		const len = statSync(filePath).size;
 		if (len > 0) {
@@ -530,20 +587,17 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 								last_refresh: srcAuth.last_refresh ?? new Date().toISOString(),
 							};
 							if (existsSync(targetAuthPath)) {
-								try {
-									chmodSync(targetAuthPath, 0o600);
-								} catch {
-									// best effort
-								}
+								unlockFileAclForCleanup(targetAuthPath);
 							}
 							writeFileSync(targetAuthPath, JSON.stringify(scopedAuth, null, 2), {
 								encoding: "utf8",
 								mode: 0o600,
 							});
-							try {
-								chmodSync(targetAuthPath, 0o400);
-							} catch {
-								// best effort on restricted FS
+							const aclApplied = applyReadOnlyFileAcl(targetAuthPath);
+							if (!aclApplied && process.platform === "win32") {
+								residuals.push(
+									"Windows NTFS read-only DACL via icacls could not be confirmed on scoped auth.json (DOS read-only attribute only).",
+								);
 							}
 							codexAuthLinkMode = "scoped_readonly_no_refresh_token";
 						}
@@ -1044,8 +1098,9 @@ export function cleanupWorkerCapsule(capsuleDir?: string, iduHome?: string): boo
 	}
 	if (!existsSync(target)) return false;
 	try {
-		// Secure zero-overwrite wipe of any scoped ephemeral auth.json before directory removal!
-		secureWipeFileIfExists(join(target, "auth.json"));
+		// Unlock NTFS/POSIX read-only ACL and perform best-effort logical overwrite + unlink
+		// (not an absolute physical erasure guarantee on SSD/NTFS) before directory removal.
+		bestEffortOverwriteAndUnlink(join(target, "auth.json"));
 		rmSync(target, { recursive: true, force: true });
 		return true;
 	} catch {
