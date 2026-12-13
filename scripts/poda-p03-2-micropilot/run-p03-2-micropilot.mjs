@@ -25,9 +25,11 @@ import { DEFAULT_ADVISOR_POLICY, readExperienceRecords } from "../../dist/src/ro
 import { getExperimentalStorePath } from "../../dist/src/poda/stores.js";
 import { PodaController } from "../../dist/src/poda/controller.js";
 import {
+	P032_F2_BLOCK_MATRIX,
 	P032_MICROPILOT_MATRIX,
 	classifyP032Outcome,
 	computeP032ArmEconomics,
+	evaluateP032BlockContinuation,
 	summarizeP032Matrix,
 } from "../../dist/src/poda/p03-2-matrix.js";
 import {
@@ -41,6 +43,7 @@ import {
 	buildFrozenP032Workspace,
 	buildP032EcosystemCatalog,
 	buildSanitizedHomeDir,
+	probeMcpToolsSchemaSizes,
 	verifyF1Externally,
 	verifyF2Externally,
 } from "./corpus-and-verifiers.mjs";
@@ -165,7 +168,144 @@ function createDryRunStubExecutor(harness, cliVersion) {
 	};
 }
 
+function inspectOpenCodeSanitizedSessionExport(sanHome, nativeSessionId) {
+	if (!nativeSessionId) return null;
+	try {
+		const cmd = process.platform === "win32" ? "cmd.exe" : "opencode";
+		const args =
+			process.platform === "win32"
+				? ["/c", "opencode", "session", "export", "--standalone", nativeSessionId]
+				: ["session", "export", "--standalone", nativeSessionId];
+		const raw = execFileSync(cmd, args, {
+			encoding: "utf8",
+			timeout: 15_000,
+			maxBuffer: 16 * 1024 * 1024,
+			env: {
+				...process.env,
+				HOME: sanHome,
+				USERPROFILE: sanHome,
+				XDG_DATA_HOME: join(sanHome, ".local", "share"),
+				XDG_CONFIG_HOME: join(sanHome, ".config"),
+				XDG_CACHE_HOME: join(sanHome, ".cache"),
+				OPENCODE_DB: join(sanHome, ".local", "share", "opencode", "opencode.db"),
+			},
+		});
+		const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
+		const messages = Array.isArray(parsed?.messages) ? parsed.messages : [];
+		const byTool = {};
+		let assistantMessageCount = 0;
+		let toolCallCount = 0;
+		let totalInputChars = 0;
+		let totalOutputChars = 0;
+		let textOutputChars = 0;
+		let reasoningChars = 0;
+		for (const msg of messages) {
+			if (msg?.type !== "assistant") continue;
+			assistantMessageCount += 1;
+			const content = Array.isArray(msg.content) ? msg.content : [];
+			for (const part of content) {
+				if (!part || typeof part !== "object") continue;
+				if (part.type === "text" && typeof part.text === "string") {
+					textOutputChars += part.text.length;
+				} else if (part.type === "reasoning" && typeof part.text === "string") {
+					reasoningChars += part.text.length;
+				} else if (part.type === "tool") {
+					const tName = typeof part.name === "string" && part.name ? part.name : "unknown_tool";
+					if (!byTool[tName]) {
+						byTool[tName] = { calls: 0, inputChars: 0, outputChars: 0 };
+					}
+					byTool[tName].calls += 1;
+					toolCallCount += 1;
+					const inVal = part.state?.input;
+					const inChars = inVal != null ? JSON.stringify(inVal).length : 0;
+					const outVal = part.state?.content ?? part.state?.output;
+					const outChars =
+						typeof outVal === "string"
+							? outVal.length
+							: outVal != null
+								? JSON.stringify(outVal).length
+								: 0;
+					byTool[tName].inputChars += inChars;
+					byTool[tName].outputChars += outChars;
+					totalInputChars += inChars;
+					totalOutputChars += outChars;
+				}
+			}
+		}
+		return {
+			source: "opencode_session_export_sanitized",
+			assistantMessageCount,
+			toolCallCount,
+			totalInputChars,
+			totalOutputChars,
+			textOutputChars,
+			reasoningChars,
+			byTool,
+		};
+	} catch (err) {
+		return {
+			source: "opencode_session_export_sanitized",
+			error: String(err?.message ?? err),
+		};
+	}
+}
+
 export async function runP032Micropilot(options) {
+	const block = options.block ?? "micropilot";
+	if (block !== "micropilot" && block !== "f2") {
+		throw new Error(`Unsupported P03.2 block "${String(block)}". Expected "micropilot" or "f2".`);
+	}
+	const isF2Block = block === "f2";
+	const selectedMatrix = isF2Block ? P032_F2_BLOCK_MATRIX : P032_MICROPILOT_MATRIX;
+	const summaryScope = isF2Block ? "f2_block_4arm" : "micropilot_etapa_b";
+	const expectedProcesses = isF2Block ? 4 : 8;
+	const budgetCfg = isF2Block
+		? {
+				regimeId: "p03.2-f2-block-400k",
+				ledgerKey: "p03-2-f2-block-shared",
+				continueOnOrdinaryConsumptionLimit: true,
+				perTurn: {
+					maxGrossTokens: 400_000,
+					maxNewTokens: 80_000,
+					maxStreamStepEvents: 22,
+					maxWallClockMs: 150_000,
+					reactiveMaxMeteredUsd: 0.05,
+				},
+				cumulative: {
+					maxProcessesTotal: 4,
+					maxGrossTokens: 1_600_000,
+					maxNewTokens: 320_000,
+					maxStreamStepEvents: 88,
+					maxWallClockMs: 600_000,
+					maxAdditionalMonetarySpendUsd: 0,
+					reactiveMaxMeteredUsd: 0.05,
+				},
+				rationale:
+					"PODA P03.2 independent 4-arm F2 block (400k gross / 80k new / 22 step_finish / 150s per turn; OpenCode quota unknown).",
+			}
+		: {
+				regimeId: "p03.2-recalibrated-320k",
+				ledgerKey: "p03-2-micropilot-shared",
+				continueOnOrdinaryConsumptionLimit: false,
+				perTurn: {
+					maxGrossTokens: 320_000,
+					maxNewTokens: 35_000,
+					maxStreamStepEvents: 18,
+					maxWallClockMs: 120_000,
+					reactiveMaxMeteredUsd: 0.05,
+				},
+				cumulative: {
+					maxProcessesTotal: 8,
+					maxGrossTokens: 2_560_000,
+					maxNewTokens: 280_000,
+					maxStreamStepEvents: 144,
+					maxWallClockMs: 960_000,
+					maxAdditionalMonetarySpendUsd: 0,
+					reactiveMaxMeteredUsd: 0.05,
+				},
+				rationale: "PODA P03.2 Etapa B recalibrated 8-process free D0 micropilot; OpenCode quota unknown.",
+			};
+
 	const runDir = resolve(options.runDir);
 	const isLive = options.live === true;
 	const artifactsDir = join(runDir, "artifacts");
@@ -177,9 +317,11 @@ export async function runP032Micropilot(options) {
 	mkdirSync(unitsRootDir, { recursive: true });
 	mkdirSync(iduHome, { recursive: true });
 
-	const matrixSummary = summarizeP032Matrix(P032_MICROPILOT_MATRIX, "micropilot_etapa_b");
-	if (matrixSummary.totalLlmProcessesPlanned !== 8) {
-		throw new Error(`Micropilot matrix invariant failed: expected 8 agent processes, got ${matrixSummary.totalLlmProcessesPlanned}`);
+	const matrixSummary = summarizeP032Matrix(selectedMatrix, summaryScope);
+	if (matrixSummary.totalLlmProcessesPlanned !== expectedProcesses) {
+		throw new Error(
+			`Matrix invariant failed (${block}): expected ${expectedProcesses} agent processes, got ${matrixSummary.totalLlmProcessesPlanned}`,
+		);
 	}
 
 	let attestation = null;
@@ -193,11 +335,11 @@ export async function runP032Micropilot(options) {
 		}
 		attestation = JSON.parse(readFileSync(attestationPath, "utf8"));
 		if (!attestation.preflightPassed) {
-			throw new Error("Preflight did not pass; aborting Etapa B micropilot fail-closed.");
+			throw new Error("Preflight did not pass; aborting live run fail-closed.");
 		}
 	}
 
-	const budgetLedgerPath = getDefaultBudgetLedgerPath(stateRootDir, "p03-2-micropilot-shared");
+	const budgetLedgerPath = getDefaultBudgetLedgerPath(stateRootDir, budgetCfg.ledgerKey);
 	const controllerCommitRef =
 		attestation?.commitRef ??
 		(() => {
@@ -210,14 +352,16 @@ export async function runP032Micropilot(options) {
 
 	const unitResults = [];
 	const runEconomicsInputs = [];
+	const interruptedUnits = [];
 	let haltedReason = null;
 
-	for (let orderIdx = 0; orderIdx < P032_MICROPILOT_MATRIX.length; orderIdx += 1) {
-		const unit = P032_MICROPILOT_MATRIX[orderIdx];
+	for (let orderIdx = 0; orderIdx < selectedMatrix.length; orderIdx += 1) {
+		const unit = selectedMatrix[orderIdx];
 		if (haltedReason) {
 			break;
 		}
 
+		const prepStartMs = Date.now();
 		const unitDir = join(unitsRootDir, unit.unitId);
 		const workspaceDir = join(unitDir, "workspace");
 		const sanitizedHomeBase = join(unitDir, "sanitized-home");
@@ -250,6 +394,7 @@ export async function runP032Micropilot(options) {
 			armId: unit.armId,
 		});
 		const catalog = filterCatalogForArm(fullCat, unit.armId, unit.familyId);
+		const preparationLatencyMs = Date.now() - prepStartMs;
 
 		const unitStateDir = join(stateRootDir, unit.unitId);
 		const executor = isLive
@@ -279,29 +424,29 @@ export async function runP032Micropilot(options) {
 						allowLiveExecution: true,
 						liveAuthorizationToken: EXPLICIT_LIVE_AUTH_TOKEN,
 						allowedDataClasses: ["D0"],
-						maxProcessesTotal: 8,
-						maxCumulativeTokensTotal: 2_560_000,
-						maxCumulativeNewTokensTotal: 280_000,
-						maxCumulativeStreamStepEvents: 144,
-						maxCumulativeWallClockMs: 960_000,
-						reactiveMaxMeteredUsd: 0.05,
+						maxProcessesTotal: budgetCfg.cumulative.maxProcessesTotal,
+						maxCumulativeTokensTotal: budgetCfg.cumulative.maxGrossTokens,
+						maxCumulativeNewTokensTotal: budgetCfg.cumulative.maxNewTokens,
+						maxCumulativeStreamStepEvents: budgetCfg.cumulative.maxStreamStepEvents,
+						maxCumulativeWallClockMs: budgetCfg.cumulative.maxWallClockMs,
+						reactiveMaxMeteredUsd: budgetCfg.cumulative.reactiveMaxMeteredUsd,
 						providerBillingCapGuaranteed: false,
 						requirePureStockS0: false,
 						minAllowedIsolation: "certified",
 						unknownQuotaException: {
 							enabled: true,
 							scope: "canary_d0_only",
-							maxProcesses: 8,
-							rationale: "PODA P03.2 Etapa B recalibrated 8-process free D0 micropilot; OpenCode quota unknown.",
+							maxProcesses: budgetCfg.cumulative.maxProcessesTotal,
+							rationale: budgetCfg.rationale,
 						},
 						quotaBudget: null,
 					},
 					reactiveLimits: {
-						maxStreamStepEventsPerTurn: 18,
-						maxTotalTokensPerTurn: 320_000,
-						maxNewTokensPerTurn: 35_000,
-						maxWallClockMs: 120_000,
-						maxObservedMeteredUsd: 0.05,
+						maxStreamStepEventsPerTurn: budgetCfg.perTurn.maxStreamStepEvents,
+						maxTotalTokensPerTurn: budgetCfg.perTurn.maxGrossTokens,
+						maxNewTokensPerTurn: budgetCfg.perTurn.maxNewTokens,
+						maxWallClockMs: budgetCfg.perTurn.maxWallClockMs,
+						maxObservedMeteredUsd: budgetCfg.perTurn.reactiveMaxMeteredUsd,
 					},
 					testCommandOverride: options.testCommandOverride,
 				})
@@ -335,12 +480,13 @@ export async function runP032Micropilot(options) {
 					]
 				: [];
 
+		let measuredVerificationLatencyMs = 0;
 		const ctrl = new PodaController({
 			conversationId: `p03-2-${unit.unitId}`,
 			projectId: "poda-p03-2",
 			workspacePath: workspaceDir,
 			stateRootDir: unitStateDir,
-			experimentRunId: options.runId ?? "p03.2-micropilot",
+			experimentRunId: options.runId ?? (isF2Block ? "p03.2-f2-block" : "p03.2-micropilot"),
 			controllerCommitRef,
 			dryRun: !isLive,
 			authority: createDefaultControlPlaneAuthority({
@@ -350,9 +496,9 @@ export async function runP032Micropilot(options) {
 				autoEscalateDataFloorFromQuery: false,
 				policy: {
 					...DEFAULT_ADVISOR_POLICY,
-					policyVersion: "p03.2-micropilot-v1",
-					maxMeteredSpendUsd: 0.05,
-					maxLatencyMs: 90_000,
+					policyVersion: isF2Block ? "p03.2-f2-block-v1" : "p03.2-micropilot-v1",
+					maxMeteredSpendUsd: budgetCfg.perTurn.reactiveMaxMeteredUsd,
+					maxLatencyMs: budgetCfg.perTurn.maxWallClockMs,
 				},
 			}),
 			executors: { opencode: executor },
@@ -364,7 +510,9 @@ export async function runP032Micropilot(options) {
 							verifierId: `p03.2-external-${unit.familyId.toLowerCase()}`,
 							usesModelInference: false,
 							verify: async ({ dryRun }) => {
+								const vStart = Date.now();
 								if (dryRun && !options.runVerifierInDryRun) {
+									measuredVerificationLatencyMs = Date.now() - vStart;
 									return {
 										executed: false,
 										verifierId: `p03.2-external-${unit.familyId.toLowerCase()}`,
@@ -378,6 +526,7 @@ export async function runP032Micropilot(options) {
 									unit.familyId === "F1"
 										? verifyF1Externally(workspaceDir)
 										: verifyF2Externally(workspaceDir);
+								measuredVerificationLatencyMs = Date.now() - vStart;
 								return {
 									executed: true,
 									verifierId: `p03.2-external-${unit.familyId.toLowerCase()}`,
@@ -551,6 +700,62 @@ export async function runP032Micropilot(options) {
 		});
 
 		const executionLatencyMs = matchedExp?.consumption.latencyMs ?? endToEndUnitLatencyMs;
+		const controllerOverheadLatencyMs = Math.max(
+			0,
+			endToEndUnitLatencyMs - executionLatencyMs - measuredVerificationLatencyMs,
+		);
+		const plannedMcpNames = (turn.plannedBackpack?.selected ?? [])
+			.map((s) => catalog.entries.find((e) => e.id === s.id))
+			.filter((e) => e?.domain === "mcp_server")
+			.map((e) => e.name)
+			.filter((n) => typeof n === "string" && n.length > 0)
+			.filter((n) => n !== "codegraph" || existsSync(join(workspaceDir, ".codegraph")) || options.probeMcpSchemas === true);
+
+		const probeStartMs = Date.now();
+		const mcpSchemaProbeByServer =
+			options.probeMcpSchemas === false || plannedMcpNames.length === 0
+				? {}
+				: await probeMcpToolsSchemaSizes(workspaceDir, plannedMcpNames);
+		const experimentalProbeLatencyMs = Date.now() - probeStartMs;
+		const probedServers = Object.values(mcpSchemaProbeByServer);
+		const allProbesOk = probedServers.every((p) => p.ok === true);
+		const surfaceInventory = {
+			plannedMcpNames,
+			mcpSchemaProbeByServer,
+			totalMcpToolsCount:
+				probedServers.length === 0
+					? 0
+					: allProbesOk
+						? probedServers.reduce((s, p) => s + (p.toolCount ?? 0), 0)
+						: null,
+			totalMcpSchemaChars:
+				probedServers.length === 0
+					? 0
+					: allProbesOk
+						? probedServers.reduce((s, p) => s + (p.schemaChars ?? 0), 0)
+						: null,
+			totalMcpSchemaBytes:
+				probedServers.length === 0
+					? 0
+					: allProbesOk
+						? probedServers.reduce((s, p) => s + (p.schemaBytes ?? 0), 0)
+						: null,
+			estimatedMcpSchemaTokensHeuristicCharsDiv4:
+				probedServers.length === 0
+					? 0
+					: allProbesOk
+						? probedServers.reduce((s, p) => s + (p.estimatedTokensHeuristicCharsDiv4 ?? 0), 0)
+						: null,
+			materializedSurfaceStats: audit?.materializedSurfaceStats ?? null,
+			exactPerItemTokenAttributionAvailable: false,
+			attributionNote:
+				"Exact MCP schema, capsule instruction/skill, and tool-result char/byte footprints are measured directly; provider telemetry does not itemize per-capability billed tokens.",
+		};
+		const sessionExportTelemetry =
+			isLive && audit?.nativeSessionId && (!audit?.toolResultTelemetry || audit.toolResultTelemetry.observedOutputEvents === 0)
+				? inspectOpenCodeSanitizedSessionExport(sanHome, audit.nativeSessionId)
+				: null;
+
 		const artifactFunctionalSuccess =
 			unit.unitId === "F4-R0-direct-r1"
 				? turn.verification.verifiedPass === true
@@ -562,6 +767,48 @@ export async function runP032Micropilot(options) {
 				? null
 				: outcomeCategory === "functional_success" && artifactFunctionalSuccess === true;
 		const budgetOrQuotaInterrupted = outcomeCategory === "budget_or_quota_interrupt";
+
+		const capsuleCleanedUp = unit.familyId === "F4" ? true : isLive ? audit?.capsuleCleanedUp === true : true;
+		const cumulativeNow = loadCumulativeLiveBudgetUsage(budgetLedgerPath);
+		const hasRemainingUnits = orderIdx < selectedMatrix.length - 1;
+		const remainingCumulativeBudgetOk = hasRemainingUnits
+			? cumulativeNow.processesStarted < budgetCfg.cumulative.maxProcessesTotal &&
+				cumulativeNow.totalTokensObserved < budgetCfg.cumulative.maxGrossTokens &&
+				cumulativeNow.newTokensObserved < budgetCfg.cumulative.maxNewTokens &&
+				cumulativeNow.streamStepEventsObserved < budgetCfg.cumulative.maxStreamStepEvents &&
+				cumulativeNow.cumulativeWallClockMs < budgetCfg.cumulative.maxWallClockMs &&
+				cumulativeNow.observedMeteredUsd <= budgetCfg.cumulative.reactiveMaxMeteredUsd
+			: cumulativeNow.processesStarted <= budgetCfg.cumulative.maxProcessesTotal &&
+				cumulativeNow.totalTokensObserved <= budgetCfg.cumulative.maxGrossTokens &&
+				cumulativeNow.newTokensObserved <= budgetCfg.cumulative.maxNewTokens &&
+				cumulativeNow.streamStepEventsObserved <= budgetCfg.cumulative.maxStreamStepEvents &&
+				cumulativeNow.cumulativeWallClockMs <= budgetCfg.cumulative.maxWallClockMs &&
+				cumulativeNow.observedMeteredUsd <= budgetCfg.cumulative.reactiveMaxMeteredUsd;
+
+		const continuationDecision = isLive
+			? evaluateP032BlockContinuation({
+					unitId: unit.unitId,
+					outcomeCategory,
+					processTermination: term,
+					reactiveLimitKind: audit?.reactiveAbort?.limitKind ?? null,
+					capsuleCleanedUp,
+					hasSecurityOrPolicyViolations: turn.route.violations.length > 0,
+					continueOnOrdinaryConsumptionLimit: budgetCfg.continueOnOrdinaryConsumptionLimit,
+					remainingCumulativeBudgetOk,
+					responseSummary: turn.responseSummary,
+				})
+			: { continueBlock: true, haltReason: null };
+		if (budgetOrQuotaInterrupted) {
+			interruptedUnits.push({
+				unitId: unit.unitId,
+				limitKind: audit?.reactiveAbort?.limitKind ?? null,
+				breachedLimits: audit?.reactiveAbort?.breachedLimits ?? [],
+				continuedToNextArm: continuationDecision.continueBlock,
+			});
+		}
+		if (!continuationDecision.continueBlock) {
+			haltedReason = continuationDecision.haltReason;
+		}
 
 		const tokenUsage = turn.inferenceTelemetry.tokenUsage;
 		const expSummary = {
@@ -583,6 +830,7 @@ export async function runP032Micropilot(options) {
 			verificationExecuted: turn.verification.executed,
 			verificationNotes: turn.verification.notes,
 			outcomeUnknown,
+			capsuleCleanedUp,
 			plannedBackpackIds: turn.plannedBackpack?.selected.map((s) => s.id) ?? [],
 			deliveredBackpackIds: audit?.deliveredBackpack?.deliveredCapabilityIds ?? [],
 			deliveredMatchesPlan: audit?.deliveredBackpack?.deliveredMatchesPlan ?? null,
@@ -590,16 +838,25 @@ export async function runP032Micropilot(options) {
 			verifiedUsedIds: turn.verifiedBackpackUsage?.verifiedUsedIds ?? [],
 			unverifiableDeliveredIds: turn.verifiedBackpackUsage?.unverifiableDeliveredIds ?? [],
 			deliveredButUnusedIds: turn.verifiedBackpackUsage?.deliveredButUnusedIds ?? [],
+			surfaceInventory,
+			toolResultTelemetry: audit?.toolResultTelemetry ?? null,
+			sessionExportTelemetry,
 			agentProcessesStarted: turn.inferenceTelemetry.agentProcessesStarted,
 			streamStepEventsObserved: turn.inferenceTelemetry.streamStepEventsObserved,
 			observedModelInferences: turn.inferenceTelemetry.observedModelInferences,
+			preparationLatencyMs,
+			experimentalProbeLatencyMs,
 			classificationLatencyMs: turn.classification.latencyMs,
-			tokenUsage,
+			controllerOverheadLatencyMs,
 			executionLatencyMs,
+			verificationLatencyMs: measuredVerificationLatencyMs,
 			endToEndUnitLatencyMs,
+			totalUnitCostLatencyMs: preparationLatencyMs + endToEndUnitLatencyMs,
+			tokenUsage,
 			predictionId: turn.predictionId ?? null,
 			experienceId: turn.experienceId ?? null,
 			reactiveAbort: audit?.reactiveAbort ?? null,
+			continuationDecision,
 			violations: turn.route.violations,
 		};
 		unitResults.push(expSummary);
@@ -623,28 +880,17 @@ export async function runP032Micropilot(options) {
 				classificationLatencyMs: turn.classification.latencyMs,
 				classificationUsdEq: 0,
 				coordinationTokens: 0,
-				coordinationLatencyMs: 0,
+				coordinationLatencyMs: preparationLatencyMs + controllerOverheadLatencyMs,
 				coordinationUsdEq: 0,
 				verificationCalls: turn.verification.executed ? 1 : 0,
 				verificationTokens: 0,
-				verificationLatencyMs: 0,
+				verificationLatencyMs: measuredVerificationLatencyMs,
 				verificationUsdEq: 0,
 				reworkAttempts: 0,
 				reworkTokens: 0,
 				reworkLatencyMs: 0,
 				reworkUsdEq: 0,
 			});
-
-			// Stop fail-closed on ANY infrastructure/provider/budget/unknown interruption (do NOT auto-retry!)
-			if (
-				isLive &&
-				(outcomeCategory === "budget_or_quota_interrupt" ||
-					outcomeCategory === "infrastructure_failure" ||
-					outcomeCategory === "unknown_outcome" ||
-					Boolean(audit?.reactiveAbort?.triggered))
-			) {
-				haltedReason = `Stopped fail-closed at ${unit.unitId}: outcomeCategory=${outcomeCategory}, summary=${turn.responseSummary}`;
-			}
 		}
 	}
 
@@ -659,34 +905,38 @@ export async function runP032Micropilot(options) {
 	const cumulativeBudget = loadCumulativeLiveBudgetUsage(budgetLedgerPath);
 	const resultPayload = {
 		schemaVersion: 1,
+		block,
 		mode: isLive ? "live" : "dry-run",
-		runId: options.runId ?? "p03.2-micropilot-recal",
+		runId: options.runId ?? (isF2Block ? "p03.2-f2-block" : "p03.2-micropilot-recal"),
 		commitRef: controllerCommitRef,
 		completedAtUtc: new Date().toISOString(),
 		budgetRegime: {
-			regimeId: "p03.2-recalibrated-320k",
-			note: "Homogeneous block ONLY; never merged with prior p03.2-a9debef-20261213-204500 (160k gross / 25k new regime).",
-			priorRunPreservedSeparately: "p03.2-a9debef-20261213-204500",
+			regimeId: budgetCfg.regimeId,
+			note: isF2Block
+				? "Independent 4-arm F2 block ONLY; never merged with prior p03.2-a9debef-20261213-204500 (160k) or p03.2-2604b72-20261213-205000 (320k). Observed ranges are NOT calibrated predictive intervals."
+				: "Homogeneous block ONLY; never merged with prior p03.2-a9debef-20261213-204500 (160k gross / 25k new regime).",
+			priorRunsPreservedSeparately: ["p03.2-a9debef-20261213-204500", "p03.2-2604b72-20261213-205000"],
 			perTurn: {
-				maxGrossTokens: 320_000,
-				maxNewTokens: 35_000,
-				maxStreamStepEvents: 18,
+				maxGrossTokens: budgetCfg.perTurn.maxGrossTokens,
+				maxNewTokens: budgetCfg.perTurn.maxNewTokens,
+				maxStreamStepEvents: budgetCfg.perTurn.maxStreamStepEvents,
 				streamStepEventsNotInferences: true,
-				maxWallClockMs: 120_000,
+				maxWallClockMs: budgetCfg.perTurn.maxWallClockMs,
 			},
 			cumulative: {
-				maxProcessesTotal: 8,
-				maxGrossTokens: 2_560_000,
-				maxNewTokens: 280_000,
-				maxStreamStepEvents: 144,
-				maxWallClockMs: 960_000,
-				maxAdditionalMonetarySpendUsd: 0,
-				reactiveMaxMeteredUsd: 0.05,
+				maxProcessesTotal: budgetCfg.cumulative.maxProcessesTotal,
+				maxGrossTokens: budgetCfg.cumulative.maxGrossTokens,
+				maxNewTokens: budgetCfg.cumulative.maxNewTokens,
+				maxStreamStepEvents: budgetCfg.cumulative.maxStreamStepEvents,
+				maxWallClockMs: budgetCfg.cumulative.maxWallClockMs,
+				maxAdditionalMonetarySpendUsd: budgetCfg.cumulative.maxAdditionalMonetarySpendUsd,
+				reactiveMaxMeteredUsd: budgetCfg.cumulative.reactiveMaxMeteredUsd,
 			},
 		},
 		matrixSummary,
 		haltedEarly: Boolean(haltedReason),
 		haltedReason,
+		interruptedUnits,
 		unitsCompleted: unitResults.length,
 		totalAgentProcessesStarted: unitResults.reduce((s, u) => s + u.agentProcessesStarted, 0),
 		cumulativeBudget,
@@ -707,6 +957,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(new URL(import.meta.
 	const res = await runP032Micropilot({
 		runDir,
 		runId: args["run-id"],
+		block: args.block,
 		live: args.mode === "live",
 		authToken: args["auth-token"],
 	});

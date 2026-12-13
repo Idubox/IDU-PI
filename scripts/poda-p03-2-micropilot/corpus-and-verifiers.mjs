@@ -7,7 +7,7 @@
  *
  * Strictly D0 synthetic data. Never accesses host user configs, real Engram DBs, or secrets.
  */
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	chmodSync,
@@ -466,6 +466,109 @@ export function buildSanitizedHomeDir(baseHomeDir, workspaceDir, includeArmAHabi
 	const ocConfigPath = join(ocCfgDir, "opencode.json");
 	writeFileSync(ocConfigPath, `${JSON.stringify({ mcp: mcpServers }, null, 2)}\n`, "utf8");
 	return { homeDir: baseHomeDir, opencodeConfigPath: ocConfigPath, mcpNames: Object.keys(mcpServers) };
+}
+
+function queryStdioMcpToolsSchema(command, args, cwd) {
+	return new Promise((resolvePromise) => {
+		const child = spawn(command, args, {
+			cwd,
+			stdio: ["pipe", "pipe", "pipe"],
+			shell: process.platform === "win32" && command.endsWith(".cmd") ? true : false,
+		});
+		let stdout = "";
+		let done = false;
+		const finish = (tools, error) => {
+			if (done) return;
+			done = true;
+			clearTimeout(timer);
+			try {
+				if (process.platform === "win32") {
+					spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+				} else {
+					child.kill("SIGKILL");
+				}
+			} catch {}
+			if (Array.isArray(tools)) {
+				const serialized = JSON.stringify(tools);
+				resolvePromise({
+					ok: true,
+					toolCount: tools.length,
+					toolNames: tools.map((t) => String(t?.name ?? "")),
+					schemaChars: serialized.length,
+					schemaBytes: Buffer.byteLength(serialized, "utf8"),
+					estimatedTokensHeuristicCharsDiv4: Math.ceil(serialized.length / 4),
+					error: null,
+				});
+			} else {
+				resolvePromise({
+					ok: false,
+					toolCount: null,
+					toolNames: [],
+					schemaChars: null,
+					schemaBytes: null,
+					estimatedTokensHeuristicCharsDiv4: null,
+					error: error ?? "MCP tools/list returned empty",
+				});
+			}
+		};
+		const timer = setTimeout(() => finish(null, "timeout waiting for MCP tools/list"), 8000);
+		child.stdout.on("data", (d) => {
+			stdout += d.toString("utf8");
+			for (const line of stdout.split(/\r?\n/)) {
+				const t = line.trim();
+				if (!t.startsWith("{")) continue;
+				try {
+					const msg = JSON.parse(t);
+					if (msg.id === 2 && Array.isArray(msg.result?.tools)) {
+						finish(msg.result.tools, null);
+						return;
+					}
+				} catch {}
+			}
+		});
+		child.on("error", (err) => finish(null, String(err?.message ?? err)));
+		try {
+			const initReq = JSON.stringify({
+				jsonrpc: "2.0",
+				id: 1,
+				method: "initialize",
+				params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "p032-probe", version: "1.0" } },
+			});
+			const listReq = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+			child.stdin.write(`${initReq}\n${listReq}\n`);
+		} catch (err) {
+			finish(null, String(err?.message ?? err));
+		}
+	});
+}
+
+/**
+ * Probes exact MCP `tools/list` schema JSON byte/char footprints cleanly without running any LLM.
+ */
+export async function probeMcpToolsSchemaSizes(workspaceDir, mcpNames) {
+	const results = {};
+	for (const name of mcpNames) {
+		if (name === "codegraph") {
+			results[name] = await queryStdioMcpToolsSchema(
+				process.platform === "win32" ? "cmd.exe" : "codegraph",
+				process.platform === "win32" ? ["/c", "codegraph", "serve", "--mcp"] : ["serve", "--mcp"],
+				workspaceDir,
+			);
+		} else if (name === "docs-helper") {
+			results[name] = await queryStdioMcpToolsSchema(
+				process.execPath,
+				[SANITIZED_STUB_MCP_PATH, "--role", "docs-helper", "--workspace", workspaceDir],
+				workspaceDir,
+			);
+		} else if (name === "memory-view") {
+			results[name] = await queryStdioMcpToolsSchema(
+				process.execPath,
+				[SANITIZED_STUB_MCP_PATH, "--role", "memory-view", "--workspace", workspaceDir],
+				workspaceDir,
+			);
+		}
+	}
+	return results;
 }
 
 /**

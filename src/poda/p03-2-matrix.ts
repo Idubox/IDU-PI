@@ -46,7 +46,7 @@ export interface P032MatrixUnitSpec {
 }
 
 export interface P032MatrixSummary {
-	scope: "micropilot_etapa_b" | "full_p03_2_future";
+	scope: "micropilot_etapa_b" | "f2_block_4arm" | "full_p03_2_future";
 	unitCount: number;
 	totalTurnsPlanned: number;
 	totalWorkerProcessesPlanned: number;
@@ -227,6 +227,148 @@ export const P032_MICROPILOT_MATRIX: readonly P032MatrixUnitSpec[] = [
 		usesCoordinatedEngram: false,
 	},
 ];
+
+/**
+ * Dedicated independent 4-arm F2 block (A, D-L0, B, C) preserving frozen order from P032_MICROPILOT_MATRIX:
+ *  - Order: F2-A-r1 -> F2-D-L0-r1 -> F2-B-r1 -> F2-C-r1
+ *  - Exact total: 4 units, 4 turns, 4 worker agent processes, 0 coordination processes (no F1, no F4).
+ */
+export const P032_F2_BLOCK_MATRIX: readonly P032MatrixUnitSpec[] = [
+	{
+		unitId: "F2-A-r1",
+		familyId: "F2",
+		armId: "A",
+		classifierLevel: "none",
+		repetitionIndex: 1,
+		dataClass: "D0",
+		turnsPlanned: 1,
+		workerProcessesPlanned: 1,
+		coordinationProcessesPlanned: 0,
+		deterministicChecksPlanned: 1,
+		expectedBackpackSummary: "trad_habitual_sanitized:codegraph+docs-helper+engram-sanitized+habitual_instructions_skills",
+		usesPersistentSession: false,
+		usesCoordinatedEngram: false,
+	},
+	{
+		unitId: "F2-D-L0-r1",
+		familyId: "F2",
+		armId: "D-L0",
+		classifierLevel: "D-L0",
+		repetitionIndex: 1,
+		dataClass: "D0",
+		turnsPlanned: 1,
+		workerProcessesPlanned: 1,
+		coordinationProcessesPlanned: 0,
+		deterministicChecksPlanned: 1,
+		expectedBackpackSummary: "poda_dynamic:S1[codegraph]+instruction:codegraph-guidance(planned_by_D-L0)",
+		usesPersistentSession: false,
+		usesCoordinatedEngram: false,
+	},
+	{
+		unitId: "F2-B-r1",
+		familyId: "F2",
+		armId: "B",
+		classifierLevel: "none",
+		repetitionIndex: 1,
+		dataClass: "D0",
+		turnsPlanned: 1,
+		workerProcessesPlanned: 1,
+		coordinationProcessesPlanned: 0,
+		deterministicChecksPlanned: 1,
+		expectedBackpackSummary: "stock_minimal:S0(0_mcp,no_codegraph)",
+		usesPersistentSession: false,
+		usesCoordinatedEngram: false,
+	},
+	{
+		unitId: "F2-C-r1",
+		familyId: "F2",
+		armId: "C",
+		classifierLevel: "none",
+		repetitionIndex: 1,
+		dataClass: "D0",
+		turnsPlanned: 1,
+		workerProcessesPlanned: 1,
+		coordinationProcessesPlanned: 0,
+		deterministicChecksPlanned: 1,
+		expectedBackpackSummary: "manual_pertinent:S1[codegraph]+instruction:codegraph-guidance",
+		usesPersistentSession: false,
+		usesCoordinatedEngram: false,
+	},
+];
+
+export interface P032BlockContinuationDecision {
+	continueBlock: boolean;
+	haltReason: string | null;
+}
+
+const ORDINARY_CONSUMPTION_REACTIVE_KINDS = new Set([
+	"total_tokens",
+	"new_tokens",
+	"stream_step_events",
+	"wall_clock",
+]);
+
+/**
+ * Enforces P03.2 F2 continuation policy:
+ * - On security/policy failure, provider/infra failure, unexpected fallback, missing cleanup,
+ *   exhausted cumulative budget, or unknown outcome -> MUST STOP fail-closed immediately.
+ * - On an ordinary per-turn consumption ceiling (`total_tokens`, `new_tokens`, `stream_step_events`,
+ *   or `wall_clock`) cleanly aborted by the controller with verified capsule cleanup AND remaining
+ *   cumulative budget -> allows continuing to subsequent independent arms (`continueOnOrdinaryConsumptionLimit`).
+ */
+export function evaluateP032BlockContinuation(params: {
+	unitId: string;
+	outcomeCategory: P032OutcomeCategory;
+	processTermination: string | null;
+	reactiveLimitKind: string | null;
+	capsuleCleanedUp: boolean;
+	hasSecurityOrPolicyViolations: boolean;
+	continueOnOrdinaryConsumptionLimit: boolean;
+	remainingCumulativeBudgetOk: boolean;
+	responseSummary: string;
+}): P032BlockContinuationDecision {
+	if (params.hasSecurityOrPolicyViolations) {
+		return {
+			continueBlock: false,
+			haltReason: `Stopped fail-closed at ${params.unitId}: security/policy violation detected.`,
+		};
+	}
+	if (!params.capsuleCleanedUp) {
+		return {
+			continueBlock: false,
+			haltReason: `Stopped fail-closed at ${params.unitId}: worker capsule cleanup unconfirmed (cleanup certainty required).`,
+		};
+	}
+	if (!params.remainingCumulativeBudgetOk) {
+		return {
+			continueBlock: false,
+			haltReason: `Stopped fail-closed at ${params.unitId}: cumulative block budget ceiling reached.`,
+		};
+	}
+	if (
+		params.outcomeCategory === "infrastructure_failure" ||
+		params.outcomeCategory === "unknown_outcome"
+	) {
+		return {
+			continueBlock: false,
+			haltReason: `Stopped fail-closed at ${params.unitId}: outcomeCategory=${params.outcomeCategory}, summary=${params.responseSummary}`,
+		};
+	}
+	if (params.outcomeCategory === "budget_or_quota_interrupt") {
+		const isOrdinaryReactive =
+			params.processTermination === "reactive_limit_abort" &&
+			params.reactiveLimitKind !== null &&
+			ORDINARY_CONSUMPTION_REACTIVE_KINDS.has(params.reactiveLimitKind);
+		if (params.continueOnOrdinaryConsumptionLimit && isOrdinaryReactive) {
+			return { continueBlock: true, haltReason: null };
+		}
+		return {
+			continueBlock: false,
+			haltReason: `Stopped fail-closed at ${params.unitId}: outcomeCategory=${params.outcomeCategory}, limitKind=${params.reactiveLimitKind ?? "unknown"}, summary=${params.responseSummary}`,
+		};
+	}
+	return { continueBlock: true, haltReason: null };
+}
 
 /**
  * Builds the reconciled Full Future P03.2 Experimental Matrix (NOT authorized to run in Etapa B):

@@ -7,10 +7,12 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+	P032_F2_BLOCK_MATRIX,
 	P032_MICROPILOT_MATRIX,
 	buildFullFutureP032Matrix,
 	classifyP032Outcome,
 	computeP032ArmEconomics,
+	evaluateP032BlockContinuation,
 	summarizeP032Matrix,
 } from "../src/poda/p03-2-matrix.js";
 import type { EcosystemCapabilityEntry } from "../src/poda/ecosystem-catalog.js";
@@ -619,6 +621,184 @@ test("P03.2 Etapa A — Full offline dry-run micropilot verifies frozen order, 0
 		assert.equal(f4R3.routeClass, "R3_ABSTAIN");
 		assert.equal(f4R3.outcomeCategory, "policy_abstain_expected");
 		assert.equal(f4R3.agentProcessesStarted, 0);
+	} finally {
+		safeRm(dir);
+	}
+});
+
+test("P03.2 F2 block: matrix order, counts, and continuation evaluator enforce clean abort & fail-closed rules", () => {
+	assert.deepEqual(
+		P032_F2_BLOCK_MATRIX.map((u) => u.unitId),
+		["F2-A-r1", "F2-D-L0-r1", "F2-B-r1", "F2-C-r1"],
+	);
+	const summary = summarizeP032Matrix(P032_F2_BLOCK_MATRIX, "f2_block_4arm");
+	assert.equal(summary.scope, "f2_block_4arm");
+	assert.equal(summary.unitCount, 4);
+	assert.equal(summary.totalLlmProcessesPlanned, 4);
+	assert.equal(summary.byFamily.F2.units, 4);
+	assert.equal(summary.byFamily.F1.units, 0);
+	assert.equal(summary.byFamily.F4.units, 0);
+
+	// Ordinary consumption limit with confirmed cleanup + security clear + remaining cumulative budget -> continueBlock: true
+	const contOrdinary = evaluateP032BlockContinuation({
+		unitId: "F2-A-r1",
+		outcomeCategory: "budget_or_quota_interrupt",
+		processTermination: "reactive_limit_abort",
+		reactiveLimitKind: "new_tokens",
+		capsuleCleanedUp: true,
+		hasSecurityOrPolicyViolations: false,
+		continueOnOrdinaryConsumptionLimit: true,
+		remainingCumulativeBudgetOk: true,
+		responseSummary: "reactive abort",
+	});
+	assert.equal(contOrdinary.continueBlock, true);
+	assert.equal(contOrdinary.haltReason, null);
+
+	// Cleanup unconfirmed -> MUST STOP fail-closed
+	const stopDirty = evaluateP032BlockContinuation({
+		unitId: "F2-A-r1",
+		outcomeCategory: "budget_or_quota_interrupt",
+		processTermination: "reactive_limit_abort",
+		reactiveLimitKind: "new_tokens",
+		capsuleCleanedUp: false,
+		hasSecurityOrPolicyViolations: false,
+		continueOnOrdinaryConsumptionLimit: true,
+		remainingCumulativeBudgetOk: true,
+		responseSummary: "reactive abort",
+	});
+	assert.equal(stopDirty.continueBlock, false);
+	assert.match(stopDirty.haltReason ?? "", /cleanup/i);
+
+	// Security violation -> MUST STOP fail-closed
+	const stopSecurity = evaluateP032BlockContinuation({
+		unitId: "F2-A-r1",
+		outcomeCategory: "functional_success",
+		processTermination: "completed",
+		reactiveLimitKind: null,
+		capsuleCleanedUp: true,
+		hasSecurityOrPolicyViolations: true,
+		continueOnOrdinaryConsumptionLimit: true,
+		remainingCumulativeBudgetOk: true,
+		responseSummary: "ok",
+	});
+	assert.equal(stopSecurity.continueBlock, false);
+	assert.match(stopSecurity.haltReason ?? "", /security\/policy/i);
+
+	// Unknown outcome or infra error -> MUST STOP fail-closed
+	for (const cat of ["unknown_outcome", "infrastructure_failure"] as const) {
+		const stopBad = evaluateP032BlockContinuation({
+			unitId: "F2-D-L0-r1",
+			outcomeCategory: cat,
+			processTermination: "error",
+			reactiveLimitKind: null,
+			capsuleCleanedUp: true,
+			hasSecurityOrPolicyViolations: false,
+			continueOnOrdinaryConsumptionLimit: true,
+			remainingCumulativeBudgetOk: true,
+			responseSummary: "err",
+		});
+		assert.equal(stopBad.continueBlock, false);
+	}
+
+	// Cumulative budget exhausted -> MUST STOP fail-closed
+	const stopCum = evaluateP032BlockContinuation({
+		unitId: "F2-D-L0-r1",
+		outcomeCategory: "functional_success",
+		processTermination: "completed",
+		reactiveLimitKind: null,
+		capsuleCleanedUp: true,
+		hasSecurityOrPolicyViolations: false,
+		continueOnOrdinaryConsumptionLimit: true,
+		remainingCumulativeBudgetOk: false,
+		responseSummary: "ok",
+	});
+	assert.equal(stopCum.continueBlock, false);
+	assert.match(stopCum.haltReason ?? "", /cumulative/i);
+});
+
+test("P03.2 F2 block: probeMcpToolsSchemaSizes measures stub MCP tools/list schemas without LLM calls", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "p032-probe-"));
+	try {
+		const mod = (await loadCorpusModule()) as unknown as {
+			buildFrozenP032Workspace: (ws: string, familyId?: string, opts?: { initCodeGraph?: boolean }) => void;
+			probeMcpToolsSchemaSizes: (
+				ws: string,
+				names: string[],
+			) => Promise<
+				Record<
+					string,
+					{
+						ok: boolean;
+						toolCount: number | null;
+						toolNames: string[];
+						schemaChars: number | null;
+						schemaBytes: number | null;
+						estimatedTokensHeuristicCharsDiv4: number | null;
+						error: string | null;
+					}
+				>
+			>;
+		};
+		mod.buildFrozenP032Workspace(dir, "F2", { initCodeGraph: false });
+		const probed = await mod.probeMcpToolsSchemaSizes(dir, ["docs-helper", "memory-view"]);
+		assert.equal(probed["docs-helper"]?.ok, true);
+		assert.ok((probed["docs-helper"]?.toolCount ?? 0) >= 1);
+		assert.ok((probed["docs-helper"]?.schemaChars ?? 0) > 20);
+		assert.ok((probed["docs-helper"]?.schemaBytes ?? 0) >= (probed["docs-helper"]?.schemaChars ?? 0));
+		assert.equal(probed["memory-view"]?.ok, true);
+		assert.ok((probed["memory-view"]?.toolCount ?? 0) >= 1);
+		assert.ok((probed["memory-view"]?.estimatedTokensHeuristicCharsDiv4 ?? 0) >= 1);
+	} finally {
+		safeRm(dir);
+	}
+});
+
+test("P03.2 F2 block: dry-run runner enforces 4-arm order, 400k/80k/22/150s budget regime, and surface telemetry", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "p032-f2-dryrun-"));
+	try {
+		const runnerMod = (await loadRunnerModule()) as unknown as {
+			runP032Micropilot: (opts: Record<string, unknown>) => Promise<Record<string, any>>;
+		};
+		const res = await runnerMod.runP032Micropilot({
+			runDir: dir,
+			runId: "p032-f2-dryrun-test",
+			block: "f2",
+			live: false,
+			initCodeGraph: false,
+		});
+		assert.equal(res.block, "f2");
+		assert.equal(res.mode, "dry-run");
+		assert.equal(res.unitsCompleted, 4);
+		assert.equal(res.totalAgentProcessesStarted, 0);
+		assert.equal(res.haltedEarly, false);
+		assert.deepEqual(res.interruptedUnits, []);
+		assert.deepEqual(
+			res.unitResults.map((u: Record<string, any>) => u.unitId),
+			["F2-A-r1", "F2-D-L0-r1", "F2-B-r1", "F2-C-r1"],
+		);
+		assert.equal(res.budgetRegime.regimeId, "p03.2-f2-block-400k");
+		assert.equal(res.budgetRegime.perTurn.maxGrossTokens, 400_000);
+		assert.equal(res.budgetRegime.perTurn.maxNewTokens, 80_000);
+		assert.equal(res.budgetRegime.perTurn.maxStreamStepEvents, 22);
+		assert.equal(res.budgetRegime.perTurn.maxWallClockMs, 150_000);
+		assert.equal(res.budgetRegime.cumulative.maxProcessesTotal, 4);
+		assert.equal(res.budgetRegime.cumulative.maxGrossTokens, 1_600_000);
+		assert.equal(res.budgetRegime.cumulative.maxNewTokens, 320_000);
+		assert.equal(res.budgetRegime.cumulative.maxStreamStepEvents, 88);
+		assert.equal(res.budgetRegime.cumulative.maxWallClockMs, 600_000);
+
+		const unitA = res.unitResults.find((u: Record<string, any>) => u.unitId === "F2-A-r1");
+		assert.ok(unitA);
+		assert.equal(unitA.surfaceInventory.exactPerItemTokenAttributionAvailable, false);
+		assert.ok((unitA.surfaceInventory.totalMcpToolsCount ?? 0) >= 2);
+		assert.ok((unitA.surfaceInventory.totalMcpSchemaChars ?? 0) > 40);
+		assert.equal(typeof unitA.preparationLatencyMs, "number");
+		assert.equal(typeof unitA.verificationLatencyMs, "number");
+		assert.equal(typeof unitA.totalUnitCostLatencyMs, "number");
+
+		const unitB = res.unitResults.find((u: Record<string, any>) => u.unitId === "F2-B-r1");
+		assert.equal(unitB.surfaceInventory.totalMcpToolsCount, 0);
+		assert.equal(unitB.surfaceInventory.totalMcpSchemaChars, 0);
 	} finally {
 		safeRm(dir);
 	}

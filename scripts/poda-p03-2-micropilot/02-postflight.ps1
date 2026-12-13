@@ -86,9 +86,13 @@ try {
     }
     Write-JsonNoBom -Path (Join-Path $artifactsDir "postflight-report.json") -Object $postflightReport
 
+    $blockProp = if ($microRes -and $microRes.PSObject.Properties["block"]) { $microRes.block } else { "micropilot" }
+    $regimeProp = if ($microRes -and $microRes.PSObject.Properties["budgetRegime"]) { $microRes.budgetRegime.regimeId } else { $null }
     $summary = [PSCustomObject]@{
         schemaVersion            = 1
         runId                    = $RunId
+        block                    = $blockProp
+        budgetRegimeId           = $regimeProp
         commitRef                = $attest.commitRef
         harness                  = $attest.harness
         cliVersion               = $attest.cliVersionObserved

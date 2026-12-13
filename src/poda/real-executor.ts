@@ -38,7 +38,7 @@
  *    auto-retries operations with unknown outcomes.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { buildWorkerArgs, unwrapCmdExecutable } from "../cmdline.js";
@@ -1582,6 +1582,24 @@ export interface ReactiveAbortInfo {
 	exceededLimits: ReactiveLimitBreach[];
 }
 
+export interface MaterializedSurfaceStats {
+	instructionsFileBytes: number;
+	instructionsFileChars: number;
+	skillFilesCount: number;
+	skillFilesTotalBytes: number;
+	mcpConfigBytes: number;
+}
+
+export interface ToolStreamSizeTelemetry {
+	toolCallCount: number;
+	observedInputEvents: number;
+	totalInputChars: number | null;
+	observedOutputEvents: number;
+	totalOutputChars: number | null;
+	byTool: Record<string, { calls: number; inputChars: number | null; outputChars: number | null }>;
+	attributionNote: string;
+}
+
 export interface RealExecutorAuditArtifact {
 	harness: SupportedRealStockHarness;
 	command: string;
@@ -1620,6 +1638,10 @@ export interface RealExecutorAuditArtifact {
 	deliveredBackpack?: DeliveredBackpackReport | null;
 	/** Non-secret list of unique tool names observed in the provider JSON stream (P03.1-Live). */
 	observedToolNames?: string[];
+	/** Non-secret materialized capsule file byte/char sizes before cleanup (P03.2 F2 instrumentation). */
+	materializedSurfaceStats?: MaterializedSurfaceStats | null;
+	/** Non-secret integer char/call counts from stream tool_use events without raw payload leakage (P03.2). */
+	toolResultTelemetry?: ToolStreamSizeTelemetry;
 	/** True when resumed Codex cumulative telemetry was subtracted against a prior verified session snapshot. */
 	resumedCumulativeDeltaApplied?: boolean;
 	capsuleCleanedUp: boolean;
@@ -1813,6 +1835,32 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			});
 		}
 		const deliveredBackpack: DeliveredBackpackReport | null = compiledBackpack?.deliveredReport ?? null;
+		let materializedSurfaceStats: MaterializedSurfaceStats | null = null;
+		if (compiledBackpack) {
+			let instrBytes = 0;
+			let instrChars = 0;
+			const instrPath = compiledBackpack.materializedFiles.instructionsFile;
+			if (instrPath && existsSync(instrPath)) {
+				const buf = readFileSync(instrPath);
+				instrBytes = buf.byteLength;
+				instrChars = buf.toString("utf8").length;
+			}
+			let skillBytes = 0;
+			for (const sf of compiledBackpack.materializedFiles.skillFiles) {
+				if (existsSync(sf)) skillBytes += readFileSync(sf).byteLength;
+			}
+			const mcpCfgBytes =
+				capsule.mcpConfigPath && existsSync(capsule.mcpConfigPath)
+					? readFileSync(capsule.mcpConfigPath).byteLength
+					: 0;
+			materializedSurfaceStats = {
+				instructionsFileBytes: instrBytes,
+				instructionsFileChars: instrChars,
+				skillFilesCount: compiledBackpack.materializedFiles.skillFiles.length,
+				skillFilesTotalBytes: skillBytes,
+				mcpConfigBytes: mcpCfgBytes,
+			};
+		}
 		let resumedCumulativeDeltaApplied = false;
 		if (capsule.preserveCapsuleForResume && capsule.capsuleDir) {
 			this.preservedCapsulesBySession.set(plan.sessionId, capsule.capsuleDir);
@@ -1915,6 +1963,45 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 		let observedServiceTier: string | null = null;
 		let resolvedReasoningMode: ReasoningAccountingMode = "unknown";
 		const observedToolNamesSet = new Set<string>();
+		const toolSizeTracker = {
+			toolCallCount: 0,
+			observedInputEvents: 0,
+			totalInputChars: 0,
+			observedOutputEvents: 0,
+			totalOutputChars: 0,
+			byTool: new Map<string, { calls: number; inputChars: number | null; outputChars: number | null }>(),
+		};
+		const recordObservedToolEvent = (toolNameRaw: string, inputVal: unknown, outputVal: unknown) => {
+			const toolName = toolNameRaw.trim();
+			if (!toolName) return;
+			observedToolNamesSet.add(toolName);
+			toolSizeTracker.toolCallCount += 1;
+			const inChars =
+				typeof inputVal === "string"
+					? inputVal.length
+					: inputVal !== undefined && inputVal !== null
+						? JSON.stringify(inputVal).length
+						: null;
+			const outChars =
+				typeof outputVal === "string"
+					? outputVal.length
+					: outputVal !== undefined && outputVal !== null
+						? JSON.stringify(outputVal).length
+						: null;
+			const cur = toolSizeTracker.byTool.get(toolName) ?? { calls: 0, inputChars: null, outputChars: null };
+			cur.calls += 1;
+			if (inChars !== null) {
+				toolSizeTracker.observedInputEvents += 1;
+				toolSizeTracker.totalInputChars += inChars;
+				cur.inputChars = (cur.inputChars ?? 0) + inChars;
+			}
+			if (outChars !== null) {
+				toolSizeTracker.observedOutputEvents += 1;
+				toolSizeTracker.totalOutputChars += outChars;
+				cur.outputChars = (cur.outputChars ?? 0) + outChars;
+			}
+			toolSizeTracker.byTool.set(toolName, cur);
+		};
 		let child: ChildProcess | null = null;
 		let reactiveAbort: ReactiveAbortInfo = {
 			triggered: false,
@@ -1986,13 +2073,14 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 						typeof partObj?.tool === "string" &&
 						partObj.tool.trim()
 					) {
-						observedToolNamesSet.add(partObj.tool.trim());
+						const st = partObj.state as Record<string, unknown> | undefined;
+						recordObservedToolEvent(partObj.tool, st?.input ?? partObj.input, st?.output ?? partObj.output);
 					} else if (
 						typeof parsed.tool === "string" &&
 						parsed.tool.trim() &&
 						type.includes("tool")
 					) {
-						observedToolNamesSet.add(parsed.tool.trim());
+						recordObservedToolEvent(parsed.tool, parsed.input, parsed.output);
 					} else if (
 						itemObj &&
 						typeof itemObj.type === "string" &&
@@ -2001,7 +2089,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 						itemObj.tool.trim()
 					) {
 						const srv = typeof itemObj.server === "string" && itemObj.server.trim() ? `${itemObj.server.trim()}:` : "";
-						observedToolNamesSet.add(`${srv}${itemObj.tool.trim()}`);
+						recordObservedToolEvent(`${srv}${itemObj.tool.trim()}`, itemObj.input, itemObj.output);
 					}
 
 					// P02.1 Correction #6: Record observed service_tier ONLY when explicitly echoed by provider stream!
@@ -2447,6 +2535,19 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				rolloutTelemetry,
 				deliveredBackpack,
 				observedToolNames: [...observedToolNamesSet].sort(),
+				materializedSurfaceStats,
+				toolResultTelemetry: {
+					toolCallCount: toolSizeTracker.toolCallCount,
+					observedInputEvents: toolSizeTracker.observedInputEvents,
+					totalInputChars:
+						toolSizeTracker.observedInputEvents > 0 ? toolSizeTracker.totalInputChars : null,
+					observedOutputEvents: toolSizeTracker.observedOutputEvents,
+					totalOutputChars:
+						toolSizeTracker.observedOutputEvents > 0 ? toolSizeTracker.totalOutputChars : null,
+					byTool: Object.fromEntries([...toolSizeTracker.byTool.entries()].sort(([a], [b]) => a.localeCompare(b))),
+					attributionNote:
+						"Character/byte counts measured structurally without inferring per-item provider token billing.",
+				},
 				resumedCumulativeDeltaApplied,
 				capsuleCleanedUp,
 				appliedUnknownQuotaException: gate.appliedUnknownQuotaException,

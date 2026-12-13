@@ -6,6 +6,7 @@ PODA P03.2 Micropilot - Step 1: Execute 8-process micropilot (Etapa B, zero auto
 param(
     [Parameter(Mandatory = $true)][string]$RunId,
     [string]$ResultsRoot = (Join-Path $env:TEMP "poda-p03-2-runs"),
+    [ValidateSet("micropilot", "f2")][string]$Block = "micropilot",
     [switch]$Live
 )
 
@@ -22,17 +23,19 @@ $logPath = Join-Path $logsDir "01-run-micropilot.log"
 $nodeOutLog = Join-Path $logsDir "01-run-micropilot-node.log"
 
 $modeArg = if ($Live) { "--live --auth-token EXPLICIT_LIVE_AUTHORIZED" } else { "--dry-run" }
+$maxProcsLabel = if ($Block -eq "f2") { "4" } else { "8" }
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = "node"
-$psi.Arguments = "`"$runnerScript`" $modeArg --run-id `"$RunId`" --run-dir `"$runDir`""
+$psi.Arguments = "`"$runnerScript`" $modeArg --block `"$Block`" --run-id `"$RunId`" --run-dir `"$runDir`""
 $psi.WorkingDirectory = $repoRoot
 $psi.UseShellExecute = $false
 $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true
 
-Write-Output "=== PODA P03.2 MICROPILOT EXECUTION (MAX 8 AGENT PROCESSES, NO AUTO-RETRY) ==="
+Write-Output "=== PODA P03.2 MICROPILOT EXECUTION (BLOCK=$Block, MAX $maxProcsLabel AGENT PROCESSES, NO AUTO-RETRY) ==="
 Write-Output "RunId  : $RunId"
+Write-Output "Block  : $Block"
 Write-Output "Mode   : $(if ($Live) { 'LIVE' } else { 'DRY-RUN' })"
 Write-Output "RunDir : $runDir"
 
