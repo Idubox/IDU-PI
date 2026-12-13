@@ -43,7 +43,13 @@ import type {
 } from "../routing-advisor.js";
 import type { CapsuleIsolationLevel, CapsuleMode } from "../types.js";
 import type { CodexCapsuleProfile } from "../worker-capsule.js";
+import type {
+	DeliveredBackpackReport,
+	PlannedBackpack,
+	VerifiedBackpackUsageReport,
+} from "./backpack-planner.js";
 import type { CodexRolloutTelemetrySummary } from "./codex-rollout.js";
+import type { EcosystemCatalogSnapshot } from "./ecosystem-catalog.js";
 
 // ---------------------------------------------------------------------------
 // 1. Session Identity, Cache State & Absence Catch-Up (Conditions 5 & 6)
@@ -127,6 +133,12 @@ export interface PodaSessionRecord {
 	lastActiveTurn: number;
 	resumedCount: number;
 	stickyDataClass: DataClass;
+	/** Optional granted intent recorded when session was opened (used to refuse reusing escalated sessions). */
+	grantedIntent?: OperationIntent;
+	/** Optional active capability IDs materialized into this session (used to refuse reusing revoked capabilities). */
+	activeCapabilityIds?: string[];
+	/** Optional planned backpack fingerprint materialized into this session. */
+	backpackFingerprint?: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -235,6 +247,14 @@ export interface PodaConversationTurn {
 	timestamp: string;
 	/** Unique immutable ExperienceRecord ID emitted for this turn (used to link append-only post-verifications). */
 	experienceId?: string;
+	/** Optional immutable PredictionRecord ID recorded BEFORE execution (P03.1). */
+	predictionId?: string | null;
+	/** Optional pre-launch PlannedBackpack summary (P03.1). */
+	plannedBackpack?: PlannedBackpack | null;
+	/** Optional verified delivered backpack report (P03.1). */
+	deliveredBackpack?: DeliveredBackpackReport | null;
+	/** Optional post-execution verified backpack usage report (P03.1). */
+	verifiedBackpackUsage?: VerifiedBackpackUsageReport | null;
 	dataClass: DataClass;
 	/** Redacted/policy-scrubbed prompt summary (D3 content NEVER stored verbatim). */
 	redactedPrompt: string;
@@ -321,6 +341,9 @@ export interface PodaExecutorPlan {
 	prompt: string;
 	absenceCatchup: AbsenceCatchupBrief | null;
 	allowedMcps: string[];
+	/** Optional pre-launch backpack + passive catalog for capsule compilation (P03.1). */
+	plannedBackpack?: PlannedBackpack | null;
+	ecosystemCatalog?: EcosystemCatalogSnapshot | null;
 	dryRun: boolean;
 }
 
@@ -369,6 +392,10 @@ export interface PodaExecutorResponse {
 	} | null;
 	/** Optional sanitized read-only rollout telemetry summary (never stores raw prompts or credentials). */
 	rolloutTelemetry?: CodexRolloutTelemetrySummary | null;
+	/** Optional on-disk verified delivery report when a PlannedBackpack was compiled into the capsule (P03.1). */
+	deliveredBackpack?: DeliveredBackpackReport | null;
+	/** Optional list of capability IDs proven used during execution (from rollout/stream/simulator). */
+	verifiedUsedCapabilityIds?: string[];
 	/** Number of actual OS agent processes spawned (0 for dry-run/simulated, 1 for real spawn). */
 	agentProcessesStarted?: number;
 	/** Raw provider stream events (`step_finish` for OpenCode, `turn.completed` for Codex). */
@@ -470,6 +497,8 @@ export interface SubtractiveAnalysisReport {
 	/** Condition 12: analysis and proposal only; NEVER auto-edits or claims effective learning. */
 	autoEditForbidden: true;
 	learningStatus: "observational_proposal_only";
+	/** P03.1 epistemic invariant: low usage frequency alone NEVER proves a capability is dispensable (e.g. rare security/audit controls). */
+	frequencyNotProofOfDispensability: true;
 	epistemicNote: string;
 }
 
@@ -528,5 +557,11 @@ export interface PodaControllerConfig {
 	executors: Record<string, PodaExecutorAdapter>;
 	verifier?: PodaVerifierAdapter | null;
 	semanticMemory?: OptionalSemanticMemoryProvider | null;
+	/** Optional passive ecosystem catalog for P03.1 pre-launch backpack planning & predictive circuit. */
+	ecosystemCatalog?: EcosystemCatalogSnapshot | null;
+	/** Optional controlled on-demand worker capability broker (NEVER mandatory). */
+	workerCapabilityBroker?: WorkerCapabilityBroker | null;
+	/** Optional prompt token budget for optional backpack capabilities. */
+	maxOptionalBackpackTokens?: number | null;
 	nowFn?: () => string;
 }

@@ -57,6 +57,11 @@ import {
 	inspectCodexRolloutForSession,
 	type CodexRolloutTelemetrySummary,
 } from "./codex-rollout.js";
+import {
+	DEFAULT_BACKPACK_COMPILER_REGISTRY,
+	type CompiledBackpackCapsule,
+} from "./backpack-compiler.js";
+import type { DeliveredBackpackReport } from "./backpack-planner.js";
 import { readJsonAtomicWithIntegrity, writeJsonAtomic } from "./stores.js";
 import type {
 	BillingKind,
@@ -131,6 +136,35 @@ export interface LiveModelAttestation {
 	internalDataTiersNotContractualProof: true;
 }
 
+export interface SessionCumulativeTelemetrySnapshot {
+	harness: SupportedRealStockHarness;
+	nativeSessionId: string;
+	cumulativeInputTokens: number | null;
+	cumulativeCacheReadTokens: number | null;
+	cumulativeCacheWriteTokens: number | null;
+	cumulativeOutputTokens: number | null;
+	cumulativeReasoningTokens: number | null;
+	cumulativeGrossTokens: number | null;
+	cumulativeNewTokens: number | null;
+	cumulativeModelCalls: number | null;
+	provenance: "codex_turn_completed_and_rollout" | "codex_turn_completed" | "opencode_step_finish";
+	capturedAt: string;
+}
+
+export interface SessionIncrementalTelemetryResult {
+	isResumedCumulativeDelta: boolean;
+	identityMatched: boolean;
+	monotonicityViolation: boolean;
+	monotonicityDetail: string | null;
+	provenance: string;
+	incrementalTokens: TokenUsage;
+	incrementalGrossTokens: number | null;
+	incrementalNewTokens: number | null;
+	incrementalModelCalls: number | null;
+	firstStepOfTurnCacheReuseRatio: number | null;
+	updatedSnapshot: SessionCumulativeTelemetrySnapshot;
+}
+
 export interface CumulativeLiveBudgetUsage {
 	schemaVersion: 1;
 	processesStarted: number;
@@ -147,6 +181,8 @@ export interface CumulativeLiveBudgetUsage {
 	observedWeeklyPpUsed: number;
 	/** Non-null when a previous turn's post-turn quota delta was unknown/stale/reset, blocking subsequent spawns fail-closed. */
 	quotaBudgetUncertainReason?: string | null;
+	/** Per-native-session cumulative snapshots so resumed Codex turns compute incremental deltas without double-counting. */
+	sessionTelemetrySnapshots?: Record<string, SessionCumulativeTelemetrySnapshot>;
 	lastUpdatedAt: string | null;
 }
 
@@ -358,6 +394,7 @@ export function createEmptyCumulativeUsage(): CumulativeLiveBudgetUsage {
 		observed5hPpUsed: 0,
 		observedWeeklyPpUsed: 0,
 		quotaBudgetUncertainReason: null,
+		sessionTelemetrySnapshots: {},
 		lastUpdatedAt: null,
 	};
 }
@@ -388,6 +425,10 @@ export function loadCumulativeLiveBudgetUsage(filePath: string): CumulativeLiveB
 			typeof read.data.quotaBudgetUncertainReason === "string"
 				? read.data.quotaBudgetUncertainReason
 				: null,
+		sessionTelemetrySnapshots:
+			read.data.sessionTelemetrySnapshots && typeof read.data.sessionTelemetrySnapshots === "object"
+				? read.data.sessionTelemetrySnapshots
+				: {},
 	};
 }
 
@@ -969,11 +1010,26 @@ export function validatePreventiveGates(params: {
 		});
 	}
 
-	// Condition 1: Stock S0 only (0 external MCPs, mediation="none").
-	if (plan.allowedMcps.length > 0 || plan.mediation !== "none") {
+	// Condition 1: Stock S0 only when `requirePureStockS0` is active (0 external MCPs, mediation="none").
+	// When `requirePureStockS0 === false` and an explicit P03.1 `plannedBackpack` is provided,
+	// allow the backpack's policy-authorized MCPs while failing closed if `abstainRequired` is set!
+	if (plan.plannedBackpack?.abstainRequired) {
+		violations.push({
+			code: "SECURITY_MISSING_MANDATORY_CONTROL",
+			detail: `PlannedBackpack requires abstention: ${plan.plannedBackpack.abstainReason ?? "mandatory control failed"}.`,
+		});
+	}
+	if (config.preventiveLimits.requirePureStockS0) {
+		if (plan.allowedMcps.length > 0 || plan.mediation !== "none") {
+			violations.push({
+				code: "SECURITY_PERMISSION_MISMATCH",
+				detail: `Real stock S0 adapter requires 0 MCPs and mediation="none"; got allowedMcps=[${plan.allowedMcps.join(",")}], mediation="${plan.mediation}".`,
+			});
+		}
+	} else if (plan.allowedMcps.length > 0 && !plan.plannedBackpack) {
 		violations.push({
 			code: "SECURITY_PERMISSION_MISMATCH",
-			detail: `Real stock S0 adapter requires 0 MCPs and mediation="none"; got allowedMcps=[${plan.allowedMcps.join(",")}], mediation="${plan.mediation}".`,
+			detail: `Non-empty allowedMcps=[${plan.allowedMcps.join(",")}] requires a validated PlannedBackpack when requirePureStockS0=false.`,
 		});
 	}
 
@@ -1161,6 +1217,229 @@ export function computeObservedNewTokens(tokens: TokenUsage, harness: string): n
 	return inp + cWrite + out;
 }
 
+/**
+ * P03.1 Cumulative-Resume Telemetry Accounting:
+ * Codex `exec resume <UUID>` emits session-cumulative `turn.completed` and rollout totals
+ * spanning all prior turns of the session. Subtracting the verified prior session snapshot
+ * prevents double-counting while enforcing strict session identity, monotonicity, and provenance.
+ *
+ * Fail-closed rule: if session identity does not match or any cumulative counter decreases
+ * relative to the prior snapshot, returns `monotonicityViolation: true` with `null` deltas.
+ */
+export function computeSessionIncrementalTelemetry(params: {
+	harness: SupportedRealStockHarness;
+	nativeSessionId: string;
+	priorSnapshot: SessionCumulativeTelemetrySnapshot | null;
+	observedTokens: TokenUsage;
+	observedModelCalls: number | null;
+	rolloutTelemetry?: CodexRolloutTelemetrySummary | null;
+	isResumed: boolean;
+	capturedAt?: string;
+}): SessionIncrementalTelemetryResult {
+	const capturedAt = params.capturedAt ?? new Date().toISOString();
+	const curGross = computeObservedGrossTokens(params.observedTokens, params.harness);
+	const curNew = computeObservedNewTokens(params.observedTokens, params.harness);
+	const baseProvenance: SessionCumulativeTelemetrySnapshot["provenance"] =
+		params.harness === "codex"
+			? params.rolloutTelemetry?.rolloutFileFound
+				? "codex_turn_completed_and_rollout"
+				: "codex_turn_completed"
+			: "opencode_step_finish";
+
+	// OpenCode emits per-turn additive step_finish frames (never session-cumulative across processes).
+	if (params.harness !== "codex") {
+		const addNullable = (a: number | null, b: number | null): number | null => {
+			if (a === null && b === null) return null;
+			return (a ?? 0) + (b ?? 0);
+		};
+		const prev =
+			params.priorSnapshot &&
+			params.priorSnapshot.harness === params.harness &&
+			params.priorSnapshot.nativeSessionId === params.nativeSessionId
+				? params.priorSnapshot
+				: null;
+		const updatedSnapshot: SessionCumulativeTelemetrySnapshot = {
+			harness: params.harness,
+			nativeSessionId: params.nativeSessionId,
+			cumulativeInputTokens: addNullable(prev?.cumulativeInputTokens ?? null, params.observedTokens.inputTokens),
+			cumulativeCacheReadTokens: addNullable(prev?.cumulativeCacheReadTokens ?? null, params.observedTokens.cacheReadTokens),
+			cumulativeCacheWriteTokens: addNullable(prev?.cumulativeCacheWriteTokens ?? null, params.observedTokens.cacheWriteTokens),
+			cumulativeOutputTokens: addNullable(prev?.cumulativeOutputTokens ?? null, params.observedTokens.outputTokens),
+			cumulativeReasoningTokens: addNullable(prev?.cumulativeReasoningTokens ?? null, params.observedTokens.reasoningTokens),
+			cumulativeGrossTokens: addNullable(prev?.cumulativeGrossTokens ?? null, curGross),
+			cumulativeNewTokens: addNullable(prev?.cumulativeNewTokens ?? null, curNew),
+			cumulativeModelCalls: addNullable(prev?.cumulativeModelCalls ?? null, params.observedModelCalls),
+			provenance: baseProvenance,
+			capturedAt,
+		};
+		return {
+			isResumedCumulativeDelta: false,
+			identityMatched: true,
+			monotonicityViolation: false,
+			monotonicityDetail: null,
+			provenance: "opencode_per_turn_native",
+			incrementalTokens: { ...params.observedTokens },
+			incrementalGrossTokens: curGross,
+			incrementalNewTokens: curNew,
+			incrementalModelCalls: params.observedModelCalls,
+			firstStepOfTurnCacheReuseRatio: null,
+			updatedSnapshot,
+		};
+	}
+
+	// Codex fresh turn (or no prior snapshot): observed totals ARE this turn's incremental totals.
+	if (!params.isResumed || !params.priorSnapshot) {
+		const updatedSnapshot: SessionCumulativeTelemetrySnapshot = {
+			harness: "codex",
+			nativeSessionId: params.nativeSessionId,
+			cumulativeInputTokens: params.observedTokens.inputTokens,
+			cumulativeCacheReadTokens: params.observedTokens.cacheReadTokens,
+			cumulativeCacheWriteTokens: params.observedTokens.cacheWriteTokens,
+			cumulativeOutputTokens: params.observedTokens.outputTokens,
+			cumulativeReasoningTokens: params.observedTokens.reasoningTokens,
+			cumulativeGrossTokens: curGross,
+			cumulativeNewTokens: curNew,
+			cumulativeModelCalls: params.observedModelCalls,
+			provenance: baseProvenance,
+			capturedAt,
+		};
+		return {
+			isResumedCumulativeDelta: false,
+			identityMatched: true,
+			monotonicityViolation: false,
+			monotonicityDetail: null,
+			provenance: `${baseProvenance}:fresh_session_turn`,
+			incrementalTokens: { ...params.observedTokens },
+			incrementalGrossTokens: curGross,
+			incrementalNewTokens: curNew,
+			incrementalModelCalls: params.observedModelCalls,
+			firstStepOfTurnCacheReuseRatio: params.rolloutTelemetry?.firstCallCacheReuseRatio ?? null,
+			updatedSnapshot,
+		};
+	}
+
+	// Codex resumed turn: validate strict session identity first!
+	const prior = params.priorSnapshot;
+	const nullTokens: TokenUsage = {
+		inputTokens: null,
+		outputTokens: null,
+		cacheReadTokens: null,
+		cacheWriteTokens: null,
+		reasoningTokens: null,
+		totalTokens: null,
+	};
+
+	if (prior.harness !== "codex" || prior.nativeSessionId !== params.nativeSessionId) {
+		return {
+			isResumedCumulativeDelta: true,
+			identityMatched: false,
+			monotonicityViolation: true,
+			monotonicityDetail: `Session identity mismatch for cumulative delta: prior=${prior.harness}:${prior.nativeSessionId} vs current=codex:${params.nativeSessionId}.`,
+			provenance: `${baseProvenance}:identity_mismatch_fail_closed`,
+			incrementalTokens: nullTokens,
+			incrementalGrossTokens: null,
+			incrementalNewTokens: null,
+			incrementalModelCalls: null,
+			firstStepOfTurnCacheReuseRatio: null,
+			updatedSnapshot: prior,
+		};
+	}
+
+	// Verify monotonicity across every counter present in both prior and current snapshots!
+	const checks: Array<[string, number | null, number | null]> = [
+		["inputTokens", prior.cumulativeInputTokens, params.observedTokens.inputTokens],
+		["cacheReadTokens", prior.cumulativeCacheReadTokens, params.observedTokens.cacheReadTokens],
+		["cacheWriteTokens", prior.cumulativeCacheWriteTokens, params.observedTokens.cacheWriteTokens],
+		["outputTokens", prior.cumulativeOutputTokens, params.observedTokens.outputTokens],
+		["reasoningTokens", prior.cumulativeReasoningTokens, params.observedTokens.reasoningTokens],
+		["grossTokens", prior.cumulativeGrossTokens, curGross],
+		["newTokens", prior.cumulativeNewTokens, curNew],
+		["modelCalls", prior.cumulativeModelCalls, params.observedModelCalls],
+	];
+	const violations: string[] = [];
+	for (const [label, prevVal, curVal] of checks) {
+		if (prevVal !== null && curVal !== null && curVal < prevVal) {
+			violations.push(`${label} regressed (${curVal} < ${prevVal})`);
+		}
+	}
+	if (violations.length > 0) {
+		return {
+			isResumedCumulativeDelta: true,
+			identityMatched: true,
+			monotonicityViolation: true,
+			monotonicityDetail: `Cumulative snapshot monotonicity violation: ${violations.join("; ")}.`,
+			provenance: `${baseProvenance}:monotonicity_violation_fail_closed`,
+			incrementalTokens: nullTokens,
+			incrementalGrossTokens: null,
+			incrementalNewTokens: null,
+			incrementalModelCalls: null,
+			firstStepOfTurnCacheReuseRatio: null,
+			updatedSnapshot: prior,
+		};
+	}
+
+	const diffNullable = (cur: number | null, prev: number | null): number | null => {
+		if (cur === null || prev === null) return null;
+		return cur - prev;
+	};
+
+	const incInput = diffNullable(params.observedTokens.inputTokens, prior.cumulativeInputTokens);
+	const incCacheRead = diffNullable(params.observedTokens.cacheReadTokens, prior.cumulativeCacheReadTokens);
+	const incCacheWrite = diffNullable(params.observedTokens.cacheWriteTokens, prior.cumulativeCacheWriteTokens);
+	const incOutput = diffNullable(params.observedTokens.outputTokens, prior.cumulativeOutputTokens);
+	const incReasoning = diffNullable(params.observedTokens.reasoningTokens, prior.cumulativeReasoningTokens);
+	const incGross = diffNullable(curGross, prior.cumulativeGrossTokens);
+	const incNew = diffNullable(curNew, prior.cumulativeNewTokens);
+	const incCalls = diffNullable(params.observedModelCalls, prior.cumulativeModelCalls);
+
+	// First model call of THIS resumed turn is `perCallTokens[priorCalls]` (Call `priorCalls + 1`, e.g. Call #6 in P02.1.3).
+	let firstStepOfTurnCacheReuseRatio: number | null = null;
+	if (
+		params.rolloutTelemetry &&
+		prior.cumulativeModelCalls !== null &&
+		params.rolloutTelemetry.perCallTokens.length > prior.cumulativeModelCalls
+	) {
+		firstStepOfTurnCacheReuseRatio =
+			params.rolloutTelemetry.perCallTokens[prior.cumulativeModelCalls]?.cacheReuseRatio ?? null;
+	}
+
+	const updatedSnapshot: SessionCumulativeTelemetrySnapshot = {
+		harness: "codex",
+		nativeSessionId: params.nativeSessionId,
+		cumulativeInputTokens: params.observedTokens.inputTokens ?? prior.cumulativeInputTokens,
+		cumulativeCacheReadTokens: params.observedTokens.cacheReadTokens ?? prior.cumulativeCacheReadTokens,
+		cumulativeCacheWriteTokens: params.observedTokens.cacheWriteTokens ?? prior.cumulativeCacheWriteTokens,
+		cumulativeOutputTokens: params.observedTokens.outputTokens ?? prior.cumulativeOutputTokens,
+		cumulativeReasoningTokens: params.observedTokens.reasoningTokens ?? prior.cumulativeReasoningTokens,
+		cumulativeGrossTokens: curGross ?? prior.cumulativeGrossTokens,
+		cumulativeNewTokens: curNew ?? prior.cumulativeNewTokens,
+		cumulativeModelCalls: params.observedModelCalls ?? prior.cumulativeModelCalls,
+		provenance: baseProvenance,
+		capturedAt,
+	};
+
+	return {
+		isResumedCumulativeDelta: true,
+		identityMatched: true,
+		monotonicityViolation: false,
+		monotonicityDetail: null,
+		provenance: `${baseProvenance}:resumed_incremental_delta`,
+		incrementalTokens: {
+			inputTokens: incInput,
+			outputTokens: incOutput,
+			cacheReadTokens: incCacheRead,
+			cacheWriteTokens: incCacheWrite,
+			reasoningTokens: incReasoning,
+			totalTokens: incGross,
+		},
+		incrementalGrossTokens: incGross,
+		incrementalNewTokens: incNew,
+		incrementalModelCalls: incCalls,
+		firstStepOfTurnCacheReuseRatio,
+		updatedSnapshot,
+	};
+}
+
 export type ReactiveLimitKind =
 	| "stream_step_events"
 	| "total_tokens"
@@ -1214,6 +1493,10 @@ export interface RealExecutorAuditArtifact {
 	} | null;
 	/** Sanitized read-only rollout telemetry summary (no raw prompts or credentials). */
 	rolloutTelemetry?: CodexRolloutTelemetrySummary | null;
+	/** Optional verified delivered backpack report when compiled from PlannedBackpack (P03.1). */
+	deliveredBackpack?: DeliveredBackpackReport | null;
+	/** True when resumed Codex cumulative telemetry was subtracted against a prior verified session snapshot. */
+	resumedCumulativeDeltaApplied?: boolean;
 	capsuleCleanedUp: boolean;
 	appliedUnknownQuotaException: boolean;
 	quotaAttribution: QuotaAttributionStatus;
@@ -1350,32 +1633,62 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			};
 		}
 
-		// Prepare isolated S0 capsule (0 MCPs, zero global config mutation).
+		// Prepare isolated capsule: either via P03.1 Dynamic Backpack Compiler (when `plannedBackpack` +
+		// `ecosystemCatalog` are attached) OR pure stock S0 via `prepareWorkerCapsule` (0 MCPs, zero global config mutation).
 		const isIsolatedCodexHome =
 			this.harness === "codex" && this.config.codexCapsuleProfile === "isolated_codex_home";
 		const isLiveNonTest = !this.config.testCommandOverride;
-		const capsule = prepareWorkerCapsule({
-			harness: this.harness,
-			runId: `p01-${plan.sessionId}-${Date.now()}`,
-			allowedMcps: [],
-			allowEngramWrite: false,
-			homeDir: this.config.homeDir,
-			iduHome: this.config.iduHome,
-			codexCapsuleProfile: this.harness === "codex" ? this.config.codexCapsuleProfile : undefined,
-			codexCapsuleSessionKey: isIsolatedCodexHome ? plan.sessionId : undefined,
-			codexModelConfig: isIsolatedCodexHome
-				? {
-						model: this.config.modelAttestation.model,
-						effort: this.config.modelAttestation.effort ?? null,
-						serviceTier: this.config.modelAttestation.serviceTier ?? null,
-					}
-				: undefined,
-			codexWindowsSandboxMode: this.config.codexWindowsSandboxMode,
-			codexDisableOptionalConnectors: this.config.codexDisableOptionalConnectors,
-			requireCodexHomeOutsideTemp: this.config.requireCodexHomeOutsideTemp ?? isLiveNonTest,
-			requireCodexAuthLink: this.config.requireCodexAuthLink ?? isLiveNonTest,
-			preserveForResume: isIsolatedCodexHome,
-		});
+		let compiledBackpack: CompiledBackpackCapsule | null = null;
+		let capsule;
+		if (plan.plannedBackpack && plan.ecosystemCatalog) {
+			compiledBackpack = DEFAULT_BACKPACK_COMPILER_REGISTRY.compile({
+				harness: this.harness,
+				runId: `p03-${plan.sessionId}-${Date.now()}`,
+				sessionId: plan.sessionId,
+				plan: plan.plannedBackpack,
+				catalog: plan.ecosystemCatalog,
+				homeDir: this.config.homeDir,
+				iduHome: this.config.iduHome,
+				codexCapsuleProfile: this.harness === "codex" ? this.config.codexCapsuleProfile : undefined,
+				codexModelConfig: isIsolatedCodexHome
+					? {
+							model: this.config.modelAttestation.model,
+							effort: this.config.modelAttestation.effort ?? null,
+							serviceTier: this.config.modelAttestation.serviceTier ?? null,
+						}
+					: undefined,
+				codexWindowsSandboxMode: this.config.codexWindowsSandboxMode,
+				requireCodexHomeOutsideTemp: this.config.requireCodexHomeOutsideTemp ?? isLiveNonTest,
+				requireCodexAuthLink: this.config.requireCodexAuthLink ?? isLiveNonTest,
+				preserveForResume: isIsolatedCodexHome,
+			});
+			capsule = compiledBackpack.capsule;
+		} else {
+			capsule = prepareWorkerCapsule({
+				harness: this.harness,
+				runId: `p01-${plan.sessionId}-${Date.now()}`,
+				allowedMcps: [],
+				allowEngramWrite: false,
+				homeDir: this.config.homeDir,
+				iduHome: this.config.iduHome,
+				codexCapsuleProfile: this.harness === "codex" ? this.config.codexCapsuleProfile : undefined,
+				codexCapsuleSessionKey: isIsolatedCodexHome ? plan.sessionId : undefined,
+				codexModelConfig: isIsolatedCodexHome
+					? {
+							model: this.config.modelAttestation.model,
+							effort: this.config.modelAttestation.effort ?? null,
+							serviceTier: this.config.modelAttestation.serviceTier ?? null,
+						}
+					: undefined,
+				codexWindowsSandboxMode: this.config.codexWindowsSandboxMode,
+				codexDisableOptionalConnectors: this.config.codexDisableOptionalConnectors,
+				requireCodexHomeOutsideTemp: this.config.requireCodexHomeOutsideTemp ?? isLiveNonTest,
+				requireCodexAuthLink: this.config.requireCodexAuthLink ?? isLiveNonTest,
+				preserveForResume: isIsolatedCodexHome,
+			});
+		}
+		const deliveredBackpack: DeliveredBackpackReport | null = compiledBackpack?.deliveredReport ?? null;
+		let resumedCumulativeDeltaApplied = false;
 		if (capsule.preserveCapsuleForResume && capsule.capsuleDir) {
 			this.preservedCapsulesBySession.set(plan.sessionId, capsule.capsuleDir);
 		}
@@ -1581,8 +1894,28 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 							).cacheReuseRatio;
 						}
 
-						const obsTotal = computeObservedGrossTokens(liveUsage.tokens, this.harness);
-						const obsNew = computeObservedNewTokens(liveUsage.tokens, this.harness);
+						const rawObsTotal = computeObservedGrossTokens(liveUsage.tokens, this.harness);
+						const rawObsNew = computeObservedNewTokens(liveUsage.tokens, this.harness);
+						// On resumed Codex turns, subtract prior session cumulative baseline if monotonic so
+						// per-turn reactive limits evaluate THIS turn's incremental spend (not prior turns!).
+						const priorSnapForReactive =
+							this.harness === "codex" && plan.resumed && plan.nativeSessionId
+								? (this.cumulativeUsage.sessionTelemetrySnapshots?.[plan.nativeSessionId] ?? null)
+								: null;
+						const obsTotal =
+							rawObsTotal !== null &&
+							priorSnapForReactive?.cumulativeGrossTokens !== null &&
+							priorSnapForReactive?.cumulativeGrossTokens !== undefined &&
+							rawObsTotal >= priorSnapForReactive.cumulativeGrossTokens
+								? rawObsTotal - priorSnapForReactive.cumulativeGrossTokens
+								: rawObsTotal;
+						const obsNew =
+							rawObsNew !== null &&
+							priorSnapForReactive?.cumulativeNewTokens !== null &&
+							priorSnapForReactive?.cumulativeNewTokens !== undefined &&
+							rawObsNew >= priorSnapForReactive.cumulativeNewTokens
+								? rawObsNew - priorSnapForReactive.cumulativeNewTokens
+								: rawObsNew;
 						const simultaneous: ReactiveLimitBreach[] = [];
 
 						if (streamStepEvents > this.config.reactiveLimits.maxStreamStepEventsPerTurn) {
@@ -1661,7 +1994,6 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			const latencyMs = Date.now() - startMs;
 			const usage = extractUsage(fullStdout, this.harness);
 			const nativeSessionId = extractNativeSessionId(fullStdout, this.harness) ?? null;
-			const cacheMetrics = computeCacheReuseMetrics(usage.tokens, this.harness);
 
 			// Read-only Codex rollout telemetry inspection (extracts exact internal call count,
 			// call #1 cache reuse, effective sandbox/approval/service_tier policies, and structural
@@ -1689,6 +2021,46 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 					}
 				}
 			}
+
+			// P03.1 Cumulative-Resume Telemetry Accounting:
+			// For Codex resumed sessions, compute incremental turn deltas against the persisted
+			// prior session snapshot so `turn.completed` cumulative totals are NEVER double-counted.
+			const effectiveSessionKey = nativeSessionId ?? (plan.resumed ? (plan.nativeSessionId ?? null) : null);
+			const priorSessionSnapshot = effectiveSessionKey
+				? (this.cumulativeUsage.sessionTelemetrySnapshots?.[effectiveSessionKey] ?? null)
+				: null;
+			const deltaEval = effectiveSessionKey
+				? computeSessionIncrementalTelemetry({
+						harness: this.harness,
+						nativeSessionId: effectiveSessionKey,
+						priorSnapshot: priorSessionSnapshot,
+						observedTokens: usage.tokens,
+						observedModelCalls: rolloutTelemetry?.internalModelCallsObserved ?? null,
+						rolloutTelemetry,
+						isResumed: plan.resumed,
+					})
+				: null;
+			if (deltaEval) {
+				resumedCumulativeDeltaApplied = deltaEval.isResumedCumulativeDelta && !deltaEval.monotonicityViolation;
+				if (!this.cumulativeUsage.sessionTelemetrySnapshots) {
+					this.cumulativeUsage.sessionTelemetrySnapshots = {};
+				}
+				this.cumulativeUsage.sessionTelemetrySnapshots[effectiveSessionKey!] = deltaEval.updatedSnapshot;
+				if (deltaEval.isResumedCumulativeDelta && deltaEval.firstStepOfTurnCacheReuseRatio !== null) {
+					firstStepCacheReuseRatio = deltaEval.firstStepOfTurnCacheReuseRatio;
+				}
+			}
+			const effectiveTurnTokens = deltaEval ? deltaEval.incrementalTokens : usage.tokens;
+			const cacheMetrics = computeCacheReuseMetrics(effectiveTurnTokens, this.harness);
+			const turnObservedGrossTokens = deltaEval
+				? deltaEval.incrementalGrossTokens
+				: computeObservedGrossTokens(usage.tokens, this.harness);
+			const turnObservedNewTokens = deltaEval
+				? deltaEval.incrementalNewTokens
+				: computeObservedNewTokens(usage.tokens, this.harness);
+			const turnObservedModelInferences = deltaEval
+				? deltaEval.incrementalModelCalls
+				: (rolloutTelemetry?.internalModelCallsObserved ?? null);
 
 			// Post-turn quota read for headless-quota harnesses (e.g. Codex) with conservative
 			// idle-window anchoring recognition, window-reset detection, and concurrency honesty.
@@ -1726,9 +2098,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				}
 			}
 
-			// Persist cumulative gross tokens, new/uncached tokens, stream events, wall-clock ms, and spend across restarts!
-			const turnObservedGrossTokens = computeObservedGrossTokens(usage.tokens, this.harness);
-			const turnObservedNewTokens = computeObservedNewTokens(usage.tokens, this.harness);
+			// Persist incremental gross tokens, new/uncached tokens, stream events, wall-clock ms, and spend across restarts!
 			if (turnObservedGrossTokens !== null) {
 				this.cumulativeUsage.totalTokensObserved += turnObservedGrossTokens;
 			}
@@ -1782,10 +2152,10 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 						: null;
 
 			const observedPrefixTokens =
-				usage.tokens.inputTokens !== null
+				effectiveTurnTokens.inputTokens !== null
 					? this.harness === "codex"
-						? usage.tokens.inputTokens
-						: usage.tokens.inputTokens + (usage.tokens.cacheReadTokens ?? 0)
+						? effectiveTurnTokens.inputTokens
+						: effectiveTurnTokens.inputTokens + (effectiveTurnTokens.cacheReadTokens ?? 0)
 					: null;
 
 			return {
@@ -1801,6 +2171,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				observedServiceTier,
 				effectivePolicies,
 				rolloutTelemetry,
+				deliveredBackpack,
 				nativeSessionId,
 				summary: reactiveAbort.triggered
 					? `Reactive limit terminated process tree (${reactiveAbort.limitKind}): ${reactiveAbort.reason}`
@@ -1814,11 +2185,11 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				firstStepCacheReuseRatio,
 				cacheReuseDenominatorKind: cacheMetrics.denominatorKind,
 				observedPrefixTokens,
-				observedCacheReadTokens: usage.tokens.cacheReadTokens,
-				observedCacheWriteTokens: usage.tokens.cacheWriteTokens,
-				observedInputTokens: usage.tokens.inputTokens,
-				observedOutputTokens: usage.tokens.outputTokens,
-				observedReasoningTokens: usage.tokens.reasoningTokens,
+				observedCacheReadTokens: effectiveTurnTokens.cacheReadTokens,
+				observedCacheWriteTokens: effectiveTurnTokens.cacheWriteTokens,
+				observedInputTokens: effectiveTurnTokens.inputTokens,
+				observedOutputTokens: effectiveTurnTokens.outputTokens,
+				observedReasoningTokens: effectiveTurnTokens.reasoningTokens,
 				observedGrossTokens: turnObservedGrossTokens,
 				observedNewTokens: turnObservedNewTokens,
 				agentProcessesStarted: 1,
@@ -1826,10 +2197,10 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				streamEventKind: this.driver.streamEventKind,
 				// Stdout stream events are NOT 1:1 with model calls; only when rollout inspection
 				// confirms exact deduplicated token_count records do we report observedModelInferences!
-				observedModelInferences: rolloutTelemetry?.internalModelCallsObserved ?? null,
+				observedModelInferences: turnObservedModelInferences,
 				inferenceCountSemantics:
-					rolloutTelemetry?.internalModelCallsObserved !== null &&
-					rolloutTelemetry?.internalModelCallsObserved !== undefined
+					turnObservedModelInferences !== null &&
+					turnObservedModelInferences !== undefined
 						? "exact_provider_calls"
 						: this.driver.inferenceCountSemantics,
 				meteredCostUsd,
@@ -1870,6 +2241,8 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				observedServiceTier,
 				effectivePolicies,
 				rolloutTelemetry,
+				deliveredBackpack,
+				resumedCumulativeDeltaApplied,
 				capsuleCleanedUp,
 				appliedUnknownQuotaException: gate.appliedUnknownQuotaException,
 				quotaAttribution,

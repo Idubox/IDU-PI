@@ -58,6 +58,27 @@ import {
 	saveOperationalState,
 	scrubTextForPersistence,
 } from "./stores.js";
+import {
+	buildVerifiedBackpackUsageReport,
+	planTaskBackpack,
+	type DeliveredBackpackReport,
+	type ExistingSessionSnapshot,
+	type PlannedBackpack,
+	type VerifiedBackpackUsageReport,
+} from "./backpack-planner.js";
+import {
+	appendPredictionDeviation,
+	appendPredictionRecord,
+	computePredictionDeviation,
+	createDelayedDefectDeviation,
+	createPredictionRecord,
+	readPredictionDeviations,
+	readPredictionRecords,
+	type PredictionDeviationRecord,
+	type PredictionRecord,
+	type RejectedAlternativeSummary,
+} from "./prediction-circuit.js";
+import type { ReasoningEffort } from "../types.js";
 import type {
 	AbsenceCatchupBrief,
 	ClassificationStageResult,
@@ -165,6 +186,46 @@ export class PodaController {
 		return loadConversationHistory(this.config.stateRootDir, this.config.conversationId);
 	}
 
+	public getWorkerCapabilityBroker() {
+		return this.config.workerCapabilityBroker ?? null;
+	}
+
+	public getPredictionsStorePath(): string {
+		return join(this.config.stateRootDir, "experimental", "predictions.jsonl");
+	}
+
+	public getPredictionDeviationsStorePath(): string {
+		return join(this.config.stateRootDir, "experimental", "prediction-deviations.jsonl");
+	}
+
+	public readPredictions() {
+		return readPredictionRecords(this.getPredictionsStorePath());
+	}
+
+	public readPredictionDeviations() {
+		return readPredictionDeviations(this.getPredictionDeviationsStorePath());
+	}
+
+	/**
+	 * Records a defect discovered AFTER task completion (e.g. review, CI, production)
+	 * as an immutable append-only deviation linked to the original PredictionRecord & ExperienceRecord.
+	 */
+	public recordDelayedDefect(params: {
+		predictionId: string;
+		experienceId: string;
+		taskId: string;
+		defectsDiscovered: number;
+		defectSummary: string;
+		notes?: string[];
+	}): PredictionDeviationRecord {
+		const deviation = createDelayedDefectDeviation({
+			...params,
+			nowFn: this.nowFn,
+		});
+		appendPredictionDeviation(this.getPredictionDeviationsStorePath(), deviation);
+		return deviation;
+	}
+
 	/**
 	 * Appends an immutable post-verification record linked to an existing ExperienceRecord
 	 * without ever mutating or overwriting the original experience.
@@ -229,8 +290,9 @@ export class PodaController {
 			proposals,
 			autoEditForbidden: true,
 			learningStatus: "observational_proposal_only",
+			frequencyNotProofOfDispensability: true,
 			epistemicNote:
-				"Recording experiences and generating read-only ablation proposals does NOT constitute effective autonomous learning; simulated/dry-run fixtures are segregated (sourceKind=synthetic_fixture) and never feed real performance estimates.",
+				"Recording experiences and generating read-only ablation proposals does NOT constitute effective autonomous learning. Low usage frequency alone NEVER proves a capability is dispensable (for example, rarely triggered security or audit controls); demonstrated benefit must be evaluated separately from usage rate. Simulated/dry-run fixtures are segregated (sourceKind=synthetic_fixture) and never feed real performance estimates.",
 		};
 	}
 
@@ -295,6 +357,7 @@ export class PodaController {
 		});
 
 		const effectiveDataClass = authorityResolution.effectiveDataClass;
+		const effectiveMaxIntent = authorityResolution.effectiveMaxIntent;
 		const effectivePolicy = authorityResolution.effectivePolicy;
 		const effectivePolicyHash = sha256Hex(
 			canonicalizeJson({
@@ -474,6 +537,113 @@ export class PodaController {
 			: null;
 
 		// -----------------------------------------------------------------------
+		// STAGE 2.5 (P03.1): Optional Pre-Launch Backpack Planning + Immutable PredictionRecord
+		// Runs BEFORE invoking any executor; keeps semantic classifiers, memory,
+		// idu_do, and parent orchestrators strictly OPTIONAL.
+		// -----------------------------------------------------------------------
+		let plannedBackpack: PlannedBackpack | null = null;
+		let predictionRecord: PredictionRecord | null = null;
+		if (this.config.ecosystemCatalog) {
+			const prevActiveForBackpack = this.state.activeSessionId
+				? (this.state.sessions[this.state.activeSessionId] ?? null)
+				: null;
+			const targetIdentityPreview = selectedCandidate
+				? this.computeCandidateIdentity(selectedCandidate, effectivePolicyHash)
+				: null;
+			const matchingForBackpack = targetIdentityPreview
+				? this.findMatchingSession(targetIdentityPreview)
+				: null;
+			const inspectSessionRec = matchingForBackpack ?? prevActiveForBackpack;
+			const rawEffort = inspectSessionRec?.identity.effort;
+			const typedEffort: ReasoningEffort | null =
+				rawEffort === "low" || rawEffort === "medium" || rawEffort === "high" || rawEffort === "xhigh"
+					? rawEffort
+					: null;
+			const existingSessionSnap: ExistingSessionSnapshot | null = inspectSessionRec
+				? {
+						sessionId: inspectSessionRec.sessionId,
+						nativeSessionId: inspectSessionRec.nativeSessionId,
+						projectId: inspectSessionRec.identity.projectId,
+						harness: inspectSessionRec.identity.harness,
+						model: inspectSessionRec.identity.model ?? "unknown",
+						effort: typedEffort,
+						effectiveDataClass: inspectSessionRec.stickyDataClass,
+						grantedIntent: inspectSessionRec.grantedIntent ?? stickyAuthority.maxAllowedIntent,
+						activeCapabilityIds: inspectSessionRec.activeCapabilityIds ?? [],
+						backpackFingerprint: inspectSessionRec.backpackFingerprint ?? "",
+					}
+				: null;
+
+			plannedBackpack = await planTaskBackpack({
+				taskId,
+				projectId: this.config.projectId,
+				prompt: input.prompt,
+				taskClass: input.taskClass,
+				effectiveDataClass,
+				effectiveIntent: effectiveMaxIntent,
+				targetHarness: selectedCandidate?.harness ?? null,
+				isWorkerExecution: recommendation.recommendedRoute === "R1_SINGLE_EXECUTOR",
+				catalog: this.config.ecosystemCatalog,
+				existingSession: existingSessionSnap,
+				maxOptionalPromptTokens: this.config.maxOptionalBackpackTokens ?? null,
+				classifierRegistry: input.zeroOptionalComponents
+					? null
+					: (this.config.classifierRegistry ?? null),
+				allowOptionalClassifier: Boolean(!input.zeroOptionalComponents && input.classificationTier),
+			});
+
+			const rejectedAlts: RejectedAlternativeSummary[] = [];
+			for (const alt of recommendation.alternatives) {
+				if (alt.candidateId !== recommendation.selectedCandidateId) {
+					rejectedAlts.push({
+						alternativeId: alt.candidateId,
+						kind: "route",
+						reason:
+							alt.violations.length > 0
+								? alt.violations.map((v) => `${v.code}: ${v.detail}`).join("; ")
+								: `Not selected over ${recommendation.selectedCandidateId ?? "abstain"} (${alt.routeClass}).`,
+					});
+				}
+			}
+			if (
+				plannedBackpack.sessionContinuity.status === "refused_forbidden_capability_or_permission" &&
+				plannedBackpack.sessionContinuity.sessionId
+			) {
+				rejectedAlts.push({
+					alternativeId: plannedBackpack.sessionContinuity.sessionId,
+					kind: "session",
+					reason: plannedBackpack.sessionContinuity.reason,
+				});
+			}
+
+			predictionRecord = createPredictionRecord({
+				taskId,
+				projectId: this.config.projectId,
+				plan: plannedBackpack,
+				dataClass: effectiveDataClass,
+				requiresWrite: input.requiresWrite,
+				predictedImpact: `route=${recommendation.recommendedRoute}, harness=${selectedCandidate?.harness ?? "none"}, model=${selectedCandidate?.model ?? "none"}, effort=${plannedBackpack.proposals.effort ?? "default"}`,
+				riskLevel:
+					effectiveDataClass === "D3" || effectiveDataClass === "D2"
+						? "high"
+						: input.requiresWrite
+							? "medium"
+							: "low",
+				plannedVerification: [
+					plannedBackpack.proposals.auditLevel,
+					...(this.config.verifier ? [this.config.verifier.verifierId] : []),
+				],
+				rejectedAlternatives: rejectedAlts,
+				experimentRunId: this.config.experimentRunId ?? null,
+				commitRef: this.config.controllerCommitRef ?? null,
+				// Epistemic honesty: n=0 until backed by real historical sample -> numeric estimates stay null!
+				evidenceSampleSize: 0,
+				nowFn: this.nowFn,
+			});
+			appendPredictionRecord(this.getPredictionsStorePath(), predictionRecord);
+		}
+
+		// -----------------------------------------------------------------------
 		// STAGE 3: Orthogonal Mediation & Adaptive Bypass (Condition 1 & 2)
 		// -----------------------------------------------------------------------
 		let mediation: MediationStageResult;
@@ -526,11 +696,26 @@ export class PodaController {
 			notes: [],
 		};
 
-		// CASE R3: Abstain fail-closed (0 executors launched).
-		if (recommendation.recommendedRoute === "R3_ABSTAIN" || !selectedCandidate) {
-			const allViolations: GateViolation[] = recommendation.alternatives.flatMap(
-				(a) => a.violations,
-			);
+		// CASE R3: Abstain fail-closed (0 executors launched) — also fail-closed if PlannedBackpack requires abstention.
+		if (
+			recommendation.recommendedRoute === "R3_ABSTAIN" ||
+			!selectedCandidate ||
+			plannedBackpack?.abstainRequired
+		) {
+			const allViolations: GateViolation[] = [
+				...recommendation.alternatives.flatMap((a) => a.violations),
+				...(plannedBackpack?.abstainRequired
+					? [
+							{
+								code: "SECURITY_MISSING_MANDATORY_CONTROL" as const,
+								detail: plannedBackpack.abstainReason ?? "Mandatory backpack control failed policy gate.",
+							},
+						]
+					: []),
+			];
+			const abstainRationale = plannedBackpack?.abstainRequired
+				? (plannedBackpack.abstainReason ?? recommendation.rationale)
+				: recommendation.rationale;
 			return this.finalizeAndPersistTurn({
 				turnNumber,
 				timestamp,
@@ -546,16 +731,18 @@ export class PodaController {
 					switchedFromSessionId: null,
 					cacheSwitchEconomics: null,
 					absenceCatchup: null,
-					rationale: recommendation.rationale,
+					rationale: abstainRationale,
 					violations: allViolations,
 					warnings: recommendation.warnings,
 				},
 				mediation,
 				verification,
 				telemetry,
-				responseSummary: `Abstained (R3): ${recommendation.rationale}`,
+				responseSummary: `Abstained (R3): ${abstainRationale}`,
 				executionProvenance: "abstained",
 				experienceMeta: null,
+				predictionRecord,
+				plannedBackpack,
 			});
 		}
 
@@ -626,6 +813,8 @@ export class PodaController {
 					verifiedPass: directRes.ok,
 					defectsCount: directRes.ok ? 0 : 1,
 				},
+				predictionRecord,
+				plannedBackpack,
 			});
 		}
 
@@ -724,18 +913,47 @@ export class PodaController {
 			}
 		}
 
-		const resumed = Boolean(matchingSession);
-		const sessionId = matchingSession
-			? matchingSession.sessionId
+		const sessionRefusedByPolicy =
+			plannedBackpack?.sessionContinuity.status === "refused_forbidden_capability_or_permission";
+		const effectiveMatchingSession = sessionRefusedByPolicy ? null : matchingSession;
+
+		const resumed = Boolean(effectiveMatchingSession);
+		const sessionId = effectiveMatchingSession
+			? effectiveMatchingSession.sessionId
 			: `poda-sess-${randomUUID().slice(0, 8)}`;
-		const absenceCatchup = matchingSession
-			? buildAbsenceCatchup(matchingSession, turnNumber, this.state.workspaceDeltas)
+		const absenceCatchup = effectiveMatchingSession
+			? buildAbsenceCatchup(effectiveMatchingSession, turnNumber, this.state.workspaceDeltas)
 			: null;
 
-		const allowedMcps =
-			mediation.mode === "idu_do"
-				? []
-				: selectedCandidate.optionalCapabilities?.mcps ?? [];
+		const routeWarnings = [...recommendation.warnings];
+		if (sessionRefusedByPolicy && plannedBackpack) {
+			routeWarnings.push(plannedBackpack.sessionContinuity.reason);
+		}
+
+		let allowedMcps: string[];
+		if (mediation.mode === "idu_do") {
+			allowedMcps = [];
+		} else if (plannedBackpack && this.config.ecosystemCatalog) {
+			const byId = new Map(this.config.ecosystemCatalog.entries.map((e) => [e.id, e]));
+			const mcpNames: string[] = [];
+			const seen = new Set<string>();
+			for (const sel of plannedBackpack.selected) {
+				const entry = byId.get(sel.id);
+				if (entry?.domain === "mcp_server" && !entry.deniedForWorkers) {
+					const k = entry.name.toLowerCase();
+					if (!seen.has(k)) {
+						seen.add(k);
+						mcpNames.push(entry.name);
+					}
+				} else if (sel.id === "memory:engram-readonly" && !seen.has("engram")) {
+					seen.add("engram");
+					mcpNames.push("engram");
+				}
+			}
+			allowedMcps = mcpNames;
+		} else {
+			allowedMcps = selectedCandidate.optionalCapabilities?.mcps ?? [];
+		}
 
 		telemetry.plannedExecutorRuns += 1;
 		const execRes = await executor.execute({
@@ -743,7 +961,7 @@ export class PodaController {
 			mechanism: resumed ? "existing_session" : recommendation.recommendedMechanism,
 			mediation: mediation.mode,
 			sessionId,
-			nativeSessionId: matchingSession?.nativeSessionId ?? null,
+			nativeSessionId: effectiveMatchingSession?.nativeSessionId ?? null,
 			resumed,
 			parentSessionId:
 				recommendation.recommendedRoute === "R2_COMPOSITE_DELEGATE"
@@ -753,6 +971,8 @@ export class PodaController {
 			prompt: input.prompt,
 			absenceCatchup,
 			allowedMcps,
+			plannedBackpack,
+			ecosystemCatalog: this.config.ecosystemCatalog ?? null,
 			dryRun: this.config.dryRun,
 		});
 		telemetry.executorCalls += 1;
@@ -841,6 +1061,11 @@ export class PodaController {
 				existingRec?.stickyDataClass ?? effectiveDataClass,
 				effectiveDataClass,
 			),
+			grantedIntent: effectiveMaxIntent,
+			activeCapabilityIds: plannedBackpack
+				? plannedBackpack.selected.map((s) => s.id)
+				: existingRec?.activeCapabilityIds,
+			backpackFingerprint: plannedBackpack?.backpackFingerprint ?? existingRec?.backpackFingerprint ?? null,
 		};
 		this.state.activeSessionId = sessionId;
 
@@ -898,7 +1123,7 @@ export class PodaController {
 			absenceCatchup,
 			rationale: recommendation.rationale,
 			violations: [],
-			warnings: recommendation.warnings,
+			warnings: routeWarnings,
 		};
 
 		const processTermination: ProcessTerminationStatus =
@@ -947,6 +1172,17 @@ export class PodaController {
 				processTermination,
 				interruptionCause,
 			},
+			predictionRecord,
+			plannedBackpack,
+			deliveredBackpack: execRes.deliveredBackpack ?? null,
+			verifiedUsedCapabilityIds: execRes.verifiedUsedCapabilityIds ?? null,
+			usageEvidenceSource: execRes.rolloutTelemetry
+				? "codex_rollout"
+				: execRes.provenance === "real_stock_executor"
+					? "opencode_stream"
+					: execRes.verifiedUsedCapabilityIds
+						? "mixed"
+						: "unavailable",
 		});
 	}
 
@@ -963,6 +1199,11 @@ export class PodaController {
 		telemetry: InferenceTelemetry;
 		responseSummary: string;
 		executionProvenance: PodaConversationTurn["executionProvenance"];
+		predictionRecord?: PredictionRecord | null;
+		plannedBackpack?: PlannedBackpack | null;
+		deliveredBackpack?: DeliveredBackpackReport | null;
+		verifiedUsedCapabilityIds?: string[] | null;
+		usageEvidenceSource?: VerifiedBackpackUsageReport["evidenceSource"];
 		experienceMeta: {
 			candidate: RouteCandidate;
 			meteredCostUsd: number | null;
@@ -1056,6 +1297,45 @@ export class PodaController {
 							? "executor_nonzero_exit"
 							: null;
 
+		const verifiedBackpackUsage: VerifiedBackpackUsageReport | null = params.deliveredBackpack
+			? buildVerifiedBackpackUsageReport({
+					delivered: params.deliveredBackpack,
+					experienceId,
+					verifiedUsedIds: params.verifiedUsedCapabilityIds ?? [],
+					unverifiableIds:
+						params.verifiedUsedCapabilityIds === null || params.verifiedUsedCapabilityIds === undefined
+							? params.deliveredBackpack.deliveredCapabilityIds
+							: [],
+					evidenceSource: params.usageEvidenceSource ?? "unavailable",
+				})
+			: null;
+
+		const bpEnabledMcps = params.plannedBackpack
+			? params.plannedBackpack.selected.filter((s) => s.domain === "mcp_server").map((s) => s.name)
+			: (cand?.optionalCapabilities?.mcps ?? []);
+		const bpEnabledSkills = params.plannedBackpack
+			? params.plannedBackpack.selected.filter((s) => s.domain === "skill").map((s) => s.name)
+			: (cand?.optionalCapabilities?.skills ?? []);
+		const bpEnabledInstructions = params.plannedBackpack
+			? params.plannedBackpack.selected.filter((s) => s.domain === "instruction").map((s) => s.name)
+			: (cand?.optionalCapabilities?.instructions ?? []);
+		const bpUsedIdSet = new Set(verifiedBackpackUsage?.verifiedUsedIds ?? []);
+		const bpUsedMcps = params.plannedBackpack
+			? params.plannedBackpack.selected
+					.filter((s) => s.domain === "mcp_server" && bpUsedIdSet.has(s.id))
+					.map((s) => s.name)
+			: [];
+		const bpUsedSkills = params.plannedBackpack
+			? params.plannedBackpack.selected
+					.filter((s) => s.domain === "skill" && bpUsedIdSet.has(s.id))
+					.map((s) => s.name)
+			: [];
+		const bpUsedInstructions = params.plannedBackpack
+			? params.plannedBackpack.selected
+					.filter((s) => s.domain === "instruction" && bpUsedIdSet.has(s.id))
+					.map((s) => s.name)
+			: [];
+
 		const expRecord = createExperienceRecord({
 			experienceId,
 			recordedAt: params.timestamp,
@@ -1088,12 +1368,12 @@ export class PodaController {
 				policyVersion: this.config.authority.policy.policyVersion,
 			},
 			capabilities: {
-				enabledMcps: cand?.optionalCapabilities?.mcps ?? [],
-				usedMcps: [],
-				enabledSkills: cand?.optionalCapabilities?.skills ?? [],
-				usedSkills: [],
-				enabledInstructions: cand?.optionalCapabilities?.instructions ?? [],
-				usedInstructions: [],
+				enabledMcps: bpEnabledMcps,
+				usedMcps: bpUsedMcps,
+				enabledSkills: bpEnabledSkills,
+				usedSkills: bpUsedSkills,
+				enabledInstructions: bpEnabledInstructions,
+				usedInstructions: bpUsedInstructions,
 				optionalAuditorsEnabled: cand?.optionalCapabilities?.optionalAuditors ?? [],
 				optionalAuditorsUsed: [],
 				enabledMediators: params.mediation.mode === "idu_do" ? ["idu_do"] : [],
@@ -1168,6 +1448,16 @@ export class PodaController {
 			: join(this.config.stateRootDir, "experimental", "p01-canary-real.jsonl");
 		appendExperienceRecord(expRecord, targetExpStore);
 
+		// 2.5 Link PredictionRecord -> ExperienceRecord via append-only PredictionDeviationRecord (P03.1).
+		if (params.predictionRecord) {
+			const deviation = computePredictionDeviation({
+				prediction: params.predictionRecord,
+				experience: expRecord,
+				nowFn: this.nowFn,
+			});
+			appendPredictionDeviation(this.getPredictionDeviationsStorePath(), deviation);
+		}
+
 		// 3. Conversational memory turn (checksummed + policy-scrubbed), carrying `experienceId`.
 		const turn: PodaConversationTurn = {
 			schemaVersion: 1,
@@ -1175,6 +1465,10 @@ export class PodaController {
 			turnNumber: params.turnNumber,
 			timestamp: params.timestamp,
 			experienceId,
+			...(params.predictionRecord ? { predictionId: params.predictionRecord.predictionId } : {}),
+			...(params.plannedBackpack ? { plannedBackpack: params.plannedBackpack } : {}),
+			...(params.deliveredBackpack ? { deliveredBackpack: params.deliveredBackpack } : {}),
+			...(verifiedBackpackUsage ? { verifiedBackpackUsage } : {}),
 			dataClass: params.effectiveDataClass,
 			redactedPrompt: scrubTextForPersistence(params.input.prompt, params.effectiveDataClass)
 				.scrubbed,

@@ -346,3 +346,84 @@ export function readPredictionDeviations(filePath: string): {
 	const res = readCheckedJsonlWithRecovery<PredictionDeviationRecord>(filePath);
 	return { records: res.records, corruptedLines: res.recoveredSkippedLines };
 }
+
+/**
+ * Append-only telemetry correction record (P03.1):
+ * NEVER mutates or overwrites original historical records; records verifiable
+ * provenance-backed corrections (e.g. subtracting Codex session-cumulative
+ * `turn.completed` totals on resumed sessions).
+ */
+export interface TelemetryCorrectionRecord {
+	readonly schemaVersion: 1;
+	readonly correctionId: string;
+	readonly recordedAt: string;
+	readonly targetRunId: string;
+	readonly targetExperienceIds: readonly string[];
+	readonly harness: string;
+	readonly nativeSessionId: string | null;
+	readonly correctionReason: string;
+	readonly provenance: string;
+	readonly originalReported: {
+		cumulativeGrossTokens: number | null;
+		cumulativeNewTokens: number | null;
+		internalInferences: number | null;
+	};
+	readonly correctedValues: {
+		turnBreakdowns: Array<{
+			stepLabel: string;
+			incrementalGrossTokens: number;
+			incrementalNewTokens: number;
+			incrementalModelCalls: number;
+		}>;
+		cumulativeGrossTokens: number;
+		cumulativeNewTokens: number;
+		internalInferences: number;
+	};
+	readonly originalRecordsPreservedUntouched: true;
+	readonly recordHashSha256: string;
+}
+
+export function createTelemetryCorrectionRecord(
+	input: Omit<
+		TelemetryCorrectionRecord,
+		"schemaVersion" | "correctionId" | "recordedAt" | "originalRecordsPreservedUntouched" | "recordHashSha256"
+	> & { nowFn?: () => string },
+): TelemetryCorrectionRecord {
+	const { nowFn, ...rest } = input;
+	const unsignedBody = {
+		schemaVersion: 1 as const,
+		correctionId: `tcorr-${randomUUID()}`,
+		recordedAt: nowFn ? nowFn() : new Date().toISOString(),
+		...rest,
+		originalRecordsPreservedUntouched: true as const,
+	};
+	const recordHashSha256 = createHash("sha256").update(JSON.stringify(unsignedBody)).digest("hex");
+	return Object.freeze({ ...unsignedBody, recordHashSha256 });
+}
+
+export function verifyTelemetryCorrectionIntegrity(record: TelemetryCorrectionRecord): boolean {
+	const { recordHashSha256, ...unsignedBody } = record;
+	const recomputed = createHash("sha256").update(JSON.stringify(unsignedBody)).digest("hex");
+	return recomputed === recordHashSha256;
+}
+
+export function appendTelemetryCorrection(
+	filePath: string,
+	record: TelemetryCorrectionRecord,
+): void {
+	appendCheckedJsonl(filePath, record);
+}
+
+export function readTelemetryCorrections(filePath: string): {
+	records: TelemetryCorrectionRecord[];
+	corruptedLines: number;
+} {
+	const res = readCheckedJsonlWithRecovery<TelemetryCorrectionRecord>(filePath);
+	const valid = res.records.filter((r: TelemetryCorrectionRecord) =>
+		verifyTelemetryCorrectionIntegrity(r),
+	);
+	return {
+		records: valid,
+		corruptedLines: res.recoveredSkippedLines + (res.records.length - valid.length),
+	};
+}

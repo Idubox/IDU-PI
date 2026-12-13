@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { getIduHome } from "./config-defaults.js";
@@ -331,11 +331,66 @@ function mirrorMandatoryRestrictiveCodexRules(homeDir: string, capsuleDir: strin
 	const dstRulesDir = join(capsuleDir, "rules");
 	mkdirSync(dstRulesDir, { recursive: true });
 	const dstPath = join(dstRulesDir, "mandatory-restrictive.rules");
-	writeFileSync(dstPath, `${restrictiveLines.join("\n")}\n`, "utf8");
+	const desiredContent = `${restrictiveLines.join("\n")}\n`;
+
+	// Idempotent fast-path: if existing rules mirror already matches byte-for-byte,
+	// never unlock or touch the file — just ensure read-only permissions remain intact.
+	if (existsSync(dstPath)) {
+		try {
+			if (readFileSync(dstPath, "utf8") === desiredContent) {
+				try {
+					chmodSync(dstPath, 0o444);
+				} catch {
+					// best effort on restricted FS
+				}
+				return restrictiveLines.length;
+			}
+		} catch {
+			// proceed to atomic temp-file replacement
+		}
+	}
+
+	// Atomic update: stage full rules in sibling temp file first so `dstPath` is never
+	// truncated, empty, or absent, and unconditionally restore read-only mode in `finally`.
+	const tmpPath = join(
+		dstRulesDir,
+		`.mandatory-restrictive.rules.${process.pid}.${Date.now()}.tmp`,
+	);
 	try {
-		chmodSync(dstPath, 0o444);
-	} catch {
-		// best effort on restricted FS
+		writeFileSync(tmpPath, desiredContent, "utf8");
+		try {
+			chmodSync(tmpPath, 0o444);
+		} catch {
+			// best effort on restricted FS
+		}
+		if (existsSync(dstPath)) {
+			try {
+				chmodSync(dstPath, 0o600);
+			} catch {
+				// Windows requires writable target for atomic rename overwrite
+			}
+		}
+		renameSync(tmpPath, dstPath);
+	} finally {
+		if (existsSync(dstPath)) {
+			try {
+				chmodSync(dstPath, 0o444);
+			} catch {
+				// best effort on restricted FS
+			}
+		}
+		if (existsSync(tmpPath)) {
+			try {
+				chmodSync(tmpPath, 0o600);
+			} catch {
+				// best effort
+			}
+			try {
+				unlinkSync(tmpPath);
+			} catch {
+				// best effort
+			}
+		}
 	}
 	return restrictiveLines.length;
 }
