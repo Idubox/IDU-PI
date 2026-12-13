@@ -14,7 +14,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import type * as tsNamespace from "typescript";
@@ -65,6 +65,8 @@ export interface StructuralProvenance {
 	depth: number;
 	analyzedFilesCount: number;
 	analyzedFilesDigestSha256: string;
+	/** Paths skipped/blocked because symlink, NTFS junction, or traversal escaped workspace realpath root. */
+	blockedOutOfBoundsPaths: string[];
 }
 
 export interface StructuralResolutionCosts {
@@ -118,16 +120,63 @@ function isForbiddenVerifierPath(relPath: string): boolean {
 	);
 }
 
-export function listAuthorizedWorkspaceSourceFiles(workspacePath: string): string[] {
+export function isWithinWorkspaceRealBoundary(workspaceRealRoot: string, candidatePath: string): boolean {
+	try {
+		const candReal = realpathSync(candidatePath);
+		const normRoot = workspaceRealRoot.toLowerCase();
+		const normCand = candReal.toLowerCase();
+		if (process.platform === "win32") {
+			return normCand === normRoot || normCand.startsWith(`${normRoot}${sep}`);
+		}
+		return isSubpath(workspaceRealRoot, candReal);
+	} catch {
+		return false;
+	}
+}
+
+export function scanAuthorizedWorkspaceSourceFiles(workspacePath: string): {
+	files: string[];
+	blockedOutOfBoundsPaths: string[];
+} {
 	const rootAbs = resolve(workspacePath);
+	if (!existsSync(rootAbs)) return { files: [], blockedOutOfBoundsPaths: [] };
+	const rootReal = realpathSync(rootAbs);
 	const files: string[] = [];
+	const blocked: string[] = [];
+	const visitedRealDirs = new Set<string>([rootReal.toLowerCase()]);
+
 	const visit = (dir: string) => {
 		if (!existsSync(dir)) return;
 		for (const ent of readdirSync(dir, { withFileTypes: true })) {
 			if (EXCLUDED_DIRS.has(ent.name)) continue;
 			const full = resolve(dir, ent.name);
-			if (!isSubpath(rootAbs, full)) continue;
-			if (ent.isDirectory()) {
+			if (!isSubpath(rootAbs, full)) {
+				blocked.push(full);
+				continue;
+			}
+			let st;
+			let targetReal: string;
+			try {
+				st = lstatSync(full);
+				targetReal = realpathSync(full);
+			} catch {
+				blocked.push(normRelPath(rootAbs, full));
+				continue;
+			}
+			if (!isWithinWorkspaceRealBoundary(rootReal, targetReal)) {
+				blocked.push(`${normRelPath(rootAbs, full)} (escaped realpath via ${st.isSymbolicLink() ? "symlink" : "junction"})`);
+				continue;
+			}
+			// Reject symbolic links / NTFS directory junctions pointing anywhere outside OR creating cycles,
+			// and conservatively skip symlinked directories/files pointing even internally unless strictly safe.
+			if (st.isSymbolicLink()) {
+				blocked.push(`${normRelPath(rootAbs, full)} (symbolic_link_or_junction_rejected)`);
+				continue;
+			}
+			if (ent.isDirectory() || st.isDirectory()) {
+				const dirKey = targetReal.toLowerCase();
+				if (visitedRealDirs.has(dirKey)) continue;
+				visitedRealDirs.add(dirKey);
 				visit(full);
 			} else if (CODE_EXTENSIONS.has(extname(ent.name).toLowerCase())) {
 				const rel = normRelPath(rootAbs, full);
@@ -137,7 +186,11 @@ export function listAuthorizedWorkspaceSourceFiles(workspacePath: string): strin
 		}
 	};
 	visit(rootAbs);
-	return files.sort();
+	return { files: files.sort(), blockedOutOfBoundsPaths: blocked.sort() };
+}
+
+export function listAuthorizedWorkspaceSourceFiles(workspacePath: string): string[] {
+	return scanAuthorizedWorkspaceSourceFiles(workspacePath).files;
 }
 
 /**
@@ -262,7 +315,8 @@ function runTypeScriptAstEngine(
 	}
 
 	const rootAbs = resolve(workspacePath);
-	const absFiles = listAuthorizedWorkspaceSourceFiles(rootAbs);
+	const rootReal = existsSync(rootAbs) ? realpathSync(rootAbs) : rootAbs;
+	const { files: absFiles, blockedOutOfBoundsPaths } = scanAuthorizedWorkspaceSourceFiles(rootAbs);
 	const absFileSet = new Set(absFiles);
 	const compilerOpts: tsNamespace.CompilerOptions = {
 		allowJs: true,
@@ -272,7 +326,20 @@ function runTypeScriptAstEngine(
 		moduleResolution: ts.ModuleResolutionKind.NodeNext,
 		noEmit: true,
 	};
-	const host = ts.createCompilerHost(compilerOpts);
+	const baseHost = ts.createCompilerHost(compilerOpts);
+	const isAllowedHostPath = (fileName: string): boolean => {
+		const res = resolve(fileName);
+		return absFileSet.has(res) && isWithinWorkspaceRealBoundary(rootReal, res);
+	};
+	const host: tsNamespace.CompilerHost = {
+		...baseHost,
+		fileExists: (fileName) => isAllowedHostPath(fileName) && baseHost.fileExists(fileName),
+		readFile: (fileName) => (isAllowedHostPath(fileName) ? baseHost.readFile(fileName) : undefined),
+		getSourceFile: (fileName, languageVersion, onError, shouldCreateNewSourceFile) => {
+			if (!isAllowedHostPath(fileName)) return undefined;
+			return baseHost.getSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile);
+		},
+	};
 	const program = ts.createProgram(absFiles, compilerOpts, host);
 	const checker = program.getTypeChecker();
 
@@ -280,6 +347,10 @@ function runTypeScriptAstEngine(
 	const definitionFiles = new Set<string>();
 	const definitions: StructuralSymbolDefinition[] = [];
 	const wildcardOrDynamicExports: string[] = [];
+	const blockedNoteWarnings =
+		blockedOutOfBoundsPaths.length > 0
+			? [`Blocked ${blockedOutOfBoundsPaths.length} out-of-bounds/symlink/junction path(s).`]
+			: [];
 
 	for (const sf of program.getSourceFiles()) {
 		const abs = resolve(sf.fileName);
@@ -495,6 +566,7 @@ function runTypeScriptAstEngine(
 	if (wildcardOrDynamicExports.length > 0) {
 		warnings.push(`Wildcard export(s) (` + "`export *`" + `) present in: ${wildcardOrDynamicExports.join(", ")}.`);
 	}
+	warnings.push(...blockedNoteWarnings);
 
 	return {
 		ok: definitionFiles.size > 0,
@@ -553,7 +625,13 @@ function runCodeGraphCliEngine(
 	execFn: (args: string[], cwd: string) => string,
 ): InternalEngineResult {
 	const rootAbs = resolve(workspacePath);
-	const indexPresent = existsSync(join(rootAbs, ".codegraph", "codegraph.db"));
+	const rootReal = existsSync(rootAbs) ? realpathSync(rootAbs) : rootAbs;
+	const cgDir = join(rootAbs, ".codegraph");
+	const dbPath = join(cgDir, "codegraph.db");
+	const indexPresent =
+		existsSync(dbPath) &&
+		isWithinWorkspaceRealBoundary(rootReal, cgDir) &&
+		isWithinWorkspaceRealBoundary(rootReal, dbPath);
 	const emptyFail = (warning: string, version: string | null = null, fresh: boolean | null = null): InternalEngineResult => ({
 		ok: false,
 		engine: "codegraph_cli_json",
@@ -592,6 +670,12 @@ function runCodeGraphCliEngine(
 		return emptyFail(`CodeGraph CLI status check failed: ${err instanceof Error ? err.message : String(err)}`, cgVersion, indexFresh);
 	}
 
+	if (targetFileHint) {
+		const hintAbs = resolve(rootAbs, targetFileHint);
+		if (!isSubpath(rootAbs, hintAbs) || (existsSync(hintAbs) && !isWithinWorkspaceRealBoundary(rootReal, hintAbs))) {
+			return emptyFail(`Rejected out-of-bounds targetFileHint: "${targetFileHint}".`, cgVersion, indexFresh);
+		}
+	}
 	const fileArgs = targetFileHint ? ["--file", targetFileHint] : [];
 	let callersRaw = "";
 	let impactRaw = "";
@@ -662,7 +746,11 @@ function runCodeGraphCliEngine(
 	const directReexporterFiles: string[] = [];
 	for (const fp of [...directReexpOrImportOnlySet].sort()) {
 		const abs = resolve(rootAbs, fp);
-		if (existsSync(abs) && /\bexport\b/.test(readFileSync(abs, "utf8"))) {
+		if (
+			existsSync(abs) &&
+			isWithinWorkspaceRealBoundary(rootReal, abs) &&
+			/\bexport\b/.test(readFileSync(abs, "utf8"))
+		) {
 			directReexporterFiles.push(fp);
 		}
 	}
@@ -683,7 +771,9 @@ function runCodeGraphCliEngine(
 			if (!transitiveCallers.includes(fp)) transitiveCallers.push(fp);
 		} else if (aff.kind === "file") {
 			const abs = resolve(rootAbs, fp);
-			const isPureExport = existsSync(abs) && /\bexport\b/.test(readFileSync(abs, "utf8")) && !/[A-Za-z0-9_$]\s*\(/.test(readFileSync(abs, "utf8").replace(/\/\/.*$/gm, ""));
+			if (!existsSync(abs) || !isWithinWorkspaceRealBoundary(rootReal, abs)) continue;
+			const srcText = readFileSync(abs, "utf8");
+			const isPureExport = /\bexport\b/.test(srcText) && !/[A-Za-z0-9_$]\s*\(/.test(srcText.replace(/\/\/.*$/gm, ""));
 			if (isPureExport) {
 				if (!transitiveBarrels.includes(fp) && !transitiveCallers.includes(fp)) transitiveBarrels.push(fp);
 			} else if (!transitiveCallers.includes(fp) && !transitiveBarrels.includes(fp)) {
@@ -756,11 +846,21 @@ export function resolveStructuralImpact(request: StructuralImpactRequest): Struc
 	const depth = request.depth ?? 4;
 	const targetFileHint = request.targetFileHint ?? null;
 	const execFn = request.runCodeGraphCli ?? defaultExecCodeGraph;
+	const scanMeta = scanAuthorizedWorkspaceSourceFiles(request.workspacePath);
 	const digestInfo = computeAuthorizedSourcesDigest(request.workspacePath);
 
 	const enginesRun: StructuralEngineId[] = [];
 	let cgRes: InternalEngineResult | null = null;
 	let astRes: InternalEngineResult | null = null;
+
+	if (targetFileHint) {
+		const rootAbs = resolve(request.workspacePath);
+		const rootReal = existsSync(rootAbs) ? realpathSync(rootAbs) : rootAbs;
+		const hintAbs = resolve(rootAbs, targetFileHint);
+		if (!isSubpath(rootAbs, hintAbs) || (existsSync(hintAbs) && !isWithinWorkspaceRealBoundary(rootReal, hintAbs))) {
+			throw new Error(`Rejected out-of-bounds targetFileHint outside workspace boundary: "${targetFileHint}"`);
+		}
+	}
 
 	if (mode === "codegraph_only" || mode === "auto" || mode === "dual_verify") {
 		cgRes = runCodeGraphCliEngine(request.workspacePath, request.targetSymbol, targetFileHint, depth, execFn);
@@ -789,6 +889,11 @@ export function resolveStructuralImpact(request: StructuralImpactRequest): Struc
 					: cgRes!;
 
 	const allWarnings = [
+		...(scanMeta.blockedOutOfBoundsPaths.length > 0
+			? [
+					`Blocked ${scanMeta.blockedOutOfBoundsPaths.length} out-of-bounds or symlink/junction path(s): ${scanMeta.blockedOutOfBoundsPaths.join(", ")}`,
+				]
+			: []),
 		...(cgRes?.warnings ?? []),
 		...(astRes?.warnings ?? []),
 	];
@@ -846,6 +951,7 @@ export function resolveStructuralImpact(request: StructuralImpactRequest): Struc
 			depth,
 			analyzedFilesCount: digestInfo.filesCount,
 			analyzedFilesDigestSha256: digestInfo.digestSha256,
+			blockedOutOfBoundsPaths: scanMeta.blockedOutOfBoundsPaths,
 		},
 	};
 

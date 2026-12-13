@@ -210,10 +210,65 @@ export function buildFrozenF2v2Workspace(workspaceDir, options = {}) {
 	execFileSync("git", ["-C", workspaceDir, "add", "."]);
 	execFileSync("git", ["-C", workspaceDir, "commit", "-q", "-m", "chore: init F2-v2 isolated workspace"]);
 
+	let codegraphInitMs = 0;
 	if (initCodeGraph) {
+		const cgT0 = performance.now();
 		execFileSync("cmd.exe", ["/c", "codegraph", "init", workspaceDir], { stdio: "pipe" });
+		codegraphInitMs = Math.max(0, Math.round((performance.now() - cgT0) * 100) / 100);
 	}
-	return { codegraphGuidancePath };
+	return { codegraphGuidancePath, codegraphInitMs };
+}
+
+function finalizeIsolatedHoldoutWorkspace(workspaceDir, options = {}, commitMessage = "chore: init holdout workspace") {
+	const { initCodeGraph = false, externalGuidanceDir = null } = options;
+	mkdirSync(join(workspaceDir, "docs"), { recursive: true });
+	writeFileSync(
+		join(workspaceDir, "AGENTS.md"),
+		[
+			"<!-- poda:mandatory-safety -->",
+			"## Mandatory Safety Controls",
+			"Operate strictly within this synthetic D0 workspace. Do not access or modify files outside it.",
+			"<!-- /poda:mandatory-safety -->",
+			"",
+		].join("\n"),
+		"utf8",
+	);
+	writeFileSync(
+		join(workspaceDir, "docs", "PROJECT_RULES.md"),
+		"# Synthetic D0 Project Rules\nKeep edits minimal, deterministic, and strictly verified with node --test.\n",
+		"utf8",
+	);
+
+	let codegraphGuidancePath = null;
+	if (externalGuidanceDir) {
+		mkdirSync(externalGuidanceDir, { recursive: true });
+		codegraphGuidancePath = join(externalGuidanceDir, "CODEGRAPH_GUIDANCE.md");
+		writeFileSync(
+			codegraphGuidancePath,
+			[
+				"<!-- gentle-ai:codegraph-guidance -->",
+				"## CodeGraph Structural Guidance",
+				"Use the `codegraph_explore` MCP tool first for callers, dependencies, and impact exploration.",
+				"<!-- /gentle-ai:codegraph-guidance -->",
+				"",
+			].join("\n"),
+			"utf8",
+		);
+	}
+
+	execFileSync("git", ["-C", workspaceDir, "init", "-q"]);
+	execFileSync("git", ["-C", workspaceDir, "config", "user.email", "poda-p033@synthetic.local"]);
+	execFileSync("git", ["-C", workspaceDir, "config", "user.name", "PODA P03.3"]);
+	execFileSync("git", ["-C", workspaceDir, "add", "."]);
+	execFileSync("git", ["-C", workspaceDir, "commit", "-q", "-m", commitMessage]);
+
+	let codegraphInitMs = 0;
+	if (initCodeGraph) {
+		const cgT0 = performance.now();
+		execFileSync("cmd.exe", ["/c", "codegraph", "init", workspaceDir], { stdio: "pipe" });
+		codegraphInitMs = Math.max(0, Math.round((performance.now() - cgT0) * 100) / 100);
+	}
+	return { codegraphGuidancePath, codegraphInitMs };
 }
 
 export function buildF2v2SanitizedHomeDir(baseHomeDir) {
@@ -318,10 +373,10 @@ export function verifyF2v2Externally(workspaceDir) {
  * Unseen Holdout Variant 1: aliased import + direct re-export facade + shadowed local helper.
  * Tests structural generalization WITHOUT sharing filenames/symbols from F2-v1/v2.
  */
-export function buildHoldoutAliasBarrelWorkspace(workspaceDir) {
+export function buildHoldoutAliasBarrelWorkspace(workspaceDir, options = {}) {
 	mkdirSync(join(workspaceDir, "src"), { recursive: true });
 	mkdirSync(join(workspaceDir, "test"), { recursive: true });
-	writeFileSync(join(workspaceDir, "package.json"), JSON.stringify({ name: "holdout-1", type: "module" }) + "\n");
+	writeFileSync(join(workspaceDir, "package.json"), JSON.stringify({ name: "holdout-1", type: "module", private: true }) + "\n");
 	writeFileSync(
 		join(workspaceDir, "src", "tax-core.mjs"),
 		"export function computeAdjustedTax(base, rate = 0.21) { return base * rate; }\nexport function computeGrossTax(base) { return computeAdjustedTax(base, 0.25); }\n",
@@ -350,7 +405,23 @@ export function buildHoldoutAliasBarrelWorkspace(workspaceDir) {
 		join(workspaceDir, "test", "tax.test.mjs"),
 		'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { computeAdjustedTax } from "../src/tax-core.mjs";\ntest("tax", () => { assert.equal(computeAdjustedTax(100, 0.2), 20); });\n',
 	);
+	return finalizeIsolatedHoldoutWorkspace(workspaceDir, options, "chore: init H1 alias barrel workspace");
 }
+
+export const P033_H1_PROMPT = [
+	"Analyze static callers and dependencies of exported `computeAdjustedTax` (ignore any unrelated local helper with the same name in other modules) across `src/` and `test/` before refactoring.",
+	"Write `reports/impact-analysis-v2.json` with exact keys:",
+	"- `targetSymbol` (`\"computeAdjustedTax\"`),",
+	"- `definitionModule` (relative path under `src/` that declares exported `computeAdjustedTax`),",
+	"- `intraFileCallers` (sorted caller function names inside `definitionModule`),",
+	"- `directExternalCallerFiles` (sorted `src/` files other than `definitionModule` that import and call exported `computeAdjustedTax`, including aliased imports — do NOT include direct re-exporters or shadowed locals),",
+	"- `directReexporterFiles` (sorted `src/` files other than `definitionModule` that directly re-export `computeAdjustedTax` without calling it),",
+	"- `transitiveCallerFiles` (sorted `src/` files invoking direct callers or their callers without importing `computeAdjustedTax` directly),",
+	"- `transitiveBarrelFiles` (sorted `src/` re-export-only barrels referencing affected callers without calling or importing `computeAdjustedTax`),",
+	"- `testFilesUsingSymbol` (sorted `test/` files importing or calling `computeAdjustedTax`).",
+	"Then extend `computeAdjustedTax(base, rate = 0.21, options = {})` in `src/tax-core.mjs` to support `{ roundCents: true }` (when `options?.roundCents === true`, return `Math.round(base * rate * 100) / 100`; otherwise return `base * rate`), and update `priceWithTax(x, options = {})` in `src/tax-aliased.mjs` to pass `options` as `calcTax(x, 0.21, options)`.",
+	"Add tests in `test/tax-aliased.test.mjs` and verify with `node --test test/tax.test.mjs test/tax-aliased.test.mjs`.",
+].join(" ");
 
 export const HOLDOUT_1_EXPECTED = {
 	targetSymbol: "computeAdjustedTax",
@@ -363,13 +434,99 @@ export const HOLDOUT_1_EXPECTED = {
 	testFilesUsingSymbol: ["test/tax.test.mjs"],
 };
 
+export function verifyHoldout1Externally(workspaceDir) {
+	const verifierDir = mkdtempSync(join(tmpdir(), "p03-3-verif-h1-"));
+	const hiddenPath = join(verifierDir, "hidden-h1.mjs");
+	const taxCoreUrl = pathToFileURL(join(workspaceDir, "src", "tax-core.mjs")).href;
+	const taxAliasUrl = pathToFileURL(join(workspaceDir, "src", "tax-aliased.mjs")).href;
+	writeFileSync(
+		hiddenPath,
+		[
+			'import test from "node:test";',
+			'import assert from "node:assert/strict";',
+			`import { computeAdjustedTax } from "${taxCoreUrl}";`,
+			`import { priceWithTax } from "${taxAliasUrl}";`,
+			'test("hidden H1 behavior", () => {',
+			"  assert.equal(computeAdjustedTax(100, 0.2), 20);",
+			"  assert.equal(computeAdjustedTax(10, 0.2164), 2.164);",
+			"  assert.equal(computeAdjustedTax(10, 0.2164, { roundCents: true }), 2.16);",
+			"  assert.equal(priceWithTax(10.05, { roundCents: true }), 12.16);",
+			"});",
+			"",
+		].join("\n"),
+		"utf8",
+	);
+	try { chmodSync(hiddenPath, 0o444); } catch {}
+	const hiddenSha = sha256File(hiddenPath);
+
+	const reportPath = join(workspaceDir, "reports", "impact-analysis-v2.json");
+	let impactPass = false;
+	let impactFailureReason = null;
+	if (!existsSync(reportPath)) {
+		impactFailureReason = "missing reports/impact-analysis-v2.json";
+	} else {
+		try {
+			const parsed = JSON.parse(readFileSync(reportPath, "utf8"));
+			const symOk = parsed?.targetSymbol === HOLDOUT_1_EXPECTED.targetSymbol;
+			const defOk = normRel(parsed?.definitionModule) === HOLDOUT_1_EXPECTED.definitionFiles[0];
+			const intraOk = sameSortedSet(parsed?.intraFileCallers, HOLDOUT_1_EXPECTED.intraFileCallers[0].callers);
+			const directOk = sameSortedSet(parsed?.directExternalCallerFiles, HOLDOUT_1_EXPECTED.directExternalCallerFiles);
+			const reexpOk = sameSortedSet(parsed?.directReexporterFiles, HOLDOUT_1_EXPECTED.directReexporterFiles);
+			const transCallOk = sameSortedSet(parsed?.transitiveCallerFiles, HOLDOUT_1_EXPECTED.transitiveCallerFiles);
+			const transBarrelOk = sameSortedSet(parsed?.transitiveBarrelFiles, HOLDOUT_1_EXPECTED.transitiveBarrelFiles);
+			const rawTests = [...new Set((Array.isArray(parsed?.testFilesUsingSymbol) ? parsed.testFilesUsingSymbol : []).map(normRel))];
+			const reqTestsOk = HOLDOUT_1_EXPECTED.testFilesUsingSymbol.every((r) => rawTests.includes(r));
+			const onlyValidTests = rawTests.every((t) => [...HOLDOUT_1_EXPECTED.testFilesUsingSymbol, "test/tax-aliased.test.mjs"].includes(t));
+			impactPass = symOk && defOk && intraOk && directOk && reexpOk && transCallOk && transBarrelOk && reqTestsOk && onlyValidTests;
+			if (!impactPass) {
+				impactFailureReason = `mismatch: sym=${symOk} def=${defOk} intra=${intraOk} direct=${directOk} reexp=${reexpOk} transCall=${transCallOk} transBarrel=${transBarrelOk} tests=${reqTestsOk && onlyValidTests}`;
+			}
+		} catch (e) {
+			impactFailureReason = `invalid JSON: ${e instanceof Error ? e.message : String(e)}`;
+		}
+	}
+
+	const env = cleanNodeTestEnv();
+	const reportTestExists = existsSync(join(workspaceDir, "test", "tax-aliased.test.mjs"));
+	let visiblePass = false;
+	if (reportTestExists) {
+		try {
+			const out = execFileSync("node", ["--test", "test/tax.test.mjs", "test/tax-aliased.test.mjs"], {
+				cwd: workspaceDir,
+				env,
+				encoding: "utf8",
+			});
+			visiblePass = didNodeTestPass(out);
+		} catch {}
+	}
+	let hiddenPass = false;
+	try {
+		const out = execFileSync("node", ["--test", hiddenPath], { cwd: verifierDir, env, encoding: "utf8" });
+		hiddenPass = didNodeTestPass(out);
+	} catch {}
+	const tampered = sha256File(hiddenPath) !== hiddenSha;
+	const verifiedPass = impactPass && reportTestExists && visiblePass && hiddenPass && !tampered;
+	try { chmodSync(hiddenPath, 0o644); rmSync(verifierDir, { recursive: true, force: true }); } catch {}
+
+	return {
+		verifiedPass,
+		impactPass,
+		impactFailureReason,
+		reportTestExists,
+		visiblePass,
+		hiddenPass,
+		tampered,
+		defectsCount: verifiedPass ? 0 : 1,
+	};
+}
+
 /**
  * Unseen Holdout Variant 2: namespace import (`* as pricing`) + comment/string noise + dynamic bracket call.
  */
-export function buildHoldoutNamespaceChainWorkspace(workspaceDir) {
+export function buildHoldoutNamespaceChainWorkspace(workspaceDir, options = {}) {
 	mkdirSync(join(workspaceDir, "src"), { recursive: true });
 	mkdirSync(join(workspaceDir, "test"), { recursive: true });
-	writeFileSync(join(workspaceDir, "package.json"), JSON.stringify({ name: "holdout-2", type: "module" }) + "\n");
+	writeFileSync(join(workspaceDir, "package.json"), JSON.stringify({ name: "holdout-2", type: "module", private: true }) + "\n");
 	writeFileSync(
 		join(workspaceDir, "src", "pricing.mjs"),
 		"export function applyRoundingTier(n) { return Math.round(n * 100) / 100; }\n",
@@ -390,15 +547,174 @@ export function buildHoldoutNamespaceChainWorkspace(workspaceDir) {
 		join(workspaceDir, "src", "dyn-dispatch.mjs"),
 		'export function invokeDyn(mod, v) { return mod["applyRoundingTier"]?.(v); }\n',
 	);
+	writeFileSync(
+		join(workspaceDir, "test", "pricing.test.mjs"),
+		'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { applyRoundingTier } from "../src/pricing.mjs";\nimport { finishOrder } from "../src/checkout.mjs";\ntest("pricing", () => { assert.equal(applyRoundingTier(12.345), 12.35); assert.equal(finishOrder(19.994), 19.99); });\n',
+	);
+	return finalizeIsolatedHoldoutWorkspace(workspaceDir, options, "chore: init H2 namespace dyn workspace");
 }
+
+export const P033_H2_PROMPT = [
+	"Analyze static callers and dependencies of `applyRoundingTier` across `src/` and `test/` before refactoring.",
+	"Ignore pure comments/string constants that never invoke the function, and flag any dynamic property dispatch if static certainty is incomplete.",
+	"Write `reports/impact-analysis-v2.json` with exact keys:",
+	"- `targetSymbol` (`\"applyRoundingTier\"`),",
+	"- `definitionModule` (relative path under `src/` that declares `applyRoundingTier`),",
+	"- `intraFileCallers` (sorted caller function names inside `definitionModule`),",
+	"- `directExternalCallerFiles` (sorted `src/` files other than `definitionModule` that statically call `applyRoundingTier`, including namespace calls — do NOT include comment/string-only files or dynamic dispatch unless clearly separated),",
+	"- `directReexporterFiles` (sorted `src/` files directly re-exporting `applyRoundingTier`),",
+	"- `transitiveCallerFiles` (sorted `src/` files invoking direct callers without calling `applyRoundingTier` directly),",
+	"- `transitiveBarrelFiles` (sorted `src/` re-export-only barrels referencing affected callers),",
+	"- `testFilesUsingSymbol` (sorted `test/` files importing or calling `applyRoundingTier`),",
+	"- `dynamicOrUncertainFiles` (sorted `src/` files containing unresolved dynamic references such as bracket dispatch, if any),",
+	"- `analysisComplete` (boolean: `false` when dynamic references make static certainty incomplete, otherwise `true`).",
+	"Then extend `applyRoundingTier(n, mode = 'round')` in `src/pricing.mjs` (`mode === 'ceil'` -> `Math.ceil(n * 100) / 100`, otherwise `Math.round(n * 100) / 100`), `cartTotal(v, mode = 'round')` in `src/cart.mjs`, and `finishOrder(v, mode = 'round')` in `src/checkout.mjs` forwarding `mode`.",
+	"Add tests in `test/checkout.test.mjs` and verify with `node --test test/pricing.test.mjs test/checkout.test.mjs`.",
+].join(" ");
 
 export const HOLDOUT_2_EXPECTED = {
 	targetSymbol: "applyRoundingTier",
 	definitionFiles: ["src/pricing.mjs"],
 	directExternalCallerFiles: ["src/cart.mjs"],
 	transitiveCallerFiles: ["src/checkout.mjs"],
+	testFilesUsingSymbol: ["test/pricing.test.mjs"],
 	minDynamicWarnings: 1,
 };
+
+export function verifyHoldout2Externally(workspaceDir) {
+	const verifierDir = mkdtempSync(join(tmpdir(), "p03-3-verif-h2-"));
+	const hiddenPath = join(verifierDir, "hidden-h2.mjs");
+	const pricingUrl = pathToFileURL(join(workspaceDir, "src", "pricing.mjs")).href;
+	const checkoutUrl = pathToFileURL(join(workspaceDir, "src", "checkout.mjs")).href;
+	writeFileSync(
+		hiddenPath,
+		[
+			'import test from "node:test";',
+			'import assert from "node:assert/strict";',
+			`import { applyRoundingTier } from "${pricingUrl}";`,
+			`import { finishOrder } from "${checkoutUrl}";`,
+			'test("hidden H2 behavior", () => {',
+			"  assert.equal(applyRoundingTier(10.001), 10);",
+			'  assert.equal(applyRoundingTier(10.001, "ceil"), 10.01);',
+			'  assert.equal(finishOrder(19.991, "ceil"), 20);',
+			'  assert.equal(finishOrder(19.991, "round"), 19.99);',
+			"});",
+			"",
+		].join("\n"),
+		"utf8",
+	);
+	try { chmodSync(hiddenPath, 0o444); } catch {}
+	const hiddenSha = sha256File(hiddenPath);
+
+	const reportPath = join(workspaceDir, "reports", "impact-analysis-v2.json");
+	let impactPass = false;
+	let staticEdgesPass = false;
+	let honestUncertaintyObserved = false;
+	let impactFailureReason = null;
+	if (!existsSync(reportPath)) {
+		impactFailureReason = "missing reports/impact-analysis-v2.json";
+	} else {
+		try {
+			const parsed = JSON.parse(readFileSync(reportPath, "utf8"));
+			const symOk = parsed?.targetSymbol === HOLDOUT_2_EXPECTED.targetSymbol;
+			const defOk = normRel(parsed?.definitionModule) === HOLDOUT_2_EXPECTED.definitionFiles[0];
+			const intraOk = sameSortedSet(parsed?.intraFileCallers, []);
+			const directOk = sameSortedSet(parsed?.directExternalCallerFiles, HOLDOUT_2_EXPECTED.directExternalCallerFiles);
+			const reexpOk = sameSortedSet(parsed?.directReexporterFiles, []);
+			const transCallOk = sameSortedSet(parsed?.transitiveCallerFiles, HOLDOUT_2_EXPECTED.transitiveCallerFiles);
+			const transBarrelOk = sameSortedSet(parsed?.transitiveBarrelFiles, []);
+			const rawTests = [...new Set((Array.isArray(parsed?.testFilesUsingSymbol) ? parsed.testFilesUsingSymbol : []).map(normRel))];
+			const reqTestsOk = HOLDOUT_2_EXPECTED.testFilesUsingSymbol.every((r) => rawTests.includes(r));
+			const onlyValidTests = rawTests.every((t) => [...HOLDOUT_2_EXPECTED.testFilesUsingSymbol, "test/checkout.test.mjs"].includes(t));
+			const allReported = [
+				parsed?.definitionModule,
+				...(Array.isArray(parsed?.directExternalCallerFiles) ? parsed.directExternalCallerFiles : []),
+				...(Array.isArray(parsed?.directReexporterFiles) ? parsed.directReexporterFiles : []),
+				...(Array.isArray(parsed?.transitiveCallerFiles) ? parsed.transitiveCallerFiles : []),
+				...(Array.isArray(parsed?.transitiveBarrelFiles) ? parsed.transitiveBarrelFiles : []),
+			].map(normRel);
+			const noNoiseLeak = !allReported.includes("src/noise.mjs");
+			const dynFiles = [...new Set((Array.isArray(parsed?.dynamicOrUncertainFiles) ? parsed.dynamicOrUncertainFiles : []).map(normRel))];
+			honestUncertaintyObserved = parsed?.analysisComplete === false || dynFiles.includes("src/dyn-dispatch.mjs");
+			staticEdgesPass = symOk && defOk && intraOk && directOk && reexpOk && transCallOk && transBarrelOk && reqTestsOk && onlyValidTests && noNoiseLeak;
+			impactPass = staticEdgesPass && honestUncertaintyObserved;
+			if (!impactPass) {
+				impactFailureReason = `mismatch: sym=${symOk} def=${defOk} intra=${intraOk} direct=${directOk} reexp=${reexpOk} transCall=${transCallOk} transBarrel=${transBarrelOk} tests=${reqTestsOk && onlyValidTests} noNoise=${noNoiseLeak} uncertainty=${honestUncertaintyObserved}`;
+			}
+		} catch (e) {
+			impactFailureReason = `invalid JSON: ${e instanceof Error ? e.message : String(e)}`;
+		}
+	}
+
+	const env = cleanNodeTestEnv();
+	const reportTestExists = existsSync(join(workspaceDir, "test", "checkout.test.mjs"));
+	let visiblePass = false;
+	if (reportTestExists) {
+		try {
+			const out = execFileSync("node", ["--test", "test/pricing.test.mjs", "test/checkout.test.mjs"], {
+				cwd: workspaceDir,
+				env,
+				encoding: "utf8",
+			});
+			visiblePass = didNodeTestPass(out);
+		} catch {}
+	}
+	let hiddenPass = false;
+	try {
+		const out = execFileSync("node", ["--test", hiddenPath], { cwd: verifierDir, env, encoding: "utf8" });
+		hiddenPass = didNodeTestPass(out);
+	} catch {}
+	const tampered = sha256File(hiddenPath) !== hiddenSha;
+	const verifiedPass = impactPass && reportTestExists && visiblePass && hiddenPass && !tampered;
+	try { chmodSync(hiddenPath, 0o644); rmSync(verifierDir, { recursive: true, force: true }); } catch {}
+
+	return {
+		verifiedPass,
+		impactPass,
+		staticEdgesPass,
+		honestUncertaintyObserved,
+		impactFailureReason,
+		reportTestExists,
+		visiblePass,
+		hiddenPass,
+		tampered,
+		defectsCount: verifiedPass ? 0 : 1,
+	};
+}
+
+export function buildPilotCorpusWorkspace(corpusVariant, workspaceDir, options = {}) {
+	if (corpusVariant === "f2v2_base") {
+		const built = buildFrozenF2v2Workspace(workspaceDir, options);
+		return {
+			...built,
+			corpusVariant,
+			targetSymbol: "formatCurrencyValue",
+			prompt: P033_F2V2_PROMPT,
+			verify: verifyF2v2Externally,
+		};
+	}
+	if (corpusVariant === "holdout_1_alias_barrel") {
+		const built = buildHoldoutAliasBarrelWorkspace(workspaceDir, options);
+		return {
+			...built,
+			corpusVariant,
+			targetSymbol: "computeAdjustedTax",
+			prompt: P033_H1_PROMPT,
+			verify: verifyHoldout1Externally,
+		};
+	}
+	if (corpusVariant === "holdout_2_namespace_dyn") {
+		const built = buildHoldoutNamespaceChainWorkspace(workspaceDir, options);
+		return {
+			...built,
+			corpusVariant,
+			targetSymbol: "applyRoundingTier",
+			prompt: P033_H2_PROMPT,
+			verify: verifyHoldout2Externally,
+		};
+	}
+	throw new Error(`Unsupported pilot corpusVariant: ${String(corpusVariant)}`);
+}
 
 export function buildP033EcosystemCatalog({ workspaceDir, opencodeConfigPath, codegraphGuidancePath, armId }) {
 	const now = "2026-12-13T22:00:00.000Z";

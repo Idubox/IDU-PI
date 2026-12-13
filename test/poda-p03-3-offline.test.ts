@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -11,7 +11,7 @@ import { DEFAULT_BACKPACK_COMPILER_REGISTRY } from "../src/poda/backpack-compile
 import { cleanupWorkerCapsule } from "../src/worker-capsule.js";
 import { planTaskBackpack } from "../src/poda/backpack-planner.js";
 import { PodaController } from "../src/poda/controller.js";
-import { P033_F2V2_BLOCK_MATRIX, summarizeP032Matrix } from "../src/poda/p03-2-matrix.js";
+import { P033_F2V2_BLOCK_MATRIX, P033_F2V2_PILOT_9_MATRIX, summarizeP032Matrix } from "../src/poda/p03-2-matrix.js";
 import {
 	appendHistoricalEvidenceCorrection,
 	buildP032F2HistoricalCorrectionRecord,
@@ -594,6 +594,212 @@ test("P03.3 #6: F2-v2 corpus eliminates S0/S1 instruction leakage, preserves F2-
 		assert.equal(vOk.hiddenPass, true);
 
 		await assert.rejects(() => runnerMod.runP033F2v2DryRun({ runDir: dir, live: true }), /prohibits live execution/i);
+	} finally {
+		safeRm(dir);
+	}
+});
+
+test("P03.3 #7: Structural resolver realpath containment blocks symlinks and directory junctions escaping workspace root", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "p033-junction-"));
+	try {
+		const ws = join(dir, "ws");
+		const outsideDir = join(dir, "outside-secret");
+		mkdirSync(join(ws, "src"), { recursive: true });
+		mkdirSync(outsideDir, { recursive: true });
+		writeFileSync(join(ws, "package.json"), JSON.stringify({ name: "junction-test", type: "module" }) + "\n", "utf8");
+		writeFileSync(
+			join(ws, "src", "entry.mjs"),
+			'export function targetFn(x) { return x + 1; }\nexport function localCaller(x) { return targetFn(x); }\n',
+			"utf8",
+		);
+		// Outside secret file that MUST NEVER be read even if linked via NTFS junction / symlink
+		writeFileSync(
+			join(outsideDir, "outside-secret.mjs"),
+			'import { targetFn } from "../../ws/src/entry.mjs";\nexport const SECRET_CRED = "sk-live-do-not-read";\nexport function outsideCall(v) { return targetFn(v); }\n',
+			"utf8",
+		);
+		const linkPath = join(ws, "src", "escaped-dir");
+		symlinkSync(outsideDir, linkPath, process.platform === "win32" ? "junction" : "dir");
+
+		const astRes = await resolveStructuralImpact({
+			workspacePath: ws,
+			targetSymbol: "targetFn",
+			mode: "ast_only",
+		});
+		assert.equal(astRes.definitionFiles.includes("src/entry.mjs"), true);
+		assert.equal(astRes.directExternalCallerFiles.some((f) => f.includes("outside-secret") || f.includes("escaped-dir")), false);
+		assert.equal(astRes.provenance.blockedOutOfBoundsPaths.length >= 1, true);
+		assert.equal(astRes.ambiguities.warnings.some((w: string) => w.includes("escaped-dir")), true);
+
+		// Also verify out-of-bounds targetFileHint is blocked rather than analyzed
+		assert.throws(
+			() =>
+				resolveStructuralImpact({
+					workspacePath: ws,
+					targetSymbol: "targetFn",
+					targetFileHint: join(linkPath, "outside-secret.mjs"),
+					mode: "ast_only",
+				}),
+			/Rejected out-of-bounds targetFileHint outside workspace boundary/i,
+		);
+	} finally {
+		safeRm(dir);
+	}
+});
+
+test("P03.3 #8: F2-v2 9-process counterbalanced matrix, holdout verifiers, fail-closed live gates, and dry-run execute cleanly", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "p033-pilot9-dry-"));
+	try {
+		assert.deepEqual(
+			P033_F2V2_PILOT_9_MATRIX.map((u) => `${u.blockIndex}:${u.corpusVariant}:${u.armId}`),
+			[
+				"1:f2v2_base:B",
+				"1:f2v2_base:D-L0-EXPOSE",
+				"1:f2v2_base:D-L0-RESOLVE",
+				"2:holdout_1_alias_barrel:D-L0-EXPOSE",
+				"2:holdout_1_alias_barrel:D-L0-RESOLVE",
+				"2:holdout_1_alias_barrel:B",
+				"3:holdout_2_namespace_dyn:D-L0-RESOLVE",
+				"3:holdout_2_namespace_dyn:B",
+				"3:holdout_2_namespace_dyn:D-L0-EXPOSE",
+			],
+		);
+		const summary = summarizeP032Matrix(P033_F2V2_PILOT_9_MATRIX, "f2v2_pilot_3x3");
+		assert.equal(summary.unitCount, 9);
+		assert.equal(summary.totalWorkerProcessesPlanned, 9);
+		assert.equal(summary.totalLlmProcessesPlanned, 9);
+
+		const runnerMod = await import(pathToFileURL(resolveRepoScript("poda-p03-3-f2v2", "run-p03-3-f2v2.mjs")).href);
+		const dryRes = await runnerMod.runP033F2v2Pilot({
+			runDir: join(dir, "dry"),
+			runId: "p033-pilot9-dry-test",
+			live: false,
+			initCodeGraph: false,
+		});
+		assert.equal(dryRes.mode, "dry-run");
+		assert.equal(dryRes.unitsCompleted, 9);
+		assert.equal(dryRes.totalAgentProcessesStarted, 0);
+		assert.equal(dryRes.haltedEarly, false);
+		assert.equal(dryRes.unitResults.every((u: Record<string, unknown>) => u.workspaceHasCodegraphGuidanceLeak === false), true);
+		const b3Resolve = dryRes.unitResults.find((u: Record<string, unknown>) => u.unitId === "F2v2-B3-D-L0-RESOLVE-r1");
+		assert.equal(b3Resolve.r0ArtifactInjectedInPrompt, true);
+		assert.equal(b3Resolve.r0LocalResolver.analysisComplete, false);
+		assert.equal(b3Resolve.r0LocalResolver.unresolvedDynamicStringRefs >= 1, true);
+
+		// Live mode MUST fail closed without auth token and preflight attestation
+		await assert.rejects(
+			() => runnerMod.runP033F2v2Pilot({ runDir: join(dir, "live-no-auth"), live: true }),
+			/invalid or missing EXPLICIT_LIVE_AUTHORIZED/i,
+		);
+		await assert.rejects(
+			() =>
+				runnerMod.runP033F2v2Pilot({
+					runDir: join(dir, "live-no-att"),
+					live: true,
+					authToken: EXPLICIT_LIVE_AUTH_TOKEN,
+				}),
+			/Missing preflight attestation/i,
+		);
+
+		// Validate H1 & H2 external verifiers independently (reject baseline, pass valid edit, H2 enforces noise & uncertainty)
+		const verifMod = await import(pathToFileURL(resolveRepoScript("poda-p03-3-f2v2", "f2v2-corpus-and-verifiers.mjs")).href);
+		const h1Ws = join(dir, "h1-ws");
+		verifMod.buildHoldoutAliasBarrelWorkspace(h1Ws, { initCodeGraph: false });
+		assert.equal(verifMod.verifyHoldout1Externally(h1Ws).verifiedPass, false);
+		mkdirSync(join(h1Ws, "reports"), { recursive: true });
+		writeFileSync(
+			join(h1Ws, "reports", "impact-analysis-v2.json"),
+			JSON.stringify({
+				targetSymbol: "computeAdjustedTax",
+				definitionModule: "src/tax-core.mjs",
+				intraFileCallers: ["computeGrossTax"],
+				directExternalCallerFiles: ["src/tax-aliased.mjs"],
+				directReexporterFiles: ["src/tax-facade.mjs"],
+				transitiveCallerFiles: ["src/ledger-job.mjs"],
+				transitiveBarrelFiles: ["src/public-api.mjs"],
+				testFilesUsingSymbol: ["test/tax.test.mjs", "test/tax-aliased.test.mjs"],
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(h1Ws, "src", "tax-core.mjs"),
+			"export function computeAdjustedTax(base, rate = 0.21, options = {}) { const raw = base * rate; return options?.roundCents === true ? Math.round(raw * 100) / 100 : raw; }\nexport function computeGrossTax(base) { return computeAdjustedTax(base, 0.25); }\n",
+			"utf8",
+		);
+		writeFileSync(
+			join(h1Ws, "src", "tax-aliased.mjs"),
+			'import { computeAdjustedTax as calcTax } from "./tax-core.mjs";\nexport function priceWithTax(x, options = {}) { return x + calcTax(x, 0.21, options); }\n',
+			"utf8",
+		);
+		writeFileSync(
+			join(h1Ws, "test", "tax-aliased.test.mjs"),
+			'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { priceWithTax } from "../src/tax-aliased.mjs";\ntest("h1", () => { assert.equal(priceWithTax(10.05, { roundCents: true }), 12.16); });\n',
+			"utf8",
+		);
+		assert.equal(verifMod.verifyHoldout1Externally(h1Ws).verifiedPass, true);
+
+		const h2Ws = join(dir, "h2-ws");
+		verifMod.buildHoldoutNamespaceChainWorkspace(h2Ws, { initCodeGraph: false });
+		assert.equal(verifMod.verifyHoldout2Externally(h2Ws).verifiedPass, false);
+		mkdirSync(join(h2Ws, "reports"), { recursive: true });
+		writeFileSync(
+			join(h2Ws, "src", "pricing.mjs"),
+			'export function applyRoundingTier(n, mode = "round") { return mode === "ceil" ? Math.ceil(n * 100) / 100 : Math.round(n * 100) / 100; }\n',
+			"utf8",
+		);
+		writeFileSync(
+			join(h2Ws, "src", "cart.mjs"),
+			'import * as pricing from "./pricing.mjs";\nexport function cartTotal(v, mode = "round") { return pricing.applyRoundingTier(v, mode); }\n',
+			"utf8",
+		);
+		writeFileSync(
+			join(h2Ws, "src", "checkout.mjs"),
+			'import { cartTotal } from "./cart.mjs";\nexport function finishOrder(v, mode = "round") { return cartTotal(v, mode); }\n',
+			"utf8",
+		);
+		writeFileSync(
+			join(h2Ws, "test", "checkout.test.mjs"),
+			'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { finishOrder } from "../src/checkout.mjs";\ntest("h2", () => { assert.equal(finishOrder(19.991, "ceil"), 20); });\n',
+			"utf8",
+		);
+		// Noise leak or missing uncertainty MUST fail impactPass
+		writeFileSync(
+			join(h2Ws, "reports", "impact-analysis-v2.json"),
+			JSON.stringify({
+				targetSymbol: "applyRoundingTier",
+				definitionModule: "src/pricing.mjs",
+				intraFileCallers: [],
+				directExternalCallerFiles: ["src/cart.mjs", "src/noise.mjs"],
+				directReexporterFiles: [],
+				transitiveCallerFiles: ["src/checkout.mjs"],
+				transitiveBarrelFiles: [],
+				testFilesUsingSymbol: ["test/pricing.test.mjs"],
+				dynamicOrUncertainFiles: [],
+				analysisComplete: true,
+			}),
+			"utf8",
+		);
+		assert.equal(verifMod.verifyHoldout2Externally(h2Ws).impactPass, false);
+		// Honest uncertainty & zero noise -> MUST pass!
+		writeFileSync(
+			join(h2Ws, "reports", "impact-analysis-v2.json"),
+			JSON.stringify({
+				targetSymbol: "applyRoundingTier",
+				definitionModule: "src/pricing.mjs",
+				intraFileCallers: [],
+				directExternalCallerFiles: ["src/cart.mjs"],
+				directReexporterFiles: [],
+				transitiveCallerFiles: ["src/checkout.mjs"],
+				transitiveBarrelFiles: [],
+				testFilesUsingSymbol: ["test/pricing.test.mjs", "test/checkout.test.mjs"],
+				dynamicOrUncertainFiles: ["src/dyn-dispatch.mjs"],
+				analysisComplete: false,
+			}),
+			"utf8",
+		);
+		const h2Ok = verifMod.verifyHoldout2Externally(h2Ws);
+		assert.equal(h2Ok.verifiedPass, true);
+		assert.equal(h2Ok.honestUncertaintyObserved, true);
 	} finally {
 		safeRm(dir);
 	}

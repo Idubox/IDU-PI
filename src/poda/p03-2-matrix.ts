@@ -29,6 +29,8 @@ export type P032OutcomeCategory =
 	| "unknown_outcome"
 	| "policy_abstain_expected";
 
+export type F2v2CorpusVariant = "f2v2_base" | "holdout_1_alias_barrel" | "holdout_2_namespace_dyn";
+
 export interface P032MatrixUnitSpec {
 	unitId: string;
 	familyId: P032FamilyId;
@@ -43,10 +45,12 @@ export interface P032MatrixUnitSpec {
 	expectedBackpackSummary: string;
 	usesPersistentSession: boolean;
 	usesCoordinatedEngram: boolean;
+	blockIndex?: 1 | 2 | 3;
+	corpusVariant?: F2v2CorpusVariant;
 }
 
 export interface P032MatrixSummary {
-	scope: "micropilot_etapa_b" | "f2_block_4arm" | "f2v2_block_3arm" | "full_p03_2_future";
+	scope: "micropilot_etapa_b" | "f2_block_4arm" | "f2v2_block_3arm" | "f2v2_pilot_3x3" | "full_p03_2_future";
 	unitCount: number;
 	totalTurnsPlanned: number;
 	totalWorkerProcessesPlanned: number;
@@ -348,6 +352,45 @@ export const P033_F2V2_BLOCK_MATRIX: readonly P032MatrixUnitSpec[] = [
 		usesPersistentSession: false,
 		usesCoordinatedEngram: false,
 	},
+];
+
+function buildPilotUnit(
+	blockIndex: 1 | 2 | 3,
+	corpusVariant: F2v2CorpusVariant,
+	armId: "B" | "D-L0-EXPOSE" | "D-L0-RESOLVE",
+): P032MatrixUnitSpec {
+	const baseSpec = P033_F2V2_BLOCK_MATRIX.find((u) => u.armId === armId);
+	if (!baseSpec) {
+		throw new Error(`Missing F2-v2 base unit spec for arm ${armId}`);
+	}
+	return {
+		...baseSpec,
+		unitId: `F2v2-B${blockIndex}-${armId}-r1`,
+		repetitionIndex: blockIndex,
+		blockIndex,
+		corpusVariant,
+	};
+}
+
+/**
+ * Frozen P03.3 F2-v2 Counterbalanced 3x3 Live Pilot Matrix (9 LLM processes):
+ *  - Block 1 (`f2v2_base`):              B -> D-L0-EXPOSE -> D-L0-RESOLVE
+ *  - Block 2 (`holdout_1_alias_barrel`): D-L0-EXPOSE -> D-L0-RESOLVE -> B
+ *  - Block 3 (`holdout_2_namespace_dyn`):D-L0-RESOLVE -> B -> D-L0-EXPOSE
+ */
+export const P033_F2V2_PILOT_9_MATRIX: readonly P032MatrixUnitSpec[] = [
+	// Block 1: B -> EXPOSE -> RESOLVE
+	buildPilotUnit(1, "f2v2_base", "B"),
+	buildPilotUnit(1, "f2v2_base", "D-L0-EXPOSE"),
+	buildPilotUnit(1, "f2v2_base", "D-L0-RESOLVE"),
+	// Block 2: EXPOSE -> RESOLVE -> B
+	buildPilotUnit(2, "holdout_1_alias_barrel", "D-L0-EXPOSE"),
+	buildPilotUnit(2, "holdout_1_alias_barrel", "D-L0-RESOLVE"),
+	buildPilotUnit(2, "holdout_1_alias_barrel", "B"),
+	// Block 3: RESOLVE -> B -> EXPOSE
+	buildPilotUnit(3, "holdout_2_namespace_dyn", "D-L0-RESOLVE"),
+	buildPilotUnit(3, "holdout_2_namespace_dyn", "B"),
+	buildPilotUnit(3, "holdout_2_namespace_dyn", "D-L0-EXPOSE"),
 ];
 
 export interface P032BlockContinuationDecision {
