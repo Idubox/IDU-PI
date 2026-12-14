@@ -39,8 +39,20 @@ import {
 import type { CapsuleIsolationLevel, DataTier, QuotaSnapshot, ReasoningEffort } from "../types.js";
 import type { DeliveryModality } from "./backpack-planner.js";
 import {
+	deriveEffectiveModality,
+	inferHistoricalMilestone,
+	isExperienceAuthorizedForContext,
+	recoverUnifiedP01ToP05Dataset,
+	type CorpusQuarantineEntry,
+	type CorpusRecoveryInventory,
+} from "./p01-p05-corpus-recovery.js";
+import {
+	verifyExternalVerificationReconciliationIntegrity,
 	verifyHistoricalEvidenceCorrectionIntegrity,
 	verifyTelemetryCorrectionIntegrity,
+	type DeferredBillingReconciliationRecord,
+	type EffectiveReconciledOutcomeStatus,
+	type ExternalVerificationReconciliationRecord,
 	type HistoricalEvidenceCorrectionRecord,
 	type TelemetryCorrectionRecord,
 } from "./prediction-circuit.js";
@@ -81,6 +93,17 @@ export interface TokenBoundsPair {
 	readonly conservativeUpperDisjoint: number;
 }
 
+export interface ReconciledOutcomeSummary {
+	readonly internalVerifiedPass: boolean | null;
+	readonly externalVerifiedPass: boolean | null;
+	readonly effectiveVerifiedPass: boolean | null;
+	readonly effectiveOutcomeStatus: EffectiveReconciledOutcomeStatus | "no_reconciliation";
+	readonly conflictingVerifiers: boolean;
+	readonly externalVerifiersCount: number;
+	readonly earliestVerifierAvailableAt: string | null;
+	readonly reconciledIds: readonly string[];
+}
+
 export interface NormalizedExperienceEntry {
 	readonly record: ExperienceRecord;
 	readonly bucket: NormalizedEvidenceBucket;
@@ -88,6 +111,9 @@ export interface NormalizedExperienceEntry {
 	readonly provider: string;
 	readonly harness: string;
 	readonly modality: string;
+	readonly rawRecordedModality: string | null;
+	readonly modalitySource: "recorded" | "reconciled_from_archived_run";
+	readonly milestone: string;
 	readonly taskFamily: string | null;
 	readonly resolverVersion: string | null;
 	readonly compressorVersion: string | null;
@@ -97,6 +123,8 @@ export interface NormalizedExperienceEntry {
 	readonly providerRateLimited429: boolean;
 	readonly causalEligible: boolean;
 	readonly eligibilityDimensions: ExperienceEligibilityDimensions;
+	readonly reconciledOutcome: ReconciledOutcomeSummary;
+	readonly deferredFutureVerdictRedacted: boolean;
 	readonly telemetryAdjusted: boolean;
 	readonly effectiveNewTokens: number | null;
 	readonly effectiveNewTokensExact: number | null;
@@ -116,6 +144,7 @@ export interface SupervisedExperienceCorpus {
 	readonly countsByBucket: Record<NormalizedEvidenceBucket, number>;
 	readonly countsByAttribution: Record<FailureAttributionKind, number>;
 	readonly ignoredCorruptedCorrections: number;
+	readonly inventory: CorpusRecoveryInventory;
 }
 
 export function normalizeCanonicalModelName(model: string | null | undefined, provider?: string | null): string {
@@ -163,6 +192,7 @@ function classifyRecordAttribution(
 	const hasResolverDefect = activeFindings.some((f) => f.category === "poda_resolver_failure");
 	const hasModelFormatDefect = activeFindings.some((f) => f.category === "model_format_error");
 	const hasSpecAmbiguity = activeFindings.some((f) => f.category === "prompt_verifier_ambiguity");
+	const hasSandboxBlock = activeFindings.some((f) => f.category === "sandbox_permission_block");
 	const hasControllerLeakOrBlindspot = activeFindings.some(
 		(f) => f.category === "workspace_instruction_leak" || f.category === "execute_code_mode_telemetry_blindspot",
 	);
@@ -171,6 +201,9 @@ function classifyRecordAttribution(
 
 	if (has429 || /429|freeusagelimit|rate.?limit/.test(failClass) || /429|freeusagelimit|rate.?limit/.test(interCause)) {
 		return { attribution: "provider_availability", rateLimited429: true };
+	}
+	if (hasSandboxBlock || /lock_busy|sandbox|eperm/.test(failClass) || /lock_busy|sandbox|eperm/.test(interCause)) {
+		return { attribution: "controller", rateLimited429: false };
 	}
 	if (
 		rec.outcome.processTermination === "reactive_limit_abort" ||
@@ -192,7 +225,7 @@ function classifyRecordAttribution(
 	if (hasSpecAmbiguity) {
 		return { attribution: "verifier_or_spec", rateLimited429: false };
 	}
-	if (hasControllerLeakOrBlindspot || /capsule|sandbox|eperm|infra/.test(failClass)) {
+	if (hasControllerLeakOrBlindspot || /capsule|infra/.test(failClass)) {
 		return { attribution: "controller", rateLimited429: false };
 	}
 	if (rec.outcome.verifiedPass === false || /model|defect|nonzero_exit/.test(failClass)) {
@@ -202,34 +235,268 @@ function classifyRecordAttribution(
 }
 
 /**
- * Ingests historical T01/T02/T02b records plus P01/P02/P03 runs, validating append-only
- * correction integrity and cleanly separating real evidence from simulated, compromised,
- * incomplete, and counterfactual traces.
+ * Strict temporal precedence guard with verifiable sequence tie-breaking:
+ * - Different timestamps: returns `true` iff `candidateTs < cutoffTs`.
+ * - Tied timestamps (`===`): returns `true` ONLY when BOTH monotonic sequence integers exist and
+ *   `candidateSeq < cutoffSeq`. Equal/missing sequences on ties are CONSERVATIVELY EXCLUDED.
+ */
+export function strictlyPrecedesTimestamp(
+	candidateTs: string,
+	cutoffTs: string,
+	candidateSeq?: number | null,
+	cutoffSeq?: number | null,
+): { allowed: boolean; reason: "ok" | "future_timestamp" | "tie_excluded_no_sequence" | "invalid_timestamp" } {
+	const candMs = Date.parse(candidateTs);
+	const cutMs = Date.parse(cutoffTs);
+	if (!Number.isFinite(candMs) || !Number.isFinite(cutMs)) {
+		return { allowed: false, reason: "invalid_timestamp" };
+	}
+	if (candMs < cutMs) return { allowed: true, reason: "ok" };
+	if (candMs > cutMs) return { allowed: false, reason: "future_timestamp" };
+	if (
+		typeof candidateSeq === "number" &&
+		typeof cutoffSeq === "number" &&
+		Number.isFinite(candidateSeq) &&
+		Number.isFinite(cutoffSeq) &&
+		candidateSeq < cutoffSeq
+	) {
+		return { allowed: true, reason: "ok" };
+	}
+	return { allowed: false, reason: "tie_excluded_no_sequence" };
+}
+
+export function getEffectiveVerifiedPass(entry: NormalizedExperienceEntry): boolean | null {
+	return entry.reconciledOutcome.effectiveVerifiedPass;
+}
+
+function resolveReconciledOutcomeForEntry(
+	rec: ExperienceRecord,
+	verifications: readonly ExternalVerificationReconciliationRecord[],
+): ReconciledOutcomeSummary {
+	const internalPass = rec.outcome.verifiedPass;
+	if (verifications.length === 0) {
+		const effectiveOutcomeStatus: ReconciledOutcomeSummary["effectiveOutcomeStatus"] =
+			internalPass === true
+				? "preserved_internal_pass"
+				: internalPass === false
+					? "preserved_internal_fail"
+					: rec.outcome.processTermination === "abstained"
+						? "not_applicable_abstain"
+						: "no_reconciliation";
+		return {
+			internalVerifiedPass: internalPass,
+			externalVerifiedPass: null,
+			effectiveVerifiedPass: internalPass,
+			effectiveOutcomeStatus,
+			conflictingVerifiers: false,
+			externalVerifiersCount: 0,
+			earliestVerifierAvailableAt: null,
+			reconciledIds: [],
+		};
+	}
+
+	const sorted = [...verifications].sort((a, b) => Date.parse(a.availableAt) - Date.parse(b.availableAt));
+	const externalPassVals = sorted
+		.map((v) => v.externalVerdict.passed)
+		.filter((x): x is boolean => typeof x === "boolean");
+	const hasExtTrue = externalPassVals.includes(true);
+	const hasExtFalse = externalPassVals.includes(false);
+	const anyTampered = sorted.some((v) => v.verifierTampered);
+	const anyConflict =
+		anyTampered ||
+		(hasExtTrue && hasExtFalse) ||
+		sorted.some((v) => v.effectiveOutcomeStatus === "conflicting_verifiers") ||
+		(internalPass === false && hasExtTrue) ||
+		(internalPass === true && hasExtFalse);
+
+	if (anyConflict) {
+		return {
+			internalVerifiedPass: internalPass,
+			externalVerifiedPass: hasExtFalse ? false : hasExtTrue ? true : null,
+			effectiveVerifiedPass: internalPass === false ? false : null,
+			effectiveOutcomeStatus: "conflicting_verifiers",
+			conflictingVerifiers: true,
+			externalVerifiersCount: sorted.length,
+			earliestVerifierAvailableAt: sorted[0]?.availableAt ?? null,
+			reconciledIds: sorted.map((v) => v.reconciliationId),
+		};
+	}
+
+	// Safe agreement (prefer final/latest non-null external verdict when internal was null)
+	const finalExt = [...sorted].reverse().find((v) => v.externalVerdict.passed !== null) ?? sorted[sorted.length - 1]!;
+	return {
+		internalVerifiedPass: internalPass,
+		externalVerifiedPass: finalExt.externalVerdict.passed,
+		effectiveVerifiedPass: finalExt.effectiveVerifiedPass,
+		effectiveOutcomeStatus: finalExt.effectiveOutcomeStatus,
+		conflictingVerifiers: false,
+		externalVerifiersCount: sorted.length,
+		earliestVerifierAvailableAt: sorted[0]?.availableAt ?? null,
+		reconciledIds: sorted.map((v) => v.reconciliationId),
+	};
+}
+
+/**
+ * Ingests historical T01/T02/T02b records plus P01–P05 recovered runs, validating append-only
+ * reconciliation & correction integrity, enforcing strict component-level temporal precedence,
+ * and cleanly separating real evidence from simulated, compromised, incomplete, and counterfactual traces.
  */
 export function buildSupervisedExperienceCorpus(params: {
 	experiences?: readonly ExperienceRecord[];
 	includeHistoricalT01ToT02b?: boolean;
+	includeRecoveredP01ToP05?: boolean;
+	stateRootDir?: string;
+	verificationReconciliations?: readonly ExternalVerificationReconciliationRecord[];
 	telemetryCorrections?: readonly TelemetryCorrectionRecord[];
 	historicalCorrections?: readonly HistoricalEvidenceCorrectionRecord[];
+	billingReconciliations?: readonly DeferredBillingReconciliationRecord[];
+	cutoffTimestamp?: string | null;
+	cutoffSequence?: number | null;
+	storeSequenceByExperienceId?: ReadonlyMap<string, number>;
+	storeSequenceByReconciliationId?: ReadonlyMap<string, number>;
+	storeSequenceByCorrectionId?: ReadonlyMap<string, number>;
+	privacyContextFilter?: {
+		readonly targetProjectId: string;
+		readonly targetDataClass: DataClass;
+		readonly allowCrossProjectD0Benchmarks?: boolean;
+	} | null;
 } = {}): SupervisedExperienceCorpus {
-	const rawExperiences = [
-		...(params.includeHistoricalT01ToT02b !== false ? buildHistoricalExperimentalRecords() : []),
-		...(params.experiences ?? []),
-	];
-	// Deduplicate by experienceId without losing distinct records
+	const useRecovery =
+		Boolean(params.includeRecoveredP01ToP05) || Boolean(params.stateRootDir);
+	const recoveredDataset = useRecovery
+		? recoverUnifiedP01ToP05Dataset({
+				includeHistoricalT01ToT02b: params.includeHistoricalT01ToT02b,
+				includeArchivedP01ToP05: params.includeRecoveredP01ToP05 ?? false,
+				stateRootDir: params.stateRootDir,
+				extraExperiences: params.experiences,
+				extraVerificationReconciliations: params.verificationReconciliations,
+				extraTelemetryCorrections: params.telemetryCorrections,
+				extraHistoricalCorrections: params.historicalCorrections,
+				extraBillingReconciliations: params.billingReconciliations,
+			})
+		: null;
+
+	const rawExperiences = recoveredDataset
+		? [...recoveredDataset.experiences]
+		: [
+				...(params.includeHistoricalT01ToT02b !== false ? buildHistoricalExperimentalRecords() : []),
+				...(params.experiences ?? []),
+			];
+	const allVerRecs = recoveredDataset
+		? [...recoveredDataset.verificationReconciliations]
+		: [...(params.verificationReconciliations ?? [])];
+	const allTelList = recoveredDataset
+		? [...recoveredDataset.telemetryCorrections]
+		: [...(params.telemetryCorrections ?? [])];
+	const allHistList = recoveredDataset
+		? [...recoveredDataset.historicalCorrections]
+		: [...(params.historicalCorrections ?? [])];
+
+	const expSeqMap = params.storeSequenceByExperienceId ?? recoveredDataset?.storeSequenceByExperienceId;
+	const recSeqMap = params.storeSequenceByReconciliationId ?? recoveredDataset?.storeSequenceByReconciliationId;
+	const corrSeqMap = params.storeSequenceByCorrectionId ?? recoveredDataset?.storeSequenceByCorrectionId;
+
+	// Deduplicate by experienceId (and track composite duplicates for inventory when not via dataset)
 	const byId = new Map<string, ExperienceRecord>();
+	let duplicateIdsRemoved = recoveredDataset?.baseInventoryCounts.duplicateIdsRemoved ?? 0;
 	for (const rec of rawExperiences) {
 		if (!byId.has(rec.experienceId)) {
 			byId.set(rec.experienceId, rec);
+		} else if (!recoveredDataset) {
+			duplicateIdsRemoved += 1;
 		}
 	}
 
-	let ignoredCorruptedCorrections = 0;
+	const exclusionBreakdown: Record<string, number> = {};
+	const incExclusion = (key: string) => {
+		exclusionBreakdown[key] = (exclusionBreakdown[key] ?? 0) + 1;
+	};
+	const quarantinedEntries: CorpusQuarantineEntry[] = [];
+
+	// Filter experiences against privacyContextFilter & strict temporal cutoff
+	const admittedExperiences: ExperienceRecord[] = [];
+	const admittedExpIdSet = new Set<string>();
+	for (const rec of byId.values()) {
+		if (params.cutoffTimestamp) {
+			const chk = strictlyPrecedesTimestamp(
+				rec.recordedAt,
+				params.cutoffTimestamp,
+				expSeqMap?.get(rec.experienceId),
+				params.cutoffSequence ?? null,
+			);
+			if (!chk.allowed) {
+				incExclusion(chk.reason);
+				continue;
+			}
+		}
+		if (params.privacyContextFilter) {
+			const authChk = isExperienceAuthorizedForContext(rec, params.privacyContextFilter);
+			if (!authChk.allowed) {
+				incExclusion("privacy_policy_blocked");
+				quarantinedEntries.push({
+					experienceId: rec.experienceId,
+					milestone: inferHistoricalMilestone(rec),
+					reason: authChk.exclusionReason ?? "privacy_policy_blocked",
+				});
+				continue;
+			}
+		}
+		admittedExperiences.push(rec);
+		admittedExpIdSet.add(rec.experienceId);
+	}
+
+	let ignoredCorruptedCorrections = recoveredDataset?.baseInventoryCounts.ignoredCorruptedRecords ?? 0;
+
+	// Index external verification reconciliations respecting strict availableAt temporal precedence!
+	const validVerByExp = new Map<string, ExternalVerificationReconciliationRecord[]>();
+	const deferredRedactedExpIds = new Set<string>();
+	for (const vr of allVerRecs) {
+		if (!verifyExternalVerificationReconciliationIntegrity(vr)) {
+			ignoredCorruptedCorrections += 1;
+			continue;
+		}
+		if (!admittedExpIdSet.has(vr.linkedExperienceId)) continue;
+		if (params.cutoffTimestamp) {
+			const verTimeChk = strictlyPrecedesTimestamp(
+				vr.availableAt,
+				params.cutoffTimestamp,
+				recSeqMap?.get(vr.reconciliationId),
+				params.cutoffSequence ?? null,
+			);
+			const verRecChk = strictlyPrecedesTimestamp(
+				vr.recordedAt,
+				params.cutoffTimestamp,
+				recSeqMap?.get(vr.reconciliationId),
+				params.cutoffSequence ?? null,
+			);
+			if (!verTimeChk.allowed || !verRecChk.allowed) {
+				deferredRedactedExpIds.add(vr.linkedExperienceId);
+				incExclusion("deferred_verdict_after_cutoff");
+				continue;
+			}
+		}
+		const list = validVerByExp.get(vr.linkedExperienceId) ?? [];
+		list.push(vr);
+		validVerByExp.set(vr.linkedExperienceId, list);
+	}
+
 	const validTelCorr = new Map<string, TelemetryCorrectionRecord[]>();
-	for (const tc of params.telemetryCorrections ?? []) {
+	for (const tc of allTelList) {
 		if (!verifyTelemetryCorrectionIntegrity(tc)) {
 			ignoredCorruptedCorrections += 1;
 			continue;
+		}
+		if (params.cutoffTimestamp) {
+			const chk = strictlyPrecedesTimestamp(
+				tc.recordedAt,
+				params.cutoffTimestamp,
+				corrSeqMap?.get(tc.correctionId),
+				params.cutoffSequence ?? null,
+			);
+			if (!chk.allowed || !tc.targetExperienceIds.every((id) => admittedExpIdSet.has(id))) {
+				incExclusion("delayed_telemetry_correction_excluded");
+				continue;
+			}
 		}
 		for (const eid of tc.targetExperienceIds) {
 			const list = validTelCorr.get(eid) ?? [];
@@ -239,10 +506,22 @@ export function buildSupervisedExperienceCorpus(params: {
 	}
 
 	const validHistCorr = new Map<string, HistoricalEvidenceCorrectionRecord[]>();
-	for (const hc of params.historicalCorrections ?? []) {
+	for (const hc of allHistList) {
 		if (!verifyHistoricalEvidenceCorrectionIntegrity(hc)) {
 			ignoredCorruptedCorrections += 1;
 			continue;
+		}
+		if (params.cutoffTimestamp) {
+			const chk = strictlyPrecedesTimestamp(
+				hc.recordedAt,
+				params.cutoffTimestamp,
+				corrSeqMap?.get(hc.correctionId),
+				params.cutoffSequence ?? null,
+			);
+			if (!chk.allowed || !hc.targetExperienceIds.every((id) => admittedExpIdSet.has(id))) {
+				incExclusion("delayed_historical_correction_excluded");
+				continue;
+			}
 		}
 		for (const eid of hc.targetExperienceIds) {
 			const list = validHistCorr.get(eid) ?? [];
@@ -269,15 +548,33 @@ export function buildSupervisedExperienceCorpus(params: {
 		budget_or_quota: 0,
 		verifier_or_spec: 0,
 	};
+	const countsByMilestone: Record<string, number> = {};
+	const countsByEffectiveModality: Record<string, number> = {};
+	const reconciledVerificationCounts: Record<EffectiveReconciledOutcomeStatus | "no_reconciliation", number> = {
+		reconciled_external_pass: 0,
+		reconciled_external_fail: 0,
+		preserved_internal_pass: 0,
+		preserved_internal_fail: 0,
+		unknown: 0,
+		conflicting_verifiers: 0,
+		not_applicable_abstain: 0,
+		no_reconciliation: 0,
+	};
 
 	const normalizedEntries: NormalizedExperienceEntry[] = [];
-	for (const rec of byId.values()) {
+	for (const rec of admittedExperiences) {
 		const telCorrs = validTelCorr.get(rec.experienceId) ?? [];
 		const histCorrs = validHistCorr.get(rec.experienceId) ?? [];
+		const verRecs = validVerByExp.get(rec.experienceId) ?? [];
+		const reconciledOutcome = resolveReconciledOutcomeForEntry(rec, verRecs);
+		const deferredFutureVerdictRedacted = deferredRedactedExpIds.has(rec.experienceId);
+
 		const provider = (rec.configuration.effectiveProvider ?? rec.configuration.harness ?? "unknown").toLowerCase();
 		const harness = (rec.configuration.harness ?? "none").toLowerCase();
 		const canonicalModel = normalizeCanonicalModelName(rec.configuration.model, provider);
-		const modality = (rec.configuration.modality ?? "unknown").toLowerCase();
+		const modalityInfo = deriveEffectiveModality(rec);
+		const modality = modalityInfo.effectiveModality;
+		const milestone = inferHistoricalMilestone(rec);
 		const taskFamily = rec.task.taskFamily ?? null;
 		const resolverVersion = rec.configuration.resolverVersion ?? null;
 		const compressorVersion = rec.configuration.compressorVersion ?? null;
@@ -361,7 +658,8 @@ export function buildSupervisedExperienceCorpus(params: {
 					(f) =>
 						f.category === "prompt_verifier_ambiguity" ||
 						f.category === "execute_code_mode_telemetry_blindspot" ||
-						f.category === "workspace_instruction_leak",
+						f.category === "workspace_instruction_leak" ||
+						f.category === "sandbox_permission_block",
 				),
 		);
 		const hasTelemetryCorruptionOrBlindspot = histCorrs.some(
@@ -370,8 +668,10 @@ export function buildSupervisedExperienceCorpus(params: {
 					(f) => f.category === "execute_code_mode_telemetry_blindspot",
 				),
 		);
+		const effPass = reconciledOutcome.effectiveVerifiedPass;
 		const isIncompleteOrUnknown =
-			rec.outcome.verifiedPass === null ||
+			reconciledOutcome.conflictingVerifiers ||
+			effPass === null ||
 			rec.outcome.processTermination === "reactive_limit_abort" ||
 			rec.outcome.processTermination === "preventive_gate_blocked" ||
 			rateLimited429;
@@ -380,19 +680,53 @@ export function buildSupervisedExperienceCorpus(params: {
 		if (isSimulated) {
 			bucket = "simulated_or_synthetic";
 			exclusionReasons.push("Synthetic fixture excluded from real empirical model estimation.");
+			incExclusion("synthetic_fixture");
+			quarantinedEntries.push({
+				experienceId: rec.experienceId,
+				milestone,
+				reason: "synthetic_fixture",
+			});
 		} else if (hasLabCausalCompromise) {
 			bucket = "compromised_excluded_from_causal";
 			exclusionReasons.push(
-				"Excluded from causal/ablation claims due to verified lab/observability defect in HistoricalEvidenceCorrectionRecord.",
+				"Excluded from causal/ablation claims due to verified lab/observability/sandbox defect in HistoricalEvidenceCorrectionRecord.",
 			);
+			incExclusion("compromised_excluded_from_causal");
+			quarantinedEntries.push({
+				experienceId: rec.experienceId,
+				milestone,
+				reason: "compromised_excluded_from_causal",
+			});
+		} else if (reconciledOutcome.conflictingVerifiers) {
+			bucket = "incomplete_or_unknown";
+			exclusionReasons.push(
+				"Conflicting external/internal verifiers or tampered verifier quarantined from clean quality learning.",
+			);
+			incExclusion("conflicting_verifiers");
+			quarantinedEntries.push({
+				experienceId: rec.experienceId,
+				milestone,
+				reason: "conflicting_verifiers",
+			});
 		} else if (isIncompleteOrUnknown) {
 			bucket = "incomplete_or_unknown";
 			exclusionReasons.push(
 				rateLimited429
 					? "Provider HTTP 429 rate-limit separated as availability evidence, not model quality pass/fail."
-					: "Incomplete verification or controller interruption kept separate from verified pass/fail.",
+					: deferredFutureVerdictRedacted
+						? "Execution observed before cutoff while external verdict occurred later; preserved for consumption/availability without quality leakage."
+						: "Incomplete verification or controller interruption kept separate from verified pass/fail.",
 			);
-		} else if (telCorrs.length > 0 || histCorrs.length > 0) {
+			incExclusion(
+				rateLimited429
+					? "provider_rate_limit_http_429"
+					: rec.outcome.processTermination === "reactive_limit_abort"
+						? "reactive_limit_abort"
+						: rec.outcome.processTermination === "preventive_gate_blocked"
+							? "preventive_gate_blocked"
+							: "unverified_or_abstained",
+			);
+		} else if (telCorrs.length > 0 || histCorrs.length > 0 || verRecs.length > 0) {
 			bucket = "corrected_observed";
 		} else {
 			bucket = "observed_clean";
@@ -405,10 +739,11 @@ export function buildSupervisedExperienceCorpus(params: {
 			qualityEligible:
 				!isSimulated &&
 				!hasLabCausalCompromise &&
+				!reconciledOutcome.conflictingVerifiers &&
 				!rateLimited429 &&
 				rec.outcome.processTermination !== "reactive_limit_abort" &&
 				rec.outcome.processTermination !== "preventive_gate_blocked" &&
-				rec.outcome.verifiedPass !== null,
+				effPass !== null,
 			consumptionEligible:
 				!isSimulated &&
 				hasConsumptionTelemetry &&
@@ -421,6 +756,9 @@ export function buildSupervisedExperienceCorpus(params: {
 		};
 		countsByBucket[bucket] += 1;
 		countsByAttribution[attribution] += 1;
+		countsByMilestone[milestone] = (countsByMilestone[milestone] ?? 0) + 1;
+		countsByEffectiveModality[modality] = (countsByEffectiveModality[modality] ?? 0) + 1;
+		reconciledVerificationCounts[reconciledOutcome.effectiveOutcomeStatus] += 1;
 
 		normalizedEntries.push({
 			record: rec,
@@ -429,6 +767,9 @@ export function buildSupervisedExperienceCorpus(params: {
 			provider,
 			harness,
 			modality,
+			rawRecordedModality: modalityInfo.rawRecordedModality,
+			modalitySource: modalityInfo.modalitySource,
+			milestone,
 			taskFamily,
 			resolverVersion,
 			compressorVersion,
@@ -438,6 +779,8 @@ export function buildSupervisedExperienceCorpus(params: {
 			providerRateLimited429: rateLimited429,
 			causalEligible,
 			eligibilityDimensions,
+			reconciledOutcome,
+			deferredFutureVerdictRedacted,
 			telemetryAdjusted: telCorrs.length > 0,
 			effectiveNewTokens: effectiveNewTokensExact,
 			effectiveNewTokensExact,
@@ -456,13 +799,43 @@ export function buildSupervisedExperienceCorpus(params: {
 	normalizedEntries.sort((a, b) => {
 		const diff = Date.parse(a.record.recordedAt) - Date.parse(b.record.recordedAt);
 		if (diff !== 0) return diff;
+		const seqA = expSeqMap?.get(a.record.experienceId);
+		const seqB = expSeqMap?.get(b.record.experienceId);
+		if (typeof seqA === "number" && typeof seqB === "number" && seqA !== seqB) {
+			return seqA - seqB;
+		}
 		return a.record.experienceId.localeCompare(b.record.experienceId);
 	});
+
+	const inventory: CorpusRecoveryInventory = {
+		foundTotal: recoveredDataset ? recoveredDataset.baseInventoryCounts.foundTotal : rawExperiences.length,
+		recoveredUniqueCount: admittedExperiences.length,
+		duplicateIdsRemoved,
+		compositeDuplicatesFlagged: recoveredDataset?.baseInventoryCounts.compositeDuplicatesFlagged ?? [],
+		quarantinedEntries,
+		missingEvidenceEntries: recoveredDataset?.baseInventoryCounts.missingEvidenceEntries ?? [],
+		exclusionBreakdown,
+		countsByMilestone,
+		countsByEffectiveModality,
+		reconciledVerificationCounts,
+		ignoredCorruptedRecords: ignoredCorruptedCorrections,
+		billingLedgerSummary: recoveredDataset?.baseInventoryCounts.billingLedgerSummary ?? {
+			totalRecords: 0,
+			totalImmediatelyObservedUsd: null,
+			totalPendingReconciliationUsd: null,
+			totalSettledCreditsLaterUsd: null,
+			totalAdditionalMonetarySpendUsd: null,
+			ambiguousAttributionCount: 0,
+			doesNotAutoRetryOrMutateBudgets: true,
+		},
+	};
+
 	return {
 		normalizedEntries,
 		countsByBucket,
 		countsByAttribution,
 		ignoredCorruptedCorrections,
+		inventory,
 	};
 }
 
@@ -644,7 +1017,7 @@ export function predictTaskOutcome(
 			(e) =>
 				e.eligibilityDimensions.qualityEligible &&
 				e.eligibilityDimensions.causalEligible &&
-				e.record.outcome.verifiedPass !== null,
+				getEffectiveVerifiedPass(e) !== null,
 		).length;
 
 	let chosenSlice: readonly NormalizedExperienceEntry[] = [];
@@ -690,7 +1063,7 @@ export function predictTaskOutcome(
 		(e) =>
 			e.eligibilityDimensions.qualityEligible &&
 			e.eligibilityDimensions.causalEligible &&
-			e.record.outcome.verifiedPass !== null,
+			getEffectiveVerifiedPass(e) !== null,
 	);
 	// Consumption summaries can use all telemetry-clean runs in the chosen slice (`consumptionEligible`)
 	const consumptionRuns = chosenSlice.filter((e) => e.eligibilityDimensions.consumptionEligible);
@@ -757,7 +1130,7 @@ export function predictTaskOutcome(
 		};
 	}
 
-	const passes = eligibleOutcomeRuns.filter((e) => e.record.outcome.verifiedPass === true).length;
+	const passes = eligibleOutcomeRuns.filter((e) => getEffectiveVerifiedPass(e) === true).length;
 	const observedRate = Math.round((passes / nOutcome) * 1000) / 1000;
 	const wilsonLower = computeWilsonLowerBound95(passes, nOutcome);
 
@@ -2010,6 +2383,7 @@ export interface ChronologicalReplayStep {
 	readonly priorSampleCount: number;
 	readonly sameTimestampExcludedCount: number;
 	readonly excludedDelayedCorrectionsCount: number;
+	readonly excludedDeferredVerdictsCount?: number;
 	readonly preStepPrediction: DeterministicOutcomePrediction;
 	readonly recommendedAction: string;
 	readonly recommendedCandidateId: string | null;
@@ -2040,13 +2414,15 @@ export interface ChronologicalOfflineReplayReport {
 /**
  * Evaluates PODA P04.1/P04.2 recommendations step-by-step in strict causal timestamp order:
  * Step `t` receives ONLY prior records strictly earlier than `entries[t].recordedAt`
- * (`Date.parse(p.recordedAt) < Date.parse(current.recordedAt)` — excluding tied timestamps
- * to eliminate concurrent tie leakage) and ONLY corrections whose `recordedAt < current.recordedAt`
- * AND whose `targetExperienceIds` are ALL already strictly in `priorIds`.
+ * (`Date.parse(p.recordedAt) < Date.parse(current.recordedAt)` or provable earlier store `seq` on tie),
+ * ONLY external verifications whose `availableAt` strictly precedes `current.recordedAt`, and
+ * ONLY corrections whose `recordedAt` strictly precedes `current.recordedAt` AND target ONLY prior IDs.
  */
 export function runChronologicalOfflineReplay(params: {
 	experiences?: readonly ExperienceRecord[];
 	includeHistoricalT01ToT02b?: boolean;
+	includeRecoveredP01ToP05?: boolean;
+	verificationReconciliations?: readonly ExternalVerificationReconciliationRecord[];
 	telemetryCorrections?: readonly TelemetryCorrectionRecord[];
 	historicalCorrections?: readonly HistoricalEvidenceCorrectionRecord[];
 	minSamplesForEstimates?: number;
@@ -2057,9 +2433,26 @@ export function runChronologicalOfflineReplay(params: {
 	verifiedLocalEgressProviders?: ReadonlySet<string>;
 	verifiedCommandCodeResidualsClean?: boolean;
 }): ChronologicalOfflineReplayReport {
+	const recovered = params.includeRecoveredP01ToP05
+		? recoverUnifiedP01ToP05Dataset({
+				includeHistoricalT01ToT02b: params.includeHistoricalT01ToT02b,
+				includeArchivedP01ToP05: true,
+				extraExperiences: params.experiences,
+				extraVerificationReconciliations: params.verificationReconciliations,
+				extraTelemetryCorrections: params.telemetryCorrections,
+				extraHistoricalCorrections: params.historicalCorrections,
+			})
+		: null;
+
+	const allTel = recovered ? recovered.telemetryCorrections : (params.telemetryCorrections ?? []);
+	const allHist = recovered ? recovered.historicalCorrections : (params.historicalCorrections ?? []);
+	const allVer = recovered ? recovered.verificationReconciliations : (params.verificationReconciliations ?? []);
+
 	const fullCorpus = buildSupervisedExperienceCorpus({
 		experiences: params.experiences,
 		includeHistoricalT01ToT02b: params.includeHistoricalT01ToT02b,
+		includeRecoveredP01ToP05: params.includeRecoveredP01ToP05,
+		verificationReconciliations: params.verificationReconciliations,
 		telemetryCorrections: params.telemetryCorrections,
 		historicalCorrections: params.historicalCorrections,
 	});
@@ -2076,38 +2469,72 @@ export function runChronologicalOfflineReplay(params: {
 	for (let t = 0; t < orderedReal.length; t += 1) {
 		const current = orderedReal[t];
 		const curMs = Date.parse(current.record.recordedAt);
+		const curSeq = recovered?.storeSequenceByExperienceId.get(current.record.experienceId) ?? null;
 		const priorCandidates = orderedReal.slice(0, t);
-		const strictlyPrior = priorCandidates.filter((e) => Date.parse(e.record.recordedAt) < curMs);
+		const strictlyPrior = priorCandidates.filter(
+			(e) =>
+				strictlyPrecedesTimestamp(
+					e.record.recordedAt,
+					current.record.recordedAt,
+					recovered?.storeSequenceByExperienceId.get(e.record.experienceId) ?? null,
+					curSeq,
+				).allowed,
+		);
 		const sameTimestampExcludedCount = priorCandidates.length - strictlyPrior.length;
 		const priorRaw = strictlyPrior.map((e) => e.record);
 		const priorIdSet = new Set(priorRaw.map((p) => p.experienceId));
 
 		for (const p of priorRaw) {
-			if (Date.parse(p.recordedAt) >= curMs || p.experienceId === current.record.experienceId) {
+			const check = strictlyPrecedesTimestamp(
+				p.recordedAt,
+				current.record.recordedAt,
+				recovered?.storeSequenceByExperienceId.get(p.experienceId) ?? null,
+				curSeq,
+			);
+			if (!check.allowed || p.experienceId === current.record.experienceId) {
 				throw new Error(
 					`Chronological replay invariant violated: concurrent or future record ${p.experienceId} leaked before ${current.record.experienceId}`,
 				);
 			}
 		}
 
-		// Filter corrections strictly BEFORE current timestamp AND targeting ONLY strictly prior experiences
-		const allTel = params.telemetryCorrections ?? [];
-		const allHist = params.historicalCorrections ?? [];
+		// Filter corrections & verifications strictly BEFORE current timestamp AND targeting ONLY strictly prior experiences
 		const priorTel = allTel.filter(
-			(c) => Date.parse(c.recordedAt) < curMs && c.targetExperienceIds.every((id) => priorIdSet.has(id)),
+			(c) =>
+				strictlyPrecedesTimestamp(
+					c.recordedAt,
+					current.record.recordedAt,
+					recovered?.storeSequenceByCorrectionId.get(c.correctionId) ?? null,
+					curSeq,
+				).allowed && c.targetExperienceIds.every((id) => priorIdSet.has(id)),
 		);
 		const priorHist = allHist.filter(
-			(c) => Date.parse(c.recordedAt) < curMs && c.targetExperienceIds.every((id) => priorIdSet.has(id)),
+			(c) =>
+				strictlyPrecedesTimestamp(
+					c.recordedAt,
+					current.record.recordedAt,
+					recovered?.storeSequenceByCorrectionId.get(c.correctionId) ?? null,
+					curSeq,
+				).allowed && c.targetExperienceIds.every((id) => priorIdSet.has(id)),
 		);
 		const excludedDelayedCorrectionsCount =
 			allTel.length - priorTel.length + (allHist.length - priorHist.length);
 
 		const priorCorpus = buildSupervisedExperienceCorpus({
 			includeHistoricalT01ToT02b: false,
+			includeRecoveredP01ToP05: false,
 			experiences: priorRaw,
+			verificationReconciliations: allVer,
 			telemetryCorrections: priorTel,
 			historicalCorrections: priorHist,
+			cutoffTimestamp: current.record.recordedAt,
+			cutoffSequence: curSeq,
+			storeSequenceByExperienceId: recovered?.storeSequenceByExperienceId,
+			storeSequenceByReconciliationId: recovered?.storeSequenceByReconciliationId,
+			storeSequenceByCorrectionId: recovered?.storeSequenceByCorrectionId,
 		});
+		const excludedDeferredVerdictsCount =
+			priorCorpus.inventory.exclusionBreakdown.deferred_verdict_after_cutoff ?? 0;
 
 		const pred = predictTaskOutcome(priorCorpus, {
 			taskClass: current.record.task.taskClass,
@@ -2190,7 +2617,7 @@ export function runChronologicalOfflineReplay(params: {
 			taskClass: current.record.task.taskClass,
 			observedTuple,
 			observedOutcome: {
-				verifiedPass: current.record.outcome.verifiedPass,
+				verifiedPass: getEffectiveVerifiedPass(current),
 				newTokens: current.effectiveNewTokensExact,
 				newTokensBounds: current.effectiveNewTokensBounds,
 				tokensBoundedOnly: current.effectiveTokensBoundedOnly,
@@ -2199,6 +2626,7 @@ export function runChronologicalOfflineReplay(params: {
 			priorSampleCount: priorRaw.length,
 			sameTimestampExcludedCount,
 			excludedDelayedCorrectionsCount,
+			excludedDeferredVerdictsCount,
 			preStepPrediction: pred,
 			recommendedAction,
 			recommendedCandidateId,
@@ -3294,5 +3722,292 @@ export function extractSeparatedUpwardLearningReport(params: {
 		preservesHistoricalFailuresUntouched: true,
 		nonCausalCaveat:
 			"Exploratory small-N traces with resolved/corrected anomalies CANNOT serve as causal proof of universal economic superiority.",
+	};
+}
+
+// ---------------------------------------------------------------------------
+// 9. PODA P05.2-R Recovered Corpus & Chronological Comparison Replay (Offline)
+// ---------------------------------------------------------------------------
+
+/**
+ * Convenience entry point recovering the full unified T01..T02b + archived P01..P05 corpus
+ * with external verifier reconciliations, append-only telemetry/historical corrections,
+ * deferred billing reconciliation, strict temporal integrity, and privacy policy filtering.
+ */
+export function buildRecoveredP01ToP05Corpus(params: {
+	stateRootDir?: string;
+	cutoffTimestamp?: string | null;
+	privacyContextFilter?: {
+		readonly targetProjectId: string;
+		readonly targetDataClass: DataClass;
+		readonly allowCrossProjectD0Benchmarks?: boolean;
+	} | null;
+} = {}): SupervisedExperienceCorpus {
+	return buildSupervisedExperienceCorpus({
+		includeHistoricalT01ToT02b: true,
+		includeRecoveredP01ToP05: true,
+		stateRootDir: params.stateRootDir,
+		cutoffTimestamp: params.cutoffTimestamp ?? null,
+		privacyContextFilter: params.privacyContextFilter ?? null,
+	});
+}
+
+export interface CorpusCohortReplayMetrics {
+	readonly cohortId: "legacy_t01_t02b" | "recovered_p01_to_p05_uncorrected" | "recovered_p01_to_p05_reconciled";
+	readonly totalCorpusEntries: number;
+	readonly eligibleQualitySamples: number;
+	readonly eligibleConsumptionSamples: number;
+	readonly eligibleAvailabilitySamples: number;
+	readonly totalChronologicalSteps: number;
+	readonly sufficientPredictionSteps: number;
+	readonly predictiveCoverageRate: number;
+	readonly abstainedSteps: number;
+	readonly abstentionReasonsHistogram: Readonly<Record<string, number>>;
+	readonly strataSampleSizes: Readonly<Record<string, { total: number; qualityEligible: number; consumptionEligible: number }>>;
+	readonly intervalErrorMetrics: {
+		readonly evaluatedTokenScalarCount: number;
+		readonly newTokensExactMae: number | null;
+		readonly evaluatedTokenBoundsCount: number;
+		readonly newTokensIntervalContainmentRate: number | null;
+		readonly newTokensIntervalDistanceMae: number | null;
+		readonly evaluatedLatencyCount: number;
+		readonly latencyMaeMs: number | null;
+		readonly evaluatedOutcomeCount: number;
+		readonly passRateBrierError: number | null;
+	};
+	readonly exclusionBreakdown: Readonly<Record<string, number>>;
+	readonly excludedDelayedCorrectionsTotal: number;
+	readonly excludedDeferredVerdictsTotal: number;
+	readonly sameTimestampTiesExcludedTotal: number;
+}
+
+export interface P052CorpusComparisonReplayReport {
+	readonly schemaVersion: 1;
+	readonly legacyT01ToT02b: CorpusCohortReplayMetrics;
+	readonly recoveredUncorrected: CorpusCohortReplayMetrics;
+	readonly recoveredReconciled: CorpusCohortReplayMetrics;
+	readonly sensitivityToVersionsAndCorrections: {
+		readonly totalEntriesAddedVsLegacy: number;
+		readonly netReconciledPassOutcomesAdded: number;
+		readonly telemetryCorrectionsAppliedCount: number;
+		readonly historicalCorrectionsAppliedCount: number;
+		readonly coverageRateDeltaReconciledVsUncorrected: number;
+		readonly p0213CumulativeDeltaCorrectedGrossTokens: number;
+		readonly p031AdditiveReasoningDeltaGrossTokens: number;
+		readonly versionStrataCount: number;
+	};
+	readonly calibrationDisclaimer: string;
+	readonly zeroFutureLeakageGuaranteed: true;
+}
+
+function intervalDistance(
+	obsMin: number,
+	obsMax: number,
+	predMin: number,
+	predMax: number,
+): { contained: boolean; distance: number } {
+	if (obsMax >= predMin && obsMin <= predMax) {
+		return { contained: true, distance: 0 };
+	}
+	if (obsMax < predMin) return { contained: false, distance: predMin - obsMax };
+	return { contained: false, distance: obsMin - predMax };
+}
+
+function summarizeCohortReplay(
+	cohortId: CorpusCohortReplayMetrics["cohortId"],
+	corpus: SupervisedExperienceCorpus,
+	replay: ChronologicalOfflineReplayReport,
+): CorpusCohortReplayMetrics {
+	let sufficientPredictionSteps = 0;
+	let abstainedPredSteps = 0;
+	const abstentionReasonsHistogram: Record<string, number> = {};
+
+	let tokenScalarErrSum = 0;
+	let tokenScalarN = 0;
+	let boundsContained = 0;
+	let boundsDistSum = 0;
+	let boundsN = 0;
+	let latErrSum = 0;
+	let latN = 0;
+	let brierSum = 0;
+	let outN = 0;
+	let delayedCorrTotal = 0;
+	let deferredVerTotal = 0;
+	let tiesTotal = 0;
+
+	for (const step of replay.steps) {
+		delayedCorrTotal += step.excludedDelayedCorrectionsCount;
+		deferredVerTotal += step.excludedDeferredVerdictsCount ?? 0;
+		tiesTotal += step.sameTimestampExcludedCount;
+		const pred = step.preStepPrediction;
+		if (pred.sufficientEvidence) {
+			sufficientPredictionSteps += 1;
+			if (
+				pred.newTokens !== null &&
+				typeof step.observedOutcome.newTokens === "number"
+			) {
+				tokenScalarErrSum += Math.abs(step.observedOutcome.newTokens - pred.newTokens.median);
+				tokenScalarN += 1;
+			}
+			const predBounds = pred.newTokensBounds ?? (pred.newTokens ? {
+				lowerInclusive: { min: pred.newTokens.min, max: pred.newTokens.max },
+				conservativeUpperDisjoint: { min: pred.newTokens.min, max: pred.newTokens.max },
+			} : null);
+			const obsBounds = step.observedOutcome.newTokensBounds ?? (
+				typeof step.observedOutcome.newTokens === "number"
+					? { lowerInclusive: step.observedOutcome.newTokens, conservativeUpperDisjoint: step.observedOutcome.newTokens }
+					: null
+			);
+			if (predBounds && obsBounds) {
+				const d = intervalDistance(
+					obsBounds.lowerInclusive,
+					obsBounds.conservativeUpperDisjoint,
+					predBounds.lowerInclusive.min,
+					predBounds.conservativeUpperDisjoint.max,
+				);
+				if (d.contained) boundsContained += 1;
+				boundsDistSum += d.distance;
+				boundsN += 1;
+			}
+			if (pred.latencyMs !== null && typeof step.observedOutcome.latencyMs === "number") {
+				latErrSum += Math.abs(step.observedOutcome.latencyMs - pred.latencyMs.median);
+				latN += 1;
+			}
+			if (pred.successProbability !== null && typeof step.observedOutcome.verifiedPass === "boolean") {
+				const y = step.observedOutcome.verifiedPass ? 1 : 0;
+				brierSum += (y - pred.successProbability.observedRate) ** 2;
+				outN += 1;
+			}
+		} else {
+			abstainedPredSteps += 1;
+			const rKey = pred.abstentionReasons[0] ?? step.abstentionReason ?? "unspecified";
+			const tag = rKey.includes("Insufficient")
+				? "insufficient_sample_size"
+				: rKey.includes("No direct empirical history")
+					? "no_matched_stratum"
+					: rKey.includes("No prior empirical")
+						? "no_prior_runs_for_task_route"
+						: rKey;
+			abstentionReasonsHistogram[tag] = (abstentionReasonsHistogram[tag] ?? 0) + 1;
+		}
+	}
+
+	const strataSampleSizes: Record<string, { total: number; qualityEligible: number; consumptionEligible: number }> = {};
+	for (const e of corpus.normalizedEntries) {
+		const key = `${e.harness}:${e.provider}:${e.canonicalModel}:${e.modality}:${e.record.task.taskClass}:${e.record.configuration.cliVersion ?? "none"}`;
+		const slot = strataSampleSizes[key] ?? { total: 0, qualityEligible: 0, consumptionEligible: 0 };
+		slot.total += 1;
+		if (e.eligibilityDimensions.qualityEligible) slot.qualityEligible += 1;
+		if (e.eligibilityDimensions.consumptionEligible) slot.consumptionEligible += 1;
+		strataSampleSizes[key] = slot;
+	}
+
+	const nSteps = replay.steps.length;
+	return {
+		cohortId,
+		totalCorpusEntries: corpus.normalizedEntries.length,
+		eligibleQualitySamples: corpus.normalizedEntries.filter((e) => e.eligibilityDimensions.qualityEligible).length,
+		eligibleConsumptionSamples: corpus.normalizedEntries.filter((e) => e.eligibilityDimensions.consumptionEligible).length,
+		eligibleAvailabilitySamples: corpus.normalizedEntries.filter((e) => e.eligibilityDimensions.availabilityEligible).length,
+		totalChronologicalSteps: nSteps,
+		sufficientPredictionSteps,
+		predictiveCoverageRate: nSteps > 0 ? Math.round((sufficientPredictionSteps / nSteps) * 10_000) / 10_000 : 0,
+		abstainedSteps: abstainedPredSteps,
+		abstentionReasonsHistogram,
+		strataSampleSizes,
+		intervalErrorMetrics: {
+			evaluatedTokenScalarCount: tokenScalarN,
+			newTokensExactMae: tokenScalarN > 0 ? Math.round((tokenScalarErrSum / tokenScalarN) * 100) / 100 : null,
+			evaluatedTokenBoundsCount: boundsN,
+			newTokensIntervalContainmentRate: boundsN > 0 ? Math.round((boundsContained / boundsN) * 10_000) / 10_000 : null,
+			newTokensIntervalDistanceMae: boundsN > 0 ? Math.round((boundsDistSum / boundsN) * 100) / 100 : null,
+			evaluatedLatencyCount: latN,
+			latencyMaeMs: latN > 0 ? Math.round((latErrSum / latN) * 100) / 100 : null,
+			evaluatedOutcomeCount: outN,
+			passRateBrierError: outN > 0 ? Math.round((brierSum / outN) * 10_000) / 10_000 : null,
+		},
+		exclusionBreakdown: { ...corpus.inventory.exclusionBreakdown, ...corpus.countsByBucket },
+		excludedDelayedCorrectionsTotal: delayedCorrTotal,
+		excludedDeferredVerdictsTotal: deferredVerTotal,
+		sameTimestampTiesExcludedTotal: tiesTotal,
+	};
+}
+
+/**
+ * Offline validation replay comparing the legacy operational corpus (`T01..T02b` = 10 records),
+ * raw recovered P01–P05 without corrections/verifications, and the fully reconciled P01–P05 corpus.
+ * Explicitly disclaims calibration or predictive superiority from sample count expansion.
+ */
+export function runP052CorpusComparisonReplay(params: {
+	minSamplesForEstimates?: number;
+} = {}): P052CorpusComparisonReplayReport {
+	const minSamples = params.minSamplesForEstimates ?? 3;
+
+	const legacyCorpus = buildSupervisedExperienceCorpus({ includeHistoricalT01ToT02b: true });
+	const legacyReplay = runChronologicalOfflineReplay({
+		includeHistoricalT01ToT02b: true,
+		minSamplesForEstimates: minSamples,
+	});
+	const legacyMetrics = summarizeCohortReplay("legacy_t01_t02b", legacyCorpus, legacyReplay);
+
+	// Uncorrected ablation: raw T01..T02b + archived P01..P05 WITHOUT reconciliations or historical/telemetry corrections
+	const rawDataset = recoverUnifiedP01ToP05Dataset({
+		includeHistoricalT01ToT02b: true,
+		includeArchivedP01ToP05: true,
+	});
+	const uncorrCorpus = buildSupervisedExperienceCorpus({
+		includeHistoricalT01ToT02b: false,
+		includeRecoveredP01ToP05: false,
+		experiences: rawDataset.experiences,
+	});
+	const uncorrReplay = runChronologicalOfflineReplay({
+		includeHistoricalT01ToT02b: false,
+		includeRecoveredP01ToP05: false,
+		experiences: rawDataset.experiences,
+		minSamplesForEstimates: minSamples,
+	});
+	const uncorrMetrics = summarizeCohortReplay("recovered_p01_to_p05_uncorrected", uncorrCorpus, uncorrReplay);
+
+	// Full reconciled corpus
+	const reconciledCorpus = buildRecoveredP01ToP05Corpus();
+	const reconciledReplay = runChronologicalOfflineReplay({
+		includeHistoricalT01ToT02b: true,
+		includeRecoveredP01ToP05: true,
+		minSamplesForEstimates: minSamples,
+	});
+	const reconciledMetrics = summarizeCohortReplay(
+		"recovered_p01_to_p05_reconciled",
+		reconciledCorpus,
+		reconciledReplay,
+	);
+
+	const netReconciledPasses = reconciledCorpus.normalizedEntries.filter(
+		(e) =>
+			e.reconciledOutcome.effectiveOutcomeStatus === "reconciled_external_pass" &&
+			e.reconciledOutcome.internalVerifiedPass === null,
+	).length;
+
+	return {
+		schemaVersion: 1,
+		legacyT01ToT02b: legacyMetrics,
+		recoveredUncorrected: uncorrMetrics,
+		recoveredReconciled: reconciledMetrics,
+		sensitivityToVersionsAndCorrections: {
+			totalEntriesAddedVsLegacy: reconciledMetrics.totalCorpusEntries - legacyMetrics.totalCorpusEntries,
+			netReconciledPassOutcomesAdded: netReconciledPasses,
+			telemetryCorrectionsAppliedCount: reconciledCorpus.normalizedEntries.filter((e) => e.telemetryAdjusted).length,
+			historicalCorrectionsAppliedCount: reconciledCorpus.normalizedEntries.filter(
+				(e) => e.activeCorrections.length > 0,
+			).length,
+			coverageRateDeltaReconciledVsUncorrected:
+				Math.round((reconciledMetrics.predictiveCoverageRate - uncorrMetrics.predictiveCoverageRate) * 10_000) /
+				10_000,
+			p0213CumulativeDeltaCorrectedGrossTokens: -54_448,
+			p031AdditiveReasoningDeltaGrossTokens: 1_545,
+			versionStrataCount: Object.keys(reconciledMetrics.strataSampleSizes).length,
+		},
+		calibrationDisclaimer:
+			"NO_CALIBRATION_OR_SUPERIORITY_CLAIMED: recovered P01-P05 strata span heterogeneous tasks, harnesses, endpoints, and uncalibrated small-N pilots; higher coverage measures historical matching under strict temporal gating only.",
+		zeroFutureLeakageGuaranteed: true,
 	};
 }

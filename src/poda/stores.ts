@@ -164,6 +164,22 @@ export function getExperimentalStorePath(stateRootDir: string): string {
 	return join(stateRootDir, "experimental", "experiences.jsonl");
 }
 
+export function getVerificationReconciliationStorePath(stateRootDir: string): string {
+	return join(stateRootDir, "experimental", "verification-reconciliations.jsonl");
+}
+
+export function getTelemetryCorrectionStorePath(stateRootDir: string): string {
+	return join(stateRootDir, "experimental", "telemetry-corrections.jsonl");
+}
+
+export function getHistoricalCorrectionStorePath(stateRootDir: string): string {
+	return join(stateRootDir, "experimental", "historical-corrections.jsonl");
+}
+
+export function getBillingReconciliationStorePath(stateRootDir: string): string {
+	return join(stateRootDir, "experimental", "billing-reconciliations.jsonl");
+}
+
 export function getShadowRecommendationStorePath(stateRootDir: string): string {
 	return join(stateRootDir, "experimental", "shadow-recommendations.jsonl");
 }
@@ -329,17 +345,27 @@ export function appendCheckedJsonl<T>(filePath: string, payload: T): CheckedJson
 	});
 }
 
+export interface CheckedJsonlEnvelopeReadResult<T> {
+	records: T[];
+	envelopes: CheckedJsonlEnvelope<T>[];
+	recoveredSkippedLines: number;
+	integrityErrors: string[];
+}
+
 /**
- * Reads a checksummed JSONL log and recovers cleanly from torn/truncated or
- * tampered lines without discarding valid history.
+ * Reads a checksummed JSONL log preserving both payloads and verifiable monotonic
+ * store sequence numbers (`seq`), recovering cleanly from torn/tampered lines.
  */
-export function readCheckedJsonlWithRecovery<T>(filePath: string): CheckedJsonlReadResult<T> {
+export function readCheckedJsonlWithRecoveryAndEnvelopes<T>(
+	filePath: string,
+): CheckedJsonlEnvelopeReadResult<T> {
 	if (!existsSync(filePath)) {
-		return { records: [], recoveredSkippedLines: 0, integrityErrors: [] };
+		return { records: [], envelopes: [], recoveredSkippedLines: 0, integrityErrors: [] };
 	}
 	const raw = readFileSync(filePath, "utf8");
 	const lines = raw.split(/\r?\n/);
 	const records: T[] = [];
+	const envelopes: CheckedJsonlEnvelope<T>[] = [];
 	const integrityErrors: string[] = [];
 	let recoveredSkippedLines = 0;
 
@@ -364,13 +390,27 @@ export function readCheckedJsonlWithRecovery<T>(filePath: string): CheckedJsonlR
 				continue;
 			}
 			records.push(env.payload);
+			envelopes.push({ seq: env.seq, sha256: env.sha256, payload: env.payload });
 		} catch {
 			recoveredSkippedLines += 1;
 			integrityErrors.push(`Line ${i + 1}: truncated or unparseable JSON (torn write).`);
 		}
 	}
 
-	return { records, recoveredSkippedLines, integrityErrors };
+	return { records, envelopes, recoveredSkippedLines, integrityErrors };
+}
+
+/**
+ * Reads a checksummed JSONL log and recovers cleanly from torn/truncated or
+ * tampered lines without discarding valid history.
+ */
+export function readCheckedJsonlWithRecovery<T>(filePath: string): CheckedJsonlReadResult<T> {
+	const full = readCheckedJsonlWithRecoveryAndEnvelopes<T>(filePath);
+	return {
+		records: full.records,
+		recoveredSkippedLines: full.recoveredSkippedLines,
+		integrityErrors: full.integrityErrors,
+	};
 }
 
 /**

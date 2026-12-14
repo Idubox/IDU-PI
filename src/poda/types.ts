@@ -803,6 +803,8 @@ export interface PodaControllerConfig {
 	shadowLearning?: {
 		readonly enabled: boolean;
 		readonly includeHistoricalT01ToT02b?: boolean;
+		readonly includeRecoveredP01ToP05?: boolean;
+		readonly allowCrossProjectD0Benchmarks?: boolean;
 		readonly corpus?: SupervisedExperienceCorpus;
 		readonly discoveredCandidates?: readonly DiscoveredModelCandidate[];
 		readonly availableClis?: ReadonlySet<string>;

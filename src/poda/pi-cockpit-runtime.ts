@@ -9,8 +9,9 @@
  * - Keeps P05.1 cache continuity evidence & P06 baseline reference non-binding and separated from predictors.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { unwrapCmdExecutable } from "../cmdline.js";
@@ -105,8 +106,16 @@ export interface CockpitZeroInferenceVerification {
 	providerUsageEvents: number;
 	cockpitCredentialLeaks: number;
 	networkAuditPreloadActive: boolean;
+	fetchRebindPreservedCount?: number;
 	blockedOutboundNetworkRequests: number;
 	controllerBillingProbeCount: number;
+	auditCoverageScope: "node_process_http_fetch_tls_net_not_os_firewall";
+	auditDistinction: {
+		cockpitRequestsBlocked: number;
+		authorizedControllerBillingProbes: number;
+		workerGenerativeRequestsTrackedSeparately: true;
+	};
+	auditLimitationNote: string;
 	reasons: string[];
 }
 
@@ -122,13 +131,33 @@ function resolveDistModuleUrl(relFromRepoRoot: string): string {
  * only read-only `GET /v1/billing/*` control probes when `PODA_COCKPIT_NET_AUDIT_MODE === "live_allow_billing_get"`.
  */
 export function writePiCockpitNetworkAuditPreload(outPath: string): string {
-	const code = `// Auto-generated PODA P05.2 Cockpit Network Audit Preload (cockpit host process ONLY)
+	const code = `// Auto-generated PODA P05.2/P05.2-R Cockpit Network Audit Preload (cockpit host process ONLY)
 import { appendFileSync } from "node:fs";
+import dns from "node:dns";
 import http from "node:http";
 import https from "node:https";
+import net from "node:net";
+import tls from "node:tls";
 
 const logPath = process.env.PODA_COCKPIT_NET_AUDIT_LOG;
 const mode = process.env.PODA_COCKPIT_NET_AUDIT_MODE || "block_all";
+const testLocalBillingRaw = process.env.PODA_COCKPIT_TEST_ALLOWED_LOCAL_BILLING_URL || "";
+
+let testLocalBillingUrl = null;
+if (mode === "live_allow_billing_get" && testLocalBillingRaw) {
+  try {
+    const parsed = new URL(testLocalBillingRaw);
+    if (
+      parsed.protocol === "http:" &&
+      (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost") &&
+      parsed.pathname.startsWith("/v1/billing/")
+    ) {
+      testLocalBillingUrl = parsed;
+    }
+  } catch {
+    testLocalBillingUrl = null;
+  }
+}
 
 function record(entry) {
   if (!logPath) return;
@@ -144,11 +173,39 @@ function isAllowedControlPlaneBillingGet(urlStr, method) {
   if ((method || "GET").toUpperCase() !== "GET") return false;
   try {
     const u = new URL(urlStr);
-    return u.protocol === "https:" && u.hostname === "api.commandcode.ai" &&
-      (u.pathname === "/v1/billing/credits" || u.pathname === "/v1/billing/subscriptions");
+    if (
+      u.protocol === "https:" &&
+      u.hostname === "api.commandcode.ai" &&
+      (u.pathname === "/v1/billing/credits" || u.pathname === "/v1/billing/subscriptions")
+    ) {
+      return true;
+    }
+    if (
+      testLocalBillingUrl &&
+      u.protocol === testLocalBillingUrl.protocol &&
+      u.hostname === testLocalBillingUrl.hostname &&
+      u.port === testLocalBillingUrl.port &&
+      u.pathname === testLocalBillingUrl.pathname
+    ) {
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
+}
+
+function isAllowedRemoteSocketHost(host, port) {
+  if (mode !== "live_allow_billing_get") return false;
+  if (host === "api.commandcode.ai") return true;
+  if (
+    testLocalBillingUrl &&
+    (host === "127.0.0.1" || host === "localhost") &&
+    String(port || "") === String(testLocalBillingUrl.port)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function extractUrl(input, options) {
@@ -157,25 +214,81 @@ function extractUrl(input, options) {
   const opt = (input && typeof input === "object" ? input : options) || {};
   const proto = opt.protocol || "https:";
   const host = opt.hostname || opt.host || "unknown";
+  const port = opt.port ? \`:\${opt.port}\` : "";
   const path = opt.path || "/";
-  return \`\${proto}//\${host}\${path}\`;
+  const hostHasPort = typeof host === "string" && host.includes(":");
+  return \`\${proto}//\${host}\${hostHasPort ? "" : port}\${path}\`;
 }
 
 record({ type: "preload_initialized", mode });
 
-if (typeof globalThis.fetch === "function") {
-  const origFetch = globalThis.fetch.bind(globalThis);
-  globalThis.fetch = async (input, init) => {
-    const target = typeof input === "string" ? input : (input instanceof URL ? input.href : String(input?.url ?? input));
-    const method = (init?.method || (typeof input === "object" && input && "method" in input ? input.method : "GET") || "GET").toUpperCase();
-    if (isAllowedControlPlaneBillingGet(target, method)) {
-      record({ type: "controller_billing_quota_probe", via: "fetch", method, target });
-      return origFetch(input, init);
+// Preserve wrapper across post-preload globalThis.fetch assignments (e.g. Pi's undici.install() or wrapping interceptors)
+const initialNodeFetch = typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : null;
+let underlyingFetch = initialNodeFetch;
+let auditedFetchDepth = 0;
+const auditedFetch = async (input, init) => {
+  if (auditedFetchDepth > 0) {
+    if (!initialNodeFetch) {
+      throw new Error("COCKPIT_NETWORK_ERROR: no initial fetch available.");
     }
-    record({ type: "blocked_cockpit_request", via: "fetch", method, target });
-    throw new Error(\`COCKPIT_NETWORK_FORBIDDEN: blocked \${method} \${target} inside PODA Pi cockpit host\`);
-  };
+    return initialNodeFetch(input, init);
+  }
+  const target = typeof input === "string" ? input : (input instanceof URL ? input.href : String(input?.url ?? input));
+  const method = (init?.method || (typeof input === "object" && input && "method" in input ? input.method : "GET") || "GET").toUpperCase();
+  if (isAllowedControlPlaneBillingGet(target, method)) {
+    record({ type: "controller_billing_quota_probe", via: "fetch", method, target });
+    if (!underlyingFetch) {
+      throw new Error("COCKPIT_NETWORK_ERROR: no underlying fetch available.");
+    }
+    auditedFetchDepth += 1;
+    try {
+      return await underlyingFetch(input, init);
+    } finally {
+      auditedFetchDepth -= 1;
+    }
+  }
+  record({ type: "blocked_cockpit_request", via: "fetch", method, target });
+  throw new Error(\`COCKPIT_NETWORK_FORBIDDEN: blocked \${method} \${target} inside PODA Pi cockpit host\`);
+};
+
+try {
+  Object.defineProperty(globalThis, "fetch", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return auditedFetch;
+    },
+    set(next) {
+      if (typeof next === "function" && next !== auditedFetch) {
+        underlyingFetch = next;
+        record({ type: "fetch_rebind_preserved" });
+      }
+    },
+  });
+} catch {
+  globalThis.fetch = auditedFetch;
 }
+
+// Track resolved IP -> hostname so raw net.Socket connects can attribute DNS targets honestly
+const ipToHost = new Map();
+const origDnsLookup = dns.lookup.bind(dns);
+dns.lookup = function wrappedLookup(hostname, options, callback) {
+  const cb = typeof options === "function" ? options : callback;
+  const opts = typeof options === "function" ? undefined : options;
+  const wrappedCb = (err, address, family) => {
+    if (!err) {
+      if (Array.isArray(address)) {
+        for (const a of address) {
+          if (a && typeof a.address === "string") ipToHost.set(a.address, String(hostname));
+        }
+      } else if (typeof address === "string") {
+        ipToHost.set(address, String(hostname));
+      }
+    }
+    return cb(err, address, family);
+  };
+  return opts !== undefined ? origDnsLookup(hostname, opts, wrappedCb) : origDnsLookup(hostname, wrappedCb);
+};
 
 for (const [modName, mod] of [["http", http], ["https", https]]) {
   const origReq = mod.request.bind(mod);
@@ -200,6 +313,41 @@ for (const [modName, mod] of [["http", http], ["https", https]]) {
     throw new Error(\`COCKPIT_NETWORK_FORBIDDEN: blocked \${modName}.get \${target} inside PODA Pi cockpit host\`);
   };
 }
+
+const origTlsConnect = tls.connect.bind(tls);
+tls.connect = function wrappedTlsConnect(...args) {
+  const first = args[0];
+  const second = args[1];
+  const opt = (typeof first === "object" && first !== null ? first : typeof second === "object" && second !== null ? second : {}) || {};
+  const host = String(opt.servername || opt.host || (typeof first === "number" && typeof second === "string" ? second : "") || "unknown");
+  const port = Number(opt.port || (typeof first === "number" ? first : 443));
+  if (isAllowedRemoteSocketHost(host, port)) {
+    record({ type: "controller_billing_tls_allowed", host, port });
+    return origTlsConnect(...args);
+  }
+  record({ type: "blocked_cockpit_request", via: "tls", method: "CONNECT", target: \`tls://\${host}:\${port}\` });
+  throw new Error(\`COCKPIT_NETWORK_FORBIDDEN: blocked tls.connect to \${host}:\${port} inside PODA Pi cockpit host\`);
+};
+
+const origSocketConnect = net.Socket.prototype.connect;
+net.Socket.prototype.connect = function wrappedSocketConnect(...args) {
+  const rawArg0 = args[0];
+  const rawArg1 = args[1];
+  const first = Array.isArray(rawArg0) ? rawArg0[0] : rawArg0;
+  const second = Array.isArray(rawArg0) ? rawArg0[1] : rawArg1;
+  if (typeof first === "string" || (typeof first === "object" && first !== null && typeof first.path === "string")) {
+    return origSocketConnect.apply(this, args);
+  }
+  const opt = (typeof first === "object" && first !== null ? first : {}) || {};
+  const rawHost = String(opt.host || (typeof first === "number" && typeof second === "string" ? second : "") || "127.0.0.1");
+  const mappedHost = ipToHost.get(rawHost) || rawHost;
+  const port = Number(opt.port || (typeof first === "number" ? first : 0));
+  if (isAllowedRemoteSocketHost(mappedHost, port) || isAllowedRemoteSocketHost(rawHost, port)) {
+    return origSocketConnect.apply(this, args);
+  }
+  record({ type: "blocked_cockpit_request", via: "net", method: "CONNECT", target: \`tcp://\${mappedHost}:\${port}\` });
+  throw new Error(\`COCKPIT_NETWORK_FORBIDDEN: blocked net.connect to \${mappedHost}:\${port} inside PODA Pi cockpit host\`);
+};
 `;
 	mkdirSync(join(outPath, ".."), { recursive: true });
 	writeFileSync(outPath, code, "utf8");
@@ -739,6 +887,7 @@ export function verifyCockpitZeroGenerativeRequests(
 	let nativeAssistantMessages = 0;
 	let providerUsageEvents = 0;
 	let networkAuditPreloadActive = false;
+	let fetchRebindPreservedCount = 0;
 	let blockedOutboundNetworkRequests = 0;
 	let controllerBillingProbeCount = 0;
 
@@ -776,6 +925,7 @@ export function verifyCockpitZeroGenerativeRequests(
 			try {
 				const ev = JSON.parse(trimmed) as { type?: string };
 				if (ev.type === "preload_initialized") networkAuditPreloadActive = true;
+				if (ev.type === "fetch_rebind_preserved") fetchRebindPreservedCount += 1;
 				if (ev.type === "blocked_cockpit_request") blockedOutboundNetworkRequests += 1;
 				if (ev.type === "controller_billing_quota_probe") controllerBillingProbeCount += 1;
 			} catch {
@@ -811,10 +961,188 @@ export function verifyCockpitZeroGenerativeRequests(
 		providerUsageEvents,
 		cockpitCredentialLeaks,
 		networkAuditPreloadActive,
+		fetchRebindPreservedCount,
 		blockedOutboundNetworkRequests,
 		controllerBillingProbeCount,
+		auditCoverageScope: "node_process_http_fetch_tls_net_not_os_firewall",
+		auditDistinction: {
+			cockpitRequestsBlocked: blockedOutboundNetworkRequests,
+			authorizedControllerBillingProbes: controllerBillingProbeCount,
+			workerGenerativeRequestsTrackedSeparately: true,
+		},
+		auditLimitationNote:
+			"Covers Node HTTP/HTTPS, globalThis.fetch (including post-preload rebinds such as undici.install), tls.connect, and net.Socket.connect inside the cockpit process; does NOT prove OS-level firewall/netns isolation against non-Node child binaries or native addons.",
 		reasons,
 	};
+}
+
+/**
+ * Runs an isolated offline local positive+negative control suite (`0` real inferences,
+ * loopback HTTP server only) proving that the cockpit network auditor:
+ *  - survives post-preload `globalThis.fetch` overwrites (`fetch_rebind_preserved`)
+ *  - permits authorized `GET /v1/billing/credits` controller probes (`controller_billing_quota_probe`)
+ *  - blocks unauthorized cockpit `fetch` (including `POST` to billing), `http.request`, `tls.connect`, and raw `net.connect`.
+ */
+export async function runCockpitNetworkAuditSelfTest(): Promise<{
+	passed: boolean;
+	positiveBillingGetStatus: number;
+	blockedFetchRebound: boolean;
+	blockedBillingPost: boolean;
+	blockedHttpRequest: boolean;
+	blockedTlsConnect: boolean;
+	blockedNetConnect: boolean;
+	fetchRebindPreservedCount: number;
+	controllerBillingProbeCount: number;
+	blockedOutboundNetworkRequests: number;
+	preloadActive: boolean;
+}> {
+	const dir = mkdtempSync(join(tmpdir(), "poda-net-audit-selftest-"));
+	const preloadPath = writePiCockpitNetworkAuditPreload(join(dir, "preload.mjs"));
+	const auditLogPath = join(dir, "net-audit.jsonl");
+	const driverPath = join(dir, "driver.mjs");
+
+	const server = createServer((req, res) => {
+		if (req.method === "GET" && req.url === "/v1/billing/credits") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ ok: true, localTest: true }));
+			return;
+		}
+		res.writeHead(403, { "content-type": "application/json" });
+		res.end(JSON.stringify({ error: "should_not_reach" }));
+	});
+
+	await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", () => resolveListen()));
+	try {
+		const addr = server.address();
+		const port = typeof addr === "object" && addr ? addr.port : 0;
+		const localBillingUrl = `http://127.0.0.1:${port}/v1/billing/credits`;
+		const localModelUrl = `http://127.0.0.1:${port}/v1/chat/completions`;
+
+		const driverCode = `
+import http from "node:http";
+import net from "node:net";
+import tls from "node:tls";
+
+const out = {};
+// Simulate post-preload globalThis.fetch overwrite like Pi's undici.install()
+const priorFetch = globalThis.fetch;
+globalThis.fetch = async (u, init) => priorFetch(u, init);
+
+// Positive control: allowed GET billing probe
+const pos = await globalThis.fetch(${JSON.stringify(localBillingUrl)});
+out.positiveBillingGetStatus = pos.status;
+
+// Negative control 1: rebound fetch calling generative endpoint must stay blocked
+try {
+  await globalThis.fetch(${JSON.stringify(localModelUrl)}, { method: "POST" });
+  out.blockedFetchRebound = false;
+} catch (err) {
+  out.blockedFetchRebound = String(err).includes("COCKPIT_NETWORK_FORBIDDEN");
+}
+
+// Negative control 2: non-GET on billing endpoint must be blocked
+try {
+  await globalThis.fetch(${JSON.stringify(localBillingUrl)}, { method: "POST" });
+  out.blockedBillingPost = false;
+} catch (err) {
+  out.blockedBillingPost = String(err).includes("COCKPIT_NETWORK_FORBIDDEN");
+}
+
+// Negative control 3: http.request to local non-billing port/path
+try {
+  http.request(${JSON.stringify(localModelUrl)}, { method: "POST" });
+  out.blockedHttpRequest = false;
+} catch (err) {
+  out.blockedHttpRequest = String(err).includes("COCKPIT_NETWORK_FORBIDDEN");
+}
+
+// Negative control 4: raw tls.connect to generative host
+try {
+  tls.connect({ host: "api.openai.com", port: 443 });
+  out.blockedTlsConnect = false;
+} catch (err) {
+  out.blockedTlsConnect = String(err).includes("COCKPIT_NETWORK_FORBIDDEN");
+}
+
+// Negative control 5: raw net.connect to disallowed loopback port (port + 1)
+try {
+  const sock = new net.Socket();
+  sock.connect({ host: "127.0.0.1", port: ${port + 1} });
+  sock.destroy();
+  out.blockedNetConnect = false;
+} catch (err) {
+  out.blockedNetConnect = String(err).includes("COCKPIT_NETWORK_FORBIDDEN");
+}
+
+console.log(JSON.stringify(out));
+`;
+		writeFileSync(driverPath, driverCode, "utf8");
+		const res = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolveRun, rejectRun) => {
+			const child = spawn(
+				process.execPath,
+				["--import", pathToFileURL(preloadPath).href, driverPath],
+				{
+					stdio: ["ignore", "pipe", "pipe"],
+					env: {
+						...process.env,
+						PODA_COCKPIT_NET_AUDIT_LOG: auditLogPath,
+						PODA_COCKPIT_NET_AUDIT_MODE: "live_allow_billing_get",
+						PODA_COCKPIT_TEST_ALLOWED_LOCAL_BILLING_URL: localBillingUrl,
+					},
+				},
+			);
+			let stdout = "";
+			let stderr = "";
+			const timer = setTimeout(() => {
+				try { child.kill(); } catch {}
+				rejectRun(new Error("Network audit self-test child timed out after 8000ms."));
+			}, 8000);
+			child.stdout?.on("data", (c) => { stdout += c.toString("utf8"); });
+			child.stderr?.on("data", (c) => { stderr += c.toString("utf8"); });
+			child.on("close", (code) => {
+				clearTimeout(timer);
+				resolveRun({ status: code, stdout, stderr });
+			});
+			child.on("error", (err) => {
+				clearTimeout(timer);
+				rejectRun(err);
+			});
+		});
+		if (res.status !== 0) {
+			throw new Error(`Network audit self-test failed: exit=${res.status}, stderr=${res.stderr}`);
+		}
+		const parsed = JSON.parse(res.stdout.trim()) as {
+			positiveBillingGetStatus: number;
+			blockedFetchRebound: boolean;
+			blockedBillingPost: boolean;
+			blockedHttpRequest: boolean;
+			blockedTlsConnect: boolean;
+			blockedNetConnect: boolean;
+		};
+		const auditVer = verifyCockpitZeroGenerativeRequests(join(dir, "no-ui"), undefined, auditLogPath);
+		const passed =
+			parsed.positiveBillingGetStatus === 200 &&
+			parsed.blockedFetchRebound &&
+			parsed.blockedBillingPost &&
+			parsed.blockedHttpRequest &&
+			parsed.blockedTlsConnect &&
+			parsed.blockedNetConnect &&
+			auditVer.networkAuditPreloadActive &&
+			(auditVer.fetchRebindPreservedCount ?? 0) >= 1 &&
+			auditVer.controllerBillingProbeCount === 1 &&
+			auditVer.blockedOutboundNetworkRequests === 5;
+		return {
+			passed,
+			...parsed,
+			fetchRebindPreservedCount: auditVer.fetchRebindPreservedCount ?? 0,
+			controllerBillingProbeCount: auditVer.controllerBillingProbeCount,
+			blockedOutboundNetworkRequests: auditVer.blockedOutboundNetworkRequests,
+			preloadActive: auditVer.networkAuditPreloadActive,
+		};
+	} finally {
+		server.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
 }
 
 /**

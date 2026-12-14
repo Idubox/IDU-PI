@@ -17,6 +17,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync }
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { buildHistoricalExperimentalRecords } from "../offline-replay.js";
+import { buildRecoveredP01ToP05Corpus } from "./supervised-learning.js";
 import type { BillingKind, ExperienceRecord, ProviderCachePricing, RouteCandidate } from "../routing-advisor.js";
 import { computeCacheSwitchEconomics } from "../routing-advisor.js";
 import type { PodaController } from "./controller.js";
@@ -920,15 +921,17 @@ export class PiExtensionCockpitAdapter implements PodaCockpitAdapter {
 		});
 
 		pi.registerCommand?.("poda-audit", {
-			description: "Show bounded P05.1 historical S0 audit, tool-surface distinction, billing note, and P06 baseline reference",
+			description: "Show bounded P05.1 historical S0 audit, P05.2-R recovered corpus inventory, tool-surface distinction, billing note, and P06 baseline reference",
 			handler: (_args, ctx) => {
 				const histAudit = auditHistoricalStockS0Mismatch();
+				const recovered = buildRecoveredP01ToP05Corpus();
 				const content = [
 					"[PODA Bounded Audits & P06 Reference]",
-					`  1) Historical S0 Gap: loaded=${histAudit.totalLoadedRecords} (T01..T02b only), stock_s0_in_loaded=${histAudit.stockS0CountInLoadedCorpus}. ${histAudit.summary}`,
-					"  2) Tool Surface: distinguish declared (config) vs exposed (--tools CLI arg) vs invoked (observed tool_execution_start; P05.1 Turn 3 added 3 tools with 0 observed calls to them).",
-					"  3) Billing Invariance: unchanged /v1/billing/credits values denote no observable delta under that plan/endpoint, NOT universal free service proof.",
-					`  4) P06 Baseline Reference (${P06_OPERATOR_BASELINE_REFERENCE.epistemicKind}): ${P06_OPERATOR_BASELINE_REFERENCE.orchestratorModel} (${P06_OPERATOR_BASELINE_REFERENCE.workflow}), ${P06_OPERATOR_BASELINE_REFERENCE.monthlyPlanNote}, ${P06_OPERATOR_BASELINE_REFERENCE.weeklyQuotaDurationNote}.`,
+					`  1) Historical S0 Gap (pre-recovery snapshot): loaded=${histAudit.totalLoadedRecords} (T01..T02b only), stock_s0_in_loaded=${histAudit.stockS0CountInLoadedCorpus}. ${histAudit.summary}`,
+					`  2) Recovered P01-P05 Corpus (P05.2-R): total=${recovered.inventory.recoveredUniqueCount} unique entries, causalClean=${recovered.countsByBucket.observed_clean + recovered.countsByBucket.corrected_observed}, compromisedExcluded=${recovered.countsByBucket.compromised_excluded_from_causal}, incompleteOrUnknown=${recovered.countsByBucket.incomplete_or_unknown}, asyncSettledLater=$${recovered.inventory.billingLedgerSummary.totalSettledCreditsLaterUsd ?? 0} (${recovered.inventory.billingLedgerSummary.ambiguousAttributionCount} ambiguous).`,
+					"  3) Tool Surface: distinguish declared (config) vs exposed (--tools CLI arg) vs invoked (observed tool_execution_start; P05.1 Turn 3 added 3 tools with 0 observed calls to them).",
+					"  4) Billing Invariance: unchanged /v1/billing/credits values denote no observable delta under that plan/endpoint, NOT universal free service proof.",
+					`  5) P06 Baseline Reference (${P06_OPERATOR_BASELINE_REFERENCE.epistemicKind}): ${P06_OPERATOR_BASELINE_REFERENCE.orchestratorModel} (${P06_OPERATOR_BASELINE_REFERENCE.workflow}), ${P06_OPERATOR_BASELINE_REFERENCE.monthlyPlanNote}, ${P06_OPERATOR_BASELINE_REFERENCE.weeklyQuotaDurationNote}.`,
 				].join("\n");
 				this.emitCockpitReply(pi, ctx, "poda-audit", content);
 			},

@@ -424,9 +424,9 @@ test("P05.2 Continuity economics, bounded audits, P06 reference, CLI print-comma
 
 		// 7. Bounded P01-P05 corpus recovery proposal & P05.3 cross-executor prep (offline only)
 		const proposal = buildP01ToP05CorpusRecoveryProposal();
-		assert.equal(proposal.implementedInLiveRuntime, false);
+		assert.equal(proposal.implementedInLiveRuntime, true);
 		assert.equal(proposal.parallelMemoryForbidden, true);
-		assert.ok(proposal.designInvariants.noTemporalLeakage.includes("recordedAt"));
+		assert.ok(proposal.designInvariants.noTemporalLeakage.includes("strict"));
 		assert.ok(proposal.expectedRecoverableSources.some((s) => s.milestone === "P04.3-A.4"));
 
 		const p053 = buildP053CrossExecutorPrepSpec();

@@ -20,6 +20,10 @@ import {
 	preparePiCockpitLaunchDescriptor,
 	type PiCockpitLaunchDescriptor,
 } from "./pi-cockpit-runtime.js";
+import {
+	buildRecoveredP01ToP05Corpus,
+	runP052CorpusComparisonReplay,
+} from "./supervised-learning.js";
 
 export const P052_COCKPIT_PILOT_FROZEN_BUDGET = Object.freeze({
 	maxWorkerProcesses: 2,
@@ -279,37 +283,41 @@ export function runP052InteractivePilotPrepOffline(rootDir: string): P052Interac
 }
 
 /**
- * Bounded design proposal (NOT yet wired into live predictor loading) for recovering
- * verified P01-P05 experimental experiences using existing `supervised-learning.ts`
- * and `prediction-circuit.ts` infrastructure without building a parallel memory store.
+ * PODA P05.2-R operational recovery entry point and architectural contract for recovering
+ * verified P01-P05 experimental experiences using existing `supervised-learning.ts`,
+ * `prediction-circuit.ts`, and `stores.ts` infrastructure without building a parallel memory store.
  */
 export function buildP01ToP05CorpusRecoveryProposal() {
 	return {
 		proposalId: "prop-p052-recover-p01-p05-experiences",
-		implementedInLiveRuntime: false as const,
+		implementedInLiveRuntime: true as const,
 		reuseTargets: [
-			"src/poda/supervised-learning.ts (buildSupervisedExperienceCorpus, normalizeCanonicalModelName, verifyTelemetryCorrectionIntegrity)",
-			"src/poda/prediction-circuit.ts (buildHistoricalEvidenceCorrectionsArchive, verifyHistoricalEvidenceCorrectionIntegrity)",
-			"src/poda/stores.ts (readJsonlAtomicWithIntegrity / checksum-verified JSONL readers)",
+			"src/poda/supervised-learning.ts (buildSupervisedExperienceCorpus, buildRecoveredP01ToP05Corpus, runP052CorpusComparisonReplay, strictlyPrecedesTimestamp)",
+			"src/poda/prediction-circuit.ts (ExternalVerificationReconciliationRecord, DeferredBillingReconciliationRecord, TelemetryCorrectionRecord, HistoricalEvidenceCorrectionRecord)",
+			"src/poda/stores.ts (readCheckedJsonlWithRecoveryAndEnvelopes / checksum-verified JSONL stores)",
 		],
 		parallelMemoryForbidden: true as const,
 		designInvariants: {
-			deduplicationKey: "primary=experienceId; secondaryConflictGuard=(runId, taskId, harness, model, commitRef)",
-			provenanceSegregation: "Require sourceKind === 'observed_experiment' and non-synthetic verifier pass; quarantine dry_run, simulated_adapter, and uncommitted local scraps cleanly.",
+			deduplicationKey: "primary=experienceId; secondaryConflictGuard=(experimentRunId|runId, taskId, harness, model, recordedAt)",
+			provenanceSegregation: "Preserve sourceKind verbatim, reconcile external verifiers via append-only ExternalVerificationReconciliationRecord without mutating historical verifiedPass, quarantine dry_run/synthetic_fixture/conflicting_verifiers cleanly.",
 			versionPinning: "Preserve cliVersion, provider, endpoint, policyVersion, resolverVersion, compressorVersion, and backpackFingerprint inside identity strata — never collapse across major CLI or endpoint revisions silently.",
-			appendOnlyCorrections: "Attach matching TelemetryCorrectionRecord & HistoricalEvidenceCorrectionRecord entries before normalization so cumulative delta fixes (e.g. P02.1.3 Codex) and compaction exclusions (e.g. P04.3-A.4 B3-RESOLVE) apply without rewriting raw records.",
-			modalitySeparation: "Maintain strict partition across stock_s0, poda_expose, poda_resolve, and cross_harness_delegated (never pool stock_s0 with poda_resolve).",
-			noTemporalLeakage: "Chronological replay and online shadow predictions MUST filter by candidate.recordedAt <= prediction.recordedAt with tie-breaking exclusion on same-conversation turns.",
+			appendOnlyCorrections: "Attach matching TelemetryCorrectionRecord, HistoricalEvidenceCorrectionRecord, ExternalVerificationReconciliationRecord, and DeferredBillingReconciliationRecord entries before normalization so cumulative delta fixes (e.g. P02.1.3 Codex), compaction exclusions (e.g. P04.3-A.4 B3-RESOLVE), and Stage 1/2 P05.2-LIVE verifications apply without rewriting raw records.",
+			modalitySeparation: "Maintain strict partition across stock_s0, poda_expose, poda_resolve, traditional_idu_pi, manual_pertinent_s0, direct_tool_r0, and cross_harness_delegated (never pool stock_s0 with poda_resolve).",
+			noTemporalLeakage: "Chronological replay and online shadow predictions MUST enforce strict component-level temporal precedence (candidate.recordedAt < prediction.recordedAt, verdict.availableAt < prediction.recordedAt, correction.recordedAt < prediction.recordedAt), resolving timestamp ties ONLY via verifiable monotonic sequence numbers and conservatively excluding ties otherwise.",
 		},
 		expectedRecoverableSources: [
-			{ milestone: "P01.3", expectedRunId: "p01-3-canary-real", harness: "opencode", model: "opencode/deepseek-v4.1-flash-free", modality: "stock_s0" },
-			{ milestone: "P02.1.3", expectedRunId: "p0213-codex-live", harness: "codex", model: "gpt-6.3-astra", modality: "stock_s0", note: "Applies append-only cumulative delta correction" },
-			{ milestone: "P03.1-Live", expectedRunId: "p031-live", harness: "opencode", model: "opencode/deepseek-v4.1-flash-free", modality: "poda_expose" },
-			{ milestone: "P03.2", expectedRunId: "p032-recap", harness: "opencode", model: "opencode/deepseek-v4.1-flash-free", modality: "stock_s0_and_poda_expose" },
+			{ milestone: "P01.1-P01.3", expectedRunId: "p01.3-6a3ef21-20261213-120400", harness: "opencode", model: "opencode/deepseek-v4.1-flash-free", modality: "stock_s0" },
+			{ milestone: "P02.1-P02.1.3", expectedRunId: "p02.1.3-b685f78-20261213-142848", harness: "codex", model: "gpt-6.3-astra", modality: "stock_s0", note: "Applies append-only cumulative delta & P02.1 sandbox attribution corrections" },
+			{ milestone: "P03.1-Live", expectedRunId: "p03.1-live-1492413-20261213-152800", harness: "opencode", model: "opencode/deepseek-v4.1-flash-free", modality: "poda_expose" },
+			{ milestone: "P03.2-F1/F2/F4", expectedRunId: "p03.2-2604b72-20261213-205000", harness: "opencode", model: "opencode/deepseek-v4.1-flash-free", modality: "stock_s0_and_poda_expose" },
+			{ milestone: "P03.3-Pilot9", expectedRunId: "p03.3-f2v2-ac88afb-20261213-223500", harness: "opencode", model: "opencode/deepseek-v4.1-flash-free", modality: "stock_s0_expose_resolve" },
 			{ milestone: "P04.3-A.4", expectedRunId: "P043A4-LIVE-01", harness: "pi", model: "commandcode/deepseek/deepseek-v4.1-flash", modality: "stock_s0_and_poda_resolve" },
 			{ milestone: "P04.3-A.5", expectedRunId: "P043A5-LIVE-01", harness: "pi", model: "commandcode/deepseek/deepseek-v4.1-flash", modality: "poda_resolve" },
-			{ milestone: "P05.1", expectedRunId: "p051-live-02", harness: "pi", model: "commandcode/deepseek/deepseek-v4.1-flash", modality: "stock_s0_continuity" },
+			{ milestone: "P05.1", expectedRunId: "p051-live-02", harness: "pi", model: "commandcode/deepseek/deepseek-v4.1-flash", modality: "stock_s0" },
+			{ milestone: "P05.2-LIVE", expectedRunId: "p052-live-01", harness: "pi", model: "deepseek/deepseek-v4.1-flash", modality: "stock_s0", note: "Reconciles Stage 1 & Stage 2 external verifications and async billing ledger" },
 		],
+		executeRecovery: buildRecoveredP01ToP05Corpus,
+		runComparisonReplay: runP052CorpusComparisonReplay,
 	};
 }
 

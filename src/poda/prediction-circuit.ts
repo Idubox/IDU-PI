@@ -443,7 +443,8 @@ export type HistoricalCorrectionCategory =
 	| "model_format_error"
 	| "harness_bypass_success"
 	| "predictor_honest_abstention"
-	| "telemetry_contract_misattribution";
+	| "telemetry_contract_misattribution"
+	| "sandbox_permission_block";
 
 export interface HistoricalEvidenceFinding {
 	readonly category: HistoricalCorrectionCategory;
@@ -530,6 +531,137 @@ export function readHistoricalEvidenceCorrections(filePath: string): {
 		records: valid,
 		corruptedLines: res.recoveredSkippedLines + (res.records.length - valid.length),
 	};
+}
+
+/**
+ * Canonical append-only telemetry delta correction for PODA P02.1.3 Codex live canary
+ * (`p02.1.3-b685f78-20261213-142848`): Turn 3 emitted session-cumulative `turn.completed`
+ * totals (`91,506` gross / `13,170` new) instead of Turn 3 incremental delta (`37,058` gross / `1,218` new).
+ * Preserves raw `ExperienceRecord` lines untouched.
+ */
+export function buildP0213CodexTelemetryCorrectionRecord(
+	nowFn?: () => string,
+): TelemetryCorrectionRecord {
+	return createTelemetryCorrectionRecord({
+		targetRunId: "p02.1.3-b685f78-20261213-142848",
+		targetExperienceIds: [
+			"exp-3c0f4b88-6e9a-4a89-bb96-8024e8599e66",
+			"exp-cc796246-6db9-4b45-a54b-ba99a9c8413b",
+		],
+		harness: "codex",
+		nativeSessionId: "019b18eb-87f0-7331-8b79-11e85e0a817e",
+		correctionReason:
+			"Codex CLI exec resume reports session-cumulative turn.completed totals on resumed Turn 3; subtract Turn 2 cumulative (54,448 gross / 11,952 new) so cumulative across Turn 2 + Turn 3 equals 91,506 gross / 13,170 new rather than 145,954.",
+		provenance: "poda-p02-1-3-codex-evidence/SUMMARY.json#turn_completed_delta_audit",
+		originalReported: {
+			cumulativeGrossTokens: 145_954,
+			cumulativeNewTokens: 25_122,
+			internalInferences: 8,
+		},
+		correctedValues: {
+			turnBreakdowns: [
+				{
+					stepLabel: "Turn 2",
+					incrementalGrossTokens: 54_448,
+					incrementalNewTokens: 11_952,
+					incrementalModelCalls: 5,
+				},
+				{
+					stepLabel: "Turn 3",
+					incrementalGrossTokens: 37_058,
+					incrementalNewTokens: 1_218,
+					incrementalModelCalls: 3,
+				},
+			],
+			cumulativeGrossTokens: 91_506,
+			cumulativeNewTokens: 13_170,
+			internalInferences: 8,
+		},
+		nowFn,
+	});
+}
+
+/**
+ * Canonical append-only telemetry correction for PODA P03.1-Live OpenCode Zen run
+ * (`p03.1-live-1492413-20261213-152800`), proven in P03.1.1 from session export
+ * `ses_d8f55ea74ffejRjhGjwU7eqpGY`: OpenCode Zen emits disjoint additive reasoning tokens
+ * (+299 on Task 1 and +1,246 on Task 2; cumulative 144,835 gross / 27,075 new).
+ */
+export function buildP031LiveReasoningCorrectionRecord(
+	nowFn?: () => string,
+): TelemetryCorrectionRecord {
+	return createTelemetryCorrectionRecord({
+		targetRunId: "p03.1-live-1492413-20261213-152800",
+		targetExperienceIds: [
+			"exp-bfeaddd4-f040-4104-8618-0a6bfe686412",
+			"exp-a71360f8-292b-48a3-88b8-c0bffa5159d9",
+		],
+		harness: "opencode",
+		nativeSessionId: "ses_d8f55ea74ffejRjhGjwU7eqpGY",
+		correctionReason:
+			"Session export MSG[10] proved output=287 < reasoning=1077 with omitted total, establishing OpenCode Zen additive disjoint reasoning (+1,545 across Task 1 & Task 2).",
+		provenance: "poda-p03-1-live-evidence/ses_d8f55ea74ffejRjhGjwU7eqpGY_msg10_audit",
+		originalReported: {
+			cumulativeGrossTokens: 143_290,
+			cumulativeNewTokens: 25_530,
+			internalInferences: 0,
+		},
+		correctedValues: {
+			turnBreakdowns: [
+				{
+					stepLabel: "Task 1",
+					incrementalGrossTokens: 50_799,
+					incrementalNewTokens: 13_039,
+					incrementalModelCalls: 0,
+				},
+				{
+					stepLabel: "Task 2",
+					incrementalGrossTokens: 94_036,
+					incrementalNewTokens: 14_036,
+					incrementalModelCalls: 0,
+				},
+			],
+			cumulativeGrossTokens: 144_835,
+			cumulativeNewTokens: 27_075,
+			internalInferences: 0,
+		},
+		nowFn,
+	});
+}
+
+/**
+ * Append-only historical attribution correction for PODA P02.1 Codex canary
+ * (`p02.1-dd38582-20261213-132624`): preserves `verifiedPass: false` untouched while
+ * attributing the failure to workspace/sandbox permissions and residual config rather
+ * than gpt-6.3-astra coding defect.
+ */
+export function buildP021CodexSandboxFailureCorrectionRecord(
+	nowFn?: () => string,
+): HistoricalEvidenceCorrectionRecord {
+	return createHistoricalEvidenceCorrectionRecord({
+		targetRunId: "p02.1-dd38582-20261213-132624",
+		targetCommitRef: "dd3858256502f4a19d5c1cf65a2a9062695fa1f5",
+		targetExperienceIds: ["exp-1c7aaaa3-0c28-4bcf-a10e-28b7246542ad"],
+		preservedOriginalVerdict: {
+			outcomeCategory: "sandbox_permission_failure",
+			verifiedPass: false,
+			historicalRecordsUntouched: true,
+		},
+		causalInterpretationCompromised: true,
+		findings: [
+			{
+				category: "sandbox_permission_block",
+				affectedUnits: ["p02-codex-canary-turn-2"],
+				summary:
+					"Codex 0.177.3 workspace-write + never under stock_with_residuals Windows ACL / CODEX_HOME fallback blocked write execution; failure MUST NOT be attributed to GPT-6.3-Astra coding ability.",
+				evidenceRefs: [
+					"poda-p02-1-codex-evidence/SUMMARY.json",
+					"poda-p02-1-codex-evidence/artifacts/final-verifier.json",
+				],
+			},
+		],
+		nowFn,
+	});
 }
 
 /**
@@ -778,4 +910,398 @@ export function buildP043A4CompactionCorrectionRecord(
 		],
 		nowFn,
 	});
+}
+
+// ---------------------------------------------------------------------------
+// Append-Only External Verifier Reconciliation Records (P05.2-R)
+// ---------------------------------------------------------------------------
+
+export type EffectiveReconciledOutcomeStatus =
+	| "reconciled_external_pass"
+	| "reconciled_external_fail"
+	| "preserved_internal_pass"
+	| "preserved_internal_fail"
+	| "unknown"
+	| "conflicting_verifiers"
+	| "not_applicable_abstain";
+
+export interface ExternalVerificationReconciliationRecord {
+	readonly schemaVersion: 1;
+	readonly reconciliationId: string;
+	readonly recordedAt: string;
+	/** Timestamp when the external verifier verdict actually became available for causal temporal gating. */
+	readonly availableAt: string;
+	readonly linkedExperienceId: string;
+	readonly experimentRunId: string;
+	readonly unitId: string;
+	readonly commitRef: string | null;
+	readonly corpusId: string;
+	readonly verifierId: string;
+	readonly verifierSha256Before: string | null;
+	readonly verifierSha256After: string | null;
+	readonly verifierTampered: boolean;
+	readonly provenance: string;
+	readonly internalOutcome: {
+		readonly verifiedPass: boolean | null;
+		readonly visiblePass: boolean | null;
+		readonly hiddenPass: boolean | null;
+		readonly processTermination: string | null;
+		readonly functionalQualityStatus: string | null;
+	};
+	readonly externalVerdict: {
+		readonly passed: boolean | null;
+		readonly visiblePass: boolean | null;
+		readonly hiddenPass: boolean | null;
+		readonly requireRegressionTest: boolean | null;
+		readonly regressionTestAdded: boolean | null;
+		readonly defectSummary: string | null;
+	};
+	readonly effectiveOutcomeStatus: EffectiveReconciledOutcomeStatus;
+	readonly effectiveVerifiedPass: boolean | null;
+	readonly historicalVerifiedPassMutated: false;
+	readonly doesNotEquateCompletedToPass: true;
+	readonly conflictDetails: string | null;
+	readonly recordHashSha256: string;
+}
+
+export interface CreateExternalVerificationReconciliationInput {
+	reconciliationId?: string;
+	recordedAt?: string;
+	availableAt: string;
+	linkedExperienceId: string;
+	experimentRunId: string;
+	unitId: string;
+	commitRef: string | null;
+	corpusId: string;
+	verifierId: string;
+	verifierSha256Before: string | null;
+	verifierSha256After: string | null;
+	verifierTampered: boolean;
+	provenance: string;
+	internalOutcome: ExternalVerificationReconciliationRecord["internalOutcome"];
+	externalVerdict: ExternalVerificationReconciliationRecord["externalVerdict"];
+}
+
+function resolveReconciledEffectiveVerdict(input: CreateExternalVerificationReconciliationInput): {
+	effectiveOutcomeStatus: EffectiveReconciledOutcomeStatus;
+	effectiveVerifiedPass: boolean | null;
+	conflictDetails: string | null;
+} {
+	const internalPass = input.internalOutcome.verifiedPass;
+	const externalPass = input.externalVerdict.passed;
+	if (input.verifierTampered) {
+		return {
+			effectiveOutcomeStatus: "conflicting_verifiers",
+			effectiveVerifiedPass: internalPass === false ? false : null,
+			conflictDetails: "External verifier SHA-256 mismatch (verifierTampered=true); pass claim rejected.",
+		};
+	}
+	if (internalPass === false) {
+		if (externalPass === true) {
+			return {
+				effectiveOutcomeStatus: "conflicting_verifiers",
+				effectiveVerifiedPass: false,
+				conflictDetails:
+					"Historical internal verifiedPass=false conflicts with external passed=true; fail preserved without flipping.",
+			};
+		}
+		return {
+			effectiveOutcomeStatus: "preserved_internal_fail",
+			effectiveVerifiedPass: false,
+			conflictDetails: null,
+		};
+	}
+	if (internalPass === true) {
+		if (externalPass === false) {
+			return {
+				effectiveOutcomeStatus: "conflicting_verifiers",
+				effectiveVerifiedPass: false,
+				conflictDetails:
+					"Internal verifiedPass=true conflicts with external passed=false; conservatively quarantined as conflicting.",
+			};
+		}
+		return {
+			effectiveOutcomeStatus: "preserved_internal_pass",
+			effectiveVerifiedPass: true,
+			conflictDetails: null,
+		};
+	}
+	// internalPass === null: NEVER equate processTermination === "completed" to pass without external evidence.
+	if (input.internalOutcome.processTermination === "abstained" && externalPass === null) {
+		return {
+			effectiveOutcomeStatus: "not_applicable_abstain",
+			effectiveVerifiedPass: null,
+			conflictDetails: null,
+		};
+	}
+	if (externalPass === true) {
+		return {
+			effectiveOutcomeStatus: "reconciled_external_pass",
+			effectiveVerifiedPass: true,
+			conflictDetails: null,
+		};
+	}
+	if (externalPass === false) {
+		return {
+			effectiveOutcomeStatus: "reconciled_external_fail",
+			effectiveVerifiedPass: false,
+			conflictDetails: null,
+		};
+	}
+	return {
+		effectiveOutcomeStatus: "unknown",
+		effectiveVerifiedPass: null,
+		conflictDetails: null,
+	};
+}
+
+/**
+ * Creates an immutable, SHA-256 checksummed append-only reconciliation record linking an
+ * external independent verifier verdict back to an immutable historical `ExperienceRecord`
+ * without ever mutating raw `verifiedPass`.
+ */
+export function createExternalVerificationReconciliationRecord(
+	input: CreateExternalVerificationReconciliationInput,
+): ExternalVerificationReconciliationRecord {
+	const resolved = resolveReconciledEffectiveVerdict(input);
+	const unsignedBody = {
+		schemaVersion: 1 as const,
+		reconciliationId: input.reconciliationId ?? `vrec-${randomUUID()}`,
+		recordedAt: input.recordedAt ?? input.availableAt,
+		availableAt: input.availableAt,
+		linkedExperienceId: input.linkedExperienceId,
+		experimentRunId: input.experimentRunId,
+		unitId: input.unitId,
+		commitRef: input.commitRef,
+		corpusId: input.corpusId,
+		verifierId: input.verifierId,
+		verifierSha256Before: input.verifierSha256Before,
+		verifierSha256After: input.verifierSha256After,
+		verifierTampered: Boolean(input.verifierTampered),
+		provenance: input.provenance,
+		internalOutcome: { ...input.internalOutcome },
+		externalVerdict: { ...input.externalVerdict },
+		effectiveOutcomeStatus: resolved.effectiveOutcomeStatus,
+		effectiveVerifiedPass: resolved.effectiveVerifiedPass,
+		historicalVerifiedPassMutated: false as const,
+		doesNotEquateCompletedToPass: true as const,
+		conflictDetails: resolved.conflictDetails,
+	};
+	const recordHashSha256 = createHash("sha256").update(JSON.stringify(unsignedBody)).digest("hex");
+	return Object.freeze({ ...unsignedBody, recordHashSha256 });
+}
+
+export function verifyExternalVerificationReconciliationIntegrity(
+	record: ExternalVerificationReconciliationRecord,
+): boolean {
+	if (
+		record.schemaVersion !== 1 ||
+		record.historicalVerifiedPassMutated !== false ||
+		record.doesNotEquateCompletedToPass !== true
+	) {
+		return false;
+	}
+	// Never permit a reconciliation record to flip internal verifiedPass=false to effectiveVerifiedPass=true.
+	if (record.internalOutcome.verifiedPass === false && record.effectiveVerifiedPass === true) {
+		return false;
+	}
+	const { recordHashSha256, ...unsignedBody } = record;
+	const recomputed = createHash("sha256").update(JSON.stringify(unsignedBody)).digest("hex");
+	return recomputed === recordHashSha256;
+}
+
+export function appendExternalVerificationReconciliation(
+	filePath: string,
+	record: ExternalVerificationReconciliationRecord,
+): void {
+	if (!verifyExternalVerificationReconciliationIntegrity(record)) {
+		throw new Error("Refusing to append invalid ExternalVerificationReconciliationRecord.");
+	}
+	appendCheckedJsonl(filePath, record);
+}
+
+export function readExternalVerificationReconciliations(filePath: string): {
+	records: ExternalVerificationReconciliationRecord[];
+	corruptedLines: number;
+} {
+	const res = readCheckedJsonlWithRecovery<ExternalVerificationReconciliationRecord>(filePath);
+	const valid = res.records.filter((r) => verifyExternalVerificationReconciliationIntegrity(r));
+	return {
+		records: valid,
+		corruptedLines: res.recoveredSkippedLines + (res.records.length - valid.length),
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Append-Only Deferred Asynchronous Billing Reconciliation (P05.2-R)
+// ---------------------------------------------------------------------------
+
+export interface BillingSnapshotPoint {
+	readonly capturedAt: string;
+	readonly monthlyCredits: number | null;
+	readonly purchasedCredits: number | null;
+	readonly remaining5hPct: number | null;
+	readonly remainingWeeklyPct: number | null;
+}
+
+export interface DeferredBillingReconciliationRecord {
+	readonly schemaVersion: 1;
+	readonly billingReconciliationId: string;
+	readonly recordedAt: string;
+	readonly provider: string;
+	readonly account: string;
+	readonly endpoint: string;
+	readonly windowLabel: string;
+	readonly beforeSnapshot: BillingSnapshotPoint;
+	readonly afterSnapshot: BillingSnapshotPoint;
+	readonly immediatelyObservedConsumptionUsd: number | null;
+	readonly pendingReconciliationUsd: number | null;
+	readonly settledCreditsLaterUsd: number | null;
+	readonly additionalMonetarySpendUsd: number | null;
+	readonly quota5hDeltaPp: number | null;
+	readonly quotaWeeklyDeltaPp: number | null;
+	readonly attributionStatus: "ambiguous_concurrent_or_async" | "attributed_verified_single_run" | "observed_zero_delta";
+	readonly candidateExperienceIds: readonly string[];
+	readonly causalEvidenceNote: string;
+	readonly doesNotAutoRetryOrMutateBudgets: true;
+	readonly recordHashSha256: string;
+}
+
+export function createDeferredBillingReconciliationRecord(
+	input: Omit<
+		DeferredBillingReconciliationRecord,
+		"schemaVersion" | "billingReconciliationId" | "recordedAt" | "doesNotAutoRetryOrMutateBudgets" | "recordHashSha256"
+	> & { billingReconciliationId?: string; recordedAt?: string },
+): DeferredBillingReconciliationRecord {
+	const unsignedBody = {
+		schemaVersion: 1 as const,
+		billingReconciliationId: input.billingReconciliationId ?? `brec-${randomUUID()}`,
+		recordedAt: input.recordedAt ?? input.afterSnapshot.capturedAt,
+		provider: input.provider,
+		account: input.account,
+		endpoint: input.endpoint,
+		windowLabel: input.windowLabel,
+		beforeSnapshot: { ...input.beforeSnapshot },
+		afterSnapshot: { ...input.afterSnapshot },
+		immediatelyObservedConsumptionUsd: input.immediatelyObservedConsumptionUsd,
+		pendingReconciliationUsd: input.pendingReconciliationUsd,
+		settledCreditsLaterUsd: input.settledCreditsLaterUsd,
+		additionalMonetarySpendUsd: input.additionalMonetarySpendUsd,
+		quota5hDeltaPp: input.quota5hDeltaPp,
+		quotaWeeklyDeltaPp: input.quotaWeeklyDeltaPp,
+		attributionStatus: input.attributionStatus,
+		candidateExperienceIds: [...input.candidateExperienceIds],
+		causalEvidenceNote: input.causalEvidenceNote,
+		doesNotAutoRetryOrMutateBudgets: true as const,
+	};
+	const recordHashSha256 = createHash("sha256").update(JSON.stringify(unsignedBody)).digest("hex");
+	return Object.freeze({ ...unsignedBody, recordHashSha256 });
+}
+
+export function verifyDeferredBillingReconciliationIntegrity(
+	record: DeferredBillingReconciliationRecord,
+): boolean {
+	if (record.schemaVersion !== 1 || record.doesNotAutoRetryOrMutateBudgets !== true) {
+		return false;
+	}
+	const { recordHashSha256, ...unsignedBody } = record;
+	const recomputed = createHash("sha256").update(JSON.stringify(unsignedBody)).digest("hex");
+	return recomputed === recordHashSha256;
+}
+
+export function appendDeferredBillingReconciliation(
+	filePath: string,
+	record: DeferredBillingReconciliationRecord,
+): void {
+	if (!verifyDeferredBillingReconciliationIntegrity(record)) {
+		throw new Error("Refusing to append invalid DeferredBillingReconciliationRecord.");
+	}
+	appendCheckedJsonl(filePath, record);
+}
+
+export function readDeferredBillingReconciliations(filePath: string): {
+	records: DeferredBillingReconciliationRecord[];
+	corruptedLines: number;
+} {
+	const res = readCheckedJsonlWithRecovery<DeferredBillingReconciliationRecord>(filePath);
+	const valid = res.records.filter((r) => verifyDeferredBillingReconciliationIntegrity(r));
+	return {
+		records: valid,
+		corruptedLines: res.recoveredSkippedLines + (res.records.length - valid.length),
+	};
+}
+
+/**
+ * Canonical append-only billing reconciliation for the asynchronous credit settlement observed
+ * between PODA P05.1 close (2026-12-14T11:46:52Z) and P05.2-LIVE preflight (2026-12-14T12:22:44Z):
+ * - monthlyCredits settled asynchronously: 36.3431851239 -> 36.3410924823 (-0.0020926416 USD eq)
+ * - remaining5hPct: 99.86% -> 99.85% (-0.01 pp); remainingWeeklyPct: 96.87% -> 96.86% (-0.01 pp)
+ * - purchasedCredits remained 0 -> additionalMonetarySpendUsd: 0
+ * - Attributed as `ambiguous_concurrent_or_async` (never pinned onto one single turn without per-request ledger IDs,
+ *   never retries tasks, and never alters P05.1 historical budgets).
+ */
+export function buildP051ToP052AsyncBillingReconciliationRecord(): DeferredBillingReconciliationRecord {
+	return createDeferredBillingReconciliationRecord({
+		billingReconciliationId: "brec-p051-to-p052-async-settlement-01",
+		recordedAt: "2026-12-14T12:22:44.228Z",
+		provider: "commandcode",
+		account: "individual-goat",
+		endpoint: "https://api.commandcode.ai/v1/billing/credits",
+		windowLabel: "P05.1 close -> P05.2-LIVE preflight (~35m49s inter-run settlement)",
+		beforeSnapshot: {
+			capturedAt: "2026-12-14T11:46:52.810Z",
+			monthlyCredits: 36.3431851239,
+			purchasedCredits: 0,
+			remaining5hPct: 99.86,
+			remainingWeeklyPct: 96.87,
+		},
+		afterSnapshot: {
+			capturedAt: "2026-12-14T12:22:44.228Z",
+			monthlyCredits: 36.3410924823,
+			purchasedCredits: 0,
+			remaining5hPct: 99.85,
+			remainingWeeklyPct: 96.86,
+		},
+		immediatelyObservedConsumptionUsd: 0,
+		pendingReconciliationUsd: 0,
+		settledCreditsLaterUsd: 0.0020926416,
+		additionalMonetarySpendUsd: 0,
+		quota5hDeltaPp: 0.01,
+		quotaWeeklyDeltaPp: 0.01,
+		attributionStatus: "ambiguous_concurrent_or_async",
+		candidateExperienceIds: [
+			"exp-af796e50-655c-4934-aeb1-2133591312d0",
+			"exp-ef7787c8-c5a3-4952-a4a2-ef83d7cc122f",
+			"exp-a51e95d5-3c3e-440f-be5c-40242340e088",
+		],
+		causalEvidenceNote:
+			"Delayed subscription credit settlement ($0.0020926416 monthlyCredits eq, purchasedCredits=0) observed between P05.1 end and P05.2 preflight; kept separate from single-turn attribution and historical P05.1 budget ledgers.",
+	});
+}
+
+export function buildDeferredBillingLedgerSummary(
+	records: readonly DeferredBillingReconciliationRecord[],
+): {
+	totalRecords: number;
+	totalImmediatelyObservedUsd: number | null;
+	totalPendingReconciliationUsd: number | null;
+	totalSettledCreditsLaterUsd: number | null;
+	totalAdditionalMonetarySpendUsd: number | null;
+	ambiguousAttributionCount: number;
+	doesNotAutoRetryOrMutateBudgets: true;
+} {
+	const sumNullable = (vals: Array<number | null>): number | null => {
+		const present = vals.filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+		if (present.length === 0) return null;
+		return Math.round(present.reduce((a, b) => a + b, 0) * 1e10) / 1e10;
+	};
+	return {
+		totalRecords: records.length,
+		totalImmediatelyObservedUsd: sumNullable(records.map((r) => r.immediatelyObservedConsumptionUsd)),
+		totalPendingReconciliationUsd: sumNullable(records.map((r) => r.pendingReconciliationUsd)),
+		totalSettledCreditsLaterUsd: sumNullable(records.map((r) => r.settledCreditsLaterUsd)),
+		totalAdditionalMonetarySpendUsd: sumNullable(records.map((r) => r.additionalMonetarySpendUsd)),
+		ambiguousAttributionCount: records.filter((r) => r.attributionStatus === "ambiguous_concurrent_or_async").length,
+		doesNotAutoRetryOrMutateBudgets: true,
+	};
 }

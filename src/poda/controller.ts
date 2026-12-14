@@ -1061,16 +1061,22 @@ export class PodaController {
 				? "abstain"
 				: recommendation.recommendedMechanism;
 
-			const realExpStorePath = join(
-				this.config.stateRootDir,
-				"experimental",
-				"p01-canary-real.jsonl",
-			);
+			const shadowRecordedAt = this.nowFn();
+			const useHistoricalBase = slCfg.includeHistoricalT01ToT02b ?? true;
+			const useRecoveredP01ToP05 =
+				slCfg.includeRecoveredP01ToP05 ?? (slCfg.includeHistoricalT01ToT02b !== false);
 			const shadowCorpus =
 				slCfg.corpus ??
 				buildSupervisedExperienceCorpus({
-					includeHistoricalT01ToT02b: slCfg.includeHistoricalT01ToT02b ?? true,
-					experiences: readExperienceRecords(realExpStorePath),
+					includeHistoricalT01ToT02b: useHistoricalBase,
+					includeRecoveredP01ToP05: useRecoveredP01ToP05,
+					stateRootDir: this.config.stateRootDir,
+					cutoffTimestamp: shadowRecordedAt,
+					privacyContextFilter: {
+						targetProjectId: this.config.projectId,
+						targetDataClass: effectiveDataClass,
+						allowCrossProjectD0Benchmarks: slCfg.allowCrossProjectD0Benchmarks ?? true,
+					},
 				});
 			const effectiveModality =
 				input.modalityHint ??
@@ -1091,7 +1097,7 @@ export class PodaController {
 				conversationId: this.config.conversationId,
 				turnNumber,
 				taskId,
-				recordedAt: this.nowFn(),
+				recordedAt: shadowRecordedAt,
 				taskClass: input.taskClass,
 				dataClass: effectiveDataClass,
 				requestedDataClass: input.requestedDataClass ?? null,
