@@ -2275,7 +2275,9 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			}
 
 			let lineBuffer = "";
+			let inspectedStdout = "";
 			const inspectJsonLine = (line: string) => {
+				inspectedStdout += `${line}\n`;
 				const trimmed = line.trim();
 				if (!trimmed.startsWith("{")) return;
 				try {
@@ -2358,7 +2360,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 
 					if (type === this.driver.streamEventType) {
 						streamStepEvents += 1;
-						const liveUsage = extractUsage(fullStdout, this.harness);
+						const liveUsage = extractUsage(inspectedStdout, this.harness);
 						// Capture first-step prior-prefix cache reuse indicator on per-step harnesses (OpenCode ONLY;
 						// null on Codex aggregated turn.completed; NOT exclusive proof of inter-turn cache!).
 						if (streamStepEvents === 1 && this.driver.supportsPerStepFirstStepCache) {

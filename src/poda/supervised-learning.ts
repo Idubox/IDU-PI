@@ -2482,6 +2482,33 @@ export function verifyShadowRecommendationIntegrity(
 	return sha256Hex(canonicalizeJson(body)) === record.recordHashSha256;
 }
 
+export function isDeepFrozen(value: unknown): boolean {
+	if (value === null || typeof value !== "object") return true;
+	if (!Object.isFrozen(value)) return false;
+	for (const v of Object.values(value as Record<string, unknown>)) {
+		if (!isDeepFrozen(v)) return false;
+	}
+	return true;
+}
+
+/**
+ * Enforces P04.3-A mandatory pre-execution guard: deep immutability (`Object.freeze`
+ * across all nested nodes) AND canonical SHA-256 verification before persisting.
+ */
+export function assertShadowPredictionFrozenAndValid(
+	record: ShadowLearningRecommendationRecord,
+): void {
+	if (!record.frozenBeforeExecution) {
+		throw new Error("SHADOW_PREDICTION_INTEGRITY_FAILED: frozenBeforeExecution must be true.");
+	}
+	if (!isDeepFrozen(record)) {
+		throw new Error("SHADOW_PREDICTION_INTEGRITY_FAILED: ShadowLearningRecommendationRecord is not deeply frozen.");
+	}
+	if (!verifyShadowRecommendationIntegrity(record)) {
+		throw new Error("SHADOW_PREDICTION_INTEGRITY_FAILED: recordHashSha256 verification failed.");
+	}
+}
+
 /**
  * Emits an independent append-only `ShadowDeviationRecord` linking post-execution outcomes
  * to the previously frozen `ShadowLearningRecommendationRecord` WITHOUT recalculating or

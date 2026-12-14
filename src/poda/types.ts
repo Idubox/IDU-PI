@@ -630,6 +630,8 @@ export interface PodaControllerConfig {
 		readonly commandCodeResiduals?: CommandCodeResidualInspection;
 		readonly requireZdrForPrivate?: boolean;
 		readonly minSamplesForEstimates?: number;
+		/** Optional test/guard hook executed BEFORE persisting frozen pre-execution shadow record. */
+		readonly beforeShadowPersist?: (record: ShadowLearningRecommendationRecord) => void;
 	} | null;
 	nowFn?: () => string;
 }

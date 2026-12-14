@@ -65,6 +65,7 @@ import {
 	scrubTextForPersistence,
 } from "./stores.js";
 import {
+	assertShadowPredictionFrozenAndValid,
 	buildShadowLearningRecommendation,
 	buildSupervisedExperienceCorpus,
 	createShadowDeviationRecord,
@@ -843,7 +844,25 @@ export class PodaController {
 				verifiedCommandCodeResidualsClean: slCfg.verifiedCommandCodeResidualsClean,
 				minSamplesForEstimates: slCfg.minSamplesForEstimates,
 			});
-			appendShadowRecommendationRecord(this.config.stateRootDir, preExecutionShadow);
+			assertShadowPredictionFrozenAndValid(preExecutionShadow);
+			try {
+				slCfg.beforeShadowPersist?.(preExecutionShadow);
+				appendShadowRecommendationRecord(this.config.stateRootDir, preExecutionShadow);
+				const readBack = readShadowRecommendationRecords(this.config.stateRootDir);
+				const persisted = readBack.records.find(
+					(r) =>
+						r.shadowId === preExecutionShadow!.shadowId &&
+						r.recordHashSha256 === preExecutionShadow!.recordHashSha256,
+				);
+				if (!persisted || readBack.integrityErrors.length > 0) {
+					throw new Error("Persisted shadow record missing or checksum read-back failed.");
+				}
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				throw new Error(
+					`SHADOW_PREDICTION_PERSISTENCE_FAILED: blocking execution because pre-execution prediction failed fail-closed persistence (${msg}).`,
+				);
+			}
 		}
 
 		// -----------------------------------------------------------------------
