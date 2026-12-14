@@ -98,7 +98,7 @@ import type {
 
 export const EXPLICIT_LIVE_AUTH_TOKEN = "EXPLICIT_LIVE_AUTHORIZED" as const;
 
-export type SupportedRealStockHarness = "opencode" | "codex" | "pi";
+export type SupportedRealStockHarness = "opencode" | "codex" | "pi" | "claude";
 
 export interface UnknownQuotaCanaryException {
 	enabled: boolean;
@@ -156,7 +156,7 @@ export interface SessionCumulativeTelemetrySnapshot {
 	cumulativeGrossTokens: number | null;
 	cumulativeNewTokens: number | null;
 	cumulativeModelCalls: number | null;
-	provenance: "codex_turn_completed_and_rollout" | "codex_turn_completed" | "opencode_step_finish" | "pi_turn_end";
+	provenance: "codex_turn_completed_and_rollout" | "codex_turn_completed" | "opencode_step_finish" | "pi_turn_end" | "claude_result";
 	capturedAt: string;
 }
 
@@ -259,6 +259,8 @@ export interface RealStockExecutorConfig {
 	quotaKnown: boolean;
 	/** Optional injectable quota reader (defaults to `codexQuotaSource.read()` on Codex; injectable for offline tests). */
 	quotaReader?: () => Promise<QuotaSnapshot>;
+	/** Optional deterministic native Claude session ID factory for offline transport tests only; live default is randomUUID(). */
+	claudeSessionIdFactory?: () => string;
 	/** Optional clock override for deterministic freshness testing. */
 	nowMsFn?: () => number;
 	/** Optional external AbortSignal for manual/controller cancellation. */
@@ -315,7 +317,7 @@ export interface RealStockExecutorConfig {
 export interface RealHarnessDriverSpec {
 	readonly harness: SupportedRealStockHarness;
 	readonly defaultMinIsolation: "certified" | "stock_with_residuals";
-	readonly streamEventType: "step_finish" | "turn.completed" | "turn_end";
+	readonly streamEventType: "step_finish" | "turn.completed" | "turn_end" | "result";
 	readonly streamEventKind: StreamEventKind;
 	readonly inferenceCountSemantics: InferenceCountSemantics;
 	readonly supportsPerStepFirstStepCache: boolean;
@@ -349,6 +351,38 @@ function collectCodexHostResiduals(homeDir: string | undefined): string[] {
 		out.push("~/.codex/rules present (--ignore-rules intentionally NOT forced so mandatory project execpolicy .rules are never stripped)");
 	}
 	return out;
+}
+
+function collectClaudeHostResiduals(homeDir: string | undefined): string[] {
+	const out: string[] = [];
+	const base = homeDir ? join(homeDir, ".claude") : null;
+	if (base && existsSync(join(base, "CLAUDE.md"))) {
+		out.push("~/.claude/CLAUDE.md present and may load even with strict MCP config");
+	}
+	if (base && existsSync(join(base, "settings.json"))) {
+		out.push("~/.claude/settings.json present; managed settings/hooks may still apply");
+	}
+	out.push("Claude OAuth/keychain auth preserved; no OS-level sandbox active; native CLI may access same-user files.");
+	return out;
+}
+
+/** Distinct Claude assistant message IDs observed in stream-json; each is one API response, not a result event count. */
+export function countClaudeAssistantMessageIds(stdout: string): number | null {
+	const ids = new Set<string>();
+	for (const line of stdout.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed.startsWith("{")) continue;
+		try {
+			const ev = JSON.parse(trimmed) as Record<string, unknown>;
+			if (ev.type !== "assistant") continue;
+			const msg = ev.message as Record<string, unknown> | undefined;
+			const id = typeof msg?.id === "string" && msg.id.trim() ? msg.id.trim() : null;
+			if (id) ids.add(id);
+		} catch {
+			// ignore non-JSON lines
+		}
+	}
+	return ids.size > 0 ? ids.size : null;
 }
 
 export const REAL_HARNESS_DRIVERS: Record<SupportedRealStockHarness, RealHarnessDriverSpec> = {
@@ -490,6 +524,19 @@ export const REAL_HARNESS_DRIVERS: Record<SupportedRealStockHarness, RealHarness
 			return out;
 		},
 	},
+	claude: {
+		harness: "claude",
+		defaultMinIsolation: "stock_with_residuals",
+		streamEventType: "result",
+		streamEventKind: "claude_result",
+		inferenceCountSemantics: "claude_result_not_model_calls",
+		supportsPerStepFirstStepCache: false,
+		isValidNativeSessionId: (id) => isUuid(id),
+		nativeSessionFormatHint: "UUID session_id",
+		transformBuiltArgs: (args) => args.filter((a) => a !== "--dangerously-skip-permissions"),
+		collectKnownHostResiduals: collectClaudeHostResiduals,
+		// Intentionally no defaultQuotaReader: claude -p "/usage" is not verified non-generative.
+	},
 };
 
 export function createEmptyCumulativeUsage(): CumulativeLiveBudgetUsage {
@@ -600,6 +647,11 @@ export function computeCacheReuseMetrics(
 		if (tokens.inputTokens !== null) {
 			denom = tokens.inputTokens + read + (tokens.cacheWriteTokens ?? 0);
 			kind = "pi_additive";
+		}
+	} else if (normHarness === "claude") {
+		if (tokens.inputTokens !== null) {
+			denom = tokens.inputTokens + read + (tokens.cacheWriteTokens ?? 0);
+			kind = "claude_additive";
 		}
 	} else if (normHarness === "codex") {
 		if (tokens.inputTokens !== null) {
@@ -1345,7 +1397,7 @@ export function resolveReasoningAccountingMode(params: {
 	}
 	// If `extractUsage()` explicitly marked `streamReasoningMode === "unknown"` (or Pi synthesized
 	// `totalTokens = input + output + cacheRead + cacheWrite` client-side), do NOT mistake it for `inclusive_in_output`.
-	if (params.streamReasoningMode === "unknown" || normHarness === "pi") {
+	if (params.streamReasoningMode === "unknown" || normHarness === "pi" || normHarness === "claude") {
 		return "unknown";
 	}
 	if (
@@ -1401,7 +1453,7 @@ export function computeObservedGrossTokens(
 	const extraReasoning =
 		effectiveMode === "additive_disjoint" ? (tokens.reasoningTokens ?? 0) : 0;
 
-	if (norm === "opencode" || norm === "pi") {
+	if (norm === "opencode" || norm === "pi" || norm === "claude") {
 		return Math.max(tokens.totalTokens ?? 0, inp + out + extraReasoning + cRead + cWrite);
 	}
 	// Codex `inputTokens` ALREADY includes `cacheReadTokens` and `output` includes `reasoning` -> never double-count!
@@ -1548,7 +1600,9 @@ export function computeSessionIncrementalTelemetry(params: {
 				: "codex_turn_completed"
 			: params.harness === "pi"
 				? "pi_turn_end"
-				: "opencode_step_finish";
+				: params.harness === "claude"
+					? "claude_result"
+					: "opencode_step_finish";
 
 	// OpenCode emits per-turn additive step_finish frames (never session-cumulative across processes).
 	if (params.harness !== "codex") {
@@ -1581,7 +1635,12 @@ export function computeSessionIncrementalTelemetry(params: {
 			identityMatched: true,
 			monotonicityViolation: false,
 			monotonicityDetail: null,
-			provenance: params.harness === "pi" ? "pi_per_turn_native" : "opencode_per_turn_native",
+			provenance:
+				params.harness === "pi"
+					? "pi_per_turn_native"
+					: params.harness === "claude"
+						? "claude_per_turn_stream"
+						: "opencode_per_turn_native",
 			incrementalTokens: { ...params.observedTokens },
 			incrementalGrossTokens: curGross,
 			incrementalNewTokens: curNew,
@@ -2406,8 +2465,24 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			this.harness === "pi" && effectivePiSessionDir
 				? (plan.resumed ? (plan.nativeSessionId ?? randomUUID()) : randomUUID())
 				: plan.sessionId;
+		const effectiveNativeTargetForClaude =
+			this.harness === "claude"
+				? plan.resumed
+					? (plan.nativeSessionId ?? randomUUID())
+					: this.config.claudeSessionIdFactory
+						? this.config.claudeSessionIdFactory()
+						: randomUUID()
+				: null;
+		if (effectiveNativeTargetForClaude !== null && !isUuid(effectiveNativeTargetForClaude)) {
+			throw new Error("Claude native session target must be a valid UUID");
+		}
 		const built = buildWorkerArgs(profile, plan.prompt, [], minimalConfig, {
-			sessionId: this.harness === "pi" ? effectiveNativeTargetForPi : plan.sessionId,
+			sessionId:
+				this.harness === "pi"
+					? effectiveNativeTargetForPi
+					: this.harness === "claude"
+						? effectiveNativeTargetForClaude!
+						: plan.sessionId,
 			nativeSessionId: plan.resumed ? (plan.nativeSessionId ?? undefined) : undefined,
 			isResumed: plan.resumed,
 			stock: true,
@@ -2443,12 +2518,13 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 		]) {
 			delete env[cockpitVar];
 		}
-		if (this.config.stripForeignProviderApiKeys || this.config.isolatePiAgentDir) {
+		if (this.config.stripForeignProviderApiKeys || this.config.isolatePiAgentDir || this.harness === "claude") {
 			const foreignKeys = [
 				"OPENAI_API_KEY",
 				"GEMINI_API_KEY",
 				"GOOGLE_API_KEY",
 				"ANTHROPIC_API_KEY",
+				"ANTHROPIC_AUTH_TOKEN",
 				"OPENROUTER_API_KEY",
 				"XAI_API_KEY",
 				"GROQ_API_KEY",
@@ -2459,6 +2535,8 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				"MISTRAL_API_KEY",
 				"DEEPSEEK_API_KEY",
 				"OPENCODE_API_KEY",
+				"OPENCODE_GO_API_KEY",
+				"COMMANDCODE_API_KEY",
 			];
 			const injectedKeys = new Set(Object.keys(ephemeralEnv ?? {}));
 			for (const fk of foreignKeys) {
@@ -2677,6 +2755,14 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 
 					// Condition 6: Detect unexpected model or provider fallback in stream!
 					const msgObj = parsed.message as Record<string, unknown> | undefined;
+					// Claude stream-json: assistant message content blocks include tool_use entries.
+					if (type === "assistant" && Array.isArray(msgObj?.content)) {
+						for (const block of msgObj.content as Array<Record<string, unknown>>) {
+							if (block && block.type === "tool_use" && typeof block.name === "string" && block.name.trim()) {
+								recordObservedToolEvent(block.name, block.input, undefined, null);
+							}
+						}
+					}
 					const echoedProvider =
 						typeof msgObj?.provider === "string"
 							? msgObj.provider
@@ -2881,13 +2967,17 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			const priorSessionSnapshot = effectiveSessionKey
 				? (this.cumulativeUsage.sessionTelemetrySnapshots?.[effectiveSessionKey] ?? null)
 				: null;
+			const streamObservedModelCalls =
+				this.harness === "claude"
+					? countClaudeAssistantMessageIds(fullStdout)
+					: rolloutTelemetry?.internalModelCallsObserved ?? null;
 			const deltaEval = effectiveSessionKey
 				? computeSessionIncrementalTelemetry({
 						harness: this.harness,
 						nativeSessionId: effectiveSessionKey,
 						priorSnapshot: priorSessionSnapshot,
 						observedTokens: usage.tokens,
-						observedModelCalls: rolloutTelemetry?.internalModelCallsObserved ?? null,
+						observedModelCalls: streamObservedModelCalls,
 						reasoningAccountingMode: resolvedReasoningMode,
 						model: this.config.modelAttestation.model,
 						rolloutTelemetry,
@@ -2915,7 +3005,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				: computeObservedNewTokens(usage.tokens, this.harness, resolvedReasoningMode);
 			const turnObservedModelInferences = deltaEval
 				? deltaEval.incrementalModelCalls
-				: (rolloutTelemetry?.internalModelCallsObserved ?? null);
+				: (streamObservedModelCalls ?? null);
 
 			// Post-turn quota read for headless-quota harnesses (e.g. Codex) with conservative
 			// idle-window anchoring recognition, window-reset detection, and concurrency honesty.

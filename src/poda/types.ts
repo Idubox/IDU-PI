@@ -104,6 +104,7 @@ export type CacheWarmthState = "observed_warm" | "observed_cold" | "unknown";
 export type CacheReuseDenominatorKind =
 	| "opencode_additive"
 	| "pi_additive"
+	| "claude_additive"
 	| "codex_inclusive"
 	| "unknown";
 
@@ -353,6 +354,7 @@ export interface VerificationStageResult {
 export type InferenceCountSemantics =
 	| "step_events_not_proven_1to1_model_calls"
 	| "aggregated_turn_event_not_model_calls"
+	| "claude_result_not_model_calls"
 	| "exact_provider_calls"
 	| "deterministic_zero"
 	| "simulated_only"
@@ -362,6 +364,7 @@ export type StreamEventKind =
 	| "opencode_step_finish"
 	| "codex_turn_completed"
 	| "pi_turn_end"
+	| "claude_result"
 	| "deterministic_none"
 	| "simulated"
 	| "unknown";

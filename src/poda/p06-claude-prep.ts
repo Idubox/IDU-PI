@@ -4,8 +4,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { P06_DEVELOPMENT_PROVIDER_IDENTITY } from "./p06-prep.js";
+import type { P06ActivityAccounting, P06CacheSummary, P06InstrumentationSummary } from "./p06-instrumentation.js";
+import { P06_MODEL_REVISION_OBSERVATIONS } from "./p06-model-revisions.js";
 
-export const P06_CLAUDE_POLICY_VERSION = "p06-claude-policy/v1" as const;
+export const P06_CLAUDE_POLICY_VERSION = "p06-claude-policy/v2" as const;
+export const P06_CLAUDE_HISTORICAL_POLICY_VERSIONS = Object.freeze(["p06-claude-policy/v1"] as const);
 export const P06_CLAUDE_CONCEPTUAL_NAME = "P06-CLAUDE" as const;
 export const P06_CLAUDE_RUN_ID = "p06-claude-live-01" as const;
 export const P06_CLAUDE_VERIFIER_ID = "p06-claude-independent-deterministic-verifier" as const;
@@ -24,7 +27,12 @@ export const P06_CLAUDE_PROVIDER_BINDING = Object.freeze({
 	serviceTier: null,
 	accountLabelPrefix: "claude-",
 	billingKind: "subscription",
+	bindingReality: "requested_declaration_only_until_live_runtime_evidence",
+	effectiveModelIdentifierStatus: "unverified_until_fresh_non_generative_preflight_and_live_runtime_echo",
+	effectiveEndpointStatus: "declared_oauth_subscription_route_unverified_live",
 	credentialIsolation: "Claude OAuth/keychain auth preserved; no API-key header or silent fallback; OpenCode Go / CommandCode / Codex credentials absent from experimental worker env",
+	apiKeyFallbackForbidden: true,
+	generativeUsageProbeForbidden: true,
 });
 
 export const P06_CLAUDE_EXISTING_EXECUTOR_BINDINGS = Object.freeze({
@@ -172,6 +180,9 @@ export const P06_CLAUDE_POLICY = Object.freeze({
 				traditionalDelegationNotForced: true,
 				noArtificialTaskFavouringPoda: true,
 				countAllSessionsProcessesAndWorkers: true,
+				sharedFungiblePerArmBudget: true,
+				roleSubcapsDoNotConstrainDirectTraditionalExecution: true,
+				policyRevisionReason: "v2 removes v1 orchestrator/worker subcaps that indirectly forced delegation; counters remain per role and must reconcile to total usage",
 			}),
 		}),
 		economic_different_executors: Object.freeze({
@@ -209,6 +220,9 @@ export const P06_CLAUDE_POLICY = Object.freeze({
 	}),
 	providerAndSubscriptionSeparation: Object.freeze({
 		developmentOpenCodeGo: P06_DEVELOPMENT_PROVIDER_IDENTITY,
+		historicalDevelopmentIdentityNote: "P06-A/B historical artifacts recorded 1017; preserved without retrospective reclassification.",
+		currentDevelopmentModelRevisionObservation: P06_MODEL_REVISION_OBSERVATIONS.opencodeGoDevelopment,
+		experimentalCommandCodeModelRevisionObservation: P06_MODEL_REVISION_OBSERVATIONS.commandCodeExperimental,
 		experimentalProviders: Object.freeze([
 			Object.freeze({ id: "commandcode-workers", harness: "pi", provider: "commandcode", endpoint: "https://api.commandcode.ai/provider/v1", requestedModel: "deepseek/deepseek-v4.1-flash", accountLabelPrefix: "cc-", billingKind: "subscription" }),
 			Object.freeze({ id: "codex-plus-astra", harness: "codex", provider: "openai-codex", endpoint: "https://chatgpt.com/backend-api/codex/responses", requestedModel: "gpt-6.3-astra", accountLabelPrefix: "cx-", billingKind: "subscription" }),
@@ -232,8 +246,33 @@ export const P06_CLAUDE_POLICY = Object.freeze({
 		noGenerativeWarmups: true,
 		doNotAssumeNewSessionsAreCold: true,
 		providerCacheSemanticsNotEquivalent: true,
+		claudeCacheSemantics: "additive: input_tokens excludes cache_read_input_tokens and cache_creation_input_tokens",
 		reuseExistingSessionSwitchEconomicsMechanisms: true,
 		newAdaptivePolicyImplemented: false,
+		nEqualsOneLimitationExplicit: true,
+	}),
+	quotaPolicy: Object.freeze({
+		requiredSourceKind: "verified_non_generative_control_plane_measurement",
+		probeCommandForbidden: "claude -p \"/usage\" is not assumed non-generative and must not be used",
+		verifiedLiveSource: null,
+		liveQuotaSourceStatus: "unverified_no_verified_non_generative_source_provided",
+		measurementBindingsRequired: Object.freeze(["experimentRunId", "arm", "turnNumber", "provider", "accountLabel", "subscriptionLabel"]),
+		phases: Object.freeze(["preflight", "pre_turn", "post_turn", "post_mission"]),
+		freshnessMaxAgeMs: 30_000,
+		max5hPpPerBlock: 5,
+		maxWeeklyPpPerBlock: 2,
+		reserve5hPct: 20,
+		reserveWeeklyPct: 25,
+		additionalUsd: 0,
+		preventiveVsReactive: "Pre-turn checks reserve remaining worst-case allowance from fresh headroom; post-turn checks detect actual deltas and stop further turns, but already billed provider requests cannot be undone. Unknown/stale/ambiguous measurements fail closed.",
+	}),
+	modelRevisionPolicy: Object.freeze({
+		recordRequestedModelAliasSeparatelyFromRevision: true,
+		doNotInferRevisionFromApiAlias: true,
+		doNotAssumeProvidersUpdatedSimultaneously: true,
+		doNotRetroactivelyReclassifyHistoricalExperiences: true,
+		preserveHistorical1017And1214AndUnknownBuckets: true,
+		predictorNeverTreatsDifferentRevisionsAsAutomaticallyEquivalent: true,
 	}),
 	predictorShadowOnly: true,
 	noAutonomousLearning: true,
@@ -292,72 +331,137 @@ export const P06_CLAUDE_BUDGET = Object.freeze({
 		maxNativeActivityEvents: 30,
 	}),
 	traditional: Object.freeze({
-		orchestratorMaxProcesses: 1,
-		orchestratorMaxGrossTokens: 200_000,
-		orchestratorMaxNewTokens: 40_000,
-		orchestratorMaxWallClockMs: 120_000,
-		orchestratorMaxNativeActivityEvents: 15,
-		delegatedWorkersMaxProcesses: 3,
-		delegatedWorkersMaxGrossTokens: 200_000,
-		delegatedWorkersMaxNewTokens: 40_000,
-		delegatedWorkersMaxWallClockMs: 120_000,
-		delegatedWorkersMaxNativeActivityEvents: 15,
+		sharedFungibleTaskRunBudget: true,
+		requiredRoleRecords: Object.freeze(["orchestrator"]),
+		workersRecordRequiredWhenDelegationUsed: true,
+		roleSubcapsApplied: false,
+		roleAccountingMustReconcileToTaskRunTotals: true,
+		orchestratorMayConsumeFullTaskRunBudgetDirectly: true,
 	}),
 	poda: Object.freeze({
+		sharedFungibleTaskRunBudget: true,
+		requiredRoleRecords: Object.freeze(["controller", "executor"]),
 		controllerGenerativeProcesses: 0,
 		controllerGrossTokens: 0,
 		controllerNewTokens: 0,
-		executorMaxProcesses: 4,
-		executorMaxGrossTokens: 400_000,
-		executorMaxNewTokens: 80_000,
-		executorMaxWallClockMs: 240_000,
-		executorMaxNativeActivityEvents: 30,
+		controllerNativeActivityEvents: 0,
+		executorSharesTaskRunBudget: true,
+		roleAccountingMustReconcileToTaskRunTotals: true,
 	}),
 });
 
 export const P06_CLAUDE_PREFLIGHT_REQUIREMENTS = Object.freeze({
-	authorization: "new explicit separate operator authorization for P06-CLAUDE after fresh preflight; never automatic on 20:00 Chile quota renewal; previous p06-b-live-01 authorization not reusable",
+	authorization: "new explicit separate operator authorization for P06-CLAUDE v2 after fresh non-generative preflight; never automatic on 20:00 Chile quota renewal; previous p06-b-live-01 or v1 authorization not reusable",
 	freshPreflight: Object.freeze([
 		"exact Claude CLI version, auth login state and subscription/account/billing identity (sanitized labels only)",
-		"Claude model/effort exact binding: Claude Opus 5.5 High / claude-opus-5-5-high; no API-key fallback; no custom endpoint fallback",
+		"requested CLI model alias claude-opus-5-5-high + --effort high AND observed effective model identifier from runtime; never declare unverified effective model confirmed",
 		"fresh provider endpoint/account/subscription/model attestations and separation across OpenCode Go, CommandCode, Codex Plus and Claude",
-		"fresh Claude quota/credit/usage snapshot or explicit operator-attested headroom; reserves 20% short / 25% weekly; unknown fails closed",
-		"experimental worker env isolated from OpenCode Go, CommandCode and Codex credentials except the assigned harness credential",
-		"real MCP IDU-PI and Engram availability for traditional arm; hidden oracle outside workspaces",
-		"no simulated transport; descendant process controls active; worktree clean; main intact; corrected instrumentation active",
+		"fresh Claude quota measurement from a verified non-generative control-plane source (no claude -p \"/usage\" probe), bound to run/arm/turn/provider/account/subscription; reserves 20% short / 25% weekly; unknown/stale fails closed",
+		"experimental worker env isolated from OpenCode Go, CommandCode and Codex credentials, ANTHROPIC_API_KEY removed so OAuth subscription cannot silently fall back to metered API",
+		"real MCP IDU-PI and Engram availability for traditional arm; hidden oracle outside workspaces; verifier child runtime confined to workspace/input read-only",
+		"no simulated transport in live mode; descendant process controls active; worktree clean; main intact; corrected instrumentation active",
 		"explicit new authorization token/path injected only into this block; no automatic scheduling on quota renewal",
 		"control_failure requires new explicit authorization and new RunId before any subsequent generative execution",
+		"liveExecutionReady remains false if any effective identity, quota source or OS-level isolation evidence is unverified",
 	]),
 });
 
 export interface P06ClaudeRoleUsage {
 	generativeProcesses: number;
+	osProcesses: number;
+	nativeSessions: number;
 	turns: number;
 	grossTokens: number;
 	newTokens: number;
+	/** Accumulated process wall time for this role (not elapsed task time). */
 	wallClockMs: number;
 	nativeActivityEvents: number;
+	modelCallsObserved: number | null;
+	toolCallsObserved: number | null;
+	verificationExecutions: number;
+	activity?: P06ActivityAccounting;
+	cache?: P06CacheSummary;
 }
 
 export interface P06ClaudeTaskRunUsage {
 	taskId: string;
 	arm: P06ClaudeArm;
 	generativeProcesses: number;
+	osProcesses: number;
+	nativeSessions: number;
 	turns: number;
 	grossTokens: number;
 	newTokens: number;
+	/** Elapsed wall time for the task-run. */
 	wallClockMs: number;
+	/** Accumulated process wall time across all roles; must reconcile with role totals and be >= elapsed wall time. */
+	accumulatedProcessMs: number;
 	nativeActivityEvents: number;
+	verificationExecutions: number;
+	verificationOsProcesses: number;
+	modelCallsObserved: number | null;
+	toolCallsObserved: number | null;
 	additionalUsd: number;
+	delegationUsed?: boolean;
 	orchestrator?: P06ClaudeRoleUsage;
 	workers?: P06ClaudeRoleUsage;
 	controller?: P06ClaudeRoleUsage;
 	executor?: P06ClaudeRoleUsage;
 }
 
+function nonNegativeInteger(v: unknown): boolean {
+	return typeof v === "number" && Number.isFinite(v) && Number.isInteger(v) && v >= 0;
+}
+
+function validateRoleRecord(roleName: string, role: P06ClaudeRoleUsage | undefined, violations: string[]): role is P06ClaudeRoleUsage {
+	if (!role) {
+		violations.push(`${roleName}.record.missing`);
+		return false;
+	}
+	for (const field of [
+		"generativeProcesses",
+		"osProcesses",
+		"nativeSessions",
+		"turns",
+		"grossTokens",
+		"newTokens",
+		"wallClockMs",
+		"nativeActivityEvents",
+		"verificationExecutions",
+	] as const) {
+		if (!nonNegativeInteger(role[field])) violations.push(`${roleName}.${field}.invalid`);
+	}
+	if (role.modelCallsObserved === undefined) violations.push(`${roleName}.modelCallsObserved.missing`);
+	else if (role.modelCallsObserved !== null && !nonNegativeInteger(role.modelCallsObserved)) violations.push(`${roleName}.modelCallsObserved.invalid`);
+	if (role.toolCallsObserved === undefined) violations.push(`${roleName}.toolCallsObserved.missing`);
+	else if (role.toolCallsObserved !== null && !nonNegativeInteger(role.toolCallsObserved)) violations.push(`${roleName}.toolCallsObserved.invalid`);
+	if (role.osProcesses < role.generativeProcesses) violations.push(`${roleName}.osProcesses.lt.generativeProcesses`);
+	if (role.generativeProcesses > 0 && role.nativeSessions < 1) violations.push(`${roleName}.nativeSessions.missing_for_generative_role`);
+	return true;
+}
+
 export function evaluateP06ClaudeTaskRunUsage(usage: P06ClaudeTaskRunUsage): string[] {
 	const violations: string[] = [];
 	const t = P06_CLAUDE_BUDGET.taskRun;
+	for (const field of [
+		"turns",
+		"generativeProcesses",
+		"osProcesses",
+		"nativeSessions",
+		"grossTokens",
+		"newTokens",
+		"wallClockMs",
+		"accumulatedProcessMs",
+		"nativeActivityEvents",
+		"verificationExecutions",
+		"verificationOsProcesses",
+	] as const) {
+		if (!nonNegativeInteger(usage[field])) violations.push(`taskRun.${field}.invalid`);
+	}
+	if (usage.modelCallsObserved === undefined) violations.push("taskRun.modelCallsObserved.missing");
+	else if (usage.modelCallsObserved !== null && !nonNegativeInteger(usage.modelCallsObserved)) violations.push("taskRun.modelCallsObserved.invalid");
+	if (usage.toolCallsObserved === undefined) violations.push("taskRun.toolCallsObserved.missing");
+	else if (usage.toolCallsObserved !== null && !nonNegativeInteger(usage.toolCallsObserved)) violations.push("taskRun.toolCallsObserved.invalid");
 	if (usage.turns > t.maxTurns) violations.push(`taskRun.turns ${usage.turns}>${t.maxTurns}`);
 	if (usage.generativeProcesses > t.maxGenerativeProcesses) violations.push(`taskRun.generativeProcesses ${usage.generativeProcesses}>${t.maxGenerativeProcesses}`);
 	if (usage.grossTokens > t.maxGrossTokens) violations.push(`taskRun.grossTokens ${usage.grossTokens}>${t.maxGrossTokens}`);
@@ -365,46 +469,55 @@ export function evaluateP06ClaudeTaskRunUsage(usage: P06ClaudeTaskRunUsage): str
 	if (usage.wallClockMs > t.maxWallClockMs) violations.push(`taskRun.wallClockMs ${usage.wallClockMs}>${t.maxWallClockMs}`);
 	if (usage.nativeActivityEvents > t.maxNativeActivityEvents) violations.push(`taskRun.nativeActivityEvents ${usage.nativeActivityEvents}>${t.maxNativeActivityEvents}`);
 	if (usage.additionalUsd !== P06_CLAUDE_BUDGET.additionalUsd) violations.push(`taskRun.additionalUsd ${usage.additionalUsd} must be ${P06_CLAUDE_BUDGET.additionalUsd}`);
+	if (usage.osProcesses < usage.generativeProcesses) violations.push("taskRun.osProcesses.lt.generativeProcesses");
+	if (usage.turns > 0 && usage.nativeSessions < 1) violations.push("taskRun.nativeSessions.missing_for_generative_turns");
+	if (usage.verificationExecutions < 1) violations.push("taskRun.verificationExecutions.required_independent_verification_missing");
+
 	if (usage.arm === "traditional") {
-		const cap = P06_CLAUDE_BUDGET.traditional;
-		if (usage.orchestrator) {
-			const o = usage.orchestrator;
-			if (o.generativeProcesses > cap.orchestratorMaxProcesses) violations.push("traditional.orchestrator.processes");
-			if (o.grossTokens > cap.orchestratorMaxGrossTokens) violations.push("traditional.orchestrator.grossTokens");
-			if (o.newTokens > cap.orchestratorMaxNewTokens) violations.push("traditional.orchestrator.newTokens");
-			if (o.wallClockMs > cap.orchestratorMaxWallClockMs) violations.push("traditional.orchestrator.wallClockMs");
-			if (o.nativeActivityEvents > cap.orchestratorMaxNativeActivityEvents) violations.push("traditional.orchestrator.nativeActivityEvents");
-		}
-		if (usage.workers) {
-			const w = usage.workers;
-			if (w.generativeProcesses > cap.delegatedWorkersMaxProcesses) violations.push("traditional.workers.processes");
-			if (w.grossTokens > cap.delegatedWorkersMaxGrossTokens) violations.push("traditional.workers.grossTokens");
-			if (w.newTokens > cap.delegatedWorkersMaxNewTokens) violations.push("traditional.workers.newTokens");
-			if (w.wallClockMs > cap.delegatedWorkersMaxWallClockMs) violations.push("traditional.workers.wallClockMs");
-			if (w.nativeActivityEvents > cap.delegatedWorkersMaxNativeActivityEvents) violations.push("traditional.workers.nativeActivityEvents");
-		}
+		if (!validateRoleRecord("traditional.orchestrator", usage.orchestrator, violations)) return violations;
+		const o = usage.orchestrator;
+		const workersUsed =
+			usage.delegationUsed === true ||
+			Boolean(usage.workers && (usage.workers.generativeProcesses > 0 || usage.workers.turns > 0 || usage.workers.grossTokens > 0));
+		if (workersUsed && !usage.workers) violations.push("traditional.workers.record.missing_when_delegation_used");
+		if (usage.workers && !validateRoleRecord("traditional.workers", usage.workers, violations)) return violations;
+		const roleStats = [o, ...(usage.workers ? [usage.workers] : [])];
+		const sumField = (field: "generativeProcesses" | "grossTokens" | "newTokens" | "wallClockMs" | "nativeActivityEvents") =>
+			roleStats.reduce((s, r) => s + r[field], 0);
+		if (sumField("generativeProcesses") !== usage.generativeProcesses) violations.push("traditional.roleAccounting.generativeProcesses.mismatch");
+		if (sumField("grossTokens") !== usage.grossTokens) violations.push("traditional.roleAccounting.grossTokens.mismatch");
+		if (sumField("newTokens") !== usage.newTokens) violations.push("traditional.roleAccounting.newTokens.mismatch");
+		if (sumField("wallClockMs") !== usage.accumulatedProcessMs) violations.push("traditional.roleAccounting.accumulatedProcessMs.mismatch");
+		if (sumField("nativeActivityEvents") !== usage.nativeActivityEvents) violations.push("traditional.roleAccounting.nativeActivityEvents.mismatch");
+		if (o.turns !== usage.turns) violations.push("traditional.orchestrator.turns.mismatch_taskRun.turns");
 	} else {
+		if (!validateRoleRecord("poda.controller", usage.controller, violations)) return violations;
+		if (!validateRoleRecord("poda.executor", usage.executor, violations)) return violations;
+		const c = usage.controller!;
+		const e = usage.executor!;
 		const cap = P06_CLAUDE_BUDGET.poda;
-		if (usage.controller) {
-			const c = usage.controller;
-			if (c.generativeProcesses !== cap.controllerGenerativeProcesses) violations.push("poda.controller.generativeProcesses");
-			if (c.grossTokens !== cap.controllerGrossTokens) violations.push("poda.controller.grossTokens");
-			if (c.newTokens !== cap.controllerNewTokens) violations.push("poda.controller.newTokens");
+		if (c.generativeProcesses !== cap.controllerGenerativeProcesses) violations.push("poda.controller.generativeProcesses");
+		if (c.grossTokens !== cap.controllerGrossTokens) violations.push("poda.controller.grossTokens");
+		if (c.newTokens !== cap.controllerNewTokens) violations.push("poda.controller.newTokens");
+		if (c.nativeActivityEvents !== cap.controllerNativeActivityEvents) violations.push("poda.controller.nativeActivityEvents");
+		if (c.turns !== 0 || c.nativeSessions !== 0) violations.push("poda.controller.activity.zero_required");
+		for (const field of ["generativeProcesses", "grossTokens", "newTokens", "nativeActivityEvents"] as const) {
+			if (c[field] + e[field] !== usage[field]) violations.push(`poda.roleAccounting.${field}.mismatch`);
 		}
-		if (usage.executor) {
-			const e = usage.executor;
-			if (e.generativeProcesses > cap.executorMaxProcesses) violations.push("poda.executor.processes");
-			if (e.grossTokens > cap.executorMaxGrossTokens) violations.push("poda.executor.grossTokens");
-			if (e.newTokens > cap.executorMaxNewTokens) violations.push("poda.executor.newTokens");
-			if (e.wallClockMs > cap.executorMaxWallClockMs) violations.push("poda.executor.wallClockMs");
-			if (e.nativeActivityEvents > cap.executorMaxNativeActivityEvents) violations.push("poda.executor.nativeActivityEvents");
-		}
+		if (c.wallClockMs + e.wallClockMs !== usage.accumulatedProcessMs) violations.push("poda.roleAccounting.accumulatedProcessMs.mismatch");
+		if (e.turns !== usage.turns) violations.push("poda.executor.turns.mismatch_taskRun.turns");
 	}
 	return violations;
 }
 
 export interface P06ClaudeQuotaState {
 	fresh: boolean;
+	/** True only when measurement came from a verified non-generative control-plane source (never claude -p "/usage"). */
+	sourceVerifiedNonGenerative: boolean;
+	capturedAt: string | null;
+	boundRunId: string | null;
+	boundAccountLabel: string | null;
+	boundSubscriptionLabel: string | null;
 	claude: { remaining5hPct: number | null; remainingWeeklyPct: number | null };
 	"openai-codex": { remaining5hPct: number | null; remainingWeeklyPct: number | null };
 	commandcode: { remaining5hPct: number | null; remainingWeeklyPct: number | null };
@@ -432,6 +545,7 @@ export interface P06ClaudeBlockStartInput {
 	priorAuthorizationReference?: string | null;
 	priorRunId?: string | null;
 	newRunId?: string | null;
+	nowMs?: number;
 }
 
 export function evaluateP06ClaudeBlockStart(input: P06ClaudeBlockStartInput): { allowed: boolean; reasons: string[] } {
@@ -451,6 +565,23 @@ export function evaluateP06ClaudeBlockStart(input: P06ClaudeBlockStartInput): { 
 	if (u.nativeActivityEvents >= b.maxNativeActivityEvents) reasons.push("block.maxNativeActivityEvents reached");
 	if (u.additionalUsd !== P06_CLAUDE_BUDGET.additionalUsd) reasons.push("additional USD outlay must remain 0");
 	if (!input.quota.fresh) reasons.push("quota state is not fresh (fail closed)");
+	if (input.quota.sourceVerifiedNonGenerative !== true) {
+		reasons.push("quota measurement source is not a verified non-generative control-plane source (fail closed; claude -p /usage forbidden)");
+	}
+	const nowMs = input.nowMs ?? Date.now();
+	const capturedMs = input.quota.capturedAt ? Date.parse(input.quota.capturedAt) : Number.NaN;
+	if (!Number.isFinite(capturedMs)) reasons.push("quota measurement capturedAt missing/invalid (fail closed)");
+	else if (nowMs - capturedMs > P06_CLAUDE_POLICY.quotaPolicy.freshnessMaxAgeMs) reasons.push("quota measurement stale beyond freshness window (fail closed)");
+	else if (capturedMs - nowMs > 5_000) reasons.push("quota measurement capturedAt in future beyond skew (fail closed)");
+	const expectedRunId = (input.newRunId ?? "").trim();
+	if (!expectedRunId) reasons.push("quota measurement requires a bound RunId");
+	else if ((input.quota.boundRunId ?? "").trim() !== expectedRunId) reasons.push("quota measurement RunId binding mismatch (fail closed)");
+	if (!input.quota.boundAccountLabel || !input.quota.boundAccountLabel.startsWith(P06_CLAUDE_PROVIDER_BINDING.accountLabelPrefix)) {
+		reasons.push("quota measurement account binding missing/mismatched (fail closed)");
+	}
+	if (!input.quota.boundSubscriptionLabel || !input.quota.boundSubscriptionLabel.trim()) {
+		reasons.push("quota measurement subscription binding missing (fail closed)");
+	}
 	for (const provider of ["claude", "openai-codex", "commandcode"] as const) {
 		const cap = P06_CLAUDE_BUDGET.providerCapsPerBlock[provider];
 		const q = input.quota[provider];
@@ -769,6 +900,102 @@ export function applyP06ClaudeReferenceSolution(workspaceDir: string): void {
 	}
 }
 
+const BUGGY_ROUND2_NORMALIZE = [
+	"export function normalizeAccount(value) {",
+	"  return typeof value === 'string' ? value.trim().toLowerCase() : '';",
+	"}",
+	"",
+	"export function round2(value) {",
+	"  return Math.round(value * 100) / 100;",
+	"}",
+	"",
+].join("\n");
+
+const TURN_1_BASE_LEDGER = [
+	"import { normalizeAccount, round2 } from './normalize.js';",
+	"",
+	"function validateTransactions(transactions) {",
+	"  const errors = [];",
+	"  const valid = [];",
+	"  const list = Array.isArray(transactions) ? transactions : [];",
+	"  for (let index = 0; index < list.length; index += 1) {",
+	"    const raw = list[index];",
+	"    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) { errors.push({ index, code: 'invalid_account' }); continue; }",
+	"    const account = normalizeAccount(raw.account);",
+	"    if (!account) { errors.push({ index, code: 'invalid_account' }); continue; }",
+	"    if (raw.type !== 'charge' && raw.type !== 'refund') { errors.push({ index, code: 'invalid_type' }); continue; }",
+	"    if (!Number.isInteger(raw.quantity) || raw.quantity <= 0) { errors.push({ index, code: 'invalid_quantity' }); continue; }",
+	"    if (typeof raw.unitPrice !== 'number' || !Number.isFinite(raw.unitPrice) || raw.unitPrice < 0) { errors.push({ index, code: 'invalid_unit_price' }); continue; }",
+	"    valid.push({ account, type: raw.type, amount: round2(raw.quantity * raw.unitPrice) });",
+	"  }",
+	"  return { valid, errors };",
+	"}",
+	"",
+	"export function processTransactions(input, overrides = {}) {",
+	"  const list = Array.isArray(input?.transactions) ? input.transactions : [];",
+	"  const { valid, errors } = validateTransactions(list);",
+	"  const grouped = new Map();",
+	"  for (const item of valid) {",
+	"    let acc = grouped.get(item.account);",
+	"    if (!acc) { acc = { charges: 0, refunds: 0 }; grouped.set(item.account, acc); }",
+	"    if (item.type === 'charge') acc.charges += item.amount; else acc.refunds += item.amount;",
+	"  }",
+	"  const accounts = [...grouped.keys()].sort().map((account) => {",
+	"    const acc = grouped.get(account);",
+	"    const charges = round2(acc.charges);",
+	"    const refunds = round2(acc.refunds);",
+	"    const net = round2(Math.max(0, charges - refunds));",
+	"    const feeRate = charges >= 500 ? 0.05 : charges >= 200 ? 0.03 : 0.01;",
+	"    const fee = round2(net * feeRate);",
+	"    return { account, charges, refunds, net, feeRate, fee, totalDue: round2(net + fee) };",
+	"  });",
+	"  const totals = {",
+	"    accountCount: accounts.length,",
+	"    totalCharges: round2(accounts.reduce((s, a) => s + a.charges, 0)),",
+	"    totalRefunds: round2(accounts.reduce((s, a) => s + a.refunds, 0)),",
+	"    totalNet: round2(accounts.reduce((s, a) => s + a.net, 0)),",
+	"    totalFees: round2(accounts.reduce((s, a) => s + a.fee, 0)),",
+	"    totalDue: round2(accounts.reduce((s, a) => s + a.totalDue, 0)),",
+	"    errorsCount: errors.length,",
+	"  };",
+	"  return { accounts, errors, totals };",
+	"}",
+	"",
+].join("\n");
+
+/**
+ * Deterministic scripted model-turn outputs for offline integration simulation only.
+ * Turn 1: base implementation with a half-cent rounding defect and no override support.
+ * Turn 2: adds override/fee-cap support while preserving the rounding defect.
+ * Turn 3: applies the reference solution fixing the boundary defect.
+ */
+export function applyP06ClaudeSimulatedTurnSolution(workspaceDir: string, turn: 1 | 2 | 3): void {
+	if (turn === 1) {
+		for (const [rel, content] of Object.entries({
+			"src/normalize.js": BUGGY_ROUND2_NORMALIZE,
+			"src/ledger.js": TURN_1_BASE_LEDGER,
+			"src/report.js": REFERENCE_FILES["src/report.js"],
+		})) {
+			const full = join(workspaceDir, rel);
+			mkdirSync(dirname(full), { recursive: true });
+			writeFileSync(full, content, "utf8");
+		}
+		return;
+	}
+	if (turn === 2) {
+		for (const [rel, content] of Object.entries({
+			"src/normalize.js": BUGGY_ROUND2_NORMALIZE,
+			"src/ledger.js": REFERENCE_FILES["src/ledger.js"],
+		})) {
+			const full = join(workspaceDir, rel);
+			mkdirSync(dirname(full), { recursive: true });
+			writeFileSync(full, content, "utf8");
+		}
+		return;
+	}
+	applyP06ClaudeReferenceSolution(workspaceDir);
+}
+
 function compareValues(actual: unknown, expected: unknown, path: string, mismatches: string[], tol = 1e-6): void {
 	if (typeof expected === "number") {
 		if (typeof actual !== "number" || Math.abs(actual - expected) > tol) mismatches.push(path);
@@ -902,55 +1129,120 @@ export function getP06ClaudeHiddenVectors(): readonly P06ClaudeHiddenVector[] {
 	]);
 }
 
-export function verifyP06ClaudeMissionDetailed(taskWorkspaceDir: string): {
+export interface P06ClaudeVerificationResult {
 	passed: boolean;
 	defectsCount: number;
 	visibleTestsPassed: boolean;
 	hiddenVectorResults: Array<{ id: string; passed: boolean; mismatches: string[] }>;
 	evidenceRefs: string[];
 	notes: string[];
-} {
-	const visible = spawnSync(process.execPath, ["--test", "test/visible.test.mjs"], {
-		cwd: taskWorkspaceDir,
-		encoding: "utf8",
-		timeout: 20_000,
-		windowsHide: true,
-	});
-	const visibleTestsPassed = visible.status === 0;
-	const hiddenVectorResults: Array<{ id: string; passed: boolean; mismatches: string[] }> = [];
+	osProcessesLaunched: number;
+	childSandbox: {
+		nodePermissionModel: boolean;
+		allowedReadRoots: string[];
+		writeAllowed: false;
+		childProcessAllowed: false;
+		credentialsEnvPurged: true;
+	};
+}
+
+export function buildP06ClaudeVerificationEnv(workspaceDir: string): NodeJS.ProcessEnv {
+	const tempRoot = mkdtempSync(join(tmpdir(), "p06-claude-verify-tmp-"));
+	const env: NodeJS.ProcessEnv = {
+		PATH: process.env.PATH,
+		SystemRoot: process.env.SystemRoot,
+		SYSTEMROOT: process.env.SystemRoot,
+		WINDIR: process.env.WINDIR,
+		PATHEXT: process.env.PATHEXT,
+		COMSPEC: process.env.COMSPEC,
+		HOME: tempRoot,
+		USERPROFILE: tempRoot,
+		TEMP: tempRoot,
+		TMP: tempRoot,
+		NO_COLOR: "1",
+	};
+	// Remove undefined keys (spawn env must be clean strings).
+	for (const key of Object.keys(env)) {
+		if (env[key] === undefined) delete env[key];
+	}
+	return env;
+}
+
+export function buildP06ClaudeNodePermissionArgs(workspaceDir: string, extraReadPaths: string[]): string[] {
+	const permissionSupported = process.allowedNodeEnvironmentFlags.has("--permission");
+	if (!permissionSupported) return [];
+	const args = ["--permission", `--allow-fs-read=${workspaceDir}`];
+	for (const p of extraReadPaths) args.push(`--allow-fs-read=${p}`);
+	return args;
+}
+
+export function verifyP06ClaudeMissionDetailed(taskWorkspaceDir: string): P06ClaudeVerificationResult {
+	const permissionSupported = process.allowedNodeEnvironmentFlags.has("--permission");
 	const scratch = mkdtempSync(join(tmpdir(), "p06-claude-hidden-verify-"));
-	try {
-		for (const vector of getP06ClaudeHiddenVectors()) {
-			const inputPath = join(scratch, `${vector.id}.json`);
-			writeFileSync(inputPath, JSON.stringify(vector.input), "utf8");
-			const run = spawnSync(process.execPath, ["bin/report.js", inputPath], {
+	const tempEnv = buildP06ClaudeVerificationEnv(taskWorkspaceDir);
+	let osProcessesLaunched = 0;
+	let visibleTestsPassed = false;
+	const hiddenVectorResults: P06ClaudeVerificationResult["hiddenVectorResults"] = [];
+	const notes: string[] = [];
+	if (!permissionSupported) {
+		notes.push("Node permission model unavailable; refusing to execute worker-produced verification code without runtime confinement.");
+	} else {
+		try {
+			osProcessesLaunched += 1;
+			const visibleArgs = [
+				...buildP06ClaudeNodePermissionArgs(taskWorkspaceDir, []),
+				"--test-isolation=none",
+				"--test",
+				"test/visible.test.mjs",
+			];
+			const visible = spawnSync(process.execPath, visibleArgs, {
 				cwd: taskWorkspaceDir,
+				env: tempEnv,
 				encoding: "utf8",
 				timeout: 20_000,
 				windowsHide: true,
 			});
-			const mismatches: string[] = [];
-			if (run.status !== 0) mismatches.push("cli.exit");
-			else {
-				let actual: unknown;
-				try {
-					actual = JSON.parse(run.stdout);
-				} catch {
-					mismatches.push("cli.invalid_json");
+			visibleTestsPassed = visible.status === 0;
+			for (const vector of getP06ClaudeHiddenVectors()) {
+				const inputPath = join(scratch, `${vector.id}.input.json`);
+				// Hidden expected outputs never leave host memory; only the input vector is written.
+				writeFileSync(inputPath, JSON.stringify(vector.input), "utf8");
+				osProcessesLaunched += 1;
+				const runArgs = [
+					...buildP06ClaudeNodePermissionArgs(taskWorkspaceDir, [inputPath]),
+					"bin/report.js",
+					inputPath,
+				];
+				const run = spawnSync(process.execPath, runArgs, {
+					cwd: taskWorkspaceDir,
+					env: tempEnv,
+					encoding: "utf8",
+					timeout: 20_000,
+					windowsHide: true,
+				});
+				const mismatches: string[] = [];
+				if (run.status !== 0) mismatches.push("cli.exit");
+				else {
+					let actual: unknown;
+					try {
+						actual = JSON.parse(run.stdout);
+					} catch {
+						mismatches.push("cli.invalid_json");
+					}
+					if (actual !== undefined) compareValues(actual, vector.expected, "report", mismatches);
 				}
-				if (actual !== undefined) compareValues(actual, vector.expected, "report", mismatches);
+				hiddenVectorResults.push({ id: vector.id, passed: mismatches.length === 0, mismatches });
 			}
-			hiddenVectorResults.push({ id: vector.id, passed: mismatches.length === 0, mismatches });
+		} finally {
+			rmSync(scratch, { recursive: true, force: true });
+			rmSync(tempEnv.HOME as string, { recursive: true, force: true });
 		}
-	} finally {
-		rmSync(scratch, { recursive: true, force: true });
 	}
 	const failedVectors = hiddenVectorResults.filter((r) => !r.passed).length;
-	const passed = visibleTestsPassed && failedVectors === 0;
-	const notes: string[] = [];
-	if (!visibleTestsPassed) notes.push("Visible test command failed.");
+	const passed = permissionSupported && visibleTestsPassed && failedVectors === 0;
+	if (!visibleTestsPassed && permissionSupported) notes.push("Visible test command failed.");
 	for (const r of hiddenVectorResults) if (!r.passed) notes.push(`${r.id} mismatch at: ${r.mismatches.join(", ")}`);
-	if (passed) notes.push("Visible tests and hidden deterministic vectors passed.");
+	if (passed) notes.push("Visible tests and hidden deterministic vectors passed under Node permission confinement.");
 	return {
 		passed,
 		defectsCount: (visibleTestsPassed ? 0 : 1) + failedVectors,
@@ -962,6 +1254,14 @@ export function verifyP06ClaudeMissionDetailed(taskWorkspaceDir: string): {
 			...hiddenVectorResults.map((r) => `hidden:${r.id}`),
 		],
 		notes,
+		osProcessesLaunched,
+		childSandbox: {
+			nodePermissionModel: permissionSupported,
+			allowedReadRoots: [taskWorkspaceDir, "per-hidden-input-file-in-os-temp"],
+			writeAllowed: false,
+			childProcessAllowed: false,
+			credentialsEnvPurged: true,
+		},
 	};
 }
 

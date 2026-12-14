@@ -118,6 +118,7 @@ export interface NormalizedExperienceEntry {
 	readonly resolverVersion: string | null;
 	readonly compressorVersion: string | null;
 	readonly backpackFingerprint: string | null;
+	readonly modelRevision: string | null;
 	readonly sessionState: string;
 	readonly failureAttribution: FailureAttributionKind;
 	readonly providerRateLimited429: boolean;
@@ -776,6 +777,10 @@ export function buildSupervisedExperienceCorpus(params: {
 			resolverVersion,
 			compressorVersion,
 			backpackFingerprint,
+			modelRevision:
+				typeof rec.configuration.modelRevision === "string" && rec.configuration.modelRevision.trim()
+					? rec.configuration.modelRevision.trim()
+					: null,
 			sessionState,
 			failureAttribution: attribution,
 			providerRateLimited429: rateLimited429,
@@ -867,6 +872,7 @@ export interface PredictionQuerySpec {
 	readonly resolverVersion?: string | null;
 	readonly compressorVersion?: string | null;
 	readonly backpackFingerprint?: string | null;
+	readonly modelRevision?: string | null;
 	readonly sessionState?: string | null;
 	readonly minEvidenceSamples?: number;
 }
@@ -963,6 +969,13 @@ export function predictTaskOutcome(
 	const qCompressorVersion = query.compressorVersion ?? null;
 	const qBackpackFingerprint = query.backpackFingerprint ?? null;
 	const qSessionState = query.sessionState && query.sessionState !== "unknown" ? query.sessionState : null;
+	const normalizeRevision = (v: string | null | undefined): string | null => {
+		const t = typeof v === "string" ? v.trim().toLowerCase() : "";
+		return t && t !== "unknown" ? t : null;
+	};
+	const qModelRevision = normalizeRevision(query.modelRevision);
+	const revisionCompatible = (entryRevision: string | null): boolean =>
+		normalizeRevision(entryRevision) === qModelRevision;
 	const hasSubAxes = Boolean(
 		qTaskFamily || qResolverVersion || qCompressorVersion || qBackpackFingerprint || qSessionState,
 	);
@@ -995,12 +1008,14 @@ export function predictTaskOutcome(
 		qModality && qModality !== "unknown"
 			? byTaskAndRoute.filter((e) => e.modality === qModality)
 			: byTaskAndRoute;
-	const exactTupleMatches = modalityCompatible.filter(
+	const modelTupleCandidates = modalityCompatible.filter(
 		(e) =>
 			e.harness === qHarness &&
 			e.provider === qProvider &&
 			((e.record.configuration.model ?? "unknown").toLowerCase() === qModelExact || e.canonicalModel === qCanonical),
 	);
+	const revisionExcludedCount = modelTupleCandidates.filter((e) => !revisionCompatible(e.modelRevision)).length;
+	const exactTupleMatches = modelTupleCandidates.filter((e) => revisionCompatible(e.modelRevision));
 	const fullStratumMatches = hasSubAxes
 		? exactTupleMatches.filter(
 				(e) =>
@@ -1012,7 +1027,7 @@ export function predictTaskOutcome(
 			)
 		: exactTupleMatches;
 	const sameHarnessCanonMatches = modalityCompatible.filter(
-		(e) => e.harness === qHarness && e.canonicalModel === qCanonical,
+		(e) => e.harness === qHarness && e.canonicalModel === qCanonical && revisionCompatible(e.modelRevision),
 	);
 
 	const countEligibleOutcome = (slice: readonly NormalizedExperienceEntry[]) =>
@@ -1029,6 +1044,11 @@ export function predictTaskOutcome(
 	const precisionDowngradeReasons: string[] = [];
 	const explicitUncertaintyWarnings: string[] = [];
 
+	if (revisionExcludedCount > 0) {
+		const msg = `Excluded ${revisionExcludedCount} otherwise matching record(s) with a different or unknown model revision (query revision=${qModelRevision ?? "unknown"}); revisions are never treated as automatically equivalent.`;
+		precisionDowngradeReasons.push(msg);
+		explicitUncertaintyWarnings.push(msg);
+	}
 	if (hasSubAxes && countEligibleOutcome(fullStratumMatches) >= minSamples) {
 		chosenSlice = fullStratumMatches;
 		matchPrecision = "exact_stratum_full";
@@ -2551,6 +2571,7 @@ export function runChronologicalOfflineReplay(params: {
 			resolverVersion: current.resolverVersion,
 			compressorVersion: current.compressorVersion,
 			backpackFingerprint: current.backpackFingerprint,
+			modelRevision: current.modelRevision,
 			sessionState: current.sessionState,
 			minEvidenceSamples: params.minSamplesForEstimates ?? 3,
 		});

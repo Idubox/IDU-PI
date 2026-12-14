@@ -166,7 +166,7 @@ export interface TokenTelemetryBreakdown {
 	 * because providers may also reuse shared prefixes on new sessions.
 	 */
 	firstStepCacheReuseRatio?: number | null;
-	semantics: "opencode_additive" | "pi_additive" | "codex_inclusive" | "unknown";
+	semantics: "opencode_additive" | "pi_additive" | "claude_additive" | "codex_inclusive" | "unknown";
 	/** Whether `reasoningTokens` is already inside `outputTokens`, disjoint/additive, or unconfirmed. */
 	reasoningAccountingMode?: ReasoningAccountingMode;
 	/** Exact gross tokens ONLY when reasoning inclusion is confirmed; `null` when uncertain (unknown !== exact). */
@@ -1021,6 +1021,8 @@ export interface ExperienceRecord {
 		backpackFingerprint?: string | null;
 		/** Optional session continuity state observed when launching this run. */
 		sessionState?: "fresh" | "resumed" | "hot_switched" | "unknown" | null;
+		/** Optional provider/model revision observed or declared (e.g. 1017, 1214, unknown); never auto-derived from API alias. */
+		modelRevision?: string | null;
 	};
 	capabilities: CapabilityUsageTrace;
 	consumption: EconomicBreakdown;

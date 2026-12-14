@@ -93,6 +93,7 @@ export type P06ModelCallsEvidence =
 	| "codex_rollout_token_usage_records"
 	| "stream_turn_completed_not_proven_1to1"
 	| "pi_turn_end_not_proven_1to1"
+	| "claude_assistant_message_ids"
 	| "unavailable";
 
 export type P06ToolCallsEvidence = "codex_rollout_tool_call_items" | "executor_stream_tool_events" | "unavailable";
@@ -113,7 +114,7 @@ export interface P06ActivityAccounting {
 	notes: string[];
 }
 
-export type P06TokenSemantics = "codex_inclusive" | "pi_additive";
+export type P06TokenSemantics = "codex_inclusive" | "pi_additive" | "claude_additive";
 export type P06ReasoningMode = "inclusive_in_output" | "additive_disjoint" | "unknown";
 export type P06CallPhase = "initialization" | "execution" | "continuity";
 
@@ -227,7 +228,9 @@ function tokenTotalsForCalls(
 		t.newTokens = t.inputTokens + t.cacheWriteInputTokens + t.outputTokens + extraReasoning;
 	}
 	const cacheDenominator =
-		semantics === "codex_inclusive" ? t.inputTokens : t.inputTokens + t.cachedInputTokens;
+		semantics === "codex_inclusive"
+			? t.inputTokens
+			: t.inputTokens + t.cachedInputTokens + (semantics === "claude_additive" ? t.cacheWriteInputTokens : 0);
 	if (cacheDenominator > 0) t.cacheReuseRatio = round4(t.cachedInputTokens / cacheDenominator);
 	return t;
 }
@@ -466,6 +469,225 @@ export function buildP06PiInstrumentationFromAggregate(options: {
 			],
 		}),
 	};
+}
+
+export interface P06ClaudeAssistantMessageSample {
+	messageId: string | null;
+	model: string | null;
+	inputTokens: number;
+	cacheReadInputTokens: number;
+	cacheWriteInputTokens: number;
+	outputTokens: number;
+	toolUses: number;
+}
+
+export interface P06ClaudeCliStreamSummary {
+	cliEvents: number;
+	systemInitEvents: number;
+	assistantEvents: number;
+	resultEvents: number;
+	sessionId: string | null;
+	assistantMessages: P06ClaudeAssistantMessageSample[];
+	duplicateAssistantMessageEvents: number;
+	toolUseBlocks: number;
+	resultUsage: {
+		inputTokens: number;
+		cacheReadInputTokens: number;
+		cacheWriteInputTokens: number;
+		outputTokens: number;
+	} | null;
+}
+
+/**
+ * Parses Claude Code `--output-format stream-json` lines. Assistant message usage is
+ * Anthropic additive semantics: input_tokens excludes cache_creation_input_tokens and
+ * cache_read_input_tokens. Reasoning is not separately reported in this stream, so no
+ * reasoning token claim is derived from output_tokens.
+ */
+export function parseP06ClaudeCliStream(stdout: string): P06ClaudeCliStreamSummary {
+	let cliEvents = 0;
+	let systemInitEvents = 0;
+	let assistantEvents = 0;
+	let resultEvents = 0;
+	let duplicateAssistantMessageEvents = 0;
+	let sessionId: string | null = null;
+	let toolUseBlocks = 0;
+	let resultUsage: P06ClaudeCliStreamSummary["resultUsage"] = null;
+	const byId = new Map<string, { order: number; sample: P06ClaudeAssistantMessageSample }>();
+	const anon: P06ClaudeAssistantMessageSample[] = [];
+	let order = 0;
+	let anonSeq = 0;
+
+	for (const line of stdout.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		let ev: Record<string, any>;
+		try {
+			ev = JSON.parse(trimmed) as Record<string, any>;
+		} catch {
+			continue;
+		}
+		cliEvents += 1;
+		const type = typeof ev?.type === "string" ? ev.type : "";
+		if (type === "system") {
+			systemInitEvents += 1;
+			if (typeof ev.session_id === "string" && ev.session_id.trim()) sessionId = ev.session_id.trim();
+			continue;
+		}
+		if (type === "assistant") {
+			assistantEvents += 1;
+			const msg = ev.message && typeof ev.message === "object" ? (ev.message as Record<string, any>) : null;
+			const usage = msg?.usage && typeof msg.usage === "object" ? (msg.usage as Record<string, any>) : null;
+			let toolUses = 0;
+			if (Array.isArray(msg?.content)) {
+				for (const block of msg.content as Array<Record<string, any>>) {
+					if (block && block.type === "tool_use") toolUses += 1;
+				}
+			}
+			toolUseBlocks += toolUses;
+			if (!usage) continue;
+			const sample: P06ClaudeAssistantMessageSample = {
+				messageId: typeof msg?.id === "string" && msg.id.trim() ? msg.id.trim() : null,
+				model: typeof msg?.model === "string" ? msg.model : null,
+				inputTokens: Number(usage.input_tokens ?? 0),
+				cacheReadInputTokens: Number(usage.cache_read_input_tokens ?? 0),
+				cacheWriteInputTokens: Number(usage.cache_creation_input_tokens ?? 0),
+				outputTokens: Number(usage.output_tokens ?? 0),
+				toolUses,
+			};
+			order += 1;
+			if (sample.messageId) {
+				if (byId.has(sample.messageId)) duplicateAssistantMessageEvents += 1;
+				byId.set(sample.messageId, { order, sample });
+			} else {
+				anonSeq += 1;
+				anon.push(sample);
+			}
+			continue;
+		}
+		if (type === "result") {
+			resultEvents += 1;
+			if (typeof ev.session_id === "string" && ev.session_id.trim() && !sessionId) sessionId = ev.session_id.trim();
+			const usage = ev.usage && typeof ev.usage === "object" ? (ev.usage as Record<string, any>) : null;
+			if (usage) {
+				resultUsage = {
+					inputTokens: Number(usage.input_tokens ?? 0),
+					cacheReadInputTokens: Number(usage.cache_read_input_tokens ?? 0),
+					cacheWriteInputTokens: Number(usage.cache_creation_input_tokens ?? 0),
+					outputTokens: Number(usage.output_tokens ?? 0),
+				};
+			}
+		}
+	}
+	const orderedById = [...byId.values()].sort((a, b) => a.order - b.order).map((x) => x.sample);
+	return {
+		cliEvents,
+		systemInitEvents,
+		assistantEvents,
+		resultEvents,
+		sessionId,
+		assistantMessages: [...orderedById, ...anon],
+		duplicateAssistantMessageEvents,
+		toolUseBlocks,
+		resultUsage,
+	};
+}
+
+export function buildP06ClaudeInstrumentationFromTurns(
+	turns: ReadonlyArray<{ stdout: string; resumedSession: boolean }>,
+	options: { notes?: string[] } = {},
+): P06InstrumentationSummary {
+	const calls: P06CallTokenSample[] = [];
+	let cliEvents = 0;
+	let resultEvents = 0;
+	let modelCallsObserved: number | null = null;
+	let toolCallsObserved: number | null = null;
+	let fallbackAggregateTurns = 0;
+	let callIndex = 0;
+	for (const turn of turns) {
+		const parsed = parseP06ClaudeCliStream(turn.stdout);
+		cliEvents += parsed.cliEvents;
+		resultEvents += parsed.resultEvents;
+		if (parsed.toolUseBlocks > 0) toolCallsObserved = (toolCallsObserved ?? 0) + parsed.toolUseBlocks;
+		let samples = parsed.assistantMessages;
+		if (samples.length === 0 && parsed.resultUsage) {
+			fallbackAggregateTurns += 1;
+			samples = [
+				{
+					messageId: null,
+					model: null,
+					inputTokens: parsed.resultUsage.inputTokens,
+					cacheReadInputTokens: parsed.resultUsage.cacheReadInputTokens,
+					cacheWriteInputTokens: parsed.resultUsage.cacheWriteInputTokens,
+					outputTokens: parsed.resultUsage.outputTokens,
+					toolUses: 0,
+				},
+			];
+		} else if (samples.length > 0) {
+			modelCallsObserved = (modelCallsObserved ?? 0) + samples.length;
+		}
+		samples.forEach((sample, localIdx) => {
+			callIndex += 1;
+			const phase: P06CallPhase = turn.resumedSession
+				? "continuity"
+				: localIdx === 0
+					? "initialization"
+					: "execution";
+			const denom = sample.inputTokens + sample.cacheReadInputTokens + sample.cacheWriteInputTokens;
+			calls.push({
+				callIndex,
+				phase,
+				inputTokens: sample.inputTokens,
+				cachedInputTokens: sample.cacheReadInputTokens,
+				uncachedInputTokens: sample.inputTokens,
+				cacheWriteInputTokens: sample.cacheWriteInputTokens,
+				outputTokens: sample.outputTokens,
+				reasoningTokens: 0,
+				cacheReuseRatio: denom > 0 ? round4(sample.cacheReadInputTokens / denom) : null,
+			});
+		});
+	}
+	const notes = [
+		"Claude Code stream-json assistant messages use additive cache semantics: input_tokens excludes cache_read_input_tokens and cache_creation_input_tokens.",
+		"Reasoning tokens are not separately reported by Claude stream-json; zero here means not observed, not proof of no reasoning (output_tokens may include thinking per provider semantics).",
+		...(fallbackAggregateTurns > 0
+			? [`${fallbackAggregateTurns} turn(s) had no per-assistant usage events; used result event usage as aggregate_only sample(s).`]
+			: []),
+		...(options.notes ?? []),
+	];
+	return {
+		activity: {
+			cliEvents,
+			threadStartedEvents: null,
+			turnStartedEvents: null,
+			itemStartedEvents: null,
+			itemCompletedEvents: null,
+			turnCompletedEvents: null,
+			turnEndEvents: null,
+			nativeTurnEvents: resultEvents,
+			modelCallsObserved,
+			modelCallsEvidence: modelCallsObserved === null ? "unavailable" : "claude_assistant_message_ids",
+			toolCallsObserved,
+			toolCallsEvidence: toolCallsObserved === null ? "unavailable" : "executor_stream_tool_events",
+			notes,
+		},
+		cache: summarizeP06CacheAccounting(calls, "claude_additive", {
+			reasoningMode: "unknown",
+			perCallCertainty: fallbackAggregateTurns > 0 || modelCallsObserved === null ? "aggregate_only" : "native_per_call",
+			notes,
+		}),
+	};
+}
+
+export function buildP06ClaudeInstrumentationFromStream(options: {
+	stdout: string;
+	resumedSession?: boolean;
+	notes?: string[];
+}): P06InstrumentationSummary {
+	return buildP06ClaudeInstrumentationFromTurns(
+		[{ stdout: options.stdout, resumedSession: options.resumedSession === true }],
+		{ notes: options.notes },
+	);
 }
 
 export interface P06VerificationExecution {

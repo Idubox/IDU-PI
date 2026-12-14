@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
 	P06_CLAUDE_BUDGET,
 	P06_CLAUDE_CONCEPTUAL_NAME,
 	P06_CLAUDE_EXTERNAL_MODIFICATIONS,
+	P06_CLAUDE_HISTORICAL_POLICY_VERSIONS,
 	P06_CLAUDE_MISSION,
 	P06_CLAUDE_POLICY,
 	P06_CLAUDE_POLICY_VERSION,
@@ -24,6 +25,14 @@ import {
 	type P06ClaudeBlockUsageState,
 	type P06ClaudeQuotaState,
 } from "./p06-claude-prep.js";
+import { runP06ClaudeOfflineIntegration, type P06ClaudeOfflineIntegrationResult } from "./p06-claude-integration.js";
+import {
+	runP06ClaudeVerifierIsolationNegativeCheck,
+	verifyP06ClaudeArmIsolation,
+	verifyP06ClaudeCredentialIsolationNegativeCheck,
+	type P06ClaudeVerifierNegativeCheck,
+} from "./p06-claude-isolation.js";
+import { P06_MODEL_REVISION_OBSERVATIONS } from "./p06-model-revisions.js";
 
 function nowIso(): string {
 	return new Date().toISOString();
@@ -47,12 +56,23 @@ export interface P06ClaudePreflightObserved {
 		hasApiKey: boolean;
 	};
 	claudeCatalog: {
-		exactModelFound: boolean;
+		requestedAliasFound: boolean;
 		effortHighSupported: boolean;
+	};
+	claudeEffectiveRuntime: {
+		modelId: string | null;
+		effort: string | null;
+		observedAt: string | null;
+		evidenceRef: string | null;
 	};
 	claudeQuota: {
 		fresh: boolean;
 		source: string | null;
+		sourceVerifiedNonGenerative: boolean;
+		capturedAt: string | null;
+		boundRunId: string | null;
+		accountLabel: string | null;
+		subscriptionLabel: string | null;
 		plan: string | null;
 		remaining5hPct: number | null;
 		remainingWeeklyPct: number | null;
@@ -92,20 +112,34 @@ export function evaluateP06ClaudePreflight(observed: P06ClaudePreflightObserved)
 } {
 	const binding = P06_CLAUDE_PROVIDER_BINDING;
 	const pa = observed.providerAttestation;
+	const eff = observed.claudeEffectiveRuntime;
+	const q = observed.claudeQuota;
 	const checks: Record<string, boolean> = {
 		claude_cli_login: typeof observed.claudeVersion === "string" && observed.claudeVersion.trim().length > 0 && observed.claudeLoginOk === true,
-		claude_auth_subscription_not_api_key:
-			observed.claudeAuth.hasSubscriptionSession === true && observed.claudeAuth.hasApiKey === false,
-		claude_exact_model_and_high_effort:
-			observed.claudeCatalog.exactModelFound === true && observed.claudeCatalog.effortHighSupported === true,
-		claude_quota_fresh_and_complete:
-			observed.claudeQuota.fresh === true &&
-			typeof observed.claudeQuota.source === "string" &&
-			observed.claudeQuota.source.trim().length > 0 &&
-			typeof observed.claudeQuota.remaining5hPct === "number" &&
-			typeof observed.claudeQuota.remainingWeeklyPct === "number",
-		claude_plan_or_subscription_present:
-			typeof observed.claudeQuota.plan === "string" && observed.claudeQuota.plan.trim().length > 0,
+		claude_auth_subscription_not_api_key: observed.claudeAuth.hasSubscriptionSession === true && observed.claudeAuth.hasApiKey === false,
+		claude_requested_alias_and_high_effort:
+			observed.claudeCatalog.requestedAliasFound === true && observed.claudeCatalog.effortHighSupported === true,
+		claude_effective_runtime_model_and_effort_observed:
+			typeof eff?.modelId === "string" &&
+			eff.modelId.trim() === binding.requestedModel &&
+			typeof eff.effort === "string" &&
+			eff.effort.trim() === binding.effort &&
+			typeof eff.observedAt === "string" &&
+			Number.isFinite(Date.parse(eff.observedAt)) &&
+			typeof eff.evidenceRef === "string" &&
+			eff.evidenceRef.trim().length > 0,
+		claude_quota_fresh_complete_and_non_generative: (() => {
+			if (q.fresh !== true || q.sourceVerifiedNonGenerative !== true) return false;
+			if (typeof q.source !== "string" || !q.source.trim()) return false;
+			if (typeof q.capturedAt !== "string" || !Number.isFinite(Date.parse(q.capturedAt))) return false;
+			const ageMs = Date.parse(observed.observedAt) - Date.parse(q.capturedAt);
+			if (!Number.isFinite(ageMs) || ageMs > 30_000 || ageMs < -5_000) return false;
+			if (q.boundRunId !== P06_CLAUDE_RUN_ID) return false;
+			if (typeof q.accountLabel !== "string" || !q.accountLabel.startsWith(binding.accountLabelPrefix)) return false;
+			if (typeof q.subscriptionLabel !== "string" || !q.subscriptionLabel.trim()) return false;
+			return typeof q.remaining5hPct === "number" && typeof q.remainingWeeklyPct === "number";
+		})(),
+		claude_plan_or_subscription_present: typeof q.plan === "string" && q.plan.trim().length > 0,
 		provider_binding_claude:
 			pa?.claude.provider === binding.provider &&
 			pa?.claude.endpoint === binding.endpoint &&
@@ -114,8 +148,9 @@ export function evaluateP06ClaudePreflight(observed: P06ClaudePreflightObserved)
 			pa.claude.accountLabel.startsWith(binding.accountLabelPrefix) &&
 			typeof pa?.claude.subscriptionLabel === "string" &&
 			pa.claude.subscriptionLabel.trim().length > 0,
-		account_label_matches:
-			Boolean(observed.accounts.claudeLabel) && observed.accounts.claudeLabel === pa?.claude.accountLabel,
+		account_label_matches: Boolean(observed.accounts.claudeLabel) && observed.accounts.claudeLabel === pa?.claude.accountLabel,
+		account_and_subscription_match_quota:
+			q.accountLabel === pa?.claude.accountLabel && q.subscriptionLabel === pa?.claude.subscriptionLabel,
 		worker_env_isolated:
 			pa?.workerEnvIsolatedFromOtherExperimentalAndDevelopmentProviders === true &&
 			Array.isArray(pa?.forbiddenEnvKeysDetected) &&
@@ -134,14 +169,12 @@ export function evaluateP06ClaudePreflight(observed: P06ClaudePreflightObserved)
 	const failures: string[] = Object.entries(checks)
 		.filter(([, ok]) => !ok)
 		.map(([name]) => name);
-	const rem5 = observed.claudeQuota.remaining5hPct;
-	const remW = observed.claudeQuota.remainingWeeklyPct;
 	const cap = P06_CLAUDE_BUDGET.providerCapsPerBlock.claude;
 	const headroomOk =
-		typeof rem5 === "number" &&
-		typeof remW === "number" &&
-		rem5 - cap.max5hPp >= P06_CLAUDE_BUDGET.reserve5hPct &&
-		remW - cap.maxWeeklyPp >= P06_CLAUDE_BUDGET.reserveWeeklyPct;
+		typeof q.remaining5hPct === "number" &&
+		typeof q.remainingWeeklyPct === "number" &&
+		q.remaining5hPct - cap.max5hPp >= P06_CLAUDE_BUDGET.reserve5hPct &&
+		q.remainingWeeklyPct - cap.maxWeeklyPp >= P06_CLAUDE_BUDGET.reserveWeeklyPct;
 	checks.claude_block_headroom_with_reserves = headroomOk;
 	if (!headroomOk) failures.push("claude_block_headroom_with_reserves");
 	return { passed: failures.length === 0, checks, failures };
@@ -210,133 +243,151 @@ function checkClaudeNamespacesIsolated(namespaces: readonly P06ClaudeNamespace[]
 	return { isolated: reasons.length === 0, reasons };
 }
 
-export interface P06ClaudeOfflineReadinessResult {
-	schemaVersion: 1;
-	runId: "p06-claude-offline-readiness";
+export interface P06ClaudeReadinessResultV2 {
+	schemaVersion: 2;
+	runId: "p06-claude-offline-readiness-v2";
 	generatedAt: string;
 	policyVersion: string;
+	historicalPolicyVersions: readonly string[];
 	conceptualName: string;
 	targetBlockRunId: string;
-	readyForAuthorization: boolean;
+	fixtureReady: boolean;
+	offlineIntegrationReady: boolean;
+	liveExecutionReady: false;
+	liveAuthorized: false;
+	readyForAuthorization: false;
+	authorizationBlockers: string[];
 	offlineSimulation: true;
 	experimentalGenerativeCalls: 0;
 	claudeExperimentalInferenceCalls: 0;
-	policySnapshot: {
-		policyVersion: string;
-		conceptualName: string;
-		taskId: string;
-		minimalPilot: typeof P06_CLAUDE_POLICY.minimalPilot;
-		tracks: typeof P06_CLAUDE_POLICY.tracks;
-		providerAndSubscriptionSeparation: typeof P06_CLAUDE_POLICY.providerAndSubscriptionSeparation;
-		cachePolicy: typeof P06_CLAUDE_POLICY.cachePolicy;
-		authorization: typeof P06_CLAUDE_POLICY.authorization;
-		stopConditions: typeof P06_CLAUDE_POLICY.stopConditions;
-		renewal: typeof P06_CLAUDE_POLICY.renewal;
-		providerBinding: typeof P06_CLAUDE_PROVIDER_BINDING;
-		budget: typeof P06_CLAUDE_BUDGET;
-		preflightRequirements: typeof P06_CLAUDE_PREFLIGHT_REQUIREMENTS;
-		mission: {
-			taskId: string;
-			title: string;
-			dataClass: string;
-			verifierId: string;
-			turns: typeof P06_CLAUDE_MISSION.turns;
-			externalModifications: typeof P06_CLAUDE_MISSION.externalModifications;
-			files: readonly string[];
-			fixtureSha256: string;
-		};
+	failures: string[];
+	policySnapshot: Record<string, unknown>;
+	missionChecks: {
+		fixtureSha256: string;
+		runs: Array<{
+			arm: P06ClaudeArm;
+			executorId: string;
+			passed: boolean;
+			starterVerificationPassed: boolean;
+			finalVerification: ReturnType<typeof verifyP06ClaudeMissionDetailed>;
+			turnsPrepared: number;
+			externalModificationsApplied: number[];
+			externalFilesWritten: string[];
+			workspace: string;
+			notes: string[];
+		}>;
 	};
 	engramIsolation: {
 		isolated: boolean;
 		reasons: string[];
 		namespaces: Array<{ arm: P06ClaudeArm; projectId: string; dataDirLabel: string }>;
+		scopeNote: string;
 	};
-	runs: Array<{
-		taskId: string;
-		arm: P06ClaudeArm;
-		executorId: string;
-		passed: boolean;
-		starterVerificationPassed: boolean;
-		finalVerification: ReturnType<typeof verifyP06ClaudeMissionDetailed>;
-		turnsPrepared: number;
-		externalModificationsApplied: number[];
-		externalFilesWritten: string[];
-		workspace: string;
-		notes: string[];
-	}>;
-	failures: string[];
+	offlineIntegration: P06ClaudeOfflineIntegrationResult;
+	isolationNegativeChecks: {
+		verifierSandbox: P06ClaudeVerifierNegativeCheck;
+		credentialEnv: ReturnType<typeof verifyP06ClaudeCredentialIsolationNegativeCheck>;
+		armAndEngramNamespaceGuard: { isolated: boolean; reasons: string[] };
+		scopeNote: string;
+	};
+	quotaSourceStatus: {
+		verifiedLiveNonGenerativeSourceConfigured: false;
+		status: string;
+		prohibitedProbe: string;
+		liveExecutionBlocked: true;
+		limitations: string[];
+	};
+	modelRevisionObservations: typeof P06_MODEL_REVISION_OBSERVATIONS;
+	auditRecovery: {
+		auditVerdict: "BLOCKED";
+		auditedCommit: "45f8704";
+		engramObservationId: 8406;
+		iduDecideId: 1323;
+		criticalBlockers: string[];
+	};
 	reportPath: string;
 }
 
-function buildClaudeReadinessReport(result: P06ClaudeOfflineReadinessResult): string {
+function buildClaudeReadinessReport(result: P06ClaudeReadinessResultV2): string {
 	const lines: string[] = [];
-	lines.push("# PODA P06-CLAUDE - offline readiness report");
+	lines.push("# PODA P06-CLAUDE v2 - offline readiness and LIVE blocker report");
 	lines.push("");
-	lines.push(`Run: \`${result.runId}\`. Generated: ${result.generatedAt}. Policy: \`${result.policyVersion}\`. Conceptual name: \`${result.conceptualName}\`. Target live RunId reserved: \`${result.targetBlockRunId}\`.`);
-	lines.push(`Verdict: **${result.readyForAuthorization ? "READY FOR SPECIFIC OPERATOR AUTHORIZATION (OFFLINE PREP PASSED)" : "NOT READY"}**`);
+	lines.push(`Generated: ${result.generatedAt}. Policy: \`${result.policyVersion}\` (historical \`${result.historicalPolicyVersions.join(", ")}\` preserved). Target live RunId reserved: \`${result.targetBlockRunId}\`.`);
 	lines.push("");
-	lines.push("Offline preparation only: **zero experimental generative calls, zero Claude inference, no live preflight, no automatic execution on Claude quota renewal**. A separate explicit operator authorization is required before any generative P06-CLAUDE run.");
+	lines.push("## Verdict");
 	lines.push("");
-	lines.push("## Scope and nomenclature");
+	lines.push(`- fixtureReady: **${result.fixtureReady}**`);
+	lines.push(`- offlineIntegrationReady: **${result.offlineIntegrationReady}**`);
+	lines.push(`- liveExecutionReady: **${result.liveExecutionReady}**`);
+	lines.push(`- liveAuthorized: **${result.liveAuthorized}**`);
+	lines.push("- **Updated verdict: BLOCKED for P06-CLAUDE-LIVE.** Offline corrections and simulated integration are prepared, but C4 remains unresolved (no verified non-generative live Claude quota source), C2 live runtime identity remains unobserved, and C5 live agent-process OS-level isolation is not active.");
 	lines.push("");
-	lines.push("- Conceptual block **P06-CLAUDE** is distinct from `p06-b-live-01` (Task B comparison against Codex Astra); no prior block is reused, expanded, renamed or mixed.");
-	lines.push("- Prepared mission: new D0 multi-turn mission `p06-claude-mission` (cloud usage credit ledger) with 3 turns and 2 external operator file modifications; feature opportunities: multi-module analysis, implementation, optional delegation/specialization, persistent session continuity, decision recovery, external modifications, independent verification and defect correction.");
-	lines.push("- Equivalent prompts, starter workspace, external modifications, permissions, tools and hidden verifier for both arms; traditional delegation is optional (never forced); mission does not artificially favour PODA.");
+	lines.push("Zero experimental generative calls, zero Claude inference, no live preflight, no automatic execution on Claude quota renewal (20:00 Chile).");
 	lines.push("");
-	lines.push("## Frozen policy and comparison tracks");
+	lines.push("## C1-C6 blocker matrix (v2)");
 	lines.push("");
-	lines.push("- **Track 1 (minimal pilot, priority 1): architecture comparison with same main model.** Traditional: Claude Opus 5.5 High + traditional IDU-PI (optional real delegation, persistent native sessions, coordinated isolated Engram). PODA: external zero-inference controller + existing IDU-PI infrastructure + frozen executor table selecting Claude Opus 5.5 High. Same prompts/inputs/opportunities; isolates architecture, coordination, continuity and cache effects.");
-	lines.push("- **Track 2 (prepared only, not in minimal pilot): economic comparison with different executors.** Traditional Claude Opus 5.5 High vs PODA with frozen executor table selecting an existing qualified secondary executor (`pi-commandcode-deepseek-v4.1-flash` proposed); reported separately, never pooled with Track 1; requires separate authorization.");
-	lines.push(`- Minimal pilot: **1 mission x 2 arms = 2 task-runs x 3 turns**, frozen arm order **${result.policySnapshot.minimalPilot.armOrder.join(" -> ")}**; counterbalanced second pair prepared but not authorized; no generative warmups.`);
-	lines.push("- Predictor remains shadow-only with zero execution authority; no autonomous learning, auto-edit or self-repair; no new adaptive policy implemented; existing session-switch economics mechanisms reused.");
+	lines.push("| Blocker | v2 status | Evidence | Remaining LIVE condition |");
+	lines.push("|---|---|---|---|");
+	lines.push("| C1 Budget equity | Resolved offline | Shared fungible per-arm caps: 400,000 gross / 80,000 new / 240,000 ms / 30 events / 4 processes / 3 turns. Role records are mandatory and reconcile to totals, with no orchestrator/worker subcaps. | None for policy; live run still requires authorization. |");
+	lines.push("| C2 Claude integration | Offline route connected; live identity unverified | `claude` added to `SupportedRealStockHarness`, driver/capsule/args/stream usage/session UUID; deterministic transport passes 3 turns. Requested alias `claude-opus-5-5-high` + `--effort high` are declarations; effective runtime model/effort/OAuth endpoint require fresh live preflight evidence. | Fresh observed effective model ID, effort, endpoint, OAuth/subscription binding; no API-key fallback. |");
+	lines.push("| C3 Multi-turn integration | Resolved offline simulation; real continuity unproven | Both arms execute 3 turns with simulated persistent native session IDs, external modifications, decision recovery, optional traditional delegation, independent verification and complete accounting. | Live transport and real native session continuity must be observed; simulation is not proof. |");
+	lines.push("| C4 Quotas | **UNRESOLVED -> LIVE BLOCKED** | External disk-IPC reader/responder reuses control-plane transport, requires verified non-generative source attestation and bindings to run/arm/turn/account/subscription, and supports pre/post gates with preventive vs reactive distinction. No verified live non-generative source is configured; `claude -p \"/usage\"` is forbidden. | Provide/verify a non-generative live quota source and prove before/during/after supervision. |");
+	lines.push("| C5 Isolation | Partially resolved; live agent OS isolation residual | Negative checks prove credential env purge, namespace overlap rejection, and Node permission confinement for verifier child code (oracle read denied, outside write denied, child process denied). Live Claude CLI remains same-user without OS sandbox/AppContainer. | OS-level confinement/allowlist or documented accepted containment for live agent process; MCP/Engram real negative verification. |");
+	lines.push("| C6 Claude instrumentation | Resolved offline accounting | Claude stream-json instrumentation records CLI/result events, distinct assistant message IDs, tool uses, additive cache tokens, first/subsequent/continuity phases, OS vs generative processes, sessions and verification counts; missing/inconsistent mandatory records rejected. | Live telemetry calibration and effective account/quota telemetry binding. |");
 	lines.push("");
-	lines.push("## Frozen budgets (conservative; US$0 additional)");
+	lines.push("## Budget v2");
 	lines.push("");
-	lines.push(`- Provider caps per block: Claude ${P06_CLAUDE_BUDGET.providerCapsPerBlock.claude.max5hPp} pp short / ${P06_CLAUDE_BUDGET.providerCapsPerBlock.claude.maxWeeklyPp} pp weekly; Codex ${P06_CLAUDE_BUDGET.providerCapsPerBlock["openai-codex"].max5hPp}/${P06_CLAUDE_BUDGET.providerCapsPerBlock["openai-codex"].maxWeeklyPp}; CommandCode ${P06_CLAUDE_BUDGET.providerCapsPerBlock.commandcode.max5hPp}/${P06_CLAUDE_BUDGET.providerCapsPerBlock.commandcode.maxWeeklyPp}; reserves ${P06_CLAUDE_BUDGET.reserve5hPct}% short / ${P06_CLAUDE_BUDGET.reserveWeeklyPct}% weekly; additional USD ${P06_CLAUDE_BUDGET.additionalUsd}.`);
-	lines.push(`- Per task-run envelope: 3 turns, 4 generative processes, 400,000 gross / 80,000 new tokens, 240,000 ms, 30 native harness turn events.`);
-	lines.push(`- Minimal block budget (2 task-runs): ${P06_CLAUDE_BUDGET.block.maxTaskRuns} task-runs, ${P06_CLAUDE_BUDGET.block.maxTurns} turns, ${P06_CLAUDE_BUDGET.block.maxGenerativeProcesses} processes, ${P06_CLAUDE_BUDGET.block.maxGrossTokens} gross / ${P06_CLAUDE_BUDGET.block.maxNewTokens} new, ${P06_CLAUDE_BUDGET.block.maxWallClockMs} ms, ${P06_CLAUDE_BUDGET.block.maxNativeActivityEvents} native turn events.`);
-	lines.push("- Role subcaps: traditional orchestrator max 1 process / 200k gross / 40k new / 120s / 15 events; delegated workers aggregate max 3 processes / 200k gross / 40k new / 120s / 15 events; PODA controller 0 processes/tokens; PODA executor max 4 / 400k / 80k / 240s / 30 events.");
-	lines.push("- Additional monetary outlay US$0.00; no overage/credit purchase; no cap increase, fallback or automatic retry.");
+	lines.push(`- Per arm (shared fungible): ${P06_CLAUDE_BUDGET.taskRun.maxTurns} turns, ${P06_CLAUDE_BUDGET.taskRun.maxGenerativeProcesses} generative processes, ${P06_CLAUDE_BUDGET.taskRun.maxGrossTokens} gross / ${P06_CLAUDE_BUDGET.taskRun.maxNewTokens} new tokens, ${P06_CLAUDE_BUDGET.taskRun.maxWallClockMs} ms, ${P06_CLAUDE_BUDGET.taskRun.maxNativeActivityEvents} native turn events.`);
+	lines.push(`- Minimal block: ${P06_CLAUDE_BUDGET.block.maxTaskRuns} task-runs, ${P06_CLAUDE_BUDGET.block.maxTurns} turns, ${P06_CLAUDE_BUDGET.block.maxGenerativeProcesses} processes, ${P06_CLAUDE_BUDGET.block.maxGrossTokens} gross / ${P06_CLAUDE_BUDGET.block.maxNewTokens} new, ${P06_CLAUDE_BUDGET.block.maxWallClockMs} ms, ${P06_CLAUDE_BUDGET.block.maxNativeActivityEvents} native turn events.`);
+	lines.push(`- Provider caps per block: Claude ${P06_CLAUDE_BUDGET.providerCapsPerBlock.claude.max5hPp} pp short / ${P06_CLAUDE_BUDGET.providerCapsPerBlock.claude.maxWeeklyPp} pp weekly; reserves ${P06_CLAUDE_BUDGET.reserve5hPct}% short / ${P06_CLAUDE_BUDGET.reserveWeeklyPct}% weekly; additional USD ${P06_CLAUDE_BUDGET.additionalUsd}.`);
+	lines.push("- Traditional orchestrator may consume the full per-arm budget directly or delegate; workers aggregate is recorded when delegation is used. No individual role subcaps remain from v1.");
 	lines.push("");
-	lines.push("## Provider, credential and subscription separation");
+	lines.push("## Offline integration simulation");
 	lines.push("");
-	lines.push("- Development: **OpenCode Go** (DeepSeek V4.1 Flash 1017 Max, independent subscription) — separated from all experimental results.");
-	lines.push("- Experimental pools: **CommandCode** workers (Pi/CommandCode DeepSeek V4.1 Flash), **Codex Plus** (Astra experimental), **Claude** (Opus experimental). Separate provider/endpoint/credential/account/subscription accounting; sanitized labels only; no keys/tokens recorded; no cross-binding or silent fallback; all traditional orchestrator and possible worker activity counted.");
-	lines.push(`- Claude binding: provider \`${P06_CLAUDE_PROVIDER_BINDING.provider}\`, endpoint \`${P06_CLAUDE_PROVIDER_BINDING.endpoint}\`, exact model \`${P06_CLAUDE_PROVIDER_BINDING.requestedModel}\` (${P06_CLAUDE_PROVIDER_BINDING.displayName}), effort \`${P06_CLAUDE_PROVIDER_BINDING.effort}\`, sanitized account label prefix \`${P06_CLAUDE_PROVIDER_BINDING.accountLabelPrefix}\`, billing subscription; OAuth/keychain session preserved, no API-key fallback.`);
-	lines.push("- Preflight must verify Claude CLI version/login/subscription, exact model/effort, fresh quota snapshot or explicit operator-attested headroom, worker env isolated from OpenCode Go/CommandCode/Codex credentials, real IDU-PI/Engram MCP for traditional, hidden oracle outside workspaces, no simulated transport, descendant controls and clean worktree.");
-	lines.push("");
-	lines.push("## Cache and continuity instrumentation");
-	lines.push("");
-	lines.push("- Reuses corrected instrumentation: separate CLI events, turn-completion events, native model calls and tool calls; first call, subsequent calls, continuity, cached/new input, output and reasoning; initialization/execution/continuity buckets; transfer cost and executor changes.");
-	lines.push("- No generative warmups; new sessions are not assumed to have cold caches; provider cache semantics are not treated as economically equivalent; order counterbalanced when applicable (second pair prepared, not authorized).");
-	lines.push("");
-	lines.push("## Authorization, renewal and stop conditions");
-	lines.push("");
-	lines.push("- Claude quota renews at **20:00 Chile time** per operator; this preparation does not execute or schedule automatic execution on renewal; fresh preflight and separate explicit operator authorization are required.");
-	lines.push("- Any mandatory preflight failure stops before first worker. Any `control_failure` stops and requires a new explicit operator authorization and new RunId before any subsequent generative execution; no runner repair/relaunch under this authorization.");
-	lines.push("- Stop conditions: " + P06_CLAUDE_POLICY.stopConditions.join("; ") + ".");
-	lines.push("");
-	lines.push("## Offline mission validation (zero generative calls)");
-	lines.push("");
-	lines.push("| Arm | Executor | Starter fails | External mods | Final verifier | Defects | Visible/hidden |");
-	lines.push("|---|---|---|---|---|---|---|");
-	for (const run of result.runs) {
-		const hidden = run.finalVerification.hiddenVectorResults.map((h) => `${h.id}:${h.passed ? "PASS" : "FAIL"}`).join(", ");
-		lines.push(`| ${run.arm} | ${run.executorId} | ${run.starterVerificationPassed ? "NO (unexpected pass)" : "YES"} | ${run.externalModificationsApplied.join(",")} (${run.externalFilesWritten.length} files) | ${run.finalVerification.passed ? "PASS" : "FAIL"} | ${run.finalVerification.defectsCount} | visible=${run.finalVerification.visibleTestsPassed}; ${hidden} |`);
+	for (const run of result.offlineIntegration.runs) {
+		lines.push(`### ${run.arm} (${run.mode})`);
+		lines.push(`- runId: \`${run.runId}\`; passed: **${run.passed}**; turns: ${run.turnsExecuted}; native session persisted (simulated): ${run.nativeSessionPersisted}; external mods: ${run.externalModificationsApplied.join(",")}.`);
+		lines.push(`- Verification: ${run.verificationResults.map((v) => `T${v.turn}=${v.passed ? "PASS" : "FAIL"}(defects=${v.defectsCount},hidden=${v.hiddenVectorsPassed}/${v.hiddenVectorsTotal})`).join(", ")}; executions: ${run.verificationExecutions}; verification OS processes: ${run.verificationOsProcesses}.`);
+		lines.push(`- Accounting: processes=${run.usage.generativeProcesses}, OS processes=${run.usage.osProcesses}, native sessions=${run.usage.nativeSessions}, gross=${run.usage.grossTokens}, new=${run.usage.newTokens}, events=${run.usage.nativeActivityEvents}, modelCalls=${run.usage.modelCallsObserved}, toolCalls=${run.usage.toolCallsObserved}, elapsedMs=${run.usage.wallClockMs}, accumulatedProcessMs=${run.usage.accumulatedProcessMs}; budget violations: ${run.budgetViolations.length}.`);
+		lines.push(`- Checks: ${Object.entries(run.checks).map(([k, v]) => `${k}=${v}`).join("; ")}.`);
+		lines.push("");
 	}
+	lines.push("- Simulated deterministic transport proves route code, session ID branching and accounting logic with zero inference; it does NOT prove real Claude authentication, model/effort identity, native session continuity or OS isolation.");
 	lines.push("");
-	lines.push(`- Fixture manifest SHA-256: ${result.policySnapshot.mission.fixtureSha256}. Hidden deterministic vectors stay in the host module, outside workspaces.`);
-	lines.push(`- Engram namespaces: ${result.engramIsolation.isolated ? "PASS" : "FAIL"} (${result.engramIsolation.namespaces.length} isolated namespaces under the prep root).`);
-	lines.push(`- Mission turns prepared: 1) base multi-module ledger implementation; 2) external config/override + visible-test update; 3) incident report/boundary defect correction. All prompts are identical for both arms.`);
-	lines.push("- Zero experimental generative calls; only deterministic local fixture/solution/verifier checks were executed. No live preflight has been run.");
+	lines.push("## Quota source status");
 	lines.push("");
-	lines.push(`Frozen policy artifact: \`C:\\Users\\elmas\\poda-runs\\p06-claude-prep\\artifacts\\frozen-policy.json\`. Readiness summary: \`C:\\Users\\elmas\\poda-runs\\p06-claude-prep\\artifacts\\readiness-summary.json\`. Runbook: \`docs/poda/p06-claude-runbook.md\`.`);
+	lines.push(`- Verified live non-generative source configured: **${result.quotaSourceStatus.verifiedLiveNonGenerativeSourceConfigured}**.`);
+	lines.push(`- Status: ${result.quotaSourceStatus.status}.`);
+	lines.push(`- Prohibited probe: ${result.quotaSourceStatus.prohibitedProbe}.`);
+	lines.push("- Offline tests exercised the disk-IPC reader/responder with an explicitly simulated non-generative source, freshness and binding validation, pre-turn preventive reserve gates and post-turn delta checks.");
+	lines.push("- Preventive gates reserve allowance from fresh headroom before a turn; post-turn gates detect actual deltas and stop further turns, but already-billed provider requests cannot be undone. Unknown/stale/bound-mismatch measurements fail closed.");
+	lines.push("");
+	lines.push("## Isolation negative checks");
+	lines.push("");
+	lines.push(`- Verifier child confinement: passed=${result.isolationNegativeChecks.verifierSandbox.passed}; oracle read denied=${result.isolationNegativeChecks.verifierSandbox.readOracleDenied}; outside write denied=${result.isolationNegativeChecks.verifierSandbox.writeOutsideDenied}; child process denied=${result.isolationNegativeChecks.verifierSandbox.childProcessDenied}; verifier rejected malicious code=${result.isolationNegativeChecks.verifierSandbox.verifierRejectedMaliciousCode}.`);
+	lines.push(`- Credential env sanitization: passed=${result.isolationNegativeChecks.credentialEnv.passed}; removed keys count=${result.isolationNegativeChecks.credentialEnv.removedKeys.length}.`);
+	lines.push(`- ARM/Engram overlap guard rejects invalid configurations: ${result.isolationNegativeChecks.armAndEngramNamespaceGuard.reasons.length > 0}; ${result.isolationNegativeChecks.armAndEngramNamespaceGuard.reasons.join("; ")}.`);
+	lines.push(`- Scope: ${result.isolationNegativeChecks.scopeNote}`);
+	lines.push("");
+	lines.push("## Model revision variable");
+	lines.push("");
+	lines.push(`- OpenCode Go development session: requested alias \`${P06_MODEL_REVISION_OBSERVATIONS.opencodeGoDevelopment.requestedModelAlias}\`, runtime-reported label \`${P06_MODEL_REVISION_OBSERVATIONS.opencodeGoDevelopment.runtimeReportedModelLabel}\`; classification: ${P06_MODEL_REVISION_OBSERVATIONS.opencodeGoDevelopment.effectiveRevisionClassification}.`);
+	lines.push(`- CommandCode experimental catalog: requested alias \`${P06_MODEL_REVISION_OBSERVATIONS.commandCodeExperimental.requestedModelAlias}\`, announced name \`${P06_MODEL_REVISION_OBSERVATIONS.commandCodeExperimental.announcedName}\`; classification: ${P06_MODEL_REVISION_OBSERVATIONS.commandCodeExperimental.effectiveRevisionClassification}. Do not assume simultaneous update.`);
+	lines.push("- Historical 1017 records and unknown-revision records are preserved without retrospective reclassification; predictor revision matching prevents automatic equivalence across differing/unknown revisions.");
+	lines.push("");
+	lines.push("## Audit recovery and authorization");
+	lines.push("");
+	lines.push(`- Independent audit of commit ${result.auditRecovery.auditedCommit} returned BLOCKED; Engram #${result.auditRecovery.engramObservationId}, idu_decide #${result.auditRecovery.iduDecideId}.`);
+	lines.push("- Recovered critical blockers: " + result.auditRecovery.criticalBlockers.join("; ") + ".");
+	lines.push("- LIVE authorization remains blocked by:");
+	for (const b of result.authorizationBlockers) lines.push(`  - ${b}`);
+	lines.push("- Historical v1 artifacts under `~/poda-runs/p06-claude-prep` are preserved; v2 artifacts are written under `~/poda-runs/p06-claude-prep-v2`.");
 	lines.push("");
 	return lines.join("\n");
 }
 
-export function runP06ClaudeOfflineReadiness(options: { rootDir?: string } = {}): P06ClaudeOfflineReadinessResult {
-	const rootDir = options.rootDir ?? join(homedir(), "poda-runs", "p06-claude-prep");
+export async function runP06ClaudeOfflineReadiness(options: { rootDir?: string } = {}): Promise<P06ClaudeReadinessResultV2> {
+	const rootDir = options.rootDir ?? join(homedir(), "poda-runs", "p06-claude-prep-v2");
 	const artifactsDir = join(rootDir, "artifacts");
 	const readinessRoot = join(rootDir, "readiness");
 	rmSync(readinessRoot, { recursive: true, force: true });
@@ -344,7 +395,8 @@ export function runP06ClaudeOfflineReadiness(options: { rootDir?: string } = {})
 	mkdirSync(readinessRoot, { recursive: true });
 	const failures: string[] = [];
 	if (P06_CLAUDE_CONCEPTUAL_NAME !== "P06-CLAUDE") failures.push("conceptual name mismatch");
-	if (P06_CLAUDE_POLICY_VERSION !== "p06-claude-policy/v1") failures.push("policy version mismatch");
+	if (P06_CLAUDE_POLICY_VERSION !== "p06-claude-policy/v2") failures.push("policy version mismatch");
+	if (!P06_CLAUDE_HISTORICAL_POLICY_VERSIONS.includes("p06-claude-policy/v1")) failures.push("v1 historical policy ref missing");
 	if (String(P06_CLAUDE_RUN_ID) === "p06-b-live-01") failures.push("runId must be distinct from p06-b-live-01");
 	if (P06_CLAUDE_POLICY.minimalPilot.track !== "architecture_same_main_model") failures.push("minimal pilot track mismatch");
 	if (P06_CLAUDE_POLICY.minimalPilot.taskRuns !== 2 || P06_CLAUDE_POLICY.minimalPilot.turnsPerRun !== 3) failures.push("minimal pilot shape mismatch");
@@ -355,31 +407,228 @@ export function runP06ClaudeOfflineReadiness(options: { rootDir?: string } = {})
 	if (P06_CLAUDE_POLICY.tracks.architecture_same_main_model.traditional.orchestrator.requestedModel !== "claude-opus-5-5-high") {
 		failures.push("traditional Claude model binding mismatch");
 	}
-	if (P06_CLAUDE_POLICY.authorization.claudeQuotaRenewalAt20ChileDoesNotAutoStart !== true) failures.push("renewal auto-start guard missing");
 	if (P06_CLAUDE_POLICY.cachePolicy.reuseCorrectedInstrumentation !== true || P06_CLAUDE_POLICY.cachePolicy.noGenerativeWarmups !== true) failures.push("cache policy mismatch");
 	if (P06_CLAUDE_POLICY.predictorShadowOnly !== true || P06_CLAUDE_POLICY.noAutonomousLearning !== true) failures.push("predictor/autonomy safety mismatch");
 	if (P06_CLAUDE_BUDGET.additionalUsd !== 0 || P06_CLAUDE_BUDGET.reserve5hPct !== 20 || P06_CLAUDE_BUDGET.reserveWeeklyPct !== 25) failures.push("budget reserve/USD mismatch");
 	if (P06_CLAUDE_BUDGET.block.maxTaskRuns !== 2 || P06_CLAUDE_BUDGET.block.maxGrossTokens !== 800_000 || P06_CLAUDE_BUDGET.block.maxNewTokens !== 160_000) failures.push("block budget mismatch");
+	if (P06_CLAUDE_BUDGET.traditional.sharedFungibleTaskRunBudget !== true || P06_CLAUDE_BUDGET.traditional.roleSubcapsApplied !== false) failures.push("v2 fungible traditional budget mismatch");
+	if (P06_CLAUDE_BUDGET.taskRun.maxGrossTokens !== 400_000 || P06_CLAUDE_BUDGET.taskRun.maxNewTokens !== 80_000) failures.push("task-run cap mismatch");
 
 	const namespaces: P06ClaudeNamespace[] = (["traditional", "poda"] as const).map((arm) => createClaudeNamespace(readinessRoot, arm));
 	const isolation = checkClaudeNamespacesIsolated(namespaces, readinessRoot);
 	if (!isolation.isolated) failures.push(`engram isolation: ${isolation.reasons.join("; ")}`);
 
 	const fixtureSha256 = manifestHashP06ClaudeFixture();
-	const policySnapshot: P06ClaudeOfflineReadinessResult["policySnapshot"] = {
+	const missionRuns: P06ClaudeReadinessResultV2["missionChecks"]["runs"] = [];
+	for (const arm of P06_CLAUDE_POLICY.minimalPilot.armOrder as readonly P06ClaudeArm[]) {
+		const workspace = join(readinessRoot, "runs", `${P06_CLAUDE_MISSION.taskId}-${arm}`, "workspace");
+		createP06ClaudeMissionFixture(workspace);
+		const starterVerification = verifyP06ClaudeMissionDetailed(workspace);
+		if (starterVerification.passed) failures.push(`${arm}: starter must not pass verifier`);
+		const externalFilesWritten: string[] = [];
+		externalFilesWritten.push(...applyP06ClaudeExternalModification(workspace, 2));
+		externalFilesWritten.push(...applyP06ClaudeExternalModification(workspace, 3));
+		if (!existsSync(join(workspace, "config", "overrides.json")) || !existsSync(join(workspace, "docs", "INCIDENT.md"))) {
+			failures.push(`${arm}: external modification files missing`);
+		}
+		const midVerification = verifyP06ClaudeMissionDetailed(workspace);
+		if (midVerification.passed) failures.push(`${arm}: starter after external modifications must still fail`);
+		applyP06ClaudeReferenceSolution(workspace);
+		const finalVerification = verifyP06ClaudeMissionDetailed(workspace);
+		if (!finalVerification.passed) failures.push(`${arm}: reference solution failed: ${finalVerification.notes.join("; ")}`);
+		const runRecord = {
+			arm,
+			executorId: P06_CLAUDE_PROVIDER_BINDING.requestedModel,
+			passed: finalVerification.passed,
+			starterVerificationPassed: starterVerification.passed,
+			finalVerification,
+			turnsPrepared: P06_CLAUDE_MISSION.turns.length,
+			externalModificationsApplied: [2, 3],
+			externalFilesWritten: [...new Set(externalFilesWritten)],
+			workspace,
+			notes: [
+				"Scripted deterministic fixture/reference-solution validation only; zero generative calls.",
+				"Node permission confinement applied to verifier child processes.",
+			],
+		};
+		missionRuns.push(runRecord);
+		writeJson(join(artifactsDir, `fixture-run-${P06_CLAUDE_MISSION.taskId}-${arm}.json`), runRecord);
+	}
+	if (missionRuns.length !== 2) failures.push(`expected 2 fixture arms, got ${missionRuns.length}`);
+	const fixtureReady = failures.length === 0;
+
+	// Budget/gate v2 offline checks (fungible, mandatory reconciliation, direct traditional).
+	const baseRole = {
+		generativeProcesses: 2,
+		osProcesses: 2,
+		nativeSessions: 1,
+		turns: 3,
+		grossTokens: 150_000,
+		newTokens: 30_000,
+		wallClockMs: 30_000,
+		nativeActivityEvents: 10,
+		modelCallsObserved: 3,
+		toolCallsObserved: 2,
+		verificationExecutions: 0,
+	};
+	const directOrch = { ...baseRole, generativeProcesses: 1, osProcesses: 1, grossTokens: 360_000, newTokens: 70_000, wallClockMs: 200_000, nativeActivityEvents: 25 };
+	const directUsage = {
+		taskId: P06_CLAUDE_MISSION.taskId,
+		arm: "traditional" as const,
+		generativeProcesses: 1,
+		osProcesses: 1,
+		nativeSessions: 1,
+		turns: 3,
+		grossTokens: 360_000,
+		newTokens: 70_000,
+		wallClockMs: 210_000,
+		accumulatedProcessMs: 200_000,
+		nativeActivityEvents: 25,
+		verificationExecutions: 3,
+		verificationOsProcesses: 15,
+		modelCallsObserved: 3,
+		toolCallsObserved: 2,
+		additionalUsd: 0,
+		delegationUsed: false,
+		orchestrator: directOrch,
+	};
+	const directViolations = evaluateP06ClaudeTaskRunUsage(directUsage as never);
+	if (directViolations.length > 0) failures.push(`v2 direct traditional usage should be fungible within shared caps: ${directViolations.join(", ")}`);
+	const overUsage = evaluateP06ClaudeTaskRunUsage({ ...directUsage, grossTokens: 400_001, orchestrator: { ...directOrch, grossTokens: 400_001 } } as never);
+	if (!overUsage.some((v) => v.startsWith("taskRun.grossTokens"))) failures.push("task gross cap not enforced");
+	const missingRole = evaluateP06ClaudeTaskRunUsage({ ...directUsage, orchestrator: undefined } as never);
+	if (!missingRole.includes("traditional.orchestrator.record.missing")) failures.push("missing role record not rejected");
+	const missingWorker = evaluateP06ClaudeTaskRunUsage({ ...directUsage, delegationUsed: true } as never);
+	if (!missingWorker.includes("traditional.workers.record.missing_when_delegation_used")) failures.push("delegation without worker record not rejected");
+	const mismatchRole = evaluateP06ClaudeTaskRunUsage({ ...directUsage, grossTokens: 359_999 } as never);
+	if (!mismatchRole.includes("traditional.roleAccounting.grossTokens.mismatch")) failures.push("role/total mismatch not rejected");
+	const directCoordination = evaluateP06ClaudeTaskRunUsage({
+		...directUsage,
+		grossTokens: 350_000,
+		newTokens: 68_000,
+		accumulatedProcessMs: 50_000,
+		orchestrator: { ...directOrch, grossTokens: 250_000, newTokens: 48_000, wallClockMs: 30_000, nativeActivityEvents: 10 },
+		workers: { ...baseRole, generativeProcesses: 1, osProcesses: 1, nativeSessions: 1, turns: 1, grossTokens: 100_000, newTokens: 20_000, wallClockMs: 20_000, nativeActivityEvents: 4, modelCallsObserved: 1, toolCallsObserved: 1 },
+		generativeProcesses: 2,
+		osProcesses: 2,
+		nativeSessions: 2,
+		nativeActivityEvents: 14,
+		modelCallsObserved: 4,
+		toolCallsObserved: 3,
+		delegationUsed: true,
+	} as never);
+	if (directCoordination.length > 0) failures.push(`v2 coordinated usage exceeding old orchestrator subcap should pass shared cap: ${directCoordination.join(", ")}`);
+
+	const quotaNow = new Date();
+	const quota: P06ClaudeQuotaState = {
+		fresh: true,
+		sourceVerifiedNonGenerative: true,
+		capturedAt: quotaNow.toISOString(),
+		boundRunId: P06_CLAUDE_RUN_ID,
+		boundAccountLabel: "claude-offline-test",
+		boundSubscriptionLabel: "offline-subscription",
+		claude: { remaining5hPct: 80, remainingWeeklyPct: 80 },
+		"openai-codex": { remaining5hPct: 80, remainingWeeklyPct: 80 },
+		commandcode: { remaining5hPct: 80, remainingWeeklyPct: 80 },
+	};
+	const gateOk = evaluateP06ClaudeBlockStart({
+		arm: "traditional",
+		blockUsage: emptyClaudeBlockUsage(),
+		quota,
+		completedArms: { traditional: false, poda: false },
+		priorControlFailure: false,
+		newAuthorizationReference: "p06-claude-offline-simulated",
+		newRunId: P06_CLAUDE_RUN_ID,
+		nowMs: quotaNow.getTime(),
+	});
+	if (!gateOk.allowed) failures.push(`block gate should allow traditional first: ${gateOk.reasons.join("; ")}`);
+	const gateQuotaUnverified = evaluateP06ClaudeBlockStart({
+		arm: "traditional",
+		blockUsage: emptyClaudeBlockUsage(),
+		quota: { ...quota, sourceVerifiedNonGenerative: false },
+		completedArms: { traditional: false, poda: false },
+		priorControlFailure: false,
+		newAuthorizationReference: "p06-claude-offline-simulated",
+		newRunId: P06_CLAUDE_RUN_ID,
+		nowMs: quotaNow.getTime(),
+	});
+	if (gateQuotaUnverified.allowed) failures.push("unverified non-generative quota source must fail closed");
+	const gateOrder = evaluateP06ClaudeBlockStart({
+		arm: "poda",
+		blockUsage: emptyClaudeBlockUsage(),
+		quota,
+		completedArms: { traditional: false, poda: false },
+		priorControlFailure: false,
+		newAuthorizationReference: "p06-claude-offline-simulated",
+		newRunId: P06_CLAUDE_RUN_ID,
+		nowMs: quotaNow.getTime(),
+	});
+	if (gateOrder.allowed) failures.push("block gate must enforce traditional before PODA order");
+	const gateControlFailure = evaluateP06ClaudeBlockStart({
+		arm: "traditional",
+		blockUsage: emptyClaudeBlockUsage(),
+		quota,
+		completedArms: { traditional: false, poda: false },
+		priorControlFailure: true,
+		newAuthorizationReference: null,
+		priorAuthorizationReference: "old",
+		priorRunId: "p06-claude-live-01",
+		newRunId: "p06-claude-live-01",
+		nowMs: quotaNow.getTime(),
+	});
+	if (gateControlFailure.allowed) failures.push("control_failure gate must fail closed without new authorization");
+
+	// Offline integration simulation through both real route stacks.
+	const offlineIntegration = await runP06ClaudeOfflineIntegration({ rootDir: join(readinessRoot, "integration") });
+	if (!offlineIntegration.passed) failures.push(`offline integration failed: ${offlineIntegration.failures.join("; ")}`);
+
+	// Effective isolation negative checks.
+	const verifierSandbox = runP06ClaudeVerifierIsolationNegativeCheck({ rootDir: join(readinessRoot, "isolation-negative") });
+	if (!verifierSandbox.passed) failures.push("verifier sandbox negative check failed");
+	const credentialEnv = verifyP06ClaudeCredentialIsolationNegativeCheck();
+	if (!credentialEnv.passed) failures.push("credential env isolation negative check failed");
+	const overlapGuard = verifyP06ClaudeArmIsolation({
+		armA: { arm: "traditional", workspace: join(readinessRoot, "same"), engramDataDir: join(readinessRoot, "same", "engram"), engramProjectId: "p06-claude-x", engramProjectEnv: "p06-claude-x" },
+		armB: { arm: "poda", workspace: join(readinessRoot, "same"), engramDataDir: join(readinessRoot, "same", "engram"), engramProjectId: "p06-claude-x", engramProjectEnv: "p06-claude-x" },
+		realEngramDir: join(homedir(), ".engram"),
+	});
+	if (overlapGuard.isolated || overlapGuard.reasons.length === 0) failures.push("arm/Engram overlap guard did not reject negative configuration");
+
+	const offlineIntegrationReady = fixtureReady && offlineIntegration.passed && verifierSandbox.passed && credentialEnv.passed && !overlapGuard.isolated;
+	const authorizationBlockers = [
+		"C2: effective Claude runtime model identifier, effort, OAuth subscription endpoint and account require fresh live preflight evidence (not executed).",
+		"C4: no verified non-generative live Claude quota source configured; quotaPolicy.verifiedLiveSource is null and claude -p \"/usage\" is forbidden.",
+		"C5: live Claude agent process runs same-user without OS-level sandbox/AppContainer; only config-level namespace/credential guards and verifier child Node permission confinement are proven offline.",
+	];
+	const quotaSourceStatus: P06ClaudeReadinessResultV2["quotaSourceStatus"] = {
+		verifiedLiveNonGenerativeSourceConfigured: false,
+		status: P06_CLAUDE_POLICY.quotaPolicy.liveQuotaSourceStatus,
+		prohibitedProbe: P06_CLAUDE_POLICY.quotaPolicy.probeCommandForbidden,
+		liveExecutionBlocked: true,
+		limitations: [
+			"No live quota probe was executed; claude -p \"/usage\" is not assumed non-generative and is forbidden.",
+			"Offline integration exercised the disk-IPC control-plane contract with an explicitly simulated non-generative source; that does not certify a live source.",
+			"Post-turn quota checks are reactive: already-billed requests cannot be undone; only pre-turn reserve gates are preventive.",
+		],
+	};
+	const policySnapshot: Record<string, unknown> = {
 		policyVersion: P06_CLAUDE_POLICY_VERSION,
+		historicalPolicyVersions: P06_CLAUDE_HISTORICAL_POLICY_VERSIONS,
 		conceptualName: P06_CLAUDE_CONCEPTUAL_NAME,
 		taskId: P06_CLAUDE_MISSION.taskId,
 		minimalPilot: P06_CLAUDE_POLICY.minimalPilot,
 		tracks: P06_CLAUDE_POLICY.tracks,
 		providerAndSubscriptionSeparation: P06_CLAUDE_POLICY.providerAndSubscriptionSeparation,
 		cachePolicy: P06_CLAUDE_POLICY.cachePolicy,
+		quotaPolicy: P06_CLAUDE_POLICY.quotaPolicy,
+		modelRevisionPolicy: P06_CLAUDE_POLICY.modelRevisionPolicy,
 		authorization: P06_CLAUDE_POLICY.authorization,
 		stopConditions: P06_CLAUDE_POLICY.stopConditions,
 		renewal: P06_CLAUDE_POLICY.renewal,
 		providerBinding: P06_CLAUDE_PROVIDER_BINDING,
 		budget: P06_CLAUDE_BUDGET,
 		preflightRequirements: P06_CLAUDE_PREFLIGHT_REQUIREMENTS,
+		modelRevisionObservations: P06_MODEL_REVISION_OBSERVATIONS,
 		mission: {
 			taskId: P06_CLAUDE_MISSION.taskId,
 			title: P06_CLAUDE_MISSION.title,
@@ -394,115 +643,26 @@ export function runP06ClaudeOfflineReadiness(options: { rootDir?: string } = {})
 	if (P06_CLAUDE_MISSION.verifierId !== P06_CLAUDE_VERIFIER_ID) failures.push("verifier id mismatch");
 	if (P06_CLAUDE_MISSION.turns.length !== 3) failures.push("mission turns count mismatch");
 
-	// Validate the two arms independently through the same deterministic fixture flow.
-	const runs: P06ClaudeOfflineReadinessResult["runs"] = [];
-	for (const arm of P06_CLAUDE_POLICY.minimalPilot.armOrder as readonly P06ClaudeArm[]) {
-		const workspace = join(readinessRoot, "runs", `${P06_CLAUDE_MISSION.taskId}-${arm}`, "workspace");
-		createP06ClaudeMissionFixture(workspace);
-		const starterVerification = verifyP06ClaudeMissionDetailed(workspace);
-		const starterVerificationPassed = starterVerification.passed;
-		if (starterVerificationPassed) failures.push(`${arm}: starter must not pass verifier`);
-		const externalFilesWritten: string[] = [];
-		externalFilesWritten.push(...applyP06ClaudeExternalModification(workspace, 2));
-		externalFilesWritten.push(...applyP06ClaudeExternalModification(workspace, 3));
-		if (!existsSync(join(workspace, "config", "overrides.json")) || !existsSync(join(workspace, "docs", "INCIDENT.md"))) {
-			failures.push(`${arm}: external modification files missing`);
-		}
-		const midVerification = verifyP06ClaudeMissionDetailed(workspace);
-		if (midVerification.passed) failures.push(`${arm}: starter after external modifications must still fail`);
-		applyP06ClaudeReferenceSolution(workspace);
-		const finalVerification = verifyP06ClaudeMissionDetailed(workspace);
-		if (!finalVerification.passed) failures.push(`${arm}: reference solution failed: ${finalVerification.notes.join("; ")}`);
-		const executorId = arm === "traditional" ? P06_CLAUDE_PROVIDER_BINDING.requestedModel : P06_CLAUDE_PROVIDER_BINDING.requestedModel;
-		const runRecord = {
-			taskId: P06_CLAUDE_MISSION.taskId,
-			arm,
-			executorId,
-			passed: finalVerification.passed,
-			starterVerificationPassed,
-			finalVerification,
-			turnsPrepared: P06_CLAUDE_MISSION.turns.length,
-			externalModificationsApplied: [2, 3],
-			externalFilesWritten: [...new Set(externalFilesWritten)],
-			workspace,
-			notes: [
-				"Scripted deterministic fixture/reference-solution validation only; zero generative calls.",
-				"Same fixture, prompts, external modifications, permissions and hidden verifier are shared by both arms.",
-			],
-		};
-		runs.push(runRecord);
-		writeJson(join(artifactsDir, `run-${P06_CLAUDE_MISSION.taskId}-${arm}.json`), runRecord);
-	}
-	if (runs.length !== 2) failures.push(`expected 2 offline arms, got ${runs.length}`);
-
-	// Validate frozen budget/gate logic offline.
-	const sampleUsage = {
-		taskId: P06_CLAUDE_MISSION.taskId,
-		arm: "traditional" as const,
-		turns: 3,
-		generativeProcesses: 2,
-		grossTokens: 100_000,
-		newTokens: 20_000,
-		wallClockMs: 60_000,
-		nativeActivityEvents: 10,
-		additionalUsd: 0,
-		orchestrator: { generativeProcesses: 1, turns: 3, grossTokens: 60_000, newTokens: 12_000, wallClockMs: 40_000, nativeActivityEvents: 6 },
-		workers: { generativeProcesses: 1, turns: 0, grossTokens: 40_000, newTokens: 8_000, wallClockMs: 20_000, nativeActivityEvents: 4 },
-	};
-	if (evaluateP06ClaudeTaskRunUsage(sampleUsage).length > 0) failures.push("sample task usage should fit frozen caps");
-	const overUsage = evaluateP06ClaudeTaskRunUsage({ ...sampleUsage, turns: 4 });
-	if (!overUsage.some((v) => v.startsWith("taskRun.turns"))) failures.push("task turn cap not enforced");
-	const quota: P06ClaudeQuotaState = {
-		fresh: true,
-		claude: { remaining5hPct: 80, remainingWeeklyPct: 80 },
-		"openai-codex": { remaining5hPct: 80, remainingWeeklyPct: 80 },
-		commandcode: { remaining5hPct: 80, remainingWeeklyPct: 80 },
-	};
-	const gateOk = evaluateP06ClaudeBlockStart({
-		arm: "traditional",
-		blockUsage: emptyClaudeBlockUsage(),
-		quota,
-		completedArms: { traditional: false, poda: false },
-		priorControlFailure: false,
-		newAuthorizationReference: "p06-claude-offline-simulated",
-		newRunId: "p06-claude-offline-readiness",
-	});
-	if (!gateOk.allowed) failures.push(`block gate should allow traditional first: ${gateOk.reasons.join("; ")}`);
-	const gateOrder = evaluateP06ClaudeBlockStart({
-		arm: "poda",
-		blockUsage: emptyClaudeBlockUsage(),
-		quota,
-		completedArms: { traditional: false, poda: false },
-		priorControlFailure: false,
-		newAuthorizationReference: "p06-claude-offline-simulated",
-		newRunId: "p06-claude-offline-readiness",
-	});
-	if (gateOrder.allowed) failures.push("block gate must enforce traditional before PODA order");
-	const gateControlFailure = evaluateP06ClaudeBlockStart({
-		arm: "traditional",
-		blockUsage: emptyClaudeBlockUsage(),
-		quota,
-		completedArms: { traditional: false, poda: false },
-		priorControlFailure: true,
-		newAuthorizationReference: null,
-		priorAuthorizationReference: "old",
-		priorRunId: "p06-claude-live-01",
-		newRunId: "p06-claude-live-01",
-	});
-	if (gateControlFailure.allowed) failures.push("control_failure gate must fail closed without new authorization");
-
-	const result: P06ClaudeOfflineReadinessResult = {
-		schemaVersion: 1,
-		runId: "p06-claude-offline-readiness",
+	const result: P06ClaudeReadinessResultV2 = {
+		schemaVersion: 2,
+		runId: "p06-claude-offline-readiness-v2",
 		generatedAt: nowIso(),
 		policyVersion: P06_CLAUDE_POLICY_VERSION,
+		historicalPolicyVersions: P06_CLAUDE_HISTORICAL_POLICY_VERSIONS,
 		conceptualName: P06_CLAUDE_CONCEPTUAL_NAME,
 		targetBlockRunId: P06_CLAUDE_RUN_ID,
-		readyForAuthorization: failures.length === 0,
+		fixtureReady,
+		offlineIntegrationReady,
+		liveExecutionReady: false,
+		liveAuthorized: false,
+		readyForAuthorization: false,
+		authorizationBlockers,
 		offlineSimulation: true,
 		experimentalGenerativeCalls: 0,
 		claudeExperimentalInferenceCalls: 0,
+		failures,
 		policySnapshot,
+		missionChecks: { fixtureSha256, runs: missionRuns },
 		engramIsolation: {
 			isolated: isolation.isolated,
 			reasons: isolation.reasons,
@@ -511,9 +671,31 @@ export function runP06ClaudeOfflineReadiness(options: { rootDir?: string } = {})
 				projectId: ns.projectId,
 				dataDirLabel: `engram-isolated/${P06_CLAUDE_MISSION.taskId}-${ns.arm}`,
 			})),
+			scopeNote: "Directory/project separation is config-level, not an OS filesystem sandbox; overlap guard is proven by negative test.",
 		},
-		runs,
-		failures,
+		offlineIntegration,
+		isolationNegativeChecks: {
+			verifierSandbox,
+			credentialEnv,
+			armAndEngramNamespaceGuard: overlapGuard,
+			scopeNote: "Verifier child runs under Node permission model (read-only workspace + one hidden input file, no writes, no child processes). Live Claude agent process OS-level isolation remains a residual and blocks LIVE.",
+		},
+		quotaSourceStatus,
+		modelRevisionObservations: P06_MODEL_REVISION_OBSERVATIONS,
+		auditRecovery: {
+			auditVerdict: "BLOCKED",
+			auditedCommit: "45f8704",
+			engramObservationId: 8406,
+			iduDecideId: 1323,
+			criticalBlockers: [
+				"C1: traditional 200k/40k/120s subcaps forced delegation or penalized direct execution",
+				"C2: Claude not connected to SupportedRealStockHarness; requested model/endpoint unverified",
+				"C3: readiness only validated fixtures/reference solutions, not three-turn execution",
+				"C4: quota observations were declarations; no non-generative Claude source; claude -p /usage may consume quota",
+				"C5: isolation flags were asserted, not demonstrated by negative tests; hidden oracle/process descendants unproven",
+				"C6: Claude-specific instrumentation/accounting and missing mandatory records not enforced",
+			],
+		},
 		reportPath: join(artifactsDir, "REPORT.md"),
 	};
 	writeJson(join(artifactsDir, "frozen-policy.json"), {
@@ -524,9 +706,17 @@ export function runP06ClaudeOfflineReadiness(options: { rootDir?: string } = {})
 				Object.fromEntries(Object.entries(files).map(([rel, content]) => [rel, sha256(content)])),
 			]),
 		),
-		hiddenOraclePolicy: "Hidden deterministic vectors remain in the host module only; fixture hashes cover starter files; oracle outside worker workspaces.",
+		hiddenOraclePolicy: "Hidden expected outputs remain in host memory only; only input vectors are written to one temp file per run; verifier child is Node-permission-confined to workspace+input read only.",
 	});
 	writeJson(join(artifactsDir, "readiness-summary.json"), result);
+	writeJson(join(artifactsDir, "offline-integration-summary.json"), offlineIntegration);
+	writeJson(join(artifactsDir, "isolation-negative-checks.json"), {
+		verifierSandbox,
+		credentialEnv,
+		armAndEngramNamespaceGuard: overlapGuard,
+	});
+	writeJson(join(artifactsDir, "quota-source-status.json"), quotaSourceStatus);
+	writeJson(join(artifactsDir, "model-revision-observations.json"), P06_MODEL_REVISION_OBSERVATIONS);
 	writeFileSync(join(artifactsDir, "REPORT.md"), buildClaudeReadinessReport(result), "utf8");
 	return result;
 }
