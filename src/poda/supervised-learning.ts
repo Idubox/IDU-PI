@@ -61,6 +61,7 @@ export type FailureAttributionKind =
 	| "none"
 	| "model"
 	| "tool_or_resolver"
+	| "context_compaction"
 	| "controller"
 	| "provider_availability"
 	| "budget_or_quota"
@@ -75,19 +76,35 @@ export interface ExperienceEligibilityDimensions {
 	readonly causalEligible: boolean;
 }
 
+export interface TokenBoundsPair {
+	readonly lowerInclusive: number;
+	readonly conservativeUpperDisjoint: number;
+}
+
 export interface NormalizedExperienceEntry {
 	readonly record: ExperienceRecord;
 	readonly bucket: NormalizedEvidenceBucket;
 	readonly canonicalModel: string;
 	readonly provider: string;
 	readonly harness: string;
+	readonly modality: string;
+	readonly taskFamily: string | null;
+	readonly resolverVersion: string | null;
+	readonly compressorVersion: string | null;
+	readonly backpackFingerprint: string | null;
+	readonly sessionState: string;
 	readonly failureAttribution: FailureAttributionKind;
 	readonly providerRateLimited429: boolean;
 	readonly causalEligible: boolean;
 	readonly eligibilityDimensions: ExperienceEligibilityDimensions;
 	readonly telemetryAdjusted: boolean;
 	readonly effectiveNewTokens: number | null;
+	readonly effectiveNewTokensExact: number | null;
+	readonly effectiveNewTokensBounds: TokenBoundsPair | null;
 	readonly effectiveGrossTokens: number | null;
+	readonly effectiveGrossTokensExact: number | null;
+	readonly effectiveGrossTokensBounds: TokenBoundsPair | null;
+	readonly effectiveTokensBoundedOnly: boolean;
 	readonly effectiveLatencyMs: number | null;
 	readonly activeCorrections: readonly HistoricalEvidenceCorrectionRecord[];
 	readonly appliedTelemetryCorrections: readonly TelemetryCorrectionRecord[];
@@ -142,6 +159,7 @@ function classifyRecordAttribution(
 	const activeFindings = unitSpecific.length > 0 ? unitSpecific : allFindings;
 
 	const has429 = activeFindings.some((f) => f.category === "provider_rate_limit_http_429");
+	const hasCompactionLoss = activeFindings.some((f) => f.category === "context_compaction_information_loss");
 	const hasResolverDefect = activeFindings.some((f) => f.category === "poda_resolver_failure");
 	const hasModelFormatDefect = activeFindings.some((f) => f.category === "model_format_error");
 	const hasSpecAmbiguity = activeFindings.some((f) => f.category === "prompt_verifier_ambiguity");
@@ -161,6 +179,9 @@ function classifyRecordAttribution(
 		/budget|quota/.test(interCause)
 	) {
 		return { attribution: "budget_or_quota", rateLimited429: false };
+	}
+	if (hasCompactionLoss || /compaction_loss|omitted_during_compaction/.test(failClass)) {
+		return { attribution: "context_compaction", rateLimited429: false };
 	}
 	if (hasResolverDefect || /tool|resolver|codegraph|unknown_tool/.test(failClass)) {
 		return { attribution: "tool_or_resolver", rateLimited429: false };
@@ -242,6 +263,7 @@ export function buildSupervisedExperienceCorpus(params: {
 		none: 0,
 		model: 0,
 		tool_or_resolver: 0,
+		context_compaction: 0,
 		controller: 0,
 		provider_availability: 0,
 		budget_or_quota: 0,
@@ -255,18 +277,27 @@ export function buildSupervisedExperienceCorpus(params: {
 		const provider = (rec.configuration.effectiveProvider ?? rec.configuration.harness ?? "unknown").toLowerCase();
 		const harness = (rec.configuration.harness ?? "none").toLowerCase();
 		const canonicalModel = normalizeCanonicalModelName(rec.configuration.model, provider);
+		const modality = (rec.configuration.modality ?? "unknown").toLowerCase();
+		const taskFamily = rec.task.taskFamily ?? null;
+		const resolverVersion = rec.configuration.resolverVersion ?? null;
+		const compressorVersion = rec.configuration.compressorVersion ?? null;
+		const backpackFingerprint = rec.configuration.backpackFingerprint ?? null;
+		const sessionState = rec.configuration.sessionState ?? "unknown";
 		const { attribution, rateLimited429 } = classifyRecordAttribution(rec, histCorrs);
 
 		let effNew = rec.consumption.tokens?.newTokens ?? null;
 		let effGross = rec.consumption.tokens?.grossTokens ?? null;
 		const effLat = rec.consumption.latencyMs ?? null;
+		let exactOverrideFromTel = false;
 		for (const tc of telCorrs) {
 			if (tc.targetExperienceIds.length === 1) {
 				if (typeof tc.correctedValues?.cumulativeNewTokens === "number") {
 					effNew = tc.correctedValues.cumulativeNewTokens;
+					exactOverrideFromTel = true;
 				}
 				if (typeof tc.correctedValues?.cumulativeGrossTokens === "number") {
 					effGross = tc.correctedValues.cumulativeGrossTokens;
+					exactOverrideFromTel = true;
 				}
 			} else {
 				const idx = tc.targetExperienceIds.indexOf(rec.experienceId);
@@ -274,9 +305,52 @@ export function buildSupervisedExperienceCorpus(params: {
 				if (bd) {
 					effNew = bd.incrementalNewTokens;
 					effGross = bd.incrementalGrossTokens;
+					exactOverrideFromTel = true;
 				}
 			}
 		}
+
+		const tok = rec.consumption.tokens;
+		const isReasoningUncertain =
+			!exactOverrideFromTel &&
+			Boolean(
+				tok?.reasoningInclusionUncertain ||
+					(tok?.reasoningAccountingMode === "unknown" &&
+						typeof tok.reasoningTokens === "number" &&
+						tok.reasoningTokens > 0) ||
+					(tok?.exactNewTokens === null && tok?.newTokensBounds != null),
+			);
+		const rawNewBounds = tok?.newTokensBounds ?? null;
+		const rawGrossBounds = tok?.grossTokensBounds ?? null;
+		const reasoningTok = typeof tok?.reasoningTokens === "number" ? tok.reasoningTokens : 0;
+
+		const effectiveNewTokensExact: number | null = isReasoningUncertain
+			? null
+			: (tok?.exactNewTokens !== undefined ? tok.exactNewTokens : effNew);
+		const effectiveGrossTokensExact: number | null = isReasoningUncertain
+			? null
+			: (tok?.exactGrossTokens !== undefined ? tok.exactGrossTokens : effGross);
+
+		const effectiveNewTokensBounds: TokenBoundsPair | null =
+			rawNewBounds
+				? { lowerInclusive: rawNewBounds.lowerInclusive, conservativeUpperDisjoint: rawNewBounds.conservativeUpperDisjoint }
+				: typeof effNew === "number"
+					? {
+							lowerInclusive: effNew,
+							conservativeUpperDisjoint: isReasoningUncertain ? effNew + reasoningTok : effNew,
+						}
+					: null;
+		const effectiveGrossTokensBounds: TokenBoundsPair | null =
+			rawGrossBounds
+				? { lowerInclusive: rawGrossBounds.lowerInclusive, conservativeUpperDisjoint: rawGrossBounds.conservativeUpperDisjoint }
+				: typeof effGross === "number"
+					? {
+							lowerInclusive: effGross,
+							conservativeUpperDisjoint: isReasoningUncertain ? effGross + reasoningTok : effGross,
+						}
+					: null;
+		const effectiveTokensBoundedOnly =
+			effectiveNewTokensExact === null && effectiveNewTokensBounds !== null;
 
 		const exclusionReasons: string[] = [];
 		const isSimulated = rec.sourceKind === "synthetic_fixture";
@@ -354,13 +428,24 @@ export function buildSupervisedExperienceCorpus(params: {
 			canonicalModel,
 			provider,
 			harness,
+			modality,
+			taskFamily,
+			resolverVersion,
+			compressorVersion,
+			backpackFingerprint,
+			sessionState,
 			failureAttribution: attribution,
 			providerRateLimited429: rateLimited429,
 			causalEligible,
 			eligibilityDimensions,
 			telemetryAdjusted: telCorrs.length > 0,
-			effectiveNewTokens: effNew,
-			effectiveGrossTokens: effGross,
+			effectiveNewTokens: effectiveNewTokensExact,
+			effectiveNewTokensExact,
+			effectiveNewTokensBounds,
+			effectiveGrossTokens: effectiveGrossTokensExact,
+			effectiveGrossTokensExact,
+			effectiveGrossTokensBounds,
+			effectiveTokensBoundedOnly,
 			effectiveLatencyMs: effLat,
 			activeCorrections: histCorrs,
 			appliedTelemetryCorrections: telCorrs,
@@ -401,14 +486,36 @@ export interface PredictionQuerySpec {
 	readonly provider: string | null;
 	readonly model: string | null;
 	readonly effort?: ReasoningEffort | null;
+	readonly modality?: string | null;
+	readonly taskFamily?: string | null;
+	readonly resolverVersion?: string | null;
+	readonly compressorVersion?: string | null;
+	readonly backpackFingerprint?: string | null;
+	readonly sessionState?: string | null;
 	readonly minEvidenceSamples?: number;
 }
+
+export type PredictionStratumGroupingScope =
+	| "exact_context_stratum"
+	| "same_modality_broadened_context"
+	| "exact_harness_provider_model_no_subaxes"
+	| "same_harness_canonical_model_same_modality"
+	| "cross_modality_or_cross_provider_blocked"
+	| "none";
 
 export interface DeterministicOutcomePrediction {
 	readonly sufficientEvidence: boolean;
 	readonly eligibleOutcomeSampleSize: number;
 	readonly totalMatchedRecordsIncludingAvailability: number;
-	readonly matchPrecision: "exact_harness_provider_model" | "same_harness_canonical_model" | "task_and_route_only" | "none";
+	readonly matchPrecision:
+		| "exact_stratum_full"
+		| "exact_harness_provider_model"
+		| "same_harness_canonical_model"
+		| "task_and_route_only"
+		| "none";
+	readonly groupingScope: PredictionStratumGroupingScope;
+	readonly precisionDowngradeReasons: readonly string[];
+	readonly explicitUncertaintyWarnings: readonly string[];
 	readonly confidenceGrade: ConfidenceGrade;
 	readonly successProbability: {
 		readonly observedRate: number;
@@ -417,7 +524,15 @@ export interface DeterministicOutcomePrediction {
 		readonly total: number;
 	} | null;
 	readonly newTokens: PredictiveRangeSummary | null;
+	readonly newTokensBounds?: {
+		readonly lowerInclusive: PredictiveRangeSummary;
+		readonly conservativeUpperDisjoint: PredictiveRangeSummary;
+	} | null;
 	readonly grossTokens: PredictiveRangeSummary | null;
+	readonly grossTokensBounds?: {
+		readonly lowerInclusive: PredictiveRangeSummary;
+		readonly conservativeUpperDisjoint: PredictiveRangeSummary;
+	} | null;
 	readonly latencyMs: PredictiveRangeSummary | null;
 	readonly meteredCostUsd: PredictiveRangeSummary | null;
 	readonly apiEquivalentUsd: PredictiveRangeSummary | null;
@@ -466,6 +581,15 @@ export function predictTaskOutcome(
 	const qHarness = (query.harness ?? "none").toLowerCase();
 	const qModelExact = (query.model ?? "unknown").toLowerCase();
 	const qCanonical = normalizeCanonicalModelName(query.model, qProvider);
+	const qModality = query.modality && query.modality.trim() ? query.modality.trim().toLowerCase() : null;
+	const qTaskFamily = query.taskFamily ?? null;
+	const qResolverVersion = query.resolverVersion ?? null;
+	const qCompressorVersion = query.compressorVersion ?? null;
+	const qBackpackFingerprint = query.backpackFingerprint ?? null;
+	const qSessionState = query.sessionState && query.sessionState !== "unknown" ? query.sessionState : null;
+	const hasSubAxes = Boolean(
+		qTaskFamily || qResolverVersion || qCompressorVersion || qBackpackFingerprint || qSessionState,
+	);
 
 	const nonSimEntries = corpus.normalizedEntries.filter(
 		(e) =>
@@ -487,31 +611,79 @@ export function predictTaskOutcome(
 			? Math.round(((providerAvailabilityRuns.length - rateLimit429Count) / providerAvailabilityRuns.length) * 1000) / 1000
 			: null;
 
-	// 2. Outcome & consumption strata: NEVER conflate different harnesses/providers blindly
+	// 2. Outcome & consumption strata: NEVER conflate different harnesses/providers OR different modalities (`stock_s0` vs `poda_resolve`)!
 	const byTaskAndRoute = nonSimEntries.filter(
 		(e) => e.record.task.taskClass === query.taskClass && e.record.configuration.routeClass === query.routeClass,
 	);
-	const exactTupleMatches = byTaskAndRoute.filter(
+	const modalityCompatible =
+		qModality && qModality !== "unknown"
+			? byTaskAndRoute.filter((e) => e.modality === qModality)
+			: byTaskAndRoute;
+	const exactTupleMatches = modalityCompatible.filter(
 		(e) =>
 			e.harness === qHarness &&
 			e.provider === qProvider &&
 			((e.record.configuration.model ?? "unknown").toLowerCase() === qModelExact || e.canonicalModel === qCanonical),
 	);
-	const sameHarnessCanonMatches = byTaskAndRoute.filter(
+	const fullStratumMatches = hasSubAxes
+		? exactTupleMatches.filter(
+				(e) =>
+					(!qTaskFamily || e.taskFamily === qTaskFamily) &&
+					(!qResolverVersion || e.resolverVersion === qResolverVersion) &&
+					(!qCompressorVersion || e.compressorVersion === qCompressorVersion) &&
+					(!qBackpackFingerprint || e.backpackFingerprint === qBackpackFingerprint) &&
+					(!qSessionState || e.sessionState === qSessionState),
+			)
+		: exactTupleMatches;
+	const sameHarnessCanonMatches = modalityCompatible.filter(
 		(e) => e.harness === qHarness && e.canonicalModel === qCanonical,
 	);
 
+	const countEligibleOutcome = (slice: readonly NormalizedExperienceEntry[]) =>
+		slice.filter(
+			(e) =>
+				e.eligibilityDimensions.qualityEligible &&
+				e.eligibilityDimensions.causalEligible &&
+				e.record.outcome.verifiedPass !== null,
+		).length;
+
 	let chosenSlice: readonly NormalizedExperienceEntry[] = [];
 	let matchPrecision: DeterministicOutcomePrediction["matchPrecision"] = "none";
-	if (exactTupleMatches.length > 0) {
+	let groupingScope: PredictionStratumGroupingScope = "none";
+	const precisionDowngradeReasons: string[] = [];
+	const explicitUncertaintyWarnings: string[] = [];
+
+	if (hasSubAxes && countEligibleOutcome(fullStratumMatches) >= minSamples) {
+		chosenSlice = fullStratumMatches;
+		matchPrecision = "exact_stratum_full";
+		groupingScope = "exact_context_stratum";
+	} else if (exactTupleMatches.length > 0) {
 		chosenSlice = exactTupleMatches;
 		matchPrecision = "exact_harness_provider_model";
+		if (hasSubAxes) {
+			groupingScope = "same_modality_broadened_context";
+			const msg = `Broadened across taskFamily/resolverVersion/compressorVersion/backpackFingerprint/sessionState within same (modality=${qModality ?? "unspecified"}, harness=${qHarness}, provider=${qProvider}, model=${qCanonical}) to avoid tiny-sample fragmentation; lower precision with explicit uncertainty.`;
+			precisionDowngradeReasons.push(msg);
+			explicitUncertaintyWarnings.push(msg);
+		} else {
+			groupingScope = "exact_harness_provider_model_no_subaxes";
+		}
 	} else if (sameHarnessCanonMatches.length > 0) {
 		chosenSlice = sameHarnessCanonMatches;
 		matchPrecision = "same_harness_canonical_model";
+		groupingScope = "same_harness_canonical_model_same_modality";
+		const msg = `Pooled across provider tiers matching canonical model "${qCanonical}" under modality=${qModality ?? "unspecified"} (lower precision; explicit uncertainty).`;
+		precisionDowngradeReasons.push(msg);
+		explicitUncertaintyWarnings.push(msg);
 	} else if (byTaskAndRoute.length > 0) {
 		chosenSlice = byTaskAndRoute;
 		matchPrecision = "task_and_route_only";
+		groupingScope = "cross_modality_or_cross_provider_blocked";
+		const msg = qModality
+			? `No matched runs under modality=${qModality}; cross-modality/cross-provider history blocked from point prediction.`
+			: "No direct harness/provider/model history; cross-provider inference withheld.";
+		precisionDowngradeReasons.push(msg);
+		explicitUncertaintyWarnings.push(msg);
 	}
 
 	const eligibleOutcomeRuns = chosenSlice.filter(
@@ -535,7 +707,7 @@ export function predictTaskOutcome(
 		abstentionReasons.push(`No prior empirical runs for taskClass=${query.taskClass} and routeClass=${query.routeClass}.`);
 	} else if (matchPrecision === "task_and_route_only") {
 		abstentionReasons.push(
-			`No direct empirical history for (${qHarness}, ${qProvider}, ${qCanonical}); cross-provider/harness inference withheld.`,
+			`No direct empirical history for (${qHarness}, ${qProvider}, ${qCanonical}, modality=${qModality ?? "unspecified"}); cross-provider/cross-modality inference withheld.`,
 		);
 	}
 	if (nOutcome < minSamples) {
@@ -546,7 +718,9 @@ export function predictTaskOutcome(
 
 	const sufficientEvidence =
 		nOutcome >= minSamples &&
-		(matchPrecision === "exact_harness_provider_model" || matchPrecision === "same_harness_canonical_model");
+		(matchPrecision === "exact_stratum_full" ||
+			matchPrecision === "exact_harness_provider_model" ||
+			matchPrecision === "same_harness_canonical_model");
 
 	if (!sufficientEvidence) {
 		return {
@@ -554,10 +728,15 @@ export function predictTaskOutcome(
 			eligibleOutcomeSampleSize: nOutcome,
 			totalMatchedRecordsIncludingAvailability: chosenSlice.length,
 			matchPrecision,
+			groupingScope,
+			precisionDowngradeReasons,
+			explicitUncertaintyWarnings,
 			confidenceGrade: classifyConfidenceGrade(nOutcome),
 			successProbability: null,
 			newTokens: null,
+			newTokensBounds: null,
 			grossTokens: null,
+			grossTokensBounds: null,
 			latencyMs: null,
 			meteredCostUsd: null,
 			apiEquivalentUsd: null,
@@ -582,6 +761,31 @@ export function predictTaskOutcome(
 	const observedRate = Math.round((passes / nOutcome) * 1000) / 1000;
 	const wilsonLower = computeWilsonLowerBound95(passes, nOutcome);
 
+	const exactNewSummary = summarizeNumericSeries(
+		consumptionRuns.map((e) => e.effectiveNewTokensExact).filter((v): v is number => v !== null),
+	);
+	const exactGrossSummary = summarizeNumericSeries(
+		consumptionRuns.map((e) => e.effectiveGrossTokensExact).filter((v): v is number => v !== null),
+	);
+	const newLowerSummary = summarizeNumericSeries(
+		consumptionRuns.map((e) => e.effectiveNewTokensBounds?.lowerInclusive).filter((v): v is number => typeof v === "number"),
+	);
+	const newUpperSummary = summarizeNumericSeries(
+		consumptionRuns.map((e) => e.effectiveNewTokensBounds?.conservativeUpperDisjoint).filter((v): v is number => typeof v === "number"),
+	);
+	const grossLowerSummary = summarizeNumericSeries(
+		consumptionRuns.map((e) => e.effectiveGrossTokensBounds?.lowerInclusive).filter((v): v is number => typeof v === "number"),
+	);
+	const grossUpperSummary = summarizeNumericSeries(
+		consumptionRuns.map((e) => e.effectiveGrossTokensBounds?.conservativeUpperDisjoint).filter((v): v is number => typeof v === "number"),
+	);
+	const hasBoundedTokenRuns = consumptionRuns.some((e) => e.effectiveTokensBoundedOnly);
+	if (hasBoundedTokenRuns) {
+		explicitUncertaintyWarnings.push(
+			"Some or all matched runs carry bounded tokens (`reasoningInclusionUncertain`); exact point summary kept null where uncertain and conservative [lowerInclusive, upperDisjoint] bounds are exposed.",
+		);
+	}
+
 	const q5hVals: number[] = [];
 	const qWkVals: number[] = [];
 	for (const e of consumptionRuns) {
@@ -596,6 +800,9 @@ export function predictTaskOutcome(
 		eligibleOutcomeSampleSize: nOutcome,
 		totalMatchedRecordsIncludingAvailability: chosenSlice.length,
 		matchPrecision,
+		groupingScope,
+		precisionDowngradeReasons,
+		explicitUncertaintyWarnings,
 		confidenceGrade: classifyConfidenceGrade(nOutcome),
 		successProbability: {
 			observedRate,
@@ -603,12 +810,16 @@ export function predictTaskOutcome(
 			passes,
 			total: nOutcome,
 		},
-		newTokens: summarizeNumericSeries(
-			consumptionRuns.map((e) => e.effectiveNewTokens).filter((v): v is number => v !== null),
-		),
-		grossTokens: summarizeNumericSeries(
-			consumptionRuns.map((e) => e.effectiveGrossTokens).filter((v): v is number => v !== null),
-		),
+		newTokens: hasBoundedTokenRuns && !exactNewSummary ? null : exactNewSummary,
+		newTokensBounds:
+			newLowerSummary && newUpperSummary
+				? { lowerInclusive: newLowerSummary, conservativeUpperDisjoint: newUpperSummary }
+				: null,
+		grossTokens: hasBoundedTokenRuns && !exactGrossSummary ? null : exactGrossSummary,
+		grossTokensBounds:
+			grossLowerSummary && grossUpperSummary
+				? { lowerInclusive: grossLowerSummary, conservativeUpperDisjoint: grossUpperSummary }
+				: null,
 		latencyMs: summarizeNumericSeries(
 			consumptionRuns.map((e) => e.effectiveLatencyMs).filter((v): v is number => v !== null),
 		),
@@ -629,7 +840,7 @@ export function predictTaskOutcome(
 			chosenSlice.length > 0 ? Math.round((nInterrupted / chosenSlice.length) * 1000) / 1000 : null,
 		reworkRiskRate: Math.round((reworkRuns / nOutcome) * 1000) / 1000,
 		abstentionReasons: [],
-		rationale: `Predicted conservatively from n=${nOutcome} ${matchPrecision} run(s) (${passes}/${nOutcome} verified pass, Wilson95 LB=${wilsonLower ?? "null"}); descriptive min/max only, not calibrated PIs.`,
+		rationale: `Predicted conservatively from n=${nOutcome} ${matchPrecision} (${groupingScope}) run(s) (${passes}/${nOutcome} verified pass, Wilson95 LB=${wilsonLower ?? "null"}); descriptive min/max only, not calibrated PIs.`,
 	};
 }
 
@@ -1792,6 +2003,8 @@ export interface ChronologicalReplayStep {
 	readonly observedOutcome: {
 		readonly verifiedPass: boolean | null;
 		readonly newTokens: number | null;
+		readonly newTokensBounds?: TokenBoundsPair | null;
+		readonly tokensBoundedOnly?: boolean;
 		readonly latencyMs: number | null;
 	};
 	readonly priorSampleCount: number;
@@ -1903,6 +2116,12 @@ export function runChronologicalOfflineReplay(params: {
 			harness: current.harness,
 			provider: current.provider,
 			model: current.record.configuration.model,
+			modality: current.modality === "unknown" ? null : current.modality,
+			taskFamily: current.taskFamily,
+			resolverVersion: current.resolverVersion,
+			compressorVersion: current.compressorVersion,
+			backpackFingerprint: current.backpackFingerprint,
+			sessionState: current.sessionState,
 			minEvidenceSamples: params.minSamplesForEstimates ?? 3,
 		});
 
@@ -1972,7 +2191,9 @@ export function runChronologicalOfflineReplay(params: {
 			observedTuple,
 			observedOutcome: {
 				verifiedPass: current.record.outcome.verifiedPass,
-				newTokens: current.effectiveNewTokens,
+				newTokens: current.effectiveNewTokensExact,
+				newTokensBounds: current.effectiveNewTokensBounds,
+				tokensBoundedOnly: current.effectiveTokensBoundedOnly,
 				latencyMs: current.effectiveLatencyMs,
 			},
 			priorSampleCount: priorRaw.length,
@@ -2089,6 +2310,11 @@ export interface ShadowLearningRecommendationRecord {
 		readonly model: string | null;
 		readonly effort: ReasoningEffort | null;
 		readonly backpackFingerprint: string | null;
+		readonly modality?: string | null;
+		readonly taskFamily?: string | null;
+		readonly resolverVersion?: string | null;
+		readonly compressorVersion?: string | null;
+		readonly sessionState?: string | null;
 	};
 	readonly predictorRecommendation: {
 		readonly recommendedRoute: RouteClass;
@@ -2159,7 +2385,10 @@ export interface ShadowDeviationRecord {
 		readonly processTermination: string;
 		readonly interruptionCause: string | null;
 		readonly newTokens: number | null;
+		readonly newTokensBounds?: TokenBoundsPair | null;
+		readonly tokensBoundedOnly?: boolean;
 		readonly grossTokens: number | null;
+		readonly grossTokensBounds?: TokenBoundsPair | null;
 		readonly latencyMs: number | null;
 		readonly meteredCostUsd: number | null;
 		readonly apiEquivalentUsd: number | null;
@@ -2171,6 +2400,7 @@ export interface ShadowDeviationRecord {
 		readonly expectedPassRatePredicted: number | null;
 		readonly predictedNewTokensMedian: number | null;
 		readonly newTokensActualMinusPredictedMedian: number | null;
+		readonly newTokensIntervalDistanceError?: number | null;
 		readonly predictedLatencyMsMedian: number | null;
 		readonly latencyMsActualMinusPredictedMedian: number | null;
 	};
@@ -2213,6 +2443,11 @@ export interface ShadowEvaluationInput {
 	readonly actualModel: string | null;
 	readonly actualEffort: ReasoningEffort | null;
 	readonly actualBackpackFingerprint: string | null;
+	readonly actualModality?: string | null;
+	readonly actualTaskFamily?: string | null;
+	readonly actualResolverVersion?: string | null;
+	readonly actualCompressorVersion?: string | null;
+	readonly actualSessionState?: string | null;
 	readonly corpus: SupervisedExperienceCorpus;
 	readonly discoveredCandidates?: readonly DiscoveredModelCandidate[];
 	readonly availableClis?: ReadonlySet<string>;
@@ -2256,6 +2491,12 @@ export function buildShadowLearningRecommendation(
 		provider: actualProvider,
 		model: input.actualModel,
 		effort: input.actualEffort,
+		modality: input.actualModality ?? null,
+		taskFamily: input.actualTaskFamily ?? null,
+		resolverVersion: input.actualResolverVersion ?? null,
+		compressorVersion: input.actualCompressorVersion ?? null,
+		backpackFingerprint: input.actualBackpackFingerprint,
+		sessionState: input.actualSessionState ?? null,
 		minEvidenceSamples: minSamples,
 	});
 
@@ -2443,6 +2684,11 @@ export function buildShadowLearningRecommendation(
 			model: input.actualModel,
 			effort: input.actualEffort,
 			backpackFingerprint: input.actualBackpackFingerprint,
+			modality: input.actualModality ?? null,
+			taskFamily: input.actualTaskFamily ?? null,
+			resolverVersion: input.actualResolverVersion ?? null,
+			compressorVersion: input.actualCompressorVersion ?? null,
+			sessionState: input.actualSessionState ?? null,
 		},
 		predictorRecommendation: {
 			recommendedRoute: recRoute,
@@ -2540,14 +2786,55 @@ export function createShadowDeviationRecord(params: {
 	recordedAt?: string;
 }): ShadowDeviationRecord {
 	const pred = params.shadow.predictorRecommendation.preStepPrediction;
-	const actualNew = params.experience.consumption.tokens?.newTokens ?? null;
-	const actualGross = params.experience.consumption.tokens?.grossTokens ?? null;
+	const tok = params.experience.consumption.tokens;
+	const isReasoningUncertain = Boolean(
+		tok?.reasoningInclusionUncertain ||
+			(tok?.reasoningAccountingMode === "unknown" &&
+				typeof tok.reasoningTokens === "number" &&
+				tok.reasoningTokens > 0) ||
+			(tok?.exactNewTokens === null && tok?.newTokensBounds != null),
+	);
+	const actualNewExact = isReasoningUncertain
+		? null
+		: (tok?.exactNewTokens !== undefined ? tok.exactNewTokens : tok?.newTokens ?? null);
+	const actualGrossExact = isReasoningUncertain
+		? null
+		: (tok?.exactGrossTokens !== undefined ? tok.exactGrossTokens : tok?.grossTokens ?? null);
+	const newBounds: TokenBoundsPair | null =
+		tok?.newTokensBounds ??
+		(typeof tok?.newTokens === "number"
+			? {
+					lowerInclusive: tok.newTokens,
+					conservativeUpperDisjoint: isReasoningUncertain ? tok.newTokens + (tok.reasoningTokens ?? 0) : tok.newTokens,
+				}
+			: null);
+	const grossBounds: TokenBoundsPair | null =
+		tok?.grossTokensBounds ??
+		(typeof tok?.grossTokens === "number"
+			? {
+					lowerInclusive: tok.grossTokens,
+					conservativeUpperDisjoint: isReasoningUncertain ? tok.grossTokens + (tok.reasoningTokens ?? 0) : tok.grossTokens,
+				}
+			: null);
 	const actualLat = params.experience.consumption.latencyMs ?? null;
-	const predNew = pred.sufficientEvidence ? (pred.newTokens?.median ?? null) : null;
+	const predNew = pred.sufficientEvidence
+		? (pred.newTokens?.median ??
+			(pred.newTokensBounds
+				? Math.round((pred.newTokensBounds.lowerInclusive.median + pred.newTokensBounds.conservativeUpperDisjoint.median) / 2)
+				: null))
+		: null;
 	const predLat = pred.sufficientEvidence ? (pred.latencyMs?.median ?? null) : null;
 	const diffNum = (a: number | null, b: number | null): number | null =>
 		typeof a === "number" && Number.isFinite(a) && typeof b === "number" && Number.isFinite(b)
 			? Math.round((a - b) * 10000) / 10000
+			: null;
+	const intervalErr =
+		typeof predNew === "number" && Number.isFinite(predNew) && newBounds
+			? predNew < newBounds.lowerInclusive
+				? Math.round((newBounds.lowerInclusive - predNew) * 10000) / 10000
+				: predNew > newBounds.conservativeUpperDisjoint
+					? Math.round((predNew - newBounds.conservativeUpperDisjoint) * 10000) / 10000
+					: 0
 			: null;
 	const rateLimited429 = /429|freeusagelimit|rate.?limit/i.test(
 		`${params.experience.outcome.failureClass ?? ""} ${params.experience.outcome.interruptionCause ?? ""}`,
@@ -2569,8 +2856,11 @@ export function createShadowDeviationRecord(params: {
 			missionCompleted: params.experience.outcome.missionCompleted ?? null,
 			processTermination: params.experience.outcome.processTermination ?? "not_applicable",
 			interruptionCause: params.experience.outcome.interruptionCause ?? null,
-			newTokens: actualNew,
-			grossTokens: actualGross,
+			newTokens: actualNewExact,
+			newTokensBounds: newBounds,
+			tokensBoundedOnly: actualNewExact === null && newBounds !== null,
+			grossTokens: actualGrossExact,
+			grossTokensBounds: grossBounds,
 			latencyMs: actualLat,
 			meteredCostUsd: params.experience.consumption.meteredCostUsd,
 			apiEquivalentUsd: params.experience.consumption.apiEquivalentUsd,
@@ -2581,7 +2871,8 @@ export function createShadowDeviationRecord(params: {
 			predictedSufficientEvidence: pred.sufficientEvidence,
 			expectedPassRatePredicted: pred.sufficientEvidence ? (pred.successProbability?.observedRate ?? null) : null,
 			predictedNewTokensMedian: predNew,
-			newTokensActualMinusPredictedMedian: diffNum(actualNew, predNew),
+			newTokensActualMinusPredictedMedian: diffNum(actualNewExact, predNew),
+			newTokensIntervalDistanceError: intervalErr,
 			predictedLatencyMsMedian: predLat,
 			latencyMsActualMinusPredictedMedian: diffNum(actualLat, predLat),
 		},
@@ -2802,7 +3093,13 @@ export interface PredictorVsFixedRulesEvaluation {
 	readonly discrepancyStepsVsObservedController: number;
 	readonly discrepancyRateVsObservedController: number;
 	readonly evaluatedNumericErrorSteps: number;
+	readonly exactTokenErrorSteps: number;
+	readonly boundedTokenErrorSteps: number;
 	readonly observedNewTokenMae: number | null;
+	readonly observedExactNewTokenMae: number | null;
+	readonly observedNewTokenIntervalMae: number | null;
+	readonly observedNewTokenLowerBoundMae: number | null;
+	readonly observedNewTokenUpperBoundMae: number | null;
 	readonly observedLatencyMsMae: number | null;
 	readonly calibrationStatus: "uncalibrated_low_sample_exploratory" | "exploratory_candidate";
 	readonly fixedBaselines: Record<
@@ -2822,8 +3119,12 @@ export function evaluatePredictorVsFixedRules(
 	const total = replay.steps.length;
 	let sufficientPredictionSteps = 0;
 	let discrepancySteps = 0;
-	let tokenErrorSum = 0;
-	let tokenErrorCount = 0;
+	let exactTokenErrorSum = 0;
+	let exactTokenErrorCount = 0;
+	let boundedIntervalErrSum = 0;
+	let boundedLowerErrSum = 0;
+	let boundedUpperErrSum = 0;
+	let boundedTokenErrorCount = 0;
 	let latencyErrorSum = 0;
 	let latencyErrorCount = 0;
 
@@ -2839,13 +3140,26 @@ export function evaluatePredictorVsFixedRules(
 	for (const step of replay.steps) {
 		if (step.preStepPrediction.sufficientEvidence) {
 			sufficientPredictionSteps += 1;
-			if (
-				step.epistemicStatus === "observed" &&
-				typeof step.observedOutcome.newTokens === "number" &&
-				step.preStepPrediction.newTokens
-			) {
-				tokenErrorSum += Math.abs(step.observedOutcome.newTokens - step.preStepPrediction.newTokens.median);
-				tokenErrorCount += 1;
+			const predMedian =
+				step.preStepPrediction.newTokens?.median ??
+				(step.preStepPrediction.newTokensBounds
+					? (step.preStepPrediction.newTokensBounds.lowerInclusive.median +
+							step.preStepPrediction.newTokensBounds.conservativeUpperDisjoint.median) /
+						2
+					: null);
+			if (step.epistemicStatus === "observed" && typeof predMedian === "number") {
+				if (typeof step.observedOutcome.newTokens === "number" && !step.observedOutcome.tokensBoundedOnly) {
+					exactTokenErrorSum += Math.abs(step.observedOutcome.newTokens - predMedian);
+					exactTokenErrorCount += 1;
+				} else if (step.observedOutcome.newTokensBounds) {
+					const lo = step.observedOutcome.newTokensBounds.lowerInclusive;
+					const hi = step.observedOutcome.newTokensBounds.conservativeUpperDisjoint;
+					const dist = predMedian < lo ? lo - predMedian : predMedian > hi ? predMedian - hi : 0;
+					boundedIntervalErrSum += dist;
+					boundedLowerErrSum += Math.abs(lo - predMedian);
+					boundedUpperErrSum += Math.abs(hi - predMedian);
+					boundedTokenErrorCount += 1;
+				}
 			}
 			if (
 				step.epistemicStatus === "observed" &&
@@ -2869,6 +3183,7 @@ export function evaluatePredictorVsFixedRules(
 	}
 
 	const round3 = (v: number): number => Math.round(v * 1000) / 1000;
+	const exactMae = exactTokenErrorCount > 0 ? Math.round(exactTokenErrorSum / exactTokenErrorCount) : null;
 	return {
 		schemaVersion: 1,
 		totalSteps: total,
@@ -2878,8 +3193,17 @@ export function evaluatePredictorVsFixedRules(
 		abstentionRate: total > 0 ? round3(replay.abstainedSteps / total) : 0,
 		discrepancyStepsVsObservedController: discrepancySteps,
 		discrepancyRateVsObservedController: total > 0 ? round3(discrepancySteps / total) : 0,
-		evaluatedNumericErrorSteps: Math.max(tokenErrorCount, latencyErrorCount),
-		observedNewTokenMae: tokenErrorCount > 0 ? Math.round(tokenErrorSum / tokenErrorCount) : null,
+		evaluatedNumericErrorSteps: Math.max(exactTokenErrorCount + boundedTokenErrorCount, latencyErrorCount),
+		exactTokenErrorSteps: exactTokenErrorCount,
+		boundedTokenErrorSteps: boundedTokenErrorCount,
+		observedNewTokenMae: exactMae,
+		observedExactNewTokenMae: exactMae,
+		observedNewTokenIntervalMae:
+			boundedTokenErrorCount > 0 ? Math.round(boundedIntervalErrSum / boundedTokenErrorCount) : null,
+		observedNewTokenLowerBoundMae:
+			boundedTokenErrorCount > 0 ? Math.round(boundedLowerErrSum / boundedTokenErrorCount) : null,
+		observedNewTokenUpperBoundMae:
+			boundedTokenErrorCount > 0 ? Math.round(boundedUpperErrSum / boundedTokenErrorCount) : null,
 		observedLatencyMsMae: latencyErrorCount > 0 ? Math.round(latencyErrorSum / latencyErrorCount) : null,
 		calibrationStatus:
 			sufficientPredictionSteps < 15 ? "uncalibrated_low_sample_exploratory" : "exploratory_candidate",
@@ -2896,6 +3220,7 @@ export interface SeparatedUpwardLearningEntry {
 	readonly verifiedPass: boolean | null;
 	readonly attribution: FailureAttributionKind;
 	readonly podaResolverFailures: readonly string[];
+	readonly contextCompactionLosses: readonly string[];
 	readonly labSpecAmbiguities: readonly string[];
 	readonly modelFormatErrors: readonly string[];
 	readonly harnessBypassSuccesses: readonly string[];
@@ -2947,6 +3272,7 @@ export function extractSeparatedUpwardLearningReport(params: {
 			verifiedPass: rec.outcome.verifiedPass,
 			attribution,
 			podaResolverFailures: pick("poda_resolver_failure"),
+			contextCompactionLosses: pick("context_compaction_information_loss"),
 			labSpecAmbiguities: pick("prompt_verifier_ambiguity"),
 			modelFormatErrors: pick("model_format_error"),
 			harnessBypassSuccesses: pick("harness_bypass_success"),

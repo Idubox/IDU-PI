@@ -42,9 +42,11 @@ import {
 import { EXPLICIT_LIVE_AUTH_TOKEN, PiRealStockExecutorAdapter } from "./real-executor.js";
 import {
 	createStructuralImpactDirectResolver,
+	evaluateStructuralContextCoverage,
 	isStructuralImpactArtifactFresh,
 	resolveStructuralImpact,
 	verifyStructuralImpactInvariants,
+	type StructuralContextCategory,
 	type StructuralImpactResult,
 } from "./structural-resolver.js";
 import {
@@ -227,12 +229,26 @@ export function runP043A4ResolverPreChecks(): P043A4ResolverPreCheckReport {
 			const inv = verifyStructuralImpactInvariants(res);
 			const internalConsistencyValid = inv.valid;
 			const exp = spec.expectedImpactReport;
+			const reqCats: StructuralContextCategory[] = [
+				"definitionFiles",
+				"directExternalCallerFiles",
+				"directReexporterFiles",
+				"transitiveCallerFiles",
+				"transitiveBarrelFiles",
+				"typeOnlyImportFiles",
+				"ambiguities",
+			];
+			const briefCoverage = evaluateStructuralContextCoverage(res, res.compactContextArtifact, {
+				requiredCategories: reqCats,
+			});
 			const independentStructuralAccuracyValid =
 				JSON.stringify(res.definitionFiles) === JSON.stringify([exp.targetFile]) &&
 				JSON.stringify(res.directExternalCallerFiles) === JSON.stringify(exp.directExternalCallerFiles) &&
 				JSON.stringify(res.directReexporterFiles) === JSON.stringify(exp.directReexporterFiles) &&
 				JSON.stringify(res.transitiveCallerFiles) === JSON.stringify(exp.transitiveCallerFiles) &&
-				JSON.stringify(res.transitiveBarrelFiles) === JSON.stringify(exp.transitiveBarrelFiles);
+				JSON.stringify(res.transitiveBarrelFiles) === JSON.stringify(exp.transitiveBarrelFiles) &&
+				JSON.stringify(res.typeOnlyImportFiles) === JSON.stringify(exp.typeOnlyImports) &&
+				briefCoverage.sufficientForMission;
 
 			const decoyLeaked =
 				res.directExternalCallerFiles.some((f) => f.includes("verif-hidden-decoy")) ||
@@ -877,6 +893,8 @@ export async function executeP043A4ValidationPilot(params: {
 		const turn = await ctrl.handleTurn({
 			prompt: spec.prompt,
 			taskClass: "multi_module",
+			taskFamily: unit.variantId,
+			modalityHint: unit.modality,
 			requestedDataClass: "D0",
 			requiresWrite: true,
 			divisible: false,
@@ -888,6 +906,15 @@ export async function executeP043A4ValidationPilot(params: {
 							targetSymbol: spec.targetSymbol,
 							targetFileHint: spec.targetFile,
 							mode: "ast_only",
+							requiredCategories: [
+								"definitionFiles",
+								"directExternalCallerFiles",
+								"directReexporterFiles",
+								"transitiveCallerFiles",
+								"transitiveBarrelFiles",
+								"typeOnlyImportFiles",
+								"ambiguities",
+							],
 						},
 					}
 				: { preferredModalities: { "mcp:codegraph": "omit" } }),
@@ -957,7 +984,8 @@ export async function executeP043A4ValidationPilot(params: {
 				JSON.stringify(structSnap.directExternalCallerFiles) === JSON.stringify(spec.expectedImpactReport.directExternalCallerFiles) &&
 				JSON.stringify(structSnap.directReexporterFiles) === JSON.stringify(spec.expectedImpactReport.directReexporterFiles) &&
 				JSON.stringify(structSnap.transitiveCallerFiles) === JSON.stringify(spec.expectedImpactReport.transitiveCallerFiles) &&
-				JSON.stringify(structSnap.transitiveBarrelFiles) === JSON.stringify(spec.expectedImpactReport.transitiveBarrelFiles)
+				JSON.stringify(structSnap.transitiveBarrelFiles) === JSON.stringify(spec.expectedImpactReport.transitiveBarrelFiles) &&
+				JSON.stringify(structSnap.typeOnlyImportFiles) === JSON.stringify(spec.expectedImpactReport.typeOnlyImports)
 			: null;
 
 		const tokenSummary: P043A4TokenConsumptionSummary = {

@@ -84,6 +84,10 @@ import {
 import {
 	createStructuralImpactDirectResolver,
 	isStructuralImpactArtifactFresh,
+	selectStructuralContextDelivery,
+	STRUCTURAL_BRIEF_COMPRESSOR_VERSION,
+	STRUCTURAL_RESOLVER_VERSION,
+	type StructuralContextCoverageReport,
 	type StructuralImpactResult,
 } from "./structural-resolver.js";
 import {
@@ -803,6 +807,21 @@ export class PodaController {
 					includeHistoricalT01ToT02b: slCfg.includeHistoricalT01ToT02b ?? true,
 					experiences: readExperienceRecords(realExpStorePath),
 				});
+			const effectiveModality =
+				input.modalityHint ??
+				(input.structuralPreResolve
+					? "poda_resolve"
+					: plannedBackpack?.modalityByCapabilityId?.["mcp:codegraph"] === "expose"
+						? "poda_expose"
+						: plannedBackpack
+							? "stock_s0"
+							: null);
+			const preExecSessionState: "fresh" | "resumed" | "hot_switched" | "unknown" =
+				plannedBackpack?.sessionContinuity.status === "reuse_compatible_session"
+					? "resumed"
+					: plannedBackpack?.sessionContinuity.status === "fresh_session_context_mismatch" && input.allowHotBackpackSwitch
+						? "hot_switched"
+						: "fresh";
 			preExecutionShadow = buildShadowLearningRecommendation({
 				conversationId: this.config.conversationId,
 				turnNumber,
@@ -834,6 +853,11 @@ export class PodaController {
 				actualModel: abortedByGuard ? null : (selectedCandidate?.model ?? null),
 				actualEffort: plannedBackpack?.proposals.effort ?? null,
 				actualBackpackFingerprint: plannedBackpack?.backpackFingerprint ?? null,
+				actualModality: effectiveModality,
+				actualTaskFamily: input.taskFamily ?? null,
+				actualResolverVersion: input.structuralPreResolve ? STRUCTURAL_RESOLVER_VERSION : null,
+				actualCompressorVersion: input.structuralPreResolve ? STRUCTURAL_BRIEF_COMPRESSOR_VERSION : null,
+				actualSessionState: preExecSessionState,
 				corpus: shadowCorpus,
 				discoveredCandidates: slCfg.discoveredCandidates,
 				availableClis: slCfg.availableClis,
@@ -1188,6 +1212,7 @@ export class PodaController {
 		// verified artifact (never hidden verifier answers!) into the minimal R1 prompt.
 		let execPrompt = input.prompt;
 		const resolvedPreLaunchIds: string[] = [];
+		let structuralContextCoverage: StructuralContextCoverageReport | null = null;
 		const resolvedModalityIds = (plannedBackpack?.selected ?? [])
 			.filter((s) => s.deliveryModality === "resolve")
 			.map((s) => s.id);
@@ -1206,6 +1231,15 @@ export class PodaController {
 			const r0Args = {
 				targetSymbol: input.structuralPreResolve.targetSymbol,
 				targetFileHint: input.structuralPreResolve.targetFileHint ?? null,
+				...(input.structuralPreResolve.requiredCategories
+					? { requiredCategories: input.structuralPreResolve.requiredCategories }
+					: {}),
+				...(typeof input.structuralPreResolve.maxBriefChars === "number"
+					? { maxBriefChars: input.structuralPreResolve.maxBriefChars }
+					: {}),
+				...(typeof input.structuralPreResolve.allowUnknownRequiredCategories === "boolean"
+					? { allowUnknownRequiredCategories: input.structuralPreResolve.allowUnknownRequiredCategories }
+					: {}),
 			};
 			let directRes = await executeIduDo(
 				{
@@ -1297,8 +1331,62 @@ export class PodaController {
 							}
 						}
 					}
-					if (directRes.ok && artifact && freshness.fresh && artifact.compactContextArtifact) {
-						execPrompt = `${artifact.compactContextArtifact}\n\n---\n\n${input.prompt}`;
+					if (directRes.ok && artifact && freshness.fresh) {
+						const delivery = selectStructuralContextDelivery(
+							artifact,
+							{
+								requiredCategories: input.structuralPreResolve.requiredCategories,
+								maxBriefChars: input.structuralPreResolve.maxBriefChars,
+								allowUnknownRequiredCategories: input.structuralPreResolve.allowUnknownRequiredCategories,
+							},
+						);
+						structuralContextCoverage = delivery.coverage;
+						if (delivery.resolutionAction === "abstain_insufficient_context" || !delivery.deliverableText) {
+							return this.finalizeAndPersistTurn({
+								turnNumber,
+								timestamp,
+								taskId,
+								input,
+								effectiveDataClass,
+								classification,
+								route: {
+									recommendedRoute: "R3_ABSTAIN",
+									recommendedMechanism: "abstain",
+									selectedCandidateId: selectedCandidate.candidateId,
+									reusedSessionId: null,
+									switchedFromSessionId: null,
+									cacheSwitchEconomics: null,
+									absenceCatchup: null,
+									rationale: `Abstained before R1: compacted R0 structural context lacked required info (${[
+										...delivery.coverage.missingRequiredCategories,
+										...delivery.coverage.unknownRequiredCategories,
+									].join(", ") || "coverage_failed"}).`,
+									violations: [
+										{
+											code: "CAPABILITY_R0_NOT_APPLICABLE",
+											detail: "R0 structural context coverage incomplete or required category unknown/omitted.",
+										},
+									],
+									warnings: routeWarnings,
+								},
+								mediation,
+								verification,
+								telemetry,
+								responseSummary: "Abstained before R1 due to insufficient R0 semantic context preservation.",
+								executionProvenance: "abstained",
+								experienceMeta: null,
+								predictionRecord,
+								plannedBackpack,
+								shadowRecommendation: preExecutionShadow,
+								structuralContextCoverage,
+							});
+						}
+						if (delivery.resolutionAction !== "deliver_compact_brief") {
+							routeWarnings.push(
+								`R0 context delivery adjusted (${delivery.resolutionAction}) to preserve required structural categories (${delivery.initialCompactCoverage.missingRequiredCategories.join(", ")}).`,
+							);
+						}
+						execPrompt = `${delivery.deliverableText}\n\n---\n\n${input.prompt}`;
 						resolvedPreLaunchIds.push(...resolvedModalityIds);
 					} else {
 						routeWarnings.push("R0 structural artifact remained stale after re-resolution and was withheld from R1.");
@@ -1374,6 +1462,21 @@ export class PodaController {
 					cacheWriteTokens: execRes.observedCacheWriteTokens ?? null,
 					grossTokens: execRes.observedGrossTokens ?? null,
 					newTokens: execRes.observedNewTokens ?? null,
+					exactGrossTokens:
+						execRes.exactObservedGrossTokens !== undefined
+							? execRes.exactObservedGrossTokens
+							: execRes.reasoningInclusionUncertain
+								? null
+								: (execRes.observedGrossTokens ?? null),
+					exactNewTokens:
+						execRes.exactObservedNewTokens !== undefined
+							? execRes.exactObservedNewTokens
+							: execRes.reasoningInclusionUncertain
+								? null
+								: (execRes.observedNewTokens ?? null),
+					grossTokensBounds: execRes.grossTokensBounds ?? null,
+					newTokensBounds: execRes.newTokensBounds ?? null,
+					reasoningInclusionUncertain: execRes.reasoningInclusionUncertain ?? false,
 					cacheReuseRatio: execRes.observedCacheReuseRatio ?? null,
 					firstStepCacheReuseRatio: execRes.firstStepCacheReuseRatio ?? null,
 					semantics: execRes.cacheReuseDenominatorKind ?? "unknown",
@@ -1546,6 +1649,9 @@ export class PodaController {
 						? "mixed"
 						: "unavailable",
 			shadowRecommendation: preExecutionShadow,
+			structuralContextCoverage,
+			sessionContinuityOutcome,
+			structuralArtifactUsed: resolvedPreLaunchIds.length > 0 || Boolean(structuralContextCoverage),
 		});
 	}
 
@@ -1569,6 +1675,9 @@ export class PodaController {
 		unverifiableUsageIds?: string[] | null;
 		usageEvidenceSource?: VerifiedBackpackUsageReport["evidenceSource"];
 		shadowRecommendation?: ShadowLearningRecommendationRecord | null;
+		structuralContextCoverage?: StructuralContextCoverageReport | null;
+		sessionContinuityOutcome?: SessionContinuityOutcome;
+		structuralArtifactUsed?: boolean;
 		experienceMeta: {
 			candidate: RouteCandidate;
 			meteredCostUsd: number | null;
@@ -1773,6 +1882,7 @@ export class PodaController {
 				dataClass: params.effectiveDataClass,
 				divisible: params.input.divisible,
 				requiresWrite: params.input.requiresWrite,
+				taskFamily: params.input.taskFamily ?? null,
 			},
 			configuration: {
 				routeClass: params.route.recommendedRoute,
@@ -1793,6 +1903,24 @@ export class PodaController {
 					? this.state.sessions[this.state.activeSessionId]?.identity.fingerprintSha256 ?? null
 					: null,
 				policyVersion: this.config.authority.policy.policyVersion,
+				modality:
+					params.input.modalityHint ??
+					(params.input.structuralPreResolve
+						? "poda_resolve"
+						: params.plannedBackpack?.modalityByCapabilityId?.["mcp:codegraph"] === "expose"
+							? "poda_expose"
+							: params.plannedBackpack
+								? "stock_s0"
+								: null),
+				resolverVersion: params.structuralArtifactUsed ? STRUCTURAL_RESOLVER_VERSION : null,
+				compressorVersion: params.structuralContextCoverage?.compressorVersion ?? null,
+				backpackFingerprint: params.plannedBackpack?.backpackFingerprint ?? null,
+				sessionState:
+					params.sessionContinuityOutcome === "compatible_reuse"
+						? "resumed"
+						: params.sessionContinuityOutcome === "authorized_hot_backpack_switch"
+							? "hot_switched"
+							: "fresh",
 			},
 			capabilities: {
 				enabledMcps: bpEnabledMcps,
@@ -1914,6 +2042,9 @@ export class PodaController {
 			...(verifiedBackpackUsage ? { verifiedBackpackUsage } : {}),
 			...(shadowRecommendation ? { shadowRecommendation } : {}),
 			...(shadowDeviation ? { shadowDeviation } : {}),
+			...(params.structuralContextCoverage
+				? { structuralContextCoverage: params.structuralContextCoverage }
+				: {}),
 			dataClass: params.effectiveDataClass,
 			redactedPrompt: scrubTextForPersistence(params.input.prompt, params.effectiveDataClass)
 				.scrubbed,

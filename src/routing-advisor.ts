@@ -169,6 +169,14 @@ export interface TokenTelemetryBreakdown {
 	semantics: "opencode_additive" | "pi_additive" | "codex_inclusive" | "unknown";
 	/** Whether `reasoningTokens` is already inside `outputTokens`, disjoint/additive, or unconfirmed. */
 	reasoningAccountingMode?: ReasoningAccountingMode;
+	/** Exact gross tokens ONLY when reasoning inclusion is confirmed; `null` when uncertain (unknown !== exact). */
+	exactGrossTokens?: number | null;
+	/** Exact new tokens ONLY when reasoning inclusion is confirmed; `null` when uncertain. */
+	exactNewTokens?: number | null;
+	/** Conservative bounds `[lowerInclusive, conservativeUpperDisjoint]` when exact inclusion is uncertain. */
+	grossTokensBounds?: { lowerInclusive: number; conservativeUpperDisjoint: number } | null;
+	newTokensBounds?: { lowerInclusive: number; conservativeUpperDisjoint: number } | null;
+	reasoningInclusionUncertain?: boolean;
 }
 
 export type QuotaAttributionStatus =
@@ -987,6 +995,8 @@ export interface ExperienceRecord {
 		dataClass: DataClass;
 		divisible: boolean;
 		requiresWrite: boolean;
+		/** Optional benchmark/task family identifier (e.g. `"v2-ledger-cycle"`) for stratified prediction audit. */
+		taskFamily?: string | null;
 	};
 	configuration: {
 		routeClass: RouteClass;
@@ -1001,6 +1011,16 @@ export interface ExperienceRecord {
 		capsuleIsolation: CapsuleIsolationLevel | "not_applicable";
 		configHash: string | null;
 		policyVersion: string;
+		/** Optional delivery modality (`"stock_s0"`, `"poda_resolve"`, `"poda_expose"`, etc.). */
+		modality?: string | null;
+		/** Optional deterministic resolver version used before executor launch. */
+		resolverVersion?: string | null;
+		/** Optional compact brief compressor version used before executor launch. */
+		compressorVersion?: string | null;
+		/** Optional backpack configuration fingerprint. */
+		backpackFingerprint?: string | null;
+		/** Optional session continuity state observed when launching this run. */
+		sessionState?: "fresh" | "resumed" | "hot_switched" | "unknown" | null;
 	};
 	capabilities: CapabilityUsageTrace;
 	consumption: EconomicBreakdown;

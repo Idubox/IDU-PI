@@ -20,8 +20,93 @@ import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import type * as tsNamespace from "typescript";
 import type { DirectResolverSpec } from "../idu-do.js";
 
+export const STRUCTURAL_RESOLVER_VERSION = "structural-resolver/v2";
+export const STRUCTURAL_BRIEF_COMPRESSOR_VERSION = "impact-brief/v2";
+
 export type StructuralEngineId = "codegraph_cli_json" | "typescript_ast_typechecker";
 export type StructuralResolutionMode = "auto" | "codegraph_only" | "ast_only" | "dual_verify";
+
+export type StructuralContextCategory =
+	| "definitionFiles"
+	| "intraFileCallers"
+	| "directExternalCallerFiles"
+	| "directReexporterFiles"
+	| "transitiveCallerFiles"
+	| "transitiveBarrelFiles"
+	| "typeOnlyImportFiles"
+	| "testFilesUsingSymbol"
+	| "ambiguities";
+
+export const ALL_STRUCTURAL_CONTEXT_CATEGORIES: readonly StructuralContextCategory[] = [
+	"definitionFiles",
+	"intraFileCallers",
+	"directExternalCallerFiles",
+	"directReexporterFiles",
+	"transitiveCallerFiles",
+	"transitiveBarrelFiles",
+	"typeOnlyImportFiles",
+	"testFilesUsingSymbol",
+	"ambiguities",
+];
+
+export const DEFAULT_MISSION_STRUCTURAL_CATEGORIES: readonly StructuralContextCategory[] = [
+	"definitionFiles",
+	"directExternalCallerFiles",
+	"directReexporterFiles",
+	"transitiveCallerFiles",
+	"transitiveBarrelFiles",
+	"typeOnlyImportFiles",
+	"ambiguities",
+];
+
+export type StructuralCategoryCoverageState =
+	| "preserved_non_empty"
+	| "verified_empty"
+	| "omitted_during_compaction"
+	| "unknown_or_uninspected";
+
+export interface StructuralCategoryCoverageDetail {
+	readonly category: StructuralContextCategory;
+	readonly state: StructuralCategoryCoverageState;
+	readonly requiredByMission: boolean;
+	readonly resolverCount: number | null;
+	readonly deliveredPresent: boolean;
+	readonly detail: string;
+}
+
+export interface StructuralMissionContextRequirements {
+	readonly requiredCategories?: readonly StructuralContextCategory[];
+	readonly allowUnknownRequiredCategories?: boolean;
+	readonly maxBriefChars?: number | null;
+	readonly hardMaxDeliverableChars?: number | null;
+}
+
+export interface StructuralContextCoverageReport {
+	readonly schemaVersion: 1;
+	readonly resolverVersion: string;
+	readonly compressorVersion: string;
+	readonly deliveredArtifactKind: "compact_brief" | "authorized_full_artifact" | "abstained_none";
+	readonly contextChars: number;
+	readonly structuredJsonChars: number;
+	readonly compactionRatio: number;
+	readonly semanticCoverageRatio: number;
+	readonly requiredCoverageRatio: number;
+	readonly truncatedDuringCompaction: boolean;
+	readonly sufficientForMission: boolean;
+	readonly categories: readonly StructuralCategoryCoverageDetail[];
+	readonly preservedNonEmptyCategories: readonly StructuralContextCategory[];
+	readonly verifiedEmptyCategories: readonly StructuralContextCategory[];
+	readonly omittedCategories: readonly StructuralContextCategory[];
+	readonly unknownCategories: readonly StructuralContextCategory[];
+	readonly missingRequiredCategories: readonly StructuralContextCategory[];
+	readonly unknownRequiredCategories: readonly StructuralContextCategory[];
+	readonly reductionReasons: readonly string[];
+	readonly recommendedAction:
+		| "deliver_compact_brief"
+		| "expand_selectively"
+		| "deliver_authorized_full_artifact"
+		| "abstain_insufficient_context";
+}
 
 export interface StructuralImpactRequest {
 	workspacePath: string;
@@ -29,6 +114,11 @@ export interface StructuralImpactRequest {
 	targetFileHint?: string | null;
 	depth?: number;
 	mode?: StructuralResolutionMode;
+	/** Optional mission context requirements checked against compacted brief. */
+	missionRequirements?: StructuralMissionContextRequirements;
+	/** Optional compact brief char ceiling / test omission simulation. */
+	maxBriefChars?: number | null;
+	omitCategoriesForCompaction?: readonly StructuralContextCategory[];
 	/** Optional custom runner for offline tests without spawning external binaries. */
 	runCodeGraphCli?: (args: string[], cwd: string) => string;
 }
@@ -98,11 +188,16 @@ export interface StructuralImpactResult {
 	transitiveCallerFiles: string[];
 	transitiveBarrelFiles: string[];
 	transitiveAffectedFiles: string[];
+	/** Files importing only TypeScript types (`import type` / type-only specifiers) from definition files (`null`/omitted when engine did not inspect imports). */
+	typeOnlyImportFiles?: string[] | null;
 	testFilesUsingSymbol: string[];
 	ambiguities: StructuralAmbiguityReport;
 	provenance: StructuralProvenance;
 	costs: StructuralResolutionCosts;
 	compactContextArtifact: string;
+	resolverVersion?: string;
+	compressorVersion?: string;
+	contextCoverage?: StructuralContextCoverageReport;
 }
 
 const CODE_EXTENSIONS = new Set([".mjs", ".js", ".cjs", ".ts", ".tsx", ".jsx", ".mts", ".cts"]);
@@ -271,6 +366,7 @@ interface InternalEngineResult {
 	directReexporterFiles: string[];
 	transitiveCallerFiles: string[];
 	transitiveBarrelFiles: string[];
+	typeOnlyImportFiles: string[] | null;
 	testFilesUsingSymbol: string[];
 	shadowedSameNameCallsIgnored: number;
 	unresolvedDynamicStringRefs: number;
@@ -380,6 +476,7 @@ function runTypeScriptAstEngine(
 			directReexporterFiles: [],
 			transitiveCallerFiles: [],
 			transitiveBarrelFiles: [],
+			typeOnlyImportFiles: null,
 			testFilesUsingSymbol: [],
 			shadowedSameNameCallsIgnored: 0,
 			unresolvedDynamicStringRefs: 0,
@@ -641,6 +738,7 @@ function runTypeScriptAstEngine(
 			isDefinitionFile: boolean;
 			isTestFile: boolean;
 			importsTargetValue: boolean;
+			importsTargetTypeOnly: boolean;
 			callsTargetDirect: boolean;
 			hasAnyExecutableUsageReachingGraph: boolean;
 			intraFileCallers: Set<string>;
@@ -659,6 +757,7 @@ function runTypeScriptAstEngine(
 			isDefinitionFile: definitionAbsSet.has(abs),
 			isTestFile: isTestFileRelPath(rel),
 			importsTargetValue: false,
+			importsTargetTypeOnly: false,
 			callsTargetDirect: false,
 			hasAnyExecutableUsageReachingGraph: false,
 			intraFileCallers: new Set<string>(),
@@ -678,11 +777,19 @@ function runTypeScriptAstEngine(
 		};
 
 		const visitRuntime = (node: tsNamespace.Node, currentCallableId: string, insideCallCallee: boolean) => {
+			if (ts.isImportTypeNode(node)) {
+				if (ts.isLiteralTypeNode(node.argument) && ts.isStringLiteral(node.argument.literal)) {
+					const impRes = resolveImportTargetAbs(abs, node.argument.literal.text, absFileSet);
+					if (impRes.targetAbs && definitionAbsSet.has(impRes.targetAbs)) {
+						rec.importsTargetTypeOnly = true;
+					}
+				}
+				return;
+			}
 			if (
 				ts.isTypeNode(node) ||
 				ts.isInterfaceDeclaration(node) ||
-				ts.isTypeAliasDeclaration(node) ||
-				ts.isImportTypeNode(node)
+				ts.isTypeAliasDeclaration(node)
 			) {
 				return;
 			}
@@ -693,21 +800,27 @@ function runTypeScriptAstEngine(
 					if (impRes.isRelative && !impRes.targetAbs) {
 						unresolvedImports.push(`${rel}: cannot resolve relative import "${node.moduleSpecifier.text}"`);
 					}
-					if (!node.importClause?.isTypeOnly) {
+					const pointsToDef = Boolean(impRes.targetAbs && definitionAbsSet.has(impRes.targetAbs));
+					if (node.importClause?.isTypeOnly) {
+						if (pointsToDef) rec.importsTargetTypeOnly = true;
+					} else if (node.importClause) {
 						const clause = node.importClause;
-						if (clause?.name) {
+						if (clause.name) {
 							const sym = unwrapSymbol(checker.getSymbolAtLocation(clause.name));
 							if (sym && definitionSymbols.has(sym)) rec.importsTargetValue = true;
 						}
-						if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+						if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
 							for (const spec of clause.namedBindings.elements) {
-								if (spec.isTypeOnly) continue;
+								if (spec.isTypeOnly) {
+									if (pointsToDef) rec.importsTargetTypeOnly = true;
+									continue;
+								}
 								const sym = unwrapSymbol(checker.getSymbolAtLocation(spec.name));
 								if (sym && definitionSymbols.has(sym)) rec.importsTargetValue = true;
 							}
 						}
-						if (clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings)) {
-							if (impRes.targetAbs && definitionAbsSet.has(impRes.targetAbs)) {
+						if (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings)) {
+							if (pointsToDef) {
 								rec.importsTargetValue = true;
 							}
 						}
@@ -1030,6 +1143,23 @@ function runTypeScriptAstEngine(
 		}
 	}
 
+	const typeOnlyImportFiles = [...fileRecords.entries()]
+		.filter(
+			([abs, r]) =>
+				!r.isDefinitionFile &&
+				!r.isTestFile &&
+				r.importsTargetTypeOnly &&
+				!r.importsTargetValue &&
+				!r.callsTargetDirect &&
+				!r.hasAnyExecutableUsageReachingGraph &&
+				!directExternalCallerAbs.has(abs) &&
+				!directReexporterAbs.has(abs) &&
+				!transitiveCallerAbs.has(abs) &&
+				!transitiveBarrelAbs.has(abs),
+		)
+		.map(([, r]) => r.file)
+		.sort();
+
 	const shadowedCount = [...fileRecords.values()].reduce((s, r) => s + r.shadowedSameNameRefs, 0);
 	const dynCount = [...fileRecords.values()].reduce((s, r) => s + r.unresolvedDynamicStringRefs, 0);
 	const dynDispatchCount = [...fileRecords.values()].reduce((s, r) => s + r.dynamicDispatchRefs, 0);
@@ -1071,6 +1201,7 @@ function runTypeScriptAstEngine(
 		directReexporterFiles: [...directReexporterAbs].map((a) => fileRecords.get(a)!.file).sort(),
 		transitiveCallerFiles: [...transitiveCallerAbs].map((a) => fileRecords.get(a)!.file).sort(),
 		transitiveBarrelFiles: [...transitiveBarrelAbs].map((a) => fileRecords.get(a)!.file).sort(),
+		typeOnlyImportFiles,
 		testFilesUsingSymbol: [...testFilesUsingSymbol].sort(),
 		shadowedSameNameCallsIgnored: shadowedCount,
 		unresolvedDynamicStringRefs: dynCount,
@@ -1164,6 +1295,7 @@ function runCodeGraphCliEngine(
 		directReexporterFiles: [],
 		transitiveCallerFiles: [],
 		transitiveBarrelFiles: [],
+		typeOnlyImportFiles: null,
 		testFilesUsingSymbol: [],
 		shadowedSameNameCallsIgnored: 0,
 		unresolvedDynamicStringRefs: 0,
@@ -1370,6 +1502,8 @@ function runCodeGraphCliEngine(
 		directReexporterFiles: directReexporterFiles.sort(),
 		transitiveCallerFiles: transitiveCallers.sort(),
 		transitiveBarrelFiles: filteredBarrels.sort(),
+		/** CodeGraph CLI callers/impact does not inspect TS import-type bindings; keep explicitly null (`unknown`), NEVER `[]`. */
+		typeOnlyImportFiles: null,
 		testFilesUsingSymbol: [...testSet].sort(),
 		shadowedSameNameCallsIgnored: Math.max(0, (callersJson.targets?.length ?? 1) - 1),
 		unresolvedDynamicStringRefs: 0,
@@ -1413,22 +1547,29 @@ export function verifyStructuralImpactInvariants(
 	const reexpSet = new Set(res.directReexporterFiles);
 	const transSet = new Set(res.transitiveCallerFiles);
 	const barrelSet = new Set(res.transitiveBarrelFiles);
+	const typeOnlySet = new Set(res.typeOnlyImportFiles ?? []);
 
 	for (const f of defSet) {
-		if (directSet.has(f) || reexpSet.has(f) || transSet.has(f) || barrelSet.has(f)) {
-			violations.push(`Disjointness violation: definition file "${f}" also classified as caller or barrel.`);
+		if (directSet.has(f) || reexpSet.has(f) || transSet.has(f) || barrelSet.has(f) || typeOnlySet.has(f)) {
+			violations.push(`Disjointness violation: definition file "${f}" also classified as caller, barrel, or type-only import.`);
 		}
 	}
 	for (const f of directSet) {
 		if (transSet.has(f)) violations.push(`Disjointness violation: direct caller "${f}" duplicated in transitiveCallerFiles.`);
 		if (reexpSet.has(f)) violations.push(`Disjointness violation: direct caller "${f}" duplicated in directReexporterFiles.`);
 		if (barrelSet.has(f)) violations.push(`Disjointness violation: direct caller "${f}" duplicated in transitiveBarrelFiles.`);
+		if (typeOnlySet.has(f)) violations.push(`Disjointness violation: direct caller "${f}" duplicated in typeOnlyImportFiles.`);
 	}
 	for (const f of transSet) {
 		if (barrelSet.has(f)) violations.push(`Disjointness violation: transitive caller "${f}" duplicated in transitiveBarrelFiles.`);
+		if (typeOnlySet.has(f)) violations.push(`Disjointness violation: transitive caller "${f}" duplicated in typeOnlyImportFiles.`);
 	}
 	for (const f of reexpSet) {
 		if (barrelSet.has(f)) violations.push(`Disjointness violation: direct re-exporter "${f}" duplicated in transitiveBarrelFiles.`);
+		if (typeOnlySet.has(f)) violations.push(`Disjointness violation: direct re-exporter "${f}" duplicated in typeOnlyImportFiles.`);
+	}
+	for (const f of barrelSet) {
+		if (typeOnlySet.has(f)) violations.push(`Disjointness violation: transitive barrel "${f}" duplicated in typeOnlyImportFiles.`);
 	}
 
 	if (
@@ -1436,7 +1577,8 @@ export function verifyStructuralImpactInvariants(
 		!isSortedUnique(res.directExternalCallerFiles) ||
 		!isSortedUnique(res.directReexporterFiles) ||
 		!isSortedUnique(res.transitiveCallerFiles) ||
-		!isSortedUnique(res.transitiveBarrelFiles)
+		!isSortedUnique(res.transitiveBarrelFiles) ||
+		(res.typeOnlyImportFiles != null && !isSortedUnique(res.typeOnlyImportFiles))
 	) {
 		violations.push("Ordering/uniqueness invariant failed on one or more file arrays.");
 	}
@@ -1485,22 +1627,510 @@ export function verifyStructuralImpactInvariants(
 	};
 }
 
-export function formatStructuralImpactBrief(res: Omit<StructuralImpactResult, "compactContextArtifact">): string {
-	const lines = [
-		`[PODA R0 STRUCTURAL_IMPACT symbol=${res.targetSymbol} engine=${res.provenance.primaryEngine} digest=${res.provenance.analyzedFilesDigestSha256.slice(0, 12)}]`,
-		`definitionFiles (do NOT treat as external direct callers): ${JSON.stringify(res.definitionFiles)}`,
-		`intraFileCallers: ${JSON.stringify(res.intraFileCallers)}`,
-		`directExternalCallerFiles: ${JSON.stringify(res.directExternalCallerFiles)}`,
-		`directReexporterFiles: ${JSON.stringify(res.directReexporterFiles)}`,
-		`transitiveCallerFiles: ${JSON.stringify(res.transitiveCallerFiles)}`,
-		`transitiveBarrelFiles: ${JSON.stringify(res.transitiveBarrelFiles)}`,
-		`testFilesUsingSymbol: ${JSON.stringify(res.testFilesUsingSymbol)}`,
-		`analysisComplete=${res.ambiguities.analysisComplete} | shadowedIgnored=${res.ambiguities.shadowedSameNameCallsIgnored} | dynamicRefs=${res.ambiguities.unresolvedDynamicStringRefs} | truncatedByDepth=${Boolean(res.ambiguities.truncatedByDepth)}`,
+export interface StructuralBriefFormatOptions {
+	readonly omitCategories?: readonly StructuralContextCategory[];
+	readonly maxBriefChars?: number | null;
+}
+
+export function formatStructuralImpactBrief(
+	res: Omit<StructuralImpactResult, "compactContextArtifact">,
+	options?: StructuralBriefFormatOptions,
+): string {
+	const omitted = new Set(options?.omitCategories ?? []);
+	const typeOnlyVal = res.typeOnlyImportFiles ?? null;
+	const typeOnlyDisplay =
+		typeOnlyVal === null
+			? '"unknown (uninspected by engine)"'
+			: JSON.stringify(typeOnlyVal);
+
+	const header = `[PODA R0 STRUCTURAL_IMPACT symbol=${res.targetSymbol} engine=${res.provenance.primaryEngine} digest=${res.provenance.analyzedFilesDigestSha256.slice(0, 12)} resolver=${STRUCTURAL_RESOLVER_VERSION} compressor=${STRUCTURAL_BRIEF_COMPRESSOR_VERSION}]`;
+	const categoryLines: Array<{ cat: StructuralContextCategory; line: string }> = [
+		{
+			cat: "definitionFiles",
+			line: `definitionFiles (do NOT treat as external direct callers): ${JSON.stringify(res.definitionFiles)}`,
+		},
+		{
+			cat: "intraFileCallers",
+			line: `intraFileCallers: ${JSON.stringify(res.intraFileCallers)}`,
+		},
+		{
+			cat: "directExternalCallerFiles",
+			line: `directExternalCallerFiles: ${JSON.stringify(res.directExternalCallerFiles)}`,
+		},
+		{
+			cat: "directReexporterFiles",
+			line: `directReexporterFiles: ${JSON.stringify(res.directReexporterFiles)}`,
+		},
+		{
+			cat: "transitiveCallerFiles",
+			line: `transitiveCallerFiles: ${JSON.stringify(res.transitiveCallerFiles)}`,
+		},
+		{
+			cat: "transitiveBarrelFiles",
+			line: `transitiveBarrelFiles: ${JSON.stringify(res.transitiveBarrelFiles)}`,
+		},
+		{
+			cat: "typeOnlyImportFiles",
+			line: `typeOnlyImports: ${typeOnlyDisplay}`,
+		},
+		{
+			cat: "testFilesUsingSymbol",
+			line: `testFilesUsingSymbol: ${JSON.stringify(res.testFilesUsingSymbol)}`,
+		},
+		{
+			cat: "ambiguities",
+			line: `analysisComplete=${res.ambiguities.analysisComplete} | shadowedIgnored=${res.ambiguities.shadowedSameNameCallsIgnored} | dynamicRefs=${res.ambiguities.unresolvedDynamicStringRefs} | unresolvedImports=${res.ambiguities.unresolvedImportsCount ?? 0} | syntaxErrors=${res.ambiguities.syntaxErrorsCount ?? 0} | truncatedByDepth=${Boolean(res.ambiguities.truncatedByDepth)}`,
+		},
 	];
-	if (res.ambiguities.warnings.length > 0) {
-		lines.push(`warnings: ${res.ambiguities.warnings.join(" ; ")}`);
+
+	const kept = categoryLines.filter((c) => !omitted.has(c.cat)).map((c) => c.line);
+	if (res.ambiguities.warnings.length > 0 && !omitted.has("ambiguities")) {
+		kept.push(`warnings: ${res.ambiguities.warnings.join(" ; ")}`);
 	}
-	return lines.join("\n");
+	let rendered = [header, ...kept].join("\n");
+	if (typeof options?.maxBriefChars === "number" && Number.isFinite(options.maxBriefChars) && options.maxBriefChars >= 0 && rendered.length > options.maxBriefChars) {
+		const marker = "\n[TRUNCATED_DURING_COMPACTION]";
+		const cap = Math.max(0, options.maxBriefChars - marker.length);
+		rendered = `${rendered.slice(0, cap)}${marker}`.slice(0, options.maxBriefChars);
+	}
+	return rendered;
+}
+
+export function formatAuthorizedFullStructuralArtifact(
+	res: Omit<StructuralImpactResult, "compactContextArtifact" | "costs" | "contextCoverage">,
+): string {
+	return JSON.stringify(
+		{
+			artifactKind: "authorized_full_structural_impact",
+			resolverVersion: STRUCTURAL_RESOLVER_VERSION,
+			compressorVersion: STRUCTURAL_BRIEF_COMPRESSOR_VERSION,
+			targetSymbol: res.targetSymbol,
+			definitionFiles: res.definitionFiles,
+			intraFileCallers: res.intraFileCallers,
+			directExternalCallerFiles: res.directExternalCallerFiles,
+			directReexporterFiles: res.directReexporterFiles,
+			transitiveCallerFiles: res.transitiveCallerFiles,
+			transitiveBarrelFiles: res.transitiveBarrelFiles,
+			typeOnlyImports: res.typeOnlyImportFiles,
+			testFilesUsingSymbol: res.testFilesUsingSymbol,
+			ambiguities: {
+				analysisComplete: res.ambiguities.analysisComplete,
+				shadowedSameNameCallsIgnored: res.ambiguities.shadowedSameNameCallsIgnored,
+				unresolvedDynamicStringRefs: res.ambiguities.unresolvedDynamicStringRefs,
+				unresolvedImportsCount: res.ambiguities.unresolvedImportsCount ?? 0,
+				syntaxErrorsCount: res.ambiguities.syntaxErrorsCount ?? 0,
+				truncatedByDepth: Boolean(res.ambiguities.truncatedByDepth),
+				warnings: res.ambiguities.warnings,
+			},
+			provenance: {
+				primaryEngine: res.provenance.primaryEngine,
+				analyzedFilesDigestSha256: res.provenance.analyzedFilesDigestSha256,
+			},
+		},
+		null,
+		2,
+	);
+}
+
+function getResolverCategoryValue(
+	res: Omit<StructuralImpactResult, "compactContextArtifact" | "costs" | "contextCoverage">,
+	cat: StructuralContextCategory,
+): unknown {
+	switch (cat) {
+		case "definitionFiles":
+			return res.definitionFiles;
+		case "intraFileCallers":
+			return res.intraFileCallers;
+		case "directExternalCallerFiles":
+			return res.directExternalCallerFiles;
+		case "directReexporterFiles":
+			return res.directReexporterFiles;
+		case "transitiveCallerFiles":
+			return res.transitiveCallerFiles;
+		case "transitiveBarrelFiles":
+			return res.transitiveBarrelFiles;
+		case "typeOnlyImportFiles":
+			return res.typeOnlyImportFiles ?? null;
+		case "testFilesUsingSymbol":
+			return res.testFilesUsingSymbol;
+		case "ambiguities":
+			return res.ambiguities.analysisComplete;
+	}
+}
+
+function extractLineJsonValue(deliveredArtifact: string, prefixPattern: RegExp): { found: boolean; raw: string } {
+	for (const line of deliveredArtifact.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		const m = prefixPattern.exec(trimmed);
+		if (m) {
+			return { found: true, raw: m[1].trim() };
+		}
+	}
+	return { found: false, raw: "" };
+}
+
+/**
+ * Audits semantic preservation across:
+ *   1. Structured resolver output (`res`)
+ *   2. Mission-specific context requirements (`requirements`)
+ *   3. Compact (or authorized full) context string actually delivered to the executor
+ * Strictly distinguishes `omitted_during_compaction`, `unknown_or_uninspected`, and `verified_empty` (`[]`).
+ */
+export function evaluateStructuralContextCoverage(
+	res: Omit<StructuralImpactResult, "compactContextArtifact" | "costs" | "contextCoverage">,
+	deliveredArtifact: string | null,
+	requirements?: StructuralMissionContextRequirements,
+): StructuralContextCoverageReport {
+	const requiredSet = new Set<StructuralContextCategory>(
+		requirements?.requiredCategories ?? DEFAULT_MISSION_STRUCTURAL_CATEGORIES,
+	);
+	const structuredPayload = JSON.stringify({
+		definitionFiles: res.definitionFiles,
+		intraFileCallers: res.intraFileCallers,
+		directExternalCallerFiles: res.directExternalCallerFiles,
+		directReexporterFiles: res.directReexporterFiles,
+		transitiveCallerFiles: res.transitiveCallerFiles,
+		transitiveBarrelFiles: res.transitiveBarrelFiles,
+		typeOnlyImportFiles: res.typeOnlyImportFiles,
+		testFilesUsingSymbol: res.testFilesUsingSymbol,
+		ambiguities: res.ambiguities,
+	});
+	const structuredJsonChars = structuredPayload.length;
+	const text = deliveredArtifact ?? "";
+	const contextChars = text.length;
+	const truncatedDuringCompaction = text.includes("[TRUNCATED_DURING_COMPACTION]");
+
+	let parsedFullJson: Record<string, unknown> | null = null;
+	if (text.trim().startsWith("{")) {
+		try {
+			const candidate = JSON.parse(text) as Record<string, unknown>;
+			if (candidate && candidate.artifactKind === "authorized_full_structural_impact") {
+				parsedFullJson = candidate;
+			}
+		} catch {
+			parsedFullJson = null;
+		}
+	}
+
+	const deliveredArtifactKind: StructuralContextCoverageReport["deliveredArtifactKind"] =
+		deliveredArtifact === null
+			? "abstained_none"
+			: parsedFullJson !== null
+				? "authorized_full_artifact"
+				: "compact_brief";
+
+	const linePatterns: Record<Exclude<StructuralContextCategory, "ambiguities">, RegExp> = {
+		definitionFiles: /^definitionFiles(?:\s*\([^)]*\))?:\s*(.+)$/,
+		intraFileCallers: /^intraFileCallers:\s*(.+)$/,
+		directExternalCallerFiles: /^directExternalCallerFiles:\s*(.+)$/,
+		directReexporterFiles: /^directReexporterFiles:\s*(.+)$/,
+		transitiveCallerFiles: /^transitiveCallerFiles:\s*(.+)$/,
+		transitiveBarrelFiles: /^transitiveBarrelFiles:\s*(.+)$/,
+		typeOnlyImportFiles: /^typeOnlyImports:\s*(.+)$/,
+		testFilesUsingSymbol: /^testFilesUsingSymbol:\s*(.+)$/,
+	};
+
+	const categories: StructuralCategoryCoverageDetail[] = [];
+	const preservedNonEmptyCategories: StructuralContextCategory[] = [];
+	const verifiedEmptyCategories: StructuralContextCategory[] = [];
+	const omittedCategories: StructuralContextCategory[] = [];
+	const unknownCategories: StructuralContextCategory[] = [];
+	const missingRequiredCategories: StructuralContextCategory[] = [];
+	const unknownRequiredCategories: StructuralContextCategory[] = [];
+
+	for (const cat of ALL_STRUCTURAL_CONTEXT_CATEGORIES) {
+		const req = requiredSet.has(cat);
+		const val = getResolverCategoryValue(res, cat);
+
+		if (cat === "typeOnlyImportFiles" && val === null) {
+			unknownCategories.push(cat);
+			if (req) unknownRequiredCategories.push(cat);
+			categories.push({
+				category: cat,
+				state: "unknown_or_uninspected",
+				requiredByMission: req,
+				resolverCount: null,
+				deliveredPresent: text.includes("typeOnlyImports:") || parsedFullJson !== null,
+				detail: "Engine did not inspect type-only imports (`null`, NEVER equated to verified empty `[]`).",
+			});
+			continue;
+		}
+
+		if (cat !== "ambiguities" && !res.ok && res.definitionFiles.length === 0) {
+			unknownCategories.push(cat);
+			if (req) unknownRequiredCategories.push(cat);
+			categories.push({
+				category: cat,
+				state: "unknown_or_uninspected",
+				requiredByMission: req,
+				resolverCount: null,
+				deliveredPresent: false,
+				detail: "Target symbol unresolved; structural graph state unknown.",
+			});
+			continue;
+		}
+
+		if (cat === "ambiguities") {
+			const ambOk =
+				parsedFullJson !== null
+					? typeof (parsedFullJson.ambiguities as Record<string, unknown> | undefined)?.analysisComplete === "boolean"
+					: new RegExp(`analysisComplete=${String(res.ambiguities.analysisComplete)}\\b`).test(text) &&
+						(res.ambiguities.warnings.length === 0 || text.includes(`warnings: ${res.ambiguities.warnings.join(" ; ")}`));
+			if (!ambOk || truncatedDuringCompaction) {
+				omittedCategories.push(cat);
+				if (req) missingRequiredCategories.push(cat);
+				categories.push({
+					category: cat,
+					state: "omitted_during_compaction",
+					requiredByMission: req,
+					resolverCount: res.ambiguities.warnings.length,
+					deliveredPresent: false,
+					detail: "Ambiguity/completeness metadata omitted or truncated in delivered artifact.",
+				});
+			} else {
+				preservedNonEmptyCategories.push(cat);
+				categories.push({
+					category: cat,
+					state: "preserved_non_empty",
+					requiredByMission: req,
+					resolverCount: res.ambiguities.warnings.length,
+					deliveredPresent: true,
+					detail: `Preserved analysisComplete=${String(res.ambiguities.analysisComplete)} and ${res.ambiguities.warnings.length} warning(s).`,
+				});
+			}
+			continue;
+		}
+
+		const arrVal = Array.isArray(val) ? val : [];
+		const canonicalExpected = JSON.stringify(arrVal);
+		let deliveredMatches = false;
+		let deliveredPresent = false;
+		if (parsedFullJson !== null) {
+			const jsonKey = cat === "typeOnlyImportFiles" ? "typeOnlyImports" : cat;
+			if (jsonKey in parsedFullJson) {
+				deliveredPresent = true;
+				deliveredMatches = JSON.stringify(parsedFullJson[jsonKey]) === canonicalExpected;
+			}
+		} else {
+			const extracted = extractLineJsonValue(text, linePatterns[cat]);
+			if (extracted.found) {
+				deliveredPresent = true;
+				try {
+					deliveredMatches = JSON.stringify(JSON.parse(extracted.raw)) === canonicalExpected;
+				} catch {
+					deliveredMatches = false;
+				}
+			}
+		}
+
+		if (!deliveredMatches || truncatedDuringCompaction) {
+			omittedCategories.push(cat);
+			if (req) missingRequiredCategories.push(cat);
+			categories.push({
+				category: cat,
+				state: "omitted_during_compaction",
+				requiredByMission: req,
+				resolverCount: arrVal.length,
+				deliveredPresent,
+				detail: `Resolver verified ${arrVal.length} entry/entries for ${cat}, but compacted artifact omitted or truncated it (NEVER interpret omission as empty []).`,
+			});
+		} else if (arrVal.length === 0) {
+			verifiedEmptyCategories.push(cat);
+			categories.push({
+				category: cat,
+				state: "verified_empty",
+				requiredByMission: req,
+				resolverCount: 0,
+				deliveredPresent: true,
+				detail: `Verified empty [] explicitly preserved in delivered artifact.`,
+			});
+		} else {
+			preservedNonEmptyCategories.push(cat);
+			categories.push({
+				category: cat,
+				state: "preserved_non_empty",
+				requiredByMission: req,
+				resolverCount: arrVal.length,
+				deliveredPresent: true,
+				detail: `All ${arrVal.length} resolved entries preserved identically in delivered artifact.`,
+			});
+		}
+	}
+
+	const preservedCount = preservedNonEmptyCategories.length + verifiedEmptyCategories.length;
+	const semanticCoverageRatio = Math.round((preservedCount / ALL_STRUCTURAL_CONTEXT_CATEGORIES.length) * 1000) / 1000;
+	const requiredArr = [...requiredSet];
+	const preservedRequiredCount = requiredArr.filter(
+		(c) => preservedNonEmptyCategories.includes(c) || verifiedEmptyCategories.includes(c),
+	).length;
+	const requiredCoverageRatio =
+		requiredArr.length > 0 ? Math.round((preservedRequiredCount / requiredArr.length) * 1000) / 1000 : 1;
+
+	const unknownDisallowed = unknownRequiredCategories.length > 0 && requirements?.allowUnknownRequiredCategories !== true;
+	const sufficientForMission =
+		deliveredArtifact !== null &&
+		missingRequiredCategories.length === 0 &&
+		!unknownDisallowed &&
+		!truncatedDuringCompaction;
+
+	const reductionReasons: string[] = [
+		"Excluded source file bodies; delivered structured symbol-impact sets only.",
+	];
+	if (omittedCategories.length > 0) {
+		reductionReasons.push(`Omitted categories during compaction: ${omittedCategories.join(", ")}`);
+	}
+	if (unknownCategories.length > 0) {
+		reductionReasons.push(`Engine uninspected/unknown categories preserved distinctly from empty []: ${unknownCategories.join(", ")}`);
+	}
+	if (truncatedDuringCompaction) {
+		reductionReasons.push("Compacted brief hit character limit truncation marker.");
+	}
+
+	let recommendedAction: StructuralContextCoverageReport["recommendedAction"] = "deliver_compact_brief";
+	if (unknownDisallowed || deliveredArtifact === null) {
+		recommendedAction = "abstain_insufficient_context";
+	} else if (missingRequiredCategories.length > 0 || truncatedDuringCompaction) {
+		recommendedAction = "expand_selectively";
+	} else if (deliveredArtifactKind === "authorized_full_artifact") {
+		recommendedAction = "deliver_authorized_full_artifact";
+	}
+
+	return {
+		schemaVersion: 1,
+		resolverVersion: STRUCTURAL_RESOLVER_VERSION,
+		compressorVersion: STRUCTURAL_BRIEF_COMPRESSOR_VERSION,
+		deliveredArtifactKind,
+		contextChars,
+		structuredJsonChars,
+		compactionRatio: structuredJsonChars > 0 ? Math.round((contextChars / structuredJsonChars) * 1000) / 1000 : 1,
+		semanticCoverageRatio,
+		requiredCoverageRatio,
+		truncatedDuringCompaction,
+		sufficientForMission,
+		categories,
+		preservedNonEmptyCategories,
+		verifiedEmptyCategories,
+		omittedCategories,
+		unknownCategories,
+		missingRequiredCategories,
+		unknownRequiredCategories,
+		reductionReasons,
+		recommendedAction,
+	};
+}
+
+export interface StructuralContextDeliveryDecision {
+	readonly deliverableText: string | null;
+	readonly resolutionAction:
+		| "deliver_compact_brief"
+		| "expand_selectively"
+		| "deliver_authorized_full_artifact"
+		| "abstain_insufficient_context";
+	readonly coverage: StructuralContextCoverageReport;
+	readonly initialCompactCoverage: StructuralContextCoverageReport;
+}
+
+/**
+ * Selects compact brief when 100% of mission-required categories survive compaction;
+ * otherwise selectively expands omitted required categories, falls back to authorized full JSON
+ * artifact, or abstains (`deliverableText: null`) when required info is unknown or cannot fit bounds.
+ * Never imposes heavyweight full context universally when compact brief already preserves mission info.
+ */
+export function selectStructuralContextDelivery(
+	res: Omit<StructuralImpactResult, "compactContextArtifact" | "costs" | "contextCoverage">,
+	requirements?: StructuralMissionContextRequirements,
+	options?: StructuralBriefFormatOptions,
+): StructuralContextDeliveryDecision {
+	const stubRes = {
+		...res,
+		costs: {
+			indexingMs: 0,
+			analysisMs: 0,
+			contextGeneratedChars: 0,
+			estimatedContextTokensCharsDiv4: 0,
+			llmTokensUsed: 0 as const,
+			additionalSpendUsd: 0 as const,
+		},
+	};
+	const effectiveMaxBrief = options?.maxBriefChars ?? requirements?.maxBriefChars ?? null;
+	const initialBrief = formatStructuralImpactBrief(stubRes, {
+		omitCategories: options?.omitCategories,
+		maxBriefChars: effectiveMaxBrief,
+	});
+	const initialCoverage = evaluateStructuralContextCoverage(res, initialBrief, requirements);
+
+	// Fast path: compact brief already preserves all required semantics
+	if (initialCoverage.sufficientForMission) {
+		return {
+			deliverableText: initialBrief,
+			resolutionAction: "deliver_compact_brief",
+			coverage: initialCoverage,
+			initialCompactCoverage: initialCoverage,
+		};
+	}
+
+	// If engine itself lacked required knowledge (unknown_or_uninspected), compaction cannot invent it -> abstain fail-closed!
+	if (
+		initialCoverage.unknownRequiredCategories.length > 0 &&
+		requirements?.allowUnknownRequiredCategories !== true
+	) {
+		const abstainCov = evaluateStructuralContextCoverage(res, null, requirements);
+		return {
+			deliverableText: null,
+			resolutionAction: "abstain_insufficient_context",
+			coverage: abstainCov,
+			initialCompactCoverage: initialCoverage,
+		};
+	}
+
+	// Selective expansion: drop ONLY non-required categories while respecting brief cap (`maxBriefChars` or `hardMaxDeliverableChars`)
+	const reqSet = new Set<StructuralContextCategory>(
+		requirements?.requiredCategories ?? DEFAULT_MISSION_STRUCTURAL_CATEGORIES,
+	);
+	const nonRequiredToOmit = ALL_STRUCTURAL_CONTEXT_CATEGORIES.filter((c) => !reqSet.has(c));
+	const selectiveBrief = formatStructuralImpactBrief(stubRes, {
+		omitCategories: nonRequiredToOmit,
+		maxBriefChars: effectiveMaxBrief ?? requirements?.hardMaxDeliverableChars ?? null,
+	});
+	const selectiveCov = evaluateStructuralContextCoverage(res, selectiveBrief, requirements);
+	if (selectiveCov.sufficientForMission) {
+		return {
+			deliverableText: selectiveBrief,
+			resolutionAction: "expand_selectively",
+			coverage: {
+				...selectiveCov,
+				recommendedAction: "expand_selectively",
+				reductionReasons: [
+					...selectiveCov.reductionReasons,
+					`Selectively expanded after compact brief omitted/truncated required categories (${initialCoverage.missingRequiredCategories.join(", ")}).`,
+				],
+			},
+			initialCompactCoverage: initialCoverage,
+		};
+	}
+
+	// Authorized full structured JSON artifact fallback (without hidden verifiers)
+	const fullJson = formatAuthorizedFullStructuralArtifact(res);
+	const hardCap = requirements?.hardMaxDeliverableChars ?? null;
+	if (hardCap === null || fullJson.length <= hardCap) {
+		const fullCov = evaluateStructuralContextCoverage(res, fullJson, requirements);
+		if (fullCov.sufficientForMission) {
+			return {
+				deliverableText: fullJson,
+				resolutionAction: "deliver_authorized_full_artifact",
+				coverage: fullCov,
+				initialCompactCoverage: initialCoverage,
+			};
+		}
+	}
+
+	const abstainCov = evaluateStructuralContextCoverage(res, null, requirements);
+	return {
+		deliverableText: null,
+		resolutionAction: "abstain_insufficient_context",
+		coverage: abstainCov,
+		initialCompactCoverage: initialCoverage,
+	};
 }
 
 /**
@@ -1606,6 +2236,7 @@ export function resolveStructuralImpact(request: StructuralImpactRequest): Struc
 		transitiveCallerFiles: primary.transitiveCallerFiles,
 		transitiveBarrelFiles: primary.transitiveBarrelFiles,
 		transitiveAffectedFiles,
+		typeOnlyImportFiles: primary.typeOnlyImportFiles,
 		testFilesUsingSymbol: primary.testFilesUsingSymbol,
 		ambiguities: {
 			multipleDefinitions: primary.definitionFiles.length > 1 || Boolean(cgRes && cgRes.definitionFiles.length > 1),
@@ -1653,20 +2284,21 @@ export function resolveStructuralImpact(request: StructuralImpactRequest): Struc
 		},
 	};
 
-	const brief = formatStructuralImpactBrief({
-		...partial,
-		costs: {
-			indexingMs: cgRes?.indexingMs ?? 0,
-			analysisMs,
-			contextGeneratedChars: 0,
-			estimatedContextTokensCharsDiv4: 0,
-			llmTokensUsed: 0,
-			additionalSpendUsd: 0,
+	const delivery = selectStructuralContextDelivery(
+		partial,
+		request.missionRequirements,
+		{
+			omitCategories: request.omitCategoriesForCompaction,
+			maxBriefChars: request.maxBriefChars ?? request.missionRequirements?.maxBriefChars ?? null,
 		},
-	});
+	);
+	const brief = delivery.deliverableText ?? "";
 
 	return {
 		...partial,
+		resolverVersion: STRUCTURAL_RESOLVER_VERSION,
+		compressorVersion: STRUCTURAL_BRIEF_COMPRESSOR_VERSION,
+		contextCoverage: delivery.coverage,
 		costs: {
 			indexingMs: cgRes?.indexingMs ?? 0,
 			analysisMs,
@@ -1717,12 +2349,28 @@ export function createStructuralImpactDirectResolver(options: {
 				throw new Error("Structural impact resolver requires targetSymbol in arguments or backticked query.");
 			}
 			const fileHint = typeof args?.targetFileHint === "string" ? args.targetFileHint : null;
+			const requiredCategories = Array.isArray(args?.requiredCategories)
+				? (args.requiredCategories as StructuralContextCategory[])
+				: undefined;
+			const maxBriefChars = typeof args?.maxBriefChars === "number" ? args.maxBriefChars : undefined;
+			const allowUnknownRequiredCategories =
+				typeof args?.allowUnknownRequiredCategories === "boolean"
+					? args.allowUnknownRequiredCategories
+					: undefined;
 			return resolveStructuralImpact({
 				workspacePath: options.workspacePath,
 				targetSymbol: symbolArg,
 				targetFileHint: fileHint,
 				depth: options.depth,
 				mode: options.mode,
+				missionRequirements:
+					requiredCategories || maxBriefChars !== undefined || allowUnknownRequiredCategories !== undefined
+						? {
+								requiredCategories,
+								maxBriefChars,
+								allowUnknownRequiredCategories,
+							}
+						: undefined,
 				runCodeGraphCli: options.runCodeGraphCli,
 			});
 		},

@@ -13,6 +13,7 @@ import { executeP043APilot } from "../dist/src/poda/p04-3-a-pilot.js";
 import { executeP043A2PiPilot } from "../dist/src/poda/p04-3-a-2-pi-pilot.js";
 import { prepareP043A3RevisedPiPilot } from "../dist/src/poda/p04-3-a-3-revised-pilot.js";
 import { executeP043A4ValidationPilot } from "../dist/src/poda/p04-3-a-4-validation.js";
+import { prepareP043A5RepairValidation } from "../dist/src/poda/p04-3-a-5-repair-validation.js";
 
 function parseArg(flag, fallback) {
   const idx = process.argv.indexOf(flag);
@@ -37,7 +38,34 @@ const executePiP1P2 = process.argv.includes("--execute-pi-p1-p2");
 const executeP043A4Live = process.argv.includes("--execute-p043a4-live");
 
 mkdirSync(outputDir, { recursive: true });
-if (pilotMode === "p043a4") {
+if (pilotMode === "p043a5") {
+  const summary = await prepareP043A5RepairValidation({
+    runId,
+    commitRef,
+    outputDir,
+    executeLive: false,
+  });
+  console.log(JSON.stringify({
+    blockId: summary.blockId,
+    runId: summary.runId,
+    commitRef: summary.commitRef,
+    dryRunOnly: summary.dryRunOnly,
+    repeatsPriorSixProcesses: summary.repeatsPriorSixProcesses,
+    targetUnitId: summary.targetUnitId,
+    targetVariantId: summary.targetVariantId,
+    preflightEligible: summary.preflight.eligible,
+    offlineRepairCheck: {
+      resolverOk: summary.offlineRepairCheck.resolverOk,
+      typeOnlyImportsMatched: summary.offlineRepairCheck.typeOnlyImportsMatched,
+      briefContainsTypeOnlyLine: summary.offlineRepairCheck.briefContainsTypeOnlyLine,
+      sufficientForMission: summary.offlineRepairCheck.coverageReport.sufficientForMission,
+    },
+    controllerDryCheckPassed: summary.controllerDryCheckPassed,
+    processesStarted: summary.processesStarted,
+    additionalMonetarySpendUsd: summary.additionalMonetarySpendUsd,
+    outputDir,
+  }, null, 2));
+} else if (pilotMode === "p043a4") {
   const summary = await executeP043A4ValidationPilot({
     runId,
     commitRef,

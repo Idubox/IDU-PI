@@ -439,6 +439,7 @@ export type HistoricalCorrectionCategory =
 	| "model_failure_interpretation_limit"
 	| "provider_rate_limit_http_429"
 	| "poda_resolver_failure"
+	| "context_compaction_information_loss"
 	| "model_format_error"
 	| "harness_bypass_success"
 	| "predictor_honest_abstention"
@@ -714,6 +715,64 @@ export function buildP043A2PiLiveCorrectionRecord(
 				evidenceRefs: [
 					"poda-p04-3-a-2-evidence/P043A2-PI-LIVE-01.live-budget.json",
 					"poda-p04-3-a-2-evidence/state-P2/operational/P043A2-PI-LIVE-01-P2.state.json",
+				],
+			},
+		],
+		nowFn,
+	});
+}
+
+/**
+ * Append-only historical upward-learning correction for PODA P04.3-A.4 (`P043A4-LIVE-01`, commit `ef6c2e1`).
+ * - Strictly preserves the original `B3-RESOLVE` `verifiedPass: false` outcome untouched (NEVER flips FAIL to PASS).
+ * - Attributes the `B3-RESOLVE` miss (`Mismatch typeOnlyImports: received []`) specifically to context
+ *   compaction information loss (`context_compaction_information_loss`), separated cleanly from AST graph
+ *   traversal, model reasoning/format, and verifier defects.
+ * - Explicitly warns against attributing all `B3-RESOLVE` end-to-end latency (`87,458 ms`) solely to compaction
+ *   without additional controlled evidence, and documents mixed Stock/RESOLVE pooling & bounded token audit.
+ */
+export function buildP043A4CompactionCorrectionRecord(
+	targetExperienceId = "exp-5e0084a4-9942-455e-bd60-472affd70d4d",
+	nowFn?: () => string,
+): HistoricalEvidenceCorrectionRecord {
+	return createHistoricalEvidenceCorrectionRecord({
+		targetRunId: "P043A4-LIVE-01",
+		targetCommitRef: "ef6c2e1b4af308cb45cc75fc3072d9a48539bc07",
+		targetExperienceIds: [targetExperienceId],
+		preservedOriginalVerdict: {
+			outcomeCategory: "impact_report_type_only_mismatch",
+			verifiedPass: false,
+			historicalRecordsUntouched: true,
+		},
+		causalInterpretationCompromised: true,
+		findings: [
+			{
+				category: "context_compaction_information_loss",
+				affectedUnits: ["B3-RESOLVE"],
+				summary:
+					"formatStructuralImpactBrief omitted typeOnlyImportFiles from the compact R0 brief delivered to B3-RESOLVE on v2-ledger-cycle, yielding Mismatch typeOnlyImports: received [] despite runtimeOutputOk=true and 0 AST graph errors. Separate from AST graph failure, model defect, and verifier error.",
+				evidenceRefs: [
+					"poda-p04-3-a-4-evidence/SUMMARY.json#unitResults[5]",
+					"poda-p04-3-a-4-evidence/ws-B3-RESOLVE/src/impact-report.json",
+					"poda-p04-3-a-4-evidence/ws-B3-S0/src/impact-report.json",
+				],
+			},
+			{
+				category: "model_failure_interpretation_limit",
+				affectedUnits: ["B3-RESOLVE"],
+				summary:
+					"Preserve B3-RESOLVE FAIL intact. End-to-end latency (87,458 ms vs B1-RESOLVE 37,764 ms / B2-RESOLVE 49,393 ms) MUST NOT be attributed solely to the compaction defect without further controlled evidence.",
+				evidenceRefs: [
+					"poda-p04-3-a-4-evidence/SUMMARY.json#unitResults[5]",
+				],
+			},
+			{
+				category: "telemetry_contract_misattribution",
+				affectedUnits: ["B1-S0", "B1-RESOLVE", "B2-RESOLVE", "B2-S0", "B3-S0", "B3-RESOLVE"],
+				summary:
+					"P043A4-LIVE-01 replay evaluated predicted medians against lowerInclusive new-token bounds as scalar newTokens under reasoningAccountingMode='unknown', motivating bound-aware interval MAE alongside exact MAE.",
+				evidenceRefs: [
+					"poda-p04-3-a-4-evidence/SUMMARY.json#replayEvaluation",
 				],
 			},
 		],

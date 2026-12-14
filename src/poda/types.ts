@@ -23,7 +23,12 @@ import type {
 	VerifiedArtifactEntry,
 } from "../idu-do.js";
 import type { DeliveryModality } from "./backpack-planner.js";
-import type { StructuralResolutionMode, StructuralImpactResult } from "./structural-resolver.js";
+import type {
+	StructuralContextCategory,
+	StructuralContextCoverageReport,
+	StructuralImpactResult,
+	StructuralResolutionMode,
+} from "./structural-resolver.js";
 import type { McpSecurityCore } from "../mcp-security-core.js";
 import type {
 	AccountQuotaState,
@@ -288,6 +293,8 @@ export interface PodaConversationTurn {
 	verifiedBackpackUsage?: VerifiedBackpackUsageReport | null;
 	/** P04.2/P04.2.1 read-only pre-execution frozen shadow recommendation (ZERO execution authority). */
 	shadowRecommendation?: ShadowLearningRecommendationRecord | null;
+	/** P04.3-A.5 semantic preservation audit of any R0 structural brief delivered to the executor. */
+	structuralContextCoverage?: StructuralContextCoverageReport | null;
 	/** P04.2.1 append-only independent post-execution deviation linked to frozen shadow prediction. */
 	shadowDeviation?: ShadowDeviationRecord | null;
 	dataClass: DataClass;
@@ -558,6 +565,10 @@ export interface SubtractiveAnalysisReport {
 
 export interface PodaTurnInput {
 	taskId?: string;
+	/** Optional task/benchmark family identifier (e.g. `"v2-ledger-cycle"`) for predictor stratification. */
+	taskFamily?: string | null;
+	/** Optional explicit delivery/arm modality label (`"stock_s0"`, `"poda_resolve"`, `"poda_expose"`, etc.). */
+	modalityHint?: string | null;
 	prompt: string;
 	taskClass: TaskClass;
 	requiresWrite: boolean;
@@ -600,6 +611,11 @@ export interface PodaTurnInput {
 		mode?: StructuralResolutionMode;
 		depth?: number;
 		runCodeGraphCli?: (args: string[], cwd: string) => string;
+		/** P04.3-A.5: Mission-required structural categories checked against compacted brief before R1. */
+		requiredCategories?: readonly StructuralContextCategory[];
+		/** P04.3-A.5: Optional brief character budget enforced with selective expansion / full-artifact fallback / abstention. */
+		maxBriefChars?: number | null;
+		allowUnknownRequiredCategories?: boolean;
 		/** Optional test/simulation callback fired after R0 resolves, before R1 freshness check. */
 		beforeR1FreshnessCheck?: (artifact: StructuralImpactResult) => void;
 	};
