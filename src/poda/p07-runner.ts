@@ -31,7 +31,11 @@ import {
 	type ExperienceRecord,
 	type RouteCandidate,
 } from "../routing-advisor.js";
-import { RealStockExecutorAdapter, EXPLICIT_LIVE_AUTH_TOKEN } from "./real-executor.js";
+import {
+	RealStockExecutorAdapter,
+	EXPLICIT_LIVE_AUTH_TOKEN,
+	type PiSkillLaunchExposure,
+} from "./real-executor.js";
 import {
 	createControlPlaneQuotaSnapshotReader,
 } from "./p05-3-control-plane.js";
@@ -155,6 +159,7 @@ export interface P07OfflineTurnResult {
 		newTokens: number;
 	};
 	skillObservation: P07StubObservation | null;
+	skillLaunchExposure: PiSkillLaunchExposure | null;
 }
 
 export interface P07StubObservation {
@@ -376,7 +381,7 @@ export function buildP07SimulatedQuotaSnapshot(): QuotaSnapshot {
 	return simulatedCommandCodeQuota();
 }
 
-function buildP07Candidate(params: {
+export function buildP07RouteCandidate(params: {
 	accountLabel: string;
 	profileId: P07ProfileId;
 }): RouteCandidate {
@@ -510,7 +515,7 @@ function verifierEvidenceDigest(): string {
 	return sha256P07Text(`${P07_VERIFIER_ID}:p07-offline-verifier-v1`);
 }
 
-function buildTurnTokenSummary(turns: Array<ExperienceRecord["consumption"]["tokens"]>): {
+export function buildP07TurnInstrumentation(turns: Array<ExperienceRecord["consumption"]["tokens"]>): {
 	calls: P06CallTokenSample[];
 	activity: P06ActivityAccounting;
 	cache: P06CacheSummary;
@@ -699,6 +704,7 @@ async function runP07OfflineTaskRun(params: {
 		iduHome: layout.iduHome,
 		dataClass: "D0",
 		isolatePiAgentDir: true,
+		piExposeCompiledBackpackSkills: true,
 		piTools: ["read", "edit", "write", "bash"],
 		piAgentProviderConfig: getP051PiProviderConfig("COMMANDCODE_API_KEY"),
 		ephemeralEnvProvider: () => ({
@@ -798,6 +804,7 @@ async function runP07OfflineTaskRun(params: {
 	const turnResults: PodaConversationTurn[] = [];
 	const turnExternalVerifications: Array<ReturnType<typeof verifyP07TaskDetailed>> = [];
 	const turnObservations: Array<P07StubObservation | null> = [];
+	const turnSkillExposures: Array<PiSkillLaunchExposure | null> = [];
 	const turnSessionIds: Array<string | null> = [];
 	const turnNativeSessionIds: Array<string | null> = [];
 	const turnReconciliationIds: Array<string | null> = [];
@@ -828,6 +835,8 @@ async function runP07OfflineTaskRun(params: {
 			turnExternalVerifications.push(external);
 			const observation = readStubObservation(observationDir, turnNumber);
 			turnObservations.push(observation);
+			const lastAudit = transportAdapter.auditLog[transportAdapter.auditLog.length - 1] ?? null;
+			turnSkillExposures.push(lastAudit?.piSkillExposure ?? null);
 			const opState = controller.getOperationalState();
 			const activeSessionId = opState?.activeSessionId ?? null;
 			turnSessionIds.push(activeSessionId);
@@ -968,9 +977,10 @@ async function runP07OfflineTaskRun(params: {
 				newTokens: tokens?.newTokens ?? 0,
 			},
 			skillObservation: turnObservations[idx] ?? null,
+			skillLaunchExposure: turnSkillExposures[idx] ?? null,
 		});
 	}
-	const instrumentation = buildTurnTokenSummary(turnTokens);
+	const instrumentation = buildP07TurnInstrumentation(turnTokens);
 	const finalTurn = turnResults[turnResults.length - 1];
 	const finalPlan = finalTurn?.plannedBackpack ?? null;
 	const finalDelivered = finalTurn?.deliveredBackpack ?? null;
@@ -1070,6 +1080,25 @@ async function runP07OfflineTaskRun(params: {
 					turn2Obs.skillContentSha256 === null &&
 					(turn2Obs.settingsSkillsCount === null || turn2Obs.settingsSkillsCount === 0)),
 	);
+	const skillLaunchExposureMatchesProfile = turnResultsOut.every((t) => {
+		const exp = t.skillLaunchExposure;
+		if (!exp) return false;
+		if (!exp.noSkillsFlagPresent || !exp.autoDiscoveryDisabled) return false;
+		if (profileId === "I1") {
+			return (
+				exp.source === "compiled_backpack" &&
+				exp.explicitSkillFiles.length === 1 &&
+				exp.materializedSkillHashes.length === 1 &&
+				exp.materializedSkillHashes[0].name === "p07-checked-workflow" &&
+				exp.materializedSkillHashes[0].sha256 === P07_ASSISTANCE_SKILL_SHA256
+			);
+		}
+		return (
+			exp.source === "none" &&
+			exp.explicitSkillFiles.length === 0 &&
+			exp.materializedSkillHashes.length === 0
+		);
+	});
 	const sessionPersistent =
 		turnResultsOut.length === 2 &&
 		Boolean(turnResultsOut[0].sessionId) &&
@@ -1112,6 +1141,7 @@ async function runP07OfflineTaskRun(params: {
 		turn2VerificationMatchesExpectedSyntheticOutcome: finalVerification.verdict === (expectedTurn2Pass ? "PASS" : "FAIL"),
 		sessionPersistentAcrossTurns: sessionPersistent,
 		skillDeliveryMatchesProfile: skillDeliveryMatches,
+		skillLaunchArgsExposeOnlySelectedSkill: skillLaunchExposureMatchesProfile,
 		shadowProposalFrozenBeforeExecution: proposalHookCount === 2 && proposalsRead.records.length === 2 && preExecProposalCheck,
 		shadowProposalIntegrityValid: proposalsRead.records.every((p) => verifyP07ShadowProposalIntegrity(p)),
 		shadowProposalsAreAbstainInsufficientEvidence: proposalsRead.records.every(
@@ -1455,7 +1485,7 @@ function buildP07ReadinessReport(result: P07OfflineReadinessResult): string {
 	lines.push("");
 	lines.push("- Shared across both profiles: Pi + CommandCode DeepSeek V4.1 Flash alias, same base prompt/CLI/workspace tools/permissions, two turns, equivalent external modification, mandatory controls and independent verifier.");
 	lines.push("- I0 (stock): optional capability set is empty; optional skill is explicitly `omit`.");
-	lines.push("- I1 (frozen selective backpack): exactly one optional skill `skill:p07-checked-workflow` is `expose`d via existing planner/compiler and materialized only in the isolated Pi capsule.");
+	lines.push("- I1 (frozen selective backpack): exactly one optional skill `skill:p07-checked-workflow` is `expose`d via existing planner/compiler, materialized only in the isolated Pi capsule, and passed explicitly with `--skill` while `--no-skills` remains active to block host/project auto-discovery.");
 	lines.push(
 		`- Material difference verified: ${result.interventionManifests.materialDifference.material ? "PASS" : "FAIL"}; mandatory controls identical: ${result.interventionManifests.materialDifference.mandatoryControlsIdentical}.`,
 	);
@@ -1607,7 +1637,7 @@ export async function runP07OfflineReadiness(
 			continue;
 		}
 		const projectId = `p07-offline-${planned.taskId}-${planned.profileId}`;
-		const candidate = buildP07Candidate({ accountLabel: "p07-offline-commandcode-simulated", profileId: planned.profileId });
+		const candidate = buildP07RouteCandidate({ accountLabel: "p07-offline-commandcode-simulated", profileId: planned.profileId });
 		const scenarioMode = planned.taskId === "p07-task-a" ? "assistance_helps" : "assistance_hurts";
 		const run = await runP07OfflineTaskRun({
 			layout,

@@ -853,7 +853,18 @@ test("P07-A: offline readiness exercises both profiles, orders, continuity, mate
 			assert.equal(run.checks.sessionPersistentAcrossTurns, true);
 			assert.equal(run.checks.effectiveManifestValid, true);
 			assert.equal(run.checks.skillDeliveryMatchesProfile, true);
+			assert.equal(run.checks.skillLaunchArgsExposeOnlySelectedSkill, true);
 			assert.equal(run.checks.budgetWithinCaps, true);
+			for (const turn of run.turns) {
+				assert.equal(turn.skillLaunchExposure?.autoDiscoveryDisabled, true);
+				if (run.profileId === "I1") {
+					assert.equal(turn.skillLaunchExposure?.explicitSkillFiles.length, 1);
+					assert.equal(turn.skillLaunchExposure?.materializedSkillHashes[0]?.sha256, P07_ASSISTANCE_SKILL_SHA256);
+				} else {
+					assert.equal(turn.skillLaunchExposure?.explicitSkillFiles.length, 0);
+					assert.equal(turn.skillLaunchExposure?.materializedSkillHashes.length, 0);
+				}
+			}
 			assert.deepEqual(run.budgetViolations, []);
 			assert.equal(run.quota.simulatedOnly, true);
 			assert.equal(run.quota.fresh, true);

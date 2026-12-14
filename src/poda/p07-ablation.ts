@@ -39,7 +39,7 @@ export const P07_FIXED_DISCOVERY_TIMESTAMP = "2026-12-14T00:00:00.000Z" as const
 export const P07_ASSISTANCE_SKILL_CONTENT = [
 	"---",
 	`name: ${P07_OPTIONAL_SKILL_NAME}`,
-	"description: Apply the P07 checked workflow: cover boundary cases, integrate task-local fixture changes, and verify before completion.",
+	'description: "Apply the P07 checked workflow: cover boundary cases, integrate task-local fixture changes, and verify before completion."',
 	"---",
 	"",
 	"# P07 Checked Workflow",

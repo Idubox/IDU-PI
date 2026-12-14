@@ -38,10 +38,10 @@
  *    auto-retries operations with unknown outcomes.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { buildWorkerArgs, unwrapCmdExecutable } from "../cmdline.js";
 import { killProcessTree } from "../process-utils.js";
 import { codexQuotaSource } from "../quota.js";
@@ -279,6 +279,13 @@ export interface RealStockExecutorConfig {
 	piTools?: string[];
 	/** Optional explicit Pi `--skill` files/dirs loaded per launch (in addition to `PI_BACKPACK_COMPILER`). */
 	piSkills?: string[];
+	/**
+	 * When true, Pi skill files materialized by PODA's backpack compiler are passed
+	 * explicitly with `--skill` while `--no-skills` remains active to suppress host
+	 * and project auto-discovery. Without this opt-in, `--no-skills` would leave
+	 * settings-only materialized skills unavailable to Pi v1.10.0.
+	 */
+	piExposeCompiledBackpackSkills?: boolean;
 	/** Optional explicit Pi `--append-system-prompt` text/file injected fresh on start/resume. */
 	piAppendSystemPrompt?: string;
 	/** Isolated cockpit Pi dir that worker capsules are strictly forbidden from sharing (P05.0). */
@@ -2046,6 +2053,104 @@ export interface ToolStreamSizeTelemetry {
 	attributionNote: string;
 }
 
+export interface PiSkillLaunchExposure {
+	/** Where the explicit skill paths came from. */
+	source: "compiled_backpack" | "config_pi_skills" | "none";
+	/** Explicit `--skill` paths present in the actual spawn arguments. */
+	explicitSkillFiles: string[];
+	/** True when `--no-skills` / `-ns` suppresses automatic host/project discovery. */
+	noSkillsFlagPresent: boolean;
+	/** True when host/project skill auto-discovery is disabled. */
+	autoDiscoveryDisabled: boolean;
+	/** Hashes of skill files materialized in the isolated capsule before cleanup. */
+	materializedSkillHashes: Array<{ name: string; sha256: string }>;
+	note: string;
+}
+
+/**
+ * Appends explicit, compiled-backpack skill paths to Pi launch arguments while
+ * keeping `--no-skills` active. Verified against Pi v1.10.0 source:
+ * `cliEnabledSkills` from `--skill` are passed as `additionalSkillPaths` and are
+ * merged even when `noSkills` is true, while auto-discovered user/project skills
+ * are omitted. This prevents host `~/.agents/skills` leakage and still exposes
+ * only the selected capsule skill.
+ */
+export function applyPiCompiledBackpackSkillArgs(
+	args: readonly string[],
+	skillFiles: readonly string[],
+): string[] {
+	const out = [...args];
+	if (skillFiles.length === 0) return out;
+	const insertAt = Math.max(0, out.indexOf("-p"));
+	const additions: string[] = [];
+	if (!out.includes("--no-skills") && !out.includes("-ns")) {
+		additions.push("--no-skills");
+	}
+	const existingExplicit = new Set<string>();
+	for (let i = 0; i < out.length; i++) {
+		if (out[i] === "--skill" && i + 1 < out.length) existingExplicit.add(out[i + 1]);
+	}
+	for (const skillFile of skillFiles) {
+		if (existingExplicit.has(skillFile)) continue;
+		additions.push("--skill", skillFile);
+		existingExplicit.add(skillFile);
+	}
+	out.splice(insertAt, 0, ...additions);
+	return out;
+}
+
+function hashMaterializedSkillFile(filePath: string): string | null {
+	try {
+		return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+	} catch {
+		return null;
+	}
+}
+
+export function describePiSkillLaunchExposure(params: {
+	args: readonly string[];
+	configuredPiSkills?: readonly string[];
+	compiledSkillFiles?: readonly string[];
+	exposureEnabled: boolean;
+}): PiSkillLaunchExposure {
+	const compiled = params.compiledSkillFiles ?? [];
+	const configured = params.configuredPiSkills ?? [];
+	const explicitSkillFiles: string[] = [];
+	for (let i = 0; i < params.args.length; i++) {
+		if (params.args[i] === "--skill" && i + 1 < params.args.length) {
+			explicitSkillFiles.push(params.args[i + 1]);
+		}
+	}
+	const noSkillsFlagPresent = params.args.includes("--no-skills") || params.args.includes("-ns");
+	const source: PiSkillLaunchExposure["source"] =
+		params.exposureEnabled && compiled.length > 0
+			? "compiled_backpack"
+			: configured.length > 0
+				? "config_pi_skills"
+				: explicitSkillFiles.length > 0
+					? "compiled_backpack"
+					: "none";
+	const materializedSkillHashes = compiled
+		.map((file) => {
+			const sha256 = hashMaterializedSkillFile(file);
+			return sha256 ? { name: basename(dirname(file)), sha256 } : null;
+		})
+		.filter((x): x is { name: string; sha256: string } => x !== null);
+	return {
+		source,
+		explicitSkillFiles,
+		noSkillsFlagPresent,
+		autoDiscoveryDisabled: noSkillsFlagPresent,
+		materializedSkillHashes,
+		note:
+			source === "compiled_backpack"
+				? "Selected capsule skill files are passed explicitly via --skill while --no-skills prevents host/project auto-discovery (Pi v1.10.0 additionalSkillPaths behavior)."
+				: source === "config_pi_skills"
+					? "Legacy explicit config.piSkills paths are present in launch arguments."
+					: "No explicit --skill paths in launch arguments; skill auto-discovery disabled by --no-skills.",
+	};
+}
+
 export interface RealExecutorAuditArtifact {
 	harness: SupportedRealStockHarness;
 	/** Effective model provider strictly separated from CLI harness (e.g. `commandcode` on `pi`). */
@@ -2086,6 +2191,8 @@ export interface RealExecutorAuditArtifact {
 	deliveredBackpack?: DeliveredBackpackReport | null;
 	/** Non-secret list of Pi `--tools` explicitly declared for this invocation (null on non-Pi harnesses or default). */
 	declaredPiTools?: string[] | null;
+	/** Effective Pi skill launch exposure when harness is Pi (materialization/args evidence, not proof of consultation). */
+	piSkillExposure?: PiSkillLaunchExposure | null;
 	/** Non-secret list of unique tool names observed in the provider JSON stream (P03.1-Live). */
 	observedToolNames?: string[];
 	/** Corroborated nested MCP invocations inside OpenCode JS `execute` code-mode (P03.3). */
@@ -2165,6 +2272,11 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			this.cumulativeUsage = loadCumulativeLiveBudgetUsage(this.config.budgetLedgerPath);
 		}
 		return { ...this.cumulativeUsage };
+	}
+
+	/** Explicit diagnostic for P07 live gate: test transport override must never be active in LIVE mode. */
+	public usesTestCommandOverride(): boolean {
+		return Boolean(this.config.testCommandOverride);
 	}
 
 	private persistCumulativeUsage(): void {
@@ -2489,9 +2601,22 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			homeDir: this.config.homeDir,
 			capsuleCodexMcpOverrides: [...(capsule.codexMcpOverrides ?? []), ...extraCodexOverrides],
 		});
-		const finalArgs = this.driver.transformBuiltArgs
+		let finalArgs = this.driver.transformBuiltArgs
 			? this.driver.transformBuiltArgs(built.args, this.config, capsule)
 			: built.args;
+		let piSkillExposure: PiSkillLaunchExposure | null = null;
+		if (this.harness === "pi") {
+			const compiledSkillFiles = compiledBackpack?.materializedFiles.skillFiles ?? [];
+			if (this.config.piExposeCompiledBackpackSkills && compiledSkillFiles.length > 0) {
+				finalArgs = applyPiCompiledBackpackSkillArgs(finalArgs, compiledSkillFiles);
+			}
+			piSkillExposure = describePiSkillLaunchExposure({
+				args: finalArgs,
+				configuredPiSkills: this.config.piSkills,
+				compiledSkillFiles,
+				exposureEnabled: Boolean(this.config.piExposeCompiledBackpackSkills),
+			});
+		}
 
 		const ephemeralEnv = this.config.ephemeralEnvProvider ? this.config.ephemeralEnvProvider() : undefined;
 		const env = buildWorkerSpawnEnv({
@@ -3250,6 +3375,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				rolloutTelemetry,
 				deliveredBackpack,
 				declaredPiTools: this.harness === "pi" ? (this.config.piTools ?? null) : null,
+				piSkillExposure,
 				observedToolNames: [...observedToolNamesSet].sort(),
 				observedNestedExecuteCalls,
 				materializedSurfaceStats,
