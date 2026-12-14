@@ -49,6 +49,8 @@ export interface PrepareWorkerCapsuleOptions {
 	requireCodexAuthLink?: boolean;
 	/** Keep isolated `CODEX_HOME` directory intact after a turn so `exec resume <UUID>` can access `sessions/`. */
 	preserveForResume?: boolean;
+	/** Isolate OpenCode `XDG_DATA_HOME` & `OPENCODE_DB` inside capsule dir so host `auth.json`/`opencode.db` are bypassed. */
+	isolateOpenCodeDataHome?: boolean;
 }
 
 export interface PreparedWorkerCapsule {
@@ -1053,18 +1055,26 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 			writeFileSync(isolatedCfgPath, JSON.stringify(sanitized, null, 2), "utf8");
 
 			baseEnv.IDU_WORKER_ALLOWED_MCPS = resolvedMcps.join(",");
+			const isolateDataHome = Boolean(options.isolateOpenCodeDataHome);
+			const isolatedDataHome = join(ocHome, ".local", "share");
+			const isolatedOpenCodeDataDir = join(isolatedDataHome, "opencode");
+			if (isolateDataHome) {
+				mkdirSync(isolatedOpenCodeDataDir, { recursive: true });
+			}
 			// Keep XDG_DATA_HOME, XDG_CACHE_HOME, and OPENCODE_DB pointed at the
-			// real user home so live credentials work with zero credential copying.
+			// real user home unless `isolateOpenCodeDataHome` isolates auth/db inside capsule.
 			const envOverrides: Record<string, string> = {
 				...baseEnv,
 				HOME: ocHome,
 				USERPROFILE: ocHome,
 				XDG_CONFIG_HOME: join(ocHome, ".config"),
 				XDG_STATE_HOME: join(ocHome, ".local", "state"),
-				XDG_DATA_HOME: join(homeDir, ".local", "share"),
+				XDG_DATA_HOME: isolateDataHome ? isolatedDataHome : join(homeDir, ".local", "share"),
 				XDG_CACHE_HOME: join(homeDir, ".cache"),
 				OPENCODE_CONFIG: isolatedCfgPath,
-				OPENCODE_DB: join(homeDir, ".local", "share", "opencode", "opencode.db"),
+				OPENCODE_DB: isolateDataHome
+					? join(isolatedOpenCodeDataDir, "opencode.db")
+					: join(homeDir, ".local", "share", "opencode", "opencode.db"),
 			};
 			const configHash = computeConfigHash({
 				harness,
@@ -1156,7 +1166,7 @@ export function cleanupWorkerCapsule(capsuleDir?: string, iduHome?: string): boo
 		// Unlock NTFS/POSIX read-only ACL and perform best-effort logical overwrite + unlink
 		// (not an absolute physical erasure guarantee on SSD/NTFS) before directory removal.
 		bestEffortOverwriteAndUnlink(join(target, "auth.json"));
-		rmSync(target, { recursive: true, force: true });
+		rmSync(target, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
 		return true;
 	} catch {
 		return false;

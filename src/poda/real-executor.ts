@@ -38,7 +38,7 @@
  *    auto-retries operations with unknown outcomes.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { buildWorkerArgs, unwrapCmdExecutable } from "../cmdline.js";
@@ -255,6 +255,12 @@ export interface RealStockExecutorConfig {
 	nowMsFn?: () => number;
 	/** Optional external AbortSignal for manual/controller cancellation. */
 	abortSignal?: AbortSignal;
+	/** Isolate OpenCode `XDG_DATA_HOME` & `OPENCODE_DB` inside capsule dir so host auth.json/opencode.db are bypassed. */
+	isolateOpenCodeDataHome?: boolean;
+	/** Optional expected `QuotaSnapshot.harness` override when gateway billing belongs to a distinct provider (e.g. `"commandcode"` inside `opencode`). */
+	expectedQuotaHarness?: string;
+	/** Transient in-memory env vars injected strictly into child `spawn()` env and scrubbed immediately after spawn (never logged/persisted). */
+	ephemeralEnvProvider?: () => Record<string, string>;
 	/**
 	 * Optional Codex capsule profile (P02.1.2):
 	 * - `"stock_with_residuals"` (default): traditional `--ignore-user-config` over `~/.codex`.
@@ -731,8 +737,28 @@ function evaluateSingleQuotaWindowDelta(params: {
 	}
 
 	// resetsAt changed while remainingPercent stayed <= before: parse timestamps strictly.
+	const turnSpanMs = Math.max(0, elapsedWallClockMs, afterCapturedMs - beforeCapturedMs);
+	const anchorToleranceMs = turnSpanMs + 30_000;
+	const winMs = bWinSec * 1000;
 	const bResetMs = before.resetsAt ? Date.parse(before.resetsAt) : Number.NaN;
 	const aResetMs = after.resetsAt ? Date.parse(after.resetsAt) : Number.NaN;
+
+	// P04.3-A.1 conservative recognition of unanchored -> anchored idle window (e.g. CommandCode 5h `used: 0, resetAt: 0` -> `null`).
+	if (
+		bRem === 100 &&
+		aRem <= 100 &&
+		before.resetsAt === null &&
+		Number.isFinite(aResetMs) &&
+		aResetMs >= beforeCapturedMs &&
+		Math.abs(aResetMs - (afterCapturedMs + winMs)) <= anchorToleranceMs
+	) {
+		return {
+			deltaPp: Math.round((100 - aRem) * 100) / 100,
+			kind: "idle_window_anchored_concurrent_possible",
+			note: "Idle 100% unanchored window anchored during turn (concurrent account usage still possible).",
+		};
+	}
+
 	if (!Number.isFinite(bResetMs) || !Number.isFinite(aResetMs)) {
 		return {
 			deltaPp: null,
@@ -749,10 +775,6 @@ function evaluateSingleQuotaWindowDelta(params: {
 			note: `Backwards resetsAt shift (${shiftMs}ms); failing closed.`,
 		};
 	}
-
-	const turnSpanMs = Math.max(0, elapsedWallClockMs, afterCapturedMs - beforeCapturedMs);
-	const anchorToleranceMs = turnSpanMs + 30_000;
-	const winMs = bWinSec * 1000;
 
 	// P02.1.2 conservative recognition of initial idle-window anchoring:
 	// When a quota window is idle at 100%, ChatGPT `wham/usage` emits a floating
@@ -2034,7 +2056,15 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				requireCodexHomeOutsideTemp: this.config.requireCodexHomeOutsideTemp ?? isLiveNonTest,
 				requireCodexAuthLink: this.config.requireCodexAuthLink ?? isLiveNonTest,
 				preserveForResume: isIsolatedCodexHome,
+				isolateOpenCodeDataHome: this.config.isolateOpenCodeDataHome,
 			});
+		}
+		if (this.config.isolateOpenCodeDataHome && this.harness === "opencode" && capsule.envOverrides.HOME) {
+			const isolatedDataHome = join(capsule.envOverrides.HOME, ".local", "share");
+			const isolatedOcDataDir = join(isolatedDataHome, "opencode");
+			mkdirSync(isolatedOcDataDir, { recursive: true });
+			capsule.envOverrides.XDG_DATA_HOME = isolatedDataHome;
+			capsule.envOverrides.OPENCODE_DB = join(isolatedOcDataDir, "opencode.db");
 		}
 		const deliveredBackpack: DeliveredBackpackReport | null = compiledBackpack?.deliveredReport ?? null;
 		let materializedSurfaceStats: MaterializedSurfaceStats | null = null;
@@ -2143,11 +2173,13 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			? this.driver.transformBuiltArgs(built.args, this.config)
 			: built.args;
 
+		const ephemeralEnv = this.config.ephemeralEnvProvider ? this.config.ephemeralEnvProvider() : undefined;
 		const env = buildWorkerSpawnEnv({
 			harness: this.harness,
 			args: finalArgs,
 			env: {
 				...capsule.envOverrides,
+				...(ephemeralEnv ?? {}),
 				IDU_WORKER: "true",
 			},
 		});
@@ -2236,13 +2268,22 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			// Persist process launch increment IMMEDIATELY before spawning so even a hard crash counts it!
 			this.cumulativeUsage.processesStarted += 1;
 			this.persistCumulativeUsage();
-			child = spawn(spawnTarget.command, spawnTarget.args, {
-				cwd: this.config.workspacePath,
-				env,
-				stdio: ["ignore", "pipe", "pipe"],
-				windowsHide: true,
-				detached: process.platform !== "win32",
-			});
+			try {
+				child = spawn(spawnTarget.command, spawnTarget.args, {
+					cwd: this.config.workspacePath,
+					env,
+					stdio: ["ignore", "pipe", "pipe"],
+					windowsHide: true,
+					detached: process.platform !== "win32",
+				});
+			} finally {
+				if (ephemeralEnv) {
+					for (const k of Object.keys(ephemeralEnv)) {
+						delete env[k];
+						delete ephemeralEnv[k];
+					}
+				}
+			}
 
 			const triggerReactiveKill = (
 				limitKind: ReactiveLimitKind,
@@ -2568,7 +2609,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			let quotaDelta: PodaExecutorResponse["quotaDelta"] = null;
 			if (this.config.quotaKnown) {
 				const evaluated = evaluateObservedQuotaDelta(beforeQuota, afterQuota, {
-					expectedHarness: this.harness,
+					expectedHarness: this.config.expectedQuotaHarness ?? this.harness,
 					expectedModel: this.config.modelAttestation.model,
 					elapsedWallClockMs: latencyMs,
 				});

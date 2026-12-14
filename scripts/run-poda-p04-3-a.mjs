@@ -27,11 +27,16 @@ const commitRef = parseArg("--commit-ref", (() => {
   }
 })());
 
+const enableCommandCodeLocal = process.argv.includes("--enable-commandcode-local");
+const executeCommandCodeA1A2 = process.argv.includes("--execute-commandcode-a1-a2");
+
 mkdirSync(outputDir, { recursive: true });
 const summary = await executeP043APilot({
   runId,
   commitRef,
   outputDir,
+  preflightDeps: enableCommandCodeLocal ? { enableCommandCodeLocalCredential: true } : undefined,
+  executeAuthorizedCommandCodeLive: enableCommandCodeLocal && executeCommandCodeA1A2,
 });
 
 writeFileSync(join(outputDir, "SUMMARY.json"), JSON.stringify(summary, null, 2), "utf8");
@@ -43,5 +48,6 @@ console.log(JSON.stringify({
   automaticSubstitutionsCount: summary.automaticSubstitutionsCount,
   eligibleArmIds: summary.preflight.eligibleArmIds,
   excludedArmIds: summary.preflight.excludedArmIds,
+  armStatuses: summary.armResults.map((r) => ({ armId: r.armId, status: r.status, verifiedPass: r.verifiedPass, executionOk: r.executionOk })),
   outputDir,
 }, null, 2));

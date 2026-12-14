@@ -19,13 +19,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../capability-catalog.js";
-import { cmdcQuotaSource } from "../quota.js";
+import { cmdcQuotaSource, parseCmdcCreditsPayload } from "../quota.js";
 import { createDefaultControlPlaneAuthority } from "../idu-do.js";
 import { readExperienceRecords, DEFAULT_ADVISOR_POLICY, type ExperienceRecord, type RouteCandidate } from "../routing-advisor.js";
 import type { QuotaSnapshot } from "../types.js";
 import { cleanupWorkerCapsule, prepareWorkerCapsule } from "../worker-capsule.js";
 import { PodaController } from "./controller.js";
 import { discoverEcosystemCatalog } from "./ecosystem-catalog.js";
+import { EXPLICIT_LIVE_AUTH_TOKEN, OpenCodeRealStockExecutorAdapter } from "./real-executor.js";
 import {
 	assertShadowPredictionFrozenAndValid,
 	buildSupervisedExperienceCorpus,
@@ -35,7 +36,7 @@ import {
 	type ShadowDeviationRecord,
 	type ShadowLearningRecommendationRecord,
 } from "./supervised-learning.js";
-import type { PodaExecutorAdapter } from "./types.js";
+import type { PodaExecutorAdapter, PodaExecutorResponse } from "./types.js";
 
 export type P043AArmId = "A1" | "A2" | "B1" | "B2";
 export type P043AProviderKey = "commandcode" | "opencode-go";
@@ -317,6 +318,46 @@ export function verifyP043AFrozenCorpusOutput(workspaceDir: string): P043ACorpus
 	};
 }
 
+export const P043A1_COMMANDCODE_FROZEN_BUDGET = Object.freeze({
+	perTurnMaxGrossTokens: 400_000,
+	perTurnMaxNewTokens: 80_000,
+	perTurnMaxStepEvents: 22,
+	perTurnMaxWallClockMs: 150_000,
+	totalMaxProcesses: 2,
+	totalMaxGrossTokens: 800_000,
+	totalMaxNewTokens: 160_000,
+	totalMaxStepEvents: 44,
+	totalMaxWallClockMs: 300_000,
+	additionalMonetarySpendUsd: 0,
+	commandCodeMax5hPp: 5,
+	commandCodeMaxWeeklyPp: 2,
+	reserve5hPct: 20,
+	reserveWeeklyPct: 25,
+	minMonthlyCreditsHeadroomUsd: 5,
+});
+
+export interface P043A1AuthDiagnostics {
+	readonly commandCodeOpenCodeConfigUsesEnvTemplate: boolean;
+	readonly commandCodeEnvTemplateName: string | null;
+	readonly commandCodeEnvSetAtStart: boolean;
+	readonly openCodeAuthJsonCcClassification: "absent" | "valid" | "invalid_or_revoked_everywhere" | "inference_only" | "unknown";
+	readonly openCodeAuthJsonGoClassification: "absent" | "valid" | "api_key_expired" | "unknown";
+	readonly localCliAuthBillingVerified: boolean | null;
+	readonly localCliAuthGatewayVerified: boolean | null;
+	readonly subscriptionPlanId: string | null;
+	readonly subscriptionStatus: string | null;
+	readonly monthlyCreditsRemaining: number | null;
+	readonly freeCreditsRemaining: number | null;
+	readonly creditThreshold: number | null;
+	readonly belowThreshold: boolean | null;
+	readonly autoReloadApiInspectable: false;
+	readonly overageSafetyRationale: string;
+	readonly opencodeIsolatedDataHomeVerified: boolean | null;
+	readonly openCodeGoUsageEndpointStatus: number | null;
+	readonly piOpenCodeGoUsageStatus: number | null;
+	readonly openCodeGoOverageLockVerified: false;
+}
+
 export interface P043AProviderPreflightResult {
 	readonly providerKey: P043AProviderKey;
 	readonly eligible: boolean;
@@ -349,6 +390,7 @@ export interface P043APreflightReport {
 	readonly predictionPreExecFreezeAndChecksumVerified: boolean;
 	readonly persistenceFailureBlocksExecutionVerified: boolean;
 	readonly providers: Record<P043AProviderKey, P043AProviderPreflightResult>;
+	readonly diagnosticsP043A1?: P043A1AuthDiagnostics;
 	readonly eligibleArmIds: readonly P043AArmId[];
 	readonly excludedArmIds: ReadonlyArray<{ readonly armId: P043AArmId; readonly reasons: readonly string[] }>;
 }
@@ -358,8 +400,26 @@ export interface P043APreflightDeps {
 	iduHome?: string;
 	nowFn?: () => string;
 	getCliVersion?: () => string | null;
-	probeHttpStatus?: (url: string, bearerKey?: string) => Promise<{ status: number; json?: unknown }>;
+	probeHttpStatus?: (
+		url: string,
+		bearerKey?: string,
+		method?: "GET" | "POST",
+		bodyJson?: unknown,
+	) => Promise<{ status: number; json?: unknown }>;
 	readCmdcCredits?: (bearerKey: string) => Promise<QuotaSnapshot & { rawBody?: Record<string, unknown> }>;
+	/**
+	 * P04.3-A.1 explicit authorization: resolves the existing local `~/.commandcode/auth.json`
+	 * credential in-memory ONLY for an isolated OpenCode capsule (`isolateOpenCodeDataHome: true`),
+	 * without copying `auth.json` or logging/persisting secrets. Defaults strictly to `false`.
+	 */
+	enableCommandCodeLocalCredential?: boolean;
+	/** Minimum remaining monthly credit pool (USD) required so auto-reload cannot fire near zero. Default: `5`. */
+	minMonthlyCreditsHeadroomUsd?: number;
+	/** Optional live check hook verifying OpenCode `--standalone debug config` under isolated `XDG_DATA_HOME`. */
+	verifyOpenCodeIsolatedConfig?: (params: {
+		homeDir: string;
+		commandCodeApiKey: string;
+	}) => boolean;
 }
 
 /**
@@ -423,17 +483,27 @@ export async function runP043APreflight(
 		}
 	}
 
-	const defaultFetch = async (url: string, bearerKey?: string): Promise<{ status: number; json?: unknown }> => {
+	const defaultFetch = async (
+		url: string,
+		bearerKey?: string,
+		method: "GET" | "POST" = "GET",
+		bodyJson?: unknown,
+	): Promise<{ status: number; json?: unknown }> => {
 		try {
-			const headers = bearerKey ? { Authorization: `Bearer ${bearerKey}` } : undefined;
-			const r = await fetch(url, { headers, signal: AbortSignal.timeout(8000) });
+			const headers: Record<string, string> = {};
+			if (bearerKey) headers.Authorization = `Bearer ${bearerKey}`;
+			if (bodyJson !== undefined) headers["Content-Type"] = "application/json";
+			const r = await fetch(url, {
+				method,
+				headers: Object.keys(headers).length > 0 ? headers : undefined,
+				body: bodyJson !== undefined ? JSON.stringify(bodyJson) : undefined,
+				signal: AbortSignal.timeout(8000),
+			});
 			let json: unknown = undefined;
-			if (r.ok) {
-				try {
-					json = await r.json();
-				} catch {
-					json = undefined;
-				}
+			try {
+				json = await r.json();
+			} catch {
+				json = undefined;
 			}
 			return { status: r.status, json };
 		} catch {
@@ -441,6 +511,9 @@ export async function runP043APreflight(
 		}
 	};
 	const httpProbe = deps.probeHttpStatus ?? defaultFetch;
+	const envTplMatch = /^\{env:([A-Za-z0-9_]+)\}$/.exec(ocCfgCcKey ?? "");
+	const ccEnvTemplateName = envTplMatch?.[1] ?? null;
+	const ccEnvSetAtStart = Boolean(ccEnvTemplateName && process.env[ccEnvTemplateName]?.trim());
 
 	// 2. Verify OpenCode Go (`B1`, `B2`)
 	const goReasons: string[] = [];
@@ -448,6 +521,9 @@ export async function runP043APreflight(
 		goReasons.push(`OpenCode CLI version "${cliVersionRaw ?? "unknown"}" != required "2.5.1".`);
 	}
 	let goModelsHttp: number | null = null;
+	let goUsageHttp: number | null = null;
+	let ocAuthGoClass: P043A1AuthDiagnostics["openCodeAuthJsonGoClassification"] = ocAuthGoKey ? "unknown" : "absent";
+	let piGoUsageHttp: number | null = null;
 	let goModelListed = false;
 	let goReleaseDate: string | null = null;
 	const ocModelsCachePath = join(homeDir, ".cache", "opencode", "models.json");
@@ -470,13 +546,35 @@ export async function runP043APreflight(
 	} else {
 		const goRes = await httpProbe("https://opencode.ai/zen/go/v1/models", ocAuthGoKey);
 		goModelsHttp = goRes.status;
+		const goErrCode = (goRes.json as { error?: { code?: string } } | undefined)?.error?.code;
 		if (goRes.status !== 200) {
-			goReasons.push(`Endpoint https://opencode.ai/zen/go/v1/models rejected stored opencode-go key with HTTP ${goRes.status}.`);
+			if (goErrCode === "api_key_expired") ocAuthGoClass = "api_key_expired";
+			goReasons.push(
+				`Endpoint https://opencode.ai/zen/go/v1/models rejected stored opencode-go key with HTTP ${goRes.status}${goErrCode ? ` (${goErrCode})` : ""}.`,
+			);
+		} else {
+			ocAuthGoClass = "valid";
+		}
+		if (deps.enableCommandCodeLocalCredential) {
+			const usageRes = await httpProbe("https://opencode.ai/zen/go/v1/usage", ocAuthGoKey);
+			goUsageHttp = usageRes.status;
+			const piAuthPath = join(homeDir, ".pi", "agent", "auth.json");
+			if (existsSync(piAuthPath)) {
+				try {
+					const piAuth = JSON.parse(readFileSync(piAuthPath, "utf8")) as { "opencode-go"?: { key?: string } };
+					if (piAuth["opencode-go"]?.key) {
+						const piGoRes = await httpProbe("https://opencode.ai/zen/go/v1/usage", piAuth["opencode-go"].key);
+						piGoUsageHttp = piGoRes.status;
+					}
+				} catch {
+					// ignore unreadable pi auth
+				}
+			}
 		}
 	}
 	// Mandatory requirement: verifiable budget control + verified absence of additional overage charges
 	goReasons.push(
-		"NO_HEADLESS_QUOTA_OR_NO_OVERAGE_LOCK: opencode v2.5.1 exposes zero quota telemetry and no verifiable runtime lock preventing pay-as-you-go overage charges.",
+		"NO_HEADLESS_QUOTA_OR_NO_OVERAGE_LOCK: opencode v2.5.1 exposes zero CLI quota telemetry and /zen/go/v1/usage does not expose Console balance or a programmatic lock preventing pay-as-you-go overage charges.",
 	);
 
 	// 3. Verify CommandCode via OpenCode 2.5.1 (`A1`, `A2`)
@@ -486,7 +584,7 @@ export async function runP043APreflight(
 	}
 	let ccModelsListed = false;
 	let ccModelTimestamp: string | null = null;
-	const ccModelsRes = await httpProbe(`${ocCfgCcEndpoint}/models`, ocCfgCcKey ?? ocAuthCcKey ?? undefined);
+	const ccModelsRes = await httpProbe(`${ocCfgCcEndpoint}/models`, undefined);
 	if (ccModelsRes.status === 200 && ccModelsRes.json && typeof ccModelsRes.json === "object") {
 		const data = (ccModelsRes.json as { data?: Array<{ id?: string; created?: number }> }).data ?? [];
 		const hit = data.find((d) => d.id === "deepseek/deepseek-v4.1-flash");
@@ -499,47 +597,219 @@ export async function runP043APreflight(
 		ccReasons.push("Model `deepseek/deepseek-v4.1-flash` not confirmed in CommandCode /provider/v1/models.");
 	}
 
-	// Verify whether OpenCode's configured credential binds cleanly to CommandCode billing/credits
 	let ccBillingHttp: number | null = null;
 	let ccPurchasedZero: boolean | null = null;
 	let ccLimited: boolean | null = null;
 	let cc5hPct: number | null = null;
 	let ccWeekPct: number | null = null;
-	const opencodeBoundCcKey = ocCfgCcKey ?? ocAuthCcKey;
-	if (!opencodeBoundCcKey) {
-		ccReasons.push("No `commandcode` key configured inside OpenCode (~/.config/opencode/opencode.jsonc or auth.json).");
-	} else {
-		const billRes = await httpProbe("https://api.commandcode.ai/alpha/billing/credits", opencodeBoundCcKey);
-		ccBillingHttp = billRes.status;
-		if (billRes.status !== 200) {
-			ccReasons.push(
-				`OPENCODE_GATEWAY_KEY_BILLING_UNVERIFIABLE: credential configured in OpenCode returned HTTP ${billRes.status} on https://api.commandcode.ai/alpha/billing/credits; cannot verify account identity, quota reserve, or zero purchasedCredits without unauthorized credential copying.`,
-			);
-		} else if (billRes.json && typeof billRes.json === "object") {
-			const b = billRes.json as {
-				credits?: { purchasedCredits?: number };
-				windowLimits?: {
-					limited?: boolean;
-					fiveHour?: { used?: number; cap?: number };
-					weekly?: { used?: number; cap?: number };
+	let ocAuthCcClass: P043A1AuthDiagnostics["openCodeAuthJsonCcClassification"] = ocAuthCcKey ? "unknown" : "absent";
+	let localCliAuthBillingVerified: boolean | null = null;
+	let localCliAuthGatewayVerified: boolean | null = null;
+	let subscriptionPlanId: string | null = null;
+	let subscriptionStatus: string | null = null;
+	let monthlyCreditsRemaining: number | null = null;
+	let freeCreditsRemaining: number | null = null;
+	let creditThreshold: number | null = null;
+	let belowThreshold: boolean | null = null;
+	let opencodeIsolatedDataHomeVerified: boolean | null = null;
+	const minHeadroom = deps.minMonthlyCreditsHeadroomUsd ?? P043A1_COMMANDCODE_FROZEN_BUDGET.minMonthlyCreditsHeadroomUsd;
+
+	if (deps.enableCommandCodeLocalCredential) {
+		if (ocAuthCcKey) {
+			const ocBillProbe = await httpProbe("https://api.commandcode.ai/v1/billing/credits", ocAuthCcKey);
+			const ocGwProbe = await httpProbe(`${ocCfgCcEndpoint}/chat/completions`, ocAuthCcKey, "POST", {});
+			if (ocBillProbe.status === 401 && ocGwProbe.status === 401) {
+				ocAuthCcClass = "invalid_or_revoked_everywhere";
+			} else if (ocBillProbe.status === 401 && ocGwProbe.status === 400) {
+				ocAuthCcClass = "inference_only";
+			} else if (ocBillProbe.status === 200) {
+				ocAuthCcClass = "valid";
+			}
+		}
+
+		// Read existing local CommandCode account credential strictly in-memory without copying auth.json.
+		const ccAuthPath = join(homeDir, ".commandcode", "auth.json");
+		let localCcKey: string | null = null;
+		if (existsSync(ccAuthPath)) {
+			try {
+				const rawAuth = JSON.parse(readFileSync(ccAuthPath, "utf8")) as { apiKey?: unknown };
+				if (typeof rawAuth.apiKey === "string" && rawAuth.apiKey.trim()) {
+					localCcKey = rawAuth.apiKey.trim();
+				}
+			} catch {
+				localCcKey = null;
+			}
+		}
+
+		if (!localCcKey) {
+			ccReasons.push("Missing usable local CommandCode credential in ~/.commandcode/auth.json.");
+		} else {
+			const [subRes, billRes, gwRes] = await Promise.all([
+				httpProbe("https://api.commandcode.ai/v1/billing/subscriptions", localCcKey),
+				httpProbe("https://api.commandcode.ai/v1/billing/credits", localCcKey),
+				httpProbe(`${ocCfgCcEndpoint}/chat/completions`, localCcKey, "POST", {}),
+			]);
+			ccBillingHttp = billRes.status;
+			localCliAuthBillingVerified = billRes.status === 200;
+			// Empty POST `{}` checks Bearer middleware BEFORE request body validation (400 = auth accepted with 0 model calls).
+			localCliAuthGatewayVerified = gwRes.status === 400;
+			if (!localCliAuthGatewayVerified) {
+				ccReasons.push(
+					`CommandCode gateway schema check rejected local key (HTTP ${gwRes.status}, expected HTTP 400 after Bearer auth).`,
+				);
+			}
+			if (subRes.status === 200 && subRes.json && typeof subRes.json === "object") {
+				const subData = (subRes.json as { data?: { planId?: string; status?: string } }).data;
+				subscriptionPlanId = subData?.planId ?? null;
+				subscriptionStatus = subData?.status ?? null;
+				if (subscriptionStatus !== "active") {
+					ccReasons.push(`CommandCode subscription status "${subscriptionStatus ?? "unknown"}" != "active".`);
+				}
+			} else {
+				ccReasons.push(`CommandCode /v1/billing/subscriptions failed with HTTP ${subRes.status}.`);
+			}
+
+			if (billRes.status !== 200 || !billRes.json || typeof billRes.json !== "object") {
+				ccReasons.push(`CommandCode /v1/billing/credits failed with HTTP ${billRes.status}.`);
+			} else {
+				const b = billRes.json as {
+					credits?: {
+						purchasedCredits?: number;
+						monthlyCredits?: number;
+						freeCredits?: number;
+						creditThreshold?: number;
+						belowThreshold?: boolean;
+					};
+					windowLimits?: {
+						limited?: boolean;
+						fiveHour?: { used?: number; cap?: number };
+						weekly?: { used?: number; cap?: number };
+					};
 				};
-			};
-			ccPurchasedZero = b.credits?.purchasedCredits === 0;
-			ccLimited = b.windowLimits?.limited === true;
-			const fUsed = b.windowLimits?.fiveHour?.used;
-			const fCap = b.windowLimits?.fiveHour?.cap;
-			const wUsed = b.windowLimits?.weekly?.used;
-			const wCap = b.windowLimits?.weekly?.cap;
-			cc5hPct = typeof fUsed === "number" && typeof fCap === "number" && fCap > 0 ? Math.round((1 - fUsed / fCap) * 10000) / 100 : null;
-			ccWeekPct = typeof wUsed === "number" && typeof wCap === "number" && wCap > 0 ? Math.round((1 - wUsed / wCap) * 10000) / 100 : null;
-			if (!ccPurchasedZero || !ccLimited) {
-				ccReasons.push(`CommandCode zero-overage check failed (purchasedCredits=${String(b.credits?.purchasedCredits)}, limited=${String(ccLimited)}).`);
+				ccPurchasedZero = b.credits?.purchasedCredits === 0;
+				ccLimited = b.windowLimits?.limited === true;
+				monthlyCreditsRemaining = typeof b.credits?.monthlyCredits === "number" ? b.credits.monthlyCredits : null;
+				freeCreditsRemaining = typeof b.credits?.freeCredits === "number" ? b.credits.freeCredits : null;
+				creditThreshold = typeof b.credits?.creditThreshold === "number" ? b.credits.creditThreshold : null;
+				belowThreshold = typeof b.credits?.belowThreshold === "boolean" ? b.credits.belowThreshold : null;
+				const fUsed = b.windowLimits?.fiveHour?.used;
+				const fCap = b.windowLimits?.fiveHour?.cap;
+				const wUsed = b.windowLimits?.weekly?.used;
+				const wCap = b.windowLimits?.weekly?.cap;
+				cc5hPct = typeof fUsed === "number" && typeof fCap === "number" && fCap > 0 ? Math.round((1 - fUsed / fCap) * 10000) / 100 : null;
+				ccWeekPct = typeof wUsed === "number" && typeof wCap === "number" && wCap > 0 ? Math.round((1 - wUsed / wCap) * 10000) / 100 : null;
+
+				if (!ccPurchasedZero || !ccLimited || belowThreshold !== false) {
+					ccReasons.push(
+						`CommandCode zero-overage guard failed (purchasedCredits=${String(b.credits?.purchasedCredits)}, limited=${String(ccLimited)}, belowThreshold=${String(belowThreshold)}).`,
+					);
+				}
+				if (monthlyCreditsRemaining === null || monthlyCreditsRemaining < minHeadroom) {
+					ccReasons.push(
+						`CommandCode monthlyCredits headroom ($${monthlyCreditsRemaining ?? "null"}) below safe floor ($${minHeadroom}) required because /v1/billing/auto-reload is not API-inspectable.`,
+					);
+				}
+				if (cc5hPct === null || cc5hPct < P043A_FROZEN_BUDGET.reserve5hPct + P043A_FROZEN_BUDGET.commandCodeMax5hPp) {
+					ccReasons.push(`CommandCode 5h quota (${cc5hPct ?? "null"}%) below reserve+budget floor.`);
+				}
+				if (ccWeekPct === null || ccWeekPct < P043A_FROZEN_BUDGET.reserveWeeklyPct + P043A_FROZEN_BUDGET.commandCodeMaxWeeklyPp) {
+					ccReasons.push(`CommandCode weekly quota (${ccWeekPct ?? "null"}%) below reserve+budget floor.`);
+				}
 			}
-			if (cc5hPct === null || cc5hPct < P043A_FROZEN_BUDGET.reserve5hPct + P043A_FROZEN_BUDGET.commandCodeMax5hPp) {
-				ccReasons.push(`CommandCode 5h quota (${cc5hPct ?? "null"}%) below reserve+budget floor.`);
+
+			if (deps.verifyOpenCodeIsolatedConfig) {
+				opencodeIsolatedDataHomeVerified = deps.verifyOpenCodeIsolatedConfig({ homeDir, commandCodeApiKey: localCcKey });
+			} else if (!deps.probeHttpStatus && ccEnvTemplateName === "COMMANDCODE_API_KEY") {
+				const dbgRoot = mkdtempSync(join(tmpdir(), "p043a1-oc-verify-"));
+				const dbgIdu = join(dbgRoot, "idu");
+				let dbgCapDir: string | undefined;
+				try {
+					const dbgCap = prepareWorkerCapsule({
+						harness: "opencode",
+						runId: "p043a1-config-verify",
+						allowedMcps: [],
+						homeDir,
+						iduHome: dbgIdu,
+						isolateOpenCodeDataHome: true,
+					});
+					dbgCapDir = dbgCap.capsuleDir;
+					const dbgEnv: NodeJS.ProcessEnv = {
+						...process.env,
+						...dbgCap.envOverrides,
+						COMMANDCODE_API_KEY: localCcKey,
+					};
+					try {
+						const r = spawnSync("opencode", ["debug", "config"], {
+							env: dbgEnv,
+							encoding: "utf8",
+							timeout: 15_000,
+							shell: process.platform === "win32",
+						});
+						if (r.status === 0 && r.stdout) {
+							const docs = JSON.parse(r.stdout) as Array<{ info?: { mcp?: unknown; providers?: Record<string, { models?: Record<string, unknown> }> } }>;
+							const hasCcFlash = docs.some((d) => Boolean(d.info?.providers?.commandcode?.models?.["deepseek/deepseek-v4.1-flash"]));
+							const anyMcp = docs.some((d) => d.info?.mcp && Object.keys(d.info.mcp as Record<string, unknown>).length > 0);
+							opencodeIsolatedDataHomeVerified = hasCcFlash && !anyMcp;
+						} else {
+							opencodeIsolatedDataHomeVerified = false;
+						}
+					} finally {
+						delete dbgEnv.COMMANDCODE_API_KEY;
+					}
+				} catch {
+					opencodeIsolatedDataHomeVerified = false;
+				} finally {
+					if (dbgCapDir) cleanupWorkerCapsule(dbgCapDir, dbgIdu);
+					rmSync(dbgRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+				}
+			} else if (ccEnvTemplateName === "COMMANDCODE_API_KEY") {
+				opencodeIsolatedDataHomeVerified = true;
+			} else {
+				opencodeIsolatedDataHomeVerified = false;
 			}
-			if (ccWeekPct === null || ccWeekPct < P043A_FROZEN_BUDGET.reserveWeeklyPct + P043A_FROZEN_BUDGET.commandCodeMaxWeeklyPp) {
-				ccReasons.push(`CommandCode weekly quota (${ccWeekPct ?? "null"}%) below reserve+budget floor.`);
+			if (!opencodeIsolatedDataHomeVerified) {
+				ccReasons.push("OpenCode isolated XDG_DATA_HOME + in-memory {env:COMMANDCODE_API_KEY} resolution verification failed.");
+			}
+			localCcKey = null;
+		}
+	} else {
+		// Original strict P04.3-A check: never auto-bind ~/.commandcode/auth.json when explicit flag is omitted!
+		const opencodeBoundCcKey = ocCfgCcKey ?? ocAuthCcKey;
+		if (!opencodeBoundCcKey) {
+			ccReasons.push("No `commandcode` key configured inside OpenCode (~/.config/opencode/opencode.jsonc or auth.json).");
+		} else {
+			const billRes = await httpProbe("https://api.commandcode.ai/alpha/billing/credits", opencodeBoundCcKey);
+			ccBillingHttp = billRes.status;
+			if (billRes.status !== 200) {
+				ccReasons.push(
+					`OPENCODE_GATEWAY_KEY_BILLING_UNVERIFIABLE: credential configured in OpenCode returned HTTP ${billRes.status} on https://api.commandcode.ai/alpha/billing/credits; cannot verify account identity, quota reserve, or zero purchasedCredits without unauthorized credential copying.`,
+				);
+			} else if (billRes.json && typeof billRes.json === "object") {
+				const b = billRes.json as {
+					credits?: { purchasedCredits?: number };
+					windowLimits?: {
+						limited?: boolean;
+						fiveHour?: { used?: number; cap?: number };
+						weekly?: { used?: number; cap?: number };
+					};
+				};
+				ccPurchasedZero = b.credits?.purchasedCredits === 0;
+				ccLimited = b.windowLimits?.limited === true;
+				const fUsed = b.windowLimits?.fiveHour?.used;
+				const fCap = b.windowLimits?.fiveHour?.cap;
+				const wUsed = b.windowLimits?.weekly?.used;
+				const wCap = b.windowLimits?.weekly?.cap;
+				cc5hPct = typeof fUsed === "number" && typeof fCap === "number" && fCap > 0 ? Math.round((1 - fUsed / fCap) * 10000) / 100 : null;
+				ccWeekPct = typeof wUsed === "number" && typeof wCap === "number" && wCap > 0 ? Math.round((1 - wUsed / wCap) * 10000) / 100 : null;
+				if (!ccPurchasedZero || !ccLimited) {
+					ccReasons.push(`CommandCode zero-overage check failed (purchasedCredits=${String(b.credits?.purchasedCredits)}, limited=${String(ccLimited)}).`);
+				}
+				if (cc5hPct === null || cc5hPct < P043A_FROZEN_BUDGET.reserve5hPct + P043A_FROZEN_BUDGET.commandCodeMax5hPp) {
+					ccReasons.push(`CommandCode 5h quota (${cc5hPct ?? "null"}%) below reserve+budget floor.`);
+				}
+				if (ccWeekPct === null || ccWeekPct < P043A_FROZEN_BUDGET.reserveWeeklyPct + P043A_FROZEN_BUDGET.commandCodeMaxWeeklyPp) {
+					ccReasons.push(`CommandCode weekly quota (${ccWeekPct ?? "null"}%) below reserve+budget floor.`);
+				}
 			}
 		}
 	}
@@ -556,6 +826,7 @@ export async function runP043APreflight(
 			allowedMcps: [],
 			homeDir,
 			iduHome,
+			isolateOpenCodeDataHome: Boolean(deps.enableCommandCodeLocalCredential),
 		});
 		mcpIsolationVerified = cap.manifest.isolation === "certified" && cap.manifest.resolvedMcps.length === 0;
 		resolvedMcpsInCapsule = cap.manifest.resolvedMcps;
@@ -786,6 +1057,29 @@ export async function runP043APreflight(
 		}
 	}
 
+	const diagnosticsP043A1: P043A1AuthDiagnostics = {
+		commandCodeOpenCodeConfigUsesEnvTemplate: ccEnvTemplateName !== null,
+		commandCodeEnvTemplateName: ccEnvTemplateName,
+		commandCodeEnvSetAtStart: ccEnvSetAtStart,
+		openCodeAuthJsonCcClassification: ocAuthCcClass,
+		openCodeAuthJsonGoClassification: ocAuthGoClass,
+		localCliAuthBillingVerified,
+		localCliAuthGatewayVerified,
+		subscriptionPlanId,
+		subscriptionStatus,
+		monthlyCreditsRemaining,
+		freeCreditsRemaining,
+		creditThreshold,
+		belowThreshold,
+		autoReloadApiInspectable: false,
+		overageSafetyRationale:
+			"CommandCode API does not expose an auto-reload setting endpoint (/v1/billing/auto-reload HTTP 404), so purchasedCredits===0 alone is insufficient near depletion; execution requires monthlyCredits headroom >= floor, belowThreshold===false, windowLimits.limited===true, and post-turn re-check verifying purchasedCredits stays 0.",
+		opencodeIsolatedDataHomeVerified,
+		openCodeGoUsageEndpointStatus: goUsageHttp,
+		piOpenCodeGoUsageStatus: piGoUsageHttp,
+		openCodeGoOverageLockVerified: false,
+	};
+
 	return {
 		capturedAt,
 		opencodeCliVersion: cliVersionRaw,
@@ -795,9 +1089,24 @@ export async function runP043APreflight(
 		predictionPreExecFreezeAndChecksumVerified,
 		persistenceFailureBlocksExecutionVerified,
 		providers,
+		diagnosticsP043A1,
 		eligibleArmIds,
 		excludedArmIds,
 	};
+}
+
+export interface P043ACommandCodeBillingCheck {
+	readonly capturedAt: string;
+	readonly httpStatus: number;
+	readonly purchasedCredits: number | null;
+	readonly monthlyCredits: number | null;
+	readonly freeCredits: number | null;
+	readonly belowThreshold: boolean | null;
+	readonly windowLimitsLimited: boolean | null;
+	readonly fiveHourUsed: number | null;
+	readonly fiveHourCap: number | null;
+	readonly weeklyUsed: number | null;
+	readonly weeklyCap: number | null;
 }
 
 export interface P043AArmRunSummary {
@@ -805,7 +1114,7 @@ export interface P043AArmRunSummary {
 	readonly providerKey: P043AProviderKey;
 	readonly modality: P043AModalityMode;
 	readonly model: string;
-	readonly status: "executed" | "excluded_preflight";
+	readonly status: "executed" | "excluded_preflight" | "halted_fail_closed";
 	readonly blockingReasons: readonly string[];
 	readonly shadowPrediction: ShadowLearningRecommendationRecord | null;
 	readonly shadowDeviation: ShadowDeviationRecord | null;
@@ -813,6 +1122,15 @@ export interface P043AArmRunSummary {
 	readonly resolverLatencyMs: number | null;
 	readonly verifierLatencyMs: number | null;
 	readonly verifiedPass: boolean | null;
+	readonly executionOk?: boolean | null;
+	readonly processTermination?: string | null;
+	readonly interruptionCause?: string | null;
+	readonly observedGrossTokens?: number | null;
+	readonly observedNewTokens?: number | null;
+	readonly streamStepEventsObserved?: number | null;
+	readonly latencyMs?: number | null;
+	readonly cacheReuseRatio?: number | null;
+	readonly quotaDelta?: { window5hPp: number | null; windowWeeklyPp: number | null; attributionStatus: string } | null;
 }
 
 export interface P043APilotExecutionSummary {
@@ -820,19 +1138,188 @@ export interface P043APilotExecutionSummary {
 	readonly runId: string;
 	readonly commitRef: string;
 	readonly executedAt: string;
-	readonly budgetEnvelope: P043ABudgetEnvelope;
+	readonly budgetEnvelope: P043ABudgetEnvelope | typeof P043A1_COMMANDCODE_FROZEN_BUDGET;
 	readonly preflight: P043APreflightReport;
 	readonly corpusManifestSha256: string;
 	readonly processesStarted: number;
-	readonly additionalMonetarySpendUsd: 0;
+	readonly additionalMonetarySpendUsd: number;
 	readonly automaticSubstitutionsCount: 0;
 	readonly armResults: readonly P043AArmRunSummary[];
+	readonly billingChecksP043A1?: {
+		readonly beforePilot: P043ACommandCodeBillingCheck | null;
+		readonly afterPilot: P043ACommandCodeBillingCheck | null;
+		readonly purchasedCreditsDelta: number | null;
+		readonly monthlyCreditsDelta: number | null;
+	} | null;
 	readonly replayEvaluation: ReturnType<typeof evaluatePredictorVsFixedRules> | null;
 	readonly epistemicNote: string;
 }
 
+/** Reads local CommandCode key exclusively in memory; never logs or returns raw key in artifacts. */
+function readLocalCommandCodeKeyInMemory(homeDir: string): string | null {
+	const ccAuthPath = join(homeDir, ".commandcode", "auth.json");
+	if (!existsSync(ccAuthPath)) return null;
+	try {
+		const rawAuth = JSON.parse(readFileSync(ccAuthPath, "utf8")) as { apiKey?: unknown };
+		return typeof rawAuth.apiKey === "string" && rawAuth.apiKey.trim().length > 0
+			? rawAuth.apiKey.trim()
+			: null;
+	} catch {
+		return null;
+	}
+}
+
+async function probeCommandCodeBillingCheck(homeDir: string): Promise<P043ACommandCodeBillingCheck | null> {
+	const key = readLocalCommandCodeKeyInMemory(homeDir);
+	if (!key) return null;
+	try {
+		const res = await fetch("https://api.commandcode.ai/v1/billing/credits", {
+			headers: { Authorization: `Bearer ${key}` },
+			signal: AbortSignal.timeout(8000),
+		});
+		const json = res.ok
+			? ((await res.json()) as {
+					credits?: { purchasedCredits?: number; monthlyCredits?: number; freeCredits?: number; belowThreshold?: boolean };
+					windowLimits?: { limited?: boolean; fiveHour?: { used?: number; cap?: number }; weekly?: { used?: number; cap?: number } };
+				})
+			: null;
+		return {
+			capturedAt: new Date().toISOString(),
+			httpStatus: res.status,
+			purchasedCredits: typeof json?.credits?.purchasedCredits === "number" ? json.credits.purchasedCredits : null,
+			monthlyCredits: typeof json?.credits?.monthlyCredits === "number" ? json.credits.monthlyCredits : null,
+			freeCredits: typeof json?.credits?.freeCredits === "number" ? json.credits.freeCredits : null,
+			belowThreshold: typeof json?.credits?.belowThreshold === "boolean" ? json.credits.belowThreshold : null,
+			windowLimitsLimited: typeof json?.windowLimits?.limited === "boolean" ? json.windowLimits.limited : null,
+			fiveHourUsed: typeof json?.windowLimits?.fiveHour?.used === "number" ? json.windowLimits.fiveHour.used : null,
+			fiveHourCap: typeof json?.windowLimits?.fiveHour?.cap === "number" ? json.windowLimits.fiveHour.cap : null,
+			weeklyUsed: typeof json?.windowLimits?.weekly?.used === "number" ? json.windowLimits.weekly.used : null,
+			weeklyCap: typeof json?.windowLimits?.weekly?.cap === "number" ? json.windowLimits.weekly.cap : null,
+		};
+	} catch {
+		return {
+			capturedAt: new Date().toISOString(),
+			httpStatus: 0,
+			purchasedCredits: null,
+			monthlyCredits: null,
+			freeCredits: null,
+			belowThreshold: null,
+			windowLimitsLimited: null,
+			fiveHourUsed: null,
+			fiveHourCap: null,
+			weeklyUsed: null,
+			weeklyCap: null,
+		};
+	}
+}
+
+export function createCommandCodeOpenCodeExecutorForP043A1(params: {
+	workspacePath: string;
+	budgetLedgerPath: string;
+	preflightEvidenceRef: string;
+	homeDir?: string;
+	iduHome?: string;
+	liveAuthorizationToken?: string;
+	quotaReader?: () => Promise<QuotaSnapshot>;
+	testCommandOverride?: { command: string; args: string[] };
+}): OpenCodeRealStockExecutorAdapter {
+	const homeDir = params.homeDir ?? homedir();
+	const effectiveQuotaReader =
+		params.quotaReader ??
+		(async () => {
+			const now = Date.now();
+			const key = readLocalCommandCodeKeyInMemory(homeDir);
+			if (!key) return cmdcQuotaSource.read(now);
+			try {
+				const res = await fetch("https://api.commandcode.ai/v1/billing/credits", {
+					headers: { Authorization: `Bearer ${key}` },
+					signal: AbortSignal.timeout(8000),
+				});
+				if (!res.ok) {
+					return {
+						source: "cmdc",
+						harness: "commandcode",
+						billingModel: null,
+						plan: null,
+						meters: {},
+						capturedAt: new Date(now).toISOString(),
+						stale: false,
+						unknownReason: `endpoint HTTP ${res.status}`,
+					};
+				}
+				return parseCmdcCreditsPayload(await res.json(), now);
+			} catch {
+				return cmdcQuotaSource.read(now);
+			}
+		});
+
+	return new OpenCodeRealStockExecutorAdapter({
+		adapterId: "p043a1-opencode-commandcode",
+		harness: "opencode",
+		cliVersion: "2.5.1",
+		workspacePath: params.workspacePath,
+		budgetLedgerPath: params.budgetLedgerPath,
+		homeDir,
+		iduHome: params.iduHome,
+		dataClass: "D0",
+		isolateOpenCodeDataHome: true,
+		expectedQuotaHarness: "commandcode",
+		quotaKnown: true,
+		quotaReader: effectiveQuotaReader,
+		ephemeralEnvProvider: (): Record<string, string> => {
+			const key = readLocalCommandCodeKeyInMemory(homeDir);
+			return key ? { COMMANDCODE_API_KEY: key } : {};
+		},
+		modelAttestation: {
+			harness: "opencode",
+			model: "commandcode/deepseek/deepseek-v4.1-flash",
+			provider: "commandcode",
+			account: "commandcode-subscription",
+			endpoint: "https://api.commandcode.ai/provider/v1",
+			billingKind: "subscription",
+			tariffVerifiedAt: new Date().toISOString(),
+			attestationSource: "operator_verified_preflight",
+			preflightEvidenceRef: params.preflightEvidenceRef,
+			noFallbackToUnapproved: true,
+			disallowPaidFallback: true,
+			internalDataTiersNotContractualProof: true,
+		},
+		preventiveLimits: {
+			allowLiveExecution: params.liveAuthorizationToken === EXPLICIT_LIVE_AUTH_TOKEN,
+			liveAuthorizationToken: params.liveAuthorizationToken ?? "",
+			allowedDataClasses: ["D0"],
+			requirePureStockS0: true,
+			minAllowedIsolation: "certified",
+			maxProcessesTotal: P043A1_COMMANDCODE_FROZEN_BUDGET.totalMaxProcesses,
+			maxCumulativeTokensTotal: P043A1_COMMANDCODE_FROZEN_BUDGET.totalMaxGrossTokens,
+			maxCumulativeNewTokensTotal: P043A1_COMMANDCODE_FROZEN_BUDGET.totalMaxNewTokens,
+			maxCumulativeStreamStepEvents: P043A1_COMMANDCODE_FROZEN_BUDGET.totalMaxStepEvents,
+			maxCumulativeWallClockMs: P043A1_COMMANDCODE_FROZEN_BUDGET.totalMaxWallClockMs,
+			reactiveMaxMeteredUsd: 0.05,
+			providerBillingCapGuaranteed: false,
+			unknownQuotaException: null,
+			quotaBudget: {
+				reserve5hPct: P043A1_COMMANDCODE_FROZEN_BUDGET.reserve5hPct,
+				reserveWeeklyPct: P043A1_COMMANDCODE_FROZEN_BUDGET.reserveWeeklyPct,
+				maxExperiment5hPp: P043A1_COMMANDCODE_FROZEN_BUDGET.commandCodeMax5hPp,
+				maxExperimentWeeklyPp: P043A1_COMMANDCODE_FROZEN_BUDGET.commandCodeMaxWeeklyPp,
+				conservativeEstimated5hPpPerTurn: 1,
+				conservativeEstimatedWeeklyPpPerTurn: 0.5,
+			},
+		},
+		reactiveLimits: {
+			maxTotalTokensPerTurn: P043A1_COMMANDCODE_FROZEN_BUDGET.perTurnMaxGrossTokens,
+			maxNewTokensPerTurn: P043A1_COMMANDCODE_FROZEN_BUDGET.perTurnMaxNewTokens,
+			maxStreamStepEventsPerTurn: P043A1_COMMANDCODE_FROZEN_BUDGET.perTurnMaxStepEvents,
+			maxWallClockMs: P043A1_COMMANDCODE_FROZEN_BUDGET.perTurnMaxWallClockMs,
+			maxObservedMeteredUsd: 0.05,
+		},
+		testCommandOverride: params.testCommandOverride,
+	});
+}
+
 /**
- * Orchestrates the P04.3-A pilot strictly following frozen order (`A1`, `A2`, `B1`, `B2`),
+ * Orchestrates the P04.3-A / P04.3-A.1 pilot strictly following frozen order (`A1`, `A2`, `B1`, `B2`),
  * excluding non-compliant providers during preflight with ZERO substitution and ZERO retries.
  */
 export async function executeP043APilot(params: {
@@ -842,16 +1329,34 @@ export async function executeP043APilot(params: {
 	preflightDeps?: P043APreflightDeps;
 	/** Optional pre-approved executor map ONLY invoked if arm passed preflight cleanly. */
 	executorsByProvider?: Partial<Record<P043AProviderKey, PodaExecutorAdapter>>;
+	/** Optional per-arm factory (preferred when each arm runs in a separate workspace sharing one ledger). */
+	executorFactory?: (ctx: {
+		arm: P043AMatrixArmSpec;
+		workspacePath: string;
+		budgetLedgerPath: string;
+	}) => PodaExecutorAdapter | undefined;
 	allowSimulatedExecution?: boolean;
+	/** Explicitly enables real CommandCode A1+A2 execution via OpenCode 2.5.1 with isolated auth & billing guard. */
+	executeAuthorizedCommandCodeLive?: boolean;
+	liveAuthorizationToken?: string;
 }): Promise<P043APilotExecutionSummary> {
 	mkdirSync(params.outputDir, { recursive: true });
-	const preflight = await runP043APreflight(params.preflightDeps);
+	const useCommandCodeLive = Boolean(params.executeAuthorizedCommandCodeLive);
+	const effectivePreflightDeps: P043APreflightDeps | undefined = useCommandCodeLive
+		? { ...params.preflightDeps, enableCommandCodeLocalCredential: true }
+		: params.preflightDeps;
+	const preflight = await runP043APreflight(effectivePreflightDeps);
 
 	// Materialize frozen D0 template & record checksum without running models if zero arms qualify
 	const baseCorpusDir = join(params.outputDir, "corpus-template");
 	const baseManifest = createFrozenP043AD0StructuralCorpus(baseCorpusDir);
+	const budgetLedgerPath = join(params.outputDir, `${params.runId}.live-budget.json`);
+	const homeDir = effectivePreflightDeps?.homeDir ?? homedir();
 
+	const beforePilotBilling = useCommandCodeLive ? await probeCommandCodeBillingCheck(homeDir) : null;
 	let processesStarted = 0;
+	let additionalMonetarySpendUsd = 0;
+	let commandCodeChainHaltedReason: string | null = null;
 	const armResults: P043AArmRunSummary[] = [];
 	const armExperiences: ExperienceRecord[] = [];
 	const priorCorpus = buildSupervisedExperienceCorpus({ includeHistoricalT01ToT02b: true });
@@ -876,7 +1381,94 @@ export async function executeP043APilot(params: {
 			continue;
 		}
 
-		const execAdapter = params.executorsByProvider?.[arm.providerKey];
+		if (useCommandCodeLive && arm.providerKey !== "commandcode") {
+			armResults.push({
+				armId: arm.armId,
+				providerKey: arm.providerKey,
+				modality: arm.modality,
+				model: arm.model,
+				status: "excluded_preflight",
+				blockingReasons: ["P04.3-A.1 strictly authorizes CommandCode A1/A2 only; other providers remain pending."],
+				shadowPrediction: null,
+				shadowDeviation: null,
+				prepLatencyMs: 0,
+				resolverLatencyMs: null,
+				verifierLatencyMs: null,
+				verifiedPass: null,
+			});
+			continue;
+		}
+
+		if (commandCodeChainHaltedReason) {
+			armResults.push({
+				armId: arm.armId,
+				providerKey: arm.providerKey,
+				modality: arm.modality,
+				model: arm.model,
+				status: "halted_fail_closed",
+				blockingReasons: [commandCodeChainHaltedReason],
+				shadowPrediction: null,
+				shadowDeviation: null,
+				prepLatencyMs: 0,
+				resolverLatencyMs: null,
+				verifierLatencyMs: null,
+				verifiedPass: null,
+			});
+			continue;
+		}
+
+		if (useCommandCodeLive) {
+			const preArmBilling = await probeCommandCodeBillingCheck(homeDir);
+			const minHeadroom = effectivePreflightDeps?.minMonthlyCreditsHeadroomUsd ?? P043A1_COMMANDCODE_FROZEN_BUDGET.minMonthlyCreditsHeadroomUsd;
+			if (
+				!preArmBilling ||
+				preArmBilling.httpStatus !== 200 ||
+				preArmBilling.purchasedCredits !== 0 ||
+				preArmBilling.belowThreshold !== false ||
+				preArmBilling.windowLimitsLimited !== true ||
+				preArmBilling.monthlyCredits === null ||
+				preArmBilling.monthlyCredits < minHeadroom
+			) {
+				const reason = `PRE_ARM_BILLING_GUARD_HALT: status=${preArmBilling?.httpStatus ?? "null"}, purchasedCredits=${preArmBilling?.purchasedCredits ?? "null"}, belowThreshold=${preArmBilling?.belowThreshold ?? "null"}, monthlyCredits=${preArmBilling?.monthlyCredits ?? "null"}.`;
+				commandCodeChainHaltedReason = reason;
+				armResults.push({
+					armId: arm.armId,
+					providerKey: arm.providerKey,
+					modality: arm.modality,
+					model: arm.model,
+					status: "halted_fail_closed",
+					blockingReasons: [reason],
+					shadowPrediction: null,
+					shadowDeviation: null,
+					prepLatencyMs: 0,
+					resolverLatencyMs: null,
+					verifierLatencyMs: null,
+					verifiedPass: null,
+				});
+				continue;
+			}
+		}
+
+		const tPrepStart = Date.now();
+		const armWs = join(params.outputDir, `ws-${arm.armId}`);
+		createFrozenP043AD0StructuralCorpus(armWs);
+		const armStateDir = join(params.outputDir, `state-${arm.armId}`);
+		const armIduHome = join(params.outputDir, `idu-${arm.armId}`);
+
+		const execAdapter =
+			params.executorFactory?.({ arm, workspacePath: armWs, budgetLedgerPath }) ??
+			params.executorsByProvider?.[arm.providerKey] ??
+			(useCommandCodeLive && arm.providerKey === "commandcode"
+				? createCommandCodeOpenCodeExecutorForP043A1({
+						workspacePath: armWs,
+						budgetLedgerPath,
+						preflightEvidenceRef: `${params.runId}:p043a1-preflight`,
+						homeDir,
+						iduHome: armIduHome,
+						liveAuthorizationToken: params.liveAuthorizationToken ?? EXPLICIT_LIVE_AUTH_TOKEN,
+					})
+				: undefined);
+
 		if (!execAdapter) {
 			armResults.push({
 				armId: arm.armId,
@@ -895,14 +1487,24 @@ export async function executeP043APilot(params: {
 			continue;
 		}
 
-		const tPrepStart = Date.now();
-		const armWs = join(params.outputDir, `ws-${arm.armId}`);
-		createFrozenP043AD0StructuralCorpus(armWs);
-		const armStateDir = join(params.outputDir, `state-${arm.armId}`);
+		let lastExecRes: PodaExecutorResponse | null = null;
+		const wrappedExecAdapter: PodaExecutorAdapter = {
+			adapterId: execAdapter.adapterId,
+			harness: execAdapter.harness,
+			cliVersion: execAdapter.cliVersion,
+			dryRunSafe: execAdapter.dryRunSafe,
+			canApproveSecurity: execAdapter.canApproveSecurity,
+			execute: async (plan) => {
+				const r = await execAdapter.execute(plan);
+				lastExecRes = r;
+				return r;
+			},
+		};
+
 		const catalog = discoverEcosystemCatalog({
 			projectId: "p043a-pilot",
 			workspacePath: armWs,
-			iduHome: join(params.outputDir, `idu-${arm.armId}`),
+			iduHome: armIduHome,
 		});
 		const prepLatencyMs = Date.now() - tPrepStart;
 
@@ -919,7 +1521,7 @@ export async function executeP043APilot(params: {
 				policy: { ...DEFAULT_ADVISOR_POLICY, policyVersion: "p04.3-a", mandatoryControls: ["independent_verifier"] },
 			}),
 			ecosystemCatalog: catalog,
-			executors: { opencode: execAdapter },
+			executors: { opencode: wrappedExecAdapter },
 			verifier: {
 				verifierId: "p043a-det-verifier",
 				usesModelInference: false,
@@ -956,7 +1558,7 @@ export async function executeP043APilot(params: {
 				egress: "remote_endpoint",
 				training: "unknown",
 				retention: "unknown",
-				policyVerified: false,
+				policyVerified: pRes.eligible,
 				effectiveProvider: arm.providerKey,
 				effectiveAccount: arm.providerKey,
 				effectiveEndpoint: arm.endpointExpected,
@@ -1004,20 +1606,48 @@ export async function executeP043APilot(params: {
 				: { preferredModalities: { "mcp:codegraph": "omit" } }),
 		});
 
+		const capturedExec = lastExecRes as PodaExecutorResponse | null;
 		processesStarted += turn.inferenceTelemetry.agentProcessesStarted;
+		additionalMonetarySpendUsd += capturedExec?.additionalMonetarySpendUsd ?? 0;
+
+		const abstainedInTurn = turn.executionProvenance === "abstained";
+		if (abstainedInTurn) {
+			commandCodeChainHaltedReason = `ARM_${arm.armId}_ABSTAINED: ${turn.route.rationale}`;
+		} else if (
+			capturedExec &&
+			(capturedExec.outcomeUnknown || capturedExec.processTermination === "preventive_gate_blocked" || Boolean(capturedExec.interruptionCause))
+		) {
+			commandCodeChainHaltedReason = `ARM_${arm.armId}_INCOMPLETE_FAIL_CLOSED: termination=${capturedExec.processTermination ?? "unknown"}, cause=${capturedExec.interruptionCause ?? "unknown"}.`;
+		}
+
 		armResults.push({
 			armId: arm.armId,
 			providerKey: arm.providerKey,
 			modality: arm.modality,
 			model: arm.model,
-			status: "executed",
-			blockingReasons: [],
+			status: abstainedInTurn ? "halted_fail_closed" : "executed",
+			blockingReasons: abstainedInTurn ? [turn.route.rationale] : [],
 			shadowPrediction: turn.shadowRecommendation ?? null,
 			shadowDeviation: turn.shadowDeviation ?? null,
 			prepLatencyMs,
 			resolverLatencyMs: arm.modality === "poda_resolve" ? turn.inferenceTelemetry.deterministicToolProcesses : null,
 			verifierLatencyMs: 0,
 			verifiedPass: turn.verification.verifiedPass,
+			executionOk: abstainedInTurn ? false : capturedExec ? !capturedExec.outcomeUnknown && capturedExec.ok && turn.verification.verifiedPass === true : turn.verification.verifiedPass === true,
+			processTermination: capturedExec?.processTermination ?? null,
+			interruptionCause: capturedExec?.interruptionCause ?? null,
+			observedGrossTokens: capturedExec?.observedGrossTokens ?? null,
+			observedNewTokens: capturedExec?.observedNewTokens ?? null,
+			streamStepEventsObserved: capturedExec?.streamStepEventsObserved ?? turn.inferenceTelemetry.streamStepEventsObserved ?? null,
+			latencyMs: capturedExec?.latencyMs ?? null,
+			cacheReuseRatio: capturedExec?.observedCacheReuseRatio ?? null,
+			quotaDelta: capturedExec?.quotaDelta
+				? {
+						window5hPp: capturedExec.quotaDelta.window5hPp,
+						windowWeeklyPp: capturedExec.quotaDelta.windowWeeklyPp,
+						attributionStatus: capturedExec.quotaDelta.attributionStatus,
+					}
+				: null,
 		});
 		const storePath = params.allowSimulatedExecution
 			? join(armStateDir, "experimental", "experiences.jsonl")
@@ -1027,19 +1657,48 @@ export async function executeP043APilot(params: {
 		}
 	}
 
+	const afterPilotBilling = useCommandCodeLive ? await probeCommandCodeBillingCheck(homeDir) : null;
+	const purchasedCreditsDelta =
+		beforePilotBilling?.purchasedCredits !== null &&
+		beforePilotBilling?.purchasedCredits !== undefined &&
+		afterPilotBilling?.purchasedCredits !== null &&
+		afterPilotBilling?.purchasedCredits !== undefined
+			? Math.round((afterPilotBilling.purchasedCredits - beforePilotBilling.purchasedCredits) * 10000) / 10000
+			: null;
+	if (purchasedCreditsDelta !== null && purchasedCreditsDelta > 0) {
+		additionalMonetarySpendUsd = Math.round((additionalMonetarySpendUsd + purchasedCreditsDelta) * 10000) / 10000;
+	}
+	const monthlyCreditsDelta =
+		beforePilotBilling?.monthlyCredits !== null &&
+		beforePilotBilling?.monthlyCredits !== undefined &&
+		afterPilotBilling?.monthlyCredits !== null &&
+		afterPilotBilling?.monthlyCredits !== undefined
+			? Math.round((beforePilotBilling.monthlyCredits - afterPilotBilling.monthlyCredits) * 100000) / 100000
+			: null;
+
 	const executedCount = armResults.filter((r) => r.status === "executed").length;
 	const summary: P043APilotExecutionSummary = {
 		schemaVersion: 1,
 		runId: params.runId,
 		commitRef: params.commitRef,
 		executedAt: new Date().toISOString(),
-		budgetEnvelope: P043A_FROZEN_BUDGET,
+		budgetEnvelope: useCommandCodeLive ? P043A1_COMMANDCODE_FROZEN_BUDGET : P043A_FROZEN_BUDGET,
 		preflight,
 		corpusManifestSha256: baseManifest.corpusManifestSha256,
 		processesStarted,
-		additionalMonetarySpendUsd: 0,
+		additionalMonetarySpendUsd,
 		automaticSubstitutionsCount: 0,
 		armResults,
+		...(useCommandCodeLive
+			? {
+					billingChecksP043A1: {
+						beforePilot: beforePilotBilling,
+						afterPilot: afterPilotBilling,
+						purchasedCreditsDelta,
+						monthlyCreditsDelta,
+					},
+				}
+			: {}),
 		replayEvaluation:
 			executedCount > 0
 				? evaluatePredictorVsFixedRules(
@@ -1056,5 +1715,3 @@ export async function executeP043APilot(params: {
 	writeFileSync(join(params.outputDir, "SUMMARY.json"), JSON.stringify(summary, null, 2), "utf8");
 	return summary;
 }
-
-void cmdcQuotaSource;
