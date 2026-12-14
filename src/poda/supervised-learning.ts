@@ -19,6 +19,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { canonicalizeJson, sha256Hex } from "../capability-catalog.js";
 import { classifyModelDataPolicy, isPolicyAllowed, type ModelDataPolicy } from "../data-tiers.js";
 import type { EpistemicStatus } from "../offline-replay.js";
 import { buildHistoricalExperimentalRecords } from "../offline-replay.js";
@@ -649,13 +650,33 @@ export interface CandidatePrivacyGuarantees {
 export interface CommandCodeResidualInspection {
 	readonly inspected: boolean;
 	readonly homeDir: string | null;
+	readonly projectPath: string | null;
 	readonly activeUserMcps: readonly string[];
+	readonly projectMcpJsonPresent: boolean;
 	readonly recursiveOrchestratorMcpPresent: boolean;
 	readonly agentsMdPresent: boolean;
 	readonly configJsonPresent: boolean;
 	readonly cliSupportsNoMcpFlag: boolean;
+	readonly supportsDedicatedHomeIsolation: true;
+	readonly envZdrFlag: "CMD_ZDR=1";
+	readonly apiKeyEnvVar: "COMMAND_CODE_API_KEY";
+	readonly gatewayCompatibleViaOpenCode: boolean;
 	readonly residualsDetected: readonly string[];
 	readonly effectiveIsolation: CapsuleIsolationLevel;
+}
+
+export interface CommandCodeAccessModeComparisonEntry {
+	readonly accessModeId: string;
+	readonly harness: string;
+	readonly transportKind: "cli_process" | "gateway_openai_compatible" | "gateway_anthropic_incompatible";
+	readonly npmPackageOrCli: string;
+	readonly endpointBaseUrl: string;
+	readonly modelCountDiscoveredOnHost: number;
+	readonly capsuleIsolation: CapsuleIsolationLevel | "incompatible";
+	readonly supportsDedicatedHomeIsolation: boolean;
+	readonly mcpSuppressionMechanism: string;
+	readonly quotaSource: string;
+	readonly identityPrefixMustStaySeparate: string;
 }
 
 export interface CandidateEconomicBreakdown {
@@ -712,8 +733,12 @@ export interface MultiProviderSelectionRequest {
 	readonly minIsolationLevel?: CapsuleIsolationLevel;
 	readonly minQuotaReservePct?: number;
 	readonly allowFreeWithUnverifiedRetention?: boolean;
+	/** Default true (matches DEFAULT_ADVISOR_POLICY.requireZdrForPrivate): requires verified ZDR + no-training on BOTH D1 & D2. */
+	readonly requireZdrForPrivate?: boolean;
 	readonly requireVerifiedNoTraining?: boolean;
 	readonly requireVerifiedZdr?: boolean;
+	/** Default false: internal `data-tiers.ts` catalog declarations do NOT count as contractual ZDR/no-training for private D1/D2. */
+	readonly allowInternalCatalogPrivacyInference?: boolean;
 	readonly verifiedPrivacyOverrides?: Record<string, PrivacyAttestationOverride>;
 	readonly maxMeteredInputPer1M?: number;
 	readonly maxBudgetUsd?: number;
@@ -746,7 +771,9 @@ export interface MultiProviderSelectionRequest {
  */
 export function inspectCommandCodeResiduals(options?: {
 	homeDir?: string;
+	projectPath?: string;
 	declaredActiveMcps?: readonly string[];
+	projectMcpJsonPresent?: boolean;
 	agentsMdPresent?: boolean;
 	configJsonPresent?: boolean;
 	verifiedClean?: boolean;
@@ -755,11 +782,17 @@ export function inspectCommandCodeResiduals(options?: {
 		return {
 			inspected: true,
 			homeDir: options.homeDir ?? null,
+			projectPath: options.projectPath ?? null,
 			activeUserMcps: [],
+			projectMcpJsonPresent: false,
 			recursiveOrchestratorMcpPresent: false,
 			agentsMdPresent: false,
 			configJsonPresent: false,
 			cliSupportsNoMcpFlag: false,
+			supportsDedicatedHomeIsolation: true,
+			envZdrFlag: "CMD_ZDR=1",
+			apiKeyEnvVar: "COMMAND_CODE_API_KEY",
+			gatewayCompatibleViaOpenCode: true,
 			residualsDetected: [],
 			effectiveIsolation: "stock_with_residuals",
 		};
@@ -768,6 +801,7 @@ export function inspectCommandCodeResiduals(options?: {
 	let activeUserMcps: string[] = [...(options?.declaredActiveMcps ?? [])];
 	let agentsMdPresent = options?.agentsMdPresent ?? false;
 	let configJsonPresent = options?.configJsonPresent ?? false;
+	let projectMcpJsonPresent = options?.projectMcpJsonPresent ?? false;
 
 	if (options?.homeDir && activeUserMcps.length === 0 && options.declaredActiveMcps === undefined) {
 		const cmdDir = join(options.homeDir, ".commandcode");
@@ -783,35 +817,123 @@ export function inspectCommandCodeResiduals(options?: {
 		agentsMdPresent = existsSync(join(cmdDir, "AGENTS.md"));
 		configJsonPresent = existsSync(join(cmdDir, "config.json"));
 	}
+	if (options?.projectPath && options.projectMcpJsonPresent === undefined) {
+		projectMcpJsonPresent = existsSync(join(options.projectPath, ".mcp.json"));
+	}
 
 	const recursiveOrchestratorMcpPresent = activeUserMcps.some((m) => /idu[-_]?pi/i.test(m));
 	const residualsDetected: string[] = [];
 	if (activeUserMcps.length > 0) {
 		residualsDetected.push(
-			`Active ~/.commandcode/mcp.json servers cannot be suppressed via cmdc CLI flags: ${activeUserMcps.join(", ")}.`,
+			`Active .commandcode/mcp.json servers cannot be suppressed via cmdc CLI flags without dedicated HOME/USERPROFILE: ${activeUserMcps.join(", ")}.`,
+		);
+	}
+	if (projectMcpJsonPresent) {
+		residualsDetected.push(
+			"Project-level .mcp.json loads in cmdc v1.96.1 even under dedicated HOME/USERPROFILE (lacks --no-mcp CLI flag).",
 		);
 	}
 	if (recursiveOrchestratorMcpPresent) {
-		residualsDetected.push("Recursive orchestrator MCP `idu-pi` remains exposed in host mcp.json.");
+		residualsDetected.push("Recursive orchestrator MCP `idu-pi` remains exposed in mcp.json.");
 	}
 	if (agentsMdPresent) {
-		residualsDetected.push("Host ~/.commandcode/AGENTS.md remains present on disk.");
+		residualsDetected.push("Global .commandcode/AGENTS.md remains present on disk.");
 	}
 	if (configJsonPresent) {
-		residualsDetected.push("Host ~/.commandcode/config.json defaults remain present on disk.");
+		residualsDetected.push("Global .commandcode/config.json defaults remain present on disk.");
 	}
 
 	return {
 		inspected: options?.homeDir !== undefined || options?.declaredActiveMcps !== undefined,
 		homeDir: options?.homeDir ?? null,
+		projectPath: options?.projectPath ?? null,
 		activeUserMcps,
+		projectMcpJsonPresent,
 		recursiveOrchestratorMcpPresent,
 		agentsMdPresent,
 		configJsonPresent,
 		cliSupportsNoMcpFlag: false,
+		supportsDedicatedHomeIsolation: true,
+		envZdrFlag: "CMD_ZDR=1",
+		apiKeyEnvVar: "COMMAND_CODE_API_KEY",
+		gatewayCompatibleViaOpenCode: true,
 		residualsDetected,
 		effectiveIsolation: residualsDetected.length > 0 ? "partial" : "stock_with_residuals",
 	};
+}
+
+/**
+ * Summarizes offline-verified differences between accessing CommandCode directly via `cmdc`
+ * vs through compatible/incompatible gateway harnesses (`opencode`, `pi`).
+ */
+export function buildCommandCodeAccessModeComparison(): readonly CommandCodeAccessModeComparisonEntry[] {
+	return [
+		{
+			accessModeId: "cmdc-host-cli",
+			harness: "commandcode",
+			transportKind: "cli_process",
+			npmPackageOrCli: "cmdc v1.96.1 (--no-skills --no-plugins --safe-mode)",
+			endpointBaseUrl: "https://api.commandcode.ai",
+			modelCountDiscoveredOnHost: 134,
+			capsuleIsolation: "partial",
+			supportsDedicatedHomeIsolation: true,
+			mcpSuppressionMechanism: "NONE on shared host (~/.commandcode/mcp.json loads engram, idu-pi, blender)",
+			quotaSource: "GET https://api.commandcode.ai/alpha/billing/credits (5h & weekly windows)",
+			identityPrefixMustStaySeparate: "commandcode:command-code:<model>",
+		},
+		{
+			accessModeId: "cmdc-isolated-home-cli",
+			harness: "commandcode",
+			transportKind: "cli_process",
+			npmPackageOrCli: "cmdc v1.96.1 with isolated HOME/USERPROFILE + COMMAND_CODE_API_KEY",
+			endpointBaseUrl: "https://api.commandcode.ai",
+			modelCountDiscoveredOnHost: 134,
+			capsuleIsolation: "stock_with_residuals",
+			supportsDedicatedHomeIsolation: true,
+			mcpSuppressionMechanism: "Verified offline: `cmdc mcp list` reports 0 servers under clean HOME/USERPROFILE; still check absence of `<projectPath>/.mcp.json`",
+			quotaSource: "Shared CommandCode account credits (5h & weekly windows)",
+			identityPrefixMustStaySeparate: "commandcode:isolated_home:<model>",
+		},
+		{
+			accessModeId: "opencode-commandcode-gateway",
+			harness: "opencode",
+			transportKind: "gateway_openai_compatible",
+			npmPackageOrCli: "opencode v2.5.1 + @ai-sdk/openai-compatible (provider.commandcode)",
+			endpointBaseUrl: "https://api.commandcode.ai/provider/v1",
+			modelCountDiscoveredOnHost: 63,
+			capsuleIsolation: "certified",
+			supportsDedicatedHomeIsolation: true,
+			mcpSuppressionMechanism: "OpenCode XDG capsule (`OPENCODE_CONFIG`) isolates S0 and selective S1 MCPs without reading ~/.commandcode/mcp.json",
+			quotaSource: "Shared CommandCode account credits (NOT exposed by OpenCode headless status)",
+			identityPrefixMustStaySeparate: "opencode:commandcode:<model>",
+		},
+		{
+			accessModeId: "opencode-commandcode-anth-gateway",
+			harness: "opencode",
+			transportKind: "gateway_anthropic_incompatible",
+			npmPackageOrCli: "opencode v2.5.1 + @ai-sdk/anthropic (provider.commandcode-anth)",
+			endpointBaseUrl: "https://api.commandcode.ai/provider/v1",
+			modelCountDiscoveredOnHost: 8,
+			capsuleIsolation: "incompatible",
+			supportsDedicatedHomeIsolation: true,
+			mcpSuppressionMechanism: "Blocked by src/fleets.ts:992 (@ai-sdk/anthropic incompatible with commandcode.ai gateway)",
+			quotaSource: "Shared CommandCode account credits (unusable route)",
+			identityPrefixMustStaySeparate: "opencode:commandcode-anth:<model>",
+		},
+		{
+			accessModeId: "pi-commandcode-gateway",
+			harness: "pi",
+			transportKind: "gateway_openai_compatible",
+			npmPackageOrCli: "pi (~/.pi/agent/models.json, api: openai-completions)",
+			endpointBaseUrl: "https://api.commandcode.ai/provider/v1",
+			modelCountDiscoveredOnHost: 63,
+			capsuleIsolation: "stock_with_residuals",
+			supportsDedicatedHomeIsolation: true,
+			mcpSuppressionMechanism: "Pi agent config directory (`--no-extensions` / isolated PI_CODING_AGENT_DIR)",
+			quotaSource: "Shared CommandCode account credits",
+			identityPrefixMustStaySeparate: "pi:commandcode:<model>",
+		},
+	];
 }
 
 const CAPSULE_ISOLATION_BY_HARNESS: Record<string, CapsuleIsolationLevel> = {
@@ -989,6 +1111,8 @@ export function selectMultiProviderCandidates(
 	const minReserve = req.minQuotaReservePct ?? 20;
 	const minIsolation = req.minIsolationLevel ?? (req.requiresMcpIsolation ? "stock_with_residuals" : "partial");
 	const disallowRecursiveOrchestratorMcp = req.disallowRecursiveOrchestratorMcp ?? true;
+	const requireZdrForPrivate = req.requireVerifiedZdr ?? req.requireZdrForPrivate ?? true;
+	const allowInternalCatalogPrivacy = req.allowInternalCatalogPrivacyInference ?? false;
 	const tier = mapDataClassToTier(req.dataClass);
 	const providerByKey = new Map((req.providers ?? []).map((p) => [p.provider.toLowerCase(), p]));
 	const canonicalProviders = new Map<string, Set<string>>();
@@ -1085,7 +1209,10 @@ export function selectMultiProviderCandidates(
 						: hasPositiveTariff
 							? "tariff_verified_privacy_unproven"
 							: "unverified";
-		} else if (VERIFIED_ZDR_CATALOG_ROUTES.has(profileRouteLower) || VERIFIED_ZDR_CATALOG_ROUTES.has(fullRoute)) {
+		} else if (
+			allowInternalCatalogPrivacy &&
+			(VERIFIED_ZDR_CATALOG_ROUTES.has(profileRouteLower) || VERIFIED_ZDR_CATALOG_ROUTES.has(fullRoute))
+		) {
 			privacyGuarantees = {
 				egress: "remote",
 				localOnlyEgressVerified: false,
@@ -1096,8 +1223,9 @@ export function selectMultiProviderCandidates(
 			};
 			effectivePrivacyPolicy = "free-private";
 		} else if (
-			VERIFIED_NOTRAINING_ONLY_CATALOG_ROUTES.has(profileRouteLower) ||
-			VERIFIED_NOTRAINING_ONLY_CATALOG_ROUTES.has(fullRoute)
+			allowInternalCatalogPrivacy &&
+			(VERIFIED_NOTRAINING_ONLY_CATALOG_ROUTES.has(profileRouteLower) ||
+				VERIFIED_NOTRAINING_ONLY_CATALOG_ROUTES.has(fullRoute))
 		) {
 			privacyGuarantees = {
 				egress: "remote",
@@ -1108,8 +1236,8 @@ export function selectMultiProviderCandidates(
 				attestedFrom: "catalog_verified",
 			};
 			effectivePrivacyPolicy = "free-private";
-		} else if (hasPositiveTariff || catalogPolicy === "paid") {
-			// INVARIANT (P04.2): Positive API tariff or plan rate alone NEVER proves ZDR or no-training!
+		} else if (hasPositiveTariff || catalogPolicy === "paid" || billingKind === "subscription") {
+			// INVARIANT (P04.2 / P04.2.1): Positive API tariff or paid subscription alone NEVER proves ZDR or no-training!
 			privacyGuarantees = {
 				egress: "remote",
 				localOnlyEgressVerified: false,
@@ -1120,6 +1248,7 @@ export function selectMultiProviderCandidates(
 			};
 			effectivePrivacyPolicy = "tariff_verified_privacy_unproven";
 		} else {
+			// Internal `data-tiers.ts` catalog comments alone stay `unverified` for private D1/D2 unless explicitly overridden!
 			privacyGuarantees = {
 				egress: "remote",
 				localOnlyEgressVerified: false,
@@ -1232,11 +1361,11 @@ export function selectMultiProviderCandidates(
 			if (effectivePrivacyPolicy === "open") {
 				passAuthorized = false;
 				blockingReasons.push(`Open training/retention terms rejected for DataClass ${req.dataClass}.`);
-			} else if (req.dataClass === "D2" || req.requireVerifiedZdr) {
+			} else if (req.dataClass === "D2" || (req.dataClass === "D1" && requireZdrForPrivate) || req.requireVerifiedZdr) {
 				if (!privacyGuarantees.noTrainingVerified || !privacyGuarantees.zdrVerified) {
 					passAuthorized = false;
 					blockingReasons.push(
-						`PRIVACY_ZDR_AND_NOTRAINING_REQUIRED: ${c.profileModel} lacks verified ZDR/no-training attestation (tariff alone insufficient).`,
+						`PRIVACY_ZDR_AND_NOTRAINING_REQUIRED: ${c.profileModel} lacks verified ZDR/no-training attestation for ${req.dataClass} (tariff=${billingAndTariffVerified}, requireZdrForPrivate=${requireZdrForPrivate}).`,
 					);
 				}
 			} else if (req.dataClass === "D1" || req.requireVerifiedNoTraining) {
@@ -1408,8 +1537,16 @@ export function selectMultiProviderCandidates(
 		});
 	}
 
+	// Strict invariant: eligibility across ALL 5 stages ALWAYS preempts economic utility scoring!
 	const orderedCompatible = out
-		.filter((c) => c.stagePass.compatible)
+		.filter(
+			(c) =>
+				c.stagePass.discovered &&
+				c.stagePass.available &&
+				c.stagePass.verified &&
+				c.stagePass.authorized &&
+				c.stagePass.compatible,
+		)
 		.sort((a, b) => (b.expectedScore ?? -1) - (a.expectedScore ?? -1));
 
 	return { orderedCompatible, allEvaluated: out, summaryCounts };
@@ -1870,6 +2007,47 @@ export function runChronologicalOfflineReplay(params: {
 
 export type ShadowDecisionDiffAxis = "route" | "harness" | "provider" | "model" | "effort" | "abstain";
 
+export interface ShadowPredictorPolicyIdentity {
+	readonly policyId: "poda-supervised-shadow";
+	readonly policyVersion: "p04.2.1";
+	readonly eligibilityPrecedence: "strict_gates_before_economics";
+	readonly requireZdrForPrivate: boolean;
+}
+
+export interface ShadowRequestClassificationSnapshot {
+	readonly redactedPrompt: string;
+	readonly taskClass: TaskClass;
+	readonly requestedDataClass: DataClass | null;
+	readonly effectiveDataClass: DataClass;
+	readonly requiresWrite: boolean;
+	readonly divisible: boolean;
+	readonly canResolveWithDirectTool: boolean;
+	readonly classificationStatus: string;
+	readonly classifierTierExecuted: string | null;
+	readonly classifierAdapterId: string | null;
+	readonly usedModelInference: boolean;
+}
+
+export interface ShadowProviderAndQuotaSnapshot {
+	readonly providers: ReadonlyArray<{
+		readonly provider: string;
+		readonly authStatus: string | null;
+		readonly liveEndpointQueried: boolean | null;
+		readonly liveModelCount: number | null;
+	}>;
+	readonly quotas: ReadonlyArray<{
+		readonly harness: string;
+		readonly source: string;
+		readonly billingModel: string | null;
+		readonly stale: boolean;
+		readonly capturedAt: string;
+		readonly window5hRemainingPct: number | null;
+		readonly window5hResetsInSeconds: number | null;
+		readonly windowWeeklyRemainingPct: number | null;
+		readonly windowWeeklyResetsInSeconds: number | null;
+	}>;
+}
+
 export interface ShadowLearningRecommendationRecord {
 	readonly schemaVersion: 1;
 	readonly shadowId: string;
@@ -1877,8 +2055,12 @@ export interface ShadowLearningRecommendationRecord {
 	readonly turnNumber: number;
 	readonly taskId: string;
 	readonly recordedAt: string;
+	readonly frozenBeforeExecution: true;
 	readonly shadowOnlyZeroExecutionAuthority: true;
 	readonly autoApplyForbidden: true;
+	readonly predictorPolicyIdentity: ShadowPredictorPolicyIdentity;
+	readonly requestAndClassificationSnapshot: ShadowRequestClassificationSnapshot;
+	readonly providerAndQuotaSnapshot: ShadowProviderAndQuotaSnapshot;
 	readonly actualDecision: {
 		readonly routeClass: RouteClass;
 		readonly mechanism: string;
@@ -1937,6 +2119,51 @@ export interface ShadowLearningRecommendationRecord {
 		readonly calibrationWarning: string;
 	};
 	readonly abstentionReasons: readonly string[];
+	/** Canonical SHA-256 over the pre-execution frozen recommendation payload (without `recordHashSha256`). */
+	readonly recordHashSha256: string;
+}
+
+export interface ShadowDeviationRecord {
+	readonly schemaVersion: 1;
+	readonly shadowDeviationId: string;
+	readonly recordedAt: string;
+	readonly linkedShadowId: string;
+	readonly linkedShadowHashSha256: string;
+	readonly linkedExperienceId: string;
+	readonly conversationId: string;
+	readonly turnNumber: number;
+	readonly taskId: string;
+	readonly predictorPolicyVersion: string;
+	readonly observedOutcome: {
+		readonly verifiedPass: boolean | null;
+		readonly missionCompleted: boolean | null;
+		readonly processTermination: string;
+		readonly interruptionCause: string | null;
+		readonly newTokens: number | null;
+		readonly grossTokens: number | null;
+		readonly latencyMs: number | null;
+		readonly meteredCostUsd: number | null;
+		readonly apiEquivalentUsd: number | null;
+		readonly rateLimited429: boolean;
+		readonly executionProvenance: string;
+	};
+	readonly predictionComparison: {
+		readonly predictedSufficientEvidence: boolean;
+		readonly expectedPassRatePredicted: number | null;
+		readonly predictedNewTokensMedian: number | null;
+		readonly newTokensActualMinusPredictedMedian: number | null;
+		readonly predictedLatencyMsMedian: number | null;
+		readonly latencyMsActualMinusPredictedMedian: number | null;
+	};
+	readonly controllerVsPredictorDiff: {
+		readonly differedPreExecution: boolean;
+		readonly changedAxes: readonly ShadowDecisionDiffAxis[];
+		readonly outcomeEpistemicStatus: EpistemicStatus;
+	};
+	readonly retrospectiveRecalculationForbidden: true;
+	readonly autonomousLearningApplied: false;
+	readonly autoEditForbidden: true;
+	readonly recordHashSha256: string;
 }
 
 export interface ShadowEvaluationInput {
@@ -1946,7 +2173,19 @@ export interface ShadowEvaluationInput {
 	readonly recordedAt: string;
 	readonly taskClass: TaskClass;
 	readonly dataClass: DataClass;
+	readonly requestedDataClass?: DataClass | null;
+	readonly requiresWrite?: boolean;
+	readonly divisible?: boolean;
+	readonly canResolveWithDirectTool?: boolean;
+	readonly redactedPrompt?: string;
+	readonly classificationSnapshot?: {
+		readonly status: string;
+		readonly tierExecuted: string | null;
+		readonly adapterId: string | null;
+		readonly usedModelInference: boolean;
+	};
 	readonly requiresMcpIsolation: boolean;
+	readonly requireZdrForPrivate?: boolean;
 	readonly actualRouteClass: RouteClass;
 	readonly actualMechanism: string;
 	readonly actualCandidateId: string | null;
@@ -1966,10 +2205,20 @@ export interface ShadowEvaluationInput {
 	readonly minSamplesForEstimates?: number;
 }
 
+function deepFreezeRecord<T>(obj: T): T {
+	if (obj === null || typeof obj !== "object") return obj;
+	Object.freeze(obj);
+	for (const val of Object.values(obj as Record<string, unknown>)) {
+		if (val !== null && typeof val === "object" && !Object.isFrozen(val)) {
+			deepFreezeRecord(val);
+		}
+	}
+	return obj;
+}
+
 /**
- * Produces a strictly read-only `ShadowLearningRecommendationRecord` comparing the active
- * controller decision against the supervised predictor & multi-provider selector WITHOUT
- * triggering execution, mutating controller policy, or auto-approving changes.
+ * Produces a strictly read-only, deeply frozen, checksummed anticipatory `ShadowLearningRecommendationRecord`
+ * computed BEFORE executing any deterministic tool or LLM executor.
  */
 export function buildShadowLearningRecommendation(
 	input: ShadowEvaluationInput,
@@ -1978,6 +2227,7 @@ export function buildShadowLearningRecommendation(
 	const actualProvider = input.actualProvider?.toLowerCase() ?? null;
 	const actualCanon = normalizeCanonicalModelName(input.actualModel, actualProvider);
 	const minSamples = input.minSamplesForEstimates ?? 3;
+	const requireZdrForPrivate = input.requireZdrForPrivate ?? true;
 
 	const pred = predictTaskOutcome(input.corpus, {
 		taskClass: input.taskClass,
@@ -2005,6 +2255,7 @@ export function buildShadowLearningRecommendation(
 			dataClass: input.dataClass,
 			taskClass: input.taskClass,
 			requiresMcpIsolation: input.requiresMcpIsolation,
+			requireZdrForPrivate,
 			candidates: input.discoveredCandidates,
 			availableClis: input.availableClis,
 			quotas: input.quotas,
@@ -2096,15 +2347,74 @@ export function buildShadowLearningRecommendation(
 			e.bucket === "compromised_excluded_from_causal",
 	).length;
 
-	return {
+	const providerSnapshot: ShadowProviderAndQuotaSnapshot = {
+		providers: (input.providers ?? []).map((p) => ({
+			provider: p.provider,
+			authStatus: p.authStatus ?? null,
+			liveEndpointQueried: typeof p.liveEndpointQueried === "boolean" ? p.liveEndpointQueried : null,
+			liveModelCount: typeof p.liveModelCount === "number" ? p.liveModelCount : null,
+		})),
+		quotas: (input.quotas ?? []).map((q) => {
+			let w5Pct: number | null = null;
+			let w5Reset: number | null = null;
+			let wkPct: number | null = null;
+			let wkReset: number | null = null;
+			for (const meter of Object.values(q.meters)) {
+				const w5 = meter.windows["5h"];
+				if (typeof w5?.remainingPercent === "number") {
+					w5Pct = w5Pct === null ? w5.remainingPercent : Math.min(w5Pct, w5.remainingPercent);
+					if (typeof w5.resetsInSeconds === "number") w5Reset = w5.resetsInSeconds;
+				}
+				const wk = meter.windows.week;
+				if (typeof wk?.remainingPercent === "number") {
+					wkPct = wkPct === null ? wk.remainingPercent : Math.min(wkPct, wk.remainingPercent);
+					if (typeof wk.resetsInSeconds === "number") wkReset = wk.resetsInSeconds;
+				}
+			}
+			return {
+				harness: q.harness,
+				source: q.source,
+				billingModel: q.billingModel ?? null,
+				stale: q.stale,
+				capturedAt: q.capturedAt,
+				window5hRemainingPct: w5Pct,
+				window5hResetsInSeconds: w5Reset,
+				windowWeeklyRemainingPct: wkPct,
+				windowWeeklyResetsInSeconds: wkReset,
+			};
+		}),
+	};
+
+	const unsignedBody: Omit<ShadowLearningRecommendationRecord, "recordHashSha256"> = {
 		schemaVersion: 1,
 		shadowId: `shd-${randomUUID()}`,
 		conversationId: input.conversationId,
 		turnNumber: input.turnNumber,
 		taskId: input.taskId,
 		recordedAt: input.recordedAt,
+		frozenBeforeExecution: true,
 		shadowOnlyZeroExecutionAuthority: true,
 		autoApplyForbidden: true,
+		predictorPolicyIdentity: {
+			policyId: "poda-supervised-shadow",
+			policyVersion: "p04.2.1",
+			eligibilityPrecedence: "strict_gates_before_economics",
+			requireZdrForPrivate,
+		},
+		requestAndClassificationSnapshot: {
+			redactedPrompt: input.redactedPrompt ?? "[redacted]",
+			taskClass: input.taskClass,
+			requestedDataClass: input.requestedDataClass ?? null,
+			effectiveDataClass: input.dataClass,
+			requiresWrite: input.requiresWrite ?? false,
+			divisible: input.divisible ?? false,
+			canResolveWithDirectTool: input.canResolveWithDirectTool ?? false,
+			classificationStatus: input.classificationSnapshot?.status ?? "skipped",
+			classifierTierExecuted: input.classificationSnapshot?.tierExecuted ?? null,
+			classifierAdapterId: input.classificationSnapshot?.adapterId ?? null,
+			usedModelInference: input.classificationSnapshot?.usedModelInference ?? false,
+		},
+		providerAndQuotaSnapshot: providerSnapshot,
 		actualDecision: {
 			routeClass: input.actualRouteClass,
 			mechanism: input.actualMechanism,
@@ -2156,6 +2466,100 @@ export function buildShadowLearningRecommendation(
 		},
 		abstentionReasons: [...new Set(abstentionReasons)],
 	};
+
+	const recordHashSha256 = sha256Hex(canonicalizeJson(unsignedBody));
+	return deepFreezeRecord({
+		...unsignedBody,
+		recordHashSha256,
+	});
+}
+
+export function verifyShadowRecommendationIntegrity(
+	record: ShadowLearningRecommendationRecord,
+): boolean {
+	if (!record || typeof record.recordHashSha256 !== "string") return false;
+	const { recordHashSha256: _hash, ...body } = record;
+	return sha256Hex(canonicalizeJson(body)) === record.recordHashSha256;
+}
+
+/**
+ * Emits an independent append-only `ShadowDeviationRecord` linking post-execution outcomes
+ * to the previously frozen `ShadowLearningRecommendationRecord` WITHOUT recalculating or
+ * mutating the pre-execution prediction.
+ */
+export function createShadowDeviationRecord(params: {
+	shadow: ShadowLearningRecommendationRecord;
+	experience: ExperienceRecord;
+	executionProvenance: string;
+	recordedAt?: string;
+}): ShadowDeviationRecord {
+	const pred = params.shadow.predictorRecommendation.preStepPrediction;
+	const actualNew = params.experience.consumption.tokens?.newTokens ?? null;
+	const actualGross = params.experience.consumption.tokens?.grossTokens ?? null;
+	const actualLat = params.experience.consumption.latencyMs ?? null;
+	const predNew = pred.sufficientEvidence ? (pred.newTokens?.median ?? null) : null;
+	const predLat = pred.sufficientEvidence ? (pred.latencyMs?.median ?? null) : null;
+	const diffNum = (a: number | null, b: number | null): number | null =>
+		typeof a === "number" && Number.isFinite(a) && typeof b === "number" && Number.isFinite(b)
+			? Math.round((a - b) * 10000) / 10000
+			: null;
+	const rateLimited429 = /429|freeusagelimit|rate.?limit/i.test(
+		`${params.experience.outcome.failureClass ?? ""} ${params.experience.outcome.interruptionCause ?? ""}`,
+	);
+
+	const unsignedBody: Omit<ShadowDeviationRecord, "recordHashSha256"> = {
+		schemaVersion: 1,
+		shadowDeviationId: `sdev-${randomUUID()}`,
+		recordedAt: params.recordedAt ?? params.experience.recordedAt,
+		linkedShadowId: params.shadow.shadowId,
+		linkedShadowHashSha256: params.shadow.recordHashSha256,
+		linkedExperienceId: params.experience.experienceId,
+		conversationId: params.shadow.conversationId,
+		turnNumber: params.shadow.turnNumber,
+		taskId: params.shadow.taskId,
+		predictorPolicyVersion: params.shadow.predictorPolicyIdentity.policyVersion,
+		observedOutcome: {
+			verifiedPass: params.experience.outcome.verifiedPass,
+			missionCompleted: params.experience.outcome.missionCompleted ?? null,
+			processTermination: params.experience.outcome.processTermination ?? "not_applicable",
+			interruptionCause: params.experience.outcome.interruptionCause ?? null,
+			newTokens: actualNew,
+			grossTokens: actualGross,
+			latencyMs: actualLat,
+			meteredCostUsd: params.experience.consumption.meteredCostUsd,
+			apiEquivalentUsd: params.experience.consumption.apiEquivalentUsd,
+			rateLimited429,
+			executionProvenance: params.executionProvenance,
+		},
+		predictionComparison: {
+			predictedSufficientEvidence: pred.sufficientEvidence,
+			expectedPassRatePredicted: pred.sufficientEvidence ? (pred.successProbability?.observedRate ?? null) : null,
+			predictedNewTokensMedian: predNew,
+			newTokensActualMinusPredictedMedian: diffNum(actualNew, predNew),
+			predictedLatencyMsMedian: predLat,
+			latencyMsActualMinusPredictedMedian: diffNum(actualLat, predLat),
+		},
+		controllerVsPredictorDiff: {
+			differedPreExecution: params.shadow.decisionDiff.differs,
+			changedAxes: params.shadow.decisionDiff.changedAxes,
+			outcomeEpistemicStatus: params.shadow.decisionDiff.differs ? "unobserved_counterfactual" : "observed",
+		},
+		retrospectiveRecalculationForbidden: true,
+		autonomousLearningApplied: false,
+		autoEditForbidden: true,
+	};
+
+	const recordHashSha256 = sha256Hex(canonicalizeJson(unsignedBody));
+	return deepFreezeRecord({
+		...unsignedBody,
+		recordHashSha256,
+	});
+}
+
+export function verifyShadowDeviationIntegrity(record: ShadowDeviationRecord): boolean {
+	if (!record || typeof record.recordHashSha256 !== "string") return false;
+	const { recordHashSha256: _hash, ...body } = record;
+	return sha256Hex(canonicalizeJson(body)) === record.recordHashSha256;
 }
 
 // ---------------------------------------------------------------------------

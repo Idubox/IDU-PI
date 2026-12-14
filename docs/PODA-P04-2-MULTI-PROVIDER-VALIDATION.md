@@ -1,66 +1,66 @@
-# PODA P04.2 — Multi-Provider Validation Matrix, Non-Secret Probes & Recommended Pilot Design
+# PODA P04.2.1 — Definitive Live Multi-Provider Validation Proposal & Pre-Execution Shadow Design
 
-> **Status:** Design & Offline Preparation ONLY (`US$0.00` spent, `0` model inferences executed, `0` experimental quota consumed).
+> **Status:** Authoritative Live Pilot Blueprint (`US$0.00` spent so far, `0` live model inferences run in P04.2.1, **NOT executed yet** — awaiting explicit operator authorization).
 > **Worktree Branch:** `feat/issue-795-stock-capsule` (`main` untouched at `ca5917bfaa37bedd0013aa87464c6a9f28aa47ab`).
-> **Scope:** Future controlled multi-provider validation design backed by P04.2 shadow-mode telemetry (`shadow-recommendations.jsonl`) and hardened P04.2 invariants in `src/poda/supervised-learning.ts`. Does NOT execute live models, authorize Phase `3B.1`, or enable autonomous policy mutation.
+> **Scope:** Evaluates frozen anticipatory shadow predictions (`ShadowLearningRecommendationRecord`) against independent append-only execution deviations (`ShadowDeviationRecord`) across free, subscription, and ultra-cheap metered arms — WITHOUT universal provider bias or autonomous policy self-editing.
 
 ---
 
-## 1. Verified Offline Multi-Provider Matrix (`buildP042MultiProviderMatrix()`)
+## 1. Anticipatory Frozen Shadow Circuit (`P04.2.1`)
 
-Verified locally without inference against installed CLIs (`opencode v2.5.1`, `cmdc 1.96.1`, `codex-cli 0.177.3`) and the offline 848-tuple ecosystem inventory (`2026-12-13T22:51Z`):
+Before ANY deterministic tool (`R0`), pre-resolver (`structuralPreResolve`), or LLM executor (`R1`/`R2`) runs in `PodaController.handleTurn`:
 
-| Arm ID | Provider / Harness | Exact Model Identity | Billing Kind & Tariff Ref (per 1M tok) | Observed Host Quota Baseline | Capsule Isolation & Verified Residuals | Privacy / ZDR Max DataClass (Without Extra SLA Override) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `zen-free-baseline` | OpenCode Zen / `opencode v2.5.1` | `opencode/deepseek-v4.1-flash-free` (`low`/`medium`/`high`) | `free` (`$0.00` / `$0.00`) | Unknown (upstream HTTP `429` risk; `1` observed `429` in `F2-v2`) | `certified` (XDG-isolated capsule proven in `P01.3`/`P03.3`) | **`D1`** (`free-private`, experimental ZDR per 2026-12-10 Zen docs; keep synthetic `D0` in pilot) |
-| `opencode-go-plan` | OpenCode Go / `opencode v2.5.1` | `opencode-go/muse-ember-1.1-free` (or `opencode-go/deepseek-v4.1-flash`) | `subscription` (`$0.00` free-private / `$0.15` in, `$0.60` out API equiv) | Unknown in headless status | `certified` (XDG-isolated via `opencode`) | **`D1`** for `muse-ember-1.1-free` (no-training, 30-day retention -> NOT ZDR, blocked on `D2`/`D3`); `D0` for `deepseek-v4.1-flash` until upstream privacy override attested (`beam-contributor` rejected on `D1+` as `open`) |
-| `openrouter-cheap-api` | OpenRouter / `opencode v2.5.1` | `openrouter/deepseek/deepseek-v4.1-flash-1017` (ref `:tee` `$0.30`/`$1.20`) | `low_cost_api` (`$0.02` in / `$0.20` out) | Metered USD cap (`maxBudgetUsd`) | `certified` (XDG-isolated via `opencode`) | **`D0`** ONLY (positive tariff verified billing ONLY; `noTrainingVerified=false, zdrVerified=false` unless explicit upstream route attestation supplied) |
-| `commandcode-subscription` | CommandCode / `cmdc 1.96.1` | `deepseek/deepseek-v4.1-flash` (`high` in host `config.json`, ref `$0.15`/`$0.60` equiv; host default `tencent/hy4`) | `subscription` (`plan`, sunk) | `5h = 100%`, `week = 96.92%` (refresh pre-pilot) | **`partial` FAIL-CLOSED**: `cmdc` supports `--no-skills --no-plugins --safe-mode` & `--local-only`, NO `--no-mcp` CLI flag; host `~/.commandcode/mcp.json` exposes `engram`, **`idu-pi`** (recursive orchestrator!), `blender` + `AGENTS.md` + `config.json` | **`D0`** ONLY & blocked whenever `disallowRecursiveOrchestratorMcp` or `S1` isolation applies unless CommandCode MCP/home isolation is implemented |
-| `codex-higher-capacity` | Codex Plus / `codex-cli 0.177.3` | `gpt-6.3-astra` (`medium` effort, requested `fast` tier) | `subscription` (`plus`, sunk) | `5h = 100%`, `week = 93%` (`reserve 20% / 25%`) | `stock_with_residuals` (`isolated_codex_home`, `--sandbox workspace-write --ask-for-approval never`) | **`D0`** ONLY until explicit enterprise/ZDR override (`openai-codex` paid plan billing != automatic ZDR) |
-
-### Key P04.2 Invariants Enforced in `supervised-learning.ts`
-
-1. **Tariff vs. Privacy (`billingAndTariffVerified` vs. `privacyGuarantees`):** Positive API prices (`$0.02`/`$0.20`) or paid subscription plans set `billingAndTariffVerified: true` ONLY — they NEVER assert `noTrainingVerified` or `zdrVerified` (`attestedFrom: "tariff_only_unproven"`).
-2. **Reachability vs. Local-Only Egress (`liveEndpointQueried`):** `liveEndpointQueried: true` on `ollama` / `local` NEVER satisfies local-only privacy. Explicit `localOnlyEgressVerified` attestation via `verifiedLocalEgressProviders` is required; otherwise Stage 2 blocks with `LIVE_ENDPOINT_QUERIED_NOT_LOCAL_PROOF`.
-3. **CommandCode Isolation Gate:** `inspectCommandCodeResiduals()` checks host `~/.commandcode/mcp.json` server names (redacting all secret values), `AGENTS.md`, and `config.json` presence. While `idu-pi` remains present and `cmdc` lacks MCP suppression flags, CommandCode fails closed at Stage 5 (`COMMANDCODE_RESIDUAL_MCP_EXPOSURE`) whenever worker MCP isolation is active.
-4. **4-Axis Experience Eligibility (`quality`, `consumption`, `availability`, `causal`):** Compromised `F2-v1` stays `consumptionEligible: true, causalEligible: false`; `HTTP 429` stays `availabilityEligible: true` and `false` on `quality`/`consumption`/`causal`; synthetic fixtures stay `false` on all 4 axes.
-5. **Chronological Tie-Safety:** Replay at step `t` uses strictly earlier priors (`Date.parse(p.recordedAt) < curMs`) and excludes delayed corrections whose `recordedAt >= curMs` or whose target experiences are not strictly in `priorIds`.
+1. **Freeze & Checksum Pre-Execution (Stage 3.5):**
+   - Builds, deep-freezes (`Object.freeze`), SHA-256 checksums (`recordHashSha256`), and appends `ShadowLearningRecommendationRecord` (`frozenBeforeExecution: true`) to `experimental/shadow-recommendations.jsonl`.
+   - Captures: `requestAndClassificationSnapshot` (redacted prompt, taskClass, requested/effective `DataClass`, initial classification), `evidenceSummary` (eligible causal/consumption/availability counts available strictly before this run), `providerAndQuotaSnapshot` (auth/availability state + 5h/weekly quota percentages & reset timers), `actualDecision`, `predictorRecommendation`, `uncertaintyAndRisks`, and `predictorPolicyIdentity` (`policyVersion: "p04.2.1"`, `eligibilityPrecedence: "strict_gates_before_economics"`, `requireZdrForPrivate`).
+   - Maintains **`shadowOnlyZeroExecutionAuthority: true`** and **`autoApplyForbidden: true`**.
+2. **Independent Post-Execution Deviation (`experimental/shadow-deviations.jsonl`):**
+   - `finalizeAndPersistTurn` NEVER recalculates or mutates `ShadowLearningRecommendationRecord`.
+   - Emits an append-only `ShadowDeviationRecord` linking `linkedShadowId` + `linkedShadowHashSha256` + `linkedExperienceId`, recording `observedOutcome`, numeric errors on non-null observed fields (`newTokensActualMinusPredictedMedian`, `latencyMsActualMinusPredictedMedian`), and preserving counterfactual differences strictly tagged `"unobserved_counterfactual"`.
 
 ---
 
-## 2. Non-Secret Multi-Provider Probe Procedure (`probeMultiProviderReadiness`)
+## 2. Offline Investigation: CommandCode (`cmdc 1.96.1`) CLI vs Gateway Access
 
-Before ANY live pilot run, execute ONLY non-secret read-only checks (implemented structurally in `probeMultiProviderReadiness`, guaranteed `secretsRedacted: true`):
+Verified offline (`US$0.00`, zero inferences, zero modified global configs) from installed `command-code/dist/cli.mjs`, `cmdc mcp list` under isolated `HOME`/`USERPROFILE`, `src/fleets.ts`, `src/worker-capsule.ts`, `src/quota.ts`, and sanitized host configs:
 
-1. **CLI Version Check:** Confirm exact installed binaries (`opencode --version` = `2.5.1`, `cmdc --version` = `1.96.1`, `codex --version` = `0.177.3`). Abort on mismatch or missing binary.
-2. **Credential Presence Check (Boolean Only):** Verify auth file/session status (`authConfigured: true | false`) WITHOUT reading, printing, hashing, or storing bearer tokens, API keys, or cookies. Confirm `opencode/openai` expired OAuth and `commandcode-anth` gateway incompatibility remain excluded.
-3. **Host Residual Check (`inspectCommandCodeResiduals`):** Inspect server key names in `~/.commandcode/mcp.json` (`engram`, `idu-pi`, `blender`) before allowing `commandcode` on any isolated arm.
-4. **Quota & Reserve Check:** Capture pre-turn `5h` and `week` quota percentages on `codex` and `cmdc` (`>= 20%` / `>= 25%` reserve floor; `unknown` handled explicitly, never coerced to `0`).
-5. **Single Non-Inference Availability Probe:** Perform 1 lightweight models/status endpoint query per active arm (`httpStatus`: `200` vs `429`).
-
----
-
-## 3. Degraded HTTP `429` Provider-Unavailable Scenario (No Bypass)
-
-- When `opencode` Zen (`opencode/deepseek-v4.1-flash-free`) returns `HTTP 429`:
-  1. The experience is classified under `providerRateLimited429: true` -> `availabilityEligible: true`, **`qualityEligible: false`**, **`causalEligible: false`**, preserving historical quality estimates intact.
-  2. **No automatic retries, credential rotation, header spoofing, or fallback to unapproved paid routes.**
-  3. **Shadow mode (`PodaController`):** Logs a counterfactual `ShadowLearningRecommendationRecord` flagging `rateLimit429Count >= 1` and recommending the highest economic utility alternative that passes ALL 5 stages (`openrouter/deepseek/deepseek-v4.1-flash-1017` within hard USD cap OR `codex/gpt-6.3-astra` within quota reserve, skipping `commandcode` if `mcp.json` residuals block isolation), keeping `shadowOnlyZeroExecutionAuthority: true`.
+| Access Mode (`buildCommandCodeAccessModeComparison()`) | Transport / Harness | Model Catalog & Endpoint | Capsule Isolation & MCP Control | Quota & Identity Caveats |
+| :--- | :--- | :--- | :--- | :--- |
+| **`cmdc-host-cli`** | `cmdc 1.96.1` (`--no-skills --no-plugins --safe-mode`) | `134` models via `api.commandcode.ai` (host `config.json` default `tencent/hy4`, per-model `reasoningEffort` up to `max`/`xhigh`) | **`partial`**: host `~/.commandcode/mcp.json` still loads `engram`, **`idu-pi`**, `blender` + `AGENTS.md` | Identity `commandcode:command-code:<model>`; credits metered via `GET https://api.commandcode.ai/alpha/billing/credits` (`5h` + `week`) |
+| **`cmdc-isolated-home-cli`** | `cmdc 1.96.1` with dedicated `HOME`/`USERPROFILE` + `COMMAND_CODE_API_KEY` or isolated `auth.json` | `134` models (`api.commandcode.ai`); supports `CMD_ZDR=1` (`X-Command-ZDR` header + `resolveZdrPausedFeatures`) & `CMD_LOCAL_ONLY=1` | **`stock_with_residuals`** when workspace is verified free of `<projectPath>/.mcp.json` (proven offline: `cmdc mcp list` under empty temp `HOME`/`USERPROFILE` returns **`No MCP servers configured`**); falls back to `partial` if project `.mcp.json` exists because `cmdc` lacks `--no-mcp` | Keep identity `commandcode:isolated_home:<model>` distinct from OpenCode gateway |
+| **`opencode-commandcode-gateway`** | `opencode v2.5.1` using `provider.commandcode` (`@ai-sdk/openai-compatible`) | `63` OpenAI-compatible models at `https://api.commandcode.ai/provider/v1` (e.g. `deepseek/deepseek-v4.1-flash`, `xiaomi/*`, `Qwen/*`) | **`certified`** via `worker-capsule.ts` XDG capsule (`OPENCODE_CONFIG`), isolating S0 and selective S1 MCPs cleanly without reading `~/.commandcode/mcp.json` | Identity `opencode:commandcode:<model>`; **CRITICAL**: OpenCode headless quota status stays `unknown`, while shared CommandCode credits are tracked on `~/.commandcode/auth.json` (`src/quota.ts`) |
+| **`opencode-commandcode-anth-gateway`** | `opencode v2.5.1` (`provider.commandcode-anth`, `@ai-sdk/anthropic`) | `8` Claude models at `https://api.commandcode.ai/provider/v1` | **`incompatible`** — rejected deterministically by `src/fleets.ts:992` (`@ai-sdk/anthropic` incompatible with CommandCode gateway) | Unusable until gateway/SDK incompatibility resolved upstream |
+| **`pi-commandcode-gateway`** | `pi` (`~/.pi/agent/models.json`, `api: openai-completions`) | `63` models (`https://api.commandcode.ai/provider/v1`) | `stock_with_residuals` (`PI_CODING_AGENT_DIR` / `--no-extensions`) | Identity `pi:commandcode:<model>`; shared CommandCode account credits |
 
 ---
 
-## 4. Recommended Future Multi-Provider Pilot Budget (Pending Explicit Operator Authorization)
+## 3. Strict Privacy & Eligibility Precedence Confirmed
 
-> **Not authorized yet — zero live executions performed in P04.2.**
+Matches original `DEFAULT_ADVISOR_POLICY.requireZdrForPrivate = true` across `routing-advisor.ts` and `supervised-learning.ts`:
 
-To test shadow counterfactuals empirically without premature Phase `3B.1` expansion:
+- **Private Code (`D1` & `D2`):** Both require contractual **`noTrainingVerified: true`** AND **`zdrVerified: true`** (`requireZdrForPrivate` defaults `true`).
+- **Tariff/Plan/Internal Catalog != Privacy:** Neither positive API pricing, nor paid subscription plans (`codex`, `commandcode`, `opencode-go`), nor internal `data-tiers.ts` catalog comments satisfy ZDR/no-training (`allowInternalCatalogPrivacyInference: false` by default). Explicit `verifiedPrivacyOverrides` SLA attestation is mandatory for `D1`/`D2`.
+- **Local-Only Egress:** `liveEndpointQueried: true` alone is rejected (`LIVE_ENDPOINT_QUERIED_NOT_LOCAL_PROOF`); explicit `localOnlyEgressVerified` is required.
+- **Eligibility Preempts Economics:** Stage 1–5 gates ALWAYS run strictly before `evaluateEconomicCandidateScore`; any gated candidate retains `expectedScore: null` and cannot re-enter `orderedCompatible` regardless of low cost or high prior pass rate.
 
-- **Tasks:** 2 frozen synthetic `D0` tasks (`F1` single-file bugfix + `F2` multi-module structural edit) with existing deterministic verifiers.
-- **Candidate Arms (single-axis controlled pairs):**
-  1. **Arm A (`opencode` Zen baseline):** `opencode/deepseek-v4.1-flash-free` (`2` processes, `US$0.00`).
-  2. **Arm B (`openrouter` cheap API):** `openrouter/deepseek/deepseek-v4.1-flash-1017` (`2` processes, hard reactive USD cap **`US$0.05`** total across the 2 runs — expected `$0.002`–`$0.01` at ~25k new tokens/run).
-  3. **Arm C (`codex` higher-capacity `isolated_codex_home`):** `gpt-6.3-astra` `medium` (`2` processes, `US$0.00` additional spend, hard quota cap **`5 pp` 5h / `2 pp` weekly**).
-  4. **Arm D (`opencode-go` bounded retention):** `opencode-go/muse-ember-1.1-free` OR `opencode-go/deepseek-v4.1-flash` (`2` processes, plan quota only / `US$0.00` additional metered spend).
-  - *Excluded unless isolated first:* `commandcode` (`cmdc 1.96.1`) stays **excluded** from `S0`/`S1` worker execution until either `cmdc` gains `--no-mcp` suppression or a verified clean home capsule eliminates `idu-pi` / `engram` leakage.
-- **Total Proposed Maximum:** **`<= 8` agent processes**, **`<= US$0.05` total metered OpenRouter cap**, **`<= 5 pp` 5h / `<= 2 pp` weekly Codex quota**, `0` automatic fallbacks, `D0` synthetic data only.
-- **Success / Analysis Criteria:** Compare verified pass rate, total end-to-end latency, HTTP 429 availability disruptions, metered spend, quota delta, and shadow predictor discrepancy accuracy via `evaluatePredictorVsFixedRules()` — explicitly keeping `calibrationStatus: "uncalibrated_low_sample_exploratory"` while `N < 15`.
+---
+
+## 4. Definitive Live Multi-Provider Pilot Design & Budget (Awaiting Authorization)
+
+### Controlled Matrix (`D0` Synthetic Tasks Only, Pre-Execution Shadow Logged On Every Turn)
+
+| Arm ID | Harness / Provider | Exact Model Identity | Billing Class & Ceiling | Isolation Mode | Baseline Quota / SLA Note |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Arm A (Free Ref)** | `opencode v2.5.1` / `opencode` | `opencode/deepseek-v4.1-flash-free` | Free (`US$0.00`), max `2` processes | `certified` XDG S0 | Subject to upstream HTTP `429` |
+| **Arm B (Cheap API)** | `opencode v2.5.1` / `openrouter` | `openrouter/deepseek/deepseek-v4.1-flash-1017` | Metered `$0.02`/`$0.20` per 1M, **hard cap `US$0.05` total**, max `2` processes | `certified` XDG S0 | Tariff known; `D0` only |
+| **Arm C (Codex Plus)** | `codex 0.177.3` / `openai-codex` | `gpt-6.3-astra` (`medium`) | Subscription (`US$0.00` extra), **max `5 pp` 5h / `2 pp` weekly**, reserve `20%`/`25%`, max `2` processes | `isolated_codex_home` (`workspace-write` + `never`) | Host baseline `5h=100%`, `week=93%` (refresh pre-run) |
+| **Arm D (OpenCode Go)** | `opencode v2.5.1` / `opencode-go` | `opencode-go/deepseek-v4.1-flash` (or `muse-ember-1.1-free`) | Subscription (`US$0.00` extra metered), max `2` processes | `certified` XDG S0 | `30d` retention on `muse-ember-1.1-free`; `D0` synthetic only |
+| **Arm E (CommandCode — Opt-In Gateway or Clean Home)** | `opencode v2.5.1` (`commandcode` `@ai-sdk/openai-compatible`) **OR** `cmdc 1.96.1` (`isolated_commandcode_home`) | `deepseek/deepseek-v4.1-flash` (`commandcode/deepseek/deepseek-v4.1-flash` via gateway) | Subscription (`US$0.00` extra), **max `5 pp` 5h / `2 pp` weekly**, max `2` processes | Gateway `certified` XDG **or** `HOME`/`USERPROFILE` isolated with verified `0` `.mcp.json` | Host baseline `5h=100%`, `week=96.92%`; compare gateway vs CLI as distinct identities |
+
+### Proposed Maximum Budget (`10` Agent Processes Total Across 2 Frozen Synthetic `D0` Tasks)
+- **Tasks:** `F1` (localized single-file edit) and `F2` (multi-module edit), deterministic verifiers unchanged.
+- **Process / Spend / Quota Caps:** Maximum **`<= 10` agent processes** (`2` per arm across Arms A–E, or `<= 8` excluding Arm E if operator omits CommandCode initially), **`<= US$0.05` total OpenRouter metered cap**, **`<= 5 pp` 5h / `<= 2 pp` weekly** Codex quota, **`<= 5 pp` 5h / `<= 2 pp` weekly** CommandCode credits, `0` automatic fallbacks, `0` automatic retries on HTTP `429`.
+
+### Metrics & Epistemic Rules
+- **Collected per turn:** verified pass/fail, new/gross/cached tokens, end-to-end latency (`ms`), 5h/weekly quota deltas, HTTP `429` availability events, metered spend vs API equivalent, frozen uncertainty warning, and `ShadowDeviationRecord` errors (`newTokensActualMinusPredictedMedian`, `latencyMsActualMinusPredictedMedian`).
+- **Observed vs. Counterfactual separation:** Executed outcomes remain `"observed"`; unexecuted shadow alternatives stay `"unobserved_counterfactual"`. Exploratory statistics (`N < 15`) stay labeled `uncalibrated_low_sample_exploratory`.

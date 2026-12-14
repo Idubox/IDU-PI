@@ -483,11 +483,15 @@ test("P04.1 #3: 5-stage multi-provider selector handles free, subscriptions (Com
 		verifiedPrivacyOverrides: {
 			"commandcode:command-code:deepseek/deepseek-v4.1-flash": {
 				noTrainingVerified: true,
-				zdrVerified: false,
+				zdrVerified: true,
+			},
+			"opencode/deepseek-v4.1-flash-free": {
+				noTrainingVerified: true,
+				zdrVerified: true,
 			},
 			"openrouter/deepseek/deepseek-v4.1-flash-1017": {
 				noTrainingVerified: true,
-				zdrVerified: false,
+				zdrVerified: true,
 			},
 			"codex:openai-codex:gpt-6.3-astra": {
 				noTrainingVerified: true,

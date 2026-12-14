@@ -57,6 +57,7 @@ import type { QuotaSnapshot } from "../types.js";
 import type {
 	CommandCodeResidualInspection,
 	PrivacyAttestationOverride,
+	ShadowDeviationRecord,
 	ShadowLearningRecommendationRecord,
 	SupervisedExperienceCorpus,
 } from "./supervised-learning.js";
@@ -276,8 +277,10 @@ export interface PodaConversationTurn {
 	deliveredBackpack?: DeliveredBackpackReport | null;
 	/** Optional post-execution verified backpack usage report (P03.1). */
 	verifiedBackpackUsage?: VerifiedBackpackUsageReport | null;
-	/** P04.2 read-only supervised learning shadow recommendation (ZERO execution authority). */
+	/** P04.2/P04.2.1 read-only pre-execution frozen shadow recommendation (ZERO execution authority). */
 	shadowRecommendation?: ShadowLearningRecommendationRecord | null;
+	/** P04.2.1 append-only independent post-execution deviation linked to frozen shadow prediction. */
+	shadowDeviation?: ShadowDeviationRecord | null;
 	dataClass: DataClass;
 	/** Redacted/policy-scrubbed prompt summary (D3 content NEVER stored verbatim). */
 	redactedPrompt: string;
@@ -625,6 +628,7 @@ export interface PodaControllerConfig {
 		readonly verifiedPrivacyOverrides?: Record<string, PrivacyAttestationOverride>;
 		readonly verifiedCommandCodeResidualsClean?: boolean;
 		readonly commandCodeResiduals?: CommandCodeResidualInspection;
+		readonly requireZdrForPrivate?: boolean;
 		readonly minSamplesForEstimates?: number;
 	} | null;
 	nowFn?: () => string;

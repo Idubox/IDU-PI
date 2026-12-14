@@ -36,7 +36,10 @@ import type {
 	PodaOperationalState,
 	PodaSessionIdentity,
 } from "./types.js";
-import type { ShadowLearningRecommendationRecord } from "./supervised-learning.js";
+import type {
+	ShadowDeviationRecord,
+	ShadowLearningRecommendationRecord,
+} from "./supervised-learning.js";
 
 const SECRET_PATTERNS: readonly RegExp[] = [
 	/\bsk-[A-Za-z0-9_-]{10,}\b/g,
@@ -169,6 +172,25 @@ export function readShadowRecommendationRecords(
 ): CheckedJsonlReadResult<ShadowLearningRecommendationRecord> {
 	return readCheckedJsonlWithRecovery<ShadowLearningRecommendationRecord>(
 		getShadowRecommendationStorePath(stateRootDir),
+	);
+}
+
+export function getShadowDeviationStorePath(stateRootDir: string): string {
+	return join(stateRootDir, "experimental", "shadow-deviations.jsonl");
+}
+
+export function appendShadowDeviationRecord(
+	stateRootDir: string,
+	record: ShadowDeviationRecord,
+): void {
+	appendCheckedJsonl(getShadowDeviationStorePath(stateRootDir), record);
+}
+
+export function readShadowDeviationRecords(
+	stateRootDir: string,
+): CheckedJsonlReadResult<ShadowDeviationRecord> {
+	return readCheckedJsonlWithRecovery<ShadowDeviationRecord>(
+		getShadowDeviationStorePath(stateRootDir),
 	);
 }
 

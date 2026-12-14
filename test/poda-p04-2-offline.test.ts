@@ -8,6 +8,7 @@ import type { DiscoveredModelCandidate, ProviderAuthSummary } from "../src/optim
 import { PodaController } from "../src/poda/controller.js";
 import { createPredictionRecord, buildP033F2v2PartialPilotAvailabilityRecord, createTelemetryCorrectionRecord } from "../src/poda/prediction-circuit.js";
 import {
+	buildCommandCodeAccessModeComparison,
 	buildP042MultiProviderMatrix,
 	buildSupervisedExperienceCorpus,
 	evaluateEconomicCandidateScore,
@@ -16,6 +17,8 @@ import {
 	probeMultiProviderReadiness,
 	runChronologicalOfflineReplay,
 	selectMultiProviderCandidates,
+	verifyShadowDeviationIntegrity,
+	verifyShadowRecommendationIntegrity,
 } from "../src/poda/supervised-learning.js";
 import type { PodaExecutorAdapter, PodaVerifierAdapter } from "../src/poda/types.js";
 import { DEFAULT_ADVISOR_POLICY, createExperienceRecord, type ExperienceRecord, type RouteCandidate } from "../src/routing-advisor.js";
@@ -215,7 +218,7 @@ test("P04.2 #2: Separates positive tariff from ZDR/no-training and rejects liveE
 	assert.equal(orD1?.privacyGuarantees.zdrVerified, false);
 	assert.equal(orD1?.stagePass.verified, true);
 	assert.equal(orD1?.stagePass.authorized, false);
-	assert.ok(orD1?.blockingReasons.some((r) => r.includes("PRIVACY_NOTRAINING_UNVERIFIED")));
+	assert.ok(orD1?.blockingReasons.some((r) => r.includes("PRIVACY_ZDR_AND_NOTRAINING_REQUIRED")));
 
 	const ollamaLiveOnly = resD1NoOverride.allEvaluated.find((c) => c.provider === "ollama");
 	assert.equal(ollamaLiveOnly?.stagePass.available, false);
@@ -663,4 +666,342 @@ test("P04.2 #5: Economic utility, multi-provider matrix, non-secret HTTP 429 pro
 	assert.equal(evalMetrics.observedNewTokenMae, 0);
 	assert.equal(evalMetrics.fixedBaselines.always_direct_or_r0.observedSteps, 0);
 	assert.equal(evalMetrics.fixedBaselines.always_direct_or_r0.unobservedCounterfactualSteps, 5);
+});
+
+test("P04.2.1 #6: Anticipatory shadow prediction freezes & persists BEFORE execution; post-execution writes independent ShadowDeviationRecord without retrospective alteration", async () => {
+	const stateRoot = mkdtempSync(join(tmpdir(), "poda-p0421-freeze-"));
+	try {
+		const workspace = join(stateRoot, "repo");
+		mkdirSync(workspace, { recursive: true });
+		let preExecSnapshotDuringRun: ReturnType<PodaController["readShadowRecommendations"]>["records"] = [];
+
+		// Controller-owned executor mutates outcome (HTTP 429 fail + high tokens) AFTER shadow already froze!
+		let returnRateLimitNext = false;
+		const makeExec = (): PodaExecutorAdapter => ({
+			adapterId: "exec-freeze-test",
+			harness: "opencode",
+			cliVersion: "2.5.1",
+			canApproveSecurity: false,
+			dryRunSafe: true,
+			execute: async () => {
+				// Proof: ShadowLearningRecommendationRecord MUST ALREADY be on disk BEFORE execution starts!
+				preExecSnapshotDuringRun = ctrl.readShadowRecommendations().records;
+				assert.ok(preExecSnapshotDuringRun.length >= 1);
+				if (returnRateLimitNext) {
+					return {
+						ok: false,
+						summary: "Simulated HTTP 429 rate-limit failure during run.",
+						provenance: "simulated_adapter",
+						nativeSessionId: null,
+						observedCacheWarmth: "observed_cold",
+						observedPrefixTokens: null,
+						observedCacheReadTokens: null,
+						observedCacheWriteTokens: null,
+						meteredCostUsd: 0,
+						apiEquivalentUsd: 0,
+						latencyMs: 9_500,
+						changedFiles: [],
+						commitRef: null,
+						observedNewTokens: 45_000,
+						observedGrossTokens: 90_000,
+						errorMessage: "HTTP 429 FreeUsageLimit",
+					};
+				}
+				return {
+					ok: true,
+					summary: "Simulated clean completion.",
+					provenance: "simulated_adapter",
+					nativeSessionId: null,
+					observedCacheWarmth: "observed_cold",
+					observedPrefixTokens: null,
+					observedCacheReadTokens: null,
+					observedCacheWriteTokens: null,
+					meteredCostUsd: 0,
+					apiEquivalentUsd: 0.002,
+					latencyMs: 1_500,
+					changedFiles: [],
+					commitRef: null,
+					observedNewTokens: 3_000,
+					observedGrossTokens: 12_000,
+				};
+			},
+		});
+
+		const baseAuthority = createDefaultControlPlaneAuthority({
+			projectId: "p0421-freeze",
+			floorDataClass: "D0",
+			maxAllowedIntent: "write",
+			policy: {
+				...DEFAULT_ADVISOR_POLICY,
+				policyVersion: "p04.2.1-freeze",
+				mandatoryControls: ["independent_verifier"],
+			},
+		});
+
+		const priorRuns = [1, 2, 3].map((n) =>
+			makeExp({
+				experienceId: `exp-prior-${n}`,
+				recordedAt: `2026-12-13T20:0${n}:00.000Z`,
+			}),
+		);
+		const corpusBefore = buildSupervisedExperienceCorpus({
+			includeHistoricalT01ToT02b: false,
+			experiences: priorRuns,
+		});
+
+		const ctrl = new PodaController({
+			conversationId: "conv-freeze-p0421",
+			projectId: "p0421-freeze",
+			workspacePath: workspace,
+			stateRootDir: join(stateRoot, "poda-state"),
+			dryRun: true,
+			authority: { ...baseAuthority, autoEscalateDataFloorFromQuery: false },
+			catalog: undefined,
+			executors: { opencode: makeExec() },
+			verifier: {
+				verifierId: "det-verifier",
+				usesModelInference: false,
+				verify: async () => ({
+					executed: true,
+					verifierId: "det-verifier",
+					verifiedPass: !returnRateLimitNext,
+					defectsCount: returnRateLimitNext ? 1 : 0,
+					evidenceRefs: ["v"],
+					notes: [],
+				}),
+			},
+			shadowLearning: {
+				enabled: true,
+				corpus: corpusBefore,
+				availableClis: new Set(["opencode"]),
+				providers: [
+					{
+						provider: "opencode",
+						harnessHints: ["opencode"],
+						authType: "api",
+						source: "cli-list",
+						authStatus: "active",
+						liveModelCount: 1,
+					},
+				],
+				quotas: [
+					{
+						source: "codex",
+						harness: "codex",
+						billingModel: "plan",
+						plan: "plus",
+						capturedAt: "2026-12-13T22:48:49.000Z",
+						stale: false,
+						unknownReason: null,
+						meters: {
+							plan: {
+								id: "plan",
+								label: "plus",
+								windows: {
+									"5h": { remainingPercent: 100, resetsAt: null, resetsInSeconds: 18000, windowSeconds: 18000 },
+									week: { remainingPercent: 93, resetsAt: null, resetsInSeconds: 488000, windowSeconds: 604800 },
+								},
+							},
+						},
+					},
+				],
+			},
+			nowFn: () => "2026-12-13T23:59:00.000Z",
+		});
+
+		const cand: RouteCandidate = {
+			candidateId: "cand-oc-zen",
+			label: "Zen Free",
+			routeClass: "R1_SINGLE_EXECUTOR",
+			mechanism: "new_stock_session",
+			harness: "opencode",
+			model: "opencode/deepseek-v4.1-flash-free",
+			billingKind: "free",
+			permissions: "workspace",
+			capsuleIsolation: "certified",
+			privacy: {
+				egress: "remote_endpoint",
+				training: "deny",
+				retention: "zero",
+				policyVerified: true,
+				effectiveProvider: "opencode",
+				effectiveAccount: "opencode-free",
+				effectiveEndpoint: "https://opencode.ai/zen/v1",
+				noFallbackToUnapproved: true,
+			},
+			tools: [],
+			activeControls: ["independent_verifier"],
+			economics: {
+				meteredCostUsd: 0,
+				apiEquivalentUsd: 0,
+				quotaDeltaByAccount: {},
+				latencyMs: 30_000,
+				overhead: {
+					startupMs: 0,
+					startupUsdEq: 0,
+					sessionSwitchUsdEq: 0,
+					cacheLossUsdEq: 0,
+					toolSurfaceUsdEq: 0,
+					classificationUsdEq: 0,
+					auditAndReviewUsdEq: 0,
+					expectedReworkUsdEq: 0,
+					coordinationIncludedInParentTelemetry: true,
+				},
+			},
+			quality: { sampleSize: 15, verifiedPasses: 15, verifiedFailures: 0, meanDefects: 0, reworkRate: 0 },
+		};
+
+		// Turn 1: Clean outcome (newTokens = 3000)
+		const turn1 = await ctrl.handleTurn({
+			prompt: "Edit module cleanly",
+			taskClass: "multi_module",
+			requestedDataClass: "D0",
+			requiresWrite: true,
+			divisible: false,
+			canResolveWithDirectTool: false,
+			candidates: [cand],
+		});
+		assert.equal(turn1.shadowRecommendation?.frozenBeforeExecution, true);
+		assert.equal(Object.isFrozen(turn1.shadowRecommendation), true);
+		assert.equal(turn1.shadowRecommendation?.predictorPolicyIdentity.policyVersion, "p04.2.1");
+		assert.equal(turn1.shadowRecommendation?.requestAndClassificationSnapshot.taskClass, "multi_module");
+		assert.equal(turn1.shadowRecommendation?.providerAndQuotaSnapshot.providers.length, 1);
+		assert.equal(turn1.shadowRecommendation?.providerAndQuotaSnapshot.quotas[0].windowWeeklyRemainingPct, 93);
+		assert.equal(verifyShadowRecommendationIntegrity(turn1.shadowRecommendation!), true);
+
+		// During Turn 1 execution, the pre-execution record ALREADY matched the persisted hash!
+		assert.equal(preExecSnapshotDuringRun[0].shadowId, turn1.shadowRecommendation?.shadowId);
+		assert.equal(preExecSnapshotDuringRun[0].recordHashSha256, turn1.shadowRecommendation?.recordHashSha256);
+
+		// Turn 2: Outcome flips completely to failure (HTTP 429, 45k newTokens) ->
+		// proves frozen prediction stayed identical & deviation recorded separately!
+		returnRateLimitNext = true;
+		const turn2 = await ctrl.handleTurn({
+			prompt: "Edit module cleanly",
+			taskClass: "multi_module",
+			requestedDataClass: "D0",
+			requiresWrite: true,
+			divisible: false,
+			canResolveWithDirectTool: false,
+			candidates: [cand],
+		});
+		assert.equal(
+			turn2.shadowRecommendation?.predictorRecommendation.preStepPrediction.newTokens?.median,
+			turn1.shadowRecommendation?.predictorRecommendation.preStepPrediction.newTokens?.median,
+		);
+		// Turn 1 record in shadow-recommendations.jsonl remained untouched across Turn 2!
+		const recStore = ctrl.readShadowRecommendations();
+		assert.equal(recStore.records[0].recordHashSha256, turn1.shadowRecommendation?.recordHashSha256);
+
+		const devStore = ctrl.readShadowDeviations();
+		assert.equal(devStore.integrityErrors.length, 0);
+		assert.equal(devStore.records.length, 2);
+		assert.equal(verifyShadowDeviationIntegrity(devStore.records[0]), true);
+		assert.equal(verifyShadowDeviationIntegrity(devStore.records[1]), true);
+		assert.equal(devStore.records[0].linkedShadowHashSha256, turn1.shadowRecommendation?.recordHashSha256);
+		assert.equal(devStore.records[0].predictionComparison.newTokensActualMinusPredictedMedian, 3000 - 18400);
+		assert.equal(devStore.records[1].predictionComparison.newTokensActualMinusPredictedMedian, 45000 - 18400);
+		assert.equal(devStore.records[1].retrospectiveRecalculationForbidden, true);
+		assert.equal(devStore.records[1].autonomousLearningApplied, false);
+	} finally {
+		rmSync(stateRoot, { recursive: true, force: true });
+	}
+});
+
+test("P04.2.1 #7: Strict ZDR/no-training on private code D1/D2 cannot be bypassed by tariff, subscription, or economic score", () => {
+	const cheapZeroCand: DiscoveredModelCandidate = {
+		harness: "opencode",
+		provider: "opencode",
+		modelId: "deepseek-v4.1-flash-free",
+		profileModel: "opencode/deepseek-v4.1-flash-free",
+		displayName: "Free Internal Catalog Model ($0)",
+		billingModel: "api",
+		source: "cli-list",
+		contextWindow: 200_000,
+		inlinePricing: { inputPer1M: 0, outputPer1M: 0 },
+	};
+	const cheapPaidCand: DiscoveredModelCandidate = {
+		harness: "opencode",
+		provider: "openrouter",
+		modelId: "deepseek/deepseek-v4.1-flash-1017",
+		profileModel: "openrouter/deepseek/deepseek-v4.1-flash-1017",
+		displayName: "Ultra-cheap $0.02 API",
+		billingModel: "api",
+		source: "cli-list",
+		contextWindow: 200_000,
+		inlinePricing: { inputPer1M: 0.02, outputPer1M: 0.2 },
+	};
+	const subCodexCand: DiscoveredModelCandidate = {
+		harness: "codex",
+		provider: "openai-codex",
+		modelId: "gpt-6.3-astra",
+		profileModel: "gpt-6.3-astra",
+		displayName: "Codex Paid Plan",
+		billingModel: "plan",
+		source: "local-config",
+		contextWindow: 200_000,
+	};
+
+	// Without explicit ZDR+noTraining attestation, ALL THREE are rejected on BOTH D1 & D2 regardless of high prior quality/low price!
+	const perfectCorpus = buildSupervisedExperienceCorpus({
+		includeHistoricalT01ToT02b: false,
+		experiences: [1, 2, 3, 4].map((n) => makeExp({ experienceId: `perf-${n}`, recordedAt: `2026-12-13T1${n}:00:00.000Z` })),
+	});
+	for (const dc of ["D1", "D2"] as const) {
+		const res = selectMultiProviderCandidates({
+			dataClass: dc,
+			taskClass: "multi_module",
+			candidates: [cheapZeroCand, cheapPaidCand, subCodexCand],
+			availableClis: new Set(["opencode", "codex"]),
+			corpus: perfectCorpus,
+		});
+		assert.equal(res.orderedCompatible.length, 0);
+		for (const c of res.allEvaluated) {
+			assert.equal(c.stagePass.authorized, false);
+			assert.equal(c.expectedScore, null); // Eligibility MUST preempt economics!
+		}
+	}
+
+	// Partial bounded-retention (`zdrVerified: false`) ALSO fails strict D1 default (`requireZdrForPrivate: true`)!
+	const resPartialZdrOnD1 = selectMultiProviderCandidates({
+		dataClass: "D1",
+		taskClass: "multi_module",
+		candidates: [cheapPaidCand],
+		availableClis: new Set(["opencode"]),
+		verifiedPrivacyOverrides: {
+			"openrouter/deepseek/deepseek-v4.1-flash-1017": { noTrainingVerified: true, zdrVerified: false },
+		},
+	});
+	assert.equal(resPartialZdrOnD1.orderedCompatible.length, 0);
+	assert.ok(resPartialZdrOnD1.allEvaluated[0].blockingReasons.some((r) => r.includes("PRIVACY_ZDR_AND_NOTRAINING_REQUIRED")));
+});
+
+test("P04.2.1 #8: CommandCode isolated HOME/USERPROFILE vs project .mcp.json and OpenCode/Pi gateway comparison", () => {
+	const root = mkdtempSync(join(tmpdir(), "poda-cmdc-iso-home-"));
+	try {
+		const cleanHome = join(root, "clean-home");
+		const cleanProj = join(root, "clean-proj");
+		const dirtyProj = join(root, "dirty-proj");
+		mkdirSync(join(cleanHome, ".commandcode"), { recursive: true });
+		mkdirSync(cleanProj, { recursive: true });
+		mkdirSync(dirtyProj, { recursive: true });
+		writeFileSync(join(dirtyProj, ".mcp.json"), JSON.stringify({ mcpServers: { "idu-pi": { command: "node" } } }));
+
+		const cleanRes = inspectCommandCodeResiduals({ homeDir: cleanHome, projectPath: cleanProj });
+		assert.equal(cleanRes.supportsDedicatedHomeIsolation, true);
+		assert.equal(cleanRes.activeUserMcps.length, 0);
+		assert.equal(cleanRes.projectMcpJsonPresent, false);
+		assert.equal(cleanRes.effectiveIsolation, "stock_with_residuals");
+
+		const dirtyProjRes = inspectCommandCodeResiduals({ homeDir: cleanHome, projectPath: dirtyProj });
+		assert.equal(dirtyProjRes.projectMcpJsonPresent, true);
+		assert.equal(dirtyProjRes.effectiveIsolation, "partial");
+
+		const accessModes = buildCommandCodeAccessModeComparison();
+		assert.equal(accessModes.length, 5);
+		assert.equal(accessModes.find((a) => a.accessModeId === "opencode-commandcode-gateway")?.capsuleIsolation, "certified");
+		assert.equal(accessModes.find((a) => a.accessModeId === "opencode-commandcode-anth-gateway")?.capsuleIsolation, "incompatible");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
 });

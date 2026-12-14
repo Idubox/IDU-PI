@@ -51,12 +51,15 @@ import {
 } from "../routing-advisor.js";
 import {
 	appendConversationTurn,
+	appendShadowDeviationRecord,
 	appendShadowRecommendationRecord,
 	buildSessionIdentity,
 	getExperimentalStorePath,
+	getShadowDeviationStorePath,
 	getShadowRecommendationStorePath,
 	loadConversationHistory,
 	loadOperationalState,
+	readShadowDeviationRecords,
 	readShadowRecommendationRecords,
 	saveOperationalState,
 	scrubTextForPersistence,
@@ -64,6 +67,8 @@ import {
 import {
 	buildShadowLearningRecommendation,
 	buildSupervisedExperienceCorpus,
+	createShadowDeviationRecord,
+	type ShadowDeviationRecord,
 	type ShadowLearningRecommendationRecord,
 } from "./supervised-learning.js";
 import {
@@ -227,6 +232,14 @@ export class PodaController {
 
 	public readShadowRecommendations() {
 		return readShadowRecommendationRecords(this.config.stateRootDir);
+	}
+
+	public getShadowDeviationsStorePath(): string {
+		return getShadowDeviationStorePath(this.config.stateRootDir);
+	}
+
+	public readShadowDeviations() {
+		return readShadowDeviationRecords(this.config.stateRootDir);
 	}
 
 	/**
@@ -755,6 +768,85 @@ export class PodaController {
 		}
 
 		// -----------------------------------------------------------------------
+		// STAGE 3.5 (P04.2.1): Anticipatory Frozen Shadow Prediction BEFORE ANY Execution
+		// Calculated, deep-frozen, SHA-256 checksummed & persisted BEFORE running R0/R1/R2/R3
+		// tools or executors so post-execution outcomes CANNOT alter prior predictions.
+		// -----------------------------------------------------------------------
+		let preExecutionShadow: ShadowLearningRecommendationRecord | null = null;
+		if (this.config.shadowLearning?.enabled) {
+			const slCfg = this.config.shadowLearning;
+			const targetExecHarness = selectedCandidate?.harness ?? "";
+			const registeredExec = targetExecHarness ? this.config.executors[targetExecHarness] : undefined;
+			const abortedByGuard =
+				recommendation.recommendedRoute === "R3_ABSTAIN" ||
+				!selectedCandidate ||
+				Boolean(plannedBackpack?.abstainRequired) ||
+				((recommendation.recommendedRoute === "R1_SINGLE_EXECUTOR" ||
+					recommendation.recommendedRoute === "R2_COMPOSITE_DELEGATE") &&
+					(!registeredExec || (this.config.dryRun && !registeredExec.dryRunSafe)));
+			const preExecRouteDecision: RouteClass = abortedByGuard
+				? "R3_ABSTAIN"
+				: recommendation.recommendedRoute;
+			const preExecMechanism = abortedByGuard
+				? "abstain"
+				: recommendation.recommendedMechanism;
+
+			const realExpStorePath = join(
+				this.config.stateRootDir,
+				"experimental",
+				"p01-canary-real.jsonl",
+			);
+			const shadowCorpus =
+				slCfg.corpus ??
+				buildSupervisedExperienceCorpus({
+					includeHistoricalT01ToT02b: slCfg.includeHistoricalT01ToT02b ?? true,
+					experiences: readExperienceRecords(realExpStorePath),
+				});
+			preExecutionShadow = buildShadowLearningRecommendation({
+				conversationId: this.config.conversationId,
+				turnNumber,
+				taskId,
+				recordedAt: this.nowFn(),
+				taskClass: input.taskClass,
+				dataClass: effectiveDataClass,
+				requestedDataClass: input.requestedDataClass ?? null,
+				requiresWrite: input.requiresWrite,
+				divisible: input.divisible,
+				canResolveWithDirectTool: input.canResolveWithDirectTool,
+				redactedPrompt: scrubTextForPersistence(input.prompt, effectiveDataClass).scrubbed,
+				classificationSnapshot: {
+					status: classification.status,
+					tierExecuted: classification.tierExecuted,
+					adapterId: classification.adapterId,
+					usedModelInference: classification.usedModelInference,
+				},
+				requiresMcpIsolation: (plannedBackpack?.selected ?? []).some(
+					(s) => s.domain === "mcp_server" && s.deliveryModality === "expose",
+				),
+				requireZdrForPrivate:
+					slCfg.requireZdrForPrivate ?? effectivePolicy.requireZdrForPrivate,
+				actualRouteClass: preExecRouteDecision,
+				actualMechanism: preExecMechanism,
+				actualCandidateId: abortedByGuard ? null : recommendation.selectedCandidateId,
+				actualHarness: abortedByGuard ? null : (selectedCandidate?.harness ?? null),
+				actualProvider: abortedByGuard ? null : (selectedCandidate?.privacy.effectiveProvider ?? null),
+				actualModel: abortedByGuard ? null : (selectedCandidate?.model ?? null),
+				actualEffort: plannedBackpack?.proposals.effort ?? null,
+				actualBackpackFingerprint: plannedBackpack?.backpackFingerprint ?? null,
+				corpus: shadowCorpus,
+				discoveredCandidates: slCfg.discoveredCandidates,
+				availableClis: slCfg.availableClis,
+				quotas: slCfg.quotas,
+				providers: slCfg.providers,
+				verifiedLocalEgressProviders: slCfg.verifiedLocalEgressProviders,
+				verifiedPrivacyOverrides: slCfg.verifiedPrivacyOverrides,
+				verifiedCommandCodeResidualsClean: slCfg.verifiedCommandCodeResidualsClean,
+				minSamplesForEstimates: slCfg.minSamplesForEstimates,
+			});
+			appendShadowRecommendationRecord(this.config.stateRootDir, preExecutionShadow);
+		}
+
+		// -----------------------------------------------------------------------
 		// STAGE 4: Execute Selected Route (R0 / R1 / R2 / R3) + Verification
 		// -----------------------------------------------------------------------
 		let verification: VerificationStageResult = {
@@ -813,6 +905,7 @@ export class PodaController {
 				experienceMeta: null,
 				predictionRecord,
 				plannedBackpack,
+				shadowRecommendation: preExecutionShadow,
 			});
 		}
 
@@ -885,6 +978,7 @@ export class PodaController {
 				},
 				predictionRecord,
 				plannedBackpack,
+				shadowRecommendation: preExecutionShadow,
 			});
 		}
 
@@ -922,6 +1016,7 @@ export class PodaController {
 				responseSummary: `Abstained: missing executor adapter for "${targetHarness}".`,
 				executionProvenance: "abstained",
 				experienceMeta: null,
+				shadowRecommendation: preExecutionShadow,
 			});
 		}
 
@@ -957,6 +1052,7 @@ export class PodaController {
 				responseSummary: "Blocked by P00 dry-run safety guard.",
 				executionProvenance: "abstained",
 				experienceMeta: null,
+				shadowRecommendation: preExecutionShadow,
 			});
 		}
 
@@ -1426,6 +1522,7 @@ export class PodaController {
 					: execRes.verifiedUsedCapabilityIds || resolvedPreLaunchIds.length > 0
 						? "mixed"
 						: "unavailable",
+			shadowRecommendation: preExecutionShadow,
 		});
 	}
 
@@ -1448,6 +1545,7 @@ export class PodaController {
 		verifiedUsedCapabilityIds?: string[] | null;
 		unverifiableUsageIds?: string[] | null;
 		usageEvidenceSource?: VerifiedBackpackUsageReport["evidenceSource"];
+		shadowRecommendation?: ShadowLearningRecommendationRecord | null;
 		experienceMeta: {
 			candidate: RouteCandidate;
 			meteredCostUsd: number | null;
@@ -1475,52 +1573,11 @@ export class PodaController {
 		);
 		saveOperationalState(this.config.stateRootDir, this.state);
 
-		// 1.99 P04.2 Shadow-mode supervised prediction (strictly read-only, BEFORE appending current experience).
-		const realExpStorePath = join(
-			this.config.stateRootDir,
-			"experimental",
-			"p01-canary-real.jsonl",
-		);
-		let shadowRecommendation: ShadowLearningRecommendationRecord | null = null;
-		if (this.config.shadowLearning?.enabled) {
-			const slCfg = this.config.shadowLearning;
-			const shadowCorpus =
-				slCfg.corpus ??
-				buildSupervisedExperienceCorpus({
-					includeHistoricalT01ToT02b: slCfg.includeHistoricalT01ToT02b ?? true,
-					experiences: readExperienceRecords(realExpStorePath),
-				});
-			shadowRecommendation = buildShadowLearningRecommendation({
-				conversationId: this.config.conversationId,
-				turnNumber: params.turnNumber,
-				taskId: params.taskId,
-				recordedAt: params.timestamp,
-				taskClass: params.input.taskClass,
-				dataClass: params.effectiveDataClass,
-				requiresMcpIsolation: (params.plannedBackpack?.selected ?? []).some(
-					(s) => s.domain === "mcp_server" && s.deliveryModality === "expose",
-				),
-				actualRouteClass: params.route.recommendedRoute,
-				actualMechanism: params.route.recommendedMechanism,
-				actualCandidateId: params.route.selectedCandidateId,
-				actualHarness: params.experienceMeta?.candidate?.harness ?? null,
-				actualProvider: params.experienceMeta?.candidate?.privacy.effectiveProvider ?? null,
-				actualModel: params.experienceMeta?.candidate?.model ?? null,
-				actualEffort: params.plannedBackpack?.proposals.effort ?? null,
-				actualBackpackFingerprint: params.plannedBackpack?.backpackFingerprint ?? null,
-				corpus: shadowCorpus,
-				discoveredCandidates: slCfg.discoveredCandidates,
-				availableClis: slCfg.availableClis,
-				quotas: slCfg.quotas,
-				providers: slCfg.providers,
-				verifiedLocalEgressProviders: slCfg.verifiedLocalEgressProviders,
-				verifiedPrivacyOverrides: slCfg.verifiedPrivacyOverrides,
-				verifiedCommandCodeResidualsClean: slCfg.verifiedCommandCodeResidualsClean,
-				minSamplesForEstimates: slCfg.minSamplesForEstimates,
-			});
-			appendShadowRecommendationRecord(this.config.stateRootDir, shadowRecommendation);
-		}
-
+		// P04.2.1: Pre-execution shadow recommendation was ALREADY computed, frozen & persisted
+		// BEFORE any execution. Post-execution NEVER recalculates it — it only emits an
+		// independent append-only `ShadowDeviationRecord` linking outcome to the frozen hash!
+		const shadowRecommendation = params.shadowRecommendation ?? null;
+		let shadowDeviation: ShadowDeviationRecord | null = null;
 		// 2. Experimental memory episode (immutable append-only ExperienceRecord).
 		const experienceId = `exp-${randomUUID()}`;
 		const cand = params.experienceMeta?.candidate ?? null;
@@ -1806,6 +1863,17 @@ export class PodaController {
 			appendPredictionDeviation(this.getPredictionDeviationsStorePath(), deviation);
 		}
 
+		// 2.6 Link frozen pre-execution shadow prediction -> ExperienceRecord via append-only ShadowDeviationRecord (P04.2.1).
+		if (shadowRecommendation) {
+			shadowDeviation = createShadowDeviationRecord({
+				shadow: shadowRecommendation,
+				experience: expRecord,
+				executionProvenance: params.executionProvenance,
+				recordedAt: this.nowFn(),
+			});
+			appendShadowDeviationRecord(this.config.stateRootDir, shadowDeviation);
+		}
+
 		// 3. Conversational memory turn (checksummed + policy-scrubbed), carrying `experienceId`.
 		const turn: PodaConversationTurn = {
 			schemaVersion: 1,
@@ -1818,6 +1886,7 @@ export class PodaController {
 			...(params.deliveredBackpack ? { deliveredBackpack: params.deliveredBackpack } : {}),
 			...(verifiedBackpackUsage ? { verifiedBackpackUsage } : {}),
 			...(shadowRecommendation ? { shadowRecommendation } : {}),
+			...(shadowDeviation ? { shadowDeviation } : {}),
 			dataClass: params.effectiveDataClass,
 			redactedPrompt: scrubTextForPersistence(params.input.prompt, params.effectiveDataClass)
 				.scrubbed,
