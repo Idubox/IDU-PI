@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
@@ -16,6 +17,8 @@ import {
 	verifyCockpitZeroGenerativeRequests,
 } from "../src/poda/pi-cockpit-runtime.js";
 import {
+	buildP01ToP05CorpusRecoveryProposal,
+	buildP053CrossExecutorPrepSpec,
 	createP052CockpitD0Corpus,
 	P052_COCKPIT_PILOT_FROZEN_BUDGET,
 	runP052ExternalVerifier,
@@ -166,8 +169,11 @@ test("P05.2 Interactive Pi v1.10.0 RPC Runtime: multi-turn chat, slash commands,
 		const zero1 = verifyCockpitZeroGenerativeRequests(
 			desc1.spec.cockpitUiSessionDir,
 			desc1.spec.cockpitPiAgentDir,
+			desc1.spec.cockpitNetAuditLogPath,
 		);
 		assert.equal(zero1.verifiedZeroCockpitInferences, true, zero1.reasons.join("; "));
+		assert.equal(zero1.networkAuditPreloadActive, true);
+		assert.equal(zero1.blockedOutboundNetworkRequests, 0);
 		assert.equal(zero1.nativeAssistantMessages, 0);
 		assert.equal(zero1.providerUsageEvents, 0);
 		assert.equal(zero1.cockpitCredentialLeaks, 0);
@@ -205,9 +211,29 @@ test("P05.2 Interactive Pi v1.10.0 RPC Runtime: multi-turn chat, slash commands,
 		const zero2 = verifyCockpitZeroGenerativeRequests(
 			desc2.spec.cockpitUiSessionDir,
 			desc2.spec.cockpitPiAgentDir,
+			desc2.spec.cockpitNetAuditLogPath,
 		);
 		assert.equal(zero2.verifiedZeroCockpitInferences, true);
+		assert.equal(zero2.networkAuditPreloadActive, true);
+		assert.equal(zero2.blockedOutboundNetworkRequests, 0);
 		assert.equal(httpHits, 0);
+
+		// Verify cockpit preload positively intercepts & blocks any unauthorized outbound fetch inside cockpit env
+		const probeBlocked = spawnSync(
+			process.execPath,
+			["-e", `fetch("http://127.0.0.1:${addr.port}/v1/chat/completions", { method: "POST" }).catch((e) => { console.error(e.message); process.exit(42); })`],
+			{ env: desc2.env, encoding: "utf8", timeout: 5_000 },
+		);
+		assert.equal(probeBlocked.status, 42);
+		assert.ok(probeBlocked.stderr.includes("COCKPIT_NETWORK_FORBIDDEN"));
+		assert.equal(httpHits, 0);
+		const zeroAfterProbe = verifyCockpitZeroGenerativeRequests(
+			desc2.spec.cockpitUiSessionDir,
+			desc2.spec.cockpitPiAgentDir,
+			desc2.spec.cockpitNetAuditLogPath,
+		);
+		assert.equal(zeroAfterProbe.verifiedZeroCockpitInferences, false);
+		assert.equal(zeroAfterProbe.blockedOutboundNetworkRequests, 1);
 	} finally {
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 		rmSync(root, { recursive: true, force: true });
@@ -395,6 +421,19 @@ test("P05.2 Continuity economics, bounded audits, P06 reference, CLI print-comma
 			"utf8",
 		);
 		assert.equal(runP052ExternalVerifier({ layout, stage: 2 }).passed, true);
+
+		// 7. Bounded P01-P05 corpus recovery proposal & P05.3 cross-executor prep (offline only)
+		const proposal = buildP01ToP05CorpusRecoveryProposal();
+		assert.equal(proposal.implementedInLiveRuntime, false);
+		assert.equal(proposal.parallelMemoryForbidden, true);
+		assert.ok(proposal.designInvariants.noTemporalLeakage.includes("recordedAt"));
+		assert.ok(proposal.expectedRecoverableSources.some((s) => s.milestone === "P04.3-A.4"));
+
+		const p053 = buildP053CrossExecutorPrepSpec();
+		assert.equal(p053.milestone, "P05.3");
+		assert.equal(p053.liveExecutionAuthorized, false);
+		assert.equal(p053.proposedBudgetCeiling.maxWorkerProcesses, 2);
+		assert.equal(p053.proposedBudgetCeiling.maxCockpitInferences, 0);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

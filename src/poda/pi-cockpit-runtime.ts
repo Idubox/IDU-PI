@@ -37,7 +37,7 @@ export {
 	describeBillingVariationObservation,
 };
 
-export type PiCockpitExecutorMode = "dry_run" | "simulated_stub";
+export type PiCockpitExecutorMode = "dry_run" | "simulated_stub" | "live_pi_commandcode";
 
 export interface PiCockpitSessionConfigSpec {
 	schemaVersion: 1;
@@ -47,6 +47,7 @@ export interface PiCockpitSessionConfigSpec {
 	stateRootDir: string;
 	cockpitPiAgentDir: string;
 	cockpitUiSessionDir: string;
+	cockpitNetAuditLogPath?: string;
 	homeDir?: string;
 	dryRun: boolean;
 	dataClassFloor: DataClass;
@@ -58,12 +59,38 @@ export interface PiCockpitSessionConfigSpec {
 	simulatedResponseText?: string;
 	/** Optional candidate billing/privacy policy mode for fail-closed D1-D3 checks. */
 	privateProviderZdrVerified?: boolean;
+	/** Non-secret metadata for explicitly authorized live Pi+CommandCode worker execution (P05.2-LIVE). */
+	liveWorkerConfig?: {
+		experimentRunId: string;
+		iduHome: string;
+		budgetLedgerPath: string;
+		billingAuditLogPath: string;
+		confirmedAccount: string;
+		confirmedTariffAtUtc: string;
+		confirmedTariffEvidence: string;
+		baselineRemaining5hPct: number;
+		baselineRemainingWeeklyPct: number;
+		perTurnMaxGrossTokens: number;
+		perTurnMaxNewTokens: number;
+		perTurnMaxTurnEndEvents: number;
+		perTurnMaxWallClockMs: number;
+		totalMaxProcesses: number;
+		totalMaxGrossTokens: number;
+		totalMaxNewTokens: number;
+		totalMaxTurnEndEvents: number;
+		totalMaxWallClockMs: number;
+		commandCodeMax5hPp: number;
+		commandCodeMaxWeeklyPp: number;
+		reserve5hPct: number;
+		reserveWeeklyPct: number;
+	};
 }
 
 export interface PiCockpitLaunchDescriptor {
 	spec: PiCockpitSessionConfigSpec;
 	configPath: string;
 	extensionEntryPath: string;
+	networkAuditPreloadPath: string | null;
 	command: string;
 	args: string[];
 	env: Record<string, string>;
@@ -77,12 +104,106 @@ export interface CockpitZeroInferenceVerification {
 	nativeAssistantMessages: number;
 	providerUsageEvents: number;
 	cockpitCredentialLeaks: number;
+	networkAuditPreloadActive: boolean;
+	blockedOutboundNetworkRequests: number;
+	controllerBillingProbeCount: number;
 	reasons: string[];
 }
 
 function resolveDistModuleUrl(relFromRepoRoot: string): string {
 	const rootDir = packageRoot() ?? process.cwd();
 	return pathToFileURL(join(rootDir, "dist", relFromRepoRoot)).href;
+}
+
+/**
+ * Generates an independent Node `--import` network-audit preload injected ONLY into the
+ * Pi cockpit host process (explicitly stripped from child workers by `real-executor.ts`).
+ * Blocks and logs every outbound HTTP/HTTPS/fetch request from the cockpit host, permitting
+ * only read-only `GET /v1/billing/*` control probes when `PODA_COCKPIT_NET_AUDIT_MODE === "live_allow_billing_get"`.
+ */
+export function writePiCockpitNetworkAuditPreload(outPath: string): string {
+	const code = `// Auto-generated PODA P05.2 Cockpit Network Audit Preload (cockpit host process ONLY)
+import { appendFileSync } from "node:fs";
+import http from "node:http";
+import https from "node:https";
+
+const logPath = process.env.PODA_COCKPIT_NET_AUDIT_LOG;
+const mode = process.env.PODA_COCKPIT_NET_AUDIT_MODE || "block_all";
+
+function record(entry) {
+  if (!logPath) return;
+  try {
+    appendFileSync(logPath, JSON.stringify({ ts: new Date().toISOString(), pid: process.pid, ...entry }) + "\\n", "utf8");
+  } catch {
+    // Best-effort audit write
+  }
+}
+
+function isAllowedControlPlaneBillingGet(urlStr, method) {
+  if (mode !== "live_allow_billing_get") return false;
+  if ((method || "GET").toUpperCase() !== "GET") return false;
+  try {
+    const u = new URL(urlStr);
+    return u.protocol === "https:" && u.hostname === "api.commandcode.ai" &&
+      (u.pathname === "/v1/billing/credits" || u.pathname === "/v1/billing/subscriptions");
+  } catch {
+    return false;
+  }
+}
+
+function extractUrl(input, options) {
+  if (typeof input === "string") return input;
+  if (input instanceof URL) return input.href;
+  const opt = (input && typeof input === "object" ? input : options) || {};
+  const proto = opt.protocol || "https:";
+  const host = opt.hostname || opt.host || "unknown";
+  const path = opt.path || "/";
+  return \`\${proto}//\${host}\${path}\`;
+}
+
+record({ type: "preload_initialized", mode });
+
+if (typeof globalThis.fetch === "function") {
+  const origFetch = globalThis.fetch.bind(globalThis);
+  globalThis.fetch = async (input, init) => {
+    const target = typeof input === "string" ? input : (input instanceof URL ? input.href : String(input?.url ?? input));
+    const method = (init?.method || (typeof input === "object" && input && "method" in input ? input.method : "GET") || "GET").toUpperCase();
+    if (isAllowedControlPlaneBillingGet(target, method)) {
+      record({ type: "controller_billing_quota_probe", via: "fetch", method, target });
+      return origFetch(input, init);
+    }
+    record({ type: "blocked_cockpit_request", via: "fetch", method, target });
+    throw new Error(\`COCKPIT_NETWORK_FORBIDDEN: blocked \${method} \${target} inside PODA Pi cockpit host\`);
+  };
+}
+
+for (const [modName, mod] of [["http", http], ["https", https]]) {
+  const origReq = mod.request.bind(mod);
+  const origGet = mod.get.bind(mod);
+  mod.request = function wrappedRequest(input, options, cb) {
+    const target = extractUrl(input, options);
+    const method = ((typeof options === "object" && options?.method) || (typeof input === "object" && !(input instanceof URL) && input?.method) || "GET").toUpperCase();
+    if (isAllowedControlPlaneBillingGet(target, method)) {
+      record({ type: "controller_billing_quota_probe", via: modName, method, target });
+      return origReq(input, options, cb);
+    }
+    record({ type: "blocked_cockpit_request", via: modName, method, target });
+    throw new Error(\`COCKPIT_NETWORK_FORBIDDEN: blocked \${modName}.request \${method} \${target} inside PODA Pi cockpit host\`);
+  };
+  mod.get = function wrappedGet(input, options, cb) {
+    const target = extractUrl(input, options);
+    if (isAllowedControlPlaneBillingGet(target, "GET")) {
+      record({ type: "controller_billing_quota_probe", via: modName, method: "GET", target });
+      return origGet(input, options, cb);
+    }
+    record({ type: "blocked_cockpit_request", via: modName, method: "GET", target });
+    throw new Error(\`COCKPIT_NETWORK_FORBIDDEN: blocked \${modName}.get \${target} inside PODA Pi cockpit host\`);
+  };
+}
+`;
+	mkdirSync(join(outPath, ".."), { recursive: true });
+	writeFileSync(outPath, code, "utf8");
+	return outPath;
 }
 
 /**
@@ -94,17 +215,31 @@ export function writePiCockpitExtensionEntryModule(outPath: string): string {
 	const controllerUrl = resolveDistModuleUrl("src/poda/controller.js");
 	const adaptersUrl = resolveDistModuleUrl("src/poda/adapters.js");
 	const cliCockpitUrl = resolveDistModuleUrl("src/poda/cli-cockpit.js");
+	const realExecUrl = resolveDistModuleUrl("src/poda/real-executor.js");
+	const p051Url = resolveDistModuleUrl("src/poda/p05-1-continuity-pilot.js");
 	const iduDoUrl = resolveDistModuleUrl("src/idu-do.js");
 	const ecoUrl = resolveDistModuleUrl("src/poda/ecosystem-catalog.js");
 	const advisorUrl = resolveDistModuleUrl("src/routing-advisor.js");
 	const extUrl = resolveDistModuleUrl("src/poda/pi-cockpit-extension.js");
 
 	const code = `// Auto-generated PODA P05.2 Pi v1.10.0 Extension Bridge (0 cockpit LLM calls, no secrets)
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PodaController } from ${JSON.stringify(controllerUrl)};
 import { DryRunPlanningExecutorAdapter } from ${JSON.stringify(adaptersUrl)};
 import { buildDefaultDryRunCandidates } from ${JSON.stringify(cliCockpitUrl)};
+import { EXPLICIT_LIVE_AUTH_TOKEN, RealStockExecutorAdapter } from ${JSON.stringify(realExecUrl)};
+import {
+  buildP051PiCommandCodeCandidate,
+  checkCommandCodeBillingGateForP051,
+  createCommandCodeQuotaReaderForP051,
+  getP051PiProviderConfig,
+  P051_EXPECTED_PI_VERSION,
+  P051_TARGET_ENDPOINT,
+  P051_TARGET_MODEL,
+  P051_TARGET_PROVIDER,
+  resolveLocalCommandCodeKeyForCapsule,
+} from ${JSON.stringify(p051Url)};
 import { createDefaultControlPlaneAuthority } from ${JSON.stringify(iduDoUrl)};
 import { discoverEcosystemCatalog } from ${JSON.stringify(ecoUrl)};
 import { DEFAULT_ADVISOR_POLICY } from ${JSON.stringify(advisorUrl)};
@@ -119,6 +254,16 @@ function loadSpec() {
 }
 
 function buildCandidatesForSpec(spec) {
+  if (spec.executorMode === "live_pi_commandcode") {
+    const base = buildP051PiCommandCodeCandidate();
+    return [{
+      ...base,
+      privacy: {
+        ...base.privacy,
+        effectiveAccount: spec.liveWorkerConfig?.confirmedAccount || base.privacy.effectiveAccount,
+      },
+    }];
+  }
   const cands = buildDefaultDryRunCandidates();
   if (spec.privateProviderZdrVerified === false) {
     return cands.map((c) => c.routeClass === "R1_SINGLE_EXECUTOR"
@@ -136,7 +281,131 @@ function buildCandidatesForSpec(spec) {
   return cands;
 }
 
-function buildExecutorsForSpec(spec) {
+function createExecutorsBundleForSpec(spec) {
+  if (spec.executorMode === "live_pi_commandcode") {
+    const lw = spec.liveWorkerConfig;
+    const liveAuth = process.env.PODA_LIVE_AUTH_TOKEN || "";
+    if (!lw || spec.dryRun !== false || liveAuth !== EXPLICIT_LIVE_AUTH_TOKEN) {
+      throw new Error("Refusing live worker execution without explicit liveWorkerConfig & valid PODA_LIVE_AUTH_TOKEN.");
+    }
+    const ccKey = resolveLocalCommandCodeKeyForCapsule(spec.homeDir);
+    if (!ccKey) {
+      throw new Error("CommandCode credential unavailable for authorized worker execution.");
+    }
+    const realPi = new RealStockExecutorAdapter({
+      harness: "pi",
+      cliVersion: P051_EXPECTED_PI_VERSION,
+      workspacePath: spec.workspacePath,
+      budgetLedgerPath: lw.budgetLedgerPath,
+      homeDir: spec.homeDir,
+      iduHome: lw.iduHome,
+      dataClass: "D0",
+      isolatePiAgentDir: true,
+      cockpitPiAgentDir: spec.cockpitPiAgentDir,
+      piTools: ["read", "edit", "write", "bash"],
+      piAgentProviderConfig: getP051PiProviderConfig("COMMANDCODE_API_KEY"),
+      ephemeralEnvProvider: () => ({ COMMANDCODE_API_KEY: ccKey }),
+      stripForeignProviderApiKeys: true,
+      quotaReader: createCommandCodeQuotaReaderForP051(spec.homeDir),
+      modelAttestation: {
+        harness: "pi",
+        provider: P051_TARGET_PROVIDER,
+        model: P051_TARGET_MODEL,
+        endpoint: P051_TARGET_ENDPOINT,
+        account: lw.confirmedAccount,
+        billingKind: "subscription",
+        tariffVerifiedAt: lw.confirmedTariffAtUtc,
+        attestationSource: "operator_verified_preflight",
+        preflightEvidenceRef: lw.confirmedTariffEvidence,
+        noFallbackToUnapproved: true,
+        disallowPaidFallback: true,
+        internalDataTiersNotContractualProof: true,
+      },
+      preventiveLimits: {
+        allowLiveExecution: true,
+        liveAuthorizationToken: liveAuth,
+        allowedDataClasses: ["D0"],
+        maxProcessesTotal: lw.totalMaxProcesses,
+        maxCumulativeTokensTotal: lw.totalMaxGrossTokens,
+        maxCumulativeNewTokensTotal: lw.totalMaxNewTokens,
+        maxCumulativeStreamStepEvents: lw.totalMaxTurnEndEvents,
+        maxCumulativeWallClockMs: lw.totalMaxWallClockMs,
+        reactiveMaxMeteredUsd: 0,
+        providerBillingCapGuaranteed: false,
+        requirePureStockS0: true,
+        minAllowedIsolation: "stock_with_residuals",
+        unknownQuotaException: null,
+        quotaBudget: {
+          reserve5hPct: lw.reserve5hPct,
+          reserveWeeklyPct: lw.reserveWeeklyPct,
+          maxExperiment5hPp: lw.commandCodeMax5hPp,
+          maxExperimentWeeklyPp: lw.commandCodeMaxWeeklyPp,
+          conservativeEstimated5hPpPerTurn: 1,
+          conservativeEstimatedWeeklyPpPerTurn: 0.5,
+        },
+      },
+      reactiveLimits: {
+        maxStreamStepEventsPerTurn: lw.perTurnMaxTurnEndEvents,
+        maxTotalTokensPerTurn: lw.perTurnMaxGrossTokens,
+        maxNewTokensPerTurn: lw.perTurnMaxNewTokens,
+        maxWallClockMs: lw.perTurnMaxWallClockMs,
+        maxObservedMeteredUsd: 0,
+      },
+      quotaKnown: true,
+      expectedQuotaHarness: "commandcode",
+    });
+
+    const billingGuardedPi = {
+      adapterId: realPi.adapterId,
+      harness: realPi.harness,
+      cliVersion: realPi.cliVersion,
+      dryRunSafe: false,
+      canApproveSecurity: false,
+      async execute(plan) {
+        const before = await checkCommandCodeBillingGateForP051(spec.homeDir);
+        const used5h = (typeof lw.baselineRemaining5hPct === "number" && typeof before.remaining5hPct === "number")
+          ? Math.round((lw.baselineRemaining5hPct - before.remaining5hPct) * 100) / 100
+          : null;
+        const usedWk = (typeof lw.baselineRemainingWeeklyPct === "number" && typeof before.remainingWeeklyPct === "number")
+          ? Math.round((lw.baselineRemainingWeeklyPct - before.remainingWeeklyPct) * 100) / 100
+          : null;
+        if (!before.safe || used5h === null || usedWk === null || used5h < 0 || usedWk < 0 || used5h >= lw.commandCodeMax5hPp || usedWk >= lw.commandCodeMaxWeeklyPp) {
+          throw new Error(\`Pre-turn billing/quota gate refused worker spawn: safe=\${before.safe}, reason=\${before.reason ?? "quota_cap"}, used5h=\${used5h}, usedWk=\${usedWk}\`);
+        }
+        const res = await realPi.execute(plan);
+        const after = await checkCommandCodeBillingGateForP051(spec.homeDir);
+        if (lw.billingAuditLogPath) {
+          appendFileSync(
+            lw.billingAuditLogPath,
+            JSON.stringify({
+              ts: new Date().toISOString(),
+              sessionId: plan.sessionId,
+              resumed: plan.resumed,
+              before,
+              after,
+              audit: realPi.auditLog.at(-1) ?? null,
+              resOk: res.ok,
+              nativeSessionId: res.nativeSessionId ?? null,
+            }) + "\\n",
+            "utf8",
+          );
+        }
+        if (!after.safe) {
+          throw new Error(\`Post-turn billing gate detected unsafe state: \${after.reason}\`);
+        }
+        return res;
+      },
+    };
+    return {
+      executors: { pi: billingGuardedPi },
+      getLastExecutorAudit: () => realPi.auditLog.at(-1) ?? null,
+      getDynamicBudgetSummary: () => {
+        const u = realPi.getCumulativeUsage();
+        return \`live processes=\${u.processesStarted}/\${lw.totalMaxProcesses}, gross=\${u.totalTokensObserved}/\${lw.totalMaxGrossTokens}, new=\${u.newTokensObserved}/\${lw.totalMaxNewTokens}, events=\${u.streamStepEventsObserved}/\${lw.totalMaxTurnEndEvents}, wallMs=\${u.cumulativeWallClockMs}/\${lw.totalMaxWallClockMs}, meteredUsd=$\${u.observedMeteredUsd}\`;
+      },
+    };
+  }
+
   if (spec.executorMode === "simulated_stub") {
     const simExec = (harness) => ({
       adapterId: \`sim:\${harness}-cockpit\`,
@@ -191,20 +460,28 @@ function buildExecutorsForSpec(spec) {
         };
       },
     });
-    return { pi: simExec("pi"), codex: simExec("codex") };
+    return {
+      executors: { pi: simExec("pi"), codex: simExec("codex") },
+      getLastExecutorAudit: () => null,
+      getDynamicBudgetSummary: () => null,
+    };
   }
   return {
-    pi: new DryRunPlanningExecutorAdapter({ harness: "pi", cliVersion: "1.10.0" }),
-    codex: new DryRunPlanningExecutorAdapter({ harness: "codex", cliVersion: "0.177.3" }),
+    executors: {
+      pi: new DryRunPlanningExecutorAdapter({ harness: "pi", cliVersion: "1.10.0" }),
+      codex: new DryRunPlanningExecutorAdapter({ harness: "codex", cliVersion: "0.177.3" }),
+    },
+    getLastExecutorAudit: () => null,
+    getDynamicBudgetSummary: () => null,
   };
 }
 
-function buildControllerForSpec(spec, overrideConvId) {
+function buildControllerForSpec(spec, bundle, overrideConvId) {
   if (spec.simulateControllerFailure) {
     return null;
   }
   const convId = overrideConvId || spec.conversationId;
-  const effectiveDryRun = spec.executorMode === "simulated_stub" ? false : spec.dryRun;
+  const effectiveDryRun = spec.executorMode === "dry_run" ? spec.dryRun : false;
   const policy = {
     ...DEFAULT_ADVISOR_POLICY,
     requireZdrForPrivate: Boolean(spec.requireZdrForPrivate),
@@ -214,6 +491,7 @@ function buildControllerForSpec(spec, overrideConvId) {
     projectId: spec.projectId,
     workspacePath: spec.workspacePath,
     stateRootDir: spec.stateRootDir,
+    experimentRunId: spec.liveWorkerConfig?.experimentRunId,
     dryRun: effectiveDryRun,
     authority: createDefaultControlPlaneAuthority({
       projectId: spec.projectId,
@@ -226,7 +504,10 @@ function buildControllerForSpec(spec, overrideConvId) {
       workspacePath: spec.workspacePath,
       homeDir: spec.homeDir,
     }),
-    executors: buildExecutorsForSpec(spec),
+    shadowLearning: spec.executorMode === "live_pi_commandcode"
+      ? { enabled: true, includeHistoricalT01ToT02b: true }
+      : undefined,
+    executors: bundle.executors,
   });
 }
 
@@ -239,7 +520,8 @@ export default function podaCockpitExtension(pi) {
 
   const cands = buildCandidatesForSpec(spec);
   const candidatesById = new Map(cands.map((c) => [c.candidateId, c]));
-  const controller = buildControllerForSpec(spec);
+  const bundle = createExecutorsBundleForSpec(spec);
+  const controller = buildControllerForSpec(spec, bundle);
 
   const adapter = new PiExtensionCockpitAdapter({
     cockpitPiAgentDir: spec.cockpitPiAgentDir,
@@ -247,9 +529,11 @@ export default function podaCockpitExtension(pi) {
     controller,
     candidatesById,
     budgetSummary: spec.budgetSummary,
+    getLastExecutorAudit: bundle.getLastExecutorAudit,
+    getDynamicBudgetSummary: bundle.getDynamicBudgetSummary,
     onResumeConversation: (targetConvId) => {
       try {
-        return buildControllerForSpec(spec, targetConvId);
+        return buildControllerForSpec(spec, bundle, targetConvId);
       } catch {
         return null;
       }
@@ -298,6 +582,9 @@ export function preparePiCockpitLaunchDescriptor(params: {
 	privateProviderZdrVerified?: boolean;
 	simulatedResponseText?: string;
 	budgetSummary?: string;
+	enableCockpitNetworkAudit?: boolean;
+	liveWorkerConfig?: PiCockpitSessionConfigSpec["liveWorkerConfig"];
+	liveAuthorizationToken?: string;
 }): PiCockpitLaunchDescriptor {
 	const conversationId = params.conversationId?.trim() || "poda-pi-cockpit";
 	const stateRootDir = resolve(params.stateRootDir);
@@ -306,6 +593,7 @@ export function preparePiCockpitLaunchDescriptor(params: {
 		: join(stateRootDir, "cockpit", conversationId);
 	const cockpitPiAgentDir = join(cockpitBase, "pi-agent-dir");
 	const cockpitUiSessionDir = join(cockpitBase, "pi-ui-sessions");
+	const netAuditLogPath = join(cockpitBase, "cockpit-net-audit.jsonl");
 	mkdirSync(cockpitBase, { recursive: true });
 	mkdirSync(cockpitUiSessionDir, { recursive: true });
 
@@ -322,6 +610,7 @@ export function preparePiCockpitLaunchDescriptor(params: {
 		stateRootDir,
 		cockpitPiAgentDir,
 		cockpitUiSessionDir,
+		cockpitNetAuditLogPath: params.enableCockpitNetworkAudit !== false ? netAuditLogPath : undefined,
 		homeDir: params.homeDir,
 		dryRun: params.dryRun ?? true,
 		dataClassFloor: params.dataClassFloor ?? "D0",
@@ -329,12 +618,15 @@ export function preparePiCockpitLaunchDescriptor(params: {
 		executorMode: params.executorMode ?? "dry_run",
 		budgetSummary:
 			params.budgetSummary ??
-			(params.dryRun === false && params.executorMode === "simulated_stub"
-				? "Simulated offline transport ($0.00, 0 real LLM calls)"
-				: "Dry-run planning mode ($0.00, 0 real model calls)"),
+			(params.executorMode === "live_pi_commandcode"
+				? "Live D0 conditioned cockpit pilot (Pi+CommandCode, $0.00 additional)"
+				: params.dryRun === false && params.executorMode === "simulated_stub"
+					? "Simulated offline transport ($0.00, 0 real LLM calls)"
+					: "Dry-run planning mode ($0.00, 0 real model calls)"),
 		simulateControllerFailure: params.simulateControllerFailure,
 		privateProviderZdrVerified: params.privateProviderZdrVerified,
 		simulatedResponseText: params.simulatedResponseText,
+		liveWorkerConfig: params.liveWorkerConfig,
 	};
 
 	const configPath = join(cockpitBase, "cockpit-session-config.json");
@@ -342,6 +634,10 @@ export function preparePiCockpitLaunchDescriptor(params: {
 	const extensionEntryPath = writePiCockpitExtensionEntryModule(
 		join(cockpitBase, "poda-cockpit-extension.mjs"),
 	);
+	const networkAuditPreloadPath =
+		params.enableCockpitNetworkAudit !== false
+			? writePiCockpitNetworkAuditPreload(join(cockpitBase, "poda-cockpit-net-audit.mjs"))
+			: null;
 
 	const isolationAudit = auditCockpitIsolationEnvironment(
 		cockpitPiAgentDir,
@@ -356,6 +652,16 @@ export function preparePiCockpitLaunchDescriptor(params: {
 		...isolationAudit.sanitizedEnv,
 		PODA_COCKPIT_SESSION_CONFIG: configPath,
 	};
+	if (networkAuditPreloadPath) {
+		const preloadImport = `--import ${pathToFileURL(networkAuditPreloadPath).href}`;
+		env.NODE_OPTIONS = env.NODE_OPTIONS ? `${env.NODE_OPTIONS} ${preloadImport}` : preloadImport;
+		env.PODA_COCKPIT_NET_AUDIT_LOG = netAuditLogPath;
+		env.PODA_COCKPIT_NET_AUDIT_MODE =
+			params.executorMode === "live_pi_commandcode" ? "live_allow_billing_get" : "block_all";
+	}
+	if (params.executorMode === "live_pi_commandcode" && params.liveAuthorizationToken) {
+		env.PODA_LIVE_AUTH_TOKEN = params.liveAuthorizationToken;
+	}
 
 	const mode = params.mode ?? "interactive";
 	const args: string[] = [
@@ -390,6 +696,7 @@ export function preparePiCockpitLaunchDescriptor(params: {
 		spec,
 		configPath,
 		extensionEntryPath,
+		networkAuditPreloadPath,
 		command,
 		args,
 		env,
@@ -425,11 +732,15 @@ export function spawnPiCockpitProcess(
 export function verifyCockpitZeroGenerativeRequests(
 	cockpitUiSessionDir: string,
 	cockpitPiAgentDir?: string,
+	cockpitNetAuditLogPath?: string,
 ): CockpitZeroInferenceVerification {
 	const reasons: string[] = [];
 	let inspectedSessionFiles = 0;
 	let nativeAssistantMessages = 0;
 	let providerUsageEvents = 0;
+	let networkAuditPreloadActive = false;
+	let blockedOutboundNetworkRequests = 0;
+	let controllerBillingProbeCount = 0;
 
 	if (existsSync(cockpitUiSessionDir)) {
 		const files = readdirSync(cockpitUiSessionDir).filter((f) => f.endsWith(".jsonl"));
@@ -457,6 +768,22 @@ export function verifyCockpitZeroGenerativeRequests(
 		}
 	}
 
+	if (cockpitNetAuditLogPath && existsSync(cockpitNetAuditLogPath)) {
+		const netLines = readFileSync(cockpitNetAuditLogPath, "utf8").split(/\r?\n/);
+		for (const raw of netLines) {
+			const trimmed = raw.trim();
+			if (!trimmed) continue;
+			try {
+				const ev = JSON.parse(trimmed) as { type?: string };
+				if (ev.type === "preload_initialized") networkAuditPreloadActive = true;
+				if (ev.type === "blocked_cockpit_request") blockedOutboundNetworkRequests += 1;
+				if (ev.type === "controller_billing_quota_probe") controllerBillingProbeCount += 1;
+			} catch {
+				// Ignore partial line
+			}
+		}
+	}
+
 	const cockpitCredentialLeaks = cockpitPiAgentDir
 		? scanDirectoryForCredentialLeaks(cockpitPiAgentDir).length
 		: 0;
@@ -469,14 +796,23 @@ export function verifyCockpitZeroGenerativeRequests(
 	if (cockpitCredentialLeaks > 0) {
 		reasons.push(`Detected ${cockpitCredentialLeaks} credential pattern(s) inside cockpit PI_CODING_AGENT_DIR.`);
 	}
+	if (blockedOutboundNetworkRequests > 0) {
+		reasons.push(`Blocked ${blockedOutboundNetworkRequests} unauthorized outbound HTTP/fetch request(s) from cockpit host.`);
+	}
 
 	return {
 		verifiedZeroCockpitInferences:
-			nativeAssistantMessages === 0 && providerUsageEvents === 0 && cockpitCredentialLeaks === 0,
+			nativeAssistantMessages === 0 &&
+			providerUsageEvents === 0 &&
+			cockpitCredentialLeaks === 0 &&
+			blockedOutboundNetworkRequests === 0,
 		inspectedSessionFiles,
 		nativeAssistantMessages,
 		providerUsageEvents,
 		cockpitCredentialLeaks,
+		networkAuditPreloadActive,
+		blockedOutboundNetworkRequests,
+		controllerBillingProbeCount,
 		reasons,
 	};
 }

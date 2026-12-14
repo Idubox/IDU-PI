@@ -2428,6 +2428,21 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				IDU_WORKER: "true",
 			},
 		});
+		// Strip cockpit-only preload/network-isolation/auth vars so workers never inherit
+		// the cockpit host's network-blocking audit hook or control tokens.
+		for (const cockpitVar of [
+			"NODE_OPTIONS",
+			"HTTP_PROXY",
+			"HTTPS_PROXY",
+			"ALL_PROXY",
+			"PODA_COCKPIT_SESSION_CONFIG",
+			"PODA_COCKPIT_NET_AUDIT_LOG",
+			"PODA_COCKPIT_NET_AUDIT_MODE",
+			"PODA_LIVE_AUTH_TOKEN",
+			"PI_OFFLINE",
+		]) {
+			delete env[cockpitVar];
+		}
 		if (this.config.stripForeignProviderApiKeys || this.config.isolatePiAgentDir) {
 			const foreignKeys = [
 				"OPENAI_API_KEY",

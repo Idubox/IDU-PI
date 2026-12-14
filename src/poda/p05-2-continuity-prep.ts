@@ -28,6 +28,10 @@ export const P052_COCKPIT_PILOT_FROZEN_BUDGET = Object.freeze({
 	perTurnMaxNewTokens: 80_000,
 	perTurnMaxTurnEndEvents: 22,
 	perTurnMaxWallClockMs: 150_000,
+	totalMaxGrossTokens: 800_000,
+	totalMaxNewTokens: 160_000,
+	totalMaxTurnEndEvents: 44,
+	totalMaxWallClockMs: 300_000,
 	additionalMonetarySpendUsd: 0,
 	commandCodeMax5hPp: 5,
 	commandCodeMaxWeeklyPp: 2,
@@ -271,5 +275,92 @@ export function runP052InteractivePilotPrepOffline(rootDir: string): P052Interac
 		},
 		historicalStockS0Audit: auditHistoricalStockS0Mismatch(),
 		p06BaselineReference: P06_OPERATOR_BASELINE_REFERENCE,
+	};
+}
+
+/**
+ * Bounded design proposal (NOT yet wired into live predictor loading) for recovering
+ * verified P01-P05 experimental experiences using existing `supervised-learning.ts`
+ * and `prediction-circuit.ts` infrastructure without building a parallel memory store.
+ */
+export function buildP01ToP05CorpusRecoveryProposal() {
+	return {
+		proposalId: "prop-p052-recover-p01-p05-experiences",
+		implementedInLiveRuntime: false as const,
+		reuseTargets: [
+			"src/poda/supervised-learning.ts (buildSupervisedExperienceCorpus, normalizeCanonicalModelName, verifyTelemetryCorrectionIntegrity)",
+			"src/poda/prediction-circuit.ts (buildHistoricalEvidenceCorrectionsArchive, verifyHistoricalEvidenceCorrectionIntegrity)",
+			"src/poda/stores.ts (readJsonlAtomicWithIntegrity / checksum-verified JSONL readers)",
+		],
+		parallelMemoryForbidden: true as const,
+		designInvariants: {
+			deduplicationKey: "primary=experienceId; secondaryConflictGuard=(runId, taskId, harness, model, commitRef)",
+			provenanceSegregation: "Require sourceKind === 'observed_experiment' and non-synthetic verifier pass; quarantine dry_run, simulated_adapter, and uncommitted local scraps cleanly.",
+			versionPinning: "Preserve cliVersion, provider, endpoint, policyVersion, resolverVersion, compressorVersion, and backpackFingerprint inside identity strata — never collapse across major CLI or endpoint revisions silently.",
+			appendOnlyCorrections: "Attach matching TelemetryCorrectionRecord & HistoricalEvidenceCorrectionRecord entries before normalization so cumulative delta fixes (e.g. P02.1.3 Codex) and compaction exclusions (e.g. P04.3-A.4 B3-RESOLVE) apply without rewriting raw records.",
+			modalitySeparation: "Maintain strict partition across stock_s0, poda_expose, poda_resolve, and cross_harness_delegated (never pool stock_s0 with poda_resolve).",
+			noTemporalLeakage: "Chronological replay and online shadow predictions MUST filter by candidate.recordedAt <= prediction.recordedAt with tie-breaking exclusion on same-conversation turns.",
+		},
+		expectedRecoverableSources: [
+			{ milestone: "P01.3", expectedRunId: "p01-3-canary-real", harness: "opencode", model: "opencode/deepseek-v4.1-flash-free", modality: "stock_s0" },
+			{ milestone: "P02.1.3", expectedRunId: "p0213-codex-live", harness: "codex", model: "gpt-6.3-astra", modality: "stock_s0", note: "Applies append-only cumulative delta correction" },
+			{ milestone: "P03.1-Live", expectedRunId: "p031-live", harness: "opencode", model: "opencode/deepseek-v4.1-flash-free", modality: "poda_expose" },
+			{ milestone: "P03.2", expectedRunId: "p032-recap", harness: "opencode", model: "opencode/deepseek-v4.1-flash-free", modality: "stock_s0_and_poda_expose" },
+			{ milestone: "P04.3-A.4", expectedRunId: "P043A4-LIVE-01", harness: "pi", model: "commandcode/deepseek/deepseek-v4.1-flash", modality: "stock_s0_and_poda_resolve" },
+			{ milestone: "P04.3-A.5", expectedRunId: "P043A5-LIVE-01", harness: "pi", model: "commandcode/deepseek/deepseek-v4.1-flash", modality: "poda_resolve" },
+			{ milestone: "P05.1", expectedRunId: "p051-live-02", harness: "pi", model: "commandcode/deepseek/deepseek-v4.1-flash", modality: "stock_s0_continuity" },
+		],
+	};
+}
+
+/**
+ * Offline preparation spec for future PODA P05.3 — Cross-Executor Session Handoff
+ * (`Pi CommandCode` <-> `Codex GPT-6.3-Astra` via verified `CrossExecutorHandoffArtifact`).
+ * Not executed or authorized for live runs during P05.2-LIVE.
+ */
+export function buildP053CrossExecutorPrepSpec() {
+	return {
+		milestone: "P05.3" as const,
+		title: "Cross-Executor Handoff via Interactive Pi Cockpit",
+		liveExecutionAuthorized: false as const,
+		reuseModules: [
+			"src/poda/controller.ts (buildCrossExecutorHandoff, 7 mandatory categories, D0-D3 privacy filter)",
+			"src/poda/pi-cockpit-runtime.ts (Pi interactive cockpit host with 0 native inferences)",
+			"src/poda/real-executor.ts (Pi + isolated_codex_home Codex RealStockExecutorAdapter)",
+			"src/routing-advisor.ts (computeCacheSwitchEconomics)",
+		],
+		handoffFlow: {
+			turn1: {
+				actorHarness: "pi",
+				provider: "commandcode",
+				model: "deepseek/deepseek-v4.1-flash",
+				isolation: "stock_with_residuals",
+				goal: "Implement bounded structural fix in Turn 1 via cockpit; capture native Pi UUID session.",
+			},
+			turn2: {
+				actorHarness: "codex",
+				provider: "openai-codex",
+				model: "gpt-6.3-astra",
+				effort: "medium",
+				serviceTier: "fast",
+				isolation: "isolated_codex_home",
+				handoffContract: "Generate mandatory 7-category CrossExecutorHandoffArtifact filtered by effectiveDataClass; enforce fresh Codex UUIDv7 session, NEVER share credentials across harnesses, and record computeCacheSwitchEconomics.",
+			},
+		},
+		safetyAndPrivacyGates: [
+			"Both executors must satisfy target dataClass privacy gates BEFORE switching.",
+			"Refuse automatic handoff when D1/D2 private policy lacks verified target retention/training attestation.",
+			"Preserve sandbox workspace-write + approval never on Codex isolated_codex_home (zero --dangerously-bypass-approvals-and-sandbox).",
+			"Verify 0 cockpit inferences via network-audit preload + UI transcript scan across executor transition.",
+		],
+		proposedBudgetCeiling: {
+			maxWorkerProcesses: 2,
+			maxCockpitInferences: 0,
+			pi5hPpMax: 2,
+			piWeeklyPpMax: 1,
+			codex5hPpMax: 5,
+			codexWeeklyPpMax: 2,
+			additionalMonetarySpendUsd: 0,
+		},
 	};
 }

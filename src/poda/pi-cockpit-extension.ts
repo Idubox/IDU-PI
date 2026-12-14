@@ -119,6 +119,22 @@ export class PodaCockpitIsolationError extends Error {
 	}
 }
 
+export interface PiCockpitExecutorAuditSummary {
+	harness: string;
+	provider: string;
+	command: string;
+	args: string[];
+	declaredPiTools?: string[] | null;
+	observedToolNames?: string[];
+	capsuleCleanedUp?: boolean;
+	deliveredBackpack?: {
+		planId: string;
+		deliveredMatchesPlan: boolean;
+		deliveredCapabilityIds: string[];
+		plannedButNotDeliveredIds: string[];
+	} | null;
+}
+
 export interface PiCockpitStatusSnapshot {
 	cockpitId: string;
 	/** Cockpit host harness (`"pi"`), strictly distinct from executor harness & provider. */
@@ -129,6 +145,7 @@ export interface PiCockpitStatusSnapshot {
 	activeProvider: string | null;
 	activeModel: string | null;
 	activeSessionId: string | null;
+	nativeSessionId?: string | null;
 	continuityOutcome: string | null;
 	backpackFingerprint: string | null;
 	grossTokens: number | null;
@@ -143,9 +160,12 @@ export interface PiCockpitStatusSnapshot {
 	lastRoute?: string | null;
 	lastDataClass?: string | null;
 	declaredCapabilityIds?: string[];
+	declaredTools?: string[];
 	exposedTools?: string[];
 	observedTools?: string[];
 	billingObservationStatus?: string;
+	historicalCorpusLoadedEntries?: number | null;
+	historicalCorpusEligibleOutcomeSamples?: number | null;
 }
 
 /**
@@ -319,6 +339,10 @@ export interface PiCockpitExtensionConfig {
 	budgetSummary?: string | null;
 	/** Optional handler to recover/reload another authorized conversation after restart. */
 	onResumeConversation?: (targetConversationId?: string) => PodaController | null;
+	/** Optional callback returning the latest executor audit artifact for tool surface & cleanups. */
+	getLastExecutorAudit?: () => PiCockpitExecutorAuditSummary | null;
+	/** Optional dynamic budget summary reader (e.g. live cumulative usage). */
+	getDynamicBudgetSummary?: () => string | null;
 }
 
 /**
@@ -413,9 +437,16 @@ export class PiExtensionCockpitAdapter implements PodaCockpitAdapter {
 				: null;
 		const candId = turn?.route.selectedCandidateId ?? null;
 		const cand = candId ? this.config.candidatesById?.get(candId) : undefined;
+		const execAudit = this.config.getLastExecutorAudit?.() ?? null;
 		const declaredCapIds = (turn?.plannedBackpack?.selected ?? []).map((s) => s.id);
-		const exposedTools = (cand?.tools ?? []).map((t) => t.name);
-		const observedTools: string[] = [];
+		const argsToolsIdx = execAudit?.args ? execAudit.args.indexOf("--tools") : -1;
+		const argsToolsList =
+			argsToolsIdx >= 0 && execAudit?.args?.[argsToolsIdx + 1]
+				? execAudit.args[argsToolsIdx + 1].split(",").filter(Boolean)
+				: [];
+		const declaredTools = execAudit?.declaredPiTools ?? [];
+		const exposedTools = argsToolsList.length > 0 ? argsToolsList : (cand?.tools ?? []).map((t) => t.name);
+		const observedTools = execAudit?.observedToolNames ?? [];
 		const billingObs = describeBillingVariationObservation({
 			billingKind: cand?.billingKind ?? null,
 			observedMeteredUsd: null,
@@ -425,10 +456,11 @@ export class PiExtensionCockpitAdapter implements PodaCockpitAdapter {
 			cockpitHarness: "pi",
 			conversationId: opState?.conversationId ?? "unavailable",
 			podaAvailable: Boolean(ctrl),
-			activeHarness: activeSess?.identity.harness ?? cand?.harness ?? null,
-			activeProvider: cand?.privacy.effectiveProvider ?? null,
+			activeHarness: execAudit?.harness ?? activeSess?.identity.harness ?? cand?.harness ?? null,
+			activeProvider: execAudit?.provider ?? cand?.privacy.effectiveProvider ?? null,
 			activeModel: activeSess?.identity.model ?? cand?.model ?? null,
 			activeSessionId: opState?.activeSessionId ?? null,
+			nativeSessionId: activeSess?.nativeSessionId ?? null,
 			continuityOutcome: turn?.route.sessionContinuityOutcome ?? null,
 			backpackFingerprint: turn?.plannedBackpack?.backpackFingerprint ?? activeSess?.backpackFingerprint ?? null,
 			grossTokens: tok?.grossTokens ?? null,
@@ -443,9 +475,12 @@ export class PiExtensionCockpitAdapter implements PodaCockpitAdapter {
 			lastRoute: turn?.route.recommendedRoute ?? null,
 			lastDataClass: turn?.dataClass ?? opState?.stickyDataClass ?? null,
 			declaredCapabilityIds: declaredCapIds,
+			declaredTools,
 			exposedTools,
 			observedTools,
 			billingObservationStatus: billingObs.classification,
+			historicalCorpusLoadedEntries: turn?.shadowRecommendation?.evidenceSummary.totalCorpusEntries ?? null,
+			historicalCorpusEligibleOutcomeSamples: turn?.shadowRecommendation?.evidenceSummary.targetMatchedOutcomeSamples ?? null,
 		};
 	}
 
@@ -467,10 +502,12 @@ export class PiExtensionCockpitAdapter implements PodaCockpitAdapter {
 					: turn.dryRun
 						? "DRY-RUN"
 						: "COMPLETED";
+		const snap = this.getStatusSnapshot();
 		const lines = [
 			`[PODA Cockpit | ${statusLabel} | conv=${turn.conversationId} turn=${turn.turnNumber}]`,
 			turn.responseSummary,
-			`Route: ${turn.route.recommendedRoute} (${turn.route.sessionContinuityOutcome ?? "n/a"}) | Session: ${turn.route.reusedSessionId ?? "new"} | Tokens: gross=${tok?.grossTokens ?? "unknown"} new=${tok?.newTokens ?? "unknown"} cache(step1=${firstCache}, full=${fullCache})`,
+			`Host=${snap.cockpitHarness} -> Worker=${snap.activeHarness ?? "none"} Provider=${snap.activeProvider ?? "unknown"} Model=${snap.activeModel ?? "none"} | PODASession=${snap.activeSessionId ?? "none"} NativeSession=${snap.nativeSessionId ?? "none"}`,
+			`Route: ${turn.route.recommendedRoute} (${turn.route.sessionContinuityOutcome ?? "n/a"}) | Tokens: gross=${tok?.grossTokens ?? "unknown"} new=${tok?.newTokens ?? "unknown"} cache(step1=${firstCache}, full=${fullCache})`,
 		];
 		if (turn.route.violations.length > 0) {
 			lines.push(
@@ -786,11 +823,12 @@ export class PiExtensionCockpitAdapter implements PodaCockpitAdapter {
 				const knownGross = history.reduce((acc, r) => acc + (r.inferenceTelemetry.tokenUsage?.grossTokens ?? 0), 0);
 				const knownNew = history.reduce((acc, r) => acc + (r.inferenceTelemetry.tokenUsage?.newTokens ?? 0), 0);
 				const unknownTokenTurns = history.filter((r) => r.inferenceTelemetry.tokenUsage?.grossTokens == null).length;
+				const dynBudget = this.config.getDynamicBudgetSummary?.();
 				const content = [
 					`[PODA Budget & Usage | conv=${op?.conversationId ?? "unavailable"}]`,
-					`  turns=${op?.turnCount ?? 0} | activeSession=${op?.activeSessionId ?? "none"} | pendingUnknownOutcomes=${op?.pendingUnknownOutcomes.length ?? 0}`,
+					`  turns=${op?.turnCount ?? 0} | activeSession=${op?.activeSessionId ?? "none"} (native=${op?.activeSessionId ? (op.sessions[op.activeSessionId]?.nativeSessionId ?? "none") : "none"}) | pendingUnknownOutcomes=${op?.pendingUnknownOutcomes.length ?? 0}`,
 					`  knownTokensObserved: gross=${knownGross} new=${knownNew} (unknownTokenTurns=${unknownTokenTurns})`,
-					`  budgetPolicy: ${this.config.budgetSummary ?? "dry-run / offline ($0.00, 0 model inferences)"}`,
+					`  budgetPolicy: ${dynBudget ?? this.config.budgetSummary ?? "dry-run / offline ($0.00, 0 model inferences)"}`,
 				].join("\n");
 				this.emitCockpitReply(pi, ctx, "poda-budget", content);
 			},
@@ -807,13 +845,14 @@ export class PiExtensionCockpitAdapter implements PodaCockpitAdapter {
 			description: "Expand full technical telemetry, data class, tool surface distinction, and rationale for last turn",
 			handler: (_args, ctx) => {
 				const turn = this.getLatestTurn();
+				const snap = this.getStatusSnapshot();
 				const surface = classifyObservedToolSurface({
-					declaredTools: this.getStatusSnapshot().declaredCapabilityIds ?? [],
-					exposedArgsToolsFlag: null,
-					observedToolNames: [],
+					declaredTools: snap.declaredTools ?? [],
+					exposedArgsToolsFlag: (snap.exposedTools ?? []).join(",") || null,
+					observedToolNames: snap.observedTools ?? [],
 				});
 				const content = turn
-					? `${this.renderTurnResult(turn, true)}\n  toolSurfaceNote: ${surface.note}\n  lastFailureReason: ${this.lastFailureReason ?? "none"}`
+					? `${this.renderTurnResult(turn, true)}\n  toolSurfaceNote: ${surface.note}\n  historicalCorpusLoaded=${snap.historicalCorpusLoadedEntries ?? "unknown"} matchedStratumSamples=${snap.historicalCorpusEligibleOutcomeSamples ?? "unknown"}\n  lastFailureReason: ${this.lastFailureReason ?? "none"}`
 					: `[PODA Details] No turns recorded yet. controllerAvailable=${Boolean(this.getController())}, lastFailure=${this.lastFailureReason ?? "none"}`;
 				this.emitCockpitReply(pi, ctx, "poda-details", content);
 			},
