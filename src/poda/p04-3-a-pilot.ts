@@ -760,7 +760,11 @@ export async function runP043APreflight(
 					opencodeIsolatedDataHomeVerified = false;
 				} finally {
 					if (dbgCapDir) cleanupWorkerCapsule(dbgCapDir, dbgIdu);
-					rmSync(dbgRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+					try {
+						rmSync(dbgRoot, { recursive: true, force: true, maxRetries: 20, retryDelay: 150 });
+					} catch {
+						// Best-effort temp cleanup if Windows AV holds opencode.db lock momentarily
+					}
 				}
 			} else if (ccEnvTemplateName === "COMMANDCODE_API_KEY") {
 				opencodeIsolatedDataHomeVerified = true;

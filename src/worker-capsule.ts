@@ -1166,7 +1166,7 @@ export function cleanupWorkerCapsule(capsuleDir?: string, iduHome?: string): boo
 		// Unlock NTFS/POSIX read-only ACL and perform best-effort logical overwrite + unlink
 		// (not an absolute physical erasure guarantee on SSD/NTFS) before directory removal.
 		bestEffortOverwriteAndUnlink(join(target, "auth.json"));
-		rmSync(target, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
+		rmSync(target, { recursive: true, force: true, maxRetries: 20, retryDelay: 150 });
 		return true;
 	} catch {
 		return false;
