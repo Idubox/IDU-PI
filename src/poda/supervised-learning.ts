@@ -16,6 +16,9 @@
  *  5. Runs chronological zero-future-leakage offline replay against fixed baselines without ever
  *     presenting unobserved counterfactuals as observed empirical outcomes.
  */
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { classifyModelDataPolicy, isPolicyAllowed, type ModelDataPolicy } from "../data-tiers.js";
 import type { EpistemicStatus } from "../offline-replay.js";
 import { buildHistoricalExperimentalRecords } from "../offline-replay.js";
@@ -64,6 +67,13 @@ export type FailureAttributionKind =
 
 export type MethodologyKind = "SDD" | "ODD" | "RDD" | "direct_execution";
 
+export interface ExperienceEligibilityDimensions {
+	readonly qualityEligible: boolean;
+	readonly consumptionEligible: boolean;
+	readonly availabilityEligible: boolean;
+	readonly causalEligible: boolean;
+}
+
 export interface NormalizedExperienceEntry {
 	readonly record: ExperienceRecord;
 	readonly bucket: NormalizedEvidenceBucket;
@@ -73,6 +83,7 @@ export interface NormalizedExperienceEntry {
 	readonly failureAttribution: FailureAttributionKind;
 	readonly providerRateLimited429: boolean;
 	readonly causalEligible: boolean;
+	readonly eligibilityDimensions: ExperienceEligibilityDimensions;
 	readonly telemetryAdjusted: boolean;
 	readonly effectiveNewTokens: number | null;
 	readonly effectiveGrossTokens: number | null;
@@ -259,6 +270,12 @@ export function buildSupervisedExperienceCorpus(params: {
 						f.category === "workspace_instruction_leak",
 				),
 		);
+		const hasTelemetryCorruptionOrBlindspot = histCorrs.some(
+			(h) =>
+				h.findings.some(
+					(f) => f.category === "execute_code_mode_telemetry_blindspot",
+				),
+		);
 		const isIncompleteOrUnknown =
 			rec.outcome.verifiedPass === null ||
 			rec.outcome.processTermination === "reactive_limit_abort" ||
@@ -288,6 +305,26 @@ export function buildSupervisedExperienceCorpus(params: {
 		}
 
 		const causalEligible = bucket === "observed_clean" || bucket === "corrected_observed";
+		const hasConsumptionTelemetry =
+			effNew !== null || effGross !== null || effLat !== null;
+		const eligibilityDimensions: ExperienceEligibilityDimensions = {
+			qualityEligible:
+				!isSimulated &&
+				!hasLabCausalCompromise &&
+				!rateLimited429 &&
+				rec.outcome.processTermination !== "reactive_limit_abort" &&
+				rec.outcome.processTermination !== "preventive_gate_blocked" &&
+				rec.outcome.verifiedPass !== null,
+			consumptionEligible:
+				!isSimulated &&
+				hasConsumptionTelemetry &&
+				!rateLimited429 &&
+				rec.outcome.processTermination !== "reactive_limit_abort" &&
+				rec.outcome.processTermination !== "preventive_gate_blocked" &&
+				(!hasTelemetryCorruptionOrBlindspot || telCorrs.length > 0 || effNew !== null),
+			availabilityEligible: !isSimulated,
+			causalEligible,
+		};
 		countsByBucket[bucket] += 1;
 		countsByAttribution[attribution] += 1;
 
@@ -300,6 +337,7 @@ export function buildSupervisedExperienceCorpus(params: {
 			failureAttribution: attribution,
 			providerRateLimited429: rateLimited429,
 			causalEligible,
+			eligibilityDimensions,
 			telemetryAdjusted: telCorrs.length > 0,
 			effectiveNewTokens: effNew,
 			effectiveGrossTokens: effGross,
@@ -310,7 +348,11 @@ export function buildSupervisedExperienceCorpus(params: {
 		});
 	}
 
-	normalizedEntries.sort((a, b) => a.record.recordedAt.localeCompare(b.record.recordedAt));
+	normalizedEntries.sort((a, b) => {
+		const diff = Date.parse(a.record.recordedAt) - Date.parse(b.record.recordedAt);
+		if (diff !== 0) return diff;
+		return a.record.experienceId.localeCompare(b.record.experienceId);
+	});
 	return {
 		normalizedEntries,
 		countsByBucket,
@@ -412,11 +454,12 @@ export function predictTaskOutcome(
 			e.bucket !== "counterfactual_unobserved",
 	);
 
-	// 1. Provider availability tracks both clean runs & explicit HTTP 429 interruptions for that provider
-	const providerAvailabilityRuns = nonSimEntries.filter(
+	// 1. Provider availability tracks all non-synthetic, non-counterfactual attempts carrying availability signal (including HTTP 429)
+	const providerAvailabilityRuns = corpus.normalizedEntries.filter(
 		(e) =>
-			e.provider === qProvider ||
-			(e.record.configuration.effectiveProvider ?? "").toLowerCase() === qProvider,
+			e.eligibilityDimensions.availabilityEligible &&
+			(e.provider === qProvider ||
+				(e.record.configuration.effectiveProvider ?? "").toLowerCase() === qProvider),
 	);
 	const rateLimit429Count = providerAvailabilityRuns.filter((e) => e.providerRateLimited429).length;
 	const availabilityRate =
@@ -452,8 +495,13 @@ export function predictTaskOutcome(
 	}
 
 	const eligibleOutcomeRuns = chosenSlice.filter(
-		(e) => e.causalEligible && e.record.outcome.verifiedPass !== null,
+		(e) =>
+			e.eligibilityDimensions.qualityEligible &&
+			e.eligibilityDimensions.causalEligible &&
+			e.record.outcome.verifiedPass !== null,
 	);
+	// Consumption summaries can use all telemetry-clean runs in the chosen slice (`consumptionEligible`)
+	const consumptionRuns = chosenSlice.filter((e) => e.eligibilityDimensions.consumptionEligible);
 	const nOutcome = eligibleOutcomeRuns.length;
 	const nInterrupted = chosenSlice.filter(
 		(e) =>
@@ -516,7 +564,7 @@ export function predictTaskOutcome(
 
 	const q5hVals: number[] = [];
 	const qWkVals: number[] = [];
-	for (const e of eligibleOutcomeRuns) {
+	for (const e of consumptionRuns) {
 		for (const qd of Object.values(e.record.consumption.quotaDeltaByAccount)) {
 			if (typeof qd.window5hPp === "number") q5hVals.push(qd.window5hPp);
 			if (typeof qd.windowWeeklyPp === "number") qWkVals.push(qd.windowWeeklyPp);
@@ -536,19 +584,19 @@ export function predictTaskOutcome(
 			total: nOutcome,
 		},
 		newTokens: summarizeNumericSeries(
-			eligibleOutcomeRuns.map((e) => e.effectiveNewTokens).filter((v): v is number => v !== null),
+			consumptionRuns.map((e) => e.effectiveNewTokens).filter((v): v is number => v !== null),
 		),
 		grossTokens: summarizeNumericSeries(
-			eligibleOutcomeRuns.map((e) => e.effectiveGrossTokens).filter((v): v is number => v !== null),
+			consumptionRuns.map((e) => e.effectiveGrossTokens).filter((v): v is number => v !== null),
 		),
 		latencyMs: summarizeNumericSeries(
-			eligibleOutcomeRuns.map((e) => e.effectiveLatencyMs).filter((v): v is number => v !== null),
+			consumptionRuns.map((e) => e.effectiveLatencyMs).filter((v): v is number => v !== null),
 		),
 		meteredCostUsd: summarizeNumericSeries(
-			eligibleOutcomeRuns.map((e) => e.record.consumption.meteredCostUsd).filter((v): v is number => v !== null),
+			consumptionRuns.map((e) => e.record.consumption.meteredCostUsd).filter((v): v is number => v !== null),
 		),
 		apiEquivalentUsd: summarizeNumericSeries(
-			eligibleOutcomeRuns.map((e) => e.record.consumption.apiEquivalentUsd).filter((v): v is number => v !== null),
+			consumptionRuns.map((e) => e.record.consumption.apiEquivalentUsd).filter((v): v is number => v !== null),
 		),
 		quotaDelta5hPp: summarizeNumericSeries(q5hVals),
 		quotaDeltaWeeklyPp: summarizeNumericSeries(qWkVals),
@@ -584,6 +632,49 @@ export interface CandidateTransitionAxes {
 	readonly counterfactualRelativeToBaseline: boolean;
 }
 
+export interface CandidatePrivacyGuarantees {
+	readonly egress: "local_only" | "remote";
+	readonly localOnlyEgressVerified: boolean;
+	readonly noTrainingVerified: boolean;
+	readonly zdrVerified: boolean;
+	readonly retentionPolicySummary: "zero_retention" | "bounded_retention" | "open_or_unknown";
+	readonly attestedFrom:
+		| "explicit_override"
+		| "catalog_verified"
+		| "local_loopback_verified"
+		| "tariff_only_unproven"
+		| "unverified";
+}
+
+export interface CommandCodeResidualInspection {
+	readonly inspected: boolean;
+	readonly homeDir: string | null;
+	readonly activeUserMcps: readonly string[];
+	readonly recursiveOrchestratorMcpPresent: boolean;
+	readonly agentsMdPresent: boolean;
+	readonly configJsonPresent: boolean;
+	readonly cliSupportsNoMcpFlag: boolean;
+	readonly residualsDetected: readonly string[];
+	readonly effectiveIsolation: CapsuleIsolationLevel;
+}
+
+export interface CandidateEconomicBreakdown {
+	readonly estimatedApiSpendUsd: number | null;
+	readonly marginalSubscriptionUsdEq: number;
+	readonly quotaScarcityPenaltyUsdEq: number;
+	readonly cacheSwitchLossUsdEq: number;
+	readonly expectedReworkAnd429DelayPenaltyUsdEq: number;
+	readonly expectedQualityProbability: number;
+	readonly expectedCostPerVerifiedPassUsdEq: number | null;
+	readonly economicUtilityScore: number;
+	readonly quotaResetWaitSeconds: number | null;
+}
+
+export interface PrivacyAttestationOverride {
+	readonly noTrainingVerified: boolean;
+	readonly zdrVerified: boolean;
+}
+
 export interface EvaluatedProviderCandidate {
 	readonly candidateId: string;
 	readonly harness: string;
@@ -592,8 +683,11 @@ export interface EvaluatedProviderCandidate {
 	readonly canonicalModel: string;
 	readonly billingModel: BillingModel | "local";
 	readonly billingKind: BillingKind;
-	readonly privacyPolicy: ModelDataPolicy | "local_verified";
+	readonly billingAndTariffVerified: boolean;
+	readonly privacyPolicy: ModelDataPolicy | "local_verified" | "tariff_verified_privacy_unproven";
+	readonly privacyGuarantees: CandidatePrivacyGuarantees;
 	readonly capsuleIsolation: CapsuleIsolationLevel;
+	readonly isolationResiduals: readonly string[];
 	readonly pricingPer1M: { input: number | null; output: number | null; cachedRead: number | null };
 	readonly quotaRemainingPct: { window5h: number | null; week: number | null };
 	readonly providerAvailabilityRate: number | null;
@@ -603,6 +697,7 @@ export interface EvaluatedProviderCandidate {
 	readonly warnings: readonly string[];
 	readonly axesVsBaseline: CandidateTransitionAxes;
 	readonly expectedScore: number | null;
+	readonly economicBreakdown: CandidateEconomicBreakdown | null;
 	readonly commercialNameWarning: string | null;
 }
 
@@ -610,11 +705,23 @@ export interface MultiProviderSelectionRequest {
 	readonly dataClass: DataClass;
 	readonly taskClass: TaskClass;
 	readonly requiresMcpIsolation?: boolean;
+	/** Default true: reject CommandCode if host ~/.commandcode/mcp.json carries active MCPs (e.g., idu-pi) without isolation. */
+	readonly disallowRecursiveOrchestratorMcp?: boolean;
+	readonly verifiedCommandCodeResidualsClean?: boolean;
+	readonly commandCodeResiduals?: CommandCodeResidualInspection;
 	readonly minIsolationLevel?: CapsuleIsolationLevel;
 	readonly minQuotaReservePct?: number;
 	readonly allowFreeWithUnverifiedRetention?: boolean;
 	readonly requireVerifiedNoTraining?: boolean;
+	readonly requireVerifiedZdr?: boolean;
+	readonly verifiedPrivacyOverrides?: Record<string, PrivacyAttestationOverride>;
 	readonly maxMeteredInputPer1M?: number;
+	readonly maxBudgetUsd?: number;
+	readonly estimatedTurnNewTokens?: number;
+	readonly estimatedTurnCachedReadTokens?: number;
+	readonly estimatedTurnOutputTokens?: number;
+	readonly estimatedSubscriptionMarginalUsd?: number;
+	readonly cacheSwitchPrefixTokens?: number;
 	readonly baseline?: {
 		readonly harness: string;
 		readonly provider: string;
@@ -624,10 +731,87 @@ export interface MultiProviderSelectionRequest {
 	readonly targetEffort?: ReasoningEffort | null;
 	readonly candidates: readonly DiscoveredModelCandidate[];
 	readonly availableClis: ReadonlySet<string>;
+	/** Explicit non-remote loopback/IPC proof; NEVER populated solely from liveEndpointQueried. */
+	readonly verifiedLocalEgressProviders?: ReadonlySet<string>;
+	/** Legacy alias treated identically to verifiedLocalEgressProviders; liveEndpointQueried alone stays rejected. */
 	readonly verifiedLocalProviders?: ReadonlySet<string>;
 	readonly providers?: readonly ProviderAuthSummary[];
 	readonly quotas?: readonly QuotaSnapshot[];
 	readonly corpus?: SupervisedExperienceCorpus;
+}
+
+/**
+ * Inspects CommandCode (`cmdc`) capsule residuals on host without reading any secret values or tokens.
+ * Reads only server names from `~/.commandcode/mcp.json` and file presence of `AGENTS.md` / `config.json`.
+ */
+export function inspectCommandCodeResiduals(options?: {
+	homeDir?: string;
+	declaredActiveMcps?: readonly string[];
+	agentsMdPresent?: boolean;
+	configJsonPresent?: boolean;
+	verifiedClean?: boolean;
+}): CommandCodeResidualInspection {
+	if (options?.verifiedClean) {
+		return {
+			inspected: true,
+			homeDir: options.homeDir ?? null,
+			activeUserMcps: [],
+			recursiveOrchestratorMcpPresent: false,
+			agentsMdPresent: false,
+			configJsonPresent: false,
+			cliSupportsNoMcpFlag: false,
+			residualsDetected: [],
+			effectiveIsolation: "stock_with_residuals",
+		};
+	}
+
+	let activeUserMcps: string[] = [...(options?.declaredActiveMcps ?? [])];
+	let agentsMdPresent = options?.agentsMdPresent ?? false;
+	let configJsonPresent = options?.configJsonPresent ?? false;
+
+	if (options?.homeDir && activeUserMcps.length === 0 && options.declaredActiveMcps === undefined) {
+		const cmdDir = join(options.homeDir, ".commandcode");
+		const mcpPath = join(cmdDir, "mcp.json");
+		if (existsSync(mcpPath)) {
+			try {
+				const parsed = JSON.parse(readFileSync(mcpPath, "utf8")) as { mcpServers?: Record<string, unknown> };
+				activeUserMcps = Object.keys(parsed.mcpServers ?? {});
+			} catch {
+				activeUserMcps = ["unparseable_mcp_json"];
+			}
+		}
+		agentsMdPresent = existsSync(join(cmdDir, "AGENTS.md"));
+		configJsonPresent = existsSync(join(cmdDir, "config.json"));
+	}
+
+	const recursiveOrchestratorMcpPresent = activeUserMcps.some((m) => /idu[-_]?pi/i.test(m));
+	const residualsDetected: string[] = [];
+	if (activeUserMcps.length > 0) {
+		residualsDetected.push(
+			`Active ~/.commandcode/mcp.json servers cannot be suppressed via cmdc CLI flags: ${activeUserMcps.join(", ")}.`,
+		);
+	}
+	if (recursiveOrchestratorMcpPresent) {
+		residualsDetected.push("Recursive orchestrator MCP `idu-pi` remains exposed in host mcp.json.");
+	}
+	if (agentsMdPresent) {
+		residualsDetected.push("Host ~/.commandcode/AGENTS.md remains present on disk.");
+	}
+	if (configJsonPresent) {
+		residualsDetected.push("Host ~/.commandcode/config.json defaults remain present on disk.");
+	}
+
+	return {
+		inspected: options?.homeDir !== undefined || options?.declaredActiveMcps !== undefined,
+		homeDir: options?.homeDir ?? null,
+		activeUserMcps,
+		recursiveOrchestratorMcpPresent,
+		agentsMdPresent,
+		configJsonPresent,
+		cliSupportsNoMcpFlag: false,
+		residualsDetected,
+		effectiveIsolation: residualsDetected.length > 0 ? "partial" : "stock_with_residuals",
+	};
 }
 
 const CAPSULE_ISOLATION_BY_HARNESS: Record<string, CapsuleIsolationLevel> = {
@@ -656,20 +840,26 @@ function mapDataClassToTier(dc: DataClass): DataTier {
 function resolveQuotaPctForCandidate(
 	harness: string,
 	quotas: readonly QuotaSnapshot[],
-): { window5h: number | null; week: number | null } {
+): { window5h: number | null; week: number | null; resetsInSeconds: number | null } {
 	const snap = quotas.find((q) => q.harness === harness || q.source === harness);
-	if (!snap || snap.stale) return { window5h: null, week: null };
+	if (!snap || snap.stale) return { window5h: null, week: null, resetsInSeconds: null };
 	let w5: number | null = null;
 	let wk: number | null = null;
+	let minResetSec: number | null = null;
 	for (const meter of Object.values(snap.meters)) {
-		if (typeof meter.windows["5h"]?.remainingPercent === "number") {
-			w5 = w5 === null ? meter.windows["5h"].remainingPercent : Math.min(w5, meter.windows["5h"].remainingPercent);
+		const win5 = meter.windows["5h"];
+		if (typeof win5?.remainingPercent === "number") {
+			w5 = w5 === null ? win5.remainingPercent : Math.min(w5, win5.remainingPercent);
+			if (typeof win5.resetsInSeconds === "number") {
+				minResetSec = minResetSec === null ? win5.resetsInSeconds : Math.min(minResetSec, win5.resetsInSeconds);
+			}
 		}
-		if (typeof meter.windows.week?.remainingPercent === "number") {
-			wk = wk === null ? meter.windows.week.remainingPercent : Math.min(wk, meter.windows.week.remainingPercent);
+		const winWk = meter.windows.week;
+		if (typeof winWk?.remainingPercent === "number") {
+			wk = wk === null ? winWk.remainingPercent : Math.min(wk, winWk.remainingPercent);
 		}
 	}
-	return { window5h: w5, week: wk };
+	return { window5h: w5, week: wk, resetsInSeconds: minResetSec };
 }
 
 function classifyBillingKind(
@@ -684,10 +874,110 @@ function classifyBillingKind(
 	return "premium_api";
 }
 
+const VERIFIED_ZDR_CATALOG_ROUTES = new Set([
+	"opencode/deepseek-v4.1-flash-free",
+	"opencode/hy4-flash-free",
+]);
+
+const VERIFIED_NOTRAINING_ONLY_CATALOG_ROUTES = new Set([
+	"opencode/muse-ember-1.1-free",
+	"opencode-go/muse-ember-1.1-free",
+]);
+
+/**
+ * Evaluates full candidate economic utility combining marginal subscription/quota scarcity,
+ * reset wait time, API price, expected quality (`wilsonLowerBound95` / prior), cache switch loss,
+ * and rework/429 availability penalty — with NO dogmatic bias toward free or ultra-cheap models.
+ */
+export function evaluateEconomicCandidateScore(params: {
+	billingKind: BillingKind;
+	inPricePer1M: number | null;
+	outPricePer1M: number | null;
+	cachedReadPer1M: number | null;
+	quotaRemainingPct: { window5h: number | null; week: number | null; resetsInSeconds: number | null };
+	providerAvailabilityRate: number | null;
+	expectedQualityProb: number;
+	isolation: CapsuleIsolationLevel;
+	estimatedNewTokens: number;
+	estimatedCachedReadTokens: number;
+	estimatedOutputTokens: number;
+	marginalSubscriptionUsd: number;
+	switchLossTokens: number;
+}): CandidateEconomicBreakdown {
+	const apiSpend =
+		params.billingKind === "local" || params.billingKind === "free" || params.billingKind === "subscription"
+			? 0
+			: params.inPricePer1M !== null && params.outPricePer1M !== null
+				? (params.estimatedNewTokens * params.inPricePer1M +
+						params.estimatedCachedReadTokens * (params.cachedReadPer1M ?? params.inPricePer1M * 0.2) +
+						params.estimatedOutputTokens * params.outPricePer1M) /
+					1_000_000
+				: null;
+
+	const marginalSub = params.billingKind === "subscription" ? params.marginalSubscriptionUsd : 0;
+
+	// Quota scarcity rises steeply when 5h or weekly reserve is tight AND reset wait is long
+	let scarcityPenalty = 0;
+	if (params.billingKind === "subscription") {
+		const w5 = params.quotaRemainingPct.window5h;
+		const wk = params.quotaRemainingPct.week;
+		const minRem = w5 !== null && wk !== null ? Math.min(w5, wk) : (w5 ?? wk ?? 50);
+		const resetFactor =
+			typeof params.quotaRemainingPct.resetsInSeconds === "number"
+				? 1 + Math.min(1, params.quotaRemainingPct.resetsInSeconds / 14_400)
+				: 1.25;
+		if (minRem < 50) {
+			scarcityPenalty = Math.round(((50 - minRem) / 50) * 0.03 * resetFactor * 10000) / 10000;
+		}
+	}
+
+	const cacheLossUsdEq =
+		params.switchLossTokens > 0 && params.inPricePer1M !== null
+			? Math.round(((params.switchLossTokens * params.inPricePer1M) / 1_000_000) * 10000) / 10000
+			: params.switchLossTokens > 0
+				? 0.004
+				: 0;
+
+	const avail = params.providerAvailabilityRate ?? (params.billingKind === "free" ? 0.75 : 0.98);
+	const baseDirectCost = (apiSpend ?? 0.015) + marginalSub + scarcityPenalty + cacheLossUsdEq;
+	// Rework expected penalty scales with `(1 - q)` + HTTP 429 availability disruption risk
+	const reworkMultiplier = 1 / Math.max(0.25, params.expectedQualityProb * avail);
+	const expectedReworkAnd429DelayPenaltyUsdEq =
+		Math.round(((reworkMultiplier - 1) * Math.max(0.012, baseDirectCost + 0.015) + (1 - avail) * 0.06) * 10000) /
+		10000;
+	const expectedCostPerVerifiedPassUsdEq =
+		apiSpend === null && params.billingKind === "premium_api"
+			? null
+			: Math.round((baseDirectCost + expectedReworkAnd429DelayPenaltyUsdEq) * 10000) / 10000;
+
+	const isolationBonus = ISOLATION_RANK[params.isolation] * 0.03;
+	const rawUtility =
+		params.expectedQualityProb * 0.65 +
+		avail * 0.45 -
+		Math.min(0.65, (expectedCostPerVerifiedPassUsdEq ?? 0.05) * 2.5) +
+		isolationBonus;
+
+	return {
+		estimatedApiSpendUsd: apiSpend !== null ? Math.round(apiSpend * 100000) / 100000 : null,
+		marginalSubscriptionUsdEq: Math.round(marginalSub * 10000) / 10000,
+		quotaScarcityPenaltyUsdEq: scarcityPenalty,
+		cacheSwitchLossUsdEq: cacheLossUsdEq,
+		expectedReworkAnd429DelayPenaltyUsdEq,
+		expectedQualityProbability: params.expectedQualityProb,
+		expectedCostPerVerifiedPassUsdEq,
+		economicUtilityScore: Math.round(rawUtility * 10000) / 10000,
+		quotaResetWaitSeconds: params.quotaRemainingPct.resetsInSeconds,
+	};
+}
+
 /**
  * Evaluates all discovered candidates (free, subscription plans like CommandCode/Codex/OpenCode Go,
- * ultra-cheap metered APIs, and local models) across the 5-stage readiness funnel.
- * Never assumes commercial model-name equivalence across different providers/harnesses.
+ * cheap metered APIs, and local models) across the 5-stage readiness funnel.
+ * Enforces strictly:
+ * - Positive tariff !== ZDR/no-training privacy attestation.
+ * - `liveEndpointQueried` NEVER proves local-only egress.
+ * - CommandCode residuals (`mcp.json` / `AGENTS.md`) explicitly checked before eligibility.
+ * - Economic evaluation balances expected verified completion quality, marginal/quota/reset cost, cache loss, and 429 risk.
  */
 export function selectMultiProviderCandidates(
 	req: MultiProviderSelectionRequest,
@@ -698,6 +988,7 @@ export function selectMultiProviderCandidates(
 } {
 	const minReserve = req.minQuotaReservePct ?? 20;
 	const minIsolation = req.minIsolationLevel ?? (req.requiresMcpIsolation ? "stock_with_residuals" : "partial");
+	const disallowRecursiveOrchestratorMcp = req.disallowRecursiveOrchestratorMcp ?? true;
 	const tier = mapDataClassToTier(req.dataClass);
 	const providerByKey = new Map((req.providers ?? []).map((p) => [p.provider.toLowerCase(), p]));
 	const canonicalProviders = new Map<string, Set<string>>();
@@ -733,28 +1024,129 @@ export function selectMultiProviderCandidates(
 
 		const isLocal = harness === "local" || provider === "local" || provider === "ollama";
 		const pAuth = providerByKey.get(provider);
-		const localRuntimeVerified =
-			isLocal && Boolean(req.verifiedLocalProviders?.has(provider) || pAuth?.liveEndpointQueried === true);
-		let privacyPolicy: ModelDataPolicy | "local_verified" = isLocal
+		// INVARIANT (P04.2): NEVER treat `pAuth.liveEndpointQueried` as sufficient proof of local-only egress!
+		const explicitLocalVerified = Boolean(
+			req.verifiedLocalEgressProviders?.has(provider) || req.verifiedLocalProviders?.has(provider),
+		);
+		const localRuntimeVerified = isLocal && explicitLocalVerified;
+
+		const fullRoute = `${provider}/${c.modelId}`.toLowerCase();
+		const profileRouteLower = c.profileModel.trim().toLowerCase();
+		const candidateId = `${harness}:${provider}:${c.profileModel}`;
+		const privOverride =
+			req.verifiedPrivacyOverrides?.[candidateId] ??
+			req.verifiedPrivacyOverrides?.[c.profileModel] ??
+			req.verifiedPrivacyOverrides?.[fullRoute] ??
+			null;
+
+		const catalogPolicy: ModelDataPolicy | "local_verified" = isLocal
 			? localRuntimeVerified
 				? "local_verified"
 				: "unverified"
 			: classifyModelDataPolicy({ harness, provider, model: c.profileModel });
-		if (
-			!isLocal &&
-			privacyPolicy === "unverified" &&
-			c.billingModel === "api" &&
-			typeof inPrice === "number" &&
-			inPrice > 0 &&
-			typeof outPrice === "number" &&
-			outPrice > 0 &&
-			!/(?:^|[/:_-])(?:free|contributor|stealth|big-pickle)(?=$|[/:_-])/i.test(c.profileModel)
-		) {
-			// Fallback consistent with `data-tiers.ts` when isolated CI/test environments omit ~/.cache/opencode/models.json
-			privacyPolicy = "paid";
-		}
+
+		const hasPositiveTariff =
+			(typeof inPrice === "number" && inPrice > 0) || (typeof outPrice === "number" && outPrice > 0);
 		const billingKind = classifyBillingKind(c, inPrice, outPrice);
-		const isolation = CAPSULE_ISOLATION_BY_HARNESS[harness] ?? (isLocal ? "certified" : "unsupported");
+		const billingAndTariffVerified =
+			isLocal || billingKind === "subscription" || billingKind === "free" || inPrice !== null;
+
+		let privacyGuarantees: CandidatePrivacyGuarantees;
+		let effectivePrivacyPolicy: ModelDataPolicy | "local_verified" | "tariff_verified_privacy_unproven";
+
+		if (isLocal) {
+			privacyGuarantees = {
+				egress: "local_only",
+				localOnlyEgressVerified: localRuntimeVerified,
+				noTrainingVerified: localRuntimeVerified,
+				zdrVerified: localRuntimeVerified,
+				retentionPolicySummary: localRuntimeVerified ? "zero_retention" : "open_or_unknown",
+				attestedFrom: localRuntimeVerified ? "local_loopback_verified" : "unverified",
+			};
+			effectivePrivacyPolicy = localRuntimeVerified ? "local_verified" : "unverified";
+		} else if (privOverride) {
+			privacyGuarantees = {
+				egress: "remote",
+				localOnlyEgressVerified: false,
+				noTrainingVerified: privOverride.noTrainingVerified,
+				zdrVerified: privOverride.zdrVerified,
+				retentionPolicySummary: privOverride.zdrVerified
+					? "zero_retention"
+					: privOverride.noTrainingVerified
+						? "bounded_retention"
+						: "open_or_unknown",
+				attestedFrom: "explicit_override",
+			};
+			effectivePrivacyPolicy =
+				privOverride.noTrainingVerified && (billingKind === "free" ? true : false)
+					? "free-private"
+					: privOverride.noTrainingVerified
+						? "paid"
+						: hasPositiveTariff
+							? "tariff_verified_privacy_unproven"
+							: "unverified";
+		} else if (VERIFIED_ZDR_CATALOG_ROUTES.has(profileRouteLower) || VERIFIED_ZDR_CATALOG_ROUTES.has(fullRoute)) {
+			privacyGuarantees = {
+				egress: "remote",
+				localOnlyEgressVerified: false,
+				noTrainingVerified: true,
+				zdrVerified: true,
+				retentionPolicySummary: "zero_retention",
+				attestedFrom: "catalog_verified",
+			};
+			effectivePrivacyPolicy = "free-private";
+		} else if (
+			VERIFIED_NOTRAINING_ONLY_CATALOG_ROUTES.has(profileRouteLower) ||
+			VERIFIED_NOTRAINING_ONLY_CATALOG_ROUTES.has(fullRoute)
+		) {
+			privacyGuarantees = {
+				egress: "remote",
+				localOnlyEgressVerified: false,
+				noTrainingVerified: true,
+				zdrVerified: false,
+				retentionPolicySummary: "bounded_retention",
+				attestedFrom: "catalog_verified",
+			};
+			effectivePrivacyPolicy = "free-private";
+		} else if (hasPositiveTariff || catalogPolicy === "paid") {
+			// INVARIANT (P04.2): Positive API tariff or plan rate alone NEVER proves ZDR or no-training!
+			privacyGuarantees = {
+				egress: "remote",
+				localOnlyEgressVerified: false,
+				noTrainingVerified: false,
+				zdrVerified: false,
+				retentionPolicySummary: "open_or_unknown",
+				attestedFrom: "tariff_only_unproven",
+			};
+			effectivePrivacyPolicy = "tariff_verified_privacy_unproven";
+		} else {
+			privacyGuarantees = {
+				egress: "remote",
+				localOnlyEgressVerified: false,
+				noTrainingVerified: false,
+				zdrVerified: false,
+				retentionPolicySummary: "open_or_unknown",
+				attestedFrom: "unverified",
+			};
+			effectivePrivacyPolicy = catalogPolicy;
+		}
+
+		let isolation = CAPSULE_ISOLATION_BY_HARNESS[harness] ?? (isLocal ? "certified" : "unsupported");
+		const isolationResiduals: string[] = [];
+		let cmdcInspection: CommandCodeResidualInspection | null = null;
+		if (harness === "commandcode" || harness === "cmdc") {
+			cmdcInspection =
+				req.commandCodeResiduals ??
+				inspectCommandCodeResiduals({
+					verifiedClean: req.verifiedCommandCodeResidualsClean,
+					declaredActiveMcps: req.verifiedCommandCodeResidualsClean ? [] : ["idu-pi", "engram"],
+					agentsMdPresent: !req.verifiedCommandCodeResidualsClean,
+					configJsonPresent: !req.verifiedCommandCodeResidualsClean,
+				});
+			isolation = cmdcInspection.effectiveIsolation;
+			isolationResiduals.push(...cmdcInspection.residualsDetected);
+		}
+
 		const quotaPct = resolveQuotaPctForCandidate(harness, req.quotas ?? []);
 
 		let providerAvailabilityRate: number | null = null;
@@ -762,7 +1154,7 @@ export function selectMultiProviderCandidates(
 		if (req.corpus) {
 			const pRuns = req.corpus.normalizedEntries.filter(
 				(e) =>
-					e.bucket !== "simulated_or_synthetic" &&
+					e.eligibilityDimensions.availabilityEligible &&
 					(e.provider === provider || (e.record.configuration.effectiveProvider ?? "").toLowerCase() === provider),
 			);
 			rateLimitCount = pRuns.filter((e) => e.providerRateLimited429).length;
@@ -778,11 +1170,17 @@ export function selectMultiProviderCandidates(
 		const passDiscovered = Boolean(harness && c.profileModel);
 		if (passDiscovered) summaryCounts.discovered += 1;
 
-		// Stage 2: available (CLI installed, provider not expired/invalid, local daemon verified, quota above reserve)
+		// Stage 2: available
 		let passAvailable = passDiscovered;
 		if (isLocal && !localRuntimeVerified) {
 			passAvailable = false;
-			blockingReasons.push(`Local provider "${provider}" runtime and local-only egress are not verified.`);
+			if (pAuth?.liveEndpointQueried) {
+				blockingReasons.push(
+					`LIVE_ENDPOINT_QUERIED_NOT_LOCAL_PROOF: provider "${provider}" has liveEndpointQueried=true without explicit loopback/local-only egress attestation.`,
+				);
+			} else {
+				blockingReasons.push(`Local provider "${provider}" runtime and local-only egress are not verified.`);
+			}
 		}
 		if (!isLocal && !req.availableClis.has(harness)) {
 			passAvailable = false;
@@ -806,40 +1204,54 @@ export function selectMultiProviderCandidates(
 		}
 		if (passAvailable) summaryCounts.available += 1;
 
-		// Stage 3: verified (pricing or subscription verified + privacy policy known)
+		// Stage 3: verified (pricing/plan known OR contractual privacy attested)
 		let passVerified = passAvailable;
-		if (privacyPolicy === "unverified") {
+		if (!billingAndTariffVerified && effectivePrivacyPolicy === "unverified") {
 			passVerified = false;
-			blockingReasons.push(`Unverified privacy/training terms for "${c.profileModel}" on provider "${provider}".`);
+			blockingReasons.push(`Unverified pricing and privacy terms for "${c.profileModel}" on provider "${provider}".`);
 		}
 		if (billingKind !== "subscription" && billingKind !== "free" && billingKind !== "local" && inPrice === null) {
 			passVerified = false;
 			blockingReasons.push(`Missing metered API pricing for "${c.profileModel}".`);
 		}
+		if (privacyGuarantees.attestedFrom === "tariff_only_unproven") {
+			warnings.push(
+				`TARIFF_NOT_PRIVACY_PROOF: positive tariff/subscription for "${c.profileModel}" verified billing only, not ZDR/no-training.`,
+			);
+		}
 		if (passVerified) summaryCounts.verified += 1;
 
-		// Stage 4: authorized (data tier D0-D3 + pricing caps)
+		// Stage 4: authorized (data tier D0-D3 + explicit ZDR/no-training + pricing/budget caps)
 		let passAuthorized = passVerified;
 		if (req.dataClass === "D3") {
-			if (!isLocal) {
+			if (!isLocal || !privacyGuarantees.localOnlyEgressVerified) {
 				passAuthorized = false;
-				blockingReasons.push("PRIVACY_D3_FORBIDDEN: remote providers prohibited for D3 data.");
+				blockingReasons.push("PRIVACY_D3_FORBIDDEN: remote or unverified local endpoints prohibited for D3 data.");
 			}
 		} else if (!isLocal) {
-			if (privacyPolicy === "open") {
+			if (effectivePrivacyPolicy === "open") {
 				passAuthorized = false;
 				blockingReasons.push(`Open training/retention terms rejected for DataClass ${req.dataClass}.`);
-			} else if (
-				req.requireVerifiedNoTraining &&
-				privacyPolicy !== "paid" &&
-				privacyPolicy !== "free-private" &&
-				!req.allowFreeWithUnverifiedRetention
-			) {
-				passAuthorized = false;
-				blockingReasons.push(`Privacy policy "${privacyPolicy}" insufficient for ${req.dataClass}.`);
-			} else if (!isPolicyAllowed(privacyPolicy as ModelDataPolicy, tier)) {
-				passAuthorized = false;
-				blockingReasons.push(`DataClass "${req.dataClass}" (tier "${tier}") refuses "${privacyPolicy}" model.`);
+			} else if (req.dataClass === "D2" || req.requireVerifiedZdr) {
+				if (!privacyGuarantees.noTrainingVerified || !privacyGuarantees.zdrVerified) {
+					passAuthorized = false;
+					blockingReasons.push(
+						`PRIVACY_ZDR_AND_NOTRAINING_REQUIRED: ${c.profileModel} lacks verified ZDR/no-training attestation (tariff alone insufficient).`,
+					);
+				}
+			} else if (req.dataClass === "D1" || req.requireVerifiedNoTraining) {
+				if (!privacyGuarantees.noTrainingVerified && !req.allowFreeWithUnverifiedRetention) {
+					passAuthorized = false;
+					blockingReasons.push(
+						`PRIVACY_NOTRAINING_UNVERIFIED: ${c.profileModel} lacks verified no-training guarantee for DataClass ${req.dataClass} (tariff=${billingAndTariffVerified}).`,
+					);
+				} else if (
+					effectivePrivacyPolicy !== "tariff_verified_privacy_unproven" &&
+					!isPolicyAllowed(effectivePrivacyPolicy as ModelDataPolicy, tier)
+				) {
+					passAuthorized = false;
+					blockingReasons.push(`DataClass "${req.dataClass}" (tier "${tier}") refuses "${effectivePrivacyPolicy}".`);
+				}
 			}
 		}
 		if (
@@ -853,7 +1265,7 @@ export function selectMultiProviderCandidates(
 		}
 		if (passAuthorized) summaryCounts.authorized += 1;
 
-		// Stage 5: compatible (capsule isolation + MCP support)
+		// Stage 5: compatible (capsule isolation + CommandCode residual gate)
 		let passCompatible = passAuthorized;
 		if (ISOLATION_RANK[isolation] < ISOLATION_RANK[minIsolation]) {
 			passCompatible = false;
@@ -864,6 +1276,16 @@ export function selectMultiProviderCandidates(
 		if (req.requiresMcpIsolation && isolation === "partial") {
 			passCompatible = false;
 			blockingReasons.push(`Harness "${harness}" has partial isolation and fails closed on selective MCP S1.`);
+		}
+		if (
+			(harness === "commandcode" || harness === "cmdc") &&
+			disallowRecursiveOrchestratorMcp &&
+			cmdcInspection?.recursiveOrchestratorMcpPresent
+		) {
+			passCompatible = false;
+			blockingReasons.push(
+				`COMMANDCODE_RESIDUAL_MCP_EXPOSURE: host mcp.json exposes ${cmdcInspection.activeUserMcps.join(", ")} without CLI suppression flag.`,
+			);
 		}
 		if (passCompatible) summaryCounts.compatible += 1;
 
@@ -892,37 +1314,78 @@ export function selectMultiProviderCandidates(
 				: null;
 
 		let expectedScore: number | null = null;
+		let economicBreakdown: CandidateEconomicBreakdown | null = null;
 		if (passCompatible) {
-			// Score prioritizes availability-adjusted efficiency (cheap APIs and sunk subscriptions outrank 429-prone free endpoints)
-			const availWeight = providerAvailabilityRate ?? (billingKind === "free" ? 0.75 : 0.98);
-			const costBonus =
-				billingKind === "local"
-					? 1.0
-					: billingKind === "subscription"
-						? 0.92 + ((quotaPct.week ?? 50) / 1000)
-						: billingKind === "low_cost_api"
-							? 0.88 - Math.min(0.3, (outPrice ?? 0.5) * 0.2)
-							: billingKind === "free"
-								? 0.82
-								: 0.55 - Math.min(0.4, (outPrice ?? 5) * 0.02);
-			const isolationBonus = ISOLATION_RANK[isolation] * 0.05;
-			expectedScore = Math.round((availWeight * 0.55 + costBonus * 0.45 + isolationBonus) * 10000) / 10000;
+			// Compute prior quality if observed in corpus (>= 3 runs), otherwise neutral prior without inventing superiority
+			let expectedQualityProb = billingKind === "premium_api" || billingKind === "subscription" ? 0.78 : 0.7;
+			if (req.corpus) {
+				const candRuns = req.corpus.normalizedEntries.filter(
+					(e) =>
+						e.eligibilityDimensions.qualityEligible &&
+						e.eligibilityDimensions.causalEligible &&
+						e.harness === harness &&
+						e.provider === provider &&
+						e.canonicalModel === canon &&
+						e.record.task.taskClass === req.taskClass,
+				);
+				if (candRuns.length >= 3) {
+					const passes = candRuns.filter((e) => e.record.outcome.verifiedPass === true).length;
+					expectedQualityProb = computeWilsonLowerBound95(passes, candRuns.length) ?? expectedQualityProb;
+				}
+			}
+
+			const switchLossTokens =
+				(harnessChanged || providerChanged || modelChanged) && req.cacheSwitchPrefixTokens
+					? req.cacheSwitchPrefixTokens
+					: 0;
+			economicBreakdown = evaluateEconomicCandidateScore({
+				billingKind,
+				inPricePer1M: inPrice,
+				outPricePer1M: outPrice,
+				cachedReadPer1M: crPrice,
+				quotaRemainingPct: quotaPct,
+				providerAvailabilityRate,
+				expectedQualityProb,
+				isolation,
+				estimatedNewTokens: req.estimatedTurnNewTokens ?? 20_000,
+				estimatedCachedReadTokens: req.estimatedTurnCachedReadTokens ?? 100_000,
+				estimatedOutputTokens: req.estimatedTurnOutputTokens ?? 2_500,
+				marginalSubscriptionUsd: req.estimatedSubscriptionMarginalUsd ?? 0.015,
+				switchLossTokens,
+			});
+
+			if (
+				typeof req.maxBudgetUsd === "number" &&
+				typeof economicBreakdown.estimatedApiSpendUsd === "number" &&
+				economicBreakdown.estimatedApiSpendUsd > req.maxBudgetUsd
+			) {
+				passCompatible = false;
+				summaryCounts.compatible -= 1;
+				blockingReasons.push(
+					`Estimated spend $${economicBreakdown.estimatedApiSpendUsd} exceeds maxBudgetUsd $${req.maxBudgetUsd}.`,
+				);
+			} else {
+				expectedScore = economicBreakdown.economicUtilityScore;
+			}
 		}
 
 		out.push({
-			candidateId: `${harness}:${provider}:${c.profileModel}`,
+			candidateId,
 			harness,
 			provider,
 			profileModel: c.profileModel,
 			canonicalModel: canon,
 			billingModel: isLocal ? "local" : c.billingModel,
 			billingKind,
-			privacyPolicy,
+			billingAndTariffVerified,
+			privacyPolicy: effectivePrivacyPolicy,
+			privacyGuarantees,
 			capsuleIsolation: isolation,
+			isolationResiduals,
 			pricingPer1M: { input: inPrice, output: outPrice, cachedRead: crPrice },
-			quotaRemainingPct: quotaPct,
+			quotaRemainingPct: { window5h: quotaPct.window5h, week: quotaPct.week },
 			providerAvailabilityRate,
-			reachedStage,
+			reachedStage: passCompatible ? "compatible" : passAuthorized ? "authorized" : reachedStage,
 			stagePass: {
 				discovered: passDiscovered,
 				available: passAvailable,
@@ -940,6 +1403,7 @@ export function selectMultiProviderCandidates(
 				counterfactualRelativeToBaseline: providerChanged || harnessChanged || modelChanged || effortChanged,
 			},
 			expectedScore,
+			economicBreakdown,
 			commercialNameWarning,
 		});
 	}
@@ -1175,6 +1639,8 @@ export interface ChronologicalReplayStep {
 		readonly latencyMs: number | null;
 	};
 	readonly priorSampleCount: number;
+	readonly sameTimestampExcludedCount: number;
+	readonly excludedDelayedCorrectionsCount: number;
 	readonly preStepPrediction: DeterministicOutcomePrediction;
 	readonly recommendedAction: string;
 	readonly recommendedCandidateId: string | null;
@@ -1183,6 +1649,7 @@ export interface ChronologicalReplayStep {
 	readonly discardedAlternatives: ReadonlyArray<{ readonly id: string; readonly reason: string }>;
 	readonly epistemicStatus: EpistemicStatus;
 	readonly strictNoFutureLeakageVerified: true;
+	readonly tieSafeOrderingVerified: true;
 	readonly baselineComparisons: Record<
 		FixedComparisonBaselineId,
 		{ readonly action: string; readonly epistemicStatus: EpistemicStatus }
@@ -1196,15 +1663,17 @@ export interface ChronologicalOfflineReplayReport {
 	readonly counterfactualSteps: number;
 	readonly abstainedSteps: number;
 	readonly zeroFutureLeakageGuaranteed: true;
+	readonly tieSafeOrderingVerified: true;
 	readonly counterfactualsNeverMarkedObserved: true;
 	readonly steps: readonly ChronologicalReplayStep[];
 }
 
 /**
- * Evaluates PODA P04.1 recommendations step-by-step in strict timestamp order:
- * Step `t` receives ONLY `entries[0 .. t-1]` (`recordedAt < entries[t].recordedAt`),
- * guaranteeing zero future information leakage. Unobserved alternatives stay
- * strictly tagged `"unobserved_counterfactual"`.
+ * Evaluates PODA P04.1/P04.2 recommendations step-by-step in strict causal timestamp order:
+ * Step `t` receives ONLY prior records strictly earlier than `entries[t].recordedAt`
+ * (`Date.parse(p.recordedAt) < Date.parse(current.recordedAt)` — excluding tied timestamps
+ * to eliminate concurrent tie leakage) and ONLY corrections whose `recordedAt < current.recordedAt`
+ * AND whose `targetExperienceIds` are ALL already strictly in `priorIds`.
  */
 export function runChronologicalOfflineReplay(params: {
 	experiences?: readonly ExperienceRecord[];
@@ -1215,6 +1684,9 @@ export function runChronologicalOfflineReplay(params: {
 	candidates?: readonly DiscoveredModelCandidate[];
 	availableClis?: ReadonlySet<string>;
 	quotas?: readonly QuotaSnapshot[];
+	verifiedPrivacyOverrides?: Record<string, PrivacyAttestationOverride>;
+	verifiedLocalEgressProviders?: ReadonlySet<string>;
+	verifiedCommandCodeResidualsClean?: boolean;
 }): ChronologicalOfflineReplayReport {
 	const fullCorpus = buildSupervisedExperienceCorpus({
 		experiences: params.experiences,
@@ -1234,17 +1706,33 @@ export function runChronologicalOfflineReplay(params: {
 
 	for (let t = 0; t < orderedReal.length; t += 1) {
 		const current = orderedReal[t];
-		const priorRaw = orderedReal.slice(0, t).map((e) => e.record);
 		const curMs = Date.parse(current.record.recordedAt);
+		const priorCandidates = orderedReal.slice(0, t);
+		const strictlyPrior = priorCandidates.filter((e) => Date.parse(e.record.recordedAt) < curMs);
+		const sameTimestampExcludedCount = priorCandidates.length - strictlyPrior.length;
+		const priorRaw = strictlyPrior.map((e) => e.record);
+		const priorIdSet = new Set(priorRaw.map((p) => p.experienceId));
+
 		for (const p of priorRaw) {
-			if (Date.parse(p.recordedAt) > curMs) {
-				throw new Error(`Chronological replay invariant violated: future record ${p.experienceId} leaked before ${current.record.experienceId}`);
+			if (Date.parse(p.recordedAt) >= curMs || p.experienceId === current.record.experienceId) {
+				throw new Error(
+					`Chronological replay invariant violated: concurrent or future record ${p.experienceId} leaked before ${current.record.experienceId}`,
+				);
 			}
 		}
 
-		// Filter corrections chronologically too: only corrections recorded AT OR BEFORE step `t`!
-		const priorTel = (params.telemetryCorrections ?? []).filter((c) => Date.parse(c.recordedAt) <= curMs);
-		const priorHist = (params.historicalCorrections ?? []).filter((c) => Date.parse(c.recordedAt) <= curMs);
+		// Filter corrections strictly BEFORE current timestamp AND targeting ONLY strictly prior experiences
+		const allTel = params.telemetryCorrections ?? [];
+		const allHist = params.historicalCorrections ?? [];
+		const priorTel = allTel.filter(
+			(c) => Date.parse(c.recordedAt) < curMs && c.targetExperienceIds.every((id) => priorIdSet.has(id)),
+		);
+		const priorHist = allHist.filter(
+			(c) => Date.parse(c.recordedAt) < curMs && c.targetExperienceIds.every((id) => priorIdSet.has(id)),
+		);
+		const excludedDelayedCorrectionsCount =
+			allTel.length - priorTel.length + (allHist.length - priorHist.length);
+
 		const priorCorpus = buildSupervisedExperienceCorpus({
 			includeHistoricalT01ToT02b: false,
 			experiences: priorRaw,
@@ -1269,9 +1757,12 @@ export function runChronologicalOfflineReplay(params: {
 		let abstained = false;
 		let abstentionReason: string | null = null;
 
-		if (current.record.task.dataClass === "D3" && current.provider !== "local") {
+		if (
+			current.record.task.dataClass === "D3" &&
+			!(current.provider === "local" && params.verifiedLocalEgressProviders?.has("local"))
+		) {
 			abstained = true;
-			abstentionReason = "PRIVACY_D3_FORBIDDEN: remote endpoint disallowed for D3 data.";
+			abstentionReason = "PRIVACY_D3_FORBIDDEN: remote or unverified local endpoint disallowed for D3 data.";
 			recommendedAction = "R3_ABSTAIN";
 		} else if (params.candidates && params.candidates.length > 0 && params.availableClis) {
 			const evalRes = selectMultiProviderCandidates({
@@ -1282,6 +1773,9 @@ export function runChronologicalOfflineReplay(params: {
 				availableClis: params.availableClis,
 				quotas: params.quotas,
 				corpus: priorCorpus,
+				verifiedPrivacyOverrides: params.verifiedPrivacyOverrides,
+				verifiedLocalEgressProviders: params.verifiedLocalEgressProviders,
+				verifiedCommandCodeResidualsClean: params.verifiedCommandCodeResidualsClean,
 			});
 			for (const rej of evalRes.allEvaluated.filter((x) => !x.stagePass.compatible)) {
 				discardedAlternatives.push({
@@ -1326,6 +1820,8 @@ export function runChronologicalOfflineReplay(params: {
 				latencyMs: current.effectiveLatencyMs,
 			},
 			priorSampleCount: priorRaw.length,
+			sameTimestampExcludedCount,
+			excludedDelayedCorrectionsCount,
 			preStepPrediction: pred,
 			recommendedAction,
 			recommendedCandidateId,
@@ -1334,6 +1830,7 @@ export function runChronologicalOfflineReplay(params: {
 			discardedAlternatives,
 			epistemicStatus,
 			strictNoFutureLeakageVerified: true,
+			tieSafeOrderingVerified: true,
 			baselineComparisons: {
 				always_stock_minimal: {
 					action: "R1_SINGLE_EXECUTOR:stock_minimal_s0",
@@ -1361,7 +1858,583 @@ export function runChronologicalOfflineReplay(params: {
 		counterfactualSteps,
 		abstainedSteps,
 		zeroFutureLeakageGuaranteed: true,
+		tieSafeOrderingVerified: true,
 		counterfactualsNeverMarkedObserved: true,
 		steps,
+	};
+}
+
+// ---------------------------------------------------------------------------
+// 6. P04.2 Shadow Mode Recommendation Contract & Read-Only Evaluator
+// ---------------------------------------------------------------------------
+
+export type ShadowDecisionDiffAxis = "route" | "harness" | "provider" | "model" | "effort" | "abstain";
+
+export interface ShadowLearningRecommendationRecord {
+	readonly schemaVersion: 1;
+	readonly shadowId: string;
+	readonly conversationId: string;
+	readonly turnNumber: number;
+	readonly taskId: string;
+	readonly recordedAt: string;
+	readonly shadowOnlyZeroExecutionAuthority: true;
+	readonly autoApplyForbidden: true;
+	readonly actualDecision: {
+		readonly routeClass: RouteClass;
+		readonly mechanism: string;
+		readonly candidateId: string | null;
+		readonly harness: string | null;
+		readonly provider: string | null;
+		readonly model: string | null;
+		readonly effort: ReasoningEffort | null;
+		readonly backpackFingerprint: string | null;
+	};
+	readonly predictorRecommendation: {
+		readonly recommendedRoute: RouteClass;
+		readonly recommendedCandidateId: string | null;
+		readonly recommendedHarness: string | null;
+		readonly recommendedProvider: string | null;
+		readonly recommendedModel: string | null;
+		readonly recommendedEffort: ReasoningEffort | null;
+		readonly abstained: boolean;
+		readonly preStepPrediction: DeterministicOutcomePrediction;
+	};
+	readonly alternativesConsidered: ReadonlyArray<{
+		readonly candidateId: string;
+		readonly harness: string;
+		readonly provider: string;
+		readonly model: string;
+		readonly billingKind: BillingKind;
+		readonly stageReached: CandidateReadinessStage;
+		readonly compatible: boolean;
+		readonly economicUtilityScore: number | null;
+		readonly expectedCostPerVerifiedPassUsdEq: number | null;
+		readonly availabilityRate: number | null;
+		readonly blockingReasons: readonly string[];
+		readonly warnings: readonly string[];
+	}>;
+	readonly decisionDiff: {
+		readonly differs: boolean;
+		readonly changedAxes: readonly ShadowDecisionDiffAxis[];
+		readonly epistemicStatus: EpistemicStatus;
+		readonly summary: string;
+	};
+	readonly evidenceSummary: {
+		readonly totalCorpusEntries: number;
+		readonly causalEligibleSamples: number;
+		readonly consumptionEligibleSamples: number;
+		readonly availabilityObservedSamples: number;
+		readonly targetMatchedOutcomeSamples: number;
+		readonly excludedCompromisedOrSynthetic: number;
+		readonly matchPrecision: DeterministicOutcomePrediction["matchPrecision"];
+		readonly confidenceGrade: ConfidenceGrade;
+	};
+	readonly uncertaintyAndRisks: {
+		readonly sufficientEvidence: boolean;
+		readonly interruptionRiskRate: number | null;
+		readonly reworkRiskRate: number | null;
+		readonly rateLimit429Count: number;
+		readonly calibrationWarning: string;
+	};
+	readonly abstentionReasons: readonly string[];
+}
+
+export interface ShadowEvaluationInput {
+	readonly conversationId: string;
+	readonly turnNumber: number;
+	readonly taskId: string;
+	readonly recordedAt: string;
+	readonly taskClass: TaskClass;
+	readonly dataClass: DataClass;
+	readonly requiresMcpIsolation: boolean;
+	readonly actualRouteClass: RouteClass;
+	readonly actualMechanism: string;
+	readonly actualCandidateId: string | null;
+	readonly actualHarness: string | null;
+	readonly actualProvider: string | null;
+	readonly actualModel: string | null;
+	readonly actualEffort: ReasoningEffort | null;
+	readonly actualBackpackFingerprint: string | null;
+	readonly corpus: SupervisedExperienceCorpus;
+	readonly discoveredCandidates?: readonly DiscoveredModelCandidate[];
+	readonly availableClis?: ReadonlySet<string>;
+	readonly quotas?: readonly QuotaSnapshot[];
+	readonly providers?: readonly ProviderAuthSummary[];
+	readonly verifiedLocalEgressProviders?: ReadonlySet<string>;
+	readonly verifiedPrivacyOverrides?: Record<string, PrivacyAttestationOverride>;
+	readonly verifiedCommandCodeResidualsClean?: boolean;
+	readonly minSamplesForEstimates?: number;
+}
+
+/**
+ * Produces a strictly read-only `ShadowLearningRecommendationRecord` comparing the active
+ * controller decision against the supervised predictor & multi-provider selector WITHOUT
+ * triggering execution, mutating controller policy, or auto-approving changes.
+ */
+export function buildShadowLearningRecommendation(
+	input: ShadowEvaluationInput,
+): ShadowLearningRecommendationRecord {
+	const actualHarness = input.actualHarness?.toLowerCase() ?? null;
+	const actualProvider = input.actualProvider?.toLowerCase() ?? null;
+	const actualCanon = normalizeCanonicalModelName(input.actualModel, actualProvider);
+	const minSamples = input.minSamplesForEstimates ?? 3;
+
+	const pred = predictTaskOutcome(input.corpus, {
+		taskClass: input.taskClass,
+		dataClass: input.dataClass,
+		routeClass: input.actualRouteClass,
+		harness: actualHarness,
+		provider: actualProvider,
+		model: input.actualModel,
+		effort: input.actualEffort,
+		minEvidenceSamples: minSamples,
+	});
+
+	let alternativesConsidered: ShadowLearningRecommendationRecord["alternativesConsidered"] = [];
+	let recRoute: RouteClass = input.actualRouteClass;
+	let recCandidateId: string | null = input.actualCandidateId;
+	let recHarness: string | null = actualHarness;
+	let recProvider: string | null = actualProvider;
+	let recModel: string | null = input.actualModel;
+	const recEffort: ReasoningEffort | null = input.actualEffort;
+	let abstained = input.actualRouteClass === "R3_ABSTAIN";
+	const abstentionReasons: string[] = [...pred.abstentionReasons];
+
+	if (input.discoveredCandidates && input.discoveredCandidates.length > 0 && input.availableClis) {
+		const sel = selectMultiProviderCandidates({
+			dataClass: input.dataClass,
+			taskClass: input.taskClass,
+			requiresMcpIsolation: input.requiresMcpIsolation,
+			candidates: input.discoveredCandidates,
+			availableClis: input.availableClis,
+			quotas: input.quotas,
+			providers: input.providers,
+			verifiedLocalEgressProviders: input.verifiedLocalEgressProviders,
+			verifiedPrivacyOverrides: input.verifiedPrivacyOverrides,
+			verifiedCommandCodeResidualsClean: input.verifiedCommandCodeResidualsClean,
+			corpus: input.corpus,
+			baseline:
+				actualHarness && actualProvider && input.actualModel
+					? {
+							harness: actualHarness,
+							provider: actualProvider,
+							model: input.actualModel,
+							effort: input.actualEffort,
+						}
+					: undefined,
+		});
+		alternativesConsidered = sel.allEvaluated.map((c) => ({
+			candidateId: c.candidateId,
+			harness: c.harness,
+			provider: c.provider,
+			model: c.profileModel,
+			billingKind: c.billingKind,
+			stageReached: c.reachedStage,
+			compatible: c.stagePass.compatible,
+			economicUtilityScore: c.expectedScore,
+			expectedCostPerVerifiedPassUsdEq: c.economicBreakdown?.expectedCostPerVerifiedPassUsdEq ?? null,
+			availabilityRate: c.providerAvailabilityRate,
+			blockingReasons: c.blockingReasons,
+			warnings: c.warnings,
+		}));
+
+		if (input.actualRouteClass === "R0_DIRECT_TOOL") {
+			recRoute = "R0_DIRECT_TOOL";
+		} else if (sel.orderedCompatible.length === 0) {
+			abstained = true;
+			recRoute = "R3_ABSTAIN";
+			recCandidateId = null;
+			recHarness = null;
+			recProvider = null;
+			recModel = null;
+			abstentionReasons.push("No compatible multi-provider candidate passed readiness and privacy gates.");
+		} else {
+			const top = sel.orderedCompatible[0];
+			const actualIsThrottled =
+				pred.providerAvailability.rateLimit429Count > 0 ||
+				(pred.providerAvailability.availabilityRate !== null &&
+					pred.providerAvailability.availabilityRate < 0.75);
+			const topBeatsByUtility =
+				top.candidateId !== input.actualCandidateId &&
+				(actualIsThrottled ||
+					(top.provider !== actualProvider && (top.expectedScore ?? 0) > 0.75));
+			if (topBeatsByUtility) {
+				recCandidateId = top.candidateId;
+				recHarness = top.harness;
+				recProvider = top.provider;
+				recModel = top.profileModel;
+			}
+		}
+	}
+
+	const changedAxes: ShadowDecisionDiffAxis[] = [];
+	if (recRoute !== input.actualRouteClass) changedAxes.push("route");
+	if (abstained && input.actualRouteClass !== "R3_ABSTAIN") changedAxes.push("abstain");
+	if ((recHarness ?? null) !== actualHarness) changedAxes.push("harness");
+	if ((recProvider ?? null) !== actualProvider) changedAxes.push("provider");
+	if (
+		normalizeCanonicalModelName(recModel, recProvider) !== actualCanon &&
+		recModel !== input.actualModel
+	) {
+		changedAxes.push("model");
+	}
+	if (recEffort !== input.actualEffort) changedAxes.push("effort");
+
+	const differs = changedAxes.length > 0;
+	const causalEligibleSamples = input.corpus.normalizedEntries.filter(
+		(e) => e.eligibilityDimensions.causalEligible,
+	).length;
+	const consumptionEligibleSamples = input.corpus.normalizedEntries.filter(
+		(e) => e.eligibilityDimensions.consumptionEligible,
+	).length;
+	const availabilityObservedSamples = input.corpus.normalizedEntries.filter(
+		(e) => e.eligibilityDimensions.availabilityEligible,
+	).length;
+	const excludedCompromisedOrSynthetic = input.corpus.normalizedEntries.filter(
+		(e) =>
+			e.bucket === "simulated_or_synthetic" ||
+			e.bucket === "compromised_excluded_from_causal",
+	).length;
+
+	return {
+		schemaVersion: 1,
+		shadowId: `shd-${randomUUID()}`,
+		conversationId: input.conversationId,
+		turnNumber: input.turnNumber,
+		taskId: input.taskId,
+		recordedAt: input.recordedAt,
+		shadowOnlyZeroExecutionAuthority: true,
+		autoApplyForbidden: true,
+		actualDecision: {
+			routeClass: input.actualRouteClass,
+			mechanism: input.actualMechanism,
+			candidateId: input.actualCandidateId,
+			harness: actualHarness,
+			provider: actualProvider,
+			model: input.actualModel,
+			effort: input.actualEffort,
+			backpackFingerprint: input.actualBackpackFingerprint,
+		},
+		predictorRecommendation: {
+			recommendedRoute: recRoute,
+			recommendedCandidateId: recCandidateId,
+			recommendedHarness: recHarness,
+			recommendedProvider: recProvider,
+			recommendedModel: recModel,
+			recommendedEffort: recEffort,
+			abstained,
+			preStepPrediction: pred,
+		},
+		alternativesConsidered,
+		decisionDiff: {
+			differs,
+			changedAxes,
+			epistemicStatus: differs ? "unobserved_counterfactual" : "observed",
+			summary: differs
+				? `Shadow diverges on [${changedAxes.join(", ")}] -> counterfactual suggestion "${recCandidateId ?? recRoute}" (zero authority applied).`
+				: `Shadow matches active controller decision (${input.actualRouteClass}, zero authority applied).`,
+		},
+		evidenceSummary: {
+			totalCorpusEntries: input.corpus.normalizedEntries.length,
+			causalEligibleSamples,
+			consumptionEligibleSamples,
+			availabilityObservedSamples,
+			targetMatchedOutcomeSamples: pred.eligibleOutcomeSampleSize,
+			excludedCompromisedOrSynthetic,
+			matchPrecision: pred.matchPrecision,
+			confidenceGrade: pred.confidenceGrade,
+		},
+		uncertaintyAndRisks: {
+			sufficientEvidence: pred.sufficientEvidence,
+			interruptionRiskRate: pred.interruptionRiskRate,
+			reworkRiskRate: pred.reworkRiskRate,
+			rateLimit429Count: pred.providerAvailability.rateLimit429Count,
+			calibrationWarning:
+				pred.eligibleOutcomeSampleSize < 15
+					? `Sample size n=${pred.eligibleOutcomeSampleSize} < 15: descriptive ranges only; probabilities are NOT calibrated.`
+					: "Sufficient cohort size for exploratory scoring.",
+		},
+		abstentionReasons: [...new Set(abstentionReasons)],
+	};
+}
+
+// ---------------------------------------------------------------------------
+// 7. Multi-Provider Matrix, Non-Secret Readiness Probes & Replay Benchmark
+// ---------------------------------------------------------------------------
+
+export interface MultiProviderValidationMatrixEntry {
+	readonly armId: string;
+	readonly providerLabel: string;
+	readonly harness: string;
+	readonly cliVersionExpected: string | null;
+	readonly providerId: string;
+	readonly candidateModel: string;
+	readonly billingModel: BillingModel;
+	readonly billingKind: BillingKind;
+	readonly effortSupported: readonly ReasoningEffort[];
+	readonly referenceTierPricingPer1M: { input: number | null; output: number | null };
+	readonly observedHostQuotaBaseline: string;
+	readonly capsuleIsolation: CapsuleIsolationLevel;
+	readonly isolationCaveat: string;
+	readonly privacyAndZdrStatus: string;
+	readonly maxAuthorizedDataClassWithoutExtraAttestation: DataClass;
+}
+
+/**
+ * Builds the canonical offline validation matrix for P04.2:
+ * CommandCode, OpenCode Go, cheap OpenRouter, OpenCode Zen free baseline, and Codex.
+ */
+export function buildP042MultiProviderMatrix(): readonly MultiProviderValidationMatrixEntry[] {
+	return [
+		{
+			armId: "zen-free-baseline",
+			providerLabel: "OpenCode Zen (Free Baseline)",
+			harness: "opencode",
+			cliVersionExpected: "2.5.1",
+			providerId: "opencode",
+			candidateModel: "opencode/deepseek-v4.1-flash-free",
+			billingModel: "api",
+			billingKind: "free",
+			effortSupported: ["low", "medium", "high"],
+			referenceTierPricingPer1M: { input: 0, output: 0 },
+			observedHostQuotaBaseline: "unknown (free tier subject to upstream HTTP 429)",
+			capsuleIsolation: "certified",
+			isolationCaveat: "XDG-isolated capsule verified in P01.3 and P03.3.",
+			privacyAndZdrStatus: "Catalog free-private (ZDR & no-training documented 2026-12-10; experimental D0 until runtime SLA attested).",
+			maxAuthorizedDataClassWithoutExtraAttestation: "D1",
+		},
+		{
+			armId: "opencode-go-plan",
+			providerLabel: "OpenCode Go (Subscription Plan)",
+			harness: "opencode",
+			cliVersionExpected: "2.5.1",
+			providerId: "opencode-go",
+			candidateModel: "opencode-go/muse-ember-1.1-free",
+			billingModel: "plan",
+			billingKind: "subscription",
+			effortSupported: ["low", "medium", "high"],
+			referenceTierPricingPer1M: { input: 0, output: 0 },
+			observedHostQuotaBaseline: "unknown (subscription window telemetry unavailable in opencode status)",
+			capsuleIsolation: "certified",
+			isolationCaveat: "XDG-isolated capsule via opencode harness.",
+			privacyAndZdrStatus: "No-training with 30-day retention (NOT zero retention -> disallowed on D2/D3 without upgrade).",
+			maxAuthorizedDataClassWithoutExtraAttestation: "D1",
+		},
+		{
+			armId: "openrouter-cheap-api",
+			providerLabel: "OpenRouter (Ultra-Cheap Metered API)",
+			harness: "opencode",
+			cliVersionExpected: "2.5.1",
+			providerId: "openrouter",
+			candidateModel: "openrouter/deepseek/deepseek-v4.1-flash-1017",
+			billingModel: "api",
+			billingKind: "low_cost_api",
+			effortSupported: ["low", "medium", "high"],
+			referenceTierPricingPer1M: { input: 0.02, output: 0.2 },
+			observedHostQuotaBaseline: "metered API credit cap (hard USD cap enforced by controller/provider)",
+			capsuleIsolation: "certified",
+			isolationCaveat: "XDG-isolated capsule via opencode harness.",
+			privacyAndZdrStatus: "Positive tariff verified ONLY; ZDR/no-training UNPROVEN until upstream provider route attestation is configured (fails D1/D2 without explicit override).",
+			maxAuthorizedDataClassWithoutExtraAttestation: "D0",
+		},
+		{
+			armId: "commandcode-subscription",
+			providerLabel: "CommandCode (Subscription Plan)",
+			harness: "commandcode",
+			cliVersionExpected: "1.96.1",
+			providerId: "command-code",
+			candidateModel: "deepseek/deepseek-v4.1-flash",
+			billingModel: "plan",
+			billingKind: "subscription",
+			effortSupported: ["low", "medium", "high", "max"],
+			referenceTierPricingPer1M: { input: 0, output: 0 },
+			observedHostQuotaBaseline: "5h=100%, week=96.92% (per host inventory snapshot; refresh live pre-pilot)",
+			capsuleIsolation: "partial",
+			isolationCaveat: "cmdc v1.96.1 lacks CLI flag to suppress ~/.commandcode/mcp.json (`engram`, `idu-pi`, `blender`) and config/AGENTS residuals.",
+			privacyAndZdrStatus: "Subscription tariff known ONLY; ZDR/no-training unproven without enterprise terms attestation + residual cleanup.",
+			maxAuthorizedDataClassWithoutExtraAttestation: "D0",
+		},
+		{
+			armId: "codex-higher-capacity",
+			providerLabel: "Codex (Higher-Capacity Subscription)",
+			harness: "codex",
+			cliVersionExpected: "0.177.3",
+			providerId: "openai-codex",
+			candidateModel: "gpt-6.3-astra",
+			billingModel: "plan",
+			billingKind: "subscription",
+			effortSupported: ["low", "medium", "high"],
+			referenceTierPricingPer1M: { input: null, output: null },
+			observedHostQuotaBaseline: "plus 5h=100%, week=93% (per host inventory snapshot; reserve 20%/25%)",
+			capsuleIsolation: "stock_with_residuals",
+			isolationCaveat: "Isolated CODEX_HOME reduces user residuals; mandatory rules stay enforced (`--sandbox workspace-write --ask-for-approval never`).",
+			privacyAndZdrStatus: "Paid plan without automatic ZDR claim unless explicit enterprise/ZDR attestation override is supplied.",
+			maxAuthorizedDataClassWithoutExtraAttestation: "D0",
+		},
+	];
+}
+
+export interface MultiProviderProbeObservation {
+	readonly armId: string;
+	readonly harness: string;
+	readonly providerId: string;
+	readonly cliAvailable: boolean;
+	readonly observedCliVersion: string | null;
+	readonly authConfigured: boolean;
+	readonly secretsRedacted: true;
+	readonly endpointReachable: boolean | null;
+	readonly lastObservedHttpStatus: number | null;
+	readonly rateLimited429: boolean;
+	readonly residualWarnings: readonly string[];
+}
+
+export interface MultiProviderProbeExecutor {
+	checkCliVersion(harness: string): { available: boolean; version: string | null };
+	checkAuthConfigured(harness: string, providerId: string): boolean;
+	checkEndpointHttpStatus?(harness: string, providerId: string): number | null;
+	inspectCommandCode?(homeDir?: string): CommandCodeResidualInspection;
+}
+
+/**
+ * Runs strictly non-secret readiness probes across the P04.2 matrix without executing
+ * model inferences or reading/emitting raw API keys, OAuth tokens, or cookies.
+ */
+export function probeMultiProviderReadiness(params: {
+	executor: MultiProviderProbeExecutor;
+	homeDir?: string;
+}): readonly MultiProviderProbeObservation[] {
+	const matrix = buildP042MultiProviderMatrix();
+	return matrix.map((arm) => {
+		const cli = params.executor.checkCliVersion(arm.harness);
+		const authConfigured = params.executor.checkAuthConfigured(arm.harness, arm.providerId);
+		const httpStatus = params.executor.checkEndpointHttpStatus
+			? params.executor.checkEndpointHttpStatus(arm.harness, arm.providerId)
+			: null;
+		const rateLimited429 = httpStatus === 429;
+		const endpointReachable = httpStatus === null ? null : httpStatus >= 200 && httpStatus < 500;
+		const residualWarnings: string[] = [];
+		if (arm.harness === "commandcode") {
+			const insp = params.executor.inspectCommandCode
+				? params.executor.inspectCommandCode(params.homeDir)
+				: inspectCommandCodeResiduals(
+						params.homeDir
+							? { homeDir: params.homeDir }
+							: { declaredActiveMcps: ["engram", "idu-pi", "blender"], agentsMdPresent: true, configJsonPresent: true },
+					);
+			residualWarnings.push(...insp.residualsDetected);
+		}
+		if (rateLimited429) {
+			residualWarnings.push(`HTTP 429 rate-limit reported for "${arm.providerId}" (no retry bypass allowed).`);
+		}
+		return {
+			armId: arm.armId,
+			harness: arm.harness,
+			providerId: arm.providerId,
+			cliAvailable: cli.available,
+			observedCliVersion: cli.version,
+			authConfigured,
+			secretsRedacted: true,
+			endpointReachable,
+			lastObservedHttpStatus: httpStatus,
+			rateLimited429,
+			residualWarnings,
+		};
+	});
+}
+
+export interface PredictorVsFixedRulesEvaluation {
+	readonly schemaVersion: 1;
+	readonly totalSteps: number;
+	readonly sufficientPredictionSteps: number;
+	readonly predictionCoverageRate: number;
+	readonly abstentionSteps: number;
+	readonly abstentionRate: number;
+	readonly discrepancyStepsVsObservedController: number;
+	readonly discrepancyRateVsObservedController: number;
+	readonly evaluatedNumericErrorSteps: number;
+	readonly observedNewTokenMae: number | null;
+	readonly observedLatencyMsMae: number | null;
+	readonly calibrationStatus: "uncalibrated_low_sample_exploratory" | "exploratory_candidate";
+	readonly fixedBaselines: Record<
+		FixedComparisonBaselineId,
+		{ readonly observedSteps: number; readonly unobservedCounterfactualSteps: number }
+	>;
+	readonly methodologyCaveat: string;
+}
+
+/**
+ * Evaluates predictor coverage, discrepancy, and prediction error STRICTLY on non-null observed
+ * empirical steps without pretending counterfactual baselines executed.
+ */
+export function evaluatePredictorVsFixedRules(
+	replay: ChronologicalOfflineReplayReport,
+): PredictorVsFixedRulesEvaluation {
+	const total = replay.steps.length;
+	let sufficientPredictionSteps = 0;
+	let discrepancySteps = 0;
+	let tokenErrorSum = 0;
+	let tokenErrorCount = 0;
+	let latencyErrorSum = 0;
+	let latencyErrorCount = 0;
+
+	const baselineCounts: Record<
+		FixedComparisonBaselineId,
+		{ observedSteps: number; unobservedCounterfactualSteps: number }
+	> = {
+		always_stock_minimal: { observedSteps: 0, unobservedCounterfactualSteps: 0 },
+		always_direct_or_r0: { observedSteps: 0, unobservedCounterfactualSteps: 0 },
+		always_traditional_heavy: { observedSteps: 0, unobservedCounterfactualSteps: 0 },
+	};
+
+	for (const step of replay.steps) {
+		if (step.preStepPrediction.sufficientEvidence) {
+			sufficientPredictionSteps += 1;
+			if (
+				step.epistemicStatus === "observed" &&
+				typeof step.observedOutcome.newTokens === "number" &&
+				step.preStepPrediction.newTokens
+			) {
+				tokenErrorSum += Math.abs(step.observedOutcome.newTokens - step.preStepPrediction.newTokens.median);
+				tokenErrorCount += 1;
+			}
+			if (
+				step.epistemicStatus === "observed" &&
+				typeof step.observedOutcome.latencyMs === "number" &&
+				step.preStepPrediction.latencyMs
+			) {
+				latencyErrorSum += Math.abs(step.observedOutcome.latencyMs - step.preStepPrediction.latencyMs.median);
+				latencyErrorCount += 1;
+			}
+		}
+		if (step.epistemicStatus === "unobserved_counterfactual") {
+			discrepancySteps += 1;
+		}
+		for (const bId of ["always_stock_minimal", "always_direct_or_r0", "always_traditional_heavy"] as const) {
+			if (step.baselineComparisons[bId].epistemicStatus === "observed") {
+				baselineCounts[bId].observedSteps += 1;
+			} else {
+				baselineCounts[bId].unobservedCounterfactualSteps += 1;
+			}
+		}
+	}
+
+	const round3 = (v: number): number => Math.round(v * 1000) / 1000;
+	return {
+		schemaVersion: 1,
+		totalSteps: total,
+		sufficientPredictionSteps,
+		predictionCoverageRate: total > 0 ? round3(sufficientPredictionSteps / total) : 0,
+		abstentionSteps: replay.abstainedSteps,
+		abstentionRate: total > 0 ? round3(replay.abstainedSteps / total) : 0,
+		discrepancyStepsVsObservedController: discrepancySteps,
+		discrepancyRateVsObservedController: total > 0 ? round3(discrepancySteps / total) : 0,
+		evaluatedNumericErrorSteps: Math.max(tokenErrorCount, latencyErrorCount),
+		observedNewTokenMae: tokenErrorCount > 0 ? Math.round(tokenErrorSum / tokenErrorCount) : null,
+		observedLatencyMsMae: latencyErrorCount > 0 ? Math.round(latencyErrorSum / latencyErrorCount) : null,
+		calibrationStatus:
+			sufficientPredictionSteps < 15 ? "uncalibrated_low_sample_exploratory" : "exploratory_candidate",
+		fixedBaselines: baselineCounts,
+		methodologyCaveat:
+			"Counterfactual discrepancies & unobserved baseline steps stay strictly unmeasured until run in future paired arms; low-N descriptive error is non-calibrated.",
 	};
 }

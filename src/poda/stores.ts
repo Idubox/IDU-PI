@@ -36,6 +36,7 @@ import type {
 	PodaOperationalState,
 	PodaSessionIdentity,
 } from "./types.js";
+import type { ShadowLearningRecommendationRecord } from "./supervised-learning.js";
 
 const SECRET_PATTERNS: readonly RegExp[] = [
 	/\bsk-[A-Za-z0-9_-]{10,}\b/g,
@@ -150,6 +151,25 @@ export function getOperationalStatePath(stateRootDir: string, conversationId: st
 
 export function getExperimentalStorePath(stateRootDir: string): string {
 	return join(stateRootDir, "experimental", "experiences.jsonl");
+}
+
+export function getShadowRecommendationStorePath(stateRootDir: string): string {
+	return join(stateRootDir, "experimental", "shadow-recommendations.jsonl");
+}
+
+export function appendShadowRecommendationRecord(
+	stateRootDir: string,
+	record: ShadowLearningRecommendationRecord,
+): void {
+	appendCheckedJsonl(getShadowRecommendationStorePath(stateRootDir), record);
+}
+
+export function readShadowRecommendationRecords(
+	stateRootDir: string,
+): CheckedJsonlReadResult<ShadowLearningRecommendationRecord> {
+	return readCheckedJsonlWithRecovery<ShadowLearningRecommendationRecord>(
+		getShadowRecommendationStorePath(stateRootDir),
+	);
 }
 
 export function isProcessAlive(pid: number): boolean {

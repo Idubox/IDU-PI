@@ -52,6 +52,14 @@ import type {
 } from "./backpack-planner.js";
 import type { CodexRolloutTelemetrySummary } from "./codex-rollout.js";
 import type { EcosystemCatalogSnapshot } from "./ecosystem-catalog.js";
+import type { DiscoveredModelCandidate, ProviderAuthSummary } from "../optimizer/types.js";
+import type { QuotaSnapshot } from "../types.js";
+import type {
+	CommandCodeResidualInspection,
+	PrivacyAttestationOverride,
+	ShadowLearningRecommendationRecord,
+	SupervisedExperienceCorpus,
+} from "./supervised-learning.js";
 
 // ---------------------------------------------------------------------------
 // 1. Session Identity, Cache State & Absence Catch-Up (Conditions 5 & 6)
@@ -268,6 +276,8 @@ export interface PodaConversationTurn {
 	deliveredBackpack?: DeliveredBackpackReport | null;
 	/** Optional post-execution verified backpack usage report (P03.1). */
 	verifiedBackpackUsage?: VerifiedBackpackUsageReport | null;
+	/** P04.2 read-only supervised learning shadow recommendation (ZERO execution authority). */
+	shadowRecommendation?: ShadowLearningRecommendationRecord | null;
 	dataClass: DataClass;
 	/** Redacted/policy-scrubbed prompt summary (D3 content NEVER stored verbatim). */
 	redactedPrompt: string;
@@ -598,5 +608,24 @@ export interface PodaControllerConfig {
 	workerCapabilityBroker?: WorkerCapabilityBroker | null;
 	/** Optional prompt token budget for optional backpack capabilities. */
 	maxOptionalBackpackTokens?: number | null;
+	/**
+	 * P04.2: Optional read-only shadow learning configuration.
+	 * Records counterfactual supervised predictions & multi-provider recommendations per turn
+	 * WITHOUT granting execution authority, changing policy, or launching executors.
+	 */
+	shadowLearning?: {
+		readonly enabled: boolean;
+		readonly includeHistoricalT01ToT02b?: boolean;
+		readonly corpus?: SupervisedExperienceCorpus;
+		readonly discoveredCandidates?: readonly DiscoveredModelCandidate[];
+		readonly availableClis?: ReadonlySet<string>;
+		readonly quotas?: readonly QuotaSnapshot[];
+		readonly providers?: readonly ProviderAuthSummary[];
+		readonly verifiedLocalEgressProviders?: ReadonlySet<string>;
+		readonly verifiedPrivacyOverrides?: Record<string, PrivacyAttestationOverride>;
+		readonly verifiedCommandCodeResidualsClean?: boolean;
+		readonly commandCodeResiduals?: CommandCodeResidualInspection;
+		readonly minSamplesForEstimates?: number;
+	} | null;
 	nowFn?: () => string;
 }

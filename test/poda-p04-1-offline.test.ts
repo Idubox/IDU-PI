@@ -447,8 +447,27 @@ test("P04.1 #3: 5-stage multi-provider selector handles free, subscriptions (Com
 		historicalCorrections: [buildP033F2v2PartialPilotAvailabilityRecord(() => "2026-12-13T22:50:00.000Z")],
 	});
 
-	// S1 MCP isolation required -> commandcode (`partial` isolation) MUST fail stage 5 (`compatible`), while codex/opencode stay compatible,
-	// and non-throttled openrouter cheap API / codex subscription MUST outrank HTTP-429 opencode-zen free!
+	// Strict P04.2 rule: WITHOUT explicit privacy attestations, positive tariff alone does NOT unlock D1!
+	const resD1Unattested = selectMultiProviderCandidates({
+		dataClass: "D1",
+		taskClass: "multi_module",
+		requiresMcpIsolation: true,
+		candidates,
+		availableClis: availClis,
+		quotas,
+		corpus: corpus429,
+	});
+	assert.equal(
+		resD1Unattested.allEvaluated.find((c) => c.provider === "openrouter")?.billingAndTariffVerified,
+		true,
+	);
+	assert.equal(
+		resD1Unattested.allEvaluated.find((c) => c.provider === "openrouter")?.stagePass.authorized,
+		false,
+	);
+
+	// S1 MCP isolation required WITH explicit no-training attestations -> commandcode (`partial` isolation) MUST fail stage 5 (`compatible`),
+	// while codex/opencode stay compatible, and non-throttled openrouter cheap API / codex outrank HTTP-429 opencode-zen free!
 	const resS1 = selectMultiProviderCandidates({
 		dataClass: "D1",
 		taskClass: "multi_module",
@@ -461,6 +480,20 @@ test("P04.1 #3: 5-stage multi-provider selector handles free, subscriptions (Com
 		},
 		candidates,
 		availableClis: availClis,
+		verifiedPrivacyOverrides: {
+			"commandcode:command-code:deepseek/deepseek-v4.1-flash": {
+				noTrainingVerified: true,
+				zdrVerified: false,
+			},
+			"openrouter/deepseek/deepseek-v4.1-flash-1017": {
+				noTrainingVerified: true,
+				zdrVerified: false,
+			},
+			"codex:openai-codex:gpt-6.3-astra": {
+				noTrainingVerified: true,
+				zdrVerified: true,
+			},
+		},
 		quotas,
 		corpus: corpus429,
 	});

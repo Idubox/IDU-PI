@@ -51,13 +51,21 @@ import {
 } from "../routing-advisor.js";
 import {
 	appendConversationTurn,
+	appendShadowRecommendationRecord,
 	buildSessionIdentity,
 	getExperimentalStorePath,
+	getShadowRecommendationStorePath,
 	loadConversationHistory,
 	loadOperationalState,
+	readShadowRecommendationRecords,
 	saveOperationalState,
 	scrubTextForPersistence,
 } from "./stores.js";
+import {
+	buildShadowLearningRecommendation,
+	buildSupervisedExperienceCorpus,
+	type ShadowLearningRecommendationRecord,
+} from "./supervised-learning.js";
 import {
 	buildVerifiedBackpackUsageReport,
 	evaluateSessionContinuity,
@@ -211,6 +219,14 @@ export class PodaController {
 
 	public readPredictionDeviations() {
 		return readPredictionDeviations(this.getPredictionDeviationsStorePath());
+	}
+
+	public getShadowRecommendationsStorePath(): string {
+		return getShadowRecommendationStorePath(this.config.stateRootDir);
+	}
+
+	public readShadowRecommendations() {
+		return readShadowRecommendationRecords(this.config.stateRootDir);
 	}
 
 	/**
@@ -1459,6 +1475,52 @@ export class PodaController {
 		);
 		saveOperationalState(this.config.stateRootDir, this.state);
 
+		// 1.99 P04.2 Shadow-mode supervised prediction (strictly read-only, BEFORE appending current experience).
+		const realExpStorePath = join(
+			this.config.stateRootDir,
+			"experimental",
+			"p01-canary-real.jsonl",
+		);
+		let shadowRecommendation: ShadowLearningRecommendationRecord | null = null;
+		if (this.config.shadowLearning?.enabled) {
+			const slCfg = this.config.shadowLearning;
+			const shadowCorpus =
+				slCfg.corpus ??
+				buildSupervisedExperienceCorpus({
+					includeHistoricalT01ToT02b: slCfg.includeHistoricalT01ToT02b ?? true,
+					experiences: readExperienceRecords(realExpStorePath),
+				});
+			shadowRecommendation = buildShadowLearningRecommendation({
+				conversationId: this.config.conversationId,
+				turnNumber: params.turnNumber,
+				taskId: params.taskId,
+				recordedAt: params.timestamp,
+				taskClass: params.input.taskClass,
+				dataClass: params.effectiveDataClass,
+				requiresMcpIsolation: (params.plannedBackpack?.selected ?? []).some(
+					(s) => s.domain === "mcp_server" && s.deliveryModality === "expose",
+				),
+				actualRouteClass: params.route.recommendedRoute,
+				actualMechanism: params.route.recommendedMechanism,
+				actualCandidateId: params.route.selectedCandidateId,
+				actualHarness: params.experienceMeta?.candidate?.harness ?? null,
+				actualProvider: params.experienceMeta?.candidate?.privacy.effectiveProvider ?? null,
+				actualModel: params.experienceMeta?.candidate?.model ?? null,
+				actualEffort: params.plannedBackpack?.proposals.effort ?? null,
+				actualBackpackFingerprint: params.plannedBackpack?.backpackFingerprint ?? null,
+				corpus: shadowCorpus,
+				discoveredCandidates: slCfg.discoveredCandidates,
+				availableClis: slCfg.availableClis,
+				quotas: slCfg.quotas,
+				providers: slCfg.providers,
+				verifiedLocalEgressProviders: slCfg.verifiedLocalEgressProviders,
+				verifiedPrivacyOverrides: slCfg.verifiedPrivacyOverrides,
+				verifiedCommandCodeResidualsClean: slCfg.verifiedCommandCodeResidualsClean,
+				minSamplesForEstimates: slCfg.minSamplesForEstimates,
+			});
+			appendShadowRecommendationRecord(this.config.stateRootDir, shadowRecommendation);
+		}
+
 		// 2. Experimental memory episode (immutable append-only ExperienceRecord).
 		const experienceId = `exp-${randomUUID()}`;
 		const cand = params.experienceMeta?.candidate ?? null;
@@ -1755,6 +1817,7 @@ export class PodaController {
 			...(params.plannedBackpack ? { plannedBackpack: params.plannedBackpack } : {}),
 			...(params.deliveredBackpack ? { deliveredBackpack: params.deliveredBackpack } : {}),
 			...(verifiedBackpackUsage ? { verifiedBackpackUsage } : {}),
+			...(shadowRecommendation ? { shadowRecommendation } : {}),
 			dataClass: params.effectiveDataClass,
 			redactedPrompt: scrubTextForPersistence(params.input.prompt, params.effectiveDataClass)
 				.scrubbed,
