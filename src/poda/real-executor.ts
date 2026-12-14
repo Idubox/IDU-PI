@@ -52,6 +52,8 @@ import {
 	detectCodexWindowsSandboxMode,
 	prepareWorkerCapsule,
 	type CodexCapsuleProfile,
+	type PrepareWorkerCapsuleOptions,
+	type PreparedWorkerCapsule,
 } from "../worker-capsule.js";
 import {
 	inspectCodexRolloutForSession,
@@ -90,7 +92,7 @@ import type {
 
 export const EXPLICIT_LIVE_AUTH_TOKEN = "EXPLICIT_LIVE_AUTHORIZED" as const;
 
-export type SupportedRealStockHarness = "opencode" | "codex";
+export type SupportedRealStockHarness = "opencode" | "codex" | "pi";
 
 export interface UnknownQuotaCanaryException {
 	enabled: boolean;
@@ -261,6 +263,12 @@ export interface RealStockExecutorConfig {
 	expectedQuotaHarness?: string;
 	/** Transient in-memory env vars injected strictly into child `spawn()` env and scrubbed immediately after spawn (never logged/persisted). */
 	ephemeralEnvProvider?: () => Record<string, string>;
+	/** Isolate Pi `PI_CODING_AGENT_DIR` inside capsule dir (minimal `settings.json` + sanitized `models.json`). */
+	isolatePiAgentDir?: boolean;
+	/** Sanitized single-provider definition written into isolated `PI_CODING_AGENT_DIR/models.json`. */
+	piAgentProviderConfig?: PrepareWorkerCapsuleOptions["piAgentProviderConfig"];
+	/** Remove unrelated `*_API_KEY` env vars from child process env so isolated harness cannot fall back to unapproved providers. */
+	stripForeignProviderApiKeys?: boolean;
 	/**
 	 * Optional Codex capsule profile (P02.1.2):
 	 * - `"stock_with_residuals"` (default): traditional `--ignore-user-config` over `~/.codex`.
@@ -289,15 +297,15 @@ export interface RealStockExecutorConfig {
 export interface RealHarnessDriverSpec {
 	readonly harness: SupportedRealStockHarness;
 	readonly defaultMinIsolation: "certified" | "stock_with_residuals";
-	readonly streamEventType: "step_finish" | "turn.completed";
+	readonly streamEventType: "step_finish" | "turn.completed" | "turn_end";
 	readonly streamEventKind: StreamEventKind;
 	readonly inferenceCountSemantics: InferenceCountSemantics;
 	readonly supportsPerStepFirstStepCache: boolean;
 	isValidNativeSessionId(nativeId: string): boolean;
 	nativeSessionFormatHint: string;
 	buildExtraCodexConfigOverrides?(config: RealStockExecutorConfig): string[];
-	/** Optional post-processor for CLI args (e.g. enforcing Codex safe native sandbox flags without mutating traditional cmdline.ts). */
-	transformBuiltArgs?(args: string[], config: RealStockExecutorConfig): string[];
+	/** Optional post-processor for CLI args (e.g. enforcing Codex safe native sandbox flags or Pi strict isolation flags). */
+	transformBuiltArgs?(args: string[], config: RealStockExecutorConfig, capsule?: PreparedWorkerCapsule): string[];
 	nativeCliSandboxFlag?: string | null;
 	collectKnownHostResiduals?(homeDir: string | undefined): string[];
 	defaultQuotaReader?: () => Promise<QuotaSnapshot>;
@@ -387,6 +395,51 @@ export const REAL_HARNESS_DRIVERS: Record<SupportedRealStockHarness, RealHarness
 		},
 		collectKnownHostResiduals: collectCodexHostResiduals,
 		defaultQuotaReader: () => codexQuotaSource.read(),
+	},
+	pi: {
+		harness: "pi",
+		defaultMinIsolation: "stock_with_residuals",
+		streamEventType: "turn_end",
+		streamEventKind: "pi_turn_end",
+		inferenceCountSemantics: "step_events_not_proven_1to1_model_calls",
+		supportsPerStepFirstStepCache: true,
+		isValidNativeSessionId: (id) => /^[A-Za-z0-9_-]{8,}$/.test(id) || isUuid(id),
+		nativeSessionFormatHint: "Pi session ID",
+		transformBuiltArgs: (args, config, capsule) => {
+			const out: string[] = [];
+			const prov = config.modelAttestation.provider.trim();
+			for (let i = 0; i < args.length; i++) {
+				const cur = args[i];
+				if (cur === "--session-id" && config.isolatePiAgentDir) {
+					i += 1; // drop persistent --session-id when stateless --no-session is enforced
+					continue;
+				}
+				if (cur === "--model" && i + 1 < args.length) {
+					let nextModel = args[i + 1];
+					const prefix = `${prov}/`;
+					if (prov && nextModel.toLowerCase().startsWith(prefix.toLowerCase())) {
+						nextModel = nextModel.slice(prefix.length);
+					}
+					out.push("--model", nextModel);
+					i += 1;
+					continue;
+				}
+				out.push(cur);
+			}
+			const insertAt = Math.max(0, out.indexOf("-p"));
+			const extra: string[] = [];
+			if (capsule?.envOverrides?.PI_CODING_AGENT_DIR && !out.includes("--agent-dir")) {
+				extra.push("--agent-dir", capsule.envOverrides.PI_CODING_AGENT_DIR);
+			}
+			for (const flag of ["--no-prompt-templates", "--no-themes", "--no-approve"]) {
+				if (!out.includes(flag)) extra.push(flag);
+			}
+			if (config.isolatePiAgentDir && !out.includes("--session") && !out.includes("--fork") && !out.includes("--no-session")) {
+				extra.push("--no-session");
+			}
+			out.splice(insertAt, 0, ...extra);
+			return out;
+		},
 	},
 };
 
@@ -489,7 +542,7 @@ export function computeCacheReuseMetrics(
 	let denom: number | null = null;
 	let kind: CacheReuseDenominatorKind = "unknown";
 
-	if (normHarness === "opencode") {
+	if (normHarness === "opencode" || normHarness === "pi") {
 		if (tokens.inputTokens !== null) {
 			denom = tokens.inputTokens + read + (tokens.cacheWriteTokens ?? 0);
 			kind = "opencode_additive";
@@ -1295,7 +1348,7 @@ export function computeObservedGrossTokens(
 	const extraReasoning =
 		effectiveMode === "additive_disjoint" ? (tokens.reasoningTokens ?? 0) : 0;
 
-	if (norm === "opencode") {
+	if (norm === "opencode" || norm === "pi") {
 		return Math.max(tokens.totalTokens ?? 0, inp + out + extraReasoning + cRead + cWrite);
 	}
 	// Codex `inputTokens` ALREADY includes `cacheReadTokens` and `output` includes `reasoning` -> never double-count!
@@ -2009,6 +2062,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 		const isIsolatedCodexHome =
 			this.harness === "codex" && this.config.codexCapsuleProfile === "isolated_codex_home";
 		const isLiveNonTest = !this.config.testCommandOverride;
+		const tCapsuleInitStart = Date.now();
 		let compiledBackpack: CompiledBackpackCapsule | null = null;
 		let capsule;
 		if (plan.plannedBackpack && plan.ecosystemCatalog) {
@@ -2057,6 +2111,8 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				requireCodexAuthLink: this.config.requireCodexAuthLink ?? isLiveNonTest,
 				preserveForResume: isIsolatedCodexHome,
 				isolateOpenCodeDataHome: this.config.isolateOpenCodeDataHome,
+				isolatePiAgentDir: this.config.isolatePiAgentDir,
+				piAgentProviderConfig: this.config.piAgentProviderConfig,
 			});
 		}
 		if (this.config.isolateOpenCodeDataHome && this.harness === "opencode" && capsule.envOverrides.HOME) {
@@ -2066,6 +2122,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			capsule.envOverrides.XDG_DATA_HOME = isolatedDataHome;
 			capsule.envOverrides.OPENCODE_DB = join(isolatedOcDataDir, "opencode.db");
 		}
+		const capsuleInitMs = Date.now() - tCapsuleInitStart;
 		const deliveredBackpack: DeliveredBackpackReport | null = compiledBackpack?.deliveredReport ?? null;
 		let materializedSurfaceStats: MaterializedSurfaceStats | null = null;
 		if (compiledBackpack) {
@@ -2146,6 +2203,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 
 		const profile: IduProfile = {
 			harness: this.harness,
+			...(this.harness === "pi" ? { provider: this.config.modelAttestation.provider } : {}),
 			model: this.config.modelAttestation.model,
 			effort: this.config.modelAttestation.effort ?? undefined,
 			permissions: "workspace",
@@ -2170,7 +2228,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			capsuleCodexMcpOverrides: [...(capsule.codexMcpOverrides ?? []), ...extraCodexOverrides],
 		});
 		const finalArgs = this.driver.transformBuiltArgs
-			? this.driver.transformBuiltArgs(built.args, this.config)
+			? this.driver.transformBuiltArgs(built.args, this.config, capsule)
 			: built.args;
 
 		const ephemeralEnv = this.config.ephemeralEnvProvider ? this.config.ephemeralEnvProvider() : undefined;
@@ -2183,6 +2241,30 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				IDU_WORKER: "true",
 			},
 		});
+		if (this.config.stripForeignProviderApiKeys || this.config.isolatePiAgentDir) {
+			const foreignKeys = [
+				"OPENAI_API_KEY",
+				"GEMINI_API_KEY",
+				"GOOGLE_API_KEY",
+				"ANTHROPIC_API_KEY",
+				"OPENROUTER_API_KEY",
+				"XAI_API_KEY",
+				"GROQ_API_KEY",
+				"MINIMAX_API_KEY",
+				"ZAI_API_KEY",
+				"MOONSHOT_API_KEY",
+				"KIMI_API_KEY",
+				"MISTRAL_API_KEY",
+				"DEEPSEEK_API_KEY",
+				"OPENCODE_API_KEY",
+			];
+			const injectedKeys = new Set(Object.keys(ephemeralEnv ?? {}));
+			for (const fk of foreignKeys) {
+				if (!injectedKeys.has(fk)) {
+					delete env[fk];
+				}
+			}
+		}
 
 		const spawnTarget = this.config.testCommandOverride
 			? { command: this.config.testCommandOverride.command, args: this.config.testCommandOverride.args }
@@ -2317,18 +2399,28 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 
 			let lineBuffer = "";
 			let inspectedStdout = "";
+			let firstObservableEventMs: number | null = null;
 			const inspectJsonLine = (line: string) => {
 				inspectedStdout += `${line}\n`;
 				const trimmed = line.trim();
 				if (!trimmed.startsWith("{")) return;
 				try {
 					const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+					if (firstObservableEventMs === null) {
+						firstObservableEventMs = Math.max(0, Date.now() - startMs);
+					}
 					const type = typeof parsed.type === "string" ? parsed.type : "";
 
 					// P03.1-Live: Record non-secret tool names observed in stream events (never tool args/outputs!).
 					const partObj = parsed.part as Record<string, unknown> | undefined;
 					const itemObj = parsed.item as Record<string, unknown> | undefined;
 					if (
+						type === "tool_execution_start" &&
+						typeof parsed.toolName === "string" &&
+						parsed.toolName.trim()
+					) {
+						recordObservedToolEvent(parsed.toolName, parsed.args, undefined, null);
+					} else if (
 						(type === "tool_use" || partObj?.type === "tool") &&
 						typeof partObj?.tool === "string" &&
 						partObj.tool.trim()
@@ -2381,13 +2473,32 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 						observedServiceTier = echoedTier.trim();
 					}
 
-					// Condition 6: Detect unexpected model fallback in stream!
+					// Condition 6: Detect unexpected model or provider fallback in stream!
+					const msgObj = parsed.message as Record<string, unknown> | undefined;
+					const echoedProvider =
+						typeof msgObj?.provider === "string"
+							? msgObj.provider
+							: typeof parsed.provider === "string"
+								? parsed.provider
+								: null;
+					if (
+						echoedProvider &&
+						echoedProvider.trim().toLowerCase() !== this.config.modelAttestation.provider.trim().toLowerCase()
+					) {
+						triggerReactiveKill(
+							"unexpected_model_fallback",
+							`Detected unexpected provider "${echoedProvider}" != attested "${this.config.modelAttestation.provider}".`,
+						);
+						return;
+					}
 					const echoedModel =
 						typeof parsed.model === "string"
 							? parsed.model
 							: typeof (parsed.part as Record<string, unknown> | undefined)?.model === "string"
 								? String((parsed.part as Record<string, unknown>).model)
-								: null;
+								: typeof msgObj?.model === "string"
+									? String(msgObj.model)
+									: null;
 					if (
 						echoedModel &&
 						!echoedModel.toLowerCase().includes(this.config.modelAttestation.model.split("/").pop()!.toLowerCase())
@@ -2786,6 +2897,8 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				apiEquivalentUsd: null,
 				quotaDelta,
 				latencyMs,
+				capsuleInitMs,
+				timeToFirstObservableEventMs: firstObservableEventMs,
 			};
 		} finally {
 			// Clean up ephemeral capsules immediately; preserve isolated CODEX_HOME capsules
@@ -2889,6 +3002,30 @@ export class CodexRealStockExecutorAdapter extends RealStockExecutorAdapter {
 		super({
 			...config,
 			harness: "codex",
+			preventiveLimits: {
+				...config.preventiveLimits,
+				minAllowedIsolation: config.preventiveLimits.minAllowedIsolation ?? "stock_with_residuals",
+			},
+		});
+	}
+}
+
+/**
+ * Thin wrapper for Pi (`@earendil-works/pi-coding-agent` v1.10.0) using isolated
+ * `PI_CODING_AGENT_DIR` (`stock_with_residuals`), `--no-extensions --no-skills
+ * --no-prompt-templates --no-themes --no-context-files --no-mcp --no-approve`,
+ * foreign `*_API_KEY` stripping, and stream provider/model attestation checks.
+ */
+export class PiRealStockExecutorAdapter extends RealStockExecutorAdapter {
+	public override readonly harness = "pi" as const;
+
+	constructor(config: Omit<RealStockExecutorConfig, "harness"> & { harness?: SupportedRealStockHarness }) {
+		if (config.harness && config.harness !== "pi") {
+			throw new Error(`PiRealStockExecutorAdapter requires harness="pi", got "${config.harness}".`);
+		}
+		super({
+			...config,
+			harness: "pi",
 			preventiveLimits: {
 				...config.preventiveLimits,
 				minAllowedIsolation: config.preventiveLimits.minAllowedIsolation ?? "stock_with_residuals",

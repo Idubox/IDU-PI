@@ -221,6 +221,7 @@ export type InferenceCountSemantics =
 export type StreamEventKind =
 	| "opencode_step_finish"
 	| "codex_turn_completed"
+	| "pi_turn_end"
 	| "deterministic_none"
 	| "simulated"
 	| "unknown";
@@ -449,6 +450,10 @@ export interface PodaExecutorResponse {
 		resetsAtWeekly: string | null;
 	} | null;
 	latencyMs: number;
+	/** Time spent initializing capsule config before child process launch (`null` when not measured). */
+	capsuleInitMs?: number | null;
+	/** Time from child launch to first observable JSON stream event (`null` when 0 events or unknown). */
+	timeToFirstObservableEventMs?: number | null;
 	/** Planned CLI command/capsule info when running in dry-run mode (0 processes spawned). */
 	dryRunArtifact?: {
 		capsuleMode: CapsuleMode;

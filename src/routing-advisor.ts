@@ -200,6 +200,8 @@ export interface EconomicBreakdown {
 	quotaAttribution?: QuotaAttributionStatus;
 	/** End-to-end wall-clock latency in milliseconds, or `null` when unknown. */
 	latencyMs: number | null;
+	/** Elapsed milliseconds from process launch to first observable JSON/stream event (`null` if none/unknown). */
+	timeToFirstObservableEventMs?: number | null;
 	/** Optional fine-grained token telemetry (`null` fields mean unknown, NEVER coerced to 0). */
 	tokens?: TokenTelemetryBreakdown | null;
 	overhead: OverheadComponents;

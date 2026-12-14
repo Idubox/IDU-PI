@@ -1160,7 +1160,7 @@ export interface P043APilotExecutionSummary {
 }
 
 /** Reads local CommandCode key exclusively in memory; never logs or returns raw key in artifacts. */
-function readLocalCommandCodeKeyInMemory(homeDir: string): string | null {
+export function readLocalCommandCodeKeyInMemory(homeDir: string): string | null {
 	const ccAuthPath = join(homeDir, ".commandcode", "auth.json");
 	if (!existsSync(ccAuthPath)) return null;
 	try {
@@ -1173,7 +1173,7 @@ function readLocalCommandCodeKeyInMemory(homeDir: string): string | null {
 	}
 }
 
-async function probeCommandCodeBillingCheck(homeDir: string): Promise<P043ACommandCodeBillingCheck | null> {
+export async function probeCommandCodeBillingCheck(homeDir: string): Promise<P043ACommandCodeBillingCheck | null> {
 	const key = readLocalCommandCodeKeyInMemory(homeDir);
 	if (!key) return null;
 	try {

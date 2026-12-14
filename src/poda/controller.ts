@@ -1518,6 +1518,8 @@ export class PodaController {
 				capsuleIsolation: execRes.capsuleIsolation ?? selectedCandidate.capsuleIsolation,
 				capsuleResiduals: execRes.capsuleResiduals ?? [],
 				latencyMs: execRes.latencyMs,
+				capsuleInitMs: execRes.capsuleInitMs ?? selectedCandidate.economics.overhead.startupMs ?? null,
+				timeToFirstObservableEventMs: execRes.timeToFirstObservableEventMs ?? null,
 				changedFiles: execRes.changedFiles,
 				commitRef: execRes.commitRef ?? this.config.controllerCommitRef ?? null,
 				// Requirement #5: `verifiedPass` is STRICTLY `null` when no verification executed!
@@ -1575,6 +1577,8 @@ export class PodaController {
 			capsuleIsolation?: RouteCandidate["capsuleIsolation"];
 			capsuleResiduals?: string[];
 			latencyMs: number;
+			capsuleInitMs?: number | null;
+			timeToFirstObservableEventMs?: number | null;
 			changedFiles: string[];
 			commitRef: string | null;
 			verifiedPass: boolean | null;
@@ -1819,9 +1823,10 @@ export class PodaController {
 				quotaDeltaByAccount: params.experienceMeta?.quotaDeltaByAccount ?? {},
 				quotaAttribution: params.experienceMeta?.quotaAttribution ?? "not_applicable",
 				latencyMs: params.experienceMeta?.latencyMs ?? params.classification.latencyMs,
+				timeToFirstObservableEventMs: params.experienceMeta?.timeToFirstObservableEventMs ?? null,
 				tokens: params.telemetry.tokenUsage ?? null,
 				overhead: {
-					startupMs: null,
+					startupMs: params.experienceMeta?.capsuleInitMs ?? null,
 					startupUsdEq: null,
 					sessionSwitchUsdEq: null,
 					cacheLossUsdEq: params.route.cacheSwitchEconomics?.cacheLossUsdEq ?? null,

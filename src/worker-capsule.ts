@@ -51,6 +51,23 @@ export interface PrepareWorkerCapsuleOptions {
 	preserveForResume?: boolean;
 	/** Isolate OpenCode `XDG_DATA_HOME` & `OPENCODE_DB` inside capsule dir so host `auth.json`/`opencode.db` are bypassed. */
 	isolateOpenCodeDataHome?: boolean;
+	/** Isolate Pi `PI_CODING_AGENT_DIR` inside capsule dir (minimal `settings.json` + sanitized `models.json`, zero `auth.json`/`mcp.json`/`AGENTS.md`). */
+	isolatePiAgentDir?: boolean;
+	/** Optional sanitized provider definition written into isolated `PI_CODING_AGENT_DIR/models.json` referencing an env var name (NEVER raw secrets). */
+	piAgentProviderConfig?: {
+		providerId: string;
+		baseUrl: string;
+		api: string;
+		apiKeyEnvVar: string;
+		models: Array<{
+			id: string;
+			name?: string;
+			reasoning?: boolean;
+			input?: string[];
+			contextWindow?: number;
+			maxTokens?: number;
+		}>;
+	};
 }
 
 export interface PreparedWorkerCapsule {
@@ -942,16 +959,66 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 				GENTLE_PI_NO_SKILL_REGISTRY: "1",
 				GENTLE_SHELL_NO_AUTO_SETUP: "1",
 			};
+
+			const piResiduals: string[] = [];
+			let isolatedPiAgentDir: string | undefined;
+			if (options.isolatePiAgentDir) {
+				if (!capsuleDir) capsuleDir = createCapsuleDir(iduHome, options.runId);
+				isolatedPiAgentDir = join(capsuleDir, "pi-agent-dir");
+				mkdirSync(isolatedPiAgentDir, { recursive: true });
+				writeFileSync(
+					join(isolatedPiAgentDir, "settings.json"),
+					JSON.stringify(
+						{
+							quietStartup: true,
+							compaction: { enabled: true },
+							packages: [],
+							extensions: [],
+							skills: [],
+							prompts: [],
+							themes: [],
+						},
+						null,
+						2,
+					),
+					"utf8",
+				);
+				const providersObj: Record<string, unknown> = {};
+				if (options.piAgentProviderConfig) {
+					const pCfg = options.piAgentProviderConfig;
+					providersObj[pCfg.providerId] = {
+						baseUrl: pCfg.baseUrl,
+						api: pCfg.api,
+						apiKey: `$${pCfg.apiKeyEnvVar}`,
+						models: pCfg.models,
+					};
+				}
+				writeFileSync(
+					join(isolatedPiAgentDir, "models.json"),
+					JSON.stringify({ providers: providersObj }, null, 2),
+					"utf8",
+				);
+				envOverrides.PI_CODING_AGENT_DIR = isolatedPiAgentDir;
+				piResiduals.push(
+					"Pi built-in coding tools (read, bash, edit, write) remain active for workspace permissions; future PODA Pi cockpit stays strictly decoupled via isolated PI_CODING_AGENT_DIR.",
+				);
+				piResiduals.push(
+					"Pi binary retains compiled built-in provider names internally; enforced via explicit --provider/--model, stripped foreign API keys, and stream provider assertion.",
+				);
+			}
+
 			const configHash = computeConfigHash({
 				harness,
 				mode,
 				flags: [
 					"--no-extensions",
 					"--no-skills",
+					...(options.isolatePiAgentDir ? ["--no-prompt-templates", "--no-themes", "--no-approve", "--agent-dir"] : []),
 					"--no-context-files",
 					resolvedMcps.length > 0 ? "--mcp-config" : "--no-mcp",
 				],
 				mcpServers: selectedServers,
+				...(options.isolatePiAgentDir ? { isolatedPiAgentDir: Boolean(isolatedPiAgentDir) } : {}),
 			});
 
 			return {
@@ -965,8 +1032,8 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 					deniedMcps: denied,
 					resolvedMcps,
 					missingMcps,
-					isolation: "certified",
-					residuals: [],
+					isolation: options.isolatePiAgentDir ? "stock_with_residuals" : "certified",
+					residuals: piResiduals,
 					configHash,
 				},
 			};

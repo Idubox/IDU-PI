@@ -10,6 +10,7 @@ import { execSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { executeP043APilot } from "../dist/src/poda/p04-3-a-pilot.js";
+import { executeP043A2PiPilot } from "../dist/src/poda/p04-3-a-2-pi-pilot.js";
 
 function parseArg(flag, fallback) {
   const idx = process.argv.indexOf(flag);
@@ -27,27 +28,49 @@ const commitRef = parseArg("--commit-ref", (() => {
   }
 })());
 
+const pilotMode = parseArg("--pilot", "p043a");
 const enableCommandCodeLocal = process.argv.includes("--enable-commandcode-local");
 const executeCommandCodeA1A2 = process.argv.includes("--execute-commandcode-a1-a2");
+const executePiP1P2 = process.argv.includes("--execute-pi-p1-p2");
 
 mkdirSync(outputDir, { recursive: true });
-const summary = await executeP043APilot({
-  runId,
-  commitRef,
-  outputDir,
-  preflightDeps: enableCommandCodeLocal ? { enableCommandCodeLocalCredential: true } : undefined,
-  executeAuthorizedCommandCodeLive: enableCommandCodeLocal && executeCommandCodeA1A2,
-});
+if (pilotMode === "p043a2-pi") {
+  const summary = await executeP043A2PiPilot({
+    runId,
+    commitRef,
+    outputDir,
+    executeLive: executePiP1P2,
+  });
+  console.log(JSON.stringify({
+    blockId: summary.blockId,
+    runId: summary.runId,
+    commitRef: summary.commitRef,
+    preflightEligible: summary.preflight.eligible,
+    processesStarted: summary.processesStarted,
+    additionalMonetarySpendUsd: summary.additionalMonetarySpendUsd,
+    automaticSubstitutionsCount: summary.automaticSubstitutionsCount,
+    armStatuses: summary.armResults.map((r) => ({ armId: r.armId, status: r.status, verifiedPass: r.verifiedPass, executionOk: r.executionOk, timeToFirstObservableEventMs: r.timeToFirstObservableEventMs, latencyMs: r.latencyMs })),
+    outputDir,
+  }, null, 2));
+} else {
+  const summary = await executeP043APilot({
+    runId,
+    commitRef,
+    outputDir,
+    preflightDeps: enableCommandCodeLocal ? { enableCommandCodeLocalCredential: true } : undefined,
+    executeAuthorizedCommandCodeLive: enableCommandCodeLocal && executeCommandCodeA1A2,
+  });
 
-writeFileSync(join(outputDir, "SUMMARY.json"), JSON.stringify(summary, null, 2), "utf8");
-console.log(JSON.stringify({
-  runId: summary.runId,
-  commitRef: summary.commitRef,
-  processesStarted: summary.processesStarted,
-  additionalMonetarySpendUsd: summary.additionalMonetarySpendUsd,
-  automaticSubstitutionsCount: summary.automaticSubstitutionsCount,
-  eligibleArmIds: summary.preflight.eligibleArmIds,
-  excludedArmIds: summary.preflight.excludedArmIds,
-  armStatuses: summary.armResults.map((r) => ({ armId: r.armId, status: r.status, verifiedPass: r.verifiedPass, executionOk: r.executionOk })),
-  outputDir,
-}, null, 2));
+  writeFileSync(join(outputDir, "SUMMARY.json"), JSON.stringify(summary, null, 2), "utf8");
+  console.log(JSON.stringify({
+    runId: summary.runId,
+    commitRef: summary.commitRef,
+    processesStarted: summary.processesStarted,
+    additionalMonetarySpendUsd: summary.additionalMonetarySpendUsd,
+    automaticSubstitutionsCount: summary.automaticSubstitutionsCount,
+    eligibleArmIds: summary.preflight.eligibleArmIds,
+    excludedArmIds: summary.preflight.excludedArmIds,
+    armStatuses: summary.armResults.map((r) => ({ armId: r.armId, status: r.status, verifiedPass: r.verifiedPass, executionOk: r.executionOk })),
+    outputDir,
+  }, null, 2));
+}
