@@ -167,7 +167,8 @@ const zeroCheck = verifyCockpitZeroGenerativeRequests(
   desc.spec.cockpitPiAgentDir,
   desc.spec.cockpitNetAuditLogPath,
 );
-const opState = loadOperationalState(stateDir, convId);
+const opLoaded = loadOperationalState(stateDir, convId);
+const opState = opLoaded?.state ?? null;
 const history = loadConversationHistory(stateDir, convId);
 const sess = opState?.activeSessionId ? opState.sessions[opState.activeSessionId] : null;
 const authSessFiles = sess?.authorizedSessionDir && existsSync(sess.authorizedSessionDir)

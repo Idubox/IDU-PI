@@ -40,6 +40,7 @@ import { join } from "node:path";
 import { buildP01ToP05CorpusRecoveryProposal, buildP053CrossExecutorPrepSpec } from "./dist/src/poda/p05-2-continuity-prep.js";
 import { verifyCockpitZeroGenerativeRequests } from "./dist/src/poda/pi-cockpit-runtime.js";
 import { getDefaultBudgetLedgerPath, loadCumulativeLiveBudgetUsage } from "./dist/src/poda/real-executor.js";
+import { readExperienceRecords } from "./dist/src/routing-advisor.js";
 import { readCheckedJsonlWithRecovery, scanDirectoryForCredentialLeaks } from "./dist/src/poda/stores.js";
 
 const runDir = process.env.P052_RUN_DIR;
@@ -104,7 +105,7 @@ const summary = {
   turn1: t1,
   turn2: t2,
   experimentalPlanes: {
-    experiences: readExp("p01-canary-real.jsonl"),
+    experiences: existsSync(join(expDir, "p01-canary-real.jsonl")) ? { records: readExperienceRecords(join(expDir, "p01-canary-real.jsonl")) } : null,
     predictions: readExp("predictions.jsonl"),
     shadowRecommendations: readExp("shadow-recommendations.jsonl"),
     shadowDeviations: readExp("shadow-deviations.jsonl"),

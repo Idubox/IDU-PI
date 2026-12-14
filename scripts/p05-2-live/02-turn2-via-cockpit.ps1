@@ -39,8 +39,9 @@ const att = JSON.parse(readFileSync(join(artifactsDir, "preflight-attestation.js
 const preflight = JSON.parse(readFileSync(join(artifactsDir, "preflight-report.json"), "utf8"));
 const t1 = JSON.parse(readFileSync(join(artifactsDir, "turn1-result.json"), "utf8"));
 
-const prevSessId = t1?.operationalState?.activeSessionId;
-const prevNativeId = prevSessId ? t1?.operationalState?.sessions?.[prevSessId]?.nativeSessionId : null;
+const t1Op = t1?.operationalState?.state ?? t1?.operationalState ?? null;
+const prevSessId = t1Op?.activeSessionId ?? null;
+const prevNativeId = prevSessId ? t1Op?.sessions?.[prevSessId]?.nativeSessionId : null;
 if (!t1?.verifier1?.passed || !prevNativeId) {
   throw new Error("Turn 1 did not pass cleanly with a valid nativeSessionId; halting fail-closed before Turn 2.");
 }
@@ -170,7 +171,8 @@ const zeroCheck = verifyCockpitZeroGenerativeRequests(
   desc.spec.cockpitPiAgentDir,
   desc.spec.cockpitNetAuditLogPath,
 );
-const opState = loadOperationalState(stateDir, convId);
+const opLoaded = loadOperationalState(stateDir, convId);
+const opState = opLoaded?.state ?? null;
 const history = loadConversationHistory(stateDir, convId);
 const turn2Rec = history.records.at(-1) ?? null;
 const sess2 = opState?.activeSessionId ? opState.sessions[opState.activeSessionId] : null;
