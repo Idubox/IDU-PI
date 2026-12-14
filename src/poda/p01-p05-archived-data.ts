@@ -304,7 +304,8 @@ export const ARCHIVED_P01_TO_P05_META_BY_ID: Readonly<Record<string, ArchivedP01
 
 /**
  * Archived runs whose SUMMARY.json exists on disk with 0 ExperienceRecord lines written
- * (e.g. P043A-REAL-RUN-01 OpenCode 2.5.1 stall timeout at 150s prior to ExperienceRecord emission).
+ * A preflight exclusion is not a failed execution. The wall-clock interruption
+ * belongs to P043A1-CC-LIVE-01 (exp-dc97a66a-46c6-4bea-a72b-f83b5b058a10).
  */
 export const ARCHIVED_P01_TO_P05_MISSING_EVIDENCE_RUNS: ReadonlyArray<{
 	readonly milestone: string;
@@ -316,7 +317,7 @@ export const ARCHIVED_P01_TO_P05_MISSING_EVIDENCE_RUNS: ReadonlyArray<{
 		milestone: "P04.3-A",
 		runId: "P043A-REAL-RUN-01",
 		commitRef: "3d70814e1c89b41e5e41016aeba75b8aa795e9bc",
-		reason: "OpenCode v2.5.1 + CommandCode stalled until 150s timeout with 0 events and 0 ExperienceRecord rows persisted; recorded in inventory as missing_experience_jsonl.",
+		reason: "Preflight excluded the CommandCode arm (billing HTTP 401); 0 worker processes started across all arms. No ExperienceRecord expected. Source: poda-p04-3-a-evidence/SUMMARY.json.",
 	},
 ];
 

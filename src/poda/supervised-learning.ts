@@ -122,6 +122,8 @@ export interface NormalizedExperienceEntry {
 	readonly failureAttribution: FailureAttributionKind;
 	readonly providerRateLimited429: boolean;
 	readonly causalEligible: boolean;
+	/** Eligibility is a sample filter. Observational recovery never proves causation. */
+	readonly causalityDemonstrated: false;
 	readonly eligibilityDimensions: ExperienceEligibilityDimensions;
 	readonly reconciledOutcome: ReconciledOutcomeSummary;
 	readonly deferredFutureVerdictRedacted: boolean;
@@ -778,6 +780,7 @@ export function buildSupervisedExperienceCorpus(params: {
 			failureAttribution: attribution,
 			providerRateLimited429: rateLimited429,
 			causalEligible,
+			causalityDemonstrated: false,
 			eligibilityDimensions,
 			reconciledOutcome,
 			deferredFutureVerdictRedacted,

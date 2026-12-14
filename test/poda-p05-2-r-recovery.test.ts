@@ -21,7 +21,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createExperienceRecord } from "../src/routing-advisor.js";
+import { appendExperienceRecord, createExperienceRecord } from "../src/routing-advisor.js";
 import { DryRunPlanningExecutorAdapter } from "../src/poda/adapters.js";
 import { buildDefaultDryRunCandidates } from "../src/poda/cli-cockpit.js";
 import { PodaController } from "../src/poda/controller.js";
@@ -69,6 +69,45 @@ function makeTempDir(prefix: string): string {
 	return mkdtempSync(join(tmpdir(), prefix));
 }
 
+test("P05.3: a new real-store experience becomes verified only after the independent verdict", () => {
+	const root = makeTempDir("p053-recovery-");
+	try {
+		const load = (cutoffTimestamp: string) => buildSupervisedExperienceCorpus({
+			stateRootDir: root, includeRecoveredP01ToP05: true, cutoffTimestamp,
+			privacyContextFilter: { targetProjectId: "p053", targetDataClass: "D0", allowCrossProjectD0Benchmarks: true },
+		});
+		const before = load("2026-12-14T15:00:00Z");
+		const original = before.normalizedEntries.find(e => e.record.experienceId === "exp-f3b9c16c-ea6e-461d-bbd3-bb36f9a97b72")!.record;
+		const row = structuredClone(original);
+		const id = "exp-p053-synthetic";
+		const experience = { ...row, experienceId: id, recordedAt: "2026-12-14T15:01:00.000Z",
+			task: { ...row.task, taskId: "p053-unit" },
+			evidence: { ...row.evidence, experimentRunId: "p053", runId: "p053-turn1" } };
+		appendExperienceRecord(experience, join(root, "experimental", "p01-canary-real.jsonl"));
+		const read = (at: string) => load(at).normalizedEntries.find(e => e.record.experienceId === id);
+		assert.equal(read("2026-12-14T15:02:00Z")?.reconciledOutcome.effectiveVerifiedPass, null);
+		appendExternalVerificationReconciliation(getVerificationReconciliationStorePath(root),
+			createExternalVerificationReconciliationRecord({
+				availableAt: "2026-12-14T15:03:00.000Z", linkedExperienceId: id, experimentRunId: "p053",
+				unitId: "p053-unit", commitRef: null, corpusId: "fixture", verifierId: "independent",
+				verifierSha256Before: "a".repeat(64), verifierSha256After: "a".repeat(64), verifierTampered: false,
+				provenance: "offline test", internalOutcome: {
+					verifiedPass: null, visiblePass: null, hiddenPass: null, processTermination: "completed", functionalQualityStatus: "unverified",
+				},
+				externalVerdict: { passed: true, visiblePass: true, hiddenPass: true, requireRegressionTest: false, regressionTestAdded: null, defectSummary: null },
+			}));
+		assert.equal(read("2026-12-14T15:02:00Z")?.reconciledOutcome.effectiveVerifiedPass, null);
+		const after = load("2026-12-14T15:04:00Z");
+		assert.equal(after.normalizedEntries.length, before.normalizedEntries.length + 1);
+		const entry = after.normalizedEntries.find(e => e.record.experienceId === id)!;
+		assert.equal(entry.record.outcome.verifiedPass, null);
+		assert.equal(entry.reconciledOutcome.effectiveVerifiedPass, true);
+		assert.equal(entry.eligibilityDimensions.qualityEligible, true);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("P05.2-R: unified corpus recovers T01..T02b + 57 P01..P05 episodes with reconciled P05.2-LIVE turns and non-mutated raw verifiedPass", () => {
 	const proposal = buildP01ToP05CorpusRecoveryProposal();
 	assert.equal(proposal.implementedInLiveRuntime, true);
@@ -76,7 +115,13 @@ test("P05.2-R: unified corpus recovers T01..T02b + 57 P01..P05 episodes with rec
 
 	const corpus = buildRecoveredP01ToP05Corpus();
 	assert.equal(corpus.inventory.recoveredUniqueCount, 67);
-	assert.ok(corpus.inventory.missingEvidenceEntries.some((m) => m.runId === "P043A-REAL-RUN-01"));
+	const blocked = corpus.inventory.missingEvidenceEntries.find((m) => m.runId === "P043A-REAL-RUN-01");
+	assert.match(blocked?.reason ?? "", /HTTP 401.*0 worker/);
+	assert.doesNotMatch(blocked!.reason, /timeout|150s/);
+	const interrupted = corpus.normalizedEntries.filter(e => e.record.evidence.runId === "P043A1-CC-LIVE-01-A1-turn-1");
+	assert.equal(interrupted.length, 1);
+	assert.equal(interrupted[0]!.record.outcome.interruptionCause, "controller_reactive_limit:wall_clock");
+	assert.equal(interrupted[0]!.record.outcome.verifiedPass, false);
 	assert.equal(corpus.ignoredCorruptedCorrections, 0);
 
 	// Check P05.2-LIVE Turn 1 and Turn 2 reconciliations
@@ -95,6 +140,7 @@ test("P05.2-R: unified corpus recovers T01..T02b + 57 P01..P05 episodes with rec
 	assert.equal(t2.reconciledOutcome.effectiveVerifiedPass, true);
 	assert.equal(t1.eligibilityDimensions.qualityEligible, true);
 	assert.equal(t2.eligibilityDimensions.qualityEligible, true);
+	assert.equal(t1.causalityDemonstrated, false);
 
 	// Modality separation preserved without conflating stock_s0 and poda_resolve
 	const stockPiS0 = predictTaskOutcome(corpus, {
