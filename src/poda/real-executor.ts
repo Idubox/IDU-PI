@@ -150,7 +150,7 @@ export interface SessionCumulativeTelemetrySnapshot {
 	cumulativeGrossTokens: number | null;
 	cumulativeNewTokens: number | null;
 	cumulativeModelCalls: number | null;
-	provenance: "codex_turn_completed_and_rollout" | "codex_turn_completed" | "opencode_step_finish";
+	provenance: "codex_turn_completed_and_rollout" | "codex_turn_completed" | "opencode_step_finish" | "pi_turn_end";
 	capturedAt: string;
 }
 
@@ -542,10 +542,15 @@ export function computeCacheReuseMetrics(
 	let denom: number | null = null;
 	let kind: CacheReuseDenominatorKind = "unknown";
 
-	if (normHarness === "opencode" || normHarness === "pi") {
+	if (normHarness === "opencode") {
 		if (tokens.inputTokens !== null) {
 			denom = tokens.inputTokens + read + (tokens.cacheWriteTokens ?? 0);
 			kind = "opencode_additive";
+		}
+	} else if (normHarness === "pi") {
+		if (tokens.inputTokens !== null) {
+			denom = tokens.inputTokens + read + (tokens.cacheWriteTokens ?? 0);
+			kind = "pi_additive";
 		}
 	} else if (normHarness === "codex") {
 		if (tokens.inputTokens !== null) {
@@ -1289,10 +1294,9 @@ export function resolveReasoningAccountingMode(params: {
 	) {
 		return "additive_disjoint";
 	}
-	// If `extractUsage()` explicitly marked `streamReasoningMode === "unknown"` (because the raw
-	// stream omitted `total` while `0 < reasoning <= output`), do NOT let `extractUsage()`'s
-	// synthesized `totalTokens = input + output` masquerade as `"inclusive_in_output"`.
-	if (params.streamReasoningMode === "unknown") {
+	// If `extractUsage()` explicitly marked `streamReasoningMode === "unknown"` (or Pi synthesized
+	// `totalTokens = input + output + cacheRead + cacheWrite` client-side), do NOT mistake it for `inclusive_in_output`.
+	if (params.streamReasoningMode === "unknown" || normHarness === "pi") {
 		return "unknown";
 	}
 	if (
@@ -1436,7 +1440,9 @@ export function computeSessionIncrementalTelemetry(params: {
 			? params.rolloutTelemetry?.rolloutFileFound
 				? "codex_turn_completed_and_rollout"
 				: "codex_turn_completed"
-			: "opencode_step_finish";
+			: params.harness === "pi"
+				? "pi_turn_end"
+				: "opencode_step_finish";
 
 	// OpenCode emits per-turn additive step_finish frames (never session-cumulative across processes).
 	if (params.harness !== "codex") {
@@ -1469,7 +1475,7 @@ export function computeSessionIncrementalTelemetry(params: {
 			identityMatched: true,
 			monotonicityViolation: false,
 			monotonicityDetail: null,
-			provenance: "opencode_per_turn_native",
+			provenance: params.harness === "pi" ? "pi_per_turn_native" : "opencode_per_turn_native",
 			incrementalTokens: { ...params.observedTokens },
 			incrementalGrossTokens: curGross,
 			incrementalNewTokens: curNew,

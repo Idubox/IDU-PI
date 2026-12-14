@@ -1539,7 +1539,9 @@ export class PodaController {
 			usageEvidenceSource: execRes.rolloutTelemetry
 				? "codex_rollout"
 				: execRes.provenance === "real_stock_executor"
-					? "opencode_stream"
+					? selectedCandidate.harness === "pi"
+						? "pi_stream"
+						: "opencode_stream"
 					: execRes.verifiedUsedCapabilityIds || resolvedPreLaunchIds.length > 0
 						? "mixed"
 						: "unavailable",
@@ -1692,6 +1694,7 @@ export class PodaController {
 						domain === "methodology" ||
 						domain === "cli_model_profile" ||
 						((evidenceSource === "opencode_stream" ||
+							evidenceSource === "pi_stream" ||
 							evidenceSource === "codex_rollout" ||
 							evidenceSource === "deterministic_tool") &&
 							(domain === "skill" || domain === "memory" || domain === "auditor_or_strategy"))

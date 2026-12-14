@@ -169,7 +169,7 @@ export interface VerifiedBackpackUsageReport {
 	verifiedUsedIds: string[];
 	deliveredButUnusedIds: string[];
 	unverifiableDeliveredIds: string[];
-	evidenceSource: "codex_rollout" | "opencode_stream" | "deterministic_tool" | "mixed" | "unavailable";
+	evidenceSource: "codex_rollout" | "opencode_stream" | "pi_stream" | "deterministic_tool" | "mixed" | "unavailable";
 	/** Pure observational report — NEVER triggers autonomous self-editing. */
 	autonomousLearningApplied: false;
 }

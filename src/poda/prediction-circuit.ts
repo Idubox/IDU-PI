@@ -437,7 +437,12 @@ export type HistoricalCorrectionCategory =
 	| "execute_code_mode_telemetry_blindspot"
 	| "workspace_instruction_leak"
 	| "model_failure_interpretation_limit"
-	| "provider_rate_limit_http_429";
+	| "provider_rate_limit_http_429"
+	| "poda_resolver_failure"
+	| "model_format_error"
+	| "harness_bypass_success"
+	| "predictor_honest_abstention"
+	| "telemetry_contract_misattribution";
 
 export interface HistoricalEvidenceFinding {
 	readonly category: HistoricalCorrectionCategory;
@@ -621,6 +626,94 @@ export function buildP033F2v2PartialPilotAvailabilityRecord(
 				evidenceRefs: [
 					"poda-p03-3-pilot9-evidence/artifacts/f2v2-result.json",
 					"poda-p03-3-pilot9-evidence/poda-state/F2v2-B2-B-r1/experimental/p01-canary-real.jsonl",
+				],
+			},
+		],
+		nowFn,
+	});
+}
+
+/**
+ * Append-only historical correction for PODA P04.3-A.2 Pi + CommandCode live pilot (`P043A2-PI-LIVE-01`, commit `0837712`).
+ * - Strictly preserves both original `verifiedPass: false` outcomes untouched (NEVER flips FAIL to PASS).
+ * - Separates: PODA AST resolver failure (`P2`), prompt/verifier ambiguity, model format error (`P1`),
+ *   observed token/latency efficiency, Pi harness bypass success vs OpenCode stall, honest shadow predictor abstention,
+ *   and Pi telemetry contract labeling (`pi_additive`/`pi_turn_end`/`pi_stream`).
+ */
+export function buildP043A2PiLiveCorrectionRecord(
+	nowFn?: () => string,
+): HistoricalEvidenceCorrectionRecord {
+	return createHistoricalEvidenceCorrectionRecord({
+		targetRunId: "P043A2-PI-LIVE-01",
+		targetCommitRef: "08377122c45486d30b7c34f87e4c03e492a8e058",
+		targetExperienceIds: [
+			"exp-d8b64533-b219-4264-b8fb-8a1a8a9779d9",
+			"exp-c1b1af09-7495-4c0a-b670-218db71ea88f",
+		],
+		preservedOriginalVerdict: {
+			outcomeCategory: "model_failure",
+			verifiedPass: false,
+			historicalRecordsUntouched: true,
+		},
+		causalInterpretationCompromised: true,
+		findings: [
+			{
+				category: "poda_resolver_failure",
+				affectedUnits: ["P2"],
+				summary:
+					"resolveStructuralImpact(ast_only) missed ESM '.js'->'.ts' import edges in resolveImportTargetAbs and returned transitiveCallerFiles=[] with analysisComplete=true on the 2-hop chain src/index.ts -> src/reporter.ts -> src/invoice.ts -> src/tax.ts; P2 never received reporter/index transitive links from R0.",
+				evidenceRefs: [
+					"poda-p04-3-a-2-evidence/SUMMARY.json#armResults[1]",
+					"src/poda/structural-resolver.ts",
+				],
+			},
+			{
+				category: "prompt_verifier_ambiguity",
+				affectedUnits: ["P1", "P2"],
+				summary:
+					"P043A_TASK_SPEC_PROMPT phrased transitiveCallers as 'invoke a caller of computeTaxedTotal' (interpretable as 1-hop src/reporter.ts) and wrote 'exact sorted file path arrays' broadly, whereas verifyP043AFrozenCorpusOutput required recursive 2-hop closure ['src/index.ts', 'src/reporter.ts'].",
+				evidenceRefs: [
+					"src/poda/p04-3-a-pilot.ts#P043A_TASK_SPEC_PROMPT",
+					"src/poda/p04-3-a-pilot.ts#verifyP043AFrozenCorpusOutput",
+				],
+			},
+			{
+				category: "model_format_error",
+				affectedUnits: ["P1"],
+				summary:
+					"Under stock_s0 without R0, P1 serialized targetFile as an array ['src/tax.ts'] instead of scalar string 'src/tax.ts' (2 defects vs P2's 1 defect; both achieved runtimeOutputOk=true).",
+				evidenceRefs: [
+					"poda-p04-3-a-2-evidence/ws-P1/src/impact-report.json",
+					"poda-p04-3-a-2-evidence/state-P1/experimental/p01-canary-real.jsonl",
+				],
+			},
+			{
+				category: "harness_bypass_success",
+				affectedUnits: ["P1", "P2"],
+				summary:
+					"Replacing stalled OpenCode 2.5.1 (150,137ms wall_clock timeout, 0 events) with isolated Pi v1.10.0 on identical CommandCode deepseek/deepseek-v4.1-flash yielded 434-443ms TTFB and 15,913-22,354ms completion with purchasedCreditsDelta=0.",
+				evidenceRefs: [
+					"poda-p04-3-a-2-report.md",
+					"poda-p04-3-a-2-evidence/P043A2-PI-LIVE-01.live-budget.json",
+				],
+			},
+			{
+				category: "predictor_honest_abstention",
+				affectedUnits: ["P1", "P2"],
+				summary:
+					"Frozen pre-execution shadow predictor (poda-supervised-shadow p04.2.1) observed n=0 direct (pi, commandcode, deepseek-v4.1-flash) samples and honestly abstained from point/range estimates instead of extrapolating cross-harness.",
+				evidenceRefs: [
+					"poda-p04-3-a-2-evidence/SUMMARY.json#armResults[*].shadowPrediction",
+				],
+			},
+			{
+				category: "telemetry_contract_misattribution",
+				affectedUnits: ["P1", "P2"],
+				summary:
+					"P043A2-PI-LIVE-01 recorded Pi v1.10.0 turn_end telemetry using legacy OpenCode labels ('opencode_additive', 'opencode_step_finish', 'opencode_stream') and inferred reasoningAccountingMode='inclusive_in_output' from Pi's client-synthesized totalTokens=input+output+cacheRead+cacheWrite.",
+				evidenceRefs: [
+					"poda-p04-3-a-2-evidence/P043A2-PI-LIVE-01.live-budget.json",
+					"poda-p04-3-a-2-evidence/state-P2/operational/P043A2-PI-LIVE-01-P2.state.json",
 				],
 			},
 		],

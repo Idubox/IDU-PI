@@ -121,16 +121,32 @@ export function normalizeCanonicalModelName(model: string | null | undefined, pr
 	return norm.replace(/-free$/, "").replace(/:tee$/, "");
 }
 
+function findingTargetsRecord(
+	finding: HistoricalEvidenceCorrectionRecord["findings"][number],
+	rec: ExperienceRecord,
+): boolean {
+	if (!finding.affectedUnits || finding.affectedUnits.length === 0) return true;
+	const tid = rec.task.taskId;
+	const rid = rec.evidence?.runId ?? "";
+	return finding.affectedUnits.some(
+		(u) => tid === u || rid === u || tid.includes(`-${u}-`) || tid.endsWith(`-${u}`) || tid.includes(u),
+	);
+}
+
 function classifyRecordAttribution(
 	rec: ExperienceRecord,
 	corrections: readonly HistoricalEvidenceCorrectionRecord[],
 ): { attribution: FailureAttributionKind; rateLimited429: boolean } {
-	const has429 = corrections.some((c) => c.findings.some((f) => f.category === "provider_rate_limit_http_429"));
-	const hasSpecAmbiguity = corrections.some((c) => c.findings.some((f) => f.category === "prompt_verifier_ambiguity"));
-	const hasControllerLeakOrBlindspot = corrections.some((c) =>
-		c.findings.some(
-			(f) => f.category === "workspace_instruction_leak" || f.category === "execute_code_mode_telemetry_blindspot",
-		),
+	const allFindings = corrections.flatMap((c) => c.findings);
+	const unitSpecific = allFindings.filter((f) => findingTargetsRecord(f, rec));
+	const activeFindings = unitSpecific.length > 0 ? unitSpecific : allFindings;
+
+	const has429 = activeFindings.some((f) => f.category === "provider_rate_limit_http_429");
+	const hasResolverDefect = activeFindings.some((f) => f.category === "poda_resolver_failure");
+	const hasModelFormatDefect = activeFindings.some((f) => f.category === "model_format_error");
+	const hasSpecAmbiguity = activeFindings.some((f) => f.category === "prompt_verifier_ambiguity");
+	const hasControllerLeakOrBlindspot = activeFindings.some(
+		(f) => f.category === "workspace_instruction_leak" || f.category === "execute_code_mode_telemetry_blindspot",
 	);
 	const failClass = (rec.outcome.failureClass ?? "").toLowerCase();
 	const interCause = (rec.outcome.interruptionCause ?? "").toLowerCase();
@@ -146,14 +162,17 @@ function classifyRecordAttribution(
 	) {
 		return { attribution: "budget_or_quota", rateLimited429: false };
 	}
+	if (hasResolverDefect || /tool|resolver|codegraph|unknown_tool/.test(failClass)) {
+		return { attribution: "tool_or_resolver", rateLimited429: false };
+	}
+	if (hasModelFormatDefect && !hasSpecAmbiguity) {
+		return { attribution: "model", rateLimited429: false };
+	}
 	if (hasSpecAmbiguity) {
 		return { attribution: "verifier_or_spec", rateLimited429: false };
 	}
 	if (hasControllerLeakOrBlindspot || /capsule|sandbox|eperm|infra/.test(failClass)) {
 		return { attribution: "controller", rateLimited429: false };
-	}
-	if (/tool|resolver|codegraph|unknown_tool/.test(failClass)) {
-		return { attribution: "tool_or_resolver", rateLimited429: false };
 	}
 	if (rec.outcome.verifiedPass === false || /model|defect|nonzero_exit/.test(failClass)) {
 		return { attribution: "model", rateLimited429: false };
@@ -2867,5 +2886,87 @@ export function evaluatePredictorVsFixedRules(
 		fixedBaselines: baselineCounts,
 		methodologyCaveat:
 			"Counterfactual discrepancies & unobserved baseline steps stay strictly unmeasured until run in future paired arms; low-N descriptive error is non-calibrated.",
+	};
+}
+
+export interface SeparatedUpwardLearningEntry {
+	readonly experienceId: string;
+	readonly taskId: string;
+	readonly harness: string;
+	readonly verifiedPass: boolean | null;
+	readonly attribution: FailureAttributionKind;
+	readonly podaResolverFailures: readonly string[];
+	readonly labSpecAmbiguities: readonly string[];
+	readonly modelFormatErrors: readonly string[];
+	readonly harnessBypassSuccesses: readonly string[];
+	readonly predictorHonestAbstentions: readonly string[];
+	readonly telemetryContractAudits: readonly string[];
+	readonly observedConsumption: {
+		readonly grossTokens: number | null;
+		readonly newTokens: number | null;
+		readonly latencyMs: number | null;
+		readonly timeToFirstObservableEventMs: number | null;
+	};
+}
+
+export interface SeparatedUpwardLearningReport {
+	readonly schemaVersion: 1;
+	readonly entries: readonly SeparatedUpwardLearningEntry[];
+	readonly causalEconomicSuperiorityClaimAllowed: false;
+	readonly preservesHistoricalFailuresUntouched: true;
+	readonly nonCausalCaveat: string;
+}
+
+/**
+ * Extracts strictly separated upward-learning dimensions so resolver bugs,
+ * lab prompt/verifier ambiguity, model format errors, consumption/latency,
+ * harness-bypass success, and honest shadow abstentions NEVER collapse into one verdict
+ * or falsely justify economic superiority claims.
+ */
+export function extractSeparatedUpwardLearningReport(params: {
+	experiences: readonly ExperienceRecord[];
+	historicalCorrections?: readonly HistoricalEvidenceCorrectionRecord[];
+}): SeparatedUpwardLearningReport {
+	const validCorrs = (params.historicalCorrections ?? []).filter((c) =>
+		verifyHistoricalEvidenceCorrectionIntegrity(c),
+	);
+	const entries: SeparatedUpwardLearningEntry[] = params.experiences.map((rec) => {
+		const matchingCorrs = validCorrs.filter((c) => c.targetExperienceIds.includes(rec.experienceId));
+		const allFindings = matchingCorrs.flatMap((c) => c.findings);
+		const scoped = allFindings.filter((f) => findingTargetsRecord(f, rec));
+		const findings = scoped.length > 0 ? scoped : allFindings;
+		const { attribution } = classifyRecordAttribution(rec, matchingCorrs);
+
+		const pick = (cat: HistoricalEvidenceCorrectionRecord["findings"][number]["category"]) =>
+			findings.filter((f) => f.category === cat).map((f) => f.summary);
+
+		return {
+			experienceId: rec.experienceId,
+			taskId: rec.task.taskId,
+			harness: rec.configuration.harness ?? "unknown",
+			verifiedPass: rec.outcome.verifiedPass,
+			attribution,
+			podaResolverFailures: pick("poda_resolver_failure"),
+			labSpecAmbiguities: pick("prompt_verifier_ambiguity"),
+			modelFormatErrors: pick("model_format_error"),
+			harnessBypassSuccesses: pick("harness_bypass_success"),
+			predictorHonestAbstentions: pick("predictor_honest_abstention"),
+			telemetryContractAudits: pick("telemetry_contract_misattribution"),
+			observedConsumption: {
+				grossTokens: rec.consumption.tokens?.grossTokens ?? null,
+				newTokens: rec.consumption.tokens?.newTokens ?? null,
+				latencyMs: rec.consumption.latencyMs ?? null,
+				timeToFirstObservableEventMs: rec.consumption.timeToFirstObservableEventMs ?? null,
+			},
+		};
+	});
+
+	return {
+		schemaVersion: 1,
+		entries,
+		causalEconomicSuperiorityClaimAllowed: false,
+		preservesHistoricalFailuresUntouched: true,
+		nonCausalCaveat:
+			"Exploratory small-N traces with resolved/corrected anomalies CANNOT serve as causal proof of universal economic superiority.",
 	};
 }

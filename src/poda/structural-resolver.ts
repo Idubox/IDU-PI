@@ -52,6 +52,11 @@ export interface StructuralAmbiguityReport {
 	warnings: string[];
 	analysisComplete: boolean;
 	certaintyNote: string;
+	truncatedByDepth?: boolean;
+	dynamicDispatchRefs?: number;
+	unresolvedImportsCount?: number;
+	syntaxErrorsCount?: number;
+	invariantViolations?: string[];
 }
 
 export interface StructuralProvenance {
@@ -63,10 +68,13 @@ export interface StructuralProvenance {
 	codegraphIndexFresh: boolean | null;
 	typescriptVersion: string | null;
 	depth: number;
+	requestedDepth?: number | null;
+	maxHopReached?: number;
 	analyzedFilesCount: number;
 	analyzedFilesDigestSha256: string;
 	/** Paths skipped/blocked because symlink, NTFS junction, or traversal escaped workspace realpath root. */
 	blockedOutOfBoundsPaths: string[];
+	selfVerificationRecommendedAction?: "accept_r0" | "selective_cross_verify" | "escalate_expose_or_specialize";
 }
 
 export interface StructuralResolutionCosts {
@@ -97,8 +105,17 @@ export interface StructuralImpactResult {
 	compactContextArtifact: string;
 }
 
-const CODE_EXTENSIONS = new Set([".mjs", ".js", ".ts", ".mts", ".cts"]);
+const CODE_EXTENSIONS = new Set([".mjs", ".js", ".cjs", ".ts", ".tsx", ".jsx", ".mts", ".cts"]);
 const EXCLUDED_DIRS = new Set(["node_modules", ".git", ".codegraph", "dist", "build"]);
+
+function isTestFileRelPath(relPath: string): boolean {
+	const norm = relPath.replace(/\\/g, "/");
+	return (
+		/^(?:test|tests|__tests__)\//i.test(norm) ||
+		/(?:^|\/)__tests__\//i.test(norm) ||
+		/\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(norm)
+	);
+}
 
 function normRelPath(workspaceRoot: string, absPath: string): string {
 	return relative(workspaceRoot, absPath).split(sep).join("/");
@@ -257,6 +274,11 @@ interface InternalEngineResult {
 	testFilesUsingSymbol: string[];
 	shadowedSameNameCallsIgnored: number;
 	unresolvedDynamicStringRefs: number;
+	dynamicDispatchRefs: number;
+	unresolvedImportsCount: number;
+	syntaxErrorsCount: number;
+	truncatedByDepth: boolean;
+	maxHopReached: number;
 	wildcardOrDynamicExports: string[];
 	warnings: string[];
 	analysisComplete: boolean;
@@ -272,22 +294,76 @@ function loadTypeScriptModule(): typeof tsNamespace | null {
 	}
 }
 
-function resolveImportTargetAbs(fromAbs: string, specifier: string, absFileSet: Set<string>): string | null {
-	if (!specifier.startsWith(".")) return null;
+const ESM_TO_TS_EXT_MAP: Record<string, readonly string[]> = {
+	".js": [".ts", ".tsx", ".js", ".jsx", ".mts", ".cts"],
+	".jsx": [".tsx", ".ts", ".jsx", ".js"],
+	".mjs": [".mts", ".mjs", ".ts", ".js"],
+	".cjs": [".cts", ".cjs", ".ts", ".js"],
+};
+const ALL_CODE_EXT_ORDER = [".ts", ".tsx", ".mts", ".cts", ".mjs", ".js", ".cjs", ".jsx"];
+
+function resolveImportTargetAbs(
+	fromAbs: string,
+	specifier: string,
+	absFileSet: Set<string>,
+): { targetAbs: string | null; isRelative: boolean } {
+	if (!specifier.startsWith(".")) return { targetAbs: null, isRelative: false };
 	const direct = resolve(dirname(fromAbs), specifier);
-	if (absFileSet.has(direct)) return direct;
-	for (const ext of [".mjs", ".js", ".ts", ".mts", ".cts"]) {
-		const cand = `${direct}${ext}`;
-		if (absFileSet.has(cand)) return cand;
+	if (absFileSet.has(direct)) return { targetAbs: direct, isRelative: true };
+
+	const ext = extname(direct).toLowerCase();
+	const mapped = ESM_TO_TS_EXT_MAP[ext];
+	if (mapped) {
+		const stem = direct.slice(0, -ext.length);
+		for (const mExt of mapped) {
+			const cand = `${stem}${mExt}`;
+			if (absFileSet.has(cand)) return { targetAbs: cand, isRelative: true };
+		}
 	}
-	return null;
+
+	for (const candExt of ALL_CODE_EXT_ORDER) {
+		const cand = `${direct}${candExt}`;
+		if (absFileSet.has(cand)) return { targetAbs: cand, isRelative: true };
+	}
+
+	for (const candExt of ALL_CODE_EXT_ORDER) {
+		const idxCand = join(direct, `index${candExt}`);
+		if (absFileSet.has(idxCand)) return { targetAbs: idxCand, isRelative: true };
+	}
+
+	return { targetAbs: null, isRelative: true };
+}
+
+function resolveCanonicalSymbol(
+	checker: tsNamespace.TypeChecker,
+	ts: typeof tsNamespace,
+	sym: tsNamespace.Symbol | undefined,
+): tsNamespace.Symbol | undefined {
+	let cur = sym;
+	const seen = new Set<tsNamespace.Symbol>();
+	while (cur && (cur.flags & ts.SymbolFlags.Alias) !== 0 && !seen.has(cur)) {
+		seen.add(cur);
+		try {
+			const next = checker.getAliasedSymbol(cur);
+			if (!next || next === cur) break;
+			cur = next;
+		} catch {
+			break;
+		}
+	}
+	return cur;
 }
 
 function runTypeScriptAstEngine(
 	workspacePath: string,
 	targetSymbol: string,
 	targetFileHint: string | null,
+	explicitDepth?: number,
 ): InternalEngineResult {
+	const maxDepth =
+		explicitDepth !== undefined && Number.isFinite(explicitDepth)
+			? Math.max(0, Math.floor(explicitDepth))
+			: Number.POSITIVE_INFINITY;
 	const ts = loadTypeScriptModule();
 	if (!ts) {
 		return {
@@ -307,6 +383,11 @@ function runTypeScriptAstEngine(
 			testFilesUsingSymbol: [],
 			shadowedSameNameCallsIgnored: 0,
 			unresolvedDynamicStringRefs: 0,
+			dynamicDispatchRefs: 0,
+			unresolvedImportsCount: 0,
+			syntaxErrorsCount: 0,
+			truncatedByDepth: false,
+			maxHopReached: 0,
 			wildcardOrDynamicExports: [],
 			warnings: ["TypeScript compiler package unavailable at runtime."],
 			analysisComplete: false,
@@ -345,229 +426,634 @@ function runTypeScriptAstEngine(
 
 	const definitionSymbols = new Set<tsNamespace.Symbol>();
 	const definitionFiles = new Set<string>();
+	const definitionAbsSet = new Set<string>();
 	const definitions: StructuralSymbolDefinition[] = [];
 	const wildcardOrDynamicExports: string[] = [];
+	const unresolvedImports: string[] = [];
+	let syntaxErrorsCount = 0;
+	const dynamicWarnings: string[] = [];
 	const blockedNoteWarnings =
 		blockedOutOfBoundsPaths.length > 0
 			? [`Blocked ${blockedOutOfBoundsPaths.length} out-of-bounds/symlink/junction path(s).`]
 			: [];
 
+	const sfByAbs = new Map<string, tsNamespace.SourceFile>();
+	const relByAbs = new Map<string, string>();
 	for (const sf of program.getSourceFiles()) {
 		const abs = resolve(sf.fileName);
 		if (!absFileSet.has(abs)) continue;
-		const rel = normRelPath(rootAbs, abs);
+		sfByAbs.set(abs, sf);
+		relByAbs.set(abs, normRelPath(rootAbs, abs));
+		const synDiags = program.getSyntacticDiagnostics(sf);
+		syntaxErrorsCount += synDiags.length;
+	}
+
+	for (const [abs, sf] of sfByAbs.entries()) {
+		const rel = relByAbs.get(abs)!;
 		const modSym = checker.getSymbolAtLocation(sf);
 		if (!modSym) continue;
 		const exportsList = checker.getExportsOfModule(modSym);
 		for (const exp of exportsList) {
-			const resolvedSym = exp.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(exp) : exp;
-			if (exp.getName() !== targetSymbol) continue;
+			const resolvedSym = resolveCanonicalSymbol(checker, ts, exp);
+			if (!resolvedSym || exp.getName() !== targetSymbol) continue;
 			if (targetFileHint && rel !== targetFileHint) continue;
 			for (const decl of resolvedSym.declarations ?? []) {
 				const declFile = resolve(decl.getSourceFile().fileName);
 				if (declFile === abs) {
 					definitionSymbols.add(resolvedSym);
 					definitionFiles.add(rel);
-					const startLine =
-						sf.getLineAndCharacterOfPosition(decl.getStart(sf)).line + 1;
+					definitionAbsSet.add(abs);
+					const startLine = sf.getLineAndCharacterOfPosition(decl.getStart(sf)).line + 1;
 					definitions.push({ file: rel, line: startLine, kind: "declaration" });
 				}
 			}
 		}
 	}
 
-	const moduleImporters = new Map<string, Set<string>>();
+	interface CallableNode {
+		id: string;
+		abs: string;
+		file: string;
+		name: string;
+		isModuleTopLevel: boolean;
+		symbol: tsNamespace.Symbol | null;
+	}
+
+	const callableNodes = new Map<string, CallableNode>();
+	const declToCallableId = new Map<tsNamespace.Node, string>();
+	const symToCallableIds = new Map<tsNamespace.Symbol, Set<string>>();
+	const aliasVarToSym = new Map<tsNamespace.Symbol, tsNamespace.Symbol>();
+
+	const registerCallableSym = (sym: tsNamespace.Symbol | undefined, callableId: string) => {
+		const canon = resolveCanonicalSymbol(checker, ts, sym);
+		if (!canon) return;
+		if (!symToCallableIds.has(canon)) symToCallableIds.set(canon, new Set());
+		symToCallableIds.get(canon)!.add(callableId);
+	};
+
+	const isNamedOrBoundCallableDecl = (node: tsNamespace.Node): boolean => {
+		if (
+			ts.isFunctionDeclaration(node) ||
+			ts.isMethodDeclaration(node) ||
+			ts.isConstructorDeclaration(node) ||
+			ts.isGetAccessorDeclaration(node) ||
+			ts.isSetAccessorDeclaration(node)
+		) {
+			return true;
+		}
+		if (ts.isFunctionExpression(node) && node.name) return true;
+		if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) {
+			const p = node.parent;
+			return Boolean(
+				p && (ts.isVariableDeclaration(p) || ts.isPropertyAssignment(p) || ts.isExportAssignment(p)),
+			);
+		}
+		return false;
+	};
+
+	const inferCallableName = (node: tsNamespace.Node): string => {
+		if (ts.isFunctionDeclaration(node) && node.name) return node.name.text;
+		if ((ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node)) && ts.isIdentifier(node.name)) {
+			return node.name.text;
+		}
+		if (ts.isConstructorDeclaration(node)) return "constructor";
+		if (ts.isFunctionExpression(node) && node.name) return node.name.text;
+		const p = node.parent;
+		if (p && ts.isVariableDeclaration(p) && ts.isIdentifier(p.name)) return p.name.text;
+		if (p && ts.isPropertyAssignment(p) && ts.isIdentifier(p.name)) return p.name.text;
+		if (p && ts.isExportAssignment(p)) return "default";
+		return "<anonymous>";
+	};
+
+	// Pass 1: collect all callable nodes & symbol-to-callable mappings
+	for (const [abs, sf] of sfByAbs.entries()) {
+		const rel = relByAbs.get(abs)!;
+		const modId = `${abs}#mod`;
+		callableNodes.set(modId, {
+			id: modId,
+			abs,
+			file: rel,
+			name: "<module>",
+			isModuleTopLevel: true,
+			symbol: checker.getSymbolAtLocation(sf) ?? null,
+		});
+
+		const collectCallables = (node: tsNamespace.Node) => {
+			if (isNamedOrBoundCallableDecl(node)) {
+				const cid = `${abs}#${node.pos}-${node.end}`;
+				const cname = inferCallableName(node);
+				let sym: tsNamespace.Symbol | undefined;
+				if ("name" in node && node.name && ts.isIdentifier(node.name as tsNamespace.Node)) {
+					sym = checker.getSymbolAtLocation(node.name as tsNamespace.Node);
+				}
+				if (!sym && node.parent && ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name)) {
+					sym = checker.getSymbolAtLocation(node.parent.name);
+				}
+				if (!sym && node.parent && ts.isPropertyAssignment(node.parent) && ts.isIdentifier(node.parent.name)) {
+					sym = checker.getSymbolAtLocation(node.parent.name);
+				}
+				if (!sym) {
+					sym = checker.getSymbolAtLocation(node);
+				}
+				const canon = resolveCanonicalSymbol(checker, ts, sym) ?? null;
+				callableNodes.set(cid, {
+					id: cid,
+					abs,
+					file: rel,
+					name: cname,
+					isModuleTopLevel: false,
+					symbol: canon,
+				});
+				declToCallableId.set(node, cid);
+				registerCallableSym(canon ?? undefined, cid);
+				if (node.parent && ts.isExportAssignment(node.parent)) {
+					registerCallableSym(checker.getSymbolAtLocation(node.parent), cid);
+				}
+			} else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+				if (!ts.isArrowFunction(node.initializer) && !ts.isFunctionExpression(node.initializer)) {
+					const varSym = checker.getSymbolAtLocation(node.name);
+					let initExpr: tsNamespace.Expression = node.initializer;
+					let initSym = checker.getSymbolAtLocation(initExpr);
+					if (!initSym && ts.isPropertyAccessExpression(initExpr)) {
+						initSym = checker.getSymbolAtLocation(initExpr.name);
+					}
+					const canonVar = resolveCanonicalSymbol(checker, ts, varSym);
+					const canonInit = resolveCanonicalSymbol(checker, ts, initSym);
+					if (canonVar && canonInit && canonVar !== canonInit) {
+						aliasVarToSym.set(canonVar, canonInit);
+					}
+				}
+			}
+			ts.forEachChild(node, collectCallables);
+		};
+		collectCallables(sf);
+	}
+
+	const unwrapSymbol = (sym: tsNamespace.Symbol | undefined): tsNamespace.Symbol | undefined => {
+		let cur = resolveCanonicalSymbol(checker, ts, sym);
+		const seen = new Set<tsNamespace.Symbol>();
+		while (cur && aliasVarToSym.has(cur) && !seen.has(cur)) {
+			seen.add(cur);
+			cur = aliasVarToSym.get(cur);
+		}
+		return cur;
+	};
+
+	const isWorkspacePolymorphicOrCallbackSym = (sym: tsNamespace.Symbol | undefined): boolean => {
+		if (!sym) return false;
+		const decls = sym.declarations ?? [];
+		for (const d of decls) {
+			const declAbs = resolve(d.getSourceFile().fileName);
+			if (!absFileSet.has(declAbs)) continue;
+			if (
+				ts.isMethodSignature(d) ||
+				ts.isCallSignatureDeclaration(d) ||
+				ts.isConstructSignatureDeclaration(d) ||
+				ts.isPropertySignature(d) ||
+				ts.isParameter(d) ||
+				(ts.isMethodDeclaration(d) && !d.body)
+			) {
+				return true;
+			}
+		}
+		return false;
+	};
+
+	interface ExportRefEdge {
+		exporterAbs: string;
+		sourceAbs: string | null;
+		canonTargetSym: tsNamespace.Symbol | undefined;
+	}
+
+	const TARGET_NODE_ID = "__TARGET_SYMBOL__";
+	const reverseCallEdges = new Map<string, Set<string>>();
+	const addReverseEdge = (calleeId: string, callerId: string) => {
+		if (!reverseCallEdges.has(calleeId)) reverseCallEdges.set(calleeId, new Set());
+		reverseCallEdges.get(calleeId)!.add(callerId);
+	};
+
+	const barrelEdges: ExportRefEdge[] = [];
 	const fileRecords = new Map<
 		string,
 		{
 			abs: string;
 			file: string;
 			isDefinitionFile: boolean;
-			hasAnyCallExpression: boolean;
-			importsTargetDirectly: boolean;
-			reexportsTargetDirectly: boolean;
-			callsTargetExternally: boolean;
+			isTestFile: boolean;
+			importsTargetValue: boolean;
+			callsTargetDirect: boolean;
+			hasAnyExecutableUsageReachingGraph: boolean;
 			intraFileCallers: Set<string>;
 			shadowedSameNameRefs: number;
 			unresolvedDynamicStringRefs: number;
+			dynamicDispatchRefs: number;
 		}
 	>();
 
-	for (const sf of program.getSourceFiles()) {
-		const abs = resolve(sf.fileName);
-		if (!absFileSet.has(abs)) continue;
-		const rel = normRelPath(rootAbs, abs);
+	// Pass 2: walk runtime calls, value/callback refs, value imports, and re-exports
+	for (const [abs, sf] of sfByAbs.entries()) {
+		const rel = relByAbs.get(abs)!;
 		const rec = {
 			abs,
 			file: rel,
-			isDefinitionFile: definitionFiles.has(rel),
-			hasAnyCallExpression: false,
-			importsTargetDirectly: false,
-			reexportsTargetDirectly: false,
-			callsTargetExternally: false,
+			isDefinitionFile: definitionAbsSet.has(abs),
+			isTestFile: isTestFileRelPath(rel),
+			importsTargetValue: false,
+			callsTargetDirect: false,
+			hasAnyExecutableUsageReachingGraph: false,
 			intraFileCallers: new Set<string>(),
 			shadowedSameNameRefs: 0,
 			unresolvedDynamicStringRefs: 0,
+			dynamicDispatchRefs: 0,
+		};
+		fileRecords.set(abs, rec);
+		const modCallableId = `${abs}#mod`;
+
+		const resolveCalleeExprSym = (expr: tsNamespace.Expression): tsNamespace.Symbol | undefined => {
+			let s = checker.getSymbolAtLocation(expr);
+			if (!s && ts.isPropertyAccessExpression(expr)) {
+				s = checker.getSymbolAtLocation(expr.name);
+			}
+			return unwrapSymbol(s);
 		};
 
-		const visit = (node: tsNamespace.Node, currentFnName: string) => {
-			let fnName = currentFnName;
-			if (ts.isFunctionDeclaration(node) && node.name) {
-				fnName = node.name.text;
-			} else if (
-				ts.isVariableDeclaration(node) &&
-				ts.isIdentifier(node.name) &&
-				node.initializer &&
-				(ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))
+		const visitRuntime = (node: tsNamespace.Node, currentCallableId: string, insideCallCallee: boolean) => {
+			if (
+				ts.isTypeNode(node) ||
+				ts.isInterfaceDeclaration(node) ||
+				ts.isTypeAliasDeclaration(node) ||
+				ts.isImportTypeNode(node)
 			) {
-				fnName = node.name.text;
+				return;
 			}
 
-			if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
-				const targetAbs = resolveImportTargetAbs(abs, node.moduleSpecifier.text, absFileSet);
-				if (targetAbs) {
-					if (!moduleImporters.has(targetAbs)) moduleImporters.set(targetAbs, new Set());
-					moduleImporters.get(targetAbs)!.add(abs);
-				}
-				const clause = node.importClause;
-				if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) {
-					for (const spec of clause.namedBindings.elements) {
-						const localSym = checker.getSymbolAtLocation(spec.name);
-						const aliased =
-							localSym && localSym.flags & ts.SymbolFlags.Alias
-								? checker.getAliasedSymbol(localSym)
-								: localSym;
-						if (aliased && definitionSymbols.has(aliased)) {
-							rec.importsTargetDirectly = true;
+			if (ts.isImportDeclaration(node)) {
+				if (ts.isStringLiteral(node.moduleSpecifier)) {
+					const impRes = resolveImportTargetAbs(abs, node.moduleSpecifier.text, absFileSet);
+					if (impRes.isRelative && !impRes.targetAbs) {
+						unresolvedImports.push(`${rel}: cannot resolve relative import "${node.moduleSpecifier.text}"`);
+					}
+					if (!node.importClause?.isTypeOnly) {
+						const clause = node.importClause;
+						if (clause?.name) {
+							const sym = unwrapSymbol(checker.getSymbolAtLocation(clause.name));
+							if (sym && definitionSymbols.has(sym)) rec.importsTargetValue = true;
+						}
+						if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+							for (const spec of clause.namedBindings.elements) {
+								if (spec.isTypeOnly) continue;
+								const sym = unwrapSymbol(checker.getSymbolAtLocation(spec.name));
+								if (sym && definitionSymbols.has(sym)) rec.importsTargetValue = true;
+							}
+						}
+						if (clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings)) {
+							if (impRes.targetAbs && definitionAbsSet.has(impRes.targetAbs)) {
+								rec.importsTargetValue = true;
+							}
 						}
 					}
 				}
-				if (clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings)) {
-					const nsTarget = resolveImportTargetAbs(abs, node.moduleSpecifier.text, absFileSet);
-					if (nsTarget && definitionFiles.has(normRelPath(rootAbs, nsTarget))) {
-						rec.importsTargetDirectly = true;
-					}
-				}
+				return;
 			}
 
 			if (ts.isExportDeclaration(node)) {
+				let sourceAbs: string | null = null;
+				if (node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+					const expRes = resolveImportTargetAbs(abs, node.moduleSpecifier.text, absFileSet);
+					if (expRes.isRelative && !expRes.targetAbs) {
+						unresolvedImports.push(`${rel}: cannot resolve relative export "${node.moduleSpecifier.text}"`);
+					}
+					sourceAbs = expRes.targetAbs;
+				}
+				if (node.isTypeOnly) return;
 				if (!node.exportClause) {
 					wildcardOrDynamicExports.push(rel);
+					return;
 				}
-				if (node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
-					const targetAbs = resolveImportTargetAbs(abs, node.moduleSpecifier.text, absFileSet);
-					if (targetAbs) {
-						if (!moduleImporters.has(targetAbs)) moduleImporters.set(targetAbs, new Set());
-						moduleImporters.get(targetAbs)!.add(abs);
+				if (ts.isNamedExports(node.exportClause)) {
+					for (const spec of node.exportClause.elements) {
+						if (spec.isTypeOnly) continue;
+						const sym = checker.getSymbolAtLocation(spec.propertyName ?? spec.name);
+						const canon = unwrapSymbol(sym);
+						barrelEdges.push({ exporterAbs: abs, sourceAbs, canonTargetSym: canon });
 					}
-					if (node.exportClause && ts.isNamedExports(node.exportClause)) {
-						for (const spec of node.exportClause.elements) {
-							const sym = checker.getSymbolAtLocation(spec.propertyName ?? spec.name);
-							const aliased =
-								sym && sym.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(sym) : sym;
-							if (aliased && definitionSymbols.has(aliased)) {
-								rec.reexportsTargetDirectly = true;
+				}
+				return;
+			}
+
+			if (ts.isExportAssignment(node) && !node.isExportEquals) {
+				const exprSym = unwrapSymbol(
+					ts.isIdentifier(node.expression) || ts.isPropertyAccessExpression(node.expression)
+						? resolveCalleeExprSym(node.expression)
+						: checker.getSymbolAtLocation(node.expression),
+				);
+				if (exprSym) {
+					barrelEdges.push({ exporterAbs: abs, sourceAbs: null, canonTargetSym: exprSym });
+				}
+			}
+
+			let nextCallableId = currentCallableId;
+			const declCid = declToCallableId.get(node);
+			if (declCid) nextCallableId = declCid;
+
+			if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+				const expr = node.expression;
+				if (ts.isCallExpression(node) && expr.kind === ts.SyntaxKind.ImportKeyword) {
+					const firstArg = node.arguments[0];
+					if (!firstArg || !ts.isStringLiteral(firstArg)) {
+						rec.dynamicDispatchRefs += 1;
+						dynamicWarnings.push(`Dynamic import() expression in ${rel}.`);
+					} else {
+						const dynImp = resolveImportTargetAbs(abs, firstArg.text, absFileSet);
+						if (dynImp.isRelative && !dynImp.targetAbs) {
+							unresolvedImports.push(`${rel}: cannot resolve dynamic import "${firstArg.text}"`);
+						}
+					}
+				} else if (ts.isIdentifier(expr) && (expr.text === "eval" || expr.text === "Function")) {
+					rec.dynamicDispatchRefs += 1;
+					dynamicWarnings.push(`Dynamic ${expr.text}() invocation in ${rel}.`);
+				} else if (
+					ts.isPropertyAccessExpression(expr) &&
+					ts.isIdentifier(expr.expression) &&
+					expr.expression.text === "Reflect" &&
+					(expr.name.text === "apply" || expr.name.text === "construct")
+				) {
+					rec.dynamicDispatchRefs += 1;
+					dynamicWarnings.push(`Dynamic Reflect.${expr.name.text}() invocation in ${rel}.`);
+				} else if (ts.isElementAccessExpression(expr)) {
+					const arg = expr.argumentExpression;
+					if (ts.isStringLiteral(arg) && arg.text === targetSymbol) {
+						rec.unresolvedDynamicStringRefs += 1;
+					} else {
+						rec.dynamicDispatchRefs += 1;
+						dynamicWarnings.push(`Computed element bracket invocation in ${rel}.`);
+					}
+				} else {
+					const resolved = resolveCalleeExprSym(expr);
+					if (resolved && definitionSymbols.has(resolved)) {
+						if (rec.isDefinitionFile) {
+							const fnInfo = callableNodes.get(nextCallableId);
+							if (fnInfo && !fnInfo.isModuleTopLevel && fnInfo.name !== targetSymbol) {
+								rec.intraFileCallers.add(fnInfo.name);
+							}
+						} else {
+							rec.callsTargetDirect = true;
+							rec.hasAnyExecutableUsageReachingGraph = true;
+						}
+						addReverseEdge(TARGET_NODE_ID, nextCallableId);
+					} else {
+						if (
+							(ts.isIdentifier(expr) && expr.text === targetSymbol) ||
+							(ts.isPropertyAccessExpression(expr) && expr.name.text === targetSymbol)
+						) {
+							rec.shadowedSameNameRefs += 1;
+						}
+						if (resolved && symToCallableIds.has(resolved)) {
+							for (const targetCid of symToCallableIds.get(resolved)!) {
+								if (targetCid !== nextCallableId) {
+									addReverseEdge(targetCid, nextCallableId);
+								}
+							}
+						} else if (isWorkspacePolymorphicOrCallbackSym(resolved)) {
+							rec.dynamicDispatchRefs += 1;
+							dynamicWarnings.push(`Polymorphic/callback dispatch via "${resolved?.getName() ?? "unknown"}" in ${rel}.`);
+						}
+					}
+				}
+
+				if (ts.isCallExpression(node)) {
+					visitRuntime(node.expression, nextCallableId, true);
+					for (const arg of node.arguments) visitRuntime(arg, nextCallableId, false);
+				} else {
+					visitRuntime(node.expression, nextCallableId, true);
+					for (const arg of node.arguments ?? []) visitRuntime(arg, nextCallableId, false);
+				}
+				return;
+			}
+
+			// First-class executable references (callbacks passed like `items.map(priceWithTax)`, return/assignment values)
+			if (!insideCallCallee && (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node))) {
+				const isDeclName =
+					(node.parent && "name" in node.parent && (node.parent as { name?: unknown }).name === node) ||
+					(node.parent && ts.isPropertyAccessExpression(node.parent) && node.parent.name === node);
+				if (!isDeclName) {
+					const refSym = resolveCalleeExprSym(node);
+					if (refSym && definitionSymbols.has(refSym)) {
+						if (rec.isDefinitionFile) {
+							const fnInfo = callableNodes.get(nextCallableId);
+							if (fnInfo && !fnInfo.isModuleTopLevel && fnInfo.name !== targetSymbol) {
+								rec.intraFileCallers.add(fnInfo.name);
+							}
+						} else {
+							rec.callsTargetDirect = true;
+							rec.hasAnyExecutableUsageReachingGraph = true;
+						}
+						addReverseEdge(TARGET_NODE_ID, nextCallableId);
+					} else if (refSym && symToCallableIds.has(refSym)) {
+						for (const targetCid of symToCallableIds.get(refSym)!) {
+							if (targetCid !== nextCallableId) {
+								addReverseEdge(targetCid, nextCallableId);
 							}
 						}
 					}
 				}
 			}
 
-			if (ts.isCallExpression(node)) {
-				rec.hasAnyCallExpression = true;
-				let calleeSym = checker.getSymbolAtLocation(node.expression);
-				if (!calleeSym && ts.isPropertyAccessExpression(node.expression)) {
-					calleeSym = checker.getSymbolAtLocation(node.expression.name);
-				}
-				if (calleeSym && calleeSym.flags & ts.SymbolFlags.Alias) {
-					calleeSym = checker.getAliasedSymbol(calleeSym);
-				}
-				if (calleeSym && definitionSymbols.has(calleeSym)) {
-					if (rec.isDefinitionFile) {
-						rec.intraFileCallers.add(fnName);
-					} else {
-						rec.callsTargetExternally = true;
-					}
-				} else if (ts.isIdentifier(node.expression) && node.expression.text === targetSymbol) {
-					rec.shadowedSameNameRefs += 1;
-				} else if (
-					ts.isPropertyAccessExpression(node.expression) &&
-					node.expression.name.text === targetSymbol
-				) {
-					rec.shadowedSameNameRefs += 1;
-				} else if (
-					ts.isElementAccessExpression(node.expression) &&
-					ts.isStringLiteral(node.expression.argumentExpression) &&
-					node.expression.argumentExpression.text === targetSymbol
-				) {
-					rec.unresolvedDynamicStringRefs += 1;
-				}
-			}
-
-			ts.forEachChild(node, (child) => visit(child, fnName));
+			ts.forEachChild(node, (child) => visitRuntime(child, nextCallableId, false));
 		};
 
-		visit(sf, "<module>");
-		fileRecords.set(abs, rec);
+		visitRuntime(sf, modCallableId, false);
 	}
 
+	// Pass 3: reverse BFS across callable call-graph with explicit depth bounds & cycle handling
 	const directExternalCallerAbs = new Set<string>();
 	const directReexporterAbs = new Set<string>();
-	const testFilesUsingSymbol: string[] = [];
+	const transitiveCallerAbs = new Set<string>();
+	const transitiveBarrelAbs = new Set<string>();
+	const testFilesUsingSymbol = new Set<string>();
 
-	for (const [abs, rec] of fileRecords.entries()) {
-		if (rec.file.startsWith("test/")) {
-			if (rec.importsTargetDirectly || rec.callsTargetExternally) {
-				testFilesUsingSymbol.push(rec.file);
+	for (const rec of fileRecords.values()) {
+		if (rec.isTestFile) {
+			if (rec.importsTargetValue || rec.callsTargetDirect) {
+				testFilesUsingSymbol.add(rec.file);
 			}
-			continue;
-		}
-		if (!rec.file.startsWith("src/") || rec.isDefinitionFile) continue;
-		if (rec.callsTargetExternally) {
-			directExternalCallerAbs.add(abs);
-		} else if (rec.reexportsTargetDirectly) {
-			directReexporterAbs.add(abs);
+		} else if (!rec.isDefinitionFile && rec.callsTargetDirect) {
+			directExternalCallerAbs.add(rec.abs);
 		}
 	}
 
-	const queue = [...directExternalCallerAbs, ...directReexporterAbs];
-	const visited = new Set(queue);
-	const transitiveCallerFiles: string[] = [];
-	const transitiveBarrelFiles: string[] = [];
+	const visitedCallables = new Set<string>();
+	const bfsQueue: Array<{ callableId: string; hop: number }> = [];
+	let truncatedByDepth = false;
+	let maxHopReached = 0;
 
-	while (queue.length > 0) {
-		const cur = queue.shift()!;
-		for (const impAbs of moduleImporters.get(cur) ?? []) {
-			const impRec = fileRecords.get(impAbs);
-			if (!impRec || !impRec.file.startsWith("src/") || impRec.isDefinitionFile) continue;
-			if (!visited.has(impAbs)) {
-				visited.add(impAbs);
-				queue.push(impAbs);
-				if (!impRec.importsTargetDirectly && !impRec.callsTargetExternally) {
-					if (impRec.hasAnyCallExpression) {
-						transitiveCallerFiles.push(impRec.file);
-					} else {
-						transitiveBarrelFiles.push(impRec.file);
+	const hop1Callers = reverseCallEdges.get(TARGET_NODE_ID);
+	if (hop1Callers && hop1Callers.size > 0) {
+		if (maxDepth < 1) {
+			truncatedByDepth = true;
+		} else {
+			for (const cid of hop1Callers) {
+				const cNode = callableNodes.get(cid);
+				if (!cNode) continue;
+				const rec = fileRecords.get(cNode.abs);
+				if (!rec || rec.isTestFile) continue;
+				if (!visitedCallables.has(cid)) {
+					visitedCallables.add(cid);
+					maxHopReached = Math.max(maxHopReached, 1);
+					bfsQueue.push({ callableId: cid, hop: 1 });
+					if (!rec.isDefinitionFile) {
+						directExternalCallerAbs.add(rec.abs);
 					}
 				}
 			}
+		}
+	}
+
+	// Index pure barrel re-exports by canonical target symbol (callable or definition target)
+	const barrelsByCallableId = new Map<string, Set<string>>();
+	const barrelsDirectTarget: Array<{ exporterAbs: string; sourceAbs: string | null }> = [];
+	for (const edge of barrelEdges) {
+		if (!edge.canonTargetSym) continue;
+		const expRec = fileRecords.get(edge.exporterAbs);
+		if (!expRec || expRec.isTestFile || expRec.isDefinitionFile) continue;
+		if (definitionSymbols.has(edge.canonTargetSym)) {
+			barrelsDirectTarget.push({ exporterAbs: edge.exporterAbs, sourceAbs: edge.sourceAbs });
+		} else if (symToCallableIds.has(edge.canonTargetSym)) {
+			for (const cid of symToCallableIds.get(edge.canonTargetSym)!) {
+				if (!barrelsByCallableId.has(cid)) barrelsByCallableId.set(cid, new Set());
+				barrelsByCallableId.get(cid)!.add(edge.exporterAbs);
+			}
+		}
+	}
+
+	while (bfsQueue.length > 0) {
+		const { callableId, hop } = bfsQueue.shift()!;
+
+		// Check pure barrel facades re-exporting an affected callable at hop -> hop+1
+		const barrelSet = barrelsByCallableId.get(callableId);
+		if (barrelSet && barrelSet.size > 0) {
+			if (hop + 1 > maxDepth) {
+				truncatedByDepth = true;
+			} else {
+				for (const bAbs of barrelSet) {
+					const bRec = fileRecords.get(bAbs);
+					if (!bRec || bRec.isDefinitionFile || bRec.isTestFile || bRec.callsTargetDirect) continue;
+					if (!directExternalCallerAbs.has(bAbs) && !transitiveCallerAbs.has(bAbs)) {
+						transitiveBarrelAbs.add(bAbs);
+						maxHopReached = Math.max(maxHopReached, hop + 1);
+					}
+				}
+			}
+		}
+
+		// Expand callers invoking this callable
+		const incomingCallers = reverseCallEdges.get(callableId);
+		if (!incomingCallers) continue;
+		for (const callerCid of incomingCallers) {
+			const callerNode = callableNodes.get(callerCid);
+			if (!callerNode) continue;
+			const callerRec = fileRecords.get(callerNode.abs);
+			if (!callerRec || callerRec.isTestFile) continue;
+			if (callerCid === TARGET_NODE_ID) continue;
+			if (visitedCallables.has(callerCid)) continue;
+			if (hop + 1 > maxDepth) {
+				truncatedByDepth = true;
+				continue;
+			}
+			visitedCallables.add(callerCid);
+			maxHopReached = Math.max(maxHopReached, hop + 1);
+			bfsQueue.push({ callableId: callerCid, hop: hop + 1 });
+			if (!callerRec.isDefinitionFile && !directExternalCallerAbs.has(callerRec.abs)) {
+				transitiveCallerAbs.add(callerRec.abs);
+				callerRec.hasAnyExecutableUsageReachingGraph = true;
+			}
+		}
+	}
+
+	// Direct vs chained barrels re-exporting targetSymbol without calling anything reaching target
+	const barrelHopQueue: Array<{ abs: string; hop: number }> = [];
+	const seenDirectTargetBarrels = new Set<string>();
+	for (const edge of barrelsDirectTarget) {
+		const expRec = fileRecords.get(edge.exporterAbs);
+		if (!expRec || directExternalCallerAbs.has(edge.exporterAbs) || transitiveCallerAbs.has(edge.exporterAbs)) {
+			continue;
+		}
+		const fromDefDirectly = edge.sourceAbs === null || definitionAbsSet.has(edge.sourceAbs);
+		if (fromDefDirectly) {
+			if (maxDepth < 1) {
+				truncatedByDepth = true;
+			} else {
+				directReexporterAbs.add(edge.exporterAbs);
+				maxHopReached = Math.max(maxHopReached, 1);
+				if (!seenDirectTargetBarrels.has(edge.exporterAbs)) {
+					seenDirectTargetBarrels.add(edge.exporterAbs);
+					barrelHopQueue.push({ abs: edge.exporterAbs, hop: 1 });
+				}
+			}
+		}
+	}
+	while (barrelHopQueue.length > 0) {
+		const cur = barrelHopQueue.shift()!;
+		for (const edge of barrelsDirectTarget) {
+			if (edge.sourceAbs !== cur.abs) continue;
+			const expRec = fileRecords.get(edge.exporterAbs);
+			if (!expRec || directExternalCallerAbs.has(edge.exporterAbs) || transitiveCallerAbs.has(edge.exporterAbs) || directReexporterAbs.has(edge.exporterAbs)) {
+				continue;
+			}
+			if (cur.hop + 1 > maxDepth) {
+				truncatedByDepth = true;
+				continue;
+			}
+			if (!seenDirectTargetBarrels.has(edge.exporterAbs)) {
+				seenDirectTargetBarrels.add(edge.exporterAbs);
+				transitiveBarrelAbs.add(edge.exporterAbs);
+				maxHopReached = Math.max(maxHopReached, cur.hop + 1);
+				barrelHopQueue.push({ abs: edge.exporterAbs, hop: cur.hop + 1 });
+			}
+		}
+	}
+
+	// Strict precedence reconciliation so sets remain mutually disjoint
+	for (const tAbs of [...transitiveBarrelAbs]) {
+		if (definitionAbsSet.has(tAbs) || directExternalCallerAbs.has(tAbs) || directReexporterAbs.has(tAbs) || transitiveCallerAbs.has(tAbs)) {
+			transitiveBarrelAbs.delete(tAbs);
+		}
+	}
+	for (const tcAbs of [...transitiveCallerAbs]) {
+		if (definitionAbsSet.has(tcAbs) || directExternalCallerAbs.has(tcAbs)) {
+			transitiveCallerAbs.delete(tcAbs);
+		}
+	}
+	for (const drAbs of [...directReexporterAbs]) {
+		if (definitionAbsSet.has(drAbs) || directExternalCallerAbs.has(drAbs)) {
+			directReexporterAbs.delete(drAbs);
 		}
 	}
 
 	const shadowedCount = [...fileRecords.values()].reduce((s, r) => s + r.shadowedSameNameRefs, 0);
 	const dynCount = [...fileRecords.values()].reduce((s, r) => s + r.unresolvedDynamicStringRefs, 0);
+	const dynDispatchCount = [...fileRecords.values()].reduce((s, r) => s + r.dynamicDispatchRefs, 0);
 	const warnings: string[] = [];
 	if (definitionFiles.size > 1) {
 		warnings.push(`Multiple definitions found for "${targetSymbol}": ${[...definitionFiles].join(", ")}.`);
 	}
+	if (truncatedByDepth) {
+		warnings.push(`Call-graph traversal truncated at explicit depth=${explicitDepth}; deeper caller(s) exist.`);
+	}
 	if (dynCount > 0) {
 		warnings.push(`${dynCount} unresolved dynamic bracket invocation(s) referencing "${targetSymbol}".`);
 	}
+	warnings.push(...dynamicWarnings);
 	if (wildcardOrDynamicExports.length > 0) {
 		warnings.push(`Wildcard export(s) (` + "`export *`" + `) present in: ${wildcardOrDynamicExports.join(", ")}.`);
 	}
+	warnings.push(...unresolvedImports);
+	if (syntaxErrorsCount > 0) {
+		warnings.push(`${syntaxErrorsCount} syntactic parse error(s) present in workspace source file(s).`);
+	}
 	warnings.push(...blockedNoteWarnings);
 
+	const dedupWarnings = [...new Set(warnings)];
 	return {
 		ok: definitionFiles.size > 0,
 		engine: "typescript_ast_typechecker",
@@ -583,14 +1069,27 @@ function runTypeScriptAstEngine(
 			.sort((a, b) => a.file.localeCompare(b.file)),
 		directExternalCallerFiles: [...directExternalCallerAbs].map((a) => fileRecords.get(a)!.file).sort(),
 		directReexporterFiles: [...directReexporterAbs].map((a) => fileRecords.get(a)!.file).sort(),
-		transitiveCallerFiles: transitiveCallerFiles.sort(),
-		transitiveBarrelFiles: transitiveBarrelFiles.sort(),
-		testFilesUsingSymbol: testFilesUsingSymbol.sort(),
+		transitiveCallerFiles: [...transitiveCallerAbs].map((a) => fileRecords.get(a)!.file).sort(),
+		transitiveBarrelFiles: [...transitiveBarrelAbs].map((a) => fileRecords.get(a)!.file).sort(),
+		testFilesUsingSymbol: [...testFilesUsingSymbol].sort(),
 		shadowedSameNameCallsIgnored: shadowedCount,
 		unresolvedDynamicStringRefs: dynCount,
+		dynamicDispatchRefs: dynDispatchCount,
+		unresolvedImportsCount: unresolvedImports.length,
+		syntaxErrorsCount,
+		truncatedByDepth,
+		maxHopReached,
 		wildcardOrDynamicExports: [...new Set(wildcardOrDynamicExports)].sort(),
-		warnings,
-		analysisComplete: definitionFiles.size > 0 && dynCount === 0 && wildcardOrDynamicExports.length === 0,
+		warnings: dedupWarnings,
+		analysisComplete:
+			definitionFiles.size > 0 &&
+			!truncatedByDepth &&
+			dynCount === 0 &&
+			dynDispatchCount === 0 &&
+			wildcardOrDynamicExports.length === 0 &&
+			unresolvedImports.length === 0 &&
+			syntaxErrorsCount === 0 &&
+			dedupWarnings.length === 0,
 		indexingMs: 0,
 	};
 }
@@ -668,6 +1167,11 @@ function runCodeGraphCliEngine(
 		testFilesUsingSymbol: [],
 		shadowedSameNameCallsIgnored: 0,
 		unresolvedDynamicStringRefs: 0,
+		dynamicDispatchRefs: 0,
+		unresolvedImportsCount: 0,
+		syntaxErrorsCount: 0,
+		truncatedByDepth: false,
+		maxHopReached: 0,
 		wildcardOrDynamicExports: [],
 		warnings: [warning],
 		analysisComplete: false,
@@ -869,10 +1373,115 @@ function runCodeGraphCliEngine(
 		testFilesUsingSymbol: [...testSet].sort(),
 		shadowedSameNameCallsIgnored: Math.max(0, (callersJson.targets?.length ?? 1) - 1),
 		unresolvedDynamicStringRefs: 0,
+		dynamicDispatchRefs: 0,
+		unresolvedImportsCount: 0,
+		syntaxErrorsCount: 0,
+		truncatedByDepth: false,
+		maxHopReached: Math.max(transitiveCallers.length > 0 || filteredBarrels.length > 0 ? 2 : directExternalSet.size > 0 || directReexporterFiles.length > 0 ? 1 : 0),
 		wildcardOrDynamicExports: [],
 		warnings,
 		analysisComplete: defFilesSet.size > 0 && indexFresh !== false && !callersJson.ambiguous,
 		indexingMs: 0,
+	};
+}
+
+export interface StructuralInvariantCheckResult {
+	readonly valid: boolean;
+	readonly violations: readonly string[];
+	readonly uncertaintyReasons: readonly string[];
+	readonly recommendedAction: "accept_r0" | "selective_cross_verify" | "escalate_expose_or_specialize";
+}
+
+function isSortedUnique(arr: readonly string[]): boolean {
+	for (let i = 1; i < arr.length; i++) {
+		if (arr[i].localeCompare(arr[i - 1]) <= 0) return false;
+	}
+	return true;
+}
+
+/**
+ * Cheap deterministic verifier of PODA's structural output (0 LLM tokens, ~0 ms).
+ * Checks set disjointness, sorted uniqueness, transitive union integrity, and
+ * epistemic honesty (truncated / dynamic / stale / warning cases NEVER claim analysisComplete=true).
+ */
+export function verifyStructuralImpactInvariants(
+	res: Omit<StructuralImpactResult, "compactContextArtifact" | "costs">,
+): StructuralInvariantCheckResult {
+	const violations: string[] = [];
+	const defSet = new Set(res.definitionFiles);
+	const directSet = new Set(res.directExternalCallerFiles);
+	const reexpSet = new Set(res.directReexporterFiles);
+	const transSet = new Set(res.transitiveCallerFiles);
+	const barrelSet = new Set(res.transitiveBarrelFiles);
+
+	for (const f of defSet) {
+		if (directSet.has(f) || reexpSet.has(f) || transSet.has(f) || barrelSet.has(f)) {
+			violations.push(`Disjointness violation: definition file "${f}" also classified as caller or barrel.`);
+		}
+	}
+	for (const f of directSet) {
+		if (transSet.has(f)) violations.push(`Disjointness violation: direct caller "${f}" duplicated in transitiveCallerFiles.`);
+		if (reexpSet.has(f)) violations.push(`Disjointness violation: direct caller "${f}" duplicated in directReexporterFiles.`);
+		if (barrelSet.has(f)) violations.push(`Disjointness violation: direct caller "${f}" duplicated in transitiveBarrelFiles.`);
+	}
+	for (const f of transSet) {
+		if (barrelSet.has(f)) violations.push(`Disjointness violation: transitive caller "${f}" duplicated in transitiveBarrelFiles.`);
+	}
+	for (const f of reexpSet) {
+		if (barrelSet.has(f)) violations.push(`Disjointness violation: direct re-exporter "${f}" duplicated in transitiveBarrelFiles.`);
+	}
+
+	if (
+		!isSortedUnique(res.definitionFiles) ||
+		!isSortedUnique(res.directExternalCallerFiles) ||
+		!isSortedUnique(res.directReexporterFiles) ||
+		!isSortedUnique(res.transitiveCallerFiles) ||
+		!isSortedUnique(res.transitiveBarrelFiles)
+	) {
+		violations.push("Ordering/uniqueness invariant failed on one or more file arrays.");
+	}
+
+	const expectedAffected = [...new Set([...res.transitiveCallerFiles, ...res.transitiveBarrelFiles])].sort();
+	if (JSON.stringify(expectedAffected) !== JSON.stringify(res.transitiveAffectedFiles)) {
+		violations.push("transitiveAffectedFiles does not equal sorted union of transitiveCallerFiles and transitiveBarrelFiles.");
+	}
+
+	const uncertaintyReasons: string[] = [];
+	if (!res.ok || res.definitionFiles.length === 0) uncertaintyReasons.push("no_definition_found");
+	if (res.ambiguities.truncatedByDepth) uncertaintyReasons.push("truncated_by_depth");
+	if ((res.ambiguities.dynamicDispatchRefs ?? 0) > 0) uncertaintyReasons.push("dynamic_dispatch_refs");
+	if (res.ambiguities.unresolvedDynamicStringRefs > 0) uncertaintyReasons.push("unresolved_dynamic_string_refs");
+	if (res.ambiguities.wildcardOrDynamicExports.length > 0) uncertaintyReasons.push("wildcard_exports");
+	if ((res.ambiguities.unresolvedImportsCount ?? 0) > 0) uncertaintyReasons.push("unresolved_relative_imports");
+	if ((res.ambiguities.syntaxErrorsCount ?? 0) > 0) uncertaintyReasons.push("syntax_errors");
+	if (res.provenance.codegraphIndexFresh === false) uncertaintyReasons.push("stale_codegraph_index");
+	if (res.provenance.blockedOutOfBoundsPaths.length > 0) uncertaintyReasons.push("blocked_out_of_bounds_paths");
+	if (res.ambiguities.warnings.length > 0) uncertaintyReasons.push("resolver_warnings_present");
+
+	if (res.ambiguities.analysisComplete && uncertaintyReasons.length > 0) {
+		violations.push(
+			`Completeness violation: analysisComplete=true despite uncertainty (${uncertaintyReasons.join(", ")}).`,
+		);
+	}
+
+	let recommendedAction: StructuralInvariantCheckResult["recommendedAction"] = "accept_r0";
+	if (violations.length > 0 || !res.ok || res.definitionFiles.length === 0) {
+		recommendedAction = "escalate_expose_or_specialize";
+	} else if (!res.ambiguities.analysisComplete || uncertaintyReasons.length > 0) {
+		const ranBoth = res.provenance.enginesRun.includes("codegraph_cli_json") && res.provenance.enginesRun.includes("typescript_ast_typechecker");
+		const canTryPeer =
+			!ranBoth &&
+			res.provenance.modeRequested === "auto" &&
+			res.provenance.codegraphIndexPresent &&
+			res.provenance.codegraphIndexFresh !== false;
+		recommendedAction = canTryPeer ? "selective_cross_verify" : "escalate_expose_or_specialize";
+	}
+
+	return {
+		valid: violations.length === 0,
+		violations,
+		uncertaintyReasons: [...new Set(uncertaintyReasons)],
+		recommendedAction,
 	};
 }
 
@@ -886,7 +1495,7 @@ export function formatStructuralImpactBrief(res: Omit<StructuralImpactResult, "c
 		`transitiveCallerFiles: ${JSON.stringify(res.transitiveCallerFiles)}`,
 		`transitiveBarrelFiles: ${JSON.stringify(res.transitiveBarrelFiles)}`,
 		`testFilesUsingSymbol: ${JSON.stringify(res.testFilesUsingSymbol)}`,
-		`analysisComplete=${res.ambiguities.analysisComplete} | shadowedIgnored=${res.ambiguities.shadowedSameNameCallsIgnored} | dynamicRefs=${res.ambiguities.unresolvedDynamicStringRefs}`,
+		`analysisComplete=${res.ambiguities.analysisComplete} | shadowedIgnored=${res.ambiguities.shadowedSameNameCallsIgnored} | dynamicRefs=${res.ambiguities.unresolvedDynamicStringRefs} | truncatedByDepth=${Boolean(res.ambiguities.truncatedByDepth)}`,
 	];
 	if (res.ambiguities.warnings.length > 0) {
 		lines.push(`warnings: ${res.ambiguities.warnings.join(" ; ")}`);
@@ -901,7 +1510,8 @@ export function formatStructuralImpactBrief(res: Omit<StructuralImpactResult, "c
 export function resolveStructuralImpact(request: StructuralImpactRequest): StructuralImpactResult {
 	const tStart = Date.now();
 	const mode = request.mode ?? "auto";
-	const depth = request.depth ?? 4;
+	const explicitDepth = request.depth;
+	const cgDepth = explicitDepth ?? 6;
 	const targetFileHint = request.targetFileHint ?? null;
 	const execFn = request.runCodeGraphCli ?? defaultExecCodeGraph;
 	const scanMeta = scanAuthorizedWorkspaceSourceFiles(request.workspacePath);
@@ -921,7 +1531,7 @@ export function resolveStructuralImpact(request: StructuralImpactRequest): Struc
 	}
 
 	if (mode === "codegraph_only" || mode === "auto" || mode === "dual_verify") {
-		cgRes = runCodeGraphCliEngine(request.workspacePath, request.targetSymbol, targetFileHint, depth, execFn);
+		cgRes = runCodeGraphCliEngine(request.workspacePath, request.targetSymbol, targetFileHint, cgDepth, execFn);
 		if (cgRes.codegraphIndexPresent || mode === "codegraph_only") {
 			enginesRun.push("codegraph_cli_json");
 		}
@@ -930,10 +1540,11 @@ export function resolveStructuralImpact(request: StructuralImpactRequest): Struc
 	const needAst =
 		mode === "ast_only" ||
 		mode === "dual_verify" ||
-		(mode === "auto" && (!cgRes || !cgRes.ok || cgRes.codegraphIndexFresh === false || cgRes.warnings.length > 0));
+		(mode === "auto" &&
+			(!cgRes || !cgRes.ok || cgRes.codegraphIndexFresh === false || cgRes.warnings.length > 0 || !cgRes.analysisComplete));
 
 	if (needAst) {
-		astRes = runTypeScriptAstEngine(request.workspacePath, request.targetSymbol, targetFileHint);
+		astRes = runTypeScriptAstEngine(request.workspacePath, request.targetSymbol, targetFileHint, explicitDepth);
 		enginesRun.push("typescript_ast_typechecker");
 	}
 
@@ -955,7 +1566,7 @@ export function resolveStructuralImpact(request: StructuralImpactRequest): Struc
 		...(cgRes?.warnings ?? []),
 		...(astRes?.warnings ?? []),
 	];
-	if (mode === "dual_verify" && cgRes?.ok && astRes?.ok) {
+	if (cgRes?.ok && astRes?.ok && (mode === "dual_verify" || (mode === "auto" && cgRes.codegraphIndexFresh === true))) {
 		const diffDirect =
 			JSON.stringify(cgRes.directExternalCallerFiles) !== JSON.stringify(astRes.directExternalCallerFiles);
 		const cgTrans = [...new Set([...cgRes.transitiveCallerFiles, ...cgRes.transitiveBarrelFiles])].sort();
@@ -971,7 +1582,19 @@ export function resolveStructuralImpact(request: StructuralImpactRequest): Struc
 	].sort();
 	const analysisMs = Date.now() - tStart;
 
-	const partial: Omit<StructuralImpactResult, "compactContextArtifact" | "costs"> = {
+	const initialComplete =
+		primary.ok &&
+		primary.analysisComplete &&
+		!primary.truncatedByDepth &&
+		dedupWarnings.length === 0 &&
+		primary.unresolvedDynamicStringRefs === 0 &&
+		primary.dynamicDispatchRefs === 0 &&
+		primary.wildcardOrDynamicExports.length === 0 &&
+		primary.unresolvedImportsCount === 0 &&
+		primary.syntaxErrorsCount === 0 &&
+		scanMeta.blockedOutOfBoundsPaths.length === 0;
+
+	const partialBase: Omit<StructuralImpactResult, "compactContextArtifact" | "costs"> = {
 		schemaVersion: 1,
 		ok: primary.ok,
 		targetSymbol: request.targetSymbol,
@@ -988,13 +1611,13 @@ export function resolveStructuralImpact(request: StructuralImpactRequest): Struc
 			multipleDefinitions: primary.definitionFiles.length > 1 || Boolean(cgRes && cgRes.definitionFiles.length > 1),
 			shadowedSameNameCallsIgnored: primary.shadowedSameNameCallsIgnored,
 			unresolvedDynamicStringRefs: primary.unresolvedDynamicStringRefs,
+			dynamicDispatchRefs: primary.dynamicDispatchRefs,
+			unresolvedImportsCount: primary.unresolvedImportsCount,
+			syntaxErrorsCount: primary.syntaxErrorsCount,
+			truncatedByDepth: primary.truncatedByDepth,
 			wildcardOrDynamicExports: primary.wildcardOrDynamicExports,
 			warnings: dedupWarnings,
-			analysisComplete:
-				primary.analysisComplete &&
-				dedupWarnings.length === 0 &&
-				primary.unresolvedDynamicStringRefs === 0 &&
-				primary.wildcardOrDynamicExports.length === 0,
+			analysisComplete: initialComplete,
 			certaintyNote:
 				"Static AST/import/graph analysis covers static bindings only and NEVER represents absolute runtime certainty (dynamic dispatch, eval, or reflection may escape static edges).",
 		},
@@ -1006,10 +1629,27 @@ export function resolveStructuralImpact(request: StructuralImpactRequest): Struc
 			codegraphIndexPresent: cgRes?.codegraphIndexPresent ?? existsSync(join(resolve(request.workspacePath), ".codegraph", "codegraph.db")),
 			codegraphIndexFresh: cgRes?.codegraphIndexFresh ?? null,
 			typescriptVersion: astRes?.typescriptVersion ?? null,
-			depth,
+			depth: explicitDepth ?? primary.maxHopReached,
+			requestedDepth: explicitDepth ?? null,
+			maxHopReached: primary.maxHopReached,
 			analyzedFilesCount: digestInfo.filesCount,
 			analyzedFilesDigestSha256: digestInfo.digestSha256,
 			blockedOutOfBoundsPaths: scanMeta.blockedOutOfBoundsPaths,
+		},
+	};
+
+	const invCheck = verifyStructuralImpactInvariants(partialBase);
+	const partial: Omit<StructuralImpactResult, "compactContextArtifact" | "costs"> = {
+		...partialBase,
+		ambiguities: {
+			...partialBase.ambiguities,
+			invariantViolations: [...invCheck.violations],
+			warnings: [...new Set([...partialBase.ambiguities.warnings, ...invCheck.violations])],
+			analysisComplete: invCheck.valid ? partialBase.ambiguities.analysisComplete : false,
+		},
+		provenance: {
+			...partialBase.provenance,
+			selfVerificationRecommendedAction: invCheck.recommendedAction,
 		},
 	};
 

@@ -394,6 +394,10 @@ export function extractUsage(stdout: string, harness = ""): UsageReport {
 			(tokens.outputTokens !== null && tokens.reasoningTokens > tokens.outputTokens)
 		) {
 			reasoningAccountingMode = "additive_disjoint";
+		} else if (normHarness === "pi") {
+			// Pi's openai-completions `parseChunkUsage` synthesizes `totalTokens = input + output + cacheRead + cacheWrite`
+			// client-side without upstream `total_tokens`, so `totalTokens` alone never proves `inclusive_in_output`.
+			reasoningAccountingMode = "unknown";
 		} else if (
 			tokens.totalTokens !== null &&
 			tokens.inputTokens !== null &&

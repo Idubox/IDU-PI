@@ -98,6 +98,7 @@ export type CacheWarmthState = "observed_warm" | "observed_cold" | "unknown";
 
 export type CacheReuseDenominatorKind =
 	| "opencode_additive"
+	| "pi_additive"
 	| "codex_inclusive"
 	| "unknown";
 

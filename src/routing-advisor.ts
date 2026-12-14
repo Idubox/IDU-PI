@@ -166,7 +166,7 @@ export interface TokenTelemetryBreakdown {
 	 * because providers may also reuse shared prefixes on new sessions.
 	 */
 	firstStepCacheReuseRatio?: number | null;
-	semantics: "opencode_additive" | "codex_inclusive" | "unknown";
+	semantics: "opencode_additive" | "pi_additive" | "codex_inclusive" | "unknown";
 	/** Whether `reasoningTokens` is already inside `outputTokens`, disjoint/additive, or unconfirmed. */
 	reasoningAccountingMode?: ReasoningAccountingMode;
 }

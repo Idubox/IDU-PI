@@ -11,6 +11,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { executeP043APilot } from "../dist/src/poda/p04-3-a-pilot.js";
 import { executeP043A2PiPilot } from "../dist/src/poda/p04-3-a-2-pi-pilot.js";
+import { prepareP043A3RevisedPiPilot } from "../dist/src/poda/p04-3-a-3-revised-pilot.js";
 
 function parseArg(flag, fallback) {
   const idx = process.argv.indexOf(flag);
@@ -34,7 +35,35 @@ const executeCommandCodeA1A2 = process.argv.includes("--execute-commandcode-a1-a
 const executePiP1P2 = process.argv.includes("--execute-pi-p1-p2");
 
 mkdirSync(outputDir, { recursive: true });
-if (pilotMode === "p043a2-pi") {
+if (pilotMode === "p043a3-pi-v2") {
+  const variantId = parseArg("--variant", "v2-shipping-depth5");
+  const summary = await prepareP043A3RevisedPiPilot({
+    runId,
+    commitRef,
+    outputDir,
+    variantId,
+    executeLive: false,
+  });
+  console.log(JSON.stringify({
+    blockId: summary.blockId,
+    revisionBoundary: summary.revisionBoundary,
+    runId: summary.runId,
+    commitRef: summary.commitRef,
+    selectedVariantId: summary.selectedVariantId,
+    preflightEligible: summary.preflight.eligible,
+    billingVerificationOk: summary.billingVerificationOk,
+    processesStarted: summary.processesStarted,
+    additionalMonetarySpendUsd: summary.additionalMonetarySpendUsd,
+    offlineVariantChecks: summary.offlineVariantSelfChecks.map((c) => ({
+      variantId: c.variantId,
+      invariantValid: c.invariantCheck.valid,
+      recommendedAction: c.invariantCheck.recommendedAction,
+      matchesExpectedReportSets: c.matchesExpectedReportSets,
+      analysisComplete: c.resolverResult.ambiguities.analysisComplete,
+    })),
+    outputDir,
+  }, null, 2));
+} else if (pilotMode === "p043a2-pi") {
   const summary = await executeP043A2PiPilot({
     runId,
     commitRef,
