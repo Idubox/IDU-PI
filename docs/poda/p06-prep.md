@@ -1,6 +1,6 @@
 # PODA P06-PREP — updated experimental design
 
-Status: **design only; no benchmark execution authorized**. This document updates and supersedes the exploratory P06 paragraph in `docs/poda/p05-3.md` without changing P05 results, policies, or evidence.
+Status: **design + executable offline preparation validated; live benchmark execution not authorized**. This document updates and supersedes the exploratory P06 paragraph in `docs/poda/p05-3.md` without changing P05 results, policies, or evidence.
 
 ## 1. Scope and preserved constraints
 
@@ -54,11 +54,22 @@ Policy rules, frozen before the first task:
 - Each run records pre/post external quota snapshots, all worker/delegated process counts, native session files, sanitized transcript, independent verdict, and failure/abstention reasons.
 - This is an exploratory minimum-N pilot (N=2 pairs): report per-task paired differences and caveats; **no statistical superiority or savings claim** without separate authorization for a larger powered run.
 
-### Proposed ceilings (pending specific operator authorization)
+### Frozen preparation ceilings (offline; live authorization still required)
 
 - Additional monetary outlay: **US$0.00**; existing subscriptions only.
-- Inherited safety floors/caps are not relaxed: reserve 20% short / 25% weekly; maximum 5 pp short / 2 pp weekly per provider per block; no silent model/effort change; no fallback/retries.
-- Token, wall-clock, process, and native-activity ceilings must be frozen in the per-block preflight authorization before launch. No benchmark execution is authorized by this design.
+- Provider caps per block: **5 pp short / 2 pp weekly** per provider (`openai-codex`, `commandcode`); reserve floors **20% short / 25% weekly**; no silent model/effort change; no fallback or automatic mission retry.
+- Per task-run envelope: **4 generative processes**, **800,000 gross / 160,000 new tokens**, **300,000 ms wall clock**, **60 native activity events**.
+- Traditional role caps: orchestrator max 1 process / 400,000 gross / 80,000 new / 180,000 ms / 40 native events; delegated workers aggregate max 3 processes / 400,000 gross / 80,000 new / 120,000 ms / 20 native events. PODA role caps: controller **0 generative processes/tokens**, executor max 4 processes / 800,000 gross / 160,000 new / 300,000 ms / 60 native events.
+- Block envelope: 4 task-runs, 16 generative processes, 3,200,000 gross / 640,000 new tokens, 1,200,000 ms, 240 native activity events; no automatic limit increases. Corrections allowed within an authorized task-run: max 2 rounds / 3 verifier attempts.
+
+### Executable offline preparation (validated readiness)
+
+- Frozen policy/budgets: `src/poda/p06-prep.ts` (policy `p06a-policy/v1`, static executor table, task-run/role/block caps, pair-start reserve-margin gate, per-task/arm Engram namespaces).
+- Fixtures/verifiers: new D0 tasks `p06-task-a` (pricing/invoice calculator repair) and `p06-task-b` (inventory ledger validation/aggregation repair), each with starter files, visible tests, hidden deterministic vectors outside the workspace and an independent host verifier.
+- Runners/preflight: `src/poda/p06-runner.ts` plus `scripts/poda-p06-prep/run-readiness.mjs` and `scripts/poda-p06-prep/preflight-live.mjs`. Offline readiness exercises both arms through real route plumbing with scripted transports and zero generative calls; live preflight is read-only and separate from execution authorization.
+- Traditional arm keeps real IDU-PI capabilities: delegation is optional, isolated CODEX_HOME config exposes IDU-PI and Engram MCPs, persistent native session storage is tracked, and an isolated IDU_HOME/Engram namespace captures worker sessions for accounting. PODA arm uses an external zero-inference controller plus the static executor table, with its own isolated Engram namespace.
+- Corrections are allowed within one authorized task-run (max 2 rounds / 3 verifier attempts); automatic mission retries are forbidden. Concrete budgets are frozen in the policy artifact and readiness report.
+- Runbook: `docs/poda/p06-a-runbook.md`. Readiness report: `~\poda-runs\p06-a-prep\artifacts\REPORT.md`.
 
 ## 3. Measurement protocol (both blocks, reported separately)
 
@@ -83,25 +94,28 @@ Attribution rules: distinguish provider-reported recorded inference cost, subscr
 
 Operator observation to evaluate, not an assumption: GPT-6.3-Astra appears fast per interaction but may deplete quota faster per session. Evaluate it with the metrics above, testing whether lower time-to-correct-result coexists with higher quota-per-verified-task or quota-per-session. Report paired ratios and medians with sample size and censorship; keep P06-A and P06-B separate. **Do not assume faster means more economically efficient**; a null or inverted result is preserved and reported.
 
-## 4. Economic evidence from seven CommandCode records
+## 4. Economic evidence from CommandCode DeepSeek V4.1 Flash (corrected reconciliation)
 
-Operator-provided aggregate (raw, not yet request-level verified):
+Operator-provided records (raw evidence, not all request-level verified):
 
-- Input tokens: `16,190`
-- Output tokens: `747`
-- Completed requests: `7`
-- Accumulated elapsed: `10.626 seconds`
-- Recorded cost: `US$0.001409`
-- Four requests at 11:46 sum: `US$0.000577`
+- **Four requests at 11:46 (Chile):** input tokens `7,437`; output tokens `293`; gross tokens `7,730`; accumulated elapsed `3.825 s` (written `3,825` in the operator's decimal notation); recorded cost `US$0.000577`.
+- **Full 7-request aggregate:** input tokens `16,190`; output tokens `747`; completed requests `7`; accumulated elapsed `10.626 s`; recorded cost `US$0.001409`.
+- **Derived remainder (not attributed):** 3 requests, 8,753 input tokens, 454 output tokens, 6.801 s, US$0.000832 (arithmetic remainder only; unallocated).
 
-Reconciliation protocol before attributing these records to any execution:
+Aggregate cross-check against P05.3-LIVE `p053-live-01` Turn 1 Pi worker:
 
-1. Normalize timestamps and timezone (operator reports 11:46 Chile; verify offset/date against UTC records).
-2. Require request identifiers or provider ledger rows; join on timestamp window, model/provider, input/output token counts, request count, elapsed time, and cost.
-3. Reconcile against local transcripts, native session/rollout files, CommandCode billing snapshots, and any deferred settlement ledger. Record a confidence/status per row: verified, aggregate-only, ambiguous, rejected.
-4. Keep four cost categories distinct: recorded per-inference USD, subscription credits/window percentage points, deferred settlements, and additional out-of-pocket spend. Do not sum them into one price.
+- Local token telemetry: `2,573 input + 4,864 cacheRead = 7,437 input`, `293 output`, `7,730 gross`; model `deepseek/deepseek-v4.1-flash`; `4` `pi_turn_end` events; window `2026-12-14T14:46:48Z`-`14:46:55Z` = 11:46 Chile (UTC-3).
+- Exact aggregate matches: gross 7,730 = 7,437 + 293; model; temporal window; four requests/events coincide.
+- Local worker latency was 6,830 ms (RPC 7,298 ms) while operator accumulated inference time is 3.825 s; provider elapsed accounting differs from end-to-end orchestration wall time and is part of the pending request-level confirmation.
+- Status: **strong aggregate match, pending individual confirmation via request identifiers. Not definitive attribution.** Do not assign the remaining three records, and do not claim cost savings.
+- Cost categories kept separate: provider-recorded inference cost `US$0.000577`; subscription credits/window usage (P05.3 gate showed `purchasedCredits=0`, `monthlyCredits` unchanged, additional monetary outlay `US$0.00`); deferred settlement (none identified); out-of-pocket outlay (`US$0.00`). Do not sum these into one price.
 
-Initial cross-check against existing evidence (no attribution asserted): P05.3-LIVE `p053-live-01` Pi turn occurred around 11:46 Chile (`14:46:48Z`–`14:46:55Z` UTC) with 4 `pi_turn_end` events, 6,830 ms worker latency, and 7,730 gross / 2,866 new tokens. The operator aggregate mentions 7 requests, 16,190 input tokens, 747 output tokens, 10.626 s, and four 11:46 requests for US$0.000577. Temporal proximity is suggestive but request/token counts do not match 1:1, no request identifiers are provided, and other activity could overlap. Status: **unresolved — do not attribute to P05.3-LIVE or any worker**; request-level ledger/ID evidence is required. Every future P06 run must capture request IDs, timestamps, and billing snapshots at capture time to make this join possible.
+Reconciliation protocol before definitive attribution:
+
+1. Normalize timestamps and timezone (operator 11:46 Chile -> 14:46 UTC; verify against provider ledger timezone).
+2. Obtain request identifiers/provider ledger rows; join on window, model/provider, input+cache/output token breakdown, request count, elapsed accounting, and cost.
+3. Cross-check local transcript/session/rollout evidence, CommandCode billing snapshots, and any deferred settlement ledger. Record status per row: `verified`, `strong_aggregate_match_pending_ids`, `ambiguous`, `rejected`.
+4. Keep the four cost categories distinct. Every future P06 run must capture request IDs, timestamps, cache/input/output breakdown, billing snapshots and settlement status at capture time.
 
 ## 5. P06-B — prepared for later (Claude quota)
 
@@ -110,12 +124,12 @@ Initial cross-check against existing evidence (no attribution asserted): P05.3-L
 - Trigger: prepare now; run only after Claude quota renews at **20:00 Chile time** as reported by the operator, after a fresh preflight and a separate explicit authorization. The reported ~CLP 20,000/month and ~4 days of habitual weekly quota are observational references only, not per-task prices or evidence of savings.
 - Never mix P06-B results with P06-A; apply the same metric table, attribution rules, preserved safety policies, and no-fallback/no-retry rules.
 
-## 6. Execution gates (none met now)
+## 6. Execution gates (status)
 
-1. Operator approves design and specific per-block ceilings/tasks (not granted by this document).
-2. Freeze task fixtures, hidden verifiers, executor policy table, budgets, and Engram namespaces offline.
-3. Fresh preflight for the block: versions, accounts, models, billing, quota headroom, isolation, network audit, IPC containment/ACL, old-response rejection, session/Engram separation; stop before first worker on any failure.
-4. Generate a block/run-specific authorization; execute sequentially with external quota snapshots before/after each task and zero cockpit inference where PODA cockpit is used.
-5. Preserve sanitized transcript, native sessions, handoff/verifier audit, cost/quota evidence, failures/abstentions, and append-only reconciliations; record continuity in Engram/idu_decide.
+1. Offline preparation is complete and validated (fixtures, hidden verifiers, frozen policy/budgets, both-arm offline routes, Engram isolation, preflight script). Design approval reference: commit `1768f94`.
+2. Operator authorization for live P06-A execution is **not granted by this document**; a separate explicit authorization is required after reviewing the readiness report and fresh preflight.
+3. Before live execution: run the read-only live preflight, confirm fresh versions/accounts/billing/quota/reserve margins for both providers, verify Engram/IDU_HOME isolation and no simulated transport in live config; stop before first worker on any failure.
+4. Execute Task A both arms first, then Task B both arms, under the frozen policy/budget and pair-start gate; no silent model/effort changes, no automatic mission retry, no fallback.
+5. Preserve sanitized transcript, native sessions, verifier/handoff audits, cost/quota evidence, failures/abstentions, append-only reconciliations, and continuity records.
 
-No benchmark calls, no P06 worker execution, and no P06 claims are made here.
+No benchmark calls, no P06-A live task-run, and no P06-B execution have been made.
