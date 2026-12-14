@@ -8,12 +8,17 @@
  * without changing controller logic.
  */
 import { createInterface } from "node:readline";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { getIduHome } from "../config-defaults.js";
 import { createDefaultControlPlaneAuthority } from "../idu-do.js";
 import type { RouteCandidate } from "../routing-advisor.js";
 import { DryRunPlanningExecutorAdapter } from "./adapters.js";
 import { PodaController } from "./controller.js";
+import {
+	preparePiCockpitLaunchDescriptor,
+	spawnPiCockpitProcess,
+	verifyCockpitZeroGenerativeRequests,
+} from "./pi-cockpit-runtime.js";
 import type {
 	PodaCockpitAdapter,
 	PodaConversationTurn,
@@ -183,13 +188,110 @@ export function buildDefaultDryRunCandidates(preferredHarness?: "codex" | "pi"):
 	return all.filter((c) => c.routeClass === "R0_DIRECT_TOOL" || c.harness === preferredHarness);
 }
 
-export async function runPodaCli(args: string[]): Promise<number> {
+export async function runPiCockpitCli(args: string[]): Promise<number> {
 	if (args.includes("--help") || args.includes("-h")) {
 		console.log(
 			[
-				"Usage: idu-pi poda [options]",
+				"Usage: idu-pi poda cockpit [options]",
 				"",
-				"PODA P00 minimal external pre-launch controller (STRICTLY DRY-RUN, $0.00, 0 real model calls).",
+				"Launch experimental PODA Pi v1.10.0 interactive cockpit (isolated PI_CODING_AGENT_DIR,",
+				"zero ~/.pi/agent mutations, zero provider credentials in cockpit process, $0.00 dry-run default).",
+				"",
+				"Options:",
+				"  --conversation <id>          Conversation ID (default: poda-pi-cockpit)",
+				"  --workspace <dir>            Target workspace directory (default: cwd)",
+				"  --state-dir <dir>            PODA state root dir (default: <IDU_HOME>/poda)",
+				"  --executor-mode <mode>       dry_run (default) | simulated_stub (offline demo)",
+				"  --mode <interactive|rpc>     Pi UI mode (default: interactive)",
+				"  --print-command              Print isolated pi command line without launching",
+				"  --json                       Emit JSON diagnostics",
+			].join("\n"),
+		);
+		return 0;
+	}
+
+	const getOpt = (flag: string): string | undefined => {
+		const idx = args.indexOf(flag);
+		return idx >= 0 && args[idx + 1] && !args[idx + 1].startsWith("-") ? args[idx + 1] : undefined;
+	};
+
+	const conversationId = getOpt("--conversation") ?? "poda-pi-cockpit";
+	const workspacePath = resolve(getOpt("--workspace") ?? process.cwd());
+	const stateRootDir = resolve(getOpt("--state-dir") ?? join(getIduHome(), "poda"));
+	const execModeRaw = getOpt("--executor-mode");
+	const executorMode = execModeRaw === "simulated_stub" ? "simulated_stub" : "dry_run";
+	const modeRaw = getOpt("--mode");
+	const mode = modeRaw === "rpc" ? "rpc" : "interactive";
+	const asJson = args.includes("--json");
+	const printOnly = args.includes("--print-command");
+
+	const descriptor = preparePiCockpitLaunchDescriptor({
+		conversationId,
+		workspacePath,
+		stateRootDir,
+		dryRun: executorMode === "dry_run",
+		executorMode,
+		mode,
+	});
+
+	if (printOnly) {
+		if (asJson) {
+			console.log(
+				JSON.stringify(
+					{
+						reproducibleCommandLine: descriptor.reproducibleCommandLine,
+						configPath: descriptor.configPath,
+						extensionEntryPath: descriptor.extensionEntryPath,
+						cockpitPiAgentDir: descriptor.spec.cockpitPiAgentDir,
+						cockpitUiSessionDir: descriptor.spec.cockpitUiSessionDir,
+						isolated: descriptor.isolationAudit.isolated,
+						remainingProviderEnvKeys: descriptor.isolationAudit.remainingProviderEnvKeys,
+					},
+					null,
+					2,
+				),
+			);
+		} else {
+			console.log(`Cockpit PI_CODING_AGENT_DIR: ${descriptor.spec.cockpitPiAgentDir}`);
+			console.log(`Cockpit State Root:          ${descriptor.spec.stateRootDir}`);
+			console.log(`Isolated Command:            ${descriptor.reproducibleCommandLine}`);
+		}
+		return 0;
+	}
+
+	const child = spawnPiCockpitProcess(descriptor, {
+		stdio: mode === "rpc" ? "pipe" : "inherit",
+	});
+	const exitCode = await new Promise<number>((resolveExit) => {
+		child.on("close", (code) => resolveExit(code ?? 1));
+		child.on("error", () => resolveExit(1));
+	});
+	const zeroCheck = verifyCockpitZeroGenerativeRequests(
+		descriptor.spec.cockpitUiSessionDir,
+		descriptor.spec.cockpitPiAgentDir,
+	);
+	if (asJson) {
+		console.log(JSON.stringify({ exitCode, zeroCheck }, null, 2));
+	} else if (!zeroCheck.verifiedZeroCockpitInferences) {
+		console.error(`Cockpit safety verification FAILED: ${zeroCheck.reasons.join("; ")}`);
+		return 1;
+	}
+	return exitCode;
+}
+
+export async function runPodaCli(args: string[]): Promise<number> {
+	if (args[0] === "cockpit") {
+		return runPiCockpitCli(args.slice(1));
+	}
+	if (args.includes("--help") || args.includes("-h")) {
+		console.log(
+			[
+				"Usage: idu-pi poda [cockpit] [options]",
+				"",
+				"PODA P00/P05.2 external pre-launch controller (STRICTLY DRY-RUN, $0.00, 0 real model calls).",
+				"Subcommands:",
+				"  cockpit                   Launch experimental Pi interactive cockpit (`idu-pi poda cockpit --help`)",
+				"",
 				"Options:",
 				"  --conversation <id>       Conversation ID (default: poda-default)",
 				"  --state-dir <dir>         Isolated PODA state directory (default: <IDU_HOME>/poda)",

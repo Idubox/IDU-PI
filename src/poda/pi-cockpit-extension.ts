@@ -16,9 +16,12 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import type { RouteCandidate } from "../routing-advisor.js";
+import { buildHistoricalExperimentalRecords } from "../offline-replay.js";
+import type { BillingKind, ExperienceRecord, ProviderCachePricing, RouteCandidate } from "../routing-advisor.js";
+import { computeCacheSwitchEconomics } from "../routing-advisor.js";
 import type { PodaController } from "./controller.js";
 import { HARNESS_RESUME_CAPABILITIES } from "./backpack-planner.js";
+import { P043A4_FROZEN_MATRIX } from "./p04-3-a-4-validation.js";
 import { scanDirectoryForCredentialLeaks } from "./stores.js";
 import type {
 	PodaCockpitAdapter,
@@ -53,6 +56,7 @@ export interface PiBeforeAgentStartEvent {
 export interface PiExtensionUiContext {
 	setStatus(key: string, text: string | undefined): void;
 	setWidget(key: string, content: string[] | undefined): void;
+	setWorkingMessage?(message: string | undefined): void;
 	notify?(message: string, type?: "info" | "warning" | "error"): void;
 }
 
@@ -88,6 +92,15 @@ export interface PiExtensionHostApi {
 		},
 	): void;
 	appendEntry?(customType: string, data?: unknown): void;
+	sendMessage?(
+		message: {
+			customType: string;
+			content: string;
+			display?: boolean;
+			details?: unknown;
+		},
+		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
+	): void;
 }
 
 export class PodaCockpitNativeInferenceBlockedError extends Error {
@@ -127,6 +140,12 @@ export interface PiCockpitStatusSnapshot {
 	pendingUnknownOutcomes: number;
 	cancelled: boolean;
 	lastFailureReason: string | null;
+	lastRoute?: string | null;
+	lastDataClass?: string | null;
+	declaredCapabilityIds?: string[];
+	exposedTools?: string[];
+	observedTools?: string[];
+	billingObservationStatus?: string;
 }
 
 /**
@@ -242,8 +261,23 @@ export function auditCockpitIsolationEnvironment(
 	} catch (err: unknown) {
 		reasons.push(err instanceof Error ? err.message : String(err));
 	}
-	if (existsSync(join(dir, "auth.json"))) {
-		reasons.push("Cockpit dir must not contain auth.json.");
+	const authPath = join(dir, "auth.json");
+	if (existsSync(authPath)) {
+		// Pi v1.10.0 `AuthStorage` initializes an empty `{}` auth.json on startup before
+		// loading extensions. Allow strictly empty `{}`; reject ANY provider key or secret.
+		try {
+			const rawAuth = JSON.parse(readFileSync(authPath, "utf8")) as unknown;
+			const isStrictlyEmptyObj =
+				typeof rawAuth === "object" &&
+				rawAuth !== null &&
+				!Array.isArray(rawAuth) &&
+				Object.keys(rawAuth as Record<string, unknown>).length === 0;
+			if (!isStrictlyEmptyObj) {
+				reasons.push("Cockpit auth.json must remain empty (found credential entries).");
+			}
+		} catch {
+			reasons.push("Cockpit auth.json contains unreadable or non-empty content.");
+		}
 	}
 	try {
 		const models = JSON.parse(readFileSync(join(dir, "models.json"), "utf8")) as {
@@ -279,6 +313,12 @@ export interface PiCockpitExtensionConfig {
 	buildTurnInput: (prompt: string, turnNumber: number) => Omit<PodaTurnInput, "prompt"> | PodaTurnInput;
 	/** Optional override candidate resolver for display provenance. */
 	candidatesById?: ReadonlyMap<string, RouteCandidate>;
+	/** Optional pricing table for shadow `computeCacheSwitchEconomics` advisory queries. */
+	pricingByCandidateId?: Readonly<Record<string, ProviderCachePricing>>;
+	/** Optional budget banner summary rendered in `/poda-status` and `/poda-budget`. */
+	budgetSummary?: string | null;
+	/** Optional handler to recover/reload another authorized conversation after restart. */
+	onResumeConversation?: (targetConversationId?: string) => PodaController | null;
 }
 
 /**
@@ -324,12 +364,27 @@ export class PiExtensionCockpitAdapter implements PodaCockpitAdapter {
 	public readonly renderedWidgets: Array<{ status: string; widget: string[] }> = [];
 	public readonly interceptedNativeStartBlocks: string[] = [];
 
+	private activeController: PodaController | null;
+
 	constructor(config: PiCockpitExtensionConfig) {
 		assertCockpitAgentDirIsolated({
 			cockpitPiAgentDir: config.cockpitPiAgentDir,
 			homeDir: config.homeDir,
 		});
 		this.config = config;
+		this.activeController = config.controller;
+	}
+
+	private getController(): PodaController | null {
+		return this.activeController;
+	}
+
+	private getLatestTurn(): PodaConversationTurn | null {
+		if (this.lastTurn) return this.lastTurn;
+		const ctrl = this.getController();
+		if (!ctrl) return null;
+		const recs = ctrl.getConversationHistory().records;
+		return recs.length > 0 ? recs[recs.length - 1] : null;
 	}
 
 	public getCockpitPiAgentDir(): string {
@@ -348,9 +403,9 @@ export class PiExtensionCockpitAdapter implements PodaCockpitAdapter {
 	}
 
 	public getStatusSnapshot(): PiCockpitStatusSnapshot {
-		const ctrl = this.config.controller;
+		const ctrl = this.getController();
 		const opState = ctrl ? ctrl.getOperationalState() : null;
-		const turn = this.lastTurn;
+		const turn = this.getLatestTurn();
 		const tok = turn?.inferenceTelemetry.tokenUsage ?? null;
 		const activeSess =
 			opState?.activeSessionId && opState.sessions[opState.activeSessionId]
@@ -358,6 +413,13 @@ export class PiExtensionCockpitAdapter implements PodaCockpitAdapter {
 				: null;
 		const candId = turn?.route.selectedCandidateId ?? null;
 		const cand = candId ? this.config.candidatesById?.get(candId) : undefined;
+		const declaredCapIds = (turn?.plannedBackpack?.selected ?? []).map((s) => s.id);
+		const exposedTools = (cand?.tools ?? []).map((t) => t.name);
+		const observedTools: string[] = [];
+		const billingObs = describeBillingVariationObservation({
+			billingKind: cand?.billingKind ?? null,
+			observedMeteredUsd: null,
+		});
 		return {
 			cockpitId: this.cockpitId,
 			cockpitHarness: "pi",
@@ -378,10 +440,16 @@ export class PiExtensionCockpitAdapter implements PodaCockpitAdapter {
 			pendingUnknownOutcomes: opState?.pendingUnknownOutcomes.length ?? 0,
 			cancelled: this.cancelled,
 			lastFailureReason: this.lastFailureReason,
+			lastRoute: turn?.route.recommendedRoute ?? null,
+			lastDataClass: turn?.dataClass ?? opState?.stickyDataClass ?? null,
+			declaredCapabilityIds: declaredCapIds,
+			exposedTools,
+			observedTools,
+			billingObservationStatus: billingObs.classification,
 		};
 	}
 
-	public renderTurnResult(turn: PodaConversationTurn): string {
+	public renderTurnResult(turn: PodaConversationTurn, verbose = false): string {
 		const tok = turn.inferenceTelemetry.tokenUsage;
 		const firstCache =
 			tok?.firstStepCacheReuseRatio !== null && tok?.firstStepCacheReuseRatio !== undefined
@@ -391,14 +459,82 @@ export class PiExtensionCockpitAdapter implements PodaCockpitAdapter {
 			tok?.cacheReuseRatio !== null && tok?.cacheReuseRatio !== undefined
 				? `${(tok.cacheReuseRatio * 100).toFixed(1)}%`
 				: "unknown";
+		const statusLabel =
+			turn.route.recommendedRoute === "R3_ABSTAIN"
+				? "ABSTAINED"
+				: turn.route.violations.length > 0
+					? "BLOCKED"
+					: turn.dryRun
+						? "DRY-RUN"
+						: "COMPLETED";
+		const lines = [
+			`[PODA Cockpit | ${statusLabel} | conv=${turn.conversationId} turn=${turn.turnNumber}]`,
+			turn.responseSummary,
+			`Route: ${turn.route.recommendedRoute} (${turn.route.sessionContinuityOutcome ?? "n/a"}) | Session: ${turn.route.reusedSessionId ?? "new"} | Tokens: gross=${tok?.grossTokens ?? "unknown"} new=${tok?.newTokens ?? "unknown"} cache(step1=${firstCache}, full=${fullCache})`,
+		];
+		if (turn.route.violations.length > 0) {
+			lines.push(
+				`Policy/Security Gates: ${turn.route.violations.map((v) => `${v.code}: ${v.detail}`).join(" | ")}`,
+			);
+		}
+		if (turn.route.absenceCatchup) {
+			lines.push(`Catch-Up: delivered ${turn.route.absenceCatchup.missedEvents.length} external workspace delta(s)`);
+		}
+		if (verbose) {
+			lines.push(
+				`  backpack:  ${turn.plannedBackpack?.backpackFingerprint ?? "none"} [${turn.plannedBackpack?.selected.map((s) => `${s.id}:${s.deliveryModality}`).join(", ") || "stock-s0"}]`,
+				`  mediation: ${turn.mediation.mode} | dataClass=${turn.dataClass} | inferredCalls=${turn.inferenceTelemetry.observedModelInferences ?? "unknown"} (${turn.inferenceTelemetry.inferenceCountSemantics})`,
+				`  rationale: ${turn.route.rationale}`,
+			);
+		} else {
+			lines.push("Tip: run /poda-details for full telemetry & policy rationale.");
+		}
+		return lines.join("\n");
+	}
+
+	private renderEconomicsShadowReport(): string {
+		const ctrl = this.getController();
+		const turn = this.getLatestTurn();
+		const opState = ctrl ? ctrl.getOperationalState() : null;
+		const activeSess =
+			opState?.activeSessionId && opState.sessions[opState.activeSessionId]
+				? opState.sessions[opState.activeSessionId]
+				: null;
+		const candId = turn?.route.selectedCandidateId ?? null;
+		const pricing = candId && this.config.pricingByCandidateId ? this.config.pricingByCandidateId[candId] : undefined;
+		const switchEcon = pricing
+			? computeCacheSwitchEconomics({
+					prefixTokens: activeSess?.cache.observedPrefixTokens ?? null,
+					currentPricing: pricing,
+					targetPricing: pricing,
+				})
+			: turn?.route.cacheSwitchEconomics ?? null;
+
 		return [
-			`[PODA Cockpit (Pi) | conv=${turn.conversationId} | turn=${turn.turnNumber} | dryRun=${turn.dryRun}]`,
-			`  route:       ${turn.route.recommendedRoute} (${turn.route.sessionContinuityOutcome ?? "n/a"}) session=${turn.route.reusedSessionId ?? "new"}`,
-			`  backpack:    ${turn.plannedBackpack?.backpackFingerprint ?? "none"} (${turn.plannedBackpack?.selected.map((s) => s.id).join(", ") || "stock-s0"})`,
-			`  tokens:      gross=${tok?.grossTokens ?? "unknown"} new=${tok?.newTokens ?? "unknown"} firstStepCache=${firstCache} fullCache=${fullCache}`,
-			`  telemetry:   observedModelInferences=${turn.inferenceTelemetry.observedModelInferences ?? "unknown"} (${turn.inferenceTelemetry.inferenceCountSemantics})`,
-			`  summary:     ${turn.responseSummary}`,
+			"[PODA Continuity Economics (Shadow Advisory Only — Non-Binding)]",
+			`  distinction:         ${P051_CONTINUITY_EVIDENCE.distinctionNote}`,
+			`  compatibleResumeObs: Pi P05.1 Turn 2 step-1 cache=${(P051_CONTINUITY_EVIDENCE.compatibleResumeTurn2FirstStepCacheRatio * 100).toFixed(2)}% (1,916 new tokens)`,
+			`  hotSwitchObs:        Pi P05.1 Turn 3 step-1 cache=${(P051_CONTINUITY_EVIDENCE.hotBackpackSwitchTurn3FirstStepCacheRatio * 100).toFixed(2)}% (6,635 new tokens; native session kept)`,
+			`  universalRuleClaim:  false (single exploratory D0 pilot; NOT generalized pricing calibration)`,
+			switchEcon
+				? `  shadowSwitchEst:     keepCacheCostUsdEq=${switchEcon.stayPrefixCostUsdEq ?? "unknown"} switchCostUsdEq=${switchEcon.totalSwitchMarginUsdEq ?? "unknown"} requiredConfidence=${switchEcon.requiredConfidence?.toFixed(2) ?? "unknown"} unknown=[${switchEcon.unknownFields.join(",")}]`
+				: "  shadowSwitchEst:     unavailable (prefix/pricing unknown; coerced unknown !== 0)",
 		].join("\n");
+	}
+
+	private emitCockpitReply(
+		pi: PiExtensionHostApi,
+		ctx: PiExtensionContext,
+		customType: string,
+		content: string,
+		notifyLevel: "info" | "warning" | "error" = "info",
+		details?: unknown,
+	): void {
+		pi.sendMessage?.(
+			{ customType, content, display: true, details },
+			{ triggerTurn: false },
+		);
+		ctx.ui.notify?.(content, notifyLevel);
 	}
 
 	public renderAblationReport(report: SubtractiveAnalysisReport): string {
@@ -446,26 +582,36 @@ export class PiExtensionCockpitAdapter implements PodaCockpitAdapter {
 		pi.on("input", async (event, ctx): Promise<PiInputEventResult> => {
 			try {
 				if (event.text.trim().startsWith("/poda-")) {
-					return { action: "continue" };
+					// Unknown /poda-* slash command MUST still be swallowed fail-closed cleanly
+					// (known commands are dispatched earlier by AgentSession before emitInput).
+					this.emitCockpitReply(
+						pi,
+						ctx,
+						"poda-command-unknown",
+						`Unknown PODA command "${event.text.trim().split(/\s+/)[0]}". Run /poda-help for available cockpit commands.`,
+						"warning",
+					);
+					return { action: "handled" };
 				}
+				const ctrl = this.getController();
 				// Fail closed whenever PODA controller is unavailable: NEVER fall back to Pi's native LLM!
-				if (!this.config.controller) {
+				if (!ctrl) {
 					this.lastFailureReason =
 						"PODA controller unavailable: blocked native Pi inference fail-closed.";
 					this.updateUi(ctx);
-					ctx.ui.notify?.(this.lastFailureReason, "error");
+					this.emitCockpitReply(pi, ctx, "poda-error", this.lastFailureReason, "error");
 					return { action: "handled" };
 				}
 
 				if (this.cancelled) {
 					this.lastFailureReason =
-						"Turn blocked: cockpit cancellation active (call resetCancel or /poda-resume before dispatching).";
+						"Turn blocked: cockpit cancellation active (run /poda-ack-cancel before dispatching a new turn).";
 					this.updateUi(ctx);
-					ctx.ui.notify?.(this.lastFailureReason, "warning");
+					this.emitCockpitReply(pi, ctx, "poda-cancelled", this.lastFailureReason, "warning");
 					return { action: "handled" };
 				}
 
-				const opState = this.config.controller.getOperationalState();
+				const opState = ctrl.getOperationalState();
 				if (opState.pendingUnknownOutcomes.length > 0) {
 					const pending = opState.pendingUnknownOutcomes[0];
 					ctx.ui.notify?.(
@@ -475,10 +621,11 @@ export class PiExtensionCockpitAdapter implements PodaCockpitAdapter {
 				}
 
 				this.abortController = new AbortController();
-				this.turnCounter += 1;
+				this.turnCounter = Math.max(this.turnCounter, opState.turnCount) + 1;
+				ctx.ui.setWorkingMessage?.("PODA routing and supervising turn (0 cockpit inferences)...");
 				try {
 					const partial = this.config.buildTurnInput(event.text, this.turnCounter);
-					const turn = await this.config.controller.handleTurn({
+					const turn = await ctrl.handleTurn({
 						...partial,
 						prompt: event.text,
 					});
@@ -495,13 +642,28 @@ export class PiExtensionCockpitAdapter implements PodaCockpitAdapter {
 						reusedSessionId: turn.route.reusedSessionId,
 					});
 					this.updateUi(ctx);
-					ctx.ui.notify?.(this.renderTurnResult(turn), "info");
+					const level =
+						turn.route.recommendedRoute === "R3_ABSTAIN" || turn.route.violations.length > 0
+							? "warning"
+							: "info";
+					this.emitCockpitReply(pi, ctx, "poda-response", this.renderTurnResult(turn, false), level, {
+						turnNumber: turn.turnNumber,
+						route: turn.route.recommendedRoute,
+						backpackFingerprint: turn.plannedBackpack?.backpackFingerprint ?? null,
+					});
 				} catch (err: unknown) {
 					this.lastFailureReason =
 						err instanceof Error ? err.message : String(err);
 					this.updateUi(ctx);
-					ctx.ui.notify?.(`PODA fail-closed error: ${this.lastFailureReason}`, "error");
+					this.emitCockpitReply(
+						pi,
+						ctx,
+						"poda-error",
+						`PODA fail-closed error (native Pi blocked): ${this.lastFailureReason}`,
+						"error",
+					);
 				} finally {
+					ctx.ui.setWorkingMessage?.(undefined);
 					this.abortController = null;
 				}
 				return { action: "handled" };
@@ -566,10 +728,10 @@ export class PiExtensionCockpitAdapter implements PodaCockpitAdapter {
 		});
 
 		pi.registerCommand?.("poda-status", {
-			description: "Display current PODA cockpit session, backpack, and telemetry snapshot",
+			description: "Display current PODA cockpit session, provider, backpack, and telemetry snapshot",
 			handler: (_args, ctx) => {
 				this.updateUi(ctx);
-				ctx.ui.notify?.(JSON.stringify(this.getStatusSnapshot(), null, 2), "info");
+				this.emitCockpitReply(pi, ctx, "poda-status", JSON.stringify(this.getStatusSnapshot(), null, 2));
 			},
 		});
 
@@ -577,8 +739,183 @@ export class PiExtensionCockpitAdapter implements PodaCockpitAdapter {
 			description: "Abort active PODA cockpit turn request",
 			handler: (_args, ctx) => {
 				this.requestCancel("Cancelled via /poda-cancel");
+				ctx.ui.setWorkingMessage?.(undefined);
 				this.updateUi(ctx);
-				ctx.ui.notify?.("PODA turn cancelled.", "warning");
+				this.emitCockpitReply(
+					pi,
+					ctx,
+					"poda-cancel",
+					"PODA turn cancelled. Run /poda-ack-cancel before submitting another prompt.",
+					"warning",
+				);
+			},
+		});
+
+		pi.registerCommand?.("poda-ack-cancel", {
+			description: "Clear active cancellation guard so new prompts can dispatch",
+			handler: (_args, ctx) => {
+				this.resetCancel();
+				this.updateUi(ctx);
+				this.emitCockpitReply(pi, ctx, "poda-ack-cancel", "Cockpit cancellation cleared; ready for next turn.");
+			},
+		});
+
+		pi.registerCommand?.("poda-backpack", {
+			description: "Inspect planned and rejected capabilities in the active PODA backpack",
+			handler: (_args, ctx) => {
+				const turn = this.getLatestTurn();
+				const bp = turn?.plannedBackpack;
+				const content = bp
+					? [
+							`[PODA Backpack | fingerprint=${bp.backpackFingerprint}]`,
+							`  selected (${bp.selected.length}): ${bp.selected.map((s) => `${s.id} [${s.deliveryModality}]`).join(", ") || "none"}`,
+							`  rejected (${bp.rejected.length}): ${bp.rejected.map((r) => `${r.id} (${r.reasonCode})`).join(", ") || "none"}`,
+							`  continuity: ${bp.sessionContinuity.status} — ${bp.sessionContinuity.reason}`,
+						].join("\n")
+					: "[PODA Backpack] No executed turn yet in this conversation.";
+				this.emitCockpitReply(pi, ctx, "poda-backpack", content);
+			},
+		});
+
+		pi.registerCommand?.("poda-budget", {
+			description: "Inspect accumulated tokens, wall clock, pending unknowns, and budget ceiling",
+			handler: (_args, ctx) => {
+				const ctrl = this.getController();
+				const history = ctrl ? ctrl.getConversationHistory().records : [];
+				const op = ctrl ? ctrl.getOperationalState() : null;
+				const knownGross = history.reduce((acc, r) => acc + (r.inferenceTelemetry.tokenUsage?.grossTokens ?? 0), 0);
+				const knownNew = history.reduce((acc, r) => acc + (r.inferenceTelemetry.tokenUsage?.newTokens ?? 0), 0);
+				const unknownTokenTurns = history.filter((r) => r.inferenceTelemetry.tokenUsage?.grossTokens == null).length;
+				const content = [
+					`[PODA Budget & Usage | conv=${op?.conversationId ?? "unavailable"}]`,
+					`  turns=${op?.turnCount ?? 0} | activeSession=${op?.activeSessionId ?? "none"} | pendingUnknownOutcomes=${op?.pendingUnknownOutcomes.length ?? 0}`,
+					`  knownTokensObserved: gross=${knownGross} new=${knownNew} (unknownTokenTurns=${unknownTokenTurns})`,
+					`  budgetPolicy: ${this.config.budgetSummary ?? "dry-run / offline ($0.00, 0 model inferences)"}`,
+				].join("\n");
+				this.emitCockpitReply(pi, ctx, "poda-budget", content);
+			},
+		});
+
+		pi.registerCommand?.("poda-economics", {
+			description: "Display shadow continuity economics (P05.1 observations + computeCacheSwitchEconomics)",
+			handler: (_args, ctx) => {
+				this.emitCockpitReply(pi, ctx, "poda-economics", this.renderEconomicsShadowReport());
+			},
+		});
+
+		pi.registerCommand?.("poda-details", {
+			description: "Expand full technical telemetry, data class, tool surface distinction, and rationale for last turn",
+			handler: (_args, ctx) => {
+				const turn = this.getLatestTurn();
+				const surface = classifyObservedToolSurface({
+					declaredTools: this.getStatusSnapshot().declaredCapabilityIds ?? [],
+					exposedArgsToolsFlag: null,
+					observedToolNames: [],
+				});
+				const content = turn
+					? `${this.renderTurnResult(turn, true)}\n  toolSurfaceNote: ${surface.note}\n  lastFailureReason: ${this.lastFailureReason ?? "none"}`
+					: `[PODA Details] No turns recorded yet. controllerAvailable=${Boolean(this.getController())}, lastFailure=${this.lastFailureReason ?? "none"}`;
+				this.emitCockpitReply(pi, ctx, "poda-details", content);
+			},
+		});
+
+		pi.registerCommand?.("poda-history", {
+			description: "Show persisted PODA turns for this authorized conversation",
+			handler: (_args, ctx) => {
+				const ctrl = this.getController();
+				if (!ctrl) {
+					this.emitCockpitReply(pi, ctx, "poda-history", "PODA controller unavailable.", "error");
+					return;
+				}
+				const recs = ctrl.getConversationHistory().records;
+				const lines = recs.length === 0
+					? ["[PODA History] Empty conversation."]
+					: [
+							`[PODA History | conv=${ctrl.getOperationalState().conversationId} | turns=${recs.length}]`,
+							...recs.slice(-8).map((r) => `  #${r.turnNumber} [${r.dataClass}] ${r.route.recommendedRoute} (${r.route.sessionContinuityOutcome ?? "n/a"}): ${r.responseSummary.slice(0, 90)}`),
+						];
+				this.emitCockpitReply(pi, ctx, "poda-history", lines.join("\n"));
+			},
+		});
+
+		pi.registerCommand?.("poda-resume", {
+			description: "Recover authorized PODA conversation state from persistent store (after restart)",
+			handler: (args, ctx) => {
+				const targetConv = args.trim() || undefined;
+				if (this.config.onResumeConversation) {
+					const reloaded = this.config.onResumeConversation(targetConv);
+					if (!reloaded) {
+						this.emitCockpitReply(pi, ctx, "poda-resume", `Failed to recover conversation "${targetConv ?? "current"}".`, "error");
+						return;
+					}
+					this.activeController = reloaded;
+					this.lastTurn = null;
+					this.cancelled = false;
+					this.lastFailureReason = null;
+					const op = reloaded.getOperationalState();
+					this.turnCounter = op.turnCount;
+					this.updateUi(ctx);
+					this.emitCockpitReply(
+						pi,
+						ctx,
+						"poda-resume",
+						`Recovered authorized conversation "${op.conversationId}" (turns=${op.turnCount}, activeSession=${op.activeSessionId ?? "none"}, stickyDataClass=${op.stickyDataClass}).`,
+					);
+					return;
+				}
+				const ctrl = this.getController();
+				if (!ctrl) {
+					this.emitCockpitReply(pi, ctx, "poda-resume", "No controller or resume handler configured.", "error");
+					return;
+				}
+				this.resetCancel();
+				this.updateUi(ctx);
+				const op = ctrl.getOperationalState();
+				this.emitCockpitReply(
+					pi,
+					ctx,
+					"poda-resume",
+					`Resumed active conversation "${op.conversationId}" (turns=${op.turnCount}, activeSession=${op.activeSessionId ?? "none"}).`,
+				);
+			},
+		});
+
+		pi.registerCommand?.("poda-audit", {
+			description: "Show bounded P05.1 historical S0 audit, tool-surface distinction, billing note, and P06 baseline reference",
+			handler: (_args, ctx) => {
+				const histAudit = auditHistoricalStockS0Mismatch();
+				const content = [
+					"[PODA Bounded Audits & P06 Reference]",
+					`  1) Historical S0 Gap: loaded=${histAudit.totalLoadedRecords} (T01..T02b only), stock_s0_in_loaded=${histAudit.stockS0CountInLoadedCorpus}. ${histAudit.summary}`,
+					"  2) Tool Surface: distinguish declared (config) vs exposed (--tools CLI arg) vs invoked (observed tool_execution_start; P05.1 Turn 3 added 3 tools with 0 observed calls to them).",
+					"  3) Billing Invariance: unchanged /v1/billing/credits values denote no observable delta under that plan/endpoint, NOT universal free service proof.",
+					`  4) P06 Baseline Reference (${P06_OPERATOR_BASELINE_REFERENCE.epistemicKind}): ${P06_OPERATOR_BASELINE_REFERENCE.orchestratorModel} (${P06_OPERATOR_BASELINE_REFERENCE.workflow}), ${P06_OPERATOR_BASELINE_REFERENCE.monthlyPlanNote}, ${P06_OPERATOR_BASELINE_REFERENCE.weeklyQuotaDurationNote}.`,
+				].join("\n");
+				this.emitCockpitReply(pi, ctx, "poda-audit", content);
+			},
+		});
+
+		pi.registerCommand?.("poda-help", {
+			description: "List interactive PODA cockpit commands",
+			handler: (_args, ctx) => {
+				this.emitCockpitReply(
+					pi,
+					ctx,
+					"poda-help",
+					[
+						"PODA Pi Cockpit Commands (0 cockpit inferences):",
+						"  <natural language>  Send instruction through PodaController",
+						"  /poda-status        Active harness, provider, model, session, tokens",
+						"  /poda-backpack      Delivered & rejected backpack capabilities",
+						"  /poda-budget        Accumulated consumption & ceiling",
+						"  /poda-economics     Shadow continuity economics (89.59% warm vs 0% hot switch)",
+						"  /poda-details       Expand last turn rationale, violations, and telemetry",
+						"  /poda-history       Recent turns in authorized persistent store",
+						"  /poda-resume [id]   Recover authorized conversation after restart",
+						"  /poda-cancel        Abort active turn | /poda-ack-cancel to clear",
+						"  /poda-audit         Historical S0 audit, tool surface & P06 baseline ref",
+					].join("\n"),
+				);
 			},
 		});
 	}
@@ -586,4 +923,145 @@ export class PiExtensionCockpitAdapter implements PodaCockpitAdapter {
 
 export function getVerifiedCockpitHarnessMatrix() {
 	return { ...HARNESS_RESUME_CAPABILITIES };
+}
+
+/**
+ * Single exploratory continuity observations from P05.1 (`p051-live-02`, Pi 1.10.0 + CommandCode).
+ * Preserved as empirical telemetry ONLY — MUST NOT be generalized into universal pricing/cache rules.
+ */
+export const P051_CONTINUITY_EVIDENCE = Object.freeze({
+	sourceRunId: "p051-live-02",
+	sourceCommit: "64e61ca4f250a2a88ceb7c324cdcccb72daf6d90",
+	epistemicStatus: "single_exploratory_d0_pilot_not_universal_rule" as const,
+	compatibleResumeTurn2FirstStepCacheRatio: 0.8959,
+	compatibleResumeTurn2OverallCacheRatio: 0.9246,
+	compatibleResumeTurn2NewTokens: 1916,
+	hotBackpackSwitchTurn3FirstStepCacheRatio: 0,
+	hotBackpackSwitchTurn3OverallCacheRatio: 0.6402,
+	hotBackpackSwitchTurn3NewTokens: 6635,
+	distinctionNote:
+		"Conversational continuity persisted across both turns (same Pi nativeSessionId ad57caa1-52ef-4044-bda4-c0060af4c260), while economic prefix cache continuity stayed warm only on compatible resume (89.59%) and reset to 0.00% on Turn 3 hot tool/system-prompt switch.",
+});
+
+/**
+ * Observational operator baseline documented strictly as future P06 reference.
+ * NOT a controlled benchmark and NEVER mixed into P05 predictors.
+ */
+export const P06_OPERATOR_BASELINE_REFERENCE = Object.freeze({
+	milestoneTarget: "P06",
+	epistemicKind: "observational_only_not_controlled_benchmark" as const,
+	orchestratorModel: "Claude Opus 5.5 High",
+	workflow: "Traditional IDU-PI orchestrator with real delegation, persistent native sessions, and coordinated Engram memory",
+	monthlyPlanNote: "~20,000 CLP / month subscription reported by operator",
+	weeklyQuotaDurationNote: "Weekly quota typically exhausted in ~4 days of habitual operator workload",
+	autoExecuteForbidden: true,
+});
+
+export interface HistoricalStockS0AuditResult {
+	totalLoadedRecords: number;
+	loadedSourceRange: string;
+	stockS0CountInLoadedCorpus: number;
+	unlabeledModalitySmallEditCount: number;
+	p043a4DefinedStockS0ArmsCount: number;
+	p043a4StockS0TaskClass: "multi_module";
+	distinctCauses: readonly string[];
+	summary: string;
+}
+
+/**
+ * Bounded audit explaining why P05.1 Turn 1-3 reported 0 historical `stock_s0` samples
+ * even though P04.3-A.4 contained `stock_s0` units.
+ */
+export function auditHistoricalStockS0Mismatch(
+	loadedExperiences?: readonly ExperienceRecord[],
+): HistoricalStockS0AuditResult {
+	const corpus = loadedExperiences ?? buildHistoricalExperimentalRecords();
+	const stockS0InLoaded = corpus.filter(
+		(e) => (e.configuration.modality ?? "").toLowerCase() === "stock_s0",
+	).length;
+	const unlabeledSmallEdit = corpus.filter(
+		(e) => !e.configuration.modality && e.task.taskClass === "small_edit",
+	).length;
+	const p043a4StockS0Arms = P043A4_FROZEN_MATRIX.filter((u) => u.armRole === "stock_s0").length;
+	return {
+		totalLoadedRecords: corpus.length,
+		loadedSourceRange: "T01 (6), T02 (3), T02b (1) via buildHistoricalExperimentalRecords() + current RunId p01-canary-real.jsonl",
+		stockS0CountInLoadedCorpus: stockS0InLoaded,
+		unlabeledModalitySmallEditCount: unlabeledSmallEdit,
+		p043a4DefinedStockS0ArmsCount: p043a4StockS0Arms,
+		p043a4StockS0TaskClass: "multi_module",
+		distinctCauses: [
+			"historical_corpus_not_loaded: PodaController default shadowLearning loads buildHistoricalExperimentalRecords() (T01..T02b only) + current RunId JSONL, omitting saved P04.3-A.4 unit records.",
+			"stratum_mismatch: P04.3-A.4 stock_s0 units used taskClass='multi_module' (B1-S0, B2-S0, B3-S0) whereas P05.1 Turn 1-2 used taskClass='small_edit' (and Turn 3 multi_module started in an isolated RunId stateDir).",
+			"intentional_no_pooling_guard: supervised-learning.ts refuses pooling unlabeled T01 small_edit runs (modality=unknown) or pods_resolve runs into stock_s0 so sample size is never inflated artificially.",
+		],
+		summary:
+			"0 compatible stock_s0 samples reflected isolated P04.3-A.4 storage, taskClass/modality strata separation, and anti-pooling guards — NOT absence of P04.3-A.4 experiments.",
+	};
+}
+
+export interface ToolSurfaceDistinctionReport {
+	declaredCount: number;
+	declaredTools: readonly string[];
+	exposedViaFlag: string | null;
+	observedInvokedTools: readonly string[];
+	declaredButNotObservedTools: readonly string[];
+	note: string;
+}
+
+/** Strictly separates declared config tools vs CLI-exposed `--tools` surface vs actually invoked tools. */
+export function classifyObservedToolSurface(params: {
+	declaredTools: readonly string[];
+	exposedArgsToolsFlag: string | null;
+	observedToolNames: readonly string[];
+}): ToolSurfaceDistinctionReport {
+	const obsSet = new Set(params.observedToolNames.map((t) => t.toLowerCase()));
+	const uninvoked = params.declaredTools.filter((t) => !obsSet.has(t.toLowerCase()));
+	return {
+		declaredCount: params.declaredTools.length,
+		declaredTools: [...params.declaredTools],
+		exposedViaFlag: params.exposedArgsToolsFlag,
+		observedInvokedTools: [...params.observedToolNames],
+		declaredButNotObservedTools: uninvoked,
+		note:
+			uninvoked.length > 0
+				? `Declared/exposed [${params.declaredTools.join(",")}] while stream only observed [${params.observedToolNames.join(",") || "none"}]; unused tools [${uninvoked.join(",")}] cannot be claimed utilized (e.g. P05.1 Turn 3 added grep,find,ls with 0 observed calls to them).`
+				: "All declared tools were observed in execution stream.",
+	};
+}
+
+export function describeBillingVariationObservation(params: {
+	billingKind: BillingKind | null;
+	observedMeteredUsd: number | null;
+	deltaCredits?: number | null;
+	deltaQuota5hPp?: number | null;
+	deltaQuotaWeeklyPp?: number | null;
+}): {
+	classification: "no_observable_variation" | "positive_spend_or_delta" | "unknown";
+	provesUniversalFree: false;
+	note: string;
+} {
+	if (
+		params.observedMeteredUsd === 0 &&
+		(params.deltaCredits === undefined || params.deltaCredits === 0 || params.deltaCredits === null) &&
+		(params.deltaQuota5hPp === undefined || params.deltaQuota5hPp === 0 || params.deltaQuota5hPp === null)
+	) {
+		return {
+			classification: "no_observable_variation",
+			provesUniversalFree: false,
+			note: "Billing/quota endpoints reported no observable variation (billingKind=" + (params.billingKind ?? "unknown") + "); this reflects lack of observable delta under that plan/endpoint timing, NEVER proof of universal zero cost.",
+		};
+	}
+	if ((params.observedMeteredUsd ?? 0) > 0 || (params.deltaCredits ?? 0) > 0 || (params.deltaQuota5hPp ?? 0) > 0) {
+		return {
+			classification: "positive_spend_or_delta",
+			provesUniversalFree: false,
+			note: "Positive spend or quota consumption observed.",
+		};
+	}
+	return {
+		classification: "unknown",
+		provesUniversalFree: false,
+		note: "Billing/quota telemetry unavailable (unknown !== 0).",
+	};
 }
