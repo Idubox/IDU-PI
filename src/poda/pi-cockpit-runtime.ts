@@ -84,6 +84,38 @@ export interface PiCockpitSessionConfigSpec {
 		commandCodeMaxWeeklyPp: number;
 		reserve5hPct: number;
 		reserveWeeklyPct: number;
+		/** P05.3 predefined executor schedule per turn. Absent = legacy Pi-only on every turn. */
+		executorPlan?: Array<"pi" | "codex">;
+		/** Private run directory for non-secret quota requests/responses to the external control plane. */
+		controlPlaneQuotaDir?: string;
+		quotaRequestTimeoutMs?: number;
+		quotaMaxMeasurementAgeMs?: number;
+		/** Deterministic verifier for the P05.3 synthetic D0 dispatch fixture. */
+		verifierMode?: "p05.3-dispatch-d0";
+		handoffMaxChars?: number | null;
+		/** Test-only scripted CLI process (replaces the worker CLI; real adapters/gates still run, 0 inferences). */
+		testOnlySimulatedTransport?: {
+			pi?: { command: string; args: string[] };
+			codex?: { command: string; args: string[] };
+		};
+		/** P05.3 second arm: existing isolated_codex_home adapter with GPT-6.3-Astra Medium Fast. */
+		codex?: {
+			cliVersion: string;
+			confirmedAccount: string;
+			confirmedTariffAtUtc: string;
+			confirmedTariffEvidence: string;
+			provider: string;
+			endpoint: string;
+			model: "gpt-6.3-astra";
+			effort: "medium";
+			serviceTier: "fast";
+			budgetLedgerPath: string;
+			billingAuditLogPath?: string;
+			max5hPp: number;
+			maxWeeklyPp: number;
+			reserve5hPct: number;
+			reserveWeeklyPct: number;
+		};
 	};
 }
 
@@ -369,14 +401,24 @@ export function writePiCockpitExtensionEntryModule(outPath: string): string {
 	const ecoUrl = resolveDistModuleUrl("src/poda/ecosystem-catalog.js");
 	const advisorUrl = resolveDistModuleUrl("src/routing-advisor.js");
 	const extUrl = resolveDistModuleUrl("src/poda/pi-cockpit-extension.js");
+	const p053ControlUrl = resolveDistModuleUrl("src/poda/p05-3-control-plane.js");
+	const p053PilotUrl = resolveDistModuleUrl("src/poda/p05-3-pilot.js");
 
-	const code = `// Auto-generated PODA P05.2 Pi v1.10.0 Extension Bridge (0 cockpit LLM calls, no secrets)
+	const code = `// Auto-generated PODA P05.2/P05.3 Pi v1.10.0 Extension Bridge (0 cockpit LLM calls, no secrets)
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PodaController } from ${JSON.stringify(controllerUrl)};
 import { DryRunPlanningExecutorAdapter } from ${JSON.stringify(adaptersUrl)};
 import { buildDefaultDryRunCandidates } from ${JSON.stringify(cliCockpitUrl)};
-import { EXPLICIT_LIVE_AUTH_TOKEN, RealStockExecutorAdapter } from ${JSON.stringify(realExecUrl)};
+import { CodexRealStockExecutorAdapter, EXPLICIT_LIVE_AUTH_TOKEN, RealStockExecutorAdapter } from ${JSON.stringify(realExecUrl)};
+import {
+  buildP053CodexCandidate,
+  diffWorkspaceChangedFiles,
+  P053_SEMANTIC_HANDOFF_CATEGORIES,
+  P053DispatchVerifierAdapter,
+  snapshotWorkspaceFiles,
+} from ${JSON.stringify(p053PilotUrl)};
+import { createControlPlaneQuotaSnapshotReader } from ${JSON.stringify(p053ControlUrl)};
 import {
   buildP051PiCommandCodeCandidate,
   checkCommandCodeBillingGateForP051,
@@ -403,14 +445,27 @@ function loadSpec() {
 
 function buildCandidatesForSpec(spec) {
   if (spec.executorMode === "live_pi_commandcode") {
+    const lw = spec.liveWorkerConfig;
     const base = buildP051PiCommandCodeCandidate();
-    return [{
+    const out = [{
       ...base,
       privacy: {
         ...base.privacy,
-        effectiveAccount: spec.liveWorkerConfig?.confirmedAccount || base.privacy.effectiveAccount,
+        effectiveAccount: lw?.confirmedAccount || base.privacy.effectiveAccount,
       },
     }];
+    if (Array.isArray(lw?.executorPlan) && lw.executorPlan.includes("codex")) {
+      if (!lw.codex || !lw.codex.confirmedAccount) {
+        throw new Error("P05.3 executorPlan requires liveWorkerConfig.codex with authorized account binding.");
+      }
+      out.push(buildP053CodexCandidate({
+        account: lw.codex.confirmedAccount,
+        provider: lw.codex.provider,
+        endpoint: lw.codex.endpoint,
+        model: lw.codex.model,
+      }));
+    }
+    return out;
   }
   const cands = buildDefaultDryRunCandidates();
   if (spec.privateProviderZdrVerified === false) {
@@ -436,10 +491,33 @@ function createExecutorsBundleForSpec(spec) {
     if (!lw || spec.dryRun !== false || liveAuth !== EXPLICIT_LIVE_AUTH_TOKEN) {
       throw new Error("Refusing live worker execution without explicit liveWorkerConfig & valid PODA_LIVE_AUTH_TOKEN.");
     }
-    const ccKey = resolveLocalCommandCodeKeyForCapsule(spec.homeDir);
+    const simulated = lw.testOnlySimulatedTransport || null;
+    if (simulated && !simulated.pi) {
+      throw new Error("testOnlySimulatedTransport requires an explicit Pi transport stub.");
+    }
+    if (simulated && !lw.controlPlaneQuotaDir) {
+      throw new Error("testOnlySimulatedTransport requires controlPlaneQuotaDir for its offline quota fixture.");
+    }
+    const ccKey = simulated ? "poda-test-only-not-a-credential" : resolveLocalCommandCodeKeyForCapsule(spec.homeDir);
     if (!ccKey) {
       throw new Error("CommandCode credential unavailable for authorized worker execution.");
     }
+    const pilotExecutorPlan = Array.isArray(lw.executorPlan) ? lw.executorPlan : null;
+    const needsCodex = Boolean(pilotExecutorPlan && pilotExecutorPlan.includes("codex"));
+    if (needsCodex) {
+      if (!lw.codex) throw new Error("P05.3 executorPlan includes codex without liveWorkerConfig.codex.");
+      if (!lw.controlPlaneQuotaDir) throw new Error("P05.3 Codex execution requires an external control-plane quota directory.");
+      if (simulated && !simulated.codex) throw new Error("testOnlySimulatedTransport requires an explicit Codex transport stub.");
+    }
+    const quotaBase = lw.controlPlaneQuotaDir ? {
+      dir: lw.controlPlaneQuotaDir,
+      experimentRunId: lw.experimentRunId,
+      timeoutMs: lw.quotaRequestTimeoutMs ?? 15000,
+      maxMeasurementAgeMs: lw.quotaMaxMeasurementAgeMs ?? 30000,
+    } : null;
+    const piQuotaReader = quotaBase
+      ? createControlPlaneQuotaSnapshotReader({ ...quotaBase, executorHarness: "pi", quotaHarness: "commandcode", account: lw.confirmedAccount })
+      : createCommandCodeQuotaReaderForP051(spec.homeDir);
     const realPi = new RealStockExecutorAdapter({
       harness: "pi",
       cliVersion: P051_EXPECTED_PI_VERSION,
@@ -454,7 +532,7 @@ function createExecutorsBundleForSpec(spec) {
       piAgentProviderConfig: getP051PiProviderConfig("COMMANDCODE_API_KEY"),
       ephemeralEnvProvider: () => ({ COMMANDCODE_API_KEY: ccKey }),
       stripForeignProviderApiKeys: true,
-      quotaReader: createCommandCodeQuotaReaderForP051(spec.homeDir),
+      quotaReader: piQuotaReader,
       modelAttestation: {
         harness: "pi",
         provider: P051_TARGET_PROVIDER,
@@ -501,8 +579,19 @@ function createExecutorsBundleForSpec(spec) {
       },
       quotaKnown: true,
       expectedQuotaHarness: "commandcode",
+      ...(simulated ? { testCommandOverride: simulated.pi } : {}),
     });
 
+    let lastExecutorHarness = "pi";
+    const trackWorkspaceChanges = lw.verifierMode === "p05.3-dispatch-d0";
+    const executeTracked = async (adapter, plan) => {
+      const before = trackWorkspaceChanges ? snapshotWorkspaceFiles(spec.workspacePath) : null;
+      const res = await adapter.execute(plan);
+      if (before && res && res.ok) {
+        res.changedFiles = diffWorkspaceChangedFiles(before, snapshotWorkspaceFiles(spec.workspacePath));
+      }
+      return res;
+    };
     const billingGuardedPi = {
       adapterId: realPi.adapterId,
       harness: realPi.harness,
@@ -510,6 +599,10 @@ function createExecutorsBundleForSpec(spec) {
       dryRunSafe: false,
       canApproveSecurity: false,
       async execute(plan) {
+        lastExecutorHarness = "pi";
+        if (simulated) {
+          return executeTracked(realPi, plan);
+        }
         const before = await checkCommandCodeBillingGateForP051(spec.homeDir);
         const used5h = (typeof lw.baselineRemaining5hPct === "number" && typeof before.remaining5hPct === "number")
           ? Math.round((lw.baselineRemaining5hPct - before.remaining5hPct) * 100) / 100
@@ -520,7 +613,7 @@ function createExecutorsBundleForSpec(spec) {
         if (!before.safe || used5h === null || usedWk === null || used5h < 0 || usedWk < 0 || used5h >= lw.commandCodeMax5hPp || usedWk >= lw.commandCodeMaxWeeklyPp) {
           throw new Error(\`Pre-turn billing/quota gate refused worker spawn: safe=\${before.safe}, reason=\${before.reason ?? "quota_cap"}, used5h=\${used5h}, usedWk=\${usedWk}\`);
         }
-        const res = await realPi.execute(plan);
+        const res = await executeTracked(realPi, plan);
         const after = await checkCommandCodeBillingGateForP051(spec.homeDir);
         if (lw.billingAuditLogPath) {
           appendFileSync(
@@ -544,12 +637,121 @@ function createExecutorsBundleForSpec(spec) {
         return res;
       },
     };
+    let realCodex = null;
+    let codexExecutor = null;
+    if (needsCodex) {
+      const cx = lw.codex;
+      const codexQuotaReader = createControlPlaneQuotaSnapshotReader({
+        ...quotaBase,
+        executorHarness: "codex",
+        quotaHarness: "codex",
+        account: cx.confirmedAccount,
+      });
+      const codexConfig = {
+        harness: "codex",
+        cliVersion: cx.cliVersion,
+        workspacePath: spec.workspacePath,
+        budgetLedgerPath: cx.budgetLedgerPath,
+        homeDir: spec.homeDir,
+        iduHome: lw.iduHome,
+        dataClass: "D0",
+        codexCapsuleProfile: "isolated_codex_home",
+        codexDisableOptionalConnectors: true,
+        codexWindowsSandboxMode: "unelevated",
+        quotaReader: codexQuotaReader,
+        modelAttestation: {
+          harness: "codex",
+          provider: cx.provider,
+          model: cx.model,
+          effort: cx.effort,
+          serviceTier: cx.serviceTier,
+          endpoint: cx.endpoint,
+          account: cx.confirmedAccount,
+          billingKind: "subscription",
+          tariffVerifiedAt: cx.confirmedTariffAtUtc,
+          attestationSource: "operator_verified_preflight",
+          preflightEvidenceRef: cx.confirmedTariffEvidence,
+          noFallbackToUnapproved: true,
+          disallowPaidFallback: true,
+          internalDataTiersNotContractualProof: true,
+        },
+        preventiveLimits: {
+          allowLiveExecution: true,
+          liveAuthorizationToken: liveAuth,
+          allowedDataClasses: ["D0"],
+          maxProcessesTotal: 1,
+          maxCumulativeTokensTotal: lw.perTurnMaxGrossTokens,
+          maxCumulativeNewTokensTotal: lw.perTurnMaxNewTokens,
+          maxCumulativeStreamStepEvents: lw.perTurnMaxTurnEndEvents,
+          maxCumulativeWallClockMs: lw.perTurnMaxWallClockMs,
+          reactiveMaxMeteredUsd: 0,
+          providerBillingCapGuaranteed: false,
+          requirePureStockS0: true,
+          minAllowedIsolation: "stock_with_residuals",
+          unknownQuotaException: null,
+          quotaBudget: {
+            reserve5hPct: cx.reserve5hPct,
+            reserveWeeklyPct: cx.reserveWeeklyPct,
+            maxExperiment5hPp: cx.max5hPp,
+            maxExperimentWeeklyPp: cx.maxWeeklyPp,
+            conservativeEstimated5hPpPerTurn: 1,
+            conservativeEstimatedWeeklyPpPerTurn: 0.5,
+          },
+        },
+        reactiveLimits: {
+          maxStreamStepEventsPerTurn: lw.perTurnMaxTurnEndEvents,
+          maxTotalTokensPerTurn: lw.perTurnMaxGrossTokens,
+          maxNewTokensPerTurn: lw.perTurnMaxNewTokens,
+          maxWallClockMs: lw.perTurnMaxWallClockMs,
+          maxObservedMeteredUsd: 0,
+        },
+        quotaKnown: true,
+        expectedQuotaHarness: "codex",
+        ...(simulated ? { testCommandOverride: simulated.codex } : {}),
+      };
+      realCodex = new CodexRealStockExecutorAdapter(codexConfig);
+      codexExecutor = {
+        adapterId: realCodex.adapterId,
+        harness: realCodex.harness,
+        cliVersion: realCodex.cliVersion,
+        dryRunSafe: false,
+        canApproveSecurity: false,
+        async execute(plan) {
+          lastExecutorHarness = "codex";
+          const res = await executeTracked(realCodex, plan);
+          if (cx.billingAuditLogPath) {
+            appendFileSync(
+              cx.billingAuditLogPath,
+              JSON.stringify({
+                ts: new Date().toISOString(),
+                sessionId: plan.sessionId,
+                resumed: plan.resumed,
+                audit: realCodex.auditLog.at(-1) ?? null,
+                resOk: res.ok,
+                nativeSessionId: res.nativeSessionId ?? null,
+              }) + "\\n",
+              "utf8",
+            );
+          }
+          return res;
+        },
+      };
+    }
+    const executors = { pi: billingGuardedPi };
+    if (codexExecutor) executors.codex = codexExecutor;
     return {
-      executors: { pi: billingGuardedPi },
-      getLastExecutorAudit: () => realPi.auditLog.at(-1) ?? null,
+      executors,
+      getLastExecutorAudit: () => {
+        const adapter = lastExecutorHarness === "codex" && realCodex ? realCodex : realPi;
+        return adapter.auditLog.at(-1) ?? null;
+      },
       getDynamicBudgetSummary: () => {
         const u = realPi.getCumulativeUsage();
-        return \`live processes=\${u.processesStarted}/\${lw.totalMaxProcesses}, gross=\${u.totalTokensObserved}/\${lw.totalMaxGrossTokens}, new=\${u.newTokensObserved}/\${lw.totalMaxNewTokens}, events=\${u.streamStepEventsObserved}/\${lw.totalMaxTurnEndEvents}, wallMs=\${u.cumulativeWallClockMs}/\${lw.totalMaxWallClockMs}, meteredUsd=$\${u.observedMeteredUsd}\`;
+        const piLine = "pi processes=" + u.processesStarted + "/" + lw.totalMaxProcesses + ", gross=" + u.totalTokensObserved + "/" + lw.totalMaxGrossTokens + ", new=" + u.newTokensObserved + "/" + lw.totalMaxNewTokens + ", events=" + u.streamStepEventsObserved + "/" + lw.totalMaxTurnEndEvents + ", wallMs=" + u.cumulativeWallClockMs + "/" + lw.totalMaxWallClockMs + ", meteredUsd=$" + u.observedMeteredUsd;
+        if (!realCodex) return "live " + piLine;
+        const c = realCodex.getCumulativeUsage();
+        const codexLine = "codex processes=" + c.processesStarted + "/1, gross=" + c.totalTokensObserved + "/" + lw.perTurnMaxGrossTokens + ", new=" + c.newTokensObserved + "/" + lw.perTurnMaxNewTokens + ", events=" + c.streamStepEventsObserved + "/" + lw.perTurnMaxTurnEndEvents + ", wallMs=" + c.cumulativeWallClockMs + "/" + lw.perTurnMaxWallClockMs + ", meteredUsd=$" + c.observedMeteredUsd;
+        return "live " + piLine + "; " + codexLine;
       },
     };
   }
@@ -655,6 +857,9 @@ function buildControllerForSpec(spec, bundle, overrideConvId) {
     shadowLearning: spec.executorMode === "live_pi_commandcode"
       ? { enabled: true, includeHistoricalT01ToT02b: true }
       : undefined,
+    ...(spec.executorMode === "live_pi_commandcode" && spec.liveWorkerConfig?.verifierMode === "p05.3-dispatch-d0"
+      ? { verifier: new P053DispatchVerifierAdapter({ workspacePath: spec.workspacePath }) }
+      : {}),
     executors: bundle.executors,
   });
 }
@@ -691,13 +896,36 @@ export default function podaCockpitExtension(pi) {
       const canDirect = lower.includes("/direct") || lower.includes("status check");
       const reqPrivate = lower.includes("token=") || lower.includes("secret") || lower.includes("private");
       const requestedDataClass = lower.includes("d3") ? "D3" : reqPrivate ? "D2" : undefined;
-      return {
-        taskId: \`cockpit-turn-\${turnNumber}\`,
+      const baseInput = {
         requestedDataClass,
         taskClass: canDirect ? "lookup" : "small_edit",
         requiresWrite: !canDirect,
         divisible: false,
         canResolveWithDirectTool: canDirect,
+      };
+      const lw = spec.liveWorkerConfig;
+      if (spec.executorMode === "live_pi_commandcode" && Array.isArray(lw?.executorPlan)) {
+        const wantedHarness = lw.executorPlan[turnNumber - 1];
+        const chosen = wantedHarness
+          ? cands.find((c) => c.harness === wantedHarness && c.routeClass === "R1_SINGLE_EXECUTOR")
+          : null;
+        if (!chosen) {
+          throw new Error("P05.3 predefined executor plan has no authorized executor for turn " + turnNumber + " (fail-closed; no automatic retry or extension).");
+        }
+        return {
+          ...baseInput,
+          taskId: "p053-turn-" + turnNumber,
+          candidates: [chosen],
+          handoffPolicy: {
+            allowTransferOnSwitch: true,
+            requiredCategories: P053_SEMANTIC_HANDOFF_CATEGORIES.slice(),
+            maxChars: lw.handoffMaxChars ?? null,
+          },
+        };
+      }
+      return {
+        ...baseInput,
+        taskId: "cockpit-turn-" + turnNumber,
         candidates: cands,
       };
     },
