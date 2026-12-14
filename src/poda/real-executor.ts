@@ -1397,6 +1397,63 @@ export function computeObservedNewTokens(
 	return inp + cWrite + out + extraReasoning;
 }
 
+export interface TokenAccountingBounds {
+	readonly reasoningAccountingMode: ReasoningAccountingMode;
+	readonly reasoningInclusionUncertain: boolean;
+	readonly lowerBoundGrossTokens: number | null;
+	readonly conservativeUpperBoundGrossTokens: number | null;
+	readonly exactGrossTokens: number | null;
+	readonly lowerBoundNewTokens: number | null;
+	readonly conservativeUpperBoundNewTokens: number | null;
+	readonly exactNewTokens: number | null;
+	readonly components: {
+		readonly inputTokens: number | null;
+		readonly outputTokens: number | null;
+		readonly reasoningTokens: number | null;
+		readonly cacheReadTokens: number | null;
+		readonly cacheWriteTokens: number | null;
+	};
+}
+
+/**
+ * Computes conservative token bounds without pretending unknown reasoning inclusion is exact.
+ * When `reasoningAccountingMode === "unknown"` and `reasoningTokens > 0`, `exactGrossTokens`
+ * and `exactNewTokens` stay strictly `null`, while `[lowerBound, conservativeUpperBound]`
+ * preserves safe budget bounds.
+ */
+export function computeTokenAccountingBounds(
+	tokens: TokenUsage,
+	harness: string,
+	reasoningMode?: ReasoningAccountingMode,
+): TokenAccountingBounds {
+	const mode = reasoningMode ?? resolveReasoningAccountingMode({ tokens, harness });
+	const r = tokens.reasoningTokens ?? 0;
+	const uncertain = mode === "unknown" && r > 0;
+	const lowerGross = computeObservedGrossTokens(tokens, harness, uncertain ? "inclusive_in_output" : mode);
+	const upperGross =
+		lowerGross !== null ? lowerGross + (uncertain ? r : 0) : null;
+	const lowerNew = computeObservedNewTokens(tokens, harness, uncertain ? "inclusive_in_output" : mode);
+	const upperNew =
+		lowerNew !== null ? lowerNew + (uncertain ? r : 0) : null;
+	return {
+		reasoningAccountingMode: mode,
+		reasoningInclusionUncertain: uncertain,
+		lowerBoundGrossTokens: lowerGross,
+		conservativeUpperBoundGrossTokens: upperGross,
+		exactGrossTokens: uncertain ? null : lowerGross,
+		lowerBoundNewTokens: lowerNew,
+		conservativeUpperBoundNewTokens: upperNew,
+		exactNewTokens: uncertain ? null : lowerNew,
+		components: {
+			inputTokens: tokens.inputTokens,
+			outputTokens: tokens.outputTokens,
+			reasoningTokens: tokens.reasoningTokens,
+			cacheReadTokens: tokens.cacheReadTokens,
+			cacheWriteTokens: tokens.cacheWriteTokens,
+		},
+	};
+}
+
 /**
  * P03.1 Cumulative-Resume Telemetry Accounting:
  * Codex `exec resume <UUID>` emits session-cumulative `turn.completed` and rollout totals
@@ -2710,6 +2767,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			}
 			const effectiveTurnTokens = deltaEval ? deltaEval.incrementalTokens : usage.tokens;
 			const cacheMetrics = computeCacheReuseMetrics(effectiveTurnTokens, this.harness);
+			const tokenBounds = computeTokenAccountingBounds(effectiveTurnTokens, this.harness, resolvedReasoningMode);
 			const turnObservedGrossTokens = deltaEval
 				? deltaEval.incrementalGrossTokens
 				: computeObservedGrossTokens(usage.tokens, this.harness, resolvedReasoningMode);
@@ -2887,6 +2945,23 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				observedReasoningAccountingMode: resolvedReasoningMode,
 				observedGrossTokens: turnObservedGrossTokens,
 				observedNewTokens: turnObservedNewTokens,
+				exactObservedGrossTokens: tokenBounds.exactGrossTokens,
+				exactObservedNewTokens: tokenBounds.exactNewTokens,
+				grossTokensBounds:
+					tokenBounds.lowerBoundGrossTokens !== null && tokenBounds.conservativeUpperBoundGrossTokens !== null
+						? {
+								lowerInclusive: tokenBounds.lowerBoundGrossTokens,
+								conservativeUpperDisjoint: tokenBounds.conservativeUpperBoundGrossTokens,
+							}
+						: null,
+				newTokensBounds:
+					tokenBounds.lowerBoundNewTokens !== null && tokenBounds.conservativeUpperBoundNewTokens !== null
+						? {
+								lowerInclusive: tokenBounds.lowerBoundNewTokens,
+								conservativeUpperDisjoint: tokenBounds.conservativeUpperBoundNewTokens,
+							}
+						: null,
+				reasoningInclusionUncertain: tokenBounds.reasoningInclusionUncertain,
 				agentProcessesStarted: 1,
 				streamStepEventsObserved: streamStepEvents,
 				streamEventKind: this.driver.streamEventKind,

@@ -167,6 +167,13 @@ export interface ClassificationStageResult {
 	status: "selected" | "ambiguous" | "abstain" | "skipped" | "blocked";
 	recommendedIds: string[];
 	usedModelInference: boolean;
+	/** Exact gross/new totals when accounting mode is proven, or `null` when reasoning inclusion is unknown. */
+	exactObservedGrossTokens?: number | null;
+	exactObservedNewTokens?: number | null;
+	/** Conservative [inclusiveLowerBound, disjointUpperBound] interval when reasoning inclusion is unknown. */
+	grossTokensBounds?: { lowerInclusive: number; conservativeUpperDisjoint: number } | null;
+	newTokensBounds?: { lowerInclusive: number; conservativeUpperDisjoint: number } | null;
+	reasoningInclusionUncertain?: boolean;
 	latencyMs: number;
 	meteredCostUsd: number | null;
 	apiEquivalentUsd: number | null;
@@ -450,6 +457,13 @@ export interface PodaExecutorResponse {
 		resetsAt5h: string | null;
 		resetsAtWeekly: string | null;
 	} | null;
+	/** Exact gross/new totals when accounting mode is proven, or `null` when reasoning inclusion is unknown. */
+	exactObservedGrossTokens?: number | null;
+	exactObservedNewTokens?: number | null;
+	/** Conservative [inclusiveLowerBound, disjointUpperBound] interval when reasoning inclusion is unknown. */
+	grossTokensBounds?: { lowerInclusive: number; conservativeUpperDisjoint: number } | null;
+	newTokensBounds?: { lowerInclusive: number; conservativeUpperDisjoint: number } | null;
+	reasoningInclusionUncertain?: boolean;
 	latencyMs: number;
 	/** Time spent initializing capsule config before child process launch (`null` when not measured). */
 	capsuleInitMs?: number | null;

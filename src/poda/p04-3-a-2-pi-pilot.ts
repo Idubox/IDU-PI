@@ -667,6 +667,15 @@ export function createCommandCodePiExecutorForP043A2(params: {
 	liveAuthorizationToken?: string;
 	quotaReader?: () => Promise<QuotaSnapshot>;
 	testCommandOverride?: { command: string; args: string[] };
+	budgetOverride?: Partial<{
+		maxProcessesTotal: number;
+		maxCumulativeTokensTotal: number;
+		maxCumulativeNewTokensTotal: number;
+		maxCumulativeStreamStepEvents: number;
+		maxCumulativeWallClockMs: number;
+		conservativeEstimated5hPpPerTurn: number;
+		conservativeEstimatedWeeklyPpPerTurn: number;
+	}>;
 }): PiRealStockExecutorAdapter {
 	const homeDir = params.homeDir ?? homedir();
 	const effectiveQuotaReader =
@@ -757,11 +766,11 @@ export function createCommandCodePiExecutorForP043A2(params: {
 			allowedDataClasses: ["D0"],
 			requirePureStockS0: true,
 			minAllowedIsolation: "stock_with_residuals",
-			maxProcessesTotal: P043A2_PI_FROZEN_BUDGET.totalMaxProcesses,
-			maxCumulativeTokensTotal: P043A2_PI_FROZEN_BUDGET.totalMaxGrossTokens,
-			maxCumulativeNewTokensTotal: P043A2_PI_FROZEN_BUDGET.totalMaxNewTokens,
-			maxCumulativeStreamStepEvents: P043A2_PI_FROZEN_BUDGET.totalMaxTurnEndEvents,
-			maxCumulativeWallClockMs: P043A2_PI_FROZEN_BUDGET.totalMaxWallClockMs,
+			maxProcessesTotal: params.budgetOverride?.maxProcessesTotal ?? P043A2_PI_FROZEN_BUDGET.totalMaxProcesses,
+			maxCumulativeTokensTotal: params.budgetOverride?.maxCumulativeTokensTotal ?? P043A2_PI_FROZEN_BUDGET.totalMaxGrossTokens,
+			maxCumulativeNewTokensTotal: params.budgetOverride?.maxCumulativeNewTokensTotal ?? P043A2_PI_FROZEN_BUDGET.totalMaxNewTokens,
+			maxCumulativeStreamStepEvents: params.budgetOverride?.maxCumulativeStreamStepEvents ?? P043A2_PI_FROZEN_BUDGET.totalMaxTurnEndEvents,
+			maxCumulativeWallClockMs: params.budgetOverride?.maxCumulativeWallClockMs ?? P043A2_PI_FROZEN_BUDGET.totalMaxWallClockMs,
 			reactiveMaxMeteredUsd: 0.05,
 			providerBillingCapGuaranteed: false,
 			unknownQuotaException: null,
@@ -770,8 +779,8 @@ export function createCommandCodePiExecutorForP043A2(params: {
 				reserveWeeklyPct: P043A2_PI_FROZEN_BUDGET.reserveWeeklyPct,
 				maxExperiment5hPp: P043A2_PI_FROZEN_BUDGET.commandCodeMax5hPp,
 				maxExperimentWeeklyPp: P043A2_PI_FROZEN_BUDGET.commandCodeMaxWeeklyPp,
-				conservativeEstimated5hPpPerTurn: 1,
-				conservativeEstimatedWeeklyPpPerTurn: 0.5,
+				conservativeEstimated5hPpPerTurn: params.budgetOverride?.conservativeEstimated5hPpPerTurn ?? 1,
+				conservativeEstimatedWeeklyPpPerTurn: params.budgetOverride?.conservativeEstimatedWeeklyPpPerTurn ?? 0.5,
 			},
 		},
 		reactiveLimits: {
