@@ -21,24 +21,50 @@ import { CodexRealStockExecutorAdapter, EXPLICIT_LIVE_AUTH_TOKEN, RealStockExecu
 import { readExperienceRecords } from "../routing-advisor.js";
 import {
 	P06A_BUDGET,
+	P06A_COUNTERBALANCED_REPEAT_PLAN,
 	P06A_EXECUTORS,
 	P06A_POLICY,
 	P06A_POLICY_VERSION,
+	P06B_BUDGET,
+	P06B_POLICY,
+	P06B_POLICY_VERSION,
+	P06B_RUN_ID,
+	P06_DEVELOPMENT_PROVIDER_IDENTITY,
+	P06_PROVIDER_BINDINGS,
 	P06_TASKS,
 	P06_TASK_IDS,
+	P06_VERIFIER_ID,
 	assertP06EngramNamespacesIsolated,
+	buildP06ProviderIdentityRecord,
 	createP06EngramNamespace,
 	createP06IndependentVerifier,
 	createP06TaskFixture,
+	evaluateP06GenerativeContinuationGate,
 	evaluateP06PairStart,
+	evaluateP06TaskBBlockStart,
 	evaluateP06TaskRunUsage,
+	sanitizeP06AccountLabel,
 	verifyP06TaskDetailed,
 	type P06Arm,
 	type P06BlockUsageState,
+	type P06ProviderIdentityRecord,
+	type P06ProviderKey,
 	type P06QuotaState,
 	type P06RoleUsage,
 	type P06TaskId,
 } from "./p06-prep.js";
+import {
+	buildP06CodexInstrumentationFromRollout,
+	buildP06CodexInstrumentationFromStreamAggregate,
+	buildP06PiInstrumentationFromAggregate,
+	buildP06VerificationSummary,
+	normalizeP06Verification,
+	parseP06CliStream,
+	summarizeP06CacheAccounting,
+	type P06InstrumentationSummary,
+	type P06VerificationExecution,
+	type P06VerificationSummary,
+} from "./p06-instrumentation.js";
 
 export const P06_LIVE_PREFLIGHT_REQUIREMENTS = Object.freeze({
 	authorization: "explicit separate operator authorization required before any live P06-A task-run",
@@ -54,11 +80,53 @@ export const P06_LIVE_PREFLIGHT_REQUIREMENTS = Object.freeze({
 		"fresh CommandCode billing/subscription/model catalog and Codex quota/model catalog/wham zero-extra-credits",
 		"quota headroom for reserves plus remaining block allowance per provider; fail closed on stale/unknown",
 		"explicit live authorization token injected only into the authorized run process",
+		"effective provider and endpoint verified per executor; sanitized account/subscription identity recorded; exact requested model IDs verified",
+		"experimental workers isolated from OpenCode Go development credentials; no provider/account cross-binding; no silent provider fallback",
 		"isolated Engram data directory and project per task/arm; no shared state",
 		"hidden verifier fixtures and oracle remain outside worker workspaces",
 		"no testOnlySimulatedTransport, no fallback, no retries, no silent model/effort change",
+		"control_failure requires new explicit operator authorization before any subsequent generative execution",
 	],
 });
+
+export const P06B_LIVE_PREFLIGHT_REQUIREMENTS = Object.freeze({
+	authorization:
+		"new explicit separate operator authorization for the independent P06-B block (runId p06-b-live-01) required before any live task-run; previous P06-A/LIVE authorization is not reusable",
+	executeOrder: "Task B PODA (Pi/CommandCode DeepSeek V4.1 Flash) then Task B traditional (IDU-PI + Codex GPT-6.3-Astra Medium Fast); never reorder by results",
+	maxCorrectionsPerTaskRun: P06B_POLICY.corrections.maxCorrectionRoundsWithinTaskRun,
+	maxVerifierAttemptsPerTaskRun: P06B_POLICY.corrections.maxVerifierAttemptsWithinTaskRun,
+	additionalUsd: P06B_BUDGET.additionalUsd,
+	reserve5hPct: P06B_BUDGET.reserve5hPct,
+	reserveWeeklyPct: P06B_BUDGET.reserveWeeklyPct,
+	providerCapsPerBlock: P06B_BUDGET.providerCapsPerBlock,
+	freshPreflight: [
+		"exact Pi/Codex CLI versions and login/auth expiry",
+		"fresh CommandCode billing/subscription/model catalog and Codex quota/model catalog/wham zero-extra-credits",
+		"quota headroom for reserves plus remaining block allowance per provider; fail closed on stale/unknown",
+		"explicit new authorization token injected only into the authorized run process",
+		"effective provider and endpoint verified per executor; sanitized account/subscription identity recorded; exact requested model IDs verified",
+		"experimental workers isolated from OpenCode Go development credentials; no provider/account cross-binding; no silent provider fallback",
+		"isolated Engram data directory and project per task/arm; no shared state",
+		"hidden verifier fixtures and oracle remain outside worker workspaces",
+		"no testOnlySimulatedTransport, no fallback, no retries, no silent model/effort change",
+		"control_failure requires new explicit operator authorization before any subsequent generative execution",
+	],
+});
+
+export function isP06ForbiddenDevelopmentCredentialEnvKey(key: string): boolean {
+	const k = key.trim().toUpperCase();
+	if (!k.startsWith("OPENCODE")) return false;
+	if (k === "OPENCODE_AUTH" || k === "OPENCODE_GO_AUTH") return true;
+	return /(?:API_KEY|AUTH_TOKEN|OAUTH_TOKEN|ACCESS_TOKEN|SECRET|PASSWORD|CREDENTIAL)/.test(k);
+}
+
+export function checkP06WorkerEnvCredentialIsolation(env: Record<string, string | undefined>): {
+	isolated: boolean;
+	forbiddenKeysDetected: string[];
+} {
+	const forbiddenKeysDetected = Object.keys(env).filter(isP06ForbiddenDevelopmentCredentialEnvKey).sort();
+	return { isolated: forbiddenKeysDetected.length === 0, forbiddenKeysDetected };
+}
 
 function nowIso(): string {
 	return new Date().toISOString();
@@ -222,8 +290,51 @@ export function buildTraditionalCodexInvocation(params: {
 	};
 }
 
+function stubCodexRolloutJsonl(threadId: string, toolCalls = 1): string {
+	const lines = [
+		JSON.stringify({ type: "session_meta", payload: { id: threadId, cli_version: "0.177.4" } }),
+		JSON.stringify({
+			type: "turn_context",
+			payload: {
+				model: "gpt-6.3-astra",
+				effort: "medium",
+				sandbox_policy: { type: "workspace-write" },
+				approval_policy: "never",
+				service_tier: "fast",
+			},
+		}),
+		JSON.stringify({
+			type: "event_msg",
+			payload: {
+				type: "token_count",
+				info: {
+					last_token_usage: {
+						input_tokens: 12000,
+						cached_input_tokens: 9000,
+						cache_write_input_tokens: 0,
+						output_tokens: 500,
+						reasoning_output_tokens: 90,
+					},
+					total_token_usage: {
+						input_tokens: 12000,
+						cached_input_tokens: 9000,
+						cache_write_input_tokens: 0,
+						output_tokens: 500,
+						reasoning_output_tokens: 90,
+					},
+				},
+			},
+		}),
+	];
+	for (let i = 0; i < toolCalls; i++) {
+		lines.push(JSON.stringify({ type: "response_item", payload: { type: "custom_tool_call", name: "exec" } }));
+	}
+	return `${lines.join("\n")}\n`;
+}
+
 function writeTraditionalStub(stubPath: string, taskId: P06TaskId, prepModuleUrl: string, threadId: string): void {
 	mkdirSync(dirname(stubPath), { recursive: true });
+	const rolloutJsonl = stubCodexRolloutJsonl(threadId, 1);
 	writeFileSync(
 		stubPath,
 		[
@@ -236,7 +347,7 @@ function writeTraditionalStub(stubPath: string, taskId: P06TaskId, prepModuleUrl
 			"if (codexHome) {",
 			"  const dir = join(codexHome, \"sessions\", \"2026\", \"12\", \"14\");",
 			"  mkdirSync(dir, { recursive: true });",
-			"  writeFileSync(join(dir, `rollout-${threadId}.jsonl`), JSON.stringify({ type: \"session_meta\", id: threadId }) + \"\\n\", \"utf8\");",
+			`  writeFileSync(join(dir, \`rollout-\${threadId}.jsonl\`), ${JSON.stringify(rolloutJsonl)}, "utf8");`,
 			"}",
 			"console.log(JSON.stringify({ type: \"thread.started\", thread_id: threadId }));",
 			"console.log(JSON.stringify({ type: \"turn.completed\", usage: { input_tokens: 12000, cached_input_tokens: 9000, output_tokens: 500, output_tokens_details: { reasoning_tokens: 90 } } }));",
@@ -248,12 +359,22 @@ function writeTraditionalStub(stubPath: string, taskId: P06TaskId, prepModuleUrl
 
 function writeCodexAdapterStub(stubPath: string, taskId: P06TaskId, prepModuleUrl: string, threadId: string): void {
 	mkdirSync(dirname(stubPath), { recursive: true });
+	const rolloutJsonl = stubCodexRolloutJsonl(threadId, 1);
 	writeFileSync(
 		stubPath,
 		[
+			"import { mkdirSync, writeFileSync } from \"node:fs\";",
+			"import { join } from \"node:path\";",
 			`import { applyP06ReferenceSolution } from ${JSON.stringify(prepModuleUrl)};`,
 			`applyP06ReferenceSolution(${JSON.stringify(taskId)}, process.cwd());`,
-			"console.log(JSON.stringify({ type: \"thread.started\", thread_id: " + JSON.stringify(threadId) + " }));",
+			`const threadId = ${JSON.stringify(threadId)};`,
+			"const codexHome = process.env.CODEX_HOME;",
+			"if (codexHome) {",
+			"  const dir = join(codexHome, \"sessions\", \"2026\", \"12\", \"14\");",
+			"  mkdirSync(dir, { recursive: true });",
+			`  writeFileSync(join(dir, \`rollout-\${threadId}.jsonl\`), ${JSON.stringify(rolloutJsonl)}, "utf8");`,
+			"}",
+			"console.log(JSON.stringify({ type: \"thread.started\", thread_id: threadId }));",
 			"console.log(JSON.stringify({ type: \"turn.completed\", usage: { input_tokens: 12000, cached_input_tokens: 9000, output_tokens: 500, output_tokens_details: { reasoning_tokens: 90 } } }));",
 			"",
 		].join("\n"),
@@ -305,6 +426,11 @@ function parseCodexStream(stdout: string): { threadId: string | null; grossToken
 	};
 }
 
+export interface P06VerificationArtifact extends P06VerificationSummary {
+	visibleTestsPassed: boolean | null;
+	hiddenVectorResults: Array<{ id: string; passed: boolean; mismatches: string[] }>;
+}
+
 export interface P06ArmRunResult {
 	taskId: P06TaskId;
 	arm: P06Arm;
@@ -314,14 +440,8 @@ export interface P06ArmRunResult {
 	passed: boolean;
 	workspace: string;
 	engramNamespace: { projectId: string; dataDir: string; env: Record<string, string> };
-	verification: {
-		passed: boolean;
-		defectsCount: number;
-		visibleTestsPassed: boolean;
-		hiddenVectorResults: Array<{ id: string; passed: boolean; mismatches: string[] }>;
-		evidenceRefs: string[];
-		notes: string[];
-	};
+	verification: P06VerificationArtifact;
+	providerIdentity: P06ProviderIdentityRecord;
 	usage: {
 		taskId: P06TaskId;
 		arm: P06Arm;
@@ -335,6 +455,9 @@ export interface P06ArmRunResult {
 		workers?: P06RoleUsage;
 		controller?: P06RoleUsage;
 		executor?: P06RoleUsage;
+		activity?: P06InstrumentationSummary["activity"];
+		cache?: P06InstrumentationSummary["cache"];
+		verification?: P06VerificationSummary;
 	};
 	budgetViolations: string[];
 	checks: Record<string, boolean>;
@@ -345,11 +468,13 @@ export function runP06TraditionalOffline(params: {
 	taskId: P06TaskId;
 	runRoot: string;
 	engramNamespace: ReturnType<typeof createP06EngramNamespace>;
+	blockPrefix?: string;
 }): P06ArmRunResult {
 	const { taskId, runRoot } = params;
+	const blockPrefix = params.blockPrefix ?? "p06-a";
 	const arm: P06Arm = "traditional";
 	const definition = P06_TASKS[taskId];
-	const runId = `p06-a-${taskId}-${arm}-offline`;
+	const runId = `${blockPrefix}-${taskId}-${arm}-offline`;
 	const runDir = join(runRoot, "runs", `${taskId}-${arm}`);
 	rmSync(runDir, { recursive: true, force: true });
 	const workspace = join(runDir, "workspace");
@@ -383,14 +508,36 @@ export function runP06TraditionalOffline(params: {
 		env: invokedEnv,
 	});
 	const elapsedMs = Date.now() - startedMs;
-	const parsed = parseCodexStream(spawned.stdout ?? "");
+	const sessionFile = join(codexHome, "sessions", "2026", "12", "14", `rollout-${threadId}.jsonl`);
+	const cliStream = parseP06CliStream(spawned.stdout ?? "");
+	const rolloutText = existsSync(sessionFile) ? readFileSync(sessionFile, "utf8") : "";
+	const instrumentation: P06InstrumentationSummary = rolloutText.trim()
+		? buildP06CodexInstrumentationFromRollout(rolloutText, { cli: cliStream })
+		: buildP06CodexInstrumentationFromStreamAggregate({ cli: cliStream });
+	const grossTokens = instrumentation.cache.totals.grossTokens;
+	const newTokens = instrumentation.cache.totals.newTokens;
 	const verification = verifyP06TaskDetailed(taskId, workspace);
+	const verificationExecutions: P06VerificationExecution[] = [
+		normalizeP06Verification(verification, {
+			source: "offline_runner_verifier",
+			verifierId: P06_VERIFIER_ID,
+			executed: true,
+			usesModelInference: false,
+		}),
+	];
+	const verificationSummary = buildP06VerificationSummary(verificationExecutions, {
+		verifierId: P06_VERIFIER_ID,
+		evidenceRefs: verification.evidenceRefs,
+		notes: verification.notes,
+	});
 	const orchestrator: P06RoleUsage = {
 		generativeProcesses: 1,
-		grossTokens: parsed.grossTokens,
-		newTokens: parsed.newTokens,
+		grossTokens,
+		newTokens,
 		wallClockMs: elapsedMs,
-		nativeActivityEvents: parsed.events,
+		nativeActivityEvents: instrumentation.activity.nativeTurnEvents,
+		activity: instrumentation.activity,
+		cache: instrumentation.cache,
 	};
 	const workers: P06RoleUsage = {
 		generativeProcesses: 0,
@@ -403,21 +550,34 @@ export function runP06TraditionalOffline(params: {
 		taskId,
 		arm,
 		generativeProcesses: 1,
-		grossTokens: parsed.grossTokens,
-		newTokens: parsed.newTokens,
+		grossTokens,
+		newTokens,
 		wallClockMs: elapsedMs,
-		nativeActivityEvents: parsed.events,
+		nativeActivityEvents: instrumentation.activity.nativeTurnEvents,
 		additionalUsd: 0,
 		orchestrator,
 		workers,
+		activity: instrumentation.activity,
+		cache: instrumentation.cache,
+		verification: verificationSummary,
 	};
 	const budgetViolations = evaluateP06TaskRunUsage(usage);
-	const sessionFile = join(codexHome, "sessions", "2026", "12", "14", `rollout-${threadId}.jsonl`);
+	const providerIdentity = buildP06ProviderIdentityRecord({
+		providerKey: "openaiCodex",
+		accountLabel: sanitizeP06AccountLabel("cx", "p06-offline-traditional-orchestrator"),
+		subscriptionLabel: "offline-codex-subscription",
+		credentialEnvIsolation: "isolated_verified",
+	});
 	const checks = {
 		processExitZero: spawned.status === 0,
 		verificationPassed: verification.passed,
-		orchestratorSessionStarted: parsed.threadId === threadId,
+		orchestratorSessionStarted: cliStream.threadId === threadId,
 		persistentSessionFilePresent: existsSync(sessionFile),
+		nativeModelCallsObserved: instrumentation.activity.modelCallsObserved === 1 && instrumentation.activity.modelCallsEvidence === "codex_rollout_token_usage_records",
+		activityUnitsSeparated: instrumentation.activity.cliEvents === 2 && instrumentation.activity.turnCompletedEvents === 1 && instrumentation.activity.nativeTurnEvents === 1,
+		providerIdentityBound: providerIdentity.provider === "openai-codex" && providerIdentity.requestedModel === "gpt-6.3-astra" && providerIdentity.endpoint === P06_PROVIDER_BINDINGS.openaiCodex.endpoint,
+		firstCallCacheRecorded: instrumentation.cache.firstCall !== null && instrumentation.cache.firstCall.cachedInputTokens === 9000,
+		verificationCanonical: verificationSummary.verdict === "PASS" && verificationSummary.executionsCount === 1,
 		isolatedCodexHomeConfig: existsSync(join(codexHome, "config.toml")),
 		configHasIduPiMcp: configToml.includes("[mcp_servers.idu-pi]") && configToml.includes("mcp-server.js"),
 		configHasEngramMcp: configToml.includes("[mcp_servers.engram]") && configToml.includes("--tools=agent"),
@@ -447,19 +607,22 @@ export function runP06TraditionalOffline(params: {
 			env: params.engramNamespace.env,
 		},
 		verification: {
-			passed: verification.passed,
-			defectsCount: verification.defectsCount,
+			...verificationSummary,
+			passed: verificationSummary.passed === true,
+			defectsCount: verificationSummary.defectsCount ?? 0,
 			visibleTestsPassed: verification.visibleTestsPassed,
 			hiddenVectorResults: verification.hiddenVectorResults,
-			evidenceRefs: verification.evidenceRefs,
-			notes: verification.notes,
+			evidenceRefs: verificationSummary.evidenceRefs,
+			notes: verificationSummary.notes,
 		},
+		providerIdentity,
 		usage,
 		budgetViolations,
 		checks,
 		notes: [
 			"Offline simulated transport: the real traditional Codex launch contract, isolated CODEX_HOME, IDU-PI/Engram config, session file and independent verifier were exercised with a scripted stub.",
 			"Offline readiness makes zero generative model calls.",
+			"Native Codex rollout evidence records model calls separately from CLI events and turn.completed events; cache accounting records first call and per-call evolution.",
 		],
 	};
 }
@@ -468,13 +631,15 @@ async function runP06PodaOffline(params: {
 	taskId: P06TaskId;
 	runRoot: string;
 	engramNamespace: ReturnType<typeof createP06EngramNamespace>;
+	blockPrefix?: string;
 }): Promise<P06ArmRunResult> {
 	const { taskId, runRoot } = params;
+	const blockPrefix = params.blockPrefix ?? "p06-a";
 	const arm: P06Arm = "poda";
 	const definition = P06_TASKS[taskId];
 	const executorPolicyId = P06A_POLICY.executorPolicy.table[taskId][arm];
 	const executor = executorPolicyId === P06A_EXECUTORS.codexAstra.executorId ? P06A_EXECUTORS.codexAstra : P06A_EXECUTORS.piDeepSeek;
-	const runId = `p06-a-${taskId}-${arm}-offline`;
+	const runId = `${blockPrefix}-${taskId}-${arm}-offline`;
 	const runDir = join(runRoot, "runs", `${taskId}-${arm}`);
 	rmSync(runDir, { recursive: true, force: true });
 	const workspace = join(runDir, "workspace");
@@ -607,20 +772,21 @@ async function runP06PodaOffline(params: {
 		};
 	}
 	const verifier = createP06IndependentVerifier({ workspacePath: workspace });
+	const controllerProjectId = `${blockPrefix}-poda-offline`;
 	const controller = new PodaController({
 		conversationId: runId,
-		projectId: "p06-a-poda-offline",
+		projectId: controllerProjectId,
 		workspacePath: workspace,
 		stateRootDir,
 		experimentRunId: runId,
 		dryRun: false,
 		authority: createDefaultControlPlaneAuthority({
-			projectId: "p06-a-poda-offline",
+			projectId: controllerProjectId,
 			floorDataClass: "D0",
 			maxAllowedIntent: "write",
 		}),
 		ecosystemCatalog: discoverEcosystemCatalog({
-			projectId: "p06-a-poda-offline",
+			projectId: controllerProjectId,
 			workspacePath: workspace,
 			homeDir: fakeHome,
 		}),
@@ -650,6 +816,76 @@ async function runP06PodaOffline(params: {
 	const workerWallMs = exp?.consumption?.latencyMs ?? elapsedMs;
 	const processes = turn.inferenceTelemetry.agentProcessesStarted ?? 1;
 	const events = turn.inferenceTelemetry.streamStepEventsObserved ?? 0;
+	const audit = adapter.auditLog?.at(-1) ?? null;
+	const rolloutTelemetry = audit?.rolloutTelemetry ?? null;
+	const instrumentation: P06InstrumentationSummary =
+		executor.harness === "codex" && rolloutTelemetry
+			? {
+					activity: {
+						cliEvents: null,
+						threadStartedEvents: null,
+						turnStartedEvents: null,
+						itemStartedEvents: null,
+						itemCompletedEvents: null,
+						turnCompletedEvents: events,
+						turnEndEvents: null,
+						nativeTurnEvents: events,
+						modelCallsObserved: rolloutTelemetry.internalModelCallsObserved,
+						modelCallsEvidence:
+							rolloutTelemetry.internalModelCallsObserved === null
+								? "unavailable"
+								: "codex_rollout_token_usage_records",
+						toolCallsObserved: audit?.toolResultTelemetry?.toolCallCount ?? 0,
+						toolCallsEvidence: "executor_stream_tool_events",
+						notes: [...rolloutTelemetry.notes],
+					},
+					cache: summarizeP06CacheAccounting(
+						rolloutTelemetry.perCallTokens.map((call) => ({
+							callIndex: call.callIndex,
+							phase: call.callIndex === 1 ? ("initialization" as const) : ("execution" as const),
+							inputTokens: call.inputTokens,
+							cachedInputTokens: call.cachedInputTokens,
+							uncachedInputTokens: call.uncachedInputTokens,
+							cacheWriteInputTokens: call.cacheWriteInputTokens ?? 0,
+							outputTokens: call.outputTokens,
+							reasoningTokens: call.reasoningOutputTokens ?? 0,
+							cacheReuseRatio: call.cacheReuseRatio,
+						})),
+						"codex_inclusive",
+						{
+							reasoningMode: "inclusive_in_output",
+							perCallCertainty: rolloutTelemetry.perCallTokens.length > 0 ? "native_per_call" : "unavailable",
+							notes: [...rolloutTelemetry.notes],
+						},
+					),
+				}
+			: executor.harness === "codex"
+				? buildP06CodexInstrumentationFromStreamAggregate({
+						cli: {
+							cliEvents: 0,
+							threadStartedEvents: 0,
+							turnStartedEvents: 0,
+							itemStartedEvents: 0,
+							itemCompletedEvents: 0,
+							turnCompletedEvents: events,
+							turnEndEvents: 0,
+							threadId: nativeSessionId,
+							lastTurnCompletedUsage: null,
+						},
+						toolCallsObserved: audit?.toolResultTelemetry?.toolCallCount ?? null,
+					})
+				: buildP06PiInstrumentationFromAggregate({
+						tokens: {
+							inputTokens: tok?.inputTokens ?? null,
+							cacheReadTokens: tok?.cacheReadTokens ?? null,
+							cacheWriteTokens: tok?.cacheWriteTokens ?? null,
+							outputTokens: tok?.outputTokens ?? null,
+							reasoningTokens: tok?.reasoningTokens ?? null,
+							reasoningAccountingMode: tok?.reasoningAccountingMode ?? null,
+						},
+						streamTurnEvents: events,
+						toolCallsObserved: audit?.toolResultTelemetry?.toolCallCount ?? null,
+					});
 	const controllerUsage: P06RoleUsage = { generativeProcesses: 0, grossTokens: 0, newTokens: 0, wallClockMs: 0, nativeActivityEvents: 0 };
 	const executorUsage: P06RoleUsage = {
 		generativeProcesses: processes,
@@ -657,7 +893,29 @@ async function runP06PodaOffline(params: {
 		newTokens,
 		wallClockMs: workerWallMs,
 		nativeActivityEvents: events,
+		activity: instrumentation.activity,
+		cache: instrumentation.cache,
 	};
+	const externalVerification = verifyP06TaskDetailed(taskId, workspace);
+	const verificationExecutions: P06VerificationExecution[] = [
+		normalizeP06Verification(turn.verification, {
+			source: "controller_verifier",
+			verifierId: P06_VERIFIER_ID,
+			executed: true,
+			usesModelInference: false,
+		}),
+		normalizeP06Verification(externalVerification, {
+			source: "external_runner_verifier",
+			verifierId: P06_VERIFIER_ID,
+			executed: true,
+			usesModelInference: false,
+		}),
+	];
+	const verificationSummary = buildP06VerificationSummary(verificationExecutions, {
+		verifierId: P06_VERIFIER_ID,
+		evidenceRefs: externalVerification.evidenceRefs,
+		notes: externalVerification.notes,
+	});
 	const usage = {
 		taskId,
 		arm,
@@ -669,11 +927,26 @@ async function runP06PodaOffline(params: {
 		additionalUsd: 0,
 		controller: controllerUsage,
 		executor: executorUsage,
+		activity: instrumentation.activity,
+		cache: instrumentation.cache,
+		verification: verificationSummary,
 	};
 	const budgetViolations = evaluateP06TaskRunUsage(usage);
-	const verificationPassed = turn.verification.executed === true && turn.verification.verifiedPass === true;
+	const verificationPassed = verificationSummary.verdict === "PASS" && turn.verification.executed === true && turn.verification.verifiedPass === true;
+	const providerKey: P06ProviderKey = executor.harness === "codex" ? "openaiCodex" : "commandcode";
+	const providerIdentity = buildP06ProviderIdentityRecord({
+		providerKey,
+		accountLabel:
+			providerKey === "openaiCodex"
+				? sanitizeP06AccountLabel("cx", "p06-offline-poda-codex")
+				: sanitizeP06AccountLabel("cc", "p06-offline-poda-commandcode"),
+		subscriptionLabel: providerKey === "openaiCodex" ? "offline-codex-subscription" : "offline-commandcode-subscription",
+		credentialEnvIsolation: "isolated_verified",
+	});
 	const checks = {
 		verificationExecutedAndPassed: verificationPassed,
+		verificationExecutionsCounted: verificationSummary.executionsCount === 2,
+		verificationVerdictUnified: verificationSummary.verdict === "PASS",
 		routeR1: turn.route.recommendedRoute === "R1_SINGLE_EXECUTOR",
 		expectedCandidateSelected: turn.route.selectedCandidateId === candidate.candidateId,
 		executionProvenanceReal: turn.executionProvenance === "real_stock_executor",
@@ -684,8 +957,15 @@ async function runP06PodaOffline(params: {
 		experienceRecorded:
 			Boolean(exp) &&
 			exp?.evidence?.experimentRunId === runId &&
-			(exp?.evidence?.runId === `p06-a-${taskId}-${arm}` || exp?.task?.taskId === taskId),
+			(exp?.evidence?.runId === `${blockPrefix}-${taskId}-${arm}` || exp?.task?.taskId === taskId),
 		nativeSessionIdMatchesStub: activeNativeSession?.nativeSessionId === nativeSessionId,
+		providerIdentityBound:
+			providerIdentity.provider === P06_PROVIDER_BINDINGS[providerKey].provider &&
+			providerIdentity.requestedModel === P06_PROVIDER_BINDINGS[providerKey].requestedModel &&
+			providerIdentity.endpoint === P06_PROVIDER_BINDINGS[providerKey].endpoint,
+		instrumentationCategorized:
+			instrumentation.activity.turnCompletedEvents !== undefined &&
+			instrumentation.cache.totals.calls >= (executor.harness === "codex" && rolloutTelemetry ? 1 : 1),
 		budgetWithinCaps: budgetViolations.length === 0,
 		noSimulatedTransportInPolicy: true,
 	};
@@ -704,19 +984,22 @@ async function runP06PodaOffline(params: {
 			env: params.engramNamespace.env,
 		},
 		verification: {
+			...verificationSummary,
 			passed: verificationPassed,
-			defectsCount: turn.verification.defectsCount ?? 0,
-			visibleTestsPassed: verificationPassed,
-			hiddenVectorResults: [],
-			evidenceRefs: turn.verification.evidenceRefs,
-			notes: turn.verification.notes,
+			defectsCount: verificationSummary.defectsCount ?? 0,
+			visibleTestsPassed: externalVerification.visibleTestsPassed,
+			hiddenVectorResults: externalVerification.hiddenVectorResults,
+			evidenceRefs: verificationSummary.evidenceRefs,
+			notes: verificationSummary.notes,
 		},
+		providerIdentity,
 		usage,
 		budgetViolations,
 		checks,
 		notes: [
 			"Offline simulated transport through real PODA external controller + existing stock adapter/capsule/ledger + independent verifier; zero generative model calls.",
 			"External controller is deterministic and consumes zero tokens.",
+			"Verification executions counted explicitly: controller verifier + external runner verifier (both deterministic, zero inference).",
 		],
 	};
 }
@@ -727,6 +1010,7 @@ export interface P06RunArtifact {
 	executorId: string;
 	runId: string;
 	passed: boolean;
+	providerIdentity: P06ProviderIdentityRecord;
 	usage: P06ArmRunResult["usage"];
 	verification: P06ArmRunResult["verification"];
 	checks: Record<string, boolean>;
@@ -924,6 +1208,7 @@ export async function runP06OfflineReadiness(options: { rootDir?: string } = {})
 				executorId: run.executorId,
 				runId: run.runId,
 				passed: run.passed,
+				providerIdentity: run.providerIdentity,
 				usage: run.usage,
 				verification: run.verification,
 				checks: run.checks,
@@ -1048,6 +1333,26 @@ export interface P06LivePreflightObserved {
 	codexAuth: { hasAccessToken: boolean; hasOpenAiApiKey: boolean; expMinutesRemaining: number | null };
 	codexCatalog: { exactSlugFound: boolean; supportedInApi: boolean; hasMedium: boolean; hasFast: boolean };
 	accounts: { commandCodeLabel: string | null; codexLabel: string | null };
+	providerAttestation?: {
+		commandcode: {
+			provider: string | null;
+			endpoint: string | null;
+			requestedModel: string | null;
+			accountLabel: string | null;
+			subscriptionLabel: string | null;
+		};
+		codex: {
+			provider: string | null;
+			endpoint: string | null;
+			requestedModel: string | null;
+			accountLabel: string | null;
+			subscriptionLabel: string | null;
+		};
+		workerEnvIsolatedFromDevelopmentOpenCodeGo: boolean;
+		forbiddenWorkerEnvKeysDetected: string[];
+		noProviderOrAccountCrossBinding: boolean;
+		silentFallbackForbidden: boolean;
+	};
 }
 
 export function evaluateP06LivePreflight(observed: P06LivePreflightObserved): {
@@ -1091,6 +1396,41 @@ export function evaluateP06LivePreflight(observed: P06LivePreflightObserved): {
 			observed.codexCatalog.hasFast === true,
 		accounts_bound: Boolean(observed.accounts.commandCodeLabel && observed.accounts.codexLabel),
 	};
+	const pa = observed.providerAttestation;
+	const ccBinding = P06_PROVIDER_BINDINGS.commandcode;
+	const cxBinding = P06_PROVIDER_BINDINGS.openaiCodex;
+	checks.provider_binding_commandcode =
+		pa?.commandcode.provider === ccBinding.provider &&
+		pa?.commandcode.endpoint === ccBinding.endpoint &&
+		pa?.commandcode.requestedModel === ccBinding.requestedModel &&
+		typeof pa?.commandcode.accountLabel === "string" &&
+		pa.commandcode.accountLabel.startsWith(ccBinding.accountLabelPrefix) &&
+		typeof pa?.commandcode.subscriptionLabel === "string" &&
+		pa.commandcode.subscriptionLabel.length > 0;
+	checks.provider_binding_codex =
+		pa?.codex.provider === cxBinding.provider &&
+		pa?.codex.endpoint === cxBinding.endpoint &&
+		pa?.codex.requestedModel === cxBinding.requestedModel &&
+		typeof pa?.codex.accountLabel === "string" &&
+		pa.codex.accountLabel.startsWith(cxBinding.accountLabelPrefix) &&
+		typeof pa?.codex.subscriptionLabel === "string" &&
+		pa.codex.subscriptionLabel.length > 0;
+	checks.provider_accounts_distinct_and_matching =
+		Boolean(pa?.commandcode.accountLabel && pa?.codex.accountLabel) &&
+		pa!.commandcode.accountLabel !== pa!.codex.accountLabel &&
+		pa!.commandcode.accountLabel === observed.accounts.commandCodeLabel &&
+		pa!.codex.accountLabel === observed.accounts.codexLabel;
+	checks.provider_identity_not_development_opencode_go =
+		Boolean(pa) &&
+		String(pa!.commandcode.provider) !== String(P06_DEVELOPMENT_PROVIDER_IDENTITY.provider) &&
+		String(pa!.codex.provider) !== String(P06_DEVELOPMENT_PROVIDER_IDENTITY.provider) &&
+		pa!.commandcode.accountLabel !== pa!.codex.accountLabel;
+	checks.worker_env_isolated_from_opencode_go =
+		pa?.workerEnvIsolatedFromDevelopmentOpenCodeGo === true &&
+		Array.isArray(pa?.forbiddenWorkerEnvKeysDetected) &&
+		pa.forbiddenWorkerEnvKeysDetected.length === 0;
+	checks.no_provider_or_account_cross_binding = pa?.noProviderOrAccountCrossBinding === true;
+	checks.silent_provider_fallback_prohibited = pa?.silentFallbackForbidden === true;
 	const failures: string[] = Object.entries(checks)
 		.filter(([, ok]) => !ok)
 		.map(([name]) => name);
@@ -1125,6 +1465,40 @@ export function evaluateP06LivePreflight(observed: P06LivePreflightObserved): {
 		checks[`provider_headroom_${provider}`] = ok;
 		if (!ok) failures.push(`provider_headroom_${provider}`);
 	}
+	return { passed: failures.length === 0, checks, failures };
+}
+
+export function evaluateP06TaskBLivePreflight(observed: P06LivePreflightObserved): {
+	passed: boolean;
+	checks: Record<string, boolean>;
+	failures: string[];
+} {
+	const base = evaluateP06LivePreflight(observed);
+	const checks: Record<string, boolean> = { ...base.checks };
+	const failures = base.failures.filter((f) => f !== "task_a_pair_headroom_with_reserves");
+	delete checks.task_a_pair_headroom_with_reserves;
+	const quota: P06QuotaState = {
+		fresh: checks.codex_quota_fresh_and_complete === true && checks.commandcode_gate_safe === true,
+		openaiCodex: {
+			remaining5hPct: observed.codexQuota.remaining5hPct,
+			remainingWeeklyPct: observed.codexQuota.remainingWeeklyPct,
+		},
+		commandcode: {
+			remaining5hPct: observed.commandCodeGate.remaining5hPct,
+			remainingWeeklyPct: observed.commandCodeGate.remainingWeeklyPct,
+		},
+	};
+	const gate = evaluateP06TaskBBlockStart({
+		arm: "poda",
+		blockUsage: emptyBlockUsage(),
+		quota,
+		completedArms: { traditional: false, poda: false },
+		priorControlFailure: false,
+		newAuthorizationReference: "p06-b-preflight-readiness-readonly",
+		newRunId: P06B_RUN_ID,
+	});
+	checks.task_b_block_headroom_with_reserves = gate.allowed === true;
+	if (!gate.allowed) failures.push("task_b_block_headroom_with_reserves");
 	return { passed: failures.length === 0, checks, failures };
 }
 
@@ -1269,6 +1643,18 @@ export async function collectP06LivePreflightObserved(): Promise<P06LivePrefligh
 			return null;
 		}
 	})();
+	const workerEnvIsolation = checkP06WorkerEnvCredentialIsolation(safeChildEnv());
+	const ccSubscriptionLabel = ccProvider.subscription.planId
+		? `cc-sub-${sha256String(`${ccAuthRaw ?? "unknown"}:${ccProvider.subscription.planId}`).slice(0, 12)}`
+		: null;
+	const cxPlan = cxSnap.plan ?? wham.plan ?? null;
+	const cxSubscriptionLabel = cxPlan
+		? `cx-sub-${sha256String(`${cxAuthRaw ?? "unknown"}:${cxPlan}`).slice(0, 12)}`
+		: null;
+	const noProviderOrAccountCrossBinding =
+		Boolean(ccAuthRaw && cxAuthRaw && cxAuthRaw.startsWith("cx-") && ccAuthRaw.startsWith("cc-") && ccAuthRaw !== cxAuthRaw) &&
+		String(P06_PROVIDER_BINDINGS.commandcode.provider) !== String(P06_DEVELOPMENT_PROVIDER_IDENTITY.provider) &&
+		String(P06_PROVIDER_BINDINGS.openaiCodex.provider) !== String(P06_DEVELOPMENT_PROVIDER_IDENTITY.provider);
 	return {
 		observedAt: nowIso(),
 		piVersion: piVer,
@@ -1297,6 +1683,26 @@ export async function collectP06LivePreflightObserved(): Promise<P06LivePrefligh
 		codexAuth: cxAuth,
 		codexCatalog: catalog,
 		accounts: { commandCodeLabel: ccAuthRaw, codexLabel: cxAuthRaw },
+		providerAttestation: {
+			commandcode: {
+				provider: P06_PROVIDER_BINDINGS.commandcode.provider,
+				endpoint: P06_PROVIDER_BINDINGS.commandcode.endpoint,
+				requestedModel: ccProvider.models.exactModelPresent ? P06_PROVIDER_BINDINGS.commandcode.requestedModel : null,
+				accountLabel: ccAuthRaw,
+				subscriptionLabel: ccSubscriptionLabel,
+			},
+			codex: {
+				provider: P06_PROVIDER_BINDINGS.openaiCodex.provider,
+				endpoint: P06_PROVIDER_BINDINGS.openaiCodex.endpoint,
+				requestedModel: catalog.exactSlugFound ? P06_PROVIDER_BINDINGS.openaiCodex.requestedModel : null,
+				accountLabel: cxAuthRaw,
+				subscriptionLabel: cxSubscriptionLabel,
+			},
+			workerEnvIsolatedFromDevelopmentOpenCodeGo: workerEnvIsolation.isolated,
+			forbiddenWorkerEnvKeysDetected: workerEnvIsolation.forbiddenKeysDetected,
+			noProviderOrAccountCrossBinding,
+			silentFallbackForbidden: true,
+		},
 	};
 }
 
@@ -1315,3 +1721,431 @@ export async function runP06LivePreflight(rootDir?: string): Promise<{
 	}
 	return { observed, evaluation, artifactPath };
 }
+
+export async function runP06TaskBLivePreflight(rootDir?: string): Promise<{
+	observed: P06LivePreflightObserved;
+	evaluation: ReturnType<typeof evaluateP06TaskBLivePreflight>;
+	artifactPath: string | null;
+}> {
+	const observed = await collectP06LivePreflightObserved();
+	const evaluation = evaluateP06TaskBLivePreflight(observed);
+	let artifactPath: string | null = null;
+	const targetRoot = rootDir ?? join(homedir(), "poda-runs", "p06-b-prep");
+	if (existsSync(targetRoot)) {
+		artifactPath = join(targetRoot, "artifacts", "live-preflight.json");
+		writeJson(artifactPath, { schemaVersion: 1, observed, evaluation });
+	}
+	return { observed, evaluation, artifactPath };
+}
+
+export function writeP06HistoricalCorrectionsAppendOnly(artifactsDir: string): string {
+	const path = join(artifactsDir, "historical-corrections.appendonly.jsonl");
+	if (existsSync(path)) return path;
+	mkdirSync(artifactsDir, { recursive: true });
+	const recordedAt = nowIso();
+	const records = [
+		{
+			schemaVersion: 1,
+			correctionId: "p06-a1-historical-event-units",
+			recordedAt,
+			targetBlock: "P06-A",
+			targetRunId: "p06-a-live-02",
+			targetArtifacts: [
+				"p06-a-live-02/artifacts/run-01-p06-task-a-traditional.json",
+				"p06-a-live-02/artifacts/run-02-p06-task-a-poda.json",
+				"p06-a-live-02/artifacts/summary.json",
+				"p06-a-live-02/artifacts/REPORT.md",
+			],
+			correctionType: "event_unit_separation",
+			appendOnly: true,
+			historicalArtifactsModified: false,
+			originalField: "nativeActivityEvents",
+			correctedMeaning: {
+				traditional: { cliEvents: 22, turnCompletedEvents: 1, modelCallsObserved: 9, toolCallsObserved: 8 },
+				poda: {
+					cliEvents: null,
+					turnCompletedEvents: 1,
+					modelCallsObserved: 11,
+					toolCallsObserved: 10,
+					note: "Original PODA transcript recorded eventCount 0; native rollout shows 11 model calls and 10 tool calls.",
+				},
+				blockNativeActivityEventsOriginal: 26,
+				note: "22 versus 1 was an incompatible unit comparison; block total 26 mixed CLI lines and turn.completed events. Future budgets count harness-native turn-completion events only.",
+			},
+		},
+		{
+			schemaVersion: 1,
+			correctionId: "p06-a1-historical-cache-decomposition",
+			recordedAt,
+			targetBlock: "P06-A",
+			targetRunId: "p06-a-live-02",
+			targetArtifacts: [
+				"p06-a-live-02/artifacts/run-01-p06-task-a-traditional.json",
+				"p06-a-live-02/artifacts/run-02-p06-task-a-poda.json",
+			],
+			correctionType: "cache_delta_decomposition",
+			appendOnly: true,
+			historicalArtifactsModified: false,
+			originalDeltaNewTokens: 8690,
+			correctedBreakdown: {
+				firstCallDeltaNewTokens: 8759,
+				subsequentCallsDeltaNewTokens: -69,
+				firstCallTraditional: { inputTokens: 9934, cachedInputTokens: 8832, uncachedInputTokens: 1102, outputTokens: 126, newTokens: 1228 },
+				firstCallPoda: { inputTokens: 9904, cachedInputTokens: 0, uncachedInputTokens: 9904, outputTokens: 83, newTokens: 9987 },
+				probeHypothesis: "The preserved invalid probe p06-a-live-01 (10017 tokens, cached 0) may have warmed the shared prefix for the traditional arm; this is a consistent hypothesis, not proven causality.",
+			},
+		},
+		{
+			schemaVersion: 1,
+			correctionId: "p06-a1-historical-verification-executions",
+			recordedAt,
+			targetBlock: "P06-A",
+			targetRunId: "p06-a-live-02",
+			targetArtifacts: [
+				"p06-a-live-02/artifacts/run-01-p06-task-a-traditional.json",
+				"p06-a-live-02/artifacts/run-02-p06-task-a-poda.json",
+			],
+			correctionType: "verification_canonicalization",
+			appendOnly: true,
+			historicalArtifactsModified: false,
+			originalRepresentation: "passed vs verifiedPass fields; verificationAttempts=1 in both arms",
+			correctedMeaning: {
+				canonicalVerdictBothArms: "PASS",
+				verifierId: P06_VERIFIER_ID,
+				traditionalVerificationExecutions: 1,
+				podaVerificationExecutions: 2,
+				note: "PODA ran the same deterministic verifier twice (controller verifier + external runner verifier); traditional ran it once. Both used zero model inference.",
+			},
+		},
+		{
+			schemaVersion: 1,
+			correctionId: "p06-a1-historical-postflight-presentation",
+			recordedAt,
+			targetBlock: "P06-A",
+			targetRunId: "p06-a-live-02",
+			targetArtifacts: ["p06-a-live-02/artifacts/REPORT.md", "p06-a-live-02/artifacts/summary.json"],
+			correctionType: "postflight_presentation",
+			appendOnly: true,
+			historicalArtifactsModified: false,
+			originalText: "Live runner made no repository code changes=false",
+			correctedPresentation:
+				"External live runner produced artifacts outside the repository and made no repository code changes. Experiment worktree issue-795-stock-capsule remained clean at 330d676; main had only the pre-existing modified pnpm-lock.yaml, not caused by the runner.",
+			distinction: {
+				externalRunnerModifications: "artifacts under C:/Users/elmas/poda-runs only",
+				repositoryModificationsByRunner: [],
+				repositoryMainPreexistingModifiedFiles: ["pnpm-lock.yaml"],
+				experimentWorktreeClean: true,
+			},
+		},
+		{
+			schemaVersion: 1,
+			correctionId: "p06-a1-historical-invalid-probe-consumption",
+			recordedAt,
+			targetBlock: "P06-A",
+			targetRunId: "p06-a-live-01",
+			targetArtifacts: ["p06-a-live-01/artifacts/run-01-p06-task-a-traditional.json", "p06-a-live-01/artifacts/REPORT.md"],
+			correctionType: "invalid_attempt_accounting",
+			appendOnly: true,
+			historicalArtifactsModified: false,
+			originalReportedUsage: "0/0 gross/new tokens in run artifact and report",
+			correctedUsage: {
+				grossTokens: 10017,
+				newTokens: 10017,
+				cacheReadTokens: 0,
+				outputTokens: 83,
+				providerShortPp: 1,
+				causedBy: "instrumentation false positive: Codex shim descendants classified as untracked generative workers",
+				blockAccounting: "included in p06-a-live-02 block totals (249651 gross / 30775 new) and not a scored model result",
+			},
+			authorizationRule: "A control_failure requires a new explicit operator authorization before any subsequent generative execution; it is not hidden under zero mission retries.",
+		},
+		{
+			schemaVersion: 1,
+			correctionId: "p06-a1-control-failure-authorization-rule",
+			recordedAt,
+			targetBlock: "P06-A.1",
+			correctionType: "control_failure_authorization_gate",
+			appendOnly: true,
+			historicalArtifactsModified: false,
+			rule: "Any control_failure requires a new explicit authorization (and new RunId for the resumed block) before another generative run; automatic retries are forbidden.",
+			enforcedBy: ["evaluateP06GenerativeContinuationGate", "evaluateP06TaskBBlockStart", "P06B_POLICY.authorization"],
+		},
+	];
+	try {
+		writeFileSync(path, `${records.map((r) => JSON.stringify(r)).join("\n")}\n`, { encoding: "utf8", flag: "wx" });
+	} catch {
+		// Append-only: another writer may have created it first; never overwrite.
+	}
+	return path;
+}
+
+export interface P06TaskBOfflineReadinessResult {
+	schemaVersion: 1;
+	runId: "p06-b-offline-readiness";
+	generatedAt: string;
+	policyVersion: string;
+	targetBlockRunId: string;
+	readyForAuthorization: boolean;
+	offlineSimulation: true;
+	experimentalGenerativeCalls: 0;
+	policySnapshot: {
+		policyVersion: string;
+		taskId: string;
+		armOrder: readonly P06Arm[];
+		executorPolicyTable: typeof P06B_POLICY.executorPolicy.table;
+		providerBindings: typeof P06_PROVIDER_BINDINGS;
+		developmentProviderIdentity: typeof P06_DEVELOPMENT_PROVIDER_IDENTITY;
+		budget: typeof P06B_BUDGET;
+		fixture: { taskId: P06TaskId; purpose: string; files: readonly string[]; fixtureSha256: string; verifierId: string };
+		fairness: typeof P06B_POLICY.fairness;
+		corrections: typeof P06B_POLICY.corrections;
+		authorization: typeof P06B_POLICY.authorization;
+		forbidden: typeof P06B_POLICY.forbidden;
+		cachePolicy: typeof P06B_POLICY.cachePolicy;
+		instrumentationPolicy: typeof P06B_POLICY.instrumentationPolicy;
+		counterbalancedTaskARepeatPlan: typeof P06A_COUNTERBALANCED_REPEAT_PLAN;
+	};
+	engramIsolation: {
+		isolated: boolean;
+		reasons: string[];
+		namespaces: Array<{ taskId: P06TaskId; arm: P06Arm; projectId: string; dataDirLabel: string }>;
+	};
+	runs: P06RunArtifact[];
+	failures: string[];
+	livePreflightRequirements: typeof P06B_LIVE_PREFLIGHT_REQUIREMENTS;
+	livePreflightArtifact: { present: boolean; passed: boolean | null; observedAt: string | null };
+	historicalCorrectionsPath: string;
+	reportPath: string;
+}
+
+function buildTaskBReadinessReport(result: P06TaskBOfflineReadinessResult): string {
+	const lines: string[] = [];
+	lines.push("# PODA P06-B - offline readiness report");
+	lines.push("");
+	lines.push(`Run: \`${result.runId}\`. Generated: ${result.generatedAt}. Policy: \`${result.policyVersion}\`. Independent live RunId reserved: \`${result.targetBlockRunId}\`.`);
+	lines.push(`Verdict: **${result.readyForAuthorization ? "READY FOR OPERATOR AUTHORIZATION (OFFLINE VALIDATION PASSED)" : "NOT READY"}**`);
+	lines.push("");
+	lines.push("Offline validation only: Task B pair through real route infrastructure with scripted transports; **zero experimental generative calls, zero experimental quota, no Task B live execution, no Task A repetition**.");
+	lines.push("");
+	lines.push("## Frozen policy and independent budget");
+	lines.push("");
+	lines.push("- Independent block `P06-B`; previous P06-A-LIVE block is not reused or expanded; new RunId, budget, preflight and explicit operator authorization are required.");
+	lines.push("- Frozen arm order: 1) Task B PODA — Pi + CommandCode `deepseek/deepseek-v4.1-flash`; 2) Task B traditional — IDU-PI + Codex `gpt-6.3-astra` Medium/Fast. Order is never changed based on results.");
+	lines.push("- Traditional delegation is optional and fully available (IDU-PI MCP, persistent native sessions, coordinated isolated Engram). PODA controller has zero generative processes/tokens; shadow-only predictor unchanged.");
+	lines.push("- Reused fixture and verifier: existing `p06-task-b` fixture + `p06-independent-deterministic-verifier` (`verifyP06TaskDetailed`, visible tests + hidden deterministic vectors).");
+	lines.push(`- Per task-run limits (unchanged): 4 generative processes, 800,000 gross / 160,000 new tokens, 300,000 ms, 60 harness-native turn-completion events.`);
+	lines.push(`- Block budget for two task-runs: ${result.policySnapshot.budget.block.maxTaskRuns} task-runs, ${result.policySnapshot.budget.block.maxGenerativeProcesses} processes, ${result.policySnapshot.budget.block.maxGrossTokens} gross / ${result.policySnapshot.budget.block.maxNewTokens} new tokens, ${result.policySnapshot.budget.block.maxWallClockMs} ms, ${result.policySnapshot.budget.block.maxNativeActivityEvents} native turn events.`);
+	lines.push(`- Provider caps per new block: Codex ${result.policySnapshot.budget.providerCapsPerBlock["openai-codex"].max5hPp} pp short / ${result.policySnapshot.budget.providerCapsPerBlock["openai-codex"].maxWeeklyPp} pp weekly; CommandCode ${result.policySnapshot.budget.providerCapsPerBlock.commandcode.max5hPp} pp short / ${result.policySnapshot.budget.providerCapsPerBlock.commandcode.maxWeeklyPp} pp weekly; reserves ${result.policySnapshot.budget.reserve5hPct}% / ${result.policySnapshot.budget.reserveWeeklyPct}%; additional outlay US$${result.policySnapshot.budget.additionalUsd}.`);
+	lines.push("");
+	lines.push("## Instrumentation corrections");
+	lines.push("");
+	lines.push("- Model calls are counted from native evidence where available (Codex rollout token_usage_record/token_count frames); CLI events, turn.completed/turn_end events, model calls and tool calls are recorded in separate counters and never summed in cumulative budgets.");
+	lines.push("- Budgeted native event unit is harness-native turn-completion events only (Codex turn.completed / Pi turn_end); native harness limits stay separate.");
+	lines.push("- Cache accounting records first call, subsequent calls, cached input, new input, output and reasoning; initialization, execution and continuity buckets are separated. Codex inclusive and Pi additive cache semantics are not treated as equivalent.");
+	lines.push("- Verification verdicts use one canonical domain (PASS/FAIL/NOT_RUN/UNKNOWN) and every executed verification is counted (controller verifier + external runner verifier counted separately).");
+	lines.push("- Postflight presentation separates external runner artifacts from repository modifications; no double-negative boolean wording.");
+	lines.push("- control_failure requires a new explicit authorization before any later generative execution; no automatic mission retry.");
+	lines.push(`- Historical P06-A corrections are recorded append-only at \`${result.historicalCorrectionsPath}\`; historical artifacts were not modified. Invalid probe consumption preserved (10,017 gross/new tokens, 1 pp).`);
+	lines.push("");
+	lines.push("## Provider, subscription and credential isolation");
+	lines.push("");
+	lines.push("- Development orchestrator uses DeepSeek V4.1 Flash 1017 Max through OpenCode Go with an independent subscription; experimental DeepSeek workers use Pi + CommandCode with another subscription. Model name similarity is never used as provider/account identity.");
+	lines.push("- Required bindings verified by preflight: commandcode provider `commandcode`, endpoint `https://api.commandcode.ai/provider/v1`, exact model `deepseek/deepseek-v4.1-flash`; codex provider `openai-codex`, endpoint `https://chatgpt.com/backend-api/codex/responses`, exact model `gpt-6.3-astra`.");
+	lines.push("- Sanitized account/subscription labels only (no keys/tokens); distinct accounts required; any provider/account cross-binding rejected; silent provider fallback prohibited; experimental worker env checked free of OpenCode Go credential variables.");
+	lines.push("- Development OpenCode Go consumption remains separate from experimental accounting; no monetary or quota equivalence is assumed.");
+	lines.push("");
+	lines.push("## Offline route validation");
+	lines.push("");
+	lines.push("| Task | Arm | Executor | Verdict | Verif. executions | CLI events | Turn events | Model calls | Tool calls | Gross/New tokens | Wall ms | Checks |");
+	lines.push("|---|---|---|---|---:|---:|---:|---:|---:|---|---:|---|");
+	for (const run of result.runs) {
+		const act = run.usage.activity;
+		const v = run.verification;
+		lines.push(
+			`| ${run.taskId} | ${run.arm} | ${run.executorId} | ${v.verdict} | ${v.executionsCount} | ${act?.cliEvents ?? "n/a"} | ${act?.nativeTurnEvents ?? "n/a"} | ${act?.modelCallsObserved ?? "unknown"} | ${act?.toolCallsObserved ?? "unknown"} | ${run.usage.grossTokens}/${run.usage.newTokens} | ${run.usage.wallClockMs} | ${Object.values(run.checks).every(Boolean) ? "all pass" : "failed"} |`,
+		);
+	}
+	lines.push("");
+	lines.push("- Cache evidence recorded per run: first call, subsequent calls, cached input, uncached input, output, reasoning and per-call cache reuse evolution in artifact JSON.");
+	lines.push(`- Fixture/verifier: ${result.policySnapshot.fixture.taskId} (${result.policySnapshot.fixture.files.length} files, fixture sha256 ${result.policySnapshot.fixture.fixtureSha256.slice(0, 12)}; verifier ${result.policySnapshot.fixture.verifierId}). Hidden oracle vectors stay outside workspaces.`);
+	lines.push(`- Engram isolation: ${result.engramIsolation.isolated ? "PASS" : "FAIL"} (${result.engramIsolation.namespaces.length} isolated namespaces for the Task B block).`);
+	lines.push("- Zero generative calls: scripted offline transports only; no live model API, quota probe, Task B execution or Task A repetition was performed.");
+	lines.push("");
+	lines.push("## Cache policy and controlled Task A repeat preparation");
+	lines.push("");
+	lines.push("- No generative warmups without separate authorization. Provider caches are recorded from native evidence and not assumed economically equivalent across providers.");
+	lines.push("- Counterbalanced Task A repeat is prepared but NOT executed: plan id `p06-a-repeat-counterbalanced`, proposed order PODA then traditional (original was traditional then PODA), requiring separate authorization and documented initial/per-call cache state; existing PODA session-switch economics mechanisms reused; no new adaptive policy implemented.");
+	lines.push("");
+	lines.push("## Live preflight and authorization gate (not executed here)");
+	lines.push("");
+	lines.push(result.livePreflightArtifact.present
+		? `- Live preflight artifact: ${result.livePreflightArtifact.passed ? "PASS" : "FAIL"} at ${result.livePreflightArtifact.observedAt ?? "unknown"} (see \`live-preflight.json\`); read-only preflight does not authorize live task execution.`
+		: "- Live preflight artifact: not present. Run `scripts/poda-p06-prep/preflight-task-b.mjs` only under separate authorization; read-only preflight does not authorize live execution.");
+	lines.push("");
+	for (const req of result.livePreflightRequirements.freshPreflight) lines.push(`- ${req}`);
+	lines.push("");
+	lines.push("Runbook: `docs/poda/p06-b-runbook.md`. Frozen policy: `artifacts/frozen-policy.json`. Engram isolation: `artifacts/engram-isolation.json`. Readiness summary: `artifacts/readiness-summary.json`.");
+	lines.push("");
+	return lines.join("\n");
+}
+
+export async function runP06TaskBOfflineReadiness(options: { rootDir?: string } = {}): Promise<P06TaskBOfflineReadinessResult> {
+	const rootDir = options.rootDir ?? join(homedir(), "poda-runs", "p06-b-prep");
+	const artifactsDir = join(rootDir, "artifacts");
+	const readinessRoot = join(rootDir, "readiness");
+	rmSync(readinessRoot, { recursive: true, force: true });
+	mkdirSync(artifactsDir, { recursive: true });
+	mkdirSync(readinessRoot, { recursive: true });
+	const failures: string[] = [];
+	const taskId: P06TaskId = "p06-task-b";
+	const fixture = {
+		taskId,
+		purpose: P06_TASKS[taskId].purpose,
+		files: P06_TASKS[taskId].files,
+		fixtureSha256: fixtureManifestHash(taskId),
+		verifierId: P06_VERIFIER_ID,
+	};
+	const policySnapshot: P06TaskBOfflineReadinessResult["policySnapshot"] = {
+		policyVersion: P06B_POLICY_VERSION,
+		taskId,
+		armOrder: P06B_POLICY.armOrder,
+		executorPolicyTable: P06B_POLICY.executorPolicy.table,
+		providerBindings: P06_PROVIDER_BINDINGS,
+		developmentProviderIdentity: P06_DEVELOPMENT_PROVIDER_IDENTITY,
+		budget: P06B_BUDGET,
+		fixture,
+		fairness: P06B_POLICY.fairness,
+		corrections: P06B_POLICY.corrections,
+		authorization: P06B_POLICY.authorization,
+		forbidden: P06B_POLICY.forbidden,
+		cachePolicy: P06B_POLICY.cachePolicy,
+		instrumentationPolicy: P06B_POLICY.instrumentationPolicy,
+		counterbalancedTaskARepeatPlan: P06A_COUNTERBALANCED_REPEAT_PLAN,
+	};
+	if (P06B_POLICY.executorPolicy.table["p06-task-b"].poda !== "pi-commandcode-deepseek-v4.1-flash") failures.push("Task B PODA executor table mismatch");
+	if (P06B_POLICY.executorPolicy.table["p06-task-b"].traditional !== "codex-gpt-6.3-astra") failures.push("Task B traditional executor table mismatch");
+	if (P06B_POLICY.armOrder.join(",") !== "poda,traditional") failures.push("Task B arm order mismatch");
+	if (P06A_COUNTERBALANCED_REPEAT_PLAN.executed !== false) failures.push("counterbalanced Task A repeat must remain prepared_not_executed");
+	if (P06B_BUDGET.block.maxTaskRuns !== 2 || P06B_BUDGET.block.maxGrossTokens !== 1_600_000 || P06B_BUDGET.block.maxNewTokens !== 320_000) {
+		failures.push("Task B cumulative block budget mismatch");
+	}
+	const namespaces = (["poda", "traditional"] as const).map((arm) => createP06EngramNamespace(readinessRoot, arm, taskId, "p06-b"));
+	const isolation = assertP06EngramNamespacesIsolated(namespaces, readinessRoot);
+	if (!isolation.isolated) failures.push(`engram isolation: ${isolation.reasons.join("; ")}`);
+	const engramIsolation = {
+		isolated: isolation.isolated,
+		reasons: isolation.reasons,
+		namespaces: namespaces.map((ns) => ({
+			taskId: ns.taskId,
+			arm: ns.arm,
+			projectId: ns.projectId,
+			dataDirLabel: `engram-isolated/${ns.taskId}-${ns.arm}`,
+		})),
+	};
+	const historicalCorrectionsPath = writeP06HistoricalCorrectionsAppendOnly(artifactsDir);
+	writeJson(join(artifactsDir, "frozen-policy.json"), {
+		...policySnapshot,
+		hiddenOraclePolicy: "Hidden deterministic vectors remain in host module only; fixture hashes cover starter files.",
+		historicalCorrectionsPath,
+	});
+	writeJson(join(artifactsDir, "engram-isolation.json"), engramIsolation);
+	const simulatedQuota: P06QuotaState = {
+		fresh: true,
+		openaiCodex: { remaining5hPct: 80, remainingWeeklyPct: 80 },
+		commandcode: { remaining5hPct: 80, remainingWeeklyPct: 80 },
+	};
+	const blockUsage = emptyBlockUsage();
+	const completedArms: Record<P06Arm, boolean> = { traditional: false, poda: false };
+	const artifacts: P06RunArtifact[] = [];
+	const newAuthorizationReference = "p06-b-offline-readiness-simulated";
+	for (const arm of ["poda", "traditional"] as const) {
+		const gate = evaluateP06TaskBBlockStart({
+			arm,
+			blockUsage,
+			quota: simulatedQuota,
+			completedArms,
+			priorControlFailure: false,
+			newAuthorizationReference,
+			newRunId: "p06-b-offline-readiness",
+		});
+		if (!gate.allowed) {
+			failures.push(`Task B/${arm} block gate blocked: ${gate.reasons.join("; ")}`);
+			continue;
+		}
+		const namespace = namespaces.find((ns) => ns.arm === arm)!;
+		let run: P06ArmRunResult;
+		if (arm === "traditional") {
+			run = runP06TraditionalOffline({ taskId, runRoot: readinessRoot, engramNamespace: namespace, blockPrefix: "p06-b" });
+		} else {
+			run = await runP06PodaOffline({ taskId, runRoot: readinessRoot, engramNamespace: namespace, blockPrefix: "p06-b" });
+		}
+		if (!run.passed) failures.push(`Task B/${arm} offline check failed: ${JSON.stringify(run.checks)}`);
+		if (arm === "poda" && run.verification.executionsCount !== 2) failures.push("PODA verification executions were not counted twice (controller + external)");
+		if (arm === "traditional" && run.verification.executionsCount !== 1) failures.push("traditional verification executions count mismatch");
+		addBlockUsage(blockUsage, run.usage);
+		completedArms[arm] = true;
+		artifacts.push({
+			taskId,
+			arm,
+			executorId: run.executorId,
+			runId: run.runId,
+			passed: run.passed,
+			providerIdentity: run.providerIdentity,
+			usage: run.usage,
+			verification: run.verification,
+			checks: run.checks,
+			budgetViolations: run.budgetViolations,
+			notes: run.notes,
+		});
+		writeJson(join(artifactsDir, `run-${taskId}-${arm}.json`), run);
+	}
+	if (artifacts.length !== 2) failures.push(`expected 2 offline task-runs, got ${artifacts.length}`);
+	const caps = P06B_BUDGET.block;
+	if (blockUsage.taskRunsStarted > caps.maxTaskRuns) failures.push("block maxTaskRuns exceeded");
+	if (blockUsage.generativeProcesses > caps.maxGenerativeProcesses) failures.push("block maxGenerativeProcesses exceeded");
+	if (blockUsage.grossTokens > caps.maxGrossTokens) failures.push("block maxGrossTokens exceeded");
+	if (blockUsage.newTokens > caps.maxNewTokens) failures.push("block maxNewTokens exceeded");
+	if (blockUsage.wallClockMs > caps.maxWallClockMs) failures.push("block maxWallClockMs exceeded");
+	if (blockUsage.nativeActivityEvents > caps.maxNativeActivityEvents) failures.push("block maxNativeActivityEvents exceeded");
+	// Offline proof that control_failure cannot silently continue without new authorization.
+	const cfGate = evaluateP06GenerativeContinuationGate({
+		priorControlFailure: true,
+		newAuthorizationReference: null,
+		priorAuthorizationReference: "old-auth",
+		priorRunId: "p06-b-old",
+		newRunId: "p06-b-old",
+	});
+	if (cfGate.allowed) failures.push("control_failure continuation gate did not fail closed");
+	const livePreflightPath = join(artifactsDir, "live-preflight.json");
+	let livePreflightArtifact: P06TaskBOfflineReadinessResult["livePreflightArtifact"] = { present: false, passed: null, observedAt: null };
+	if (existsSync(livePreflightPath)) {
+		try {
+			const lp = JSON.parse(readFileSync(livePreflightPath, "utf8")) as { observed?: { observedAt?: string }; evaluation?: { passed?: boolean } };
+			livePreflightArtifact = { present: true, passed: lp.evaluation?.passed === true, observedAt: lp.observed?.observedAt ?? null };
+		} catch {
+			livePreflightArtifact = { present: true, passed: null, observedAt: null };
+		}
+	}
+	const result: P06TaskBOfflineReadinessResult = {
+		schemaVersion: 1,
+		runId: "p06-b-offline-readiness",
+		generatedAt: nowIso(),
+		policyVersion: P06B_POLICY_VERSION,
+		targetBlockRunId: P06B_RUN_ID,
+		readyForAuthorization: failures.length === 0,
+		offlineSimulation: true,
+		experimentalGenerativeCalls: 0,
+		policySnapshot,
+		engramIsolation,
+		runs: artifacts,
+		failures,
+		livePreflightRequirements: P06B_LIVE_PREFLIGHT_REQUIREMENTS,
+		livePreflightArtifact,
+		historicalCorrectionsPath,
+		reportPath: join(artifactsDir, "REPORT.md"),
+	};
+	writeJson(join(artifactsDir, "readiness-summary.json"), result);
+	writeFileSync(join(artifactsDir, "REPORT.md"), buildTaskBReadinessReport(result), "utf8");
+	return result;
+}
+

@@ -1,7 +1,14 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import type {
+	P06ActivityAccounting,
+	P06CacheSummary,
+	P06VerificationExecution,
+	P06VerificationSummary,
+} from "./p06-instrumentation.js";
 import type { PodaVerifierAdapter, VerificationStageResult } from "./types.js";
 
 export type P06TaskId = "p06-task-a" | "p06-task-b";
@@ -847,12 +854,226 @@ export const P06A_BUDGET = Object.freeze({
 	}),
 });
 
+export const P06_PROVIDER_BINDINGS = Object.freeze({
+	openaiCodex: Object.freeze({
+		harness: "codex",
+		provider: "openai-codex",
+		endpoint: "https://chatgpt.com/backend-api/codex/responses",
+		requestedModel: "gpt-6.3-astra",
+		effort: "medium",
+		serviceTier: "fast",
+		accountLabelPrefix: "cx-",
+		billingKind: "subscription",
+	}),
+	commandcode: Object.freeze({
+		harness: "pi",
+		provider: "commandcode",
+		endpoint: "https://api.commandcode.ai/provider/v1",
+		requestedModel: "deepseek/deepseek-v4.1-flash",
+		effort: null,
+		serviceTier: null,
+		accountLabelPrefix: "cc-",
+		billingKind: "subscription",
+	}),
+});
+
+/**
+ * Development orchestrator identity is intentionally distinct from experimental providers
+ * even though the model family name is shared. Its provider/account/subscription usage is
+ * never charged to experimental blocks.
+ */
+export const P06_DEVELOPMENT_PROVIDER_IDENTITY = Object.freeze({
+	label: "DeepSeek V4.1 Flash 1017 · OpenCode Go · Max",
+	provider: "opencode-go",
+	requestedModel: "deepseek-v4.1-flash",
+	variant: "max",
+	scope: "development_only",
+	subscriptionAccounting: "separate_from_experimental_providers",
+	excludedFromExperimentalAccounting: true,
+	forbiddenCredentialEnvKeyPattern: "OPENCODE credential env vars (API_KEY/AUTH_TOKEN/SECRET)",
+});
+
+export function sanitizeP06AccountLabel(kind: "cc" | "cx", rawIdentity: string): string {
+	return `${kind}-${createHash("sha256").update(rawIdentity).digest("hex").slice(0, 12)}`;
+}
+
+export interface P06ProviderIdentityRecord {
+	harness: string;
+	provider: string;
+	endpoint: string;
+	requestedModel: string;
+	accountLabel: string;
+	subscriptionLabel: string;
+	billingKind: string;
+	credentialEnvIsolation: "isolated_verified" | "unverified";
+}
+
+export function buildP06ProviderIdentityRecord(params: {
+	providerKey: P06ProviderKey;
+	accountLabel: string;
+	subscriptionLabel: string;
+	credentialEnvIsolation?: "isolated_verified" | "unverified";
+}): P06ProviderIdentityRecord {
+	const binding = params.providerKey === "openaiCodex" ? P06_PROVIDER_BINDINGS.openaiCodex : P06_PROVIDER_BINDINGS.commandcode;
+	return {
+		harness: binding.harness,
+		provider: binding.provider,
+		endpoint: binding.endpoint,
+		requestedModel: binding.requestedModel,
+		accountLabel: params.accountLabel,
+		subscriptionLabel: params.subscriptionLabel,
+		billingKind: binding.billingKind,
+		credentialEnvIsolation: params.credentialEnvIsolation ?? "unverified",
+	};
+}
+
+export const P06B_RUN_ID = "p06-b-live-01" as const;
+export const P06B_POLICY_VERSION = "p06b-policy/v1" as const;
+
+export const P06B_BUDGET = Object.freeze({
+	additionalUsd: 0,
+	reserve5hPct: 20,
+	reserveWeeklyPct: 25,
+	providerCapsPerBlock: Object.freeze({
+		"openai-codex": Object.freeze({ max5hPp: 5, maxWeeklyPp: 2 }),
+		commandcode: Object.freeze({ max5hPp: 5, maxWeeklyPp: 2 }),
+	}),
+	// Independent block: two approved task-runs (Task B PODA then Task B traditional).
+	block: Object.freeze({
+		maxTaskRuns: 2,
+		maxGenerativeProcesses: 8,
+		maxGrossTokens: 1_600_000,
+		maxNewTokens: 320_000,
+		maxWallClockMs: 600_000,
+		maxNativeActivityEvents: 120,
+	}),
+	taskRun: Object.freeze({
+		maxGenerativeProcesses: 4,
+		maxGrossTokens: 800_000,
+		maxNewTokens: 160_000,
+		maxWallClockMs: 300_000,
+		maxNativeActivityEvents: 60,
+	}),
+	traditional: Object.freeze({
+		orchestratorMaxProcesses: 1,
+		orchestratorMaxGrossTokens: 400_000,
+		orchestratorMaxNewTokens: 80_000,
+		orchestratorMaxWallClockMs: 180_000,
+		orchestratorMaxNativeActivityEvents: 40,
+		delegatedWorkersMaxProcesses: 3,
+		delegatedWorkersMaxGrossTokens: 400_000,
+		delegatedWorkersMaxNewTokens: 80_000,
+		delegatedWorkersMaxWallClockMs: 120_000,
+		delegatedWorkersMaxNativeActivityEvents: 20,
+	}),
+	poda: Object.freeze({
+		controllerGenerativeProcesses: 0,
+		controllerGrossTokens: 0,
+		controllerNewTokens: 0,
+		executorMaxProcesses: 4,
+		executorMaxGrossTokens: 800_000,
+		executorMaxNewTokens: 160_000,
+		executorMaxWallClockMs: 300_000,
+		executorMaxNativeActivityEvents: 60,
+	}),
+});
+
+export const P06A_COUNTERBALANCED_REPEAT_PLAN = Object.freeze({
+	status: "prepared_not_executed",
+	blockId: "p06-a-repeat-counterbalanced",
+	taskId: "p06-task-a",
+	requiresSeparateAuthorization: true,
+	originalOrder: Object.freeze(["traditional", "poda"]),
+	proposedCounterbalancedOrder: Object.freeze(["poda", "traditional"]),
+	cacheStateRequirements: Object.freeze([
+		"record initial cache state before first model call",
+		"record cached input, new input, output and reasoning for every model call",
+		"separate initialization, execution and continuity cache costs",
+		"do not perform generative warmups without separate authorization",
+	]),
+	reusesExistingSessionSwitchEconomicsMechanisms: true,
+	newAdaptivePolicyImplemented: false,
+	executed: false,
+});
+
+export const P06B_POLICY = Object.freeze({
+	policyVersion: P06B_POLICY_VERSION,
+	block: "P06-B",
+	runId: P06B_RUN_ID,
+	taskId: "p06-task-b",
+	armOrder: Object.freeze(["poda", "traditional"] as const),
+	taskOrder: Object.freeze(["p06-task-b"] as const),
+	executorPolicy: Object.freeze({
+		rule: "Static frozen table for the independent Task B block; no predictor/live-quota re-selection; no provider/model fallback or substitution.",
+		table: Object.freeze({
+			"p06-task-b": Object.freeze({
+				traditional: "codex-gpt-6.3-astra",
+				poda: "pi-commandcode-deepseek-v4.1-flash",
+			}),
+		}),
+		ifAssignedExecutorIneligible: "abstain_unrun_no_substitution",
+	}),
+	fairness: Object.freeze({
+		traditionalDelegationOptional: true,
+		traditionalDelegationFullyAvailable: true,
+		traditionalCapabilities: Object.freeze(["idu_pi_mcp_real_capabilities", "persistent_native_sessions", "coordinated_engram"]),
+		equalPermissionsAndOpportunities: true,
+		podaSelectiveContextAndCapabilityReductionIsTreatment: true,
+		countAllSessionsAndProcessesIncludingOrchestratorAndWorkers: true,
+		taskBPurpose: "full_economic_system_with_second_subscription_executor",
+		resultsSeparatePerBlock: true,
+	}),
+	corrections: P06A_POLICY.corrections,
+	providerBindings: P06_PROVIDER_BINDINGS,
+	developmentProviderIdentity: P06_DEVELOPMENT_PROVIDER_IDENTITY,
+	authorization: Object.freeze({
+		explicitOperatorAuthorizationRequired: true,
+		newAuthorizationSeparateFromPreviousBlock: true,
+		previousBlockAuthorizationNotReusable: "p06a-policy/v1 / P06-A-LIVE",
+		controlFailureRequiresNewAuthorizationBeforeAnyGenerativeRun: true,
+	}),
+	forbidden: Object.freeze({
+		fallbackBetweenProviders: true,
+		silentFallbackBetweenProviders: true,
+		providerOrAccountCrossBinding: true,
+		developmentOpenCodeGoCredentialsInExperimentalWorkers: true,
+		additionalGenerativeWarmupWithoutAuthorization: true,
+		providerCacheEconomicEquivalenceAssumed: true,
+	}),
+	cachePolicy: Object.freeze({
+		recordInitialStateAndPerCallEvolution: true,
+		separateInitializationExecutionContinuity: true,
+		providerCachesAssumedEquivalent: false,
+		noGenerativeWarmupWithoutAuthorization: true,
+		reuseExistingSessionSwitchEconomicsMechanisms: true,
+		newAdaptivePolicyImplemented: false,
+		counterbalancedTaskARepeatPreparedNotExecuted: true,
+	}),
+	instrumentationPolicy: Object.freeze({
+		modelCallsSource: "native evidence (Codex rollout token_usage_record frames; Pi aggregate/turn events marked with certainty)",
+		budgetedNativeEventUnit: "harness-native turn-completion events only (Codex turn.completed / Pi turn_end)",
+		separateCounters: Object.freeze(["cliEvents", "turnCompletedEvents", "turnEndEvents", "modelCallsObserved", "toolCallsObserved"]),
+		doNotMixUnitsInCumulativeBudgets: true,
+		verificationVerdictDomain: Object.freeze(["PASS", "FAIL", "NOT_RUN", "UNKNOWN"]),
+		countEveryVerificationExecution: true,
+		postflightPresentation: "explicitly separate external runner artifacts from repository modifications",
+	}),
+	fixturesAndVerifier: Object.freeze({
+		reuseFixture: P06_TASKS["p06-task-b"],
+		verifierId: P06_VERIFIER_ID,
+		verifierFunction: "verifyP06TaskDetailed",
+	}),
+});
+
 export interface P06RoleUsage {
 	generativeProcesses: number;
 	grossTokens: number;
 	newTokens: number;
 	wallClockMs: number;
+	/** Harness-native turn-completion events only (Codex turn.completed / Pi turn_end). Never CLI lines, model calls or tool calls. */
 	nativeActivityEvents: number;
+	activity?: P06ActivityAccounting;
+	cache?: P06CacheSummary;
 }
 
 export interface P06TaskRunUsage {
@@ -862,17 +1083,24 @@ export interface P06TaskRunUsage {
 	grossTokens: number;
 	newTokens: number;
 	wallClockMs: number;
+	/** Harness-native turn-completion events only (Codex turn.completed / Pi turn_end). Never CLI lines, model calls or tool calls. */
 	nativeActivityEvents: number;
 	additionalUsd: number;
 	orchestrator?: P06RoleUsage;
 	workers?: P06RoleUsage;
 	controller?: P06RoleUsage;
 	executor?: P06RoleUsage;
+	activity?: P06ActivityAccounting;
+	cache?: P06CacheSummary;
+	verification?: P06VerificationSummary;
 }
 
-export function evaluateP06TaskRunUsage(usage: P06TaskRunUsage): string[] {
+export function evaluateP06TaskRunUsage(
+	usage: P06TaskRunUsage,
+	budget: typeof P06A_BUDGET = P06A_BUDGET,
+): string[] {
 	const violations: string[] = [];
-	const t = P06A_BUDGET.taskRun;
+	const t = budget.taskRun;
 	if (usage.generativeProcesses > t.maxGenerativeProcesses) violations.push(`taskRun.generativeProcesses ${usage.generativeProcesses}>${t.maxGenerativeProcesses}`);
 	if (usage.grossTokens > t.maxGrossTokens) violations.push(`taskRun.grossTokens ${usage.grossTokens}>${t.maxGrossTokens}`);
 	if (usage.newTokens > t.maxNewTokens) violations.push(`taskRun.newTokens ${usage.newTokens}>${t.maxNewTokens}`);
@@ -880,11 +1108,11 @@ export function evaluateP06TaskRunUsage(usage: P06TaskRunUsage): string[] {
 	if (usage.nativeActivityEvents > t.maxNativeActivityEvents) {
 		violations.push(`taskRun.nativeActivityEvents ${usage.nativeActivityEvents}>${t.maxNativeActivityEvents}`);
 	}
-	if (usage.additionalUsd !== P06A_BUDGET.additionalUsd) {
-		violations.push(`taskRun.additionalUsd ${usage.additionalUsd} must be ${P06A_BUDGET.additionalUsd}`);
+	if (usage.additionalUsd !== budget.additionalUsd) {
+		violations.push(`taskRun.additionalUsd ${usage.additionalUsd} must be ${budget.additionalUsd}`);
 	}
 	if (usage.arm === "traditional") {
-		const tr = P06A_BUDGET.traditional;
+		const tr = budget.traditional;
 		if (usage.orchestrator) {
 			const o = usage.orchestrator;
 			if (o.generativeProcesses > tr.orchestratorMaxProcesses) violations.push("traditional.orchestrator.processes");
@@ -902,7 +1130,7 @@ export function evaluateP06TaskRunUsage(usage: P06TaskRunUsage): string[] {
 			if (w.nativeActivityEvents > tr.delegatedWorkersMaxNativeActivityEvents) violations.push("traditional.workers.nativeActivityEvents");
 		}
 	} else {
-		const pd = P06A_BUDGET.poda;
+		const pd = budget.poda;
 		if (usage.controller) {
 			const c = usage.controller;
 			if (c.generativeProcesses !== pd.controllerGenerativeProcesses) violations.push("poda.controller.generativeProcesses");
@@ -953,9 +1181,12 @@ const PROVIDERS_BY_TASK: Readonly<Record<P06TaskId, readonly P06ProviderKey[]>> 
 	"p06-task-b": ["openaiCodex", "commandcode"],
 };
 
-export function evaluateP06PairStart(input: P06PairStartInput): { allowed: boolean; reasons: string[] } {
+export function evaluateP06PairStart(
+	input: P06PairStartInput,
+	budget: typeof P06A_BUDGET = P06A_BUDGET,
+): { allowed: boolean; reasons: string[] } {
 	const reasons: string[] = [];
-	const b = P06A_BUDGET.block;
+	const b = budget.block;
 	const u = input.blockUsage;
 	if (input.taskId === "p06-task-b" && !(input.taskACompletedArms.traditional && input.taskACompletedArms.poda)) {
 		reasons.push("Task B blocked until Task A is completed in both arms");
@@ -966,10 +1197,10 @@ export function evaluateP06PairStart(input: P06PairStartInput): { allowed: boole
 	if (u.newTokens >= b.maxNewTokens) reasons.push("block.maxNewTokens reached");
 	if (u.wallClockMs >= b.maxWallClockMs) reasons.push("block.maxWallClockMs reached");
 	if (u.nativeActivityEvents >= b.maxNativeActivityEvents) reasons.push("block.maxNativeActivityEvents reached");
-	if (u.additionalUsd !== P06A_BUDGET.additionalUsd) reasons.push("additional USD outlay must remain 0");
+	if (u.additionalUsd !== budget.additionalUsd) reasons.push("additional USD outlay must remain 0");
 	if (!input.quota.fresh) reasons.push("quota state is not fresh (fail closed)");
 	for (const provider of PROVIDERS_BY_TASK[input.taskId]) {
-		const cap = provider === "openaiCodex" ? P06A_BUDGET.providerCapsPerBlock["openai-codex"] : P06A_BUDGET.providerCapsPerBlock.commandcode;
+		const cap = provider === "openaiCodex" ? budget.providerCapsPerBlock["openai-codex"] : budget.providerCapsPerBlock.commandcode;
 		const q = input.quota[provider];
 		const used = input.blockUsage.providerUsagePp[provider];
 		if (used.shortPp === null || used.weeklyPp === null) {
@@ -987,17 +1218,111 @@ export function evaluateP06PairStart(input: P06PairStartInput): { allowed: boole
 		}
 		const remainingAllowanceShort = Math.max(0, cap.max5hPp - used.shortPp);
 		const remainingAllowanceWeekly = Math.max(0, cap.maxWeeklyPp - used.weeklyPp);
-		if (remainingShort - remainingAllowanceShort < P06A_BUDGET.reserve5hPct) {
+		if (remainingShort - remainingAllowanceShort < budget.reserve5hPct) {
 			reasons.push(`${provider} short-window reserve margin insufficient for remaining block allowance`);
 		}
-		if (remainingWeekly - remainingAllowanceWeekly < P06A_BUDGET.reserveWeeklyPct) {
+		if (remainingWeekly - remainingAllowanceWeekly < budget.reserveWeeklyPct) {
 			reasons.push(`${provider} weekly reserve margin insufficient for remaining block allowance`);
 		}
 	}
 	return { allowed: reasons.length === 0, reasons };
 }
 
-export function createP06EngramNamespace(rootDir: string, arm: P06Arm, taskId: P06TaskId): {
+export function evaluateP06GenerativeContinuationGate(input: {
+	priorControlFailure: boolean;
+	newAuthorizationReference: string | null;
+	priorAuthorizationReference?: string | null;
+	priorRunId?: string | null;
+	newRunId?: string | null;
+}): { allowed: boolean; reasons: string[] } {
+	const reasons: string[] = [];
+	if (!input.priorControlFailure) return { allowed: true, reasons };
+	const nextAuth = (input.newAuthorizationReference ?? "").trim();
+	if (!nextAuth) {
+		reasons.push("control_failure requires a new explicit operator authorization before any subsequent generative execution");
+	}
+	if (input.priorAuthorizationReference && nextAuth && nextAuth === input.priorAuthorizationReference.trim()) {
+		reasons.push("authorization after control_failure must be new and must not reuse the prior authorization reference");
+	}
+	if (input.priorRunId && input.newRunId && input.priorRunId.trim() === input.newRunId.trim()) {
+		reasons.push("run after control_failure must use a new RunId");
+	}
+	return { allowed: reasons.length === 0, reasons };
+}
+
+export interface P06TaskBBlockStartInput {
+	arm: P06Arm;
+	blockUsage: P06BlockUsageState;
+	quota: P06QuotaState;
+	completedArms: Record<P06Arm, boolean>;
+	priorControlFailure: boolean;
+	newAuthorizationReference: string | null;
+	priorAuthorizationReference?: string | null;
+	priorRunId?: string | null;
+	newRunId?: string | null;
+}
+
+export function evaluateP06TaskBBlockStart(input: P06TaskBBlockStartInput): { allowed: boolean; reasons: string[] } {
+	const reasons: string[] = [];
+	const b = P06B_BUDGET.block;
+	const u = input.blockUsage;
+	if (input.arm === "traditional" && input.completedArms.poda !== true) {
+		reasons.push("Task B frozen arm order requires Task B PODA (Pi/CommandCode DeepSeek V4.1 Flash) before Task B traditional (Codex GPT-6.3-Astra)");
+	}
+	if (input.completedArms[input.arm] === true) {
+		reasons.push(`Task B ${input.arm} arm already completed in this block; no automatic/duplicate retry`);
+	}
+	if (u.taskRunsStarted >= b.maxTaskRuns) reasons.push(`block.maxTaskRuns reached (${u.taskRunsStarted}/${b.maxTaskRuns})`);
+	if (u.generativeProcesses >= b.maxGenerativeProcesses) reasons.push("block.maxGenerativeProcesses reached");
+	if (u.grossTokens >= b.maxGrossTokens) reasons.push("block.maxGrossTokens reached");
+	if (u.newTokens >= b.maxNewTokens) reasons.push("block.maxNewTokens reached");
+	if (u.wallClockMs >= b.maxWallClockMs) reasons.push("block.maxWallClockMs reached");
+	if (u.nativeActivityEvents >= b.maxNativeActivityEvents) reasons.push("block.maxNativeActivityEvents reached");
+	if (u.additionalUsd !== P06B_BUDGET.additionalUsd) reasons.push("additional USD outlay must remain 0");
+	if (!input.quota.fresh) reasons.push("quota state is not fresh (fail closed)");
+	for (const provider of ["openaiCodex", "commandcode"] as const) {
+		const cap = provider === "openaiCodex" ? P06B_BUDGET.providerCapsPerBlock["openai-codex"] : P06B_BUDGET.providerCapsPerBlock.commandcode;
+		const q = input.quota[provider];
+		const used = u.providerUsagePp[provider];
+		if (used.shortPp === null || used.weeklyPp === null) {
+			reasons.push(`${provider} quota usage unknown (fail closed)`);
+			continue;
+		}
+		if (used.shortPp < 0 || used.weeklyPp < 0) reasons.push(`${provider} quota usage negative/ambiguous`);
+		if (used.shortPp >= cap.max5hPp) reasons.push(`${provider} block short-window cap already reached`);
+		if (used.weeklyPp >= cap.maxWeeklyPp) reasons.push(`${provider} block weekly cap already reached`);
+		const remainingShort = q.remaining5hPct;
+		const remainingWeekly = q.remainingWeeklyPct;
+		if (typeof remainingShort !== "number" || typeof remainingWeekly !== "number") {
+			reasons.push(`${provider} quota window unknown (fail closed)`);
+			continue;
+		}
+		const remainingAllowanceShort = Math.max(0, cap.max5hPp - used.shortPp);
+		const remainingAllowanceWeekly = Math.max(0, cap.maxWeeklyPp - used.weeklyPp);
+		if (remainingShort - remainingAllowanceShort < P06B_BUDGET.reserve5hPct) {
+			reasons.push(`${provider} short-window reserve margin insufficient for remaining block allowance`);
+		}
+		if (remainingWeekly - remainingAllowanceWeekly < P06B_BUDGET.reserveWeeklyPct) {
+			reasons.push(`${provider} weekly reserve margin insufficient for remaining block allowance`);
+		}
+	}
+	const continuation = evaluateP06GenerativeContinuationGate({
+		priorControlFailure: input.priorControlFailure,
+		newAuthorizationReference: input.newAuthorizationReference,
+		priorAuthorizationReference: input.priorAuthorizationReference,
+		priorRunId: input.priorRunId,
+		newRunId: input.newRunId,
+	});
+	reasons.push(...continuation.reasons);
+	return { allowed: reasons.length === 0, reasons };
+}
+
+export function createP06EngramNamespace(
+	rootDir: string,
+	arm: P06Arm,
+	taskId: P06TaskId,
+	projectPrefix = "p06-a",
+): {
 	arm: P06Arm;
 	taskId: P06TaskId;
 	projectId: string;
@@ -1006,20 +1331,21 @@ export function createP06EngramNamespace(rootDir: string, arm: P06Arm, taskId: P
 } {
 	const safeTask = taskId.replace(/[^a-zA-Z0-9._-]/g, "_");
 	const dataDir = resolve(rootDir, "engram-isolated", `${safeTask}-${arm}`);
+	const projectId = `${projectPrefix}-${safeTask}-${arm}`;
 	mkdirSync(dataDir, { recursive: true });
 	writeFileSync(
 		join(dataDir, ".p06-engram-namespace.json"),
-		`${JSON.stringify({ arm, taskId, projectId: `p06-a-${safeTask}-${arm}` }, null, 2)}\n`,
+		`${JSON.stringify({ arm, taskId, projectId }, null, 2)}\n`,
 		"utf8",
 	);
 	return {
 		arm,
 		taskId,
-		projectId: `p06-a-${safeTask}-${arm}`,
+		projectId,
 		dataDir,
 		env: {
 			ENGRAM_DATA_DIR: dataDir,
-			ENGRAM_PROJECT: `p06-a-${safeTask}-${arm}`,
+			ENGRAM_PROJECT: projectId,
 		},
 	};
 }
