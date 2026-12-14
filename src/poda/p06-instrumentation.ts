@@ -481,6 +481,19 @@ export interface P06ClaudeAssistantMessageSample {
 	toolUses: number;
 }
 
+export interface P06ClaudeModelUsageEntry {
+	modelKey: string;
+	canonicalModel: string | null;
+	provider: string | null;
+	inputTokens: number;
+	outputTokens: number;
+	thinkingTokens: number | null;
+	cacheReadInputTokens: number;
+	cacheCreationInputTokens: number;
+	costUSD: number | null;
+	costBasis: string | null;
+}
+
 export interface P06ClaudeCliStreamSummary {
 	cliEvents: number;
 	systemInitEvents: number;
@@ -496,6 +509,12 @@ export interface P06ClaudeCliStreamSummary {
 		cacheWriteInputTokens: number;
 		outputTokens: number;
 	} | null;
+	resultSubtype: string | null;
+	resultIsError: boolean | null;
+	resultStopReason: string | null;
+	resultModelUsage: P06ClaudeModelUsageEntry[];
+	servedModelIds: string[];
+	servedProviders: string[];
 }
 
 /**
@@ -513,6 +532,12 @@ export function parseP06ClaudeCliStream(stdout: string): P06ClaudeCliStreamSumma
 	let sessionId: string | null = null;
 	let toolUseBlocks = 0;
 	let resultUsage: P06ClaudeCliStreamSummary["resultUsage"] = null;
+	let resultSubtype: string | null = null;
+	let resultIsError: boolean | null = null;
+	let resultStopReason: string | null = null;
+	const resultModelUsage: P06ClaudeModelUsageEntry[] = [];
+	const servedModelIds = new Set<string>();
+	const servedProviders = new Set<string>();
 	const byId = new Map<string, { order: number; sample: P06ClaudeAssistantMessageSample }>();
 	const anon: P06ClaudeAssistantMessageSample[] = [];
 	let order = 0;
@@ -568,6 +593,9 @@ export function parseP06ClaudeCliStream(stdout: string): P06ClaudeCliStreamSumma
 		if (type === "result") {
 			resultEvents += 1;
 			if (typeof ev.session_id === "string" && ev.session_id.trim() && !sessionId) sessionId = ev.session_id.trim();
+			resultSubtype = typeof ev.subtype === "string" ? ev.subtype : resultSubtype;
+			resultIsError = typeof ev.is_error === "boolean" ? ev.is_error : resultIsError;
+			resultStopReason = typeof ev.stop_reason === "string" ? ev.stop_reason : resultStopReason;
 			const usage = ev.usage && typeof ev.usage === "object" ? (ev.usage as Record<string, any>) : null;
 			if (usage) {
 				resultUsage = {
@@ -576,6 +604,35 @@ export function parseP06ClaudeCliStream(stdout: string): P06ClaudeCliStreamSumma
 					cacheWriteInputTokens: Number(usage.cache_creation_input_tokens ?? 0),
 					outputTokens: Number(usage.output_tokens ?? 0),
 				};
+			}
+			const modelUsage = ev.modelUsage && typeof ev.modelUsage === "object" ? (ev.modelUsage as Record<string, any>) : null;
+			if (modelUsage) {
+				for (const [modelKey, rawEntry] of Object.entries(modelUsage)) {
+					const entry = rawEntry && typeof rawEntry === "object" ? (rawEntry as Record<string, any>) : null;
+					if (!entry) continue;
+					const canonicalModel =
+						typeof entry.canonicalModel === "string" && entry.canonicalModel.trim() ? entry.canonicalModel.trim() : null;
+					const provider = typeof entry.provider === "string" && entry.provider.trim() ? entry.provider.trim() : null;
+					const thinkingRaw = entry.thinkingTokens;
+					const costRaw = entry.costUSD;
+					const costBasisRaw = entry.costBasis;
+					resultModelUsage.push({
+						modelKey,
+						canonicalModel,
+						provider,
+						inputTokens: Number(entry.inputTokens ?? 0),
+						outputTokens: Number(entry.outputTokens ?? 0),
+						thinkingTokens:
+							typeof thinkingRaw === "number" && Number.isFinite(thinkingRaw) ? thinkingRaw : null,
+						cacheReadInputTokens: Number(entry.cacheReadInputTokens ?? 0),
+						cacheCreationInputTokens: Number(entry.cacheCreationInputTokens ?? 0),
+						costUSD: typeof costRaw === "number" && Number.isFinite(costRaw) ? costRaw : null,
+						costBasis: typeof costBasisRaw === "string" ? costBasisRaw : null,
+					});
+					if (modelKey.trim()) servedModelIds.add(modelKey.trim());
+					if (canonicalModel) servedModelIds.add(canonicalModel);
+					if (provider) servedProviders.add(provider);
+				}
 			}
 		}
 	}
@@ -590,6 +647,12 @@ export function parseP06ClaudeCliStream(stdout: string): P06ClaudeCliStreamSumma
 		duplicateAssistantMessageEvents,
 		toolUseBlocks,
 		resultUsage,
+		resultSubtype,
+		resultIsError,
+		resultStopReason,
+		resultModelUsage,
+		servedModelIds: [...servedModelIds],
+		servedProviders: [...servedProviders],
 	};
 }
 
@@ -649,7 +712,7 @@ export function buildP06ClaudeInstrumentationFromTurns(
 	}
 	const notes = [
 		"Claude Code stream-json assistant messages use additive cache semantics: input_tokens excludes cache_read_input_tokens and cache_creation_input_tokens.",
-		"Reasoning tokens are not separately reported by Claude stream-json; zero here means not observed, not proof of no reasoning (output_tokens may include thinking per provider semantics).",
+		"Reasoning tokens are not separately reported by assistant stream-json usage; when result.modelUsage.thinkingTokens is present Claude docs state it is already counted in outputTokens, so it is never added again.",
 		...(fallbackAggregateTurns > 0
 			? [`${fallbackAggregateTurns} turn(s) had no per-assistant usage events; used result event usage as aggregate_only sample(s).`]
 			: []),
