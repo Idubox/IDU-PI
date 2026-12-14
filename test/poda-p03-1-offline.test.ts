@@ -1345,13 +1345,13 @@ test("P03.1 Dynamic Backpack Compilation materializes minimal OpenCode & Codex c
 		);
 		assert.equal(byHarness.get("opencode"), true);
 		assert.equal(byHarness.get("codex"), true);
-		assert.equal(byHarness.get("pi"), false);
+		assert.equal(byHarness.get("pi"), true);
 		assert.equal(byHarness.get("claude"), false);
 		assert.equal(byHarness.get("gentle-shell"), false);
 		assert.equal(byHarness.get("antigravity"), false);
 
 		const customRegistry = new BackpackCompilerRegistry();
-		assert.equal(customRegistry.get("pi")?.implemented, false);
+		assert.equal(customRegistry.get("pi")?.implemented, true);
 
 		// Atomic mandatory-restrictive.rules refresh across resumed Codex session:
 		// idempotent when unchanged, atomic rename when updated, read-only restored, zero leftover .tmp files.

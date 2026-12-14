@@ -53,6 +53,10 @@ export interface PrepareWorkerCapsuleOptions {
 	isolateOpenCodeDataHome?: boolean;
 	/** Isolate Pi `PI_CODING_AGENT_DIR` inside capsule dir (minimal `settings.json` + sanitized `models.json`, zero `auth.json`/`mcp.json`/`AGENTS.md`). */
 	isolatePiAgentDir?: boolean;
+	/** Dedicated authorized Pi `--session-dir` / `PI_CODING_AGENT_SESSION_DIR` kept separate from temporary `PI_CODING_AGENT_DIR` capsule. */
+	piSessionDir?: string;
+	/** Optional active Pi cockpit agent dir that MUST NEVER be reused as a worker capsule dir (fail-closed). */
+	cockpitPiAgentDir?: string;
 	/** Optional sanitized provider definition written into isolated `PI_CODING_AGENT_DIR/models.json` referencing an env var name (NEVER raw secrets). */
 	piAgentProviderConfig?: {
 		providerId: string;
@@ -83,6 +87,8 @@ export interface PreparedWorkerCapsule {
 	preserveCapsuleForResume?: boolean;
 	/** How auth was wired into `isolated_codex_home` (`"scoped_readonly_no_refresh_token"` | `"absent"` | `"not_applicable"`). */
 	codexAuthLinkMode?: "scoped_readonly_no_refresh_token" | "absent" | "not_applicable";
+	/** Dedicated persisted session store dir separated from temporary credentials/configs (P05.0). */
+	authorizedSessionDir?: string;
 	/** Harness environment overrides required to enforce the capsule. */
 	envOverrides: Record<string, string>;
 	/** Verifiable capsule metadata persisted on the run record. */
@@ -998,13 +1004,40 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 					JSON.stringify({ providers: providersObj }, null, 2),
 					"utf8",
 				);
+				if (options.cockpitPiAgentDir) {
+					const cockpitNorm = resolve(options.cockpitPiAgentDir).toLowerCase();
+					const workerNorm = resolve(isolatedPiAgentDir).toLowerCase();
+					const homePiNorm = resolve(homeDir, ".pi", "agent").toLowerCase();
+					if (workerNorm === cockpitNorm || workerNorm === homePiNorm) {
+						throw new Error(
+							`Pi capsule isolation violation: worker PI_CODING_AGENT_DIR ("${isolatedPiAgentDir}") MUST stay strictly separate from cockpit/global agent dir.`,
+						);
+					}
+				}
 				envOverrides.PI_CODING_AGENT_DIR = isolatedPiAgentDir;
+				if (options.piSessionDir) {
+					const resolvedSessionDir = resolve(options.piSessionDir);
+					if (
+						isolatedPiAgentDir &&
+						resolvedSessionDir.toLowerCase() === resolve(isolatedPiAgentDir).toLowerCase()
+					) {
+						throw new Error(
+							`Pi session storage violation: PI_CODING_AGENT_SESSION_DIR ("${resolvedSessionDir}") must stay separated from disposable PI_CODING_AGENT_DIR ("${isolatedPiAgentDir}").`,
+						);
+					}
+					mkdirSync(resolvedSessionDir, { recursive: true });
+					envOverrides.PI_CODING_AGENT_SESSION_DIR = resolvedSessionDir;
+				}
 				piResiduals.push(
 					"Pi built-in coding tools (read, bash, edit, write) remain active for workspace permissions; future PODA Pi cockpit stays strictly decoupled via isolated PI_CODING_AGENT_DIR.",
 				);
 				piResiduals.push(
 					"Pi binary retains compiled built-in provider names internally; enforced via explicit --provider/--model, stripped foreign API keys, and stream provider assertion.",
 				);
+			} else if (options.piSessionDir) {
+				const resolvedSessionDir = resolve(options.piSessionDir);
+				mkdirSync(resolvedSessionDir, { recursive: true });
+				envOverrides.PI_CODING_AGENT_SESSION_DIR = resolvedSessionDir;
 			}
 
 			const configHash = computeConfigHash({
@@ -1014,16 +1047,19 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 					"--no-extensions",
 					"--no-skills",
 					...(options.isolatePiAgentDir ? ["--no-prompt-templates", "--no-themes", "--no-approve", "--agent-dir"] : []),
+					...(options.piSessionDir ? ["--session-dir"] : []),
 					"--no-context-files",
 					resolvedMcps.length > 0 ? "--mcp-config" : "--no-mcp",
 				],
 				mcpServers: selectedServers,
 				...(options.isolatePiAgentDir ? { isolatedPiAgentDir: Boolean(isolatedPiAgentDir) } : {}),
+				...(options.piSessionDir ? { piSessionDirConfigured: true } : {}),
 			});
 
 			return {
 				capsuleDir,
 				mcpConfigPath,
+				...(options.piSessionDir ? { authorizedSessionDir: resolve(options.piSessionDir) } : {}),
 				envOverrides,
 				manifest: {
 					mode,

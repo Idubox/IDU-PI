@@ -9,15 +9,17 @@
  * Concrete compilers implemented for:
  *  - `opencode` (certified isolated `OPENCODE_CONFIG_DIR`)
  *  - `codex` (`isolated_codex_home` & `stock_with_residuals` reference)
+ *  - `pi` (isolated `PI_CODING_AGENT_DIR` + separated `PI_CODING_AGENT_SESSION_DIR`)
  *
  * Extensible contract registry reserved for:
- *  - `pi`, `claude`, `gentle-shell`, `antigravity`, and future CLIs.
+ *  - `claude`, `gentle-shell`, `antigravity`, and future CLIs.
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import {
 	prepareWorkerCapsule,
 	type CodexCapsuleProfile,
+	type PrepareWorkerCapsuleOptions,
 	type PreparedWorkerCapsule,
 } from "../worker-capsule.js";
 import {
@@ -48,6 +50,11 @@ export interface CompileBackpackOptions {
 	requireCodexHomeOutsideTemp?: boolean;
 	requireCodexAuthLink?: boolean;
 	preserveForResume?: boolean;
+	/** Pi isolation options (P05.0). */
+	isolatePiAgentDir?: boolean;
+	piSessionDir?: string;
+	cockpitPiAgentDir?: string;
+	piAgentProviderConfig?: PrepareWorkerCapsuleOptions["piAgentProviderConfig"];
 }
 
 export interface CompiledBackpackCapsule {
@@ -408,6 +415,90 @@ const OPENCODE_BACKPACK_COMPILER: BackpackHarnessCompiler = {
 	},
 };
 
+export const PI_BACKPACK_COMPILER: BackpackHarnessCompiler = {
+	harness: "pi",
+	compilerId: "poda-backpack-compiler:pi:v1",
+	implemented: true,
+	compile(options: CompileBackpackOptions): CompiledBackpackCapsule {
+		const items = extractPlannedItemsByDomain(options.plan, options.catalog);
+		const allowedMcps = resolveAllowedMcpNames(items.mcps, items.memory);
+		const isolateAgentDir = options.isolatePiAgentDir ?? true;
+		const capsule = prepareWorkerCapsule({
+			harness: "pi",
+			runId: options.runId,
+			allowedMcps,
+			allowEngramWrite: false,
+			homeDir: options.homeDir,
+			iduHome: options.iduHome,
+			isolatePiAgentDir: isolateAgentDir,
+			piSessionDir: options.piSessionDir,
+			cockpitPiAgentDir: options.cockpitPiAgentDir,
+			piAgentProviderConfig: options.piAgentProviderConfig,
+		});
+
+		const verifiedDeliveredIds: string[] = [...items.nonMaterializedControlIds];
+		const resolvedLower = new Set(capsule.manifest.resolvedMcps.map((m) => m.toLowerCase()));
+		for (const m of items.mcps) {
+			if (resolvedLower.has(m.name.toLowerCase())) {
+				verifiedDeliveredIds.push(m.id);
+			}
+		}
+		if (
+			items.memory.some((m) => m.id === "memory:engram-readonly") &&
+			resolvedLower.has("engram")
+		) {
+			verifiedDeliveredIds.push("memory:engram-readonly");
+		}
+
+		let instructionsFile: string | null = null;
+		let skillFiles: string[] = [];
+		const piAgentDir = capsule.envOverrides.PI_CODING_AGENT_DIR;
+		if (piAgentDir && existsSync(piAgentDir)) {
+			const matSkills = materializeSkillsInsideDir(join(piAgentDir, "skills"), items.skills);
+			skillFiles = matSkills.skillFiles;
+			verifiedDeliveredIds.push(...matSkills.deliveredSkillIds);
+
+			const synth = synthesizeInstructionsContent(items.instructions);
+			if (synth.text) {
+				instructionsFile = join(piAgentDir, "INSTRUCTIONS.md");
+				writeFileSync(instructionsFile, synth.text, "utf8");
+				const written = readFileSync(instructionsFile, "utf8");
+				for (const iid of synth.includedIds) {
+					if (written.includes(`poda-backpack-item: ${iid}`)) {
+						verifiedDeliveredIds.push(iid);
+					}
+				}
+			}
+
+			// Update isolated Pi settings.json to expose strictly materialized skills (never global skills).
+			const settingsPath = join(piAgentDir, "settings.json");
+			if (existsSync(settingsPath)) {
+				const parsed = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+				parsed.skills = skillFiles;
+				if (instructionsFile) {
+					parsed.podaInstructionsFile = instructionsFile;
+				}
+				writeFileSync(settingsPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
+			}
+		}
+
+		const deliveredReport = buildDeliveredBackpackReport({
+			plan: options.plan,
+			capsuleIsolation: capsule.manifest.isolation,
+			effectivelyDeliveredIds: verifiedDeliveredIds,
+		});
+
+		return {
+			harness: "pi",
+			compilerId: PI_BACKPACK_COMPILER.compilerId,
+			capsule,
+			materializedFiles: { instructionsFile, skillFiles },
+			deliveredReport,
+			globalConfigUntouched: true,
+		};
+	},
+};
+
 function createExtensibleStubCompiler(harness: string): BackpackHarnessCompiler {
 	return {
 		harness,
@@ -458,7 +549,8 @@ export class BackpackCompilerRegistry {
 	constructor() {
 		this.register(OPENCODE_BACKPACK_COMPILER);
 		this.register(CODEX_BACKPACK_COMPILER);
-		for (const ext of ["pi", "claude", "gentle-shell", "antigravity"]) {
+		this.register(PI_BACKPACK_COMPILER);
+		for (const ext of ["claude", "gentle-shell", "antigravity"]) {
 			this.register(createExtensibleStubCompiler(ext));
 		}
 	}

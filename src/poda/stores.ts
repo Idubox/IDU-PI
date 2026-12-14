@@ -28,13 +28,16 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../capability-catalog.js";
 import type { DataClass } from "../routing-advisor.js";
 import type {
 	PodaConversationTurn,
 	PodaOperationalState,
 	PodaSessionIdentity,
+	SessionLockStatus,
+	SessionRetentionPolicy,
+	SessionRetentionReport,
 } from "./types.js";
 import type {
 	ShadowDeviationRecord,
@@ -458,4 +461,226 @@ export function loadOperationalState(
 		getOperationalStatePath(stateRootDir, conversationId),
 	);
 	return { state: res.data, corrupted: res.corrupted, error: res.error };
+}
+
+// ---------------------------------------------------------------------------
+// P05.0: Per-session execution locks, separated session storage & retention
+// ---------------------------------------------------------------------------
+
+export function getAuthorizedSessionStoreDir(
+	stateRootDir: string,
+	harness: string,
+	sessionId: string,
+): string {
+	const safeHarness = harness.replace(/[^A-Za-z0-9._-]/g, "_") || "unknown";
+	const safeSid = sessionId.replace(/[^A-Za-z0-9._-]/g, "_") || "default";
+	return join(stateRootDir, "sessions", safeHarness, safeSid);
+}
+
+export function getSessionExecutionLockPath(stateRootDir: string, sessionId: string): string {
+	const safeSid = sessionId.replace(/[^A-Za-z0-9._-]/g, "_") || "default";
+	return join(stateRootDir, "operational", "locks", `${safeSid}.session.lock`);
+}
+
+export class SessionExecutionLockError extends Error {
+	public readonly status: SessionLockStatus;
+	constructor(message: string, status: SessionLockStatus) {
+		super(message);
+		this.name = "SessionExecutionLockError";
+		this.status = status;
+	}
+}
+
+/**
+ * Acquires an exclusive advisory lock for executing/resuming a single `sessionId`.
+ * Reuses the PID-liveness check and atomic reclaim pattern from `withFileLock`
+ * so concurrent active executions on the same session fail closed cleanly, while
+ * locks left by crashed processes are safely reclaimed.
+ */
+export function acquireSessionExecutionLock(
+	stateRootDir: string,
+	sessionId: string,
+	options?: {
+		staleMs?: number;
+		maxWaitAttempts?: number;
+		waitIntervalMs?: number;
+		ownerPid?: number;
+		isPidAliveFn?: (pid: number) => boolean;
+	},
+): { status: SessionLockStatus; release: () => void } {
+	const lockPath = getSessionExecutionLockPath(stateRootDir, sessionId);
+	mkdirSync(dirname(lockPath), { recursive: true });
+	const staleMs = options?.staleMs ?? 30_000;
+	const maxAttempts = options?.maxWaitAttempts ?? 1;
+	const waitIntervalMs = options?.waitIntervalMs ?? 2;
+	const checkAlive = options?.isPidAliveFn ?? isProcessAlive;
+	const ownerPid = options?.ownerPid ?? process.pid;
+	const ownerToken = randomUUID();
+
+	let lastBlockedByPid: number | null = null;
+	let reclaimRetries = 0;
+	for (let attempt = 0; attempt < maxAttempts + reclaimRetries; attempt++) {
+		try {
+			const fd = openSync(lockPath, "wx");
+			try {
+				writeFileSync(
+					fd,
+					JSON.stringify({ pid: ownerPid, ownerToken, sessionId, acquiredAt: Date.now() }),
+					"utf8",
+				);
+			} finally {
+				closeSync(fd);
+			}
+			const status: SessionLockStatus = {
+				sessionId,
+				lockPath,
+				acquired: true,
+				ownerPid,
+				blockedByActivePid: null,
+			};
+			return {
+				status,
+				release: () => {
+					try {
+						const current = JSON.parse(readFileSync(lockPath, "utf8")) as { ownerToken?: string };
+						if (current?.ownerToken === ownerToken) {
+							rmSync(lockPath, { force: true });
+						}
+					} catch {
+						// Best-effort release
+					}
+				},
+			};
+		} catch (err: unknown) {
+			const code = (err as NodeJS.ErrnoException)?.code;
+			if (code !== "EEXIST") throw err;
+
+			let lockOwnerPid: number | null = null;
+			let mtimeMs = Date.now();
+			try {
+				const st = statSync(lockPath);
+				mtimeMs = st.mtimeMs;
+				const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown };
+				if (typeof parsed?.pid === "number") lockOwnerPid = parsed.pid;
+			} catch {
+				// Partial/corrupt lock: check staleness only.
+			}
+			const ownerDead = lockOwnerPid !== null && !checkAlive(lockOwnerPid);
+			const corruptAndStale = lockOwnerPid === null && Date.now() - mtimeMs > staleMs;
+			if (ownerDead || corruptAndStale) {
+				const tombPath = `${lockPath}.reclaim.${process.pid}.${randomUUID().slice(0, 8)}`;
+				try {
+					renameSync(lockPath, tombPath);
+					rmSync(tombPath, { force: true });
+					if (reclaimRetries < 3) {
+						reclaimRetries += 1;
+					}
+				} catch {
+					// Another process reclaimed concurrently.
+				}
+				continue;
+			}
+			lastBlockedByPid = lockOwnerPid;
+			if (attempt + 1 < maxAttempts && waitIntervalMs > 0) {
+				Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitIntervalMs);
+			}
+		}
+	}
+
+	const blockedStatus: SessionLockStatus = {
+		sessionId,
+		lockPath,
+		acquired: false,
+		ownerPid,
+		blockedByActivePid: lastBlockedByPid,
+	};
+	throw new SessionExecutionLockError(
+		`Concurrent execution blocked for session "${sessionId}" (active lock held by PID ${lastBlockedByPid ?? "unknown"}).`,
+		blockedStatus,
+	);
+}
+
+export async function withSessionExecutionLock<T>(
+	stateRootDir: string,
+	sessionId: string,
+	fn: () => Promise<T> | T,
+	options?: Parameters<typeof acquireSessionExecutionLock>[2],
+): Promise<T> {
+	const handle = acquireSessionExecutionLock(stateRootDir, sessionId, options);
+	try {
+		return await fn();
+	} finally {
+		handle.release();
+	}
+}
+
+/**
+ * Controlled retention/cleanup for operational sessions.
+ * Removes ONLY authorized session directories residing strictly under
+ * `<stateRootDir>/sessions/` when explicitly requested, never touching user
+ * home configs or temporary auth artifacts (those belong to capsule cleanup).
+ */
+export function pruneOperationalSessions(
+	stateRootDir: string,
+	state: PodaOperationalState,
+	policy: SessionRetentionPolicy,
+	nowMs = Date.now(),
+): SessionRetentionReport {
+	const entries = Object.values(state.sessions);
+	const sortedDesc = [...entries].sort((a, b) => {
+		const ta = Date.parse(a.lastActiveAt || a.createdAt || "") || 0;
+		const tb = Date.parse(b.lastActiveAt || b.createdAt || "") || 0;
+		return tb - ta;
+	});
+	const keptSessionIds: string[] = [];
+	const prunedSessionIds: string[] = [];
+	const removedSessionDirs: string[] = [];
+	const keptReasonBySessionId: Record<string, string> = {};
+	const sessionsRoot = resolve(stateRootDir, "sessions");
+	const sessionsRootNorm = process.platform === "win32" ? sessionsRoot.toLowerCase() : sessionsRoot;
+
+	let retainedCount = 0;
+	for (const rec of sortedDesc) {
+		const isActive = Boolean(policy.preserveActiveSession && state.activeSessionId === rec.sessionId);
+		const lastActiveMs = Date.parse(rec.lastActiveAt || rec.createdAt || "");
+		const ageMs = Number.isFinite(lastActiveMs) ? Math.max(0, nowMs - lastActiveMs) : 0;
+		const expiredByAge = policy.maxIdleAgeMs > 0 && ageMs > policy.maxIdleAgeMs;
+		const overMaxCount =
+			policy.maxSessionsPerConversation >= 0 && retainedCount >= policy.maxSessionsPerConversation;
+
+		if (isActive) {
+			keptSessionIds.push(rec.sessionId);
+			keptReasonBySessionId[rec.sessionId] = "active_session_preserved";
+			retainedCount += 1;
+			continue;
+		}
+		if (rec.retentionState === "revoked" || expiredByAge || overMaxCount) {
+			prunedSessionIds.push(rec.sessionId);
+			delete state.sessions[rec.sessionId];
+			if (policy.deleteAuthorizedSessionDirsOnPrune && rec.authorizedSessionDir) {
+				const resolvedDir = resolve(rec.authorizedSessionDir);
+				const resolvedNorm = process.platform === "win32" ? resolvedDir.toLowerCase() : resolvedDir;
+				if (resolvedNorm.startsWith(`${sessionsRootNorm}${sep}`) && existsSync(resolvedDir)) {
+					try {
+						rmSync(resolvedDir, { recursive: true, force: true });
+						removedSessionDirs.push(resolvedDir);
+					} catch {
+						// Best-effort bounded cleanup
+					}
+				}
+			}
+			continue;
+		}
+		keptSessionIds.push(rec.sessionId);
+		keptReasonBySessionId[rec.sessionId] = "within_retention_window";
+		retainedCount += 1;
+	}
+
+	return {
+		evaluatedAt: new Date(nowMs).toISOString(),
+		keptSessionIds,
+		prunedSessionIds,
+		removedSessionDirs,
+		keptReasonBySessionId,
+	};
 }

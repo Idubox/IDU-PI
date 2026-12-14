@@ -50,19 +50,23 @@ import {
 	type TokenTelemetryBreakdown,
 } from "../routing-advisor.js";
 import {
+	acquireSessionExecutionLock,
 	appendConversationTurn,
 	appendShadowDeviationRecord,
 	appendShadowRecommendationRecord,
 	buildSessionIdentity,
+	getAuthorizedSessionStoreDir,
 	getExperimentalStorePath,
 	getShadowDeviationStorePath,
 	getShadowRecommendationStorePath,
 	loadConversationHistory,
 	loadOperationalState,
+	pruneOperationalSessions,
 	readShadowDeviationRecords,
 	readShadowRecommendationRecords,
 	saveOperationalState,
 	scrubTextForPersistence,
+	SessionExecutionLockError,
 } from "./stores.js";
 import {
 	assertShadowPredictionFrozenAndValid,
@@ -74,7 +78,9 @@ import {
 } from "./supervised-learning.js";
 import {
 	buildVerifiedBackpackUsageReport,
+	evaluateBackpackSwitchDecision,
 	evaluateSessionContinuity,
+	HARNESS_RESUME_CAPABILITIES,
 	planTaskBackpack,
 	type DeliveredBackpackReport,
 	type ExistingSessionSnapshot,
@@ -105,7 +111,11 @@ import {
 import type { ReasoningEffort } from "../types.js";
 import type {
 	AbsenceCatchupBrief,
+	BackpackSwitchEvaluation,
 	ClassificationStageResult,
+	CrossExecutorHandoffArtifact,
+	CrossExecutorHandoffCategory,
+	CrossExecutorHandoffCoverageReport,
 	InferenceTelemetry,
 	MediationStageResult,
 	PodaControllerConfig,
@@ -116,6 +126,8 @@ import type {
 	PodaTurnInput,
 	RouteStageResult,
 	SessionContinuityOutcome,
+	SessionRetentionPolicy,
+	SessionRetentionReport,
 	SubtractiveAnalysisReport,
 	VerificationStageResult,
 	WorkspaceDeltaEvent,
@@ -154,6 +166,237 @@ function buildAbsenceCatchup(
 		currentTurn,
 		missedEvents: missed,
 		summaryText: `Workspace changes observed while session "${session.sessionId}" was inactive (turns ${session.lastActiveTurn + 1}..${currentTurn - 1}):\n${lines.join("\n")}`,
+	};
+}
+
+const DEFAULT_HANDOFF_REQUIRED_CATEGORIES: readonly CrossExecutorHandoffCategory[] = [
+	"original_requirements",
+	"accepted_decisions",
+	"restrictions_and_policies",
+	"changes_made",
+	"verifications_run",
+	"pending_tasks",
+	"relevant_facts",
+];
+
+/**
+ * Builds a minimal, scrubbed, coverage-verified `CrossExecutorHandoffArtifact` (P05.0)
+ * when transitioning to a new session or different executor.
+ * Enforces D0-D3 sensitivity gates and destination checks BEFORE serializing context.
+ */
+export function buildCrossExecutorHandoffArtifact(params: {
+	now: string;
+	sourceSession: PodaSessionRecord;
+	priorTurns: readonly PodaConversationTurn[];
+	workspaceDeltas: readonly WorkspaceDeltaEvent[];
+	input: PodaTurnInput;
+	effectiveDataClass: DataClass;
+	effectiveMaxIntent: "read" | "write" | "destructive";
+	targetCandidate: RouteCandidate;
+	semanticNotes?: readonly { id: string; summary: string; dataClass: DataClass }[];
+}): CrossExecutorHandoffArtifact {
+	const scrub = (s: string, maxLen = 220): string =>
+		scrubTextForPersistence(s, params.effectiveDataClass, maxLen).scrubbed;
+	const targetHarness = params.targetCandidate.harness ?? "unknown";
+	const sourceClass = params.sourceSession.stickyDataClass;
+	const p = params.targetCandidate.privacy;
+	const destAllowedClass: DataClass =
+		p.egress === "local_only"
+			? (p.secretSafeMechanism ? "D3" : "D2")
+			: p.egress === "remote_endpoint" && p.policyVerified && p.training === "deny" && p.retention === "zero"
+				? (p.explicitRemoteAuthorization ? "D2" : "D1")
+				: "D0";
+	const requiredCategories: CrossExecutorHandoffCategory[] = params.input.handoffPolicy
+		?.requiredCategories?.length
+		? [...params.input.handoffPolicy.requiredCategories]
+		: [...DEFAULT_HANDOFF_REQUIRED_CATEGORIES];
+
+	let transferAuthorized = params.input.handoffPolicy?.allowTransferOnSwitch !== false;
+	let transferBlockedReason: string | null = null;
+	if (!transferAuthorized) {
+		transferBlockedReason = "TRANSFER_DISABLED_BY_POLICY: caller disabled cross-session transfer.";
+	} else if (DATA_CLASS_RANK[sourceClass] > DATA_CLASS_RANK[params.effectiveDataClass]) {
+		transferAuthorized = false;
+		transferBlockedReason = `DATA_CLASS_DOWNGRADE_FORBIDDEN: source session is ${sourceClass}, target turn requested ${params.effectiveDataClass}.`;
+	} else if (DATA_CLASS_RANK[destAllowedClass] < DATA_CLASS_RANK[sourceClass]) {
+		transferAuthorized = false;
+		transferBlockedReason = `DESTINATION_DATA_CLASS_INSUFFICIENT: destination allows max ${destAllowedClass}, source session carries ${sourceClass}.`;
+	}
+
+	if (!transferAuthorized) {
+		const coverage: CrossExecutorHandoffCoverageReport = {
+			requiredCategories,
+			presentCategories: [],
+			missingCategories: requiredCategories,
+			unknownCategories: [],
+			complete: false,
+			compactCharLength: 0,
+			maxChars: params.input.handoffPolicy?.maxChars ?? null,
+		};
+		const basePayload = {
+			schemaVersion: 1 as const,
+			handoffId: `handoff-${randomUUID().slice(0, 8)}`,
+			createdAt: params.now,
+			sourceSessionId: params.sourceSession.sessionId,
+			sourceHarness: params.sourceSession.identity.harness,
+			sourceModel: params.sourceSession.identity.model,
+			targetHarness,
+			targetModel: params.targetCandidate.model,
+			sourceDataClass: sourceClass,
+			targetDataClass: params.effectiveDataClass,
+			targetMaxAllowedDataClass: destAllowedClass,
+			targetEffectiveIntent: params.effectiveMaxIntent,
+			transferAuthorized: false,
+			transferBlockedReason,
+			originalRequirements: [],
+			acceptedDecisions: [],
+			restrictionsAndPolicies: [],
+			changesMade: [],
+			verificationsRun: [],
+			pendingTasks: [],
+			relevantFacts: [],
+			unknownSections: [],
+			engramPolicy: {
+				onDemandReadOnlyForWorkers: true as const,
+				controllerOwnsWrites: true as const,
+				notesReferenced: 0,
+			},
+			coverage,
+			compactPromptBlock: "",
+		};
+		return {
+			...basePayload,
+			artifactSha256: sha256Hex(canonicalizeJson(basePayload)),
+		};
+	}
+
+	const priorForSession = params.priorTurns.filter((t) => t.turnNumber >= 1);
+	const originalRequirements = [
+		...new Set([
+			...(priorForSession[0]?.redactedPrompt ? [scrub(priorForSession[0].redactedPrompt, 180)] : []),
+			scrub(params.input.prompt, 180),
+		]),
+	];
+	const acceptedDecisions = [
+		...new Set([
+			...(params.input.acceptedDecisions ?? []).map((d) => scrub(d, 180)),
+			...priorForSession
+				.slice(-3)
+				.map((t) => `Turn ${t.turnNumber}: route=${t.route.recommendedRoute}, mech=${t.route.recommendedMechanism}`),
+		]),
+	];
+	const restrictionsAndPolicies = [
+		...new Set([
+			`effectiveDataClass=${params.effectiveDataClass}`,
+			`effectiveIntent=${params.effectiveMaxIntent}`,
+			`sourceHarness=${params.sourceSession.identity.harness}`,
+			`targetHarness=${targetHarness}`,
+			"engram=read_only_for_workers;controller_owns_writes",
+			...(params.input.taskRestrictions ?? []).map((r) => scrub(r, 180)),
+		]),
+	];
+	const changedFiles = [
+		...new Set(params.workspaceDeltas.flatMap((d) => d.changedFiles)),
+	];
+	const deltaLines = params.workspaceDeltas.slice(-6).map(
+		(d) => `T${d.turnNumber} (${d.actorHarness ?? d.actorRoute}): ${scrub(d.summary, 120)}`,
+	);
+	const changesMade = changedFiles.length > 0
+		? [`Files: ${changedFiles.join(", ")}`, ...deltaLines]
+		: ["None observed."];
+	const verificationsRun = priorForSession
+		.filter((t) => t.verification.executed)
+		.map((t) => `T${t.turnNumber} (${t.verification.verifierId ?? "verifier"}): pass=${String(t.verification.verifiedPass)} defects=${String(t.verification.defectsCount)}`);
+	const pendingTasks = [
+		...(params.input.pendingTasks ?? []).map((p) => scrub(p, 180)),
+		...(params.input.taskId ? [`Current task: ${params.input.taskId}`] : []),
+	];
+	const notes = params.semanticNotes ?? [];
+	const relevantFacts = [
+		...(params.input.relevantFacts ?? []).map((f) => scrub(f, 180)),
+		...notes.map((n) => `[engram:${n.id}] ${scrub(n.summary, 160)}`),
+		...(priorForSession.length > 0
+			? [`Last turn response (${priorForSession[priorForSession.length - 1].executionProvenance}): ${scrub(priorForSession[priorForSession.length - 1].responseSummary, 160)}`]
+			: []),
+	];
+
+	const sectionLines: Array<{ cat: CrossExecutorHandoffCategory; header: string; lines: string[] }> = [
+		{ cat: "original_requirements", header: "ORIGINAL_REQUIREMENTS", lines: originalRequirements },
+		{ cat: "accepted_decisions", header: "ACCEPTED_DECISIONS", lines: acceptedDecisions },
+		{ cat: "restrictions_and_policies", header: "RESTRICTIONS_AND_POLICIES", lines: restrictionsAndPolicies },
+		{ cat: "changes_made", header: "CHANGES_MADE", lines: changesMade },
+		{ cat: "verifications_run", header: "VERIFICATIONS_RUN", lines: verificationsRun.length > 0 ? verificationsRun : ["None observed."] },
+		{ cat: "pending_tasks", header: "PENDING_TASKS", lines: pendingTasks },
+		{ cat: "relevant_facts", header: "RELEVANT_FACTS", lines: relevantFacts },
+	];
+
+	const unknownSections: CrossExecutorHandoffCategory[] = [];
+	if (verificationsRun.length === 0) unknownSections.push("verifications_run");
+	if (relevantFacts.length === 0) unknownSections.push("relevant_facts");
+
+	const renderedBlocks = sectionLines.map(
+		(s) => `## ${s.header}\n${s.lines.map((l) => `- ${l}`).join("\n")}`,
+	);
+	let compactPromptBlock = renderedBlocks.join("\n\n");
+	const maxChars = params.input.handoffPolicy?.maxChars ?? null;
+	if (typeof maxChars === "number" && maxChars > 0 && compactPromptBlock.length > maxChars) {
+		compactPromptBlock = compactPromptBlock.slice(0, maxChars);
+	}
+
+	const presentCategories: CrossExecutorHandoffCategory[] = [];
+	const missingCategories: CrossExecutorHandoffCategory[] = [];
+	for (const sec of sectionLines) {
+		if (compactPromptBlock.includes(`## ${sec.header}`) && sec.lines.length > 0) {
+			presentCategories.push(sec.cat);
+		} else if (requiredCategories.includes(sec.cat)) {
+			missingCategories.push(sec.cat);
+		}
+	}
+	const unknownRequired = unknownSections.filter((c) => requiredCategories.includes(c) && params.input.handoffPolicy?.requiredCategories?.includes(c));
+	const coverage: CrossExecutorHandoffCoverageReport = {
+		requiredCategories,
+		presentCategories,
+		missingCategories,
+		unknownCategories: unknownSections,
+		complete: missingCategories.length === 0 && unknownRequired.length === 0,
+		compactCharLength: compactPromptBlock.length,
+		maxChars,
+	};
+
+	const basePayload = {
+		schemaVersion: 1 as const,
+		handoffId: `handoff-${randomUUID().slice(0, 8)}`,
+		createdAt: params.now,
+		sourceSessionId: params.sourceSession.sessionId,
+		sourceHarness: params.sourceSession.identity.harness,
+		sourceModel: params.sourceSession.identity.model,
+		targetHarness,
+		targetModel: params.targetCandidate.model,
+		sourceDataClass: sourceClass,
+		targetDataClass: params.effectiveDataClass,
+		targetMaxAllowedDataClass: destAllowedClass,
+		targetEffectiveIntent: params.effectiveMaxIntent,
+		transferAuthorized: true,
+		transferBlockedReason: null,
+		originalRequirements,
+		acceptedDecisions,
+		restrictionsAndPolicies,
+		changesMade,
+		verificationsRun,
+		pendingTasks,
+		relevantFacts,
+		unknownSections,
+		engramPolicy: {
+			onDemandReadOnlyForWorkers: true as const,
+			controllerOwnsWrites: true as const,
+			notesReferenced: notes.length,
+		},
+		coverage,
+		compactPromptBlock,
+	};
+	return {
+		...basePayload,
+		artifactSha256: sha256Hex(canonicalizeJson(basePayload)),
 	};
 }
 
@@ -311,6 +554,28 @@ export class PodaController {
 			? join(this.config.stateRootDir, "experimental", "experience-verifications.jsonl")
 			: join(this.config.stateRootDir, "experimental", "p01-canary-verifications.jsonl");
 		return appendExperienceVerificationRecord(record, storePath);
+	}
+
+	public pruneSessions(policy: SessionRetentionPolicy, nowMs = Date.now()): SessionRetentionReport {
+		const report = pruneOperationalSessions(this.config.stateRootDir, this.state, policy, nowMs);
+		saveOperationalState(this.config.stateRootDir, this.state);
+		return report;
+	}
+
+	/**
+	 * Marks a previously interrupted `unknown_outcome` entry as resolved after human/operator
+	 * or out-of-band inspection — NEVER called automatically on restart.
+	 */
+	public resolvePendingUnknownOutcome(taskId: string): boolean {
+		const before = this.state.pendingUnknownOutcomes.length;
+		this.state.pendingUnknownOutcomes = this.state.pendingUnknownOutcomes.filter(
+			(p) => p.taskId !== taskId,
+		);
+		if (this.state.pendingUnknownOutcomes.length !== before) {
+			saveOperationalState(this.config.stateRootDir, this.state);
+			return true;
+		}
+		return false;
 	}
 
 	public proposeSubtractiveAblations(options?: {
@@ -1113,6 +1378,91 @@ export class PodaController {
 		let effectiveMatchingSession: PodaSessionRecord | null = null;
 		let sessionContinuityOutcome: SessionContinuityOutcome = "new_session_no_prior";
 		const routeWarnings = [...recommendation.warnings];
+		const baseIdentityMatches = prevActiveSession
+			? prevActiveSession.identity.projectId === targetIdentity.projectId &&
+				prevActiveSession.identity.workspacePath === targetIdentity.workspacePath &&
+				prevActiveSession.identity.accountKey === targetIdentity.accountKey &&
+				prevActiveSession.identity.model === targetIdentity.model &&
+				prevActiveSession.identity.harness === targetIdentity.harness &&
+				prevActiveSession.identity.cliVersion === targetIdentity.cliVersion &&
+				prevActiveSession.identity.effectivePolicyHash === targetIdentity.effectivePolicyHash &&
+				prevActiveSession.identity.capsuleIsolation === targetIdentity.capsuleIsolation
+			: true;
+
+		const existingSnapshotForSwitch: ExistingSessionSnapshot | null = prevActiveSession
+			? {
+					sessionId: prevActiveSession.sessionId,
+					nativeSessionId: prevActiveSession.nativeSessionId,
+					projectId: prevActiveSession.identity.projectId,
+					harness: prevActiveSession.identity.harness,
+					model: prevActiveSession.identity.model ?? "unknown",
+					effort: (prevActiveSession.identity.effort as ReasoningEffort | null) ?? null,
+					effectiveDataClass: prevActiveSession.stickyDataClass,
+					grantedIntent: prevActiveSession.grantedIntent ?? effectiveMaxIntent,
+					activeCapabilityIds: prevActiveSession.activeCapabilityIds ?? [],
+					backpackFingerprint:
+						prevActiveSession.backpackFingerprint ??
+						prevActiveSession.identity.backpackFingerprint ??
+						"",
+				}
+			: null;
+		const catalogByIdForSwitch = this.config.ecosystemCatalog
+			? new Map(this.config.ecosystemCatalog.entries.map((e) => [e.id, e]))
+			: undefined;
+		const backpackSwitchDecision: BackpackSwitchEvaluation = evaluateBackpackSwitchDecision({
+			existing: existingSnapshotForSwitch,
+			targetHarness: targetHarness || "unknown",
+			targetProjectId: this.config.projectId,
+			targetModel: selectedCandidate.model ?? null,
+			targetEffort: plannedBackpack?.proposals.effort ?? null,
+			targetDataClass: effectiveDataClass,
+			targetIntent: effectiveMaxIntent,
+			plannedBackpack,
+			catalogById: catalogByIdForSwitch,
+			allowHotBackpackSwitch: input.allowHotBackpackSwitch,
+			baseIdentityMatches,
+		});
+
+		if (backpackSwitchDecision.action === "abstain_security_or_incompatibility") {
+			return this.finalizeAndPersistTurn({
+				turnNumber,
+				timestamp,
+				taskId,
+				input,
+				effectiveDataClass,
+				classification,
+				route: {
+					recommendedRoute: "R3_ABSTAIN",
+					recommendedMechanism: "abstain",
+					selectedCandidateId: selectedCandidate.candidateId,
+					reusedSessionId: null,
+					switchedFromSessionId: prevActiveSession?.sessionId ?? null,
+					sessionContinuityOutcome: "forced_fresh_session_forbidden_prior",
+					backpackSwitchDecision,
+					cacheSwitchEconomics: null,
+					absenceCatchup: null,
+					rationale: backpackSwitchDecision.reason,
+					violations: [
+						{
+							code: backpackSwitchDecision.sensitiveDowngradeBlocked
+								? "PRIVACY_D3_FORBIDDEN"
+								: "SECURITY_MISSING_MANDATORY_CONTROL",
+							detail: backpackSwitchDecision.reason,
+						},
+					],
+					warnings: routeWarnings,
+				},
+				mediation,
+				verification,
+				telemetry,
+				responseSummary: `Abstained before launch: ${backpackSwitchDecision.reason}`,
+				executionProvenance: "abstained",
+				experienceMeta: null,
+				predictionRecord,
+				plannedBackpack,
+				shadowRecommendation: preExecutionShadow,
+			});
+		}
 
 		if (continuityStatus === "refused_forbidden_capability_or_permission") {
 			// NEVER reuse a session carrying now-forbidden capabilities, higher dataClass, or revoked intent,
@@ -1125,17 +1475,15 @@ export class PodaController {
 		} else if (matchingExactSession) {
 			effectiveMatchingSession = matchingExactSession;
 			sessionContinuityOutcome = "compatible_reuse";
+		} else if (prevActiveSession && prevActiveSession.identity.harness !== targetHarness) {
+			effectiveMatchingSession = null;
+			sessionContinuityOutcome = "executor_switch";
+			routeWarnings.push(backpackSwitchDecision.reason);
 		} else if (prevActiveSession && plannedBackpack) {
-			const baseIdentityMatches =
-				prevActiveSession.identity.projectId === targetIdentity.projectId &&
-				prevActiveSession.identity.workspacePath === targetIdentity.workspacePath &&
-				prevActiveSession.identity.accountKey === targetIdentity.accountKey &&
-				prevActiveSession.identity.model === targetIdentity.model &&
-				prevActiveSession.identity.harness === targetIdentity.harness &&
-				prevActiveSession.identity.cliVersion === targetIdentity.cliVersion &&
-				prevActiveSession.identity.effectivePolicyHash === targetIdentity.effectivePolicyHash &&
-				prevActiveSession.identity.capsuleIsolation === targetIdentity.capsuleIsolation;
-			if (input.allowHotBackpackSwitch === true && baseIdentityMatches) {
+			if (
+				backpackSwitchDecision.action === "authorized_hot_backpack_switch" &&
+				baseIdentityMatches
+			) {
 				effectiveMatchingSession = prevActiveSession;
 				sessionContinuityOutcome = "authorized_hot_backpack_switch";
 				routeWarnings.push(
@@ -1145,7 +1493,7 @@ export class PodaController {
 				effectiveMatchingSession = null;
 				sessionContinuityOutcome = "forced_fresh_session_mismatch";
 				routeWarnings.push(
-					`Forced fresh session (backpack/context changed; hot switch disabled): ${plannedBackpack.sessionContinuity.reason}`,
+					`Forced fresh session (${backpackSwitchDecision.action}): ${backpackSwitchDecision.reason}`,
 				);
 			}
 		} else if (prevActiveSession) {
@@ -1162,9 +1510,20 @@ export class PodaController {
 			switchedFromSessionId = prevActiveSession.sessionId;
 			const targetPricing = input.pricingByCandidateId?.[selectedCandidate.candidateId];
 			if (targetPricing) {
+				const priorHistory = loadConversationHistory(this.config.stateRootDir, this.config.conversationId);
+				const prevTurnWithCandidate = [...priorHistory.records]
+					.reverse()
+					.find(
+						(t) =>
+							t.route.reusedSessionId === prevActiveSession.sessionId ||
+							t.route.selectedCandidateId,
+					);
+				const prevCandId = prevTurnWithCandidate?.route.selectedCandidateId ?? null;
+				const currentPricing =
+					(prevCandId && input.pricingByCandidateId?.[prevCandId]) || targetPricing;
 				cacheSwitchEconomics = computeCacheSwitchEconomics({
 					prefixTokens: prevActiveSession.cache.observedPrefixTokens,
-					currentPricing: targetPricing,
+					currentPricing,
 					targetPricing,
 				});
 			}
@@ -1174,9 +1533,96 @@ export class PodaController {
 		const sessionId = effectiveMatchingSession
 			? effectiveMatchingSession.sessionId
 			: `poda-sess-${randomUUID().slice(0, 8)}`;
+		const authorizedSessionDir = getAuthorizedSessionStoreDir(
+			this.config.stateRootDir,
+			targetHarness || "unknown",
+			sessionId,
+		);
 		const absenceCatchup = effectiveMatchingSession
 			? buildAbsenceCatchup(effectiveMatchingSession, turnNumber, this.state.workspaceDeltas)
 			: null;
+
+		let crossExecutorHandoff: CrossExecutorHandoffArtifact | null = null;
+		if (!resumed && prevActiveSession) {
+			const priorTurns = loadConversationHistory(
+				this.config.stateRootDir,
+				this.config.conversationId,
+			).records;
+			const semanticNotes =
+				this.config.semanticMemory &&
+				(effectiveDataClass === "D0" || effectiveDataClass === "D1")
+					? await this.config.semanticMemory.search({
+							projectId: this.config.projectId,
+							query: input.prompt,
+							dataClass: effectiveDataClass,
+							limit: 3,
+						})
+					: [];
+			crossExecutorHandoff = buildCrossExecutorHandoffArtifact({
+				now: timestamp,
+				sourceSession: prevActiveSession,
+				priorTurns,
+				workspaceDeltas: this.state.workspaceDeltas,
+				input,
+				effectiveDataClass,
+				effectiveMaxIntent,
+				targetCandidate: selectedCandidate,
+				semanticNotes,
+			});
+			if (
+				!crossExecutorHandoff.transferAuthorized ||
+				(input.handoffPolicy?.requiredCategories?.length && !crossExecutorHandoff.coverage.complete)
+			) {
+				const blockReason =
+					crossExecutorHandoff.transferBlockedReason ??
+					`Handoff coverage incomplete (${crossExecutorHandoff.coverage.missingCategories.join(", ") || "unknown"}).`;
+				routeWarnings.push(`Cross-session handoff blocked: ${blockReason}`);
+				if (
+					sessionContinuityOutcome === "executor_switch" ||
+					(input.handoffPolicy?.requiredCategories?.length && !crossExecutorHandoff.coverage.complete)
+				) {
+					return this.finalizeAndPersistTurn({
+						turnNumber,
+						timestamp,
+						taskId,
+						input,
+						effectiveDataClass,
+						classification,
+						route: {
+							recommendedRoute: "R3_ABSTAIN",
+							recommendedMechanism: "abstain",
+							selectedCandidateId: selectedCandidate.candidateId,
+							reusedSessionId: null,
+							switchedFromSessionId,
+							sessionContinuityOutcome,
+							backpackSwitchDecision,
+							crossExecutorHandoff,
+							cacheSwitchEconomics,
+							absenceCatchup: null,
+							rationale: `Abstained before launch: ${blockReason}`,
+							violations: [
+								{
+									code: !crossExecutorHandoff.transferAuthorized
+										? "PRIVACY_ZDR_REQUIRED"
+										: "CAPABILITY_R0_NOT_APPLICABLE",
+									detail: blockReason,
+								},
+							],
+							warnings: routeWarnings,
+						},
+						mediation,
+						verification,
+						telemetry,
+						responseSummary: `Abstained before handoff transfer: ${blockReason}`,
+						executionProvenance: "abstained",
+						experienceMeta: null,
+						predictionRecord,
+						plannedBackpack,
+						shadowRecommendation: preExecutionShadow,
+					});
+				}
+			}
+		}
 
 		let allowedMcps: string[];
 		if (mediation.mode === "idu_do") {
@@ -1395,26 +1841,88 @@ export class PodaController {
 			}
 		}
 
-		telemetry.plannedExecutorRuns += 1;
-		const execRes = await executor.execute({
-			routeClass: recommendation.recommendedRoute,
-			mechanism: resumed ? "existing_session" : recommendation.recommendedMechanism,
-			mediation: mediation.mode,
-			sessionId,
-			nativeSessionId: effectiveMatchingSession?.nativeSessionId ?? null,
-			resumed,
-			parentSessionId:
-				recommendation.recommendedRoute === "R2_COMPOSITE_DELEGATE"
-					? this.state.activeSessionId
-					: null,
-			identity: targetIdentity,
-			prompt: execPrompt,
-			absenceCatchup,
-			allowedMcps,
-			plannedBackpack,
-			ecosystemCatalog: this.config.ecosystemCatalog ?? null,
-			dryRun: this.config.dryRun,
-		});
+		if (crossExecutorHandoff?.transferAuthorized && crossExecutorHandoff.compactPromptBlock) {
+			execPrompt = `[PODA CROSS-SESSION HANDOFF]\n${crossExecutorHandoff.compactPromptBlock}\n\n---\n\n${execPrompt}`;
+		}
+
+		let sessionLockHandle: { release: () => void } | null = null;
+		try {
+			sessionLockHandle = acquireSessionExecutionLock(this.config.stateRootDir, sessionId);
+		} catch (err: unknown) {
+			if (err instanceof SessionExecutionLockError) {
+				return this.finalizeAndPersistTurn({
+					turnNumber,
+					timestamp,
+					taskId,
+					input,
+					effectiveDataClass,
+					classification,
+					route: {
+						recommendedRoute: "R3_ABSTAIN",
+						recommendedMechanism: "abstain",
+						selectedCandidateId: selectedCandidate.candidateId,
+						reusedSessionId: null,
+						switchedFromSessionId,
+						sessionContinuityOutcome,
+						backpackSwitchDecision,
+						crossExecutorHandoff,
+						cacheSwitchEconomics,
+						absenceCatchup: null,
+						rationale: `Blocked concurrent execution on session "${sessionId}": ${err.message}`,
+						violations: [
+							{
+								code: "SECURITY_MISSING_MANDATORY_CONTROL",
+								detail: err.message,
+							},
+						],
+						warnings: routeWarnings,
+					},
+					mediation,
+					verification,
+					telemetry,
+					responseSummary: `Abstained: ${err.message}`,
+					executionProvenance: "abstained",
+					experienceMeta: null,
+					predictionRecord,
+					plannedBackpack,
+					shadowRecommendation: preExecutionShadow,
+				});
+			}
+			throw err;
+		}
+
+		let execRes;
+		try {
+			telemetry.plannedExecutorRuns += 1;
+			execRes = await executor.execute({
+				routeClass: recommendation.recommendedRoute,
+				mechanism: resumed ? "existing_session" : recommendation.recommendedMechanism,
+				mediation: mediation.mode,
+				sessionId,
+				nativeSessionId: effectiveMatchingSession?.nativeSessionId ?? null,
+				resumed,
+				parentSessionId:
+					recommendation.recommendedRoute === "R2_COMPOSITE_DELEGATE"
+						? this.state.activeSessionId
+						: null,
+				identity: targetIdentity,
+				prompt: execPrompt,
+				absenceCatchup,
+				allowedMcps,
+				plannedBackpack,
+				ecosystemCatalog: this.config.ecosystemCatalog ?? null,
+				authorizedSessionDir,
+				preserveAuthorizedSessionDir: true,
+				handoffArtifact: crossExecutorHandoff?.transferAuthorized ? crossExecutorHandoff : null,
+				engramPolicy: {
+					onDemandReadOnlyForWorkers: true,
+					controllerOwnsWrites: true,
+				},
+				dryRun: this.config.dryRun,
+			});
+		} finally {
+			sessionLockHandle.release();
+		}
 		telemetry.executorCalls += 1;
 		telemetry.agentProcessesStarted +=
 			execRes.agentProcessesStarted ?? (execRes.provenance === "real_stock_executor" ? 1 : 0);
@@ -1522,6 +2030,8 @@ export class PodaController {
 				? plannedBackpack.selected.map((s) => s.id)
 				: existingRec?.activeCapabilityIds,
 			backpackFingerprint: plannedBackpack?.backpackFingerprint ?? existingRec?.backpackFingerprint ?? null,
+			authorizedSessionDir,
+			retentionState: "active",
 		};
 		this.state.activeSessionId = sessionId;
 
@@ -1569,6 +2079,19 @@ export class PodaController {
 			}
 		}
 
+		if (this.config.semanticMemory?.recordNote && effectiveDataClass !== "D3" && execRes.ok) {
+			await this.config.semanticMemory.recordNote({
+				projectId: this.config.projectId,
+				conversationId: this.config.conversationId,
+				summary: scrubTextForPersistence(
+					`Turn ${turnNumber} (${targetHarness}/${sessionId}): ${execRes.summary}`,
+					effectiveDataClass,
+					220,
+				).scrubbed,
+				dataClass: effectiveDataClass,
+			});
+		}
+
 		const routeStage: RouteStageResult = {
 			recommendedRoute: recommendation.recommendedRoute,
 			recommendedMechanism: resumed ? "existing_session" : recommendation.recommendedMechanism,
@@ -1576,6 +2099,8 @@ export class PodaController {
 			reusedSessionId: resumed ? sessionId : null,
 			switchedFromSessionId,
 			sessionContinuityOutcome,
+			backpackSwitchDecision,
+			crossExecutorHandoff,
 			cacheSwitchEconomics,
 			absenceCatchup,
 			rationale: recommendation.rationale,

@@ -158,6 +158,128 @@ export interface PodaSessionRecord {
 	activeCapabilityIds?: string[];
 	/** Optional planned backpack fingerprint materialized into this session. */
 	backpackFingerprint?: string | null;
+	/** Native harness session storage directory (kept separate from temp credentials/capsules). */
+	authorizedSessionDir?: string | null;
+	/** Whether this session is marked closed/expired/revoked under retention or security rules. */
+	retentionState?: "active" | "closed" | "revoked" | "pruned";
+}
+
+// ---------------------------------------------------------------------------
+// 1b. P05.0 Native Continuity, Dynamic Switching & Cross-Executor Handoffs
+// ---------------------------------------------------------------------------
+
+export type HarnessResumeMutationAction =
+	| "reuse_compatible_session"
+	| "authorized_hot_backpack_switch"
+	| "mandatory_fresh_session"
+	| "executor_switch"
+	| "abstain_security_or_incompatibility";
+
+export interface HarnessResumeCapabilitySpec {
+	readonly harness: string;
+	readonly nativeSessionIdFormat:
+		| "ses_prefix"
+		| "uuid_v4_or_v7"
+		| "pi_session_id_or_path"
+		| "uuid_v4_or_alias";
+	readonly sessionStorageKind:
+		| "opencode_db_dir"
+		| "codex_home_sessions"
+		| "pi_session_dir_jsonl"
+		| "claude_project_dir";
+	readonly supportsResumeWithHotMcpMutation: boolean;
+	readonly supportsResumeWithHotSkillMutation: boolean;
+	readonly supportsResumeWithHotInstructionMutation: boolean;
+	readonly requiresDedicatedSessionDirForIsolation: boolean;
+	readonly verifiedFrom: string;
+	readonly caveats: string;
+}
+
+export interface BackpackSwitchEvaluation {
+	action: HarnessResumeMutationAction;
+	sourceSessionId: string | null;
+	targetHarness: string;
+	hotSwitchRequested: boolean;
+	hotSwitchSupportedByHarness: boolean;
+	mutationsDetected: string[];
+	revokedCapabilitiesOrPermissions: string[];
+	sensitiveDowngradeBlocked: boolean;
+	reason: string;
+}
+
+export type CrossExecutorHandoffCategory =
+	| "original_requirements"
+	| "accepted_decisions"
+	| "restrictions_and_policies"
+	| "changes_made"
+	| "verifications_run"
+	| "pending_tasks"
+	| "relevant_facts";
+
+export interface CrossExecutorHandoffCoverageReport {
+	requiredCategories: CrossExecutorHandoffCategory[];
+	presentCategories: CrossExecutorHandoffCategory[];
+	missingCategories: CrossExecutorHandoffCategory[];
+	unknownCategories: CrossExecutorHandoffCategory[];
+	complete: boolean;
+	compactCharLength: number;
+	maxChars: number | null;
+}
+
+export interface CrossExecutorHandoffArtifact {
+	schemaVersion: 1;
+	handoffId: string;
+	createdAt: string;
+	sourceSessionId: string | null;
+	sourceHarness: string | null;
+	sourceModel: string | null;
+	targetHarness: string;
+	targetModel: string | null;
+	sourceDataClass: DataClass;
+	targetDataClass: DataClass;
+	targetMaxAllowedDataClass: DataClass;
+	targetEffectiveIntent: OperationIntent;
+	transferAuthorized: boolean;
+	transferBlockedReason: string | null;
+	originalRequirements: string[];
+	acceptedDecisions: string[];
+	restrictionsAndPolicies: string[];
+	changesMade: string[];
+	verificationsRun: string[];
+	pendingTasks: string[];
+	relevantFacts: string[];
+	unknownSections: CrossExecutorHandoffCategory[];
+	engramPolicy: {
+		onDemandReadOnlyForWorkers: true;
+		controllerOwnsWrites: true;
+		notesReferenced: number;
+	};
+	coverage: CrossExecutorHandoffCoverageReport;
+	compactPromptBlock: string;
+	artifactSha256: string;
+}
+
+export interface SessionRetentionPolicy {
+	maxSessionsPerConversation: number;
+	maxIdleAgeMs: number;
+	preserveActiveSession: boolean;
+	deleteAuthorizedSessionDirsOnPrune: boolean;
+}
+
+export interface SessionRetentionReport {
+	evaluatedAt: string;
+	keptSessionIds: string[];
+	prunedSessionIds: string[];
+	removedSessionDirs: string[];
+	keptReasonBySessionId: Record<string, string>;
+}
+
+export interface SessionLockStatus {
+	sessionId: string;
+	lockPath: string;
+	acquired: boolean;
+	ownerPid: number | null;
+	blockedByActivePid: number | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -190,6 +312,7 @@ export type SessionContinuityOutcome =
 	| "authorized_hot_backpack_switch"
 	| "forced_fresh_session_mismatch"
 	| "forced_fresh_session_forbidden_prior"
+	| "executor_switch"
 	| "new_session_no_prior";
 
 export interface RouteStageResult {
@@ -200,6 +323,10 @@ export interface RouteStageResult {
 	switchedFromSessionId: string | null;
 	/** Explicit P03.1.1 continuity classification (distinguishes compatible reuse, authorized hot-switch, and mandatory fresh sessions). */
 	sessionContinuityOutcome?: SessionContinuityOutcome;
+	/** Explicit P05.0 5-state switch decision including executor switches and security/incompatibility abstention. */
+	backpackSwitchDecision?: BackpackSwitchEvaluation | null;
+	/** Verified minimal sufficient handoff when transitioning across sessions or executors. */
+	crossExecutorHandoff?: CrossExecutorHandoffArtifact | null;
 	cacheSwitchEconomics: CacheSwitchEconomicsResult | null;
 	absenceCatchup: AbsenceCatchupBrief | null;
 	rationale: string;
@@ -386,6 +513,17 @@ export interface PodaExecutorPlan {
 	/** Optional pre-launch backpack + passive catalog for capsule compilation (P03.1). */
 	plannedBackpack?: PlannedBackpack | null;
 	ecosystemCatalog?: EcosystemCatalogSnapshot | null;
+	/** Dedicated persisted session dir kept separate from disposable credentials/capsule files (P05.0). */
+	authorizedSessionDir?: string | null;
+	/** Preserve authorized native session directory on capsule cleanup (only temp credentials/configs removed). */
+	preserveAuthorizedSessionDir?: boolean;
+	/** Minimal verified handoff artifact when switching sessions/executors under D0-D3 gates. */
+	handoffArtifact?: CrossExecutorHandoffArtifact | null;
+	/** Coordinated memory invariant enforced across all PODA workers. */
+	engramPolicy?: {
+		onDemandReadOnlyForWorkers: true;
+		controllerOwnsWrites: true;
+	};
 	dryRun: boolean;
 }
 
@@ -618,6 +756,16 @@ export interface PodaTurnInput {
 		allowUnknownRequiredCategories?: boolean;
 		/** Optional test/simulation callback fired after R0 resolves, before R1 freshness check. */
 		beforeR1FreshnessCheck?: (artifact: StructuralImpactResult) => void;
+	};
+	/** P05.0: Optional structured mission context + handoff controls when switching sessions/executors. */
+	acceptedDecisions?: string[];
+	taskRestrictions?: string[];
+	relevantFacts?: string[];
+	pendingTasks?: string[];
+	handoffPolicy?: {
+		allowTransferOnSwitch?: boolean;
+		maxChars?: number | null;
+		requiredCategories?: CrossExecutorHandoffCategory[];
 	};
 }
 

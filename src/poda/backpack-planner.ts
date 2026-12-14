@@ -18,6 +18,10 @@ import type { OperationIntent } from "../capability-catalog.js";
 import type { ClassificationCandidate, ClassifierRegistry } from "../classifier-registry.js";
 import type { DataClass, TaskClass } from "../routing-advisor.js";
 import type { CapsuleIsolationLevel, ReasoningEffort } from "../types.js";
+import type {
+	BackpackSwitchEvaluation,
+	HarnessResumeCapabilitySpec,
+} from "./types.js";
 import {
 	buildClassifierSafeCatalogView,
 	type EcosystemCapabilityDomain,
@@ -373,6 +377,306 @@ export function evaluateSessionContinuity(
 		sessionId: existing.sessionId,
 		offendingCapabilityIds: [],
 		reason: `Existing session "${existing.sessionId}" satisfies all active policies and contains all needed capabilities without forbidden extras.`,
+	};
+}
+
+/**
+ * Verified per-harness native session and hot-mutation capability matrix (P05.0).
+ * Unknown harnesses fail closed (hot capability mutation disallowed).
+ */
+export const HARNESS_RESUME_CAPABILITIES: Record<string, HarnessResumeCapabilitySpec> = {
+	opencode: {
+		harness: "opencode",
+		nativeSessionIdFormat: "ses_prefix",
+		sessionStorageKind: "opencode_db_dir",
+		supportsResumeWithHotMcpMutation: true,
+		supportsResumeWithHotSkillMutation: true,
+		supportsResumeWithHotInstructionMutation: true,
+		requiresDedicatedSessionDirForIsolation: true,
+		verifiedFrom: "src/cmdline.ts + src/worker-capsule.ts (--standalone + OPENCODE_CONFIG_DIR + XDG_DATA_HOME)",
+		caveats: "Prior conversation turns stay in opencode.db; hot switches apply new MCPs/skills/instructions on next spawn without revoking prior transcript visibility.",
+	},
+	codex: {
+		harness: "codex",
+		nativeSessionIdFormat: "uuid_v4_or_v7",
+		sessionStorageKind: "codex_home_sessions",
+		supportsResumeWithHotMcpMutation: false,
+		supportsResumeWithHotSkillMutation: false,
+		supportsResumeWithHotInstructionMutation: false,
+		requiresDedicatedSessionDirForIsolation: true,
+		verifiedFrom: "src/cmdline.ts + src/worker-capsule.ts (codex exec resume + isolated CODEX_HOME/sessions)",
+		caveats: "codex exec resume inherits thread rollout context and omits initial -s flags; capability/instruction mutations require a mandatory fresh session.",
+	},
+	pi: {
+		harness: "pi",
+		nativeSessionIdFormat: "pi_session_id_or_path",
+		sessionStorageKind: "pi_session_dir_jsonl",
+		supportsResumeWithHotMcpMutation: true,
+		supportsResumeWithHotSkillMutation: true,
+		supportsResumeWithHotInstructionMutation: true,
+		requiresDedicatedSessionDirForIsolation: true,
+		verifiedFrom: "pi v1.10.0 CLI (--session-dir, --session, --session-id, --mcp-config, --no-mcp, --tools, --skills)",
+		caveats: "PI_CODING_AGENT_SESSION_DIR must stay strictly separated from disposable PI_CODING_AGENT_DIR credentials/config.",
+	},
+	claude: {
+		harness: "claude",
+		nativeSessionIdFormat: "uuid_v4_or_alias",
+		sessionStorageKind: "claude_project_dir",
+		supportsResumeWithHotMcpMutation: true,
+		supportsResumeWithHotSkillMutation: false,
+		supportsResumeWithHotInstructionMutation: false,
+		requiresDedicatedSessionDirForIsolation: false,
+		verifiedFrom: "src/cmdline.ts (--session-id, --resume, --strict-mcp-config, --mcp-config)",
+		caveats: "Only --mcp-config is verified per-launch; skill and instruction mutations fail closed to fresh session.",
+	},
+};
+
+export function getHarnessResumeCapabilities(harness: string): HarnessResumeCapabilitySpec {
+	const key = harness.trim().toLowerCase();
+	if (HARNESS_RESUME_CAPABILITIES[key]) {
+		return HARNESS_RESUME_CAPABILITIES[key];
+	}
+	return {
+		harness: key || "unknown",
+		nativeSessionIdFormat: "uuid_v4_or_alias",
+		sessionStorageKind: "claude_project_dir",
+		supportsResumeWithHotMcpMutation: false,
+		supportsResumeWithHotSkillMutation: false,
+		supportsResumeWithHotInstructionMutation: false,
+		requiresDedicatedSessionDirForIsolation: true,
+		verifiedFrom: "unknown_harness_fail_closed",
+		caveats: "Unknown harness fails closed: hot capability mutation disallowed.",
+	};
+}
+
+/**
+ * Evaluates all five continuity outcomes cleanly:
+ *  1. `reuse_compatible_session`
+ *  2. `authorized_hot_backpack_switch`
+ *  3. `mandatory_fresh_session`
+ *  4. `executor_switch`
+ *  5. `abstain_security_or_incompatibility`
+ */
+export function evaluateBackpackSwitchDecision(params: {
+	existing: ExistingSessionSnapshot | null | undefined;
+	targetHarness: string;
+	targetProjectId: string;
+	targetModel: string | null;
+	targetEffort?: string | null;
+	targetDataClass: DataClass;
+	targetIntent: OperationIntent;
+	plannedBackpack?: PlannedBackpack | null;
+	catalogById?: Map<string, EcosystemCapabilityEntry>;
+	allowHotBackpackSwitch?: boolean;
+	baseIdentityMatches?: boolean;
+}): BackpackSwitchEvaluation {
+	const targetHarnessNorm = params.targetHarness.trim().toLowerCase();
+	const caps = getHarnessResumeCapabilities(targetHarnessNorm);
+
+	if (params.plannedBackpack?.abstainRequired) {
+		return {
+			action: "abstain_security_or_incompatibility",
+			sourceSessionId: params.existing?.sessionId ?? null,
+			targetHarness: targetHarnessNorm,
+			hotSwitchRequested: Boolean(params.allowHotBackpackSwitch),
+			hotSwitchSupportedByHarness: false,
+			mutationsDetected: [],
+			revokedCapabilitiesOrPermissions: [],
+			sensitiveDowngradeBlocked: false,
+			reason:
+				params.plannedBackpack.abstainReason ??
+				"Abstained because planned backpack violated hard policy or capability requirements.",
+		};
+	}
+
+	if (!params.existing) {
+		return {
+			action: "mandatory_fresh_session",
+			sourceSessionId: null,
+			targetHarness: targetHarnessNorm,
+			hotSwitchRequested: Boolean(params.allowHotBackpackSwitch),
+			hotSwitchSupportedByHarness: caps.supportsResumeWithHotMcpMutation,
+			mutationsDetected: ["no_prior_session"],
+			revokedCapabilitiesOrPermissions: [],
+			sensitiveDowngradeBlocked: false,
+			reason: "No prior session exists; starting a fresh session.",
+		};
+	}
+
+	const existing = params.existing;
+	const continuity = params.plannedBackpack?.sessionContinuity ?? null;
+	const revoked: string[] = [...(continuity?.offendingCapabilityIds ?? [])];
+	let sensitiveDowngradeBlocked = false;
+	if (DATA_CLASS_RANK[existing.effectiveDataClass] > DATA_CLASS_RANK[params.targetDataClass]) {
+		sensitiveDowngradeBlocked = true;
+		if (!revoked.some((r) => r.startsWith("dataClass:"))) {
+			revoked.push(`dataClass:${existing.effectiveDataClass}>${params.targetDataClass}`);
+		}
+	}
+	if (INTENT_RANK[existing.grantedIntent] > INTENT_RANK[params.targetIntent]) {
+		if (!revoked.some((r) => r.startsWith("permission:intent:"))) {
+			revoked.push(`permission:intent:${existing.grantedIntent}>${params.targetIntent}`);
+		}
+	}
+
+	// Executor switch across different harnesses NEVER resumes the old session, so old session write/tool
+	// privileges stay behind; only sensitive dataClass downgrades or forbidden destinations block/abstain!
+	if (existing.harness.trim().toLowerCase() !== targetHarnessNorm) {
+		if (sensitiveDowngradeBlocked) {
+			return {
+				action: "abstain_security_or_incompatibility",
+				sourceSessionId: existing.sessionId,
+				targetHarness: targetHarnessNorm,
+				hotSwitchRequested: Boolean(params.allowHotBackpackSwitch),
+				hotSwitchSupportedByHarness: false,
+				mutationsDetected: [],
+				revokedCapabilitiesOrPermissions: revoked,
+				sensitiveDowngradeBlocked: true,
+				reason: `Abstained/blocked transfer: prior session "${existing.sessionId}" holds ${existing.effectiveDataClass} sensitivity (${revoked.join(", ")}) which cannot be downgraded to ${params.targetDataClass} on "${targetHarnessNorm}".`,
+			};
+		}
+		return {
+			action: "executor_switch",
+			sourceSessionId: existing.sessionId,
+			targetHarness: targetHarnessNorm,
+			hotSwitchRequested: Boolean(params.allowHotBackpackSwitch),
+			hotSwitchSupportedByHarness: false,
+			mutationsDetected: [`harness:${existing.harness}->${targetHarnessNorm}`],
+			revokedCapabilitiesOrPermissions: [],
+			sensitiveDowngradeBlocked: false,
+			reason: `Executor switch from "${existing.harness}" to "${targetHarnessNorm}"; requires fresh native session + verified CrossExecutorHandoffArtifact.`,
+		};
+	}
+
+	// Hard same-harness security invariant: NEVER reuse or hot-switch a session that retains revoked capabilities/permissions!
+	if (
+		continuity?.status === "refused_forbidden_capability_or_permission" ||
+		revoked.length > 0
+	) {
+		return {
+			action: "mandatory_fresh_session",
+			sourceSessionId: existing.sessionId,
+			targetHarness: targetHarnessNorm,
+			hotSwitchRequested: Boolean(params.allowHotBackpackSwitch),
+			hotSwitchSupportedByHarness: false,
+			mutationsDetected: ["revoked_capabilities_or_permissions"],
+			revokedCapabilitiesOrPermissions: revoked,
+			sensitiveDowngradeBlocked,
+			reason: `Mandatory fresh session: prior session "${existing.sessionId}" retained revoked capabilities or downgraded sensitivity (${revoked.join(", ")}).`,
+		};
+	}
+
+	const targetIds = new Set((params.plannedBackpack?.selected ?? []).map((s) => s.id));
+	const existingIds = new Set(existing.activeCapabilityIds);
+	const added = [...targetIds].filter((id) => !existingIds.has(id));
+	const removed = [...existingIds].filter((id) => !targetIds.has(id));
+	const fingerprintChanged =
+		Boolean(params.plannedBackpack?.backpackFingerprint) &&
+		existing.backpackFingerprint !== params.plannedBackpack!.backpackFingerprint;
+	const modelOrEffortChanged =
+		(params.targetModel !== null && existing.model !== params.targetModel) ||
+		(params.targetEffort !== undefined &&
+			params.targetEffort !== null &&
+			existing.effort !== null &&
+			existing.effort !== params.targetEffort);
+
+	if (
+		existing.projectId === params.targetProjectId &&
+		!fingerprintChanged &&
+		added.length === 0 &&
+		removed.length === 0 &&
+		!modelOrEffortChanged &&
+		(params.baseIdentityMatches ?? true) &&
+		(!continuity || continuity.status === "reuse_compatible_session")
+	) {
+		return {
+			action: "reuse_compatible_session",
+			sourceSessionId: existing.sessionId,
+			targetHarness: targetHarnessNorm,
+			hotSwitchRequested: Boolean(params.allowHotBackpackSwitch),
+			hotSwitchSupportedByHarness: true,
+			mutationsDetected: [],
+			revokedCapabilitiesOrPermissions: [],
+			sensitiveDowngradeBlocked: false,
+			reason: `Compatible session "${existing.sessionId}" reuses native continuity cleanly.`,
+		};
+	}
+
+	const mutationsDetected: string[] = [
+		...added.map((id) => `add:${id}`),
+		...removed.map((id) => `remove:${id}`),
+		...(modelOrEffortChanged ? [`model_or_effort:${existing.model}->${params.targetModel}`] : []),
+		...(existing.projectId !== params.targetProjectId ? [`project:${existing.projectId}->${params.targetProjectId}`] : []),
+	];
+
+	// Determine whether every changed domain supports hot switch in this harness.
+	const anyHotCapSupported =
+		caps.supportsResumeWithHotMcpMutation ||
+		caps.supportsResumeWithHotSkillMutation ||
+		caps.supportsResumeWithHotInstructionMutation;
+	let hotMutationSupported =
+		anyHotCapSupported &&
+		!modelOrEffortChanged &&
+		existing.projectId === params.targetProjectId &&
+		(params.baseIdentityMatches ?? true);
+	if (hotMutationSupported && params.catalogById) {
+		for (const cid of [...added, ...removed]) {
+			const entry = params.catalogById.get(cid);
+			if (!entry) {
+				hotMutationSupported = false;
+				break;
+			}
+			if (entry.domain === "mcp_server" || entry.domain === "memory") {
+				if (!caps.supportsResumeWithHotMcpMutation) {
+					hotMutationSupported = false;
+					break;
+				}
+			} else if (entry.domain === "skill") {
+				if (!caps.supportsResumeWithHotSkillMutation) {
+					hotMutationSupported = false;
+					break;
+				}
+			} else if (entry.domain === "instruction") {
+				if (!caps.supportsResumeWithHotInstructionMutation) {
+					hotMutationSupported = false;
+					break;
+				}
+			}
+		}
+	} else if (hotMutationSupported) {
+		// Without catalog metadata, require full MCP + skill + instruction hot-mutation support.
+		hotMutationSupported =
+			caps.supportsResumeWithHotMcpMutation &&
+			caps.supportsResumeWithHotSkillMutation &&
+			caps.supportsResumeWithHotInstructionMutation;
+	}
+
+	if (params.allowHotBackpackSwitch && hotMutationSupported) {
+		return {
+			action: "authorized_hot_backpack_switch",
+			sourceSessionId: existing.sessionId,
+			targetHarness: targetHarnessNorm,
+			hotSwitchRequested: true,
+			hotSwitchSupportedByHarness: true,
+			mutationsDetected,
+			revokedCapabilitiesOrPermissions: [],
+			sensitiveDowngradeBlocked: false,
+			reason: `Authorized hot backpack switch on "${targetHarnessNorm}" session "${existing.sessionId}" (${mutationsDetected.join(", ")}).`,
+		};
+	}
+
+	return {
+		action: "mandatory_fresh_session",
+		sourceSessionId: existing.sessionId,
+		targetHarness: targetHarnessNorm,
+		hotSwitchRequested: Boolean(params.allowHotBackpackSwitch),
+		hotSwitchSupportedByHarness: hotMutationSupported,
+		mutationsDetected,
+		revokedCapabilitiesOrPermissions: [],
+		sensitiveDowngradeBlocked: false,
+		reason: params.allowHotBackpackSwitch && !hotMutationSupported
+			? `Mandatory fresh session: harness "${targetHarnessNorm}" does not support hot mutation for [${mutationsDetected.join(", ")}].`
+			: `Mandatory fresh session: backpack/model mismatch [${mutationsDetected.join(", ")}] with hot switch disabled.`,
 	};
 }
 

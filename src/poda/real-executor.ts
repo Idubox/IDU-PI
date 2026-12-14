@@ -64,7 +64,12 @@ import {
 	type CompiledBackpackCapsule,
 } from "./backpack-compiler.js";
 import type { DeliveredBackpackReport } from "./backpack-planner.js";
-import { readJsonAtomicWithIntegrity, writeJsonAtomic } from "./stores.js";
+import {
+	acquireSessionExecutionLock,
+	readJsonAtomicWithIntegrity,
+	SessionExecutionLockError,
+	writeJsonAtomic,
+} from "./stores.js";
 import type {
 	BillingKind,
 	DataClass,
@@ -265,6 +270,12 @@ export interface RealStockExecutorConfig {
 	ephemeralEnvProvider?: () => Record<string, string>;
 	/** Isolate Pi `PI_CODING_AGENT_DIR` inside capsule dir (minimal `settings.json` + sanitized `models.json`). */
 	isolatePiAgentDir?: boolean;
+	/** Dedicated persisted Pi `--session-dir` kept separate from disposable capsule config/auth dirs (P05.0). */
+	piSessionDir?: string;
+	/** Isolated cockpit Pi dir that worker capsules are strictly forbidden from sharing (P05.0). */
+	cockpitPiAgentDir?: string;
+	/** Optional state root dir for enforcing exclusive per-session execution locks across processes (P05.0). */
+	sessionLockStateRootDir?: string;
 	/** Sanitized single-provider definition written into isolated `PI_CODING_AGENT_DIR/models.json`. */
 	piAgentProviderConfig?: PrepareWorkerCapsuleOptions["piAgentProviderConfig"];
 	/** Remove unrelated `*_API_KEY` env vars from child process env so isolated harness cannot fall back to unapproved providers. */
@@ -408,9 +419,12 @@ export const REAL_HARNESS_DRIVERS: Record<SupportedRealStockHarness, RealHarness
 		transformBuiltArgs: (args, config, capsule) => {
 			const out: string[] = [];
 			const prov = config.modelAttestation.provider.trim();
+			const isolatedSessionDir =
+				capsule?.authorizedSessionDir ?? capsule?.envOverrides?.PI_CODING_AGENT_SESSION_DIR ?? null;
+			const enforceStatelessNoSession = Boolean(config.isolatePiAgentDir && !isolatedSessionDir);
 			for (let i = 0; i < args.length; i++) {
 				const cur = args[i];
-				if (cur === "--session-id" && config.isolatePiAgentDir) {
+				if (cur === "--session-id" && enforceStatelessNoSession) {
 					i += 1; // drop persistent --session-id when stateless --no-session is enforced
 					continue;
 				}
@@ -431,10 +445,18 @@ export const REAL_HARNESS_DRIVERS: Record<SupportedRealStockHarness, RealHarness
 			if (capsule?.envOverrides?.PI_CODING_AGENT_DIR && !out.includes("--agent-dir")) {
 				extra.push("--agent-dir", capsule.envOverrides.PI_CODING_AGENT_DIR);
 			}
+			if (isolatedSessionDir && !out.includes("--session-dir")) {
+				extra.push("--session-dir", isolatedSessionDir);
+			}
 			for (const flag of ["--no-prompt-templates", "--no-themes", "--no-approve"]) {
 				if (!out.includes(flag)) extra.push(flag);
 			}
-			if (config.isolatePiAgentDir && !out.includes("--session") && !out.includes("--fork") && !out.includes("--no-session")) {
+			if (
+				enforceStatelessNoSession &&
+				!out.includes("--session") &&
+				!out.includes("--fork") &&
+				!out.includes("--no-session")
+			) {
 				extra.push("--no-session");
 			}
 			out.splice(insertAt, 0, ...extra);
@@ -2074,6 +2096,61 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 	}
 
 	public async execute(plan: PodaExecutorPlan): Promise<PodaExecutorResponse> {
+		if (!this.config.sessionLockStateRootDir) {
+			return this.executeUnlocked(plan);
+		}
+		let lockHandle: { release: () => void } | null = null;
+		try {
+			lockHandle = acquireSessionExecutionLock(
+				this.config.sessionLockStateRootDir,
+				plan.sessionId,
+			);
+		} catch (err: unknown) {
+			if (err instanceof SessionExecutionLockError) {
+				return {
+					ok: false,
+					provenance: "real_stock_executor",
+					outcomeUnknown: false,
+					nativeSessionId: null,
+					summary: `Session execution lock refused concurrent execution: ${err.message}`,
+					changedFiles: [],
+					commitRef: null,
+					observedCacheWarmth: "unknown",
+					observedCacheReuseRatio: null,
+					firstStepCacheReuseRatio: null,
+					cacheReuseDenominatorKind: "unknown",
+					observedPrefixTokens: null,
+					observedCacheReadTokens: null,
+					observedCacheWriteTokens: null,
+					observedInputTokens: null,
+					observedOutputTokens: null,
+					observedReasoningTokens: null,
+					observedGrossTokens: null,
+					observedNewTokens: null,
+					processTermination: "preventive_gate_blocked",
+					interruptionCause: `session_execution_lock_busy:${err.status.blockedByActivePid ?? "unknown"}`,
+					agentProcessesStarted: 0,
+					streamStepEventsObserved: 0,
+					streamEventKind: this.driver.streamEventKind,
+					observedModelInferences: 0,
+					inferenceCountSemantics: "deterministic_zero",
+					meteredCostUsd: this.config.modelAttestation.billingKind === "subscription" ? null : 0,
+					additionalMonetarySpendUsd: 0,
+					apiEquivalentUsd: 0,
+					quotaDelta: null,
+					latencyMs: 0,
+				};
+			}
+			throw err;
+		}
+		try {
+			return await this.executeUnlocked(plan);
+		} finally {
+			lockHandle.release();
+		}
+	}
+
+	private async executeUnlocked(plan: PodaExecutorPlan): Promise<PodaExecutorResponse> {
 		const currentCumulative = this.getCumulativeUsage();
 		const beforeQuota = await this.readQuotaSnapshotIfSupported();
 		const gate = validatePreventiveGates({
@@ -2124,6 +2201,10 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 		// `ecosystemCatalog` are attached) OR pure stock S0 via `prepareWorkerCapsule` (0 MCPs, zero global config mutation).
 		const isIsolatedCodexHome =
 			this.harness === "codex" && this.config.codexCapsuleProfile === "isolated_codex_home";
+		const effectivePiSessionDir =
+			this.harness === "pi"
+				? (plan.authorizedSessionDir ?? this.config.piSessionDir ?? undefined)
+				: undefined;
 		const isLiveNonTest = !this.config.testCommandOverride;
 		const tCapsuleInitStart = Date.now();
 		let compiledBackpack: CompiledBackpackCapsule | null = null;
@@ -2149,6 +2230,10 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				requireCodexHomeOutsideTemp: this.config.requireCodexHomeOutsideTemp ?? isLiveNonTest,
 				requireCodexAuthLink: this.config.requireCodexAuthLink ?? isLiveNonTest,
 				preserveForResume: isIsolatedCodexHome,
+				isolatePiAgentDir: this.harness === "pi" ? (this.config.isolatePiAgentDir ?? true) : undefined,
+				piSessionDir: effectivePiSessionDir,
+				cockpitPiAgentDir: this.config.cockpitPiAgentDir,
+				piAgentProviderConfig: this.config.piAgentProviderConfig,
 			});
 			capsule = compiledBackpack.capsule;
 		} else {
@@ -2175,6 +2260,8 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				preserveForResume: isIsolatedCodexHome,
 				isolateOpenCodeDataHome: this.config.isolateOpenCodeDataHome,
 				isolatePiAgentDir: this.config.isolatePiAgentDir,
+				piSessionDir: effectivePiSessionDir,
+				cockpitPiAgentDir: this.config.cockpitPiAgentDir,
 				piAgentProviderConfig: this.config.piAgentProviderConfig,
 			});
 		}
