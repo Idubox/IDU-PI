@@ -85,7 +85,6 @@ const executor = new RealStockExecutorAdapter({
   cliVersion: P051_EXPECTED_PI_VERSION,
   workspacePath: wsDir,
   budgetLedgerPath: getDefaultBudgetLedgerPath(stateDir, "p051-live"),
-  sessionLockStateRootDir: stateDir,
   iduHome: iduCapsulesHome,
   dataClass: "D0",
   isolatePiAgentDir: true,
