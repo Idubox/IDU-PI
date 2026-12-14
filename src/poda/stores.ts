@@ -18,11 +18,15 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
 	appendFileSync,
+	chmodSync,
+	closeSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	openSync,
-	closeSync,
+	readdirSync,
 	readFileSync,
+	realpathSync,
 	renameSync,
 	rmSync,
 	statSync,
@@ -491,11 +495,149 @@ export class SessionExecutionLockError extends Error {
 	}
 }
 
+export function isContainedRealpath(
+	rootDir: string,
+	targetPath: string,
+): { contained: boolean; isSymlinkOrJunction: boolean; reason: string | null } {
+	const resolvedRoot = resolve(rootDir);
+	const resolvedTarget = resolve(targetPath);
+	const rootLexNorm = process.platform === "win32" ? resolvedRoot.toLowerCase() : resolvedRoot;
+	const targetLexNorm = process.platform === "win32" ? resolvedTarget.toLowerCase() : resolvedTarget;
+	if (targetLexNorm === rootLexNorm || !targetLexNorm.startsWith(`${rootLexNorm}${sep}`)) {
+		return {
+			contained: false,
+			isSymlinkOrJunction: false,
+			reason: `Path "${targetPath}" escapes lexical boundary "${rootDir}".`,
+		};
+	}
+	if (!existsSync(resolvedRoot) || !existsSync(resolvedTarget)) {
+		return { contained: true, isSymlinkOrJunction: false, reason: null };
+	}
+	try {
+		const targetLst = lstatSync(resolvedTarget);
+		if (targetLst.isSymbolicLink()) {
+			return {
+				contained: false,
+				isSymlinkOrJunction: true,
+				reason: `Target "${resolvedTarget}" is a symlink/junction (refused unsafe traversal).`,
+			};
+		}
+		const realRoot = realpathSync(resolvedRoot);
+		const realTarget = realpathSync(resolvedTarget);
+		const rrNorm = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
+		const rtNorm = process.platform === "win32" ? realTarget.toLowerCase() : realTarget;
+		if (rtNorm === rrNorm || !rtNorm.startsWith(`${rrNorm}${sep}`)) {
+			return {
+				contained: false,
+				isSymlinkOrJunction: true,
+				reason: `Resolved realpath "${realTarget}" escapes root "${realRoot}".`,
+			};
+		}
+		return { contained: true, isSymlinkOrJunction: false, reason: null };
+	} catch (err: unknown) {
+		return {
+			contained: false,
+			isSymlinkOrJunction: false,
+			reason: err instanceof Error ? err.message : String(err),
+		};
+	}
+}
+
+export function enforceRestrictivePermissions(targetPath: string, isDirectory: boolean): void {
+	try {
+		if (existsSync(targetPath)) {
+			chmodSync(targetPath, isDirectory ? 0o700 : 0o600);
+		}
+	} catch {
+		// Best-effort on Windows NTFS (mode bits are partial; container/ACL isolation still documented).
+	}
+}
+
+export function scanDirectoryForCredentialLeaks(dirPath: string): Array<{ file: string; matchCount: number }> {
+	if (!existsSync(dirPath)) return [];
+	const findings: Array<{ file: string; matchCount: number }> = [];
+	const walk = (cur: string) => {
+		for (const entry of readdirSync(cur, { withFileTypes: true })) {
+			if (entry.isSymbolicLink()) continue;
+			const full = join(cur, entry.name);
+			if (entry.isDirectory()) {
+				walk(full);
+				continue;
+			}
+			if (!entry.isFile()) continue;
+			try {
+				const raw = readFileSync(full, "utf8");
+				let hits = 0;
+				for (const re of SECRET_PATTERNS) {
+					const clone = new RegExp(re.source, re.flags);
+					const m = raw.match(clone);
+					if (m) hits += m.length;
+				}
+				if (hits > 0) findings.push({ file: full, matchCount: hits });
+			} catch {
+				// Ignore binary/unreadable files
+			}
+		}
+	};
+	walk(dirPath);
+	return findings;
+}
+
+const ACTIVE_IN_PROCESS_LOCKS = new Map<string, { ownerToken: string; pid: number; acquiredAt: number }>();
+
+function lockKeyNorm(lockPath: string): string {
+	const r = resolve(lockPath);
+	return process.platform === "win32" ? r.toLowerCase() : r;
+}
+
+export function isSessionExecutionLocked(
+	stateRootDir: string,
+	sessionId: string,
+	options?: {
+		staleMs?: number;
+		isPidAliveFn?: (pid: number) => boolean;
+		verifyPidIdentityFn?: (info: { pid: number; acquiredAt: number; ownerInstanceTag?: string }) => boolean;
+	},
+): boolean {
+	const lockPath = getSessionExecutionLockPath(stateRootDir, sessionId);
+	if (ACTIVE_IN_PROCESS_LOCKS.has(lockKeyNorm(lockPath))) {
+		return true;
+	}
+	if (!existsSync(lockPath)) return false;
+	const checkAlive = options?.isPidAliveFn ?? isProcessAlive;
+	const staleMs = options?.staleMs ?? 30_000;
+	try {
+		const st = statSync(lockPath);
+		const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as {
+			pid?: unknown;
+			acquiredAt?: unknown;
+			ownerInstanceTag?: unknown;
+		};
+		if (typeof parsed?.pid !== "number") {
+			return Date.now() - st.mtimeMs <= staleMs;
+		}
+		if (!checkAlive(parsed.pid)) return false;
+		if (
+			options?.verifyPidIdentityFn &&
+			!options.verifyPidIdentityFn({
+				pid: parsed.pid,
+				acquiredAt: typeof parsed.acquiredAt === "number" ? parsed.acquiredAt : st.mtimeMs,
+				ownerInstanceTag:
+					typeof parsed.ownerInstanceTag === "string" ? parsed.ownerInstanceTag : undefined,
+			})
+		) {
+			return false;
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Acquires an exclusive advisory lock for executing/resuming a single `sessionId`.
- * Reuses the PID-liveness check and atomic reclaim pattern from `withFileLock`
- * so concurrent active executions on the same session fail closed cleanly, while
- * locks left by crashed processes are safely reclaimed.
+ * Protects against concurrent processes, same-process double locks, crashed locks,
+ * and OS PID reuse via optional PID-identity verification.
  */
 export function acquireSessionExecutionLock(
 	stateRootDir: string,
@@ -505,32 +647,63 @@ export function acquireSessionExecutionLock(
 		maxWaitAttempts?: number;
 		waitIntervalMs?: number;
 		ownerPid?: number;
+		ownerInstanceTag?: string;
 		isPidAliveFn?: (pid: number) => boolean;
+		verifyPidIdentityFn?: (info: { pid: number; acquiredAt: number; ownerInstanceTag?: string }) => boolean;
 	},
 ): { status: SessionLockStatus; release: () => void } {
 	const lockPath = getSessionExecutionLockPath(stateRootDir, sessionId);
-	mkdirSync(dirname(lockPath), { recursive: true });
+	const key = lockKeyNorm(lockPath);
+	const ownerPid = options?.ownerPid ?? process.pid;
+
+	// Fail closed immediately on double-locking inside the same process/PID.
+	const existingInProc = ACTIVE_IN_PROCESS_LOCKS.get(key);
+	if (existingInProc && existingInProc.pid === ownerPid) {
+		throw new SessionExecutionLockError(
+			`Double lock refused for session "${sessionId}" inside PID ${ownerPid}.`,
+			{
+				sessionId,
+				lockPath,
+				acquired: false,
+				ownerPid,
+				blockedByActivePid: existingInProc.pid,
+			},
+		);
+	}
+
+	const locksDir = dirname(lockPath);
+	mkdirSync(locksDir, { recursive: true });
+	enforceRestrictivePermissions(locksDir, true);
 	const staleMs = options?.staleMs ?? 30_000;
 	const maxAttempts = options?.maxWaitAttempts ?? 1;
 	const waitIntervalMs = options?.waitIntervalMs ?? 2;
 	const checkAlive = options?.isPidAliveFn ?? isProcessAlive;
-	const ownerPid = options?.ownerPid ?? process.pid;
 	const ownerToken = randomUUID();
+	const ownerInstanceTag = options?.ownerInstanceTag ?? `${process.pid}-${process.hrtime.bigint().toString()}`;
 
 	let lastBlockedByPid: number | null = null;
 	let reclaimRetries = 0;
 	for (let attempt = 0; attempt < maxAttempts + reclaimRetries; attempt++) {
 		try {
-			const fd = openSync(lockPath, "wx");
+			const acquiredAt = Date.now();
+			const fd = openSync(lockPath, "wx", 0o600);
 			try {
 				writeFileSync(
 					fd,
-					JSON.stringify({ pid: ownerPid, ownerToken, sessionId, acquiredAt: Date.now() }),
+					JSON.stringify({
+						pid: ownerPid,
+						ownerToken,
+						ownerInstanceTag,
+						sessionId,
+						acquiredAt,
+					}),
 					"utf8",
 				);
 			} finally {
 				closeSync(fd);
 			}
+			enforceRestrictivePermissions(lockPath, false);
+			ACTIVE_IN_PROCESS_LOCKS.set(key, { ownerToken, pid: ownerPid, acquiredAt });
 			const status: SessionLockStatus = {
 				sessionId,
 				lockPath,
@@ -541,6 +714,10 @@ export function acquireSessionExecutionLock(
 			return {
 				status,
 				release: () => {
+					const active = ACTIVE_IN_PROCESS_LOCKS.get(key);
+					if (active?.ownerToken === ownerToken) {
+						ACTIVE_IN_PROCESS_LOCKS.delete(key);
+					}
 					try {
 						const current = JSON.parse(readFileSync(lockPath, "utf8")) as { ownerToken?: string };
 						if (current?.ownerToken === ownerToken) {
@@ -556,18 +733,35 @@ export function acquireSessionExecutionLock(
 			if (code !== "EEXIST") throw err;
 
 			let lockOwnerPid: number | null = null;
+			let lockAcquiredAt: number | null = null;
+			let lockInstanceTag: string | undefined;
 			let mtimeMs = Date.now();
 			try {
 				const st = statSync(lockPath);
 				mtimeMs = st.mtimeMs;
-				const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown };
+				const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as {
+					pid?: unknown;
+					acquiredAt?: unknown;
+					ownerInstanceTag?: unknown;
+				};
 				if (typeof parsed?.pid === "number") lockOwnerPid = parsed.pid;
+				if (typeof parsed?.acquiredAt === "number") lockAcquiredAt = parsed.acquiredAt;
+				if (typeof parsed?.ownerInstanceTag === "string") lockInstanceTag = parsed.ownerInstanceTag;
 			} catch {
 				// Partial/corrupt lock: check staleness only.
 			}
 			const ownerDead = lockOwnerPid !== null && !checkAlive(lockOwnerPid);
+			const pidReused =
+				lockOwnerPid !== null &&
+				checkAlive(lockOwnerPid) &&
+				options?.verifyPidIdentityFn !== undefined &&
+				!options.verifyPidIdentityFn({
+					pid: lockOwnerPid,
+					acquiredAt: lockAcquiredAt ?? mtimeMs,
+					ownerInstanceTag: lockInstanceTag,
+				});
 			const corruptAndStale = lockOwnerPid === null && Date.now() - mtimeMs > staleMs;
-			if (ownerDead || corruptAndStale) {
+			if (ownerDead || pidReused || corruptAndStale) {
 				const tombPath = `${lockPath}.reclaim.${process.pid}.${randomUUID().slice(0, 8)}`;
 				try {
 					renameSync(lockPath, tombPath);
@@ -642,12 +836,19 @@ export function pruneOperationalSessions(
 	let retainedCount = 0;
 	for (const rec of sortedDesc) {
 		const isActive = Boolean(policy.preserveActiveSession && state.activeSessionId === rec.sessionId);
+		const isLocked = isSessionExecutionLocked(stateRootDir, rec.sessionId);
 		const lastActiveMs = Date.parse(rec.lastActiveAt || rec.createdAt || "");
 		const ageMs = Number.isFinite(lastActiveMs) ? Math.max(0, nowMs - lastActiveMs) : 0;
 		const expiredByAge = policy.maxIdleAgeMs > 0 && ageMs > policy.maxIdleAgeMs;
 		const overMaxCount =
 			policy.maxSessionsPerConversation >= 0 && retainedCount >= policy.maxSessionsPerConversation;
 
+		if (isLocked) {
+			keptSessionIds.push(rec.sessionId);
+			keptReasonBySessionId[rec.sessionId] = "execution_lock_active";
+			retainedCount += 1;
+			continue;
+		}
 		if (isActive) {
 			keptSessionIds.push(rec.sessionId);
 			keptReasonBySessionId[rec.sessionId] = "active_session_preserved";
@@ -659,14 +860,17 @@ export function pruneOperationalSessions(
 			delete state.sessions[rec.sessionId];
 			if (policy.deleteAuthorizedSessionDirsOnPrune && rec.authorizedSessionDir) {
 				const resolvedDir = resolve(rec.authorizedSessionDir);
-				const resolvedNorm = process.platform === "win32" ? resolvedDir.toLowerCase() : resolvedDir;
-				if (resolvedNorm.startsWith(`${sessionsRootNorm}${sep}`) && existsSync(resolvedDir)) {
+				const containment = isContainedRealpath(sessionsRoot, resolvedDir);
+				if (containment.contained && existsSync(resolvedDir)) {
 					try {
 						rmSync(resolvedDir, { recursive: true, force: true });
 						removedSessionDirs.push(resolvedDir);
 					} catch {
 						// Best-effort bounded cleanup
 					}
+				} else if (containment.isSymlinkOrJunction && existsSync(resolvedDir)) {
+					// Refused recursive deletion across symlink/junction escaping sessions root!
+					keptReasonBySessionId[rec.sessionId] = `symlink_or_junction_escape_blocked:${containment.reason ?? ""}`;
 				}
 			}
 			continue;
@@ -675,6 +879,8 @@ export function pruneOperationalSessions(
 		keptReasonBySessionId[rec.sessionId] = "within_retention_window";
 		retainedCount += 1;
 	}
+
+	void sessionsRootNorm;
 
 	return {
 		evaluatedAt: new Date(nowMs).toISOString(),

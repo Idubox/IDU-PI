@@ -450,10 +450,16 @@ export const PI_BACKPACK_COMPILER: BackpackHarnessCompiler = {
 			verifiedDeliveredIds.push("memory:engram-readonly");
 		}
 
+		// Pi v1.10.0 does NOT support `--mcp-config` on CLI args: if MCPs were materialized into
+		// `capsule.mcpConfigPath`, mirror `mcp.json` cleanly inside isolated `PI_CODING_AGENT_DIR` so
+		// Pi's built-in MCP loader reads ONLY the authorized allowlist (never `~/.pi/agent/mcp.json`).
 		let instructionsFile: string | null = null;
 		let skillFiles: string[] = [];
 		const piAgentDir = capsule.envOverrides.PI_CODING_AGENT_DIR;
 		if (piAgentDir && existsSync(piAgentDir)) {
+			if (capsule.mcpConfigPath && existsSync(capsule.mcpConfigPath) && resolvedLower.size > 0) {
+				writeFileSync(join(piAgentDir, "mcp.json"), readFileSync(capsule.mcpConfigPath, "utf8"), "utf8");
+			}
 			const matSkills = materializeSkillsInsideDir(join(piAgentDir, "skills"), items.skills);
 			skillFiles = matSkills.skillFiles;
 			verifiedDeliveredIds.push(...matSkills.deliveredSkillIds);

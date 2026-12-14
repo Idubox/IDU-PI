@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { getIduHome } from "./config-defaults.js";
@@ -1025,7 +1025,18 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 							`Pi session storage violation: PI_CODING_AGENT_SESSION_DIR ("${resolvedSessionDir}") must stay separated from disposable PI_CODING_AGENT_DIR ("${isolatedPiAgentDir}").`,
 						);
 					}
+					if (existsSync(resolvedSessionDir) && lstatSync(resolvedSessionDir).isSymbolicLink()) {
+						throw new Error(
+							`Pi session storage violation: PI_CODING_AGENT_SESSION_DIR ("${resolvedSessionDir}") must not be a symlink/junction.`,
+						);
+					}
 					mkdirSync(resolvedSessionDir, { recursive: true });
+					try {
+						chmodSync(resolvedSessionDir, 0o700);
+						chmodSync(isolatedPiAgentDir, 0o700);
+					} catch {
+						// Best effort on win32
+					}
 					envOverrides.PI_CODING_AGENT_SESSION_DIR = resolvedSessionDir;
 				}
 				piResiduals.push(
@@ -1266,6 +1277,20 @@ export function cleanupWorkerCapsule(capsuleDir?: string, iduHome?: string): boo
 	}
 	if (!existsSync(target)) return false;
 	try {
+		if (existsSync(root) && lstatSync(target).isSymbolicLink()) {
+			// Refuse recursive deletion across symlinks/junctions: unlink the link entry itself ONLY if inside root.
+			unlinkSync(target);
+			return true;
+		}
+		if (existsSync(root)) {
+			const realRoot = realpathSync(root);
+			const realTarget = realpathSync(target);
+			const rrNorm = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
+			const rtNorm = process.platform === "win32" ? realTarget.toLowerCase() : realTarget;
+			if (rtNorm === rrNorm || !rtNorm.startsWith(`${rrNorm}${sep}`)) {
+				return false;
+			}
+		}
 		// Unlock NTFS/POSIX read-only ACL and perform best-effort logical overwrite + unlink
 		// (not an absolute physical erasure guarantee on SSD/NTFS) before directory removal.
 		bestEffortOverwriteAndUnlink(join(target, "auth.json"));

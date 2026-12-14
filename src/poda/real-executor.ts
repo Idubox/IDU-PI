@@ -38,6 +38,7 @@
  *    auto-retries operations with unknown outcomes.
  */
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -272,6 +273,12 @@ export interface RealStockExecutorConfig {
 	isolatePiAgentDir?: boolean;
 	/** Dedicated persisted Pi `--session-dir` kept separate from disposable capsule config/auth dirs (P05.0). */
 	piSessionDir?: string;
+	/** Optional explicit Pi `--tools` allowlist reloaded fresh on start/resume (e.g. `["read","edit","write"]`). */
+	piTools?: string[];
+	/** Optional explicit Pi `--skill` files/dirs loaded per launch (in addition to `PI_BACKPACK_COMPILER`). */
+	piSkills?: string[];
+	/** Optional explicit Pi `--append-system-prompt` text/file injected fresh on start/resume. */
+	piAppendSystemPrompt?: string;
 	/** Isolated cockpit Pi dir that worker capsules are strictly forbidden from sharing (P05.0). */
 	cockpitPiAgentDir?: string;
 	/** Optional state root dir for enforcing exclusive per-session execution locks across processes (P05.0). */
@@ -428,6 +435,12 @@ export const REAL_HARNESS_DRIVERS: Record<SupportedRealStockHarness, RealHarness
 					i += 1; // drop persistent --session-id when stateless --no-session is enforced
 					continue;
 				}
+				// Verified from Pi v1.10.0 `dist/cli/args.js`: `--mcp-config` is NOT supported;
+				// strip any phantom `--mcp-config <path>` emitted by generic builder.
+				if (cur === "--mcp-config" && i + 1 < args.length) {
+					i += 1;
+					continue;
+				}
 				if (cur === "--model" && i + 1 < args.length) {
 					let nextModel = args[i + 1];
 					const prefix = `${prov}/`;
@@ -447,6 +460,20 @@ export const REAL_HARNESS_DRIVERS: Record<SupportedRealStockHarness, RealHarness
 			}
 			if (isolatedSessionDir && !out.includes("--session-dir")) {
 				extra.push("--session-dir", isolatedSessionDir);
+			}
+			if (config.piTools && config.piTools.length > 0 && !out.includes("--tools")) {
+				extra.push("--tools", config.piTools.join(","));
+			}
+			if (config.piSkills && config.piSkills.length > 0) {
+				// Replace `--no-skills` when explicit verified skill paths are attached
+				const noSkillsIdx = out.indexOf("--no-skills");
+				if (noSkillsIdx >= 0) out.splice(noSkillsIdx, 1);
+				for (const sk of config.piSkills) {
+					extra.push("--skill", sk);
+				}
+			}
+			if (config.piAppendSystemPrompt && !out.includes("--append-system-prompt")) {
+				extra.push("--append-system-prompt", config.piAppendSystemPrompt);
 			}
 			for (const flag of ["--no-prompt-templates", "--no-themes", "--no-approve"]) {
 				if (!out.includes(flag)) extra.push(flag);
@@ -1962,6 +1989,8 @@ export interface ToolStreamSizeTelemetry {
 
 export interface RealExecutorAuditArtifact {
 	harness: SupportedRealStockHarness;
+	/** Effective model provider strictly separated from CLI harness (e.g. `commandcode` on `pi`). */
+	provider: string;
 	command: string;
 	args: string[];
 	/** Config-level capsule isolation (`certified` for OpenCode S0, `stock_with_residuals` for Codex S0). */
@@ -2369,8 +2398,14 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 		const extraCodexOverrides = this.driver.buildExtraCodexConfigOverrides
 			? this.driver.buildExtraCodexConfigOverrides(this.config)
 			: [];
+		// Keep Pi's native UUID session identifier strictly distinct from PODA's internal `plan.sessionId`
+		// whenever Pi continuity uses a dedicated `--session-dir` (Turn 1 creates native UUID, Turn 2+ resumes it).
+		const effectiveNativeTargetForPi =
+			this.harness === "pi" && effectivePiSessionDir
+				? (plan.resumed ? (plan.nativeSessionId ?? randomUUID()) : randomUUID())
+				: plan.sessionId;
 		const built = buildWorkerArgs(profile, plan.prompt, [], minimalConfig, {
-			sessionId: plan.sessionId,
+			sessionId: this.harness === "pi" ? effectiveNativeTargetForPi : plan.sessionId,
 			nativeSessionId: plan.resumed ? (plan.nativeSessionId ?? undefined) : undefined,
 			isResumed: plan.resumed,
 			stock: true,
@@ -3083,6 +3118,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 					: true;
 			this.auditLog.push({
 				harness: this.harness,
+				provider: this.config.modelAttestation.provider,
 				command: spawnTarget.command,
 				args: this.config.testCommandOverride ? finalArgs : spawnTarget.args,
 				capsuleIsolation: capsule.manifest.isolation,

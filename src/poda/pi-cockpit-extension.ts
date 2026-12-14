@@ -13,11 +13,13 @@
  * 5. Enforces strict directory separation between cockpit `PI_CODING_AGENT_DIR` and
  *    worker capsules (never sharing global `~/.pi/agent` or worker capsule dirs).
  */
+import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type { RouteCandidate } from "../routing-advisor.js";
 import type { PodaController } from "./controller.js";
 import { HARNESS_RESUME_CAPABILITIES } from "./backpack-planner.js";
+import { scanDirectoryForCredentialLeaks } from "./stores.js";
 import type {
 	PodaCockpitAdapter,
 	PodaConversationTurn,
@@ -72,6 +74,12 @@ export interface PiExtensionHostApi {
 		event: "before_agent_start",
 		handler: (event: PiBeforeAgentStartEvent, ctx: PiExtensionContext) => Promise<unknown> | unknown,
 	): void;
+	on(
+		event: "before_provider_request" | "context" | "session_start",
+		handler: (event: any, ctx: PiExtensionContext) => Promise<any> | any,
+	): void;
+	on(event: string, handler: (...args: any[]) => any): void;
+	setActiveTools?(toolNames: string[]): void;
 	registerCommand?(
 		name: string,
 		options: {
@@ -100,6 +108,8 @@ export class PodaCockpitIsolationError extends Error {
 
 export interface PiCockpitStatusSnapshot {
 	cockpitId: string;
+	/** Cockpit host harness (`"pi"`), strictly distinct from executor harness & provider. */
+	cockpitHarness: "pi";
 	conversationId: string;
 	podaAvailable: boolean;
 	activeHarness: string | null;
@@ -117,6 +127,55 @@ export interface PiCockpitStatusSnapshot {
 	pendingUnknownOutcomes: number;
 	cancelled: boolean;
 	lastFailureReason: string | null;
+}
+
+/**
+ * Materializes a zero-credential, non-routable isolated `PI_CODING_AGENT_DIR`
+ * for the PODA Pi cockpit host:
+ *  - removes any `auth.json` if present (cockpit MUST hold zero generative credentials),
+ *  - writes `{ providers: {} }` in `models.json` (no usable fallback models/endpoints),
+ *  - disables packages, skills, prompts, and themes (`settings.json`),
+ *  - verifies zero secret patterns inside the directory.
+ */
+export function createIsolatedCockpitAgentDir(
+	cockpitPiAgentDir: string,
+	homeDir?: string,
+): { dir: string; credentialLeaks: number } {
+	assertCockpitAgentDirIsolated({ cockpitPiAgentDir, homeDir });
+	const dir = resolve(cockpitPiAgentDir);
+	mkdirSync(dir, { recursive: true });
+	const authJsonPath = join(dir, "auth.json");
+	if (existsSync(authJsonPath)) {
+		rmSync(authJsonPath, { force: true });
+	}
+	const modelsPath = join(dir, "models.json");
+	const settingsPath = join(dir, "settings.json");
+	writeFileSync(modelsPath, `${JSON.stringify({ providers: {} }, null, 2)}\n`, "utf8");
+	writeFileSync(
+		settingsPath,
+		`${JSON.stringify(
+			{
+				quietStartup: true,
+				packages: [],
+				extensions: [],
+				skills: [],
+				prompts: [],
+				themes: [],
+			},
+			null,
+			2,
+		)}\n`,
+		"utf8",
+	);
+	try {
+		chmodSync(dir, 0o700);
+		chmodSync(modelsPath, 0o600);
+		chmodSync(settingsPath, 0o600);
+	} catch {
+		// Best effort on NTFS
+	}
+	const leaks = scanDirectoryForCredentialLeaks(dir);
+	return { dir, credentialLeaks: leaks.length };
 }
 
 export interface PiCockpitExtensionConfig {
@@ -208,6 +267,7 @@ export class PiExtensionCockpitAdapter implements PodaCockpitAdapter {
 		const cand = candId ? this.config.candidatesById?.get(candId) : undefined;
 		return {
 			cockpitId: this.cockpitId,
+			cockpitHarness: "pi",
 			conversationId: opState?.conversationId ?? "unavailable",
 			podaAvailable: Boolean(ctrl),
 			activeHarness: activeSess?.identity.harness ?? cand?.harness ?? null,
@@ -255,11 +315,11 @@ export class PiExtensionCockpitAdapter implements PodaCockpitAdapter {
 	private updateUi(ctx: PiExtensionContext): void {
 		const snap = this.getStatusSnapshot();
 		const statusLine = snap.podaAvailable
-			? `PODA:${snap.activeHarness ?? "idle"}/${snap.activeModel ?? "none"} sess=${snap.activeSessionId ?? "new"} unk=${snap.pendingUnknownOutcomes}${snap.cancelled ? " [CANCELLED]" : ""}`
-			: `PODA:UNAVAILABLE (fail-closed; native LLM blocked)`;
+			? `PODA[cockpit=${snap.cockpitHarness}]:exec=${snap.activeHarness ?? "idle"}|prov=${snap.activeProvider ?? "unknown"}|model=${snap.activeModel ?? "none"} sess=${snap.activeSessionId ?? "new"} unk=${snap.pendingUnknownOutcomes}${snap.cancelled ? " [CANCELLED]" : ""}`
+			: `PODA[cockpit=${snap.cockpitHarness}]:UNAVAILABLE (fail-closed; native LLM blocked)`;
 		const widgetLines = [
-			`PODA Cockpit (${snap.cockpitId}) | conv=${snap.conversationId} | poda=${snap.podaAvailable ? "online" : "OFFLINE"}`,
-			`Executor=${snap.activeHarness ?? "none"} Provider=${snap.activeProvider ?? "unknown"} Model=${snap.activeModel ?? "none"}`,
+			`PODA Cockpit (${snap.cockpitId}, hostHarness=${snap.cockpitHarness}) | conv=${snap.conversationId} | poda=${snap.podaAvailable ? "online" : "OFFLINE"}`,
+			`ExecHarness=${snap.activeHarness ?? "none"} Provider=${snap.activeProvider ?? "unknown"} Model=${snap.activeModel ?? "none"}`,
 			`Session=${snap.activeSessionId ?? "none"} Continuity=${snap.continuityOutcome ?? "n/a"} Backpack=${snap.backpackFingerprint ?? "none"}`,
 			`Usage: gross=${snap.grossTokens ?? "unknown"} new=${snap.newTokens ?? "unknown"} firstStepCache=${snap.firstStepCacheReuseRatio ?? "unknown"} fullCache=${snap.cacheReuseRatio ?? "unknown"} pendingUnknown=${snap.pendingUnknownOutcomes}`,
 			...(snap.lastFailureReason ? [`Notice: ${snap.lastFailureReason}`] : []),
@@ -270,82 +330,145 @@ export class PiExtensionCockpitAdapter implements PodaCockpitAdapter {
 	}
 
 	/**
-	 * Binds Pi v1.10.0 extension hooks:
-	 * - `input` intercepts ALL non-slash prompts and returns `{ action: "handled" }`.
-	 * - `before_agent_start` enforces fail-closed block if any caller attempts
-	 *   to enter Pi's native LLM loop directly (e.g. when PODA is offline).
+	 * Binds Pi v1.10.0 extension hooks with strict fail-closed defense-in-depth:
+	 * - `input` intercepts ALL non-slash prompts inside a guaranteed outer try/catch
+	 *   and ALWAYS returns `{ action: "handled" }` (even if controller is unavailable
+	 *   or throws — preventing Pi's `ExtensionRunner.emitInput` catch block from
+	 *   falling back to `{ action: "continue" }`).
+	 * - `before_agent_start`, `context`, `before_provider_request`, and `session_start`
+	 *   clear active tools, neutralize payloads, call `ctx.abort?.()`, AND signal
+	 *   `PodaCockpitNativeInferenceBlockedError` rather than relying solely on exceptions
+	 *   in `before_agent_start` (which Pi's `ExtensionRunner.emitBeforeAgentStart` catches!).
 	 */
 	public attach(pi: PiExtensionHostApi): void {
-		pi.on("input", async (event, ctx): Promise<PiInputEventResult> => {
-			if (event.text.trim().startsWith("/poda-")) {
-				return { action: "continue" };
-			}
-			// Fail closed whenever PODA controller is unavailable: NEVER fall back to Pi's native LLM!
-			if (!this.config.controller) {
-				this.lastFailureReason =
-					"PODA controller unavailable: blocked native Pi inference fail-closed.";
-				this.updateUi(ctx);
-				ctx.ui.notify?.(this.lastFailureReason, "error");
-				return { action: "handled" };
-			}
-
-			if (this.cancelled) {
-				this.lastFailureReason =
-					"Turn blocked: cockpit cancellation active (call resetCancel or /poda-resume before dispatching).";
-				this.updateUi(ctx);
-				ctx.ui.notify?.(this.lastFailureReason, "warning");
-				return { action: "handled" };
-			}
-
-			const opState = this.config.controller.getOperationalState();
-			if (opState.pendingUnknownOutcomes.length > 0) {
-				const pending = opState.pendingUnknownOutcomes[0];
-				ctx.ui.notify?.(
-					`Pending unknown outcome on task "${pending.taskId}" (${pending.capabilityOrHarness}); never auto-retrying.`,
-					"warning",
-				);
-			}
-
-			this.abortController = new AbortController();
-			this.turnCounter += 1;
+		pi.on("session_start", (_event, ctx) => {
 			try {
-				const partial = this.config.buildTurnInput(event.text, this.turnCounter);
-				const turn = await this.config.controller.handleTurn({
-					...partial,
-					prompt: event.text,
-				});
-				if (this.abortController.signal.aborted) {
-					this.lastFailureReason = "Operation aborted by operator.";
-				} else {
-					this.lastFailureReason = null;
-				}
-				this.lastTurn = turn;
-				pi.appendEntry?.("poda-cockpit-turn", {
-					turnNumber: turn.turnNumber,
-					experienceId: turn.experienceId,
-					route: turn.route.recommendedRoute,
-					reusedSessionId: turn.route.reusedSessionId,
-				});
+				pi.setActiveTools?.([]);
 				this.updateUi(ctx);
-				ctx.ui.notify?.(this.renderTurnResult(turn), "info");
-			} catch (err: unknown) {
-				this.lastFailureReason =
-					err instanceof Error ? err.message : String(err);
-				this.updateUi(ctx);
-				ctx.ui.notify?.(`PODA fail-closed error: ${this.lastFailureReason}`, "error");
-			} finally {
-				this.abortController = null;
+			} catch {
+				// Never propagate from startup hook
 			}
-			return { action: "handled" };
+		});
+
+		pi.on("input", async (event, ctx): Promise<PiInputEventResult> => {
+			try {
+				if (event.text.trim().startsWith("/poda-")) {
+					return { action: "continue" };
+				}
+				// Fail closed whenever PODA controller is unavailable: NEVER fall back to Pi's native LLM!
+				if (!this.config.controller) {
+					this.lastFailureReason =
+						"PODA controller unavailable: blocked native Pi inference fail-closed.";
+					this.updateUi(ctx);
+					ctx.ui.notify?.(this.lastFailureReason, "error");
+					return { action: "handled" };
+				}
+
+				if (this.cancelled) {
+					this.lastFailureReason =
+						"Turn blocked: cockpit cancellation active (call resetCancel or /poda-resume before dispatching).";
+					this.updateUi(ctx);
+					ctx.ui.notify?.(this.lastFailureReason, "warning");
+					return { action: "handled" };
+				}
+
+				const opState = this.config.controller.getOperationalState();
+				if (opState.pendingUnknownOutcomes.length > 0) {
+					const pending = opState.pendingUnknownOutcomes[0];
+					ctx.ui.notify?.(
+						`Pending unknown outcome on task "${pending.taskId}" (${pending.capabilityOrHarness}); never auto-retrying.`,
+						"warning",
+					);
+				}
+
+				this.abortController = new AbortController();
+				this.turnCounter += 1;
+				try {
+					const partial = this.config.buildTurnInput(event.text, this.turnCounter);
+					const turn = await this.config.controller.handleTurn({
+						...partial,
+						prompt: event.text,
+					});
+					if (this.abortController.signal.aborted) {
+						this.lastFailureReason = "Operation aborted by operator.";
+					} else {
+						this.lastFailureReason = null;
+					}
+					this.lastTurn = turn;
+					pi.appendEntry?.("poda-cockpit-turn", {
+						turnNumber: turn.turnNumber,
+						experienceId: turn.experienceId,
+						route: turn.route.recommendedRoute,
+						reusedSessionId: turn.route.reusedSessionId,
+					});
+					this.updateUi(ctx);
+					ctx.ui.notify?.(this.renderTurnResult(turn), "info");
+				} catch (err: unknown) {
+					this.lastFailureReason =
+						err instanceof Error ? err.message : String(err);
+					this.updateUi(ctx);
+					ctx.ui.notify?.(`PODA fail-closed error: ${this.lastFailureReason}`, "error");
+				} finally {
+					this.abortController = null;
+				}
+				return { action: "handled" };
+			} catch (outerErr: unknown) {
+				// Critical: Pi ExtensionRunner falls back to `continue` if `input` throws!
+				this.lastFailureReason =
+					outerErr instanceof Error ? outerErr.message : String(outerErr);
+				try {
+					this.updateUi(ctx);
+				} catch {
+					// Best-effort UI notice
+				}
+				return { action: "handled" };
+			}
+		});
+
+		pi.on("context", (_event, ctx) => {
+			try {
+				pi.setActiveTools?.([]);
+				ctx.abort?.();
+			} catch {
+				// Ignore
+			}
+			return { messages: [] };
+		});
+
+		pi.on("before_provider_request", (_event, ctx) => {
+			const msg = `Blocked unauthorized native Pi provider HTTP payload inside cockpit "${this.cockpitId}".`;
+			this.interceptedNativeStartBlocks.push("before_provider_request");
+			this.lastFailureReason = msg;
+			try {
+				ctx.abort?.();
+			} catch {
+				// `abort()` may throw outside command context; neutralize payload unconditionally below.
+			}
+			try {
+				this.updateUi(ctx);
+			} catch {
+				// Ignore
+			}
+			// Nullify payload as defense-in-depth (alongside zero auth.json & empty models.json)
+			return { blockedByPodaCockpit: true, messages: [] };
 		});
 
 		pi.on("before_agent_start", (event, ctx) => {
-			// Defense-in-depth: PODA Pi cockpit MUST NEVER run native Pi LLM turns!
+			// Defense-in-depth: strip tools + abort agent run + report block (never rely on throw alone).
 			const msg = `Blocked unauthorized native Pi LLM turn ("before_agent_start" intercepted; cockpit "${this.cockpitId}" owns routing through PODA controller only).`;
 			this.interceptedNativeStartBlocks.push(event.prompt ?? "(custom)");
 			this.lastFailureReason = msg;
-			ctx.abort?.();
-			this.updateUi(ctx);
+			try {
+				pi.setActiveTools?.([]);
+				ctx.abort?.();
+			} catch {
+				// `abort()` may not be available in all contexts
+			}
+			try {
+				this.updateUi(ctx);
+			} catch {
+				// Ignore
+			}
 			throw new PodaCockpitNativeInferenceBlockedError(msg);
 		});
 
