@@ -746,6 +746,9 @@ test("P04.3-A.5 #5: Small single-unit repair validation stays dry-run by default
 		assert.equal(summary.offlineRepairCheck.briefContainsTypeOnlyLine, true);
 		assert.equal(summary.offlineRepairCheck.coverageReport.sufficientForMission, true);
 		assert.equal(summary.controllerDryCheckPassed, true);
+		assert.equal(summary.liveSemanticPreservation.effectiveTypeOnlyImportsPreservedInPrompt, true);
+		assert.equal(summary.liveSemanticPreservation.nineCategoryCoverage?.sufficientForMission, true);
+		assert.equal(summary.predictiveAudit.shadowPredictionChecksumBeforeExecVerified, true);
 	} finally {
 		safeRm(dir);
 	}

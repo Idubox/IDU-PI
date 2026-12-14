@@ -36,6 +36,8 @@ const enableCommandCodeLocal = process.argv.includes("--enable-commandcode-local
 const executeCommandCodeA1A2 = process.argv.includes("--execute-commandcode-a1-a2");
 const executePiP1P2 = process.argv.includes("--execute-pi-p1-p2");
 const executeP043A4Live = process.argv.includes("--execute-p043a4-live");
+const executeP043A5Live = process.argv.includes("--execute-p043a5-live");
+const priorP043A4Dir = parseArg("--p043a4-dir", "");
 
 mkdirSync(outputDir, { recursive: true });
 if (pilotMode === "p043a5") {
@@ -43,7 +45,9 @@ if (pilotMode === "p043a5") {
     runId,
     commitRef,
     outputDir,
-    executeLive: false,
+    priorP043A4EvidenceDir: priorP043A4Dir || null,
+    executeLive: executeP043A5Live,
+    liveAuthorizationToken: executeP043A5Live ? "EXPLICIT_LIVE_AUTHORIZED" : undefined,
   });
   console.log(JSON.stringify({
     blockId: summary.blockId,
@@ -54,13 +58,18 @@ if (pilotMode === "p043a5") {
     targetUnitId: summary.targetUnitId,
     targetVariantId: summary.targetVariantId,
     preflightEligible: summary.preflight.eligible,
+    status: summary.executionTelemetry.status,
+    blockingReasons: summary.executionTelemetry.blockingReasons,
     offlineRepairCheck: {
       resolverOk: summary.offlineRepairCheck.resolverOk,
       typeOnlyImportsMatched: summary.offlineRepairCheck.typeOnlyImportsMatched,
       briefContainsTypeOnlyLine: summary.offlineRepairCheck.briefContainsTypeOnlyLine,
       sufficientForMission: summary.offlineRepairCheck.coverageReport.sufficientForMission,
     },
-    controllerDryCheckPassed: summary.controllerDryCheckPassed,
+    effectiveTypeOnlyImportsPreservedInPrompt: summary.liveSemanticPreservation.effectiveTypeOnlyImportsPreservedInPrompt,
+    verifiedPass: summary.verifiedPass,
+    runtimeOutputOk: summary.runtimeOutputOk,
+    impactReportOk: summary.impactReportOk,
     processesStarted: summary.processesStarted,
     additionalMonetarySpendUsd: summary.additionalMonetarySpendUsd,
     outputDir,
