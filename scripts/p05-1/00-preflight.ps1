@@ -107,7 +107,10 @@ import {
   runP051Preflight,
   verifyP051BaselineExpectedDefect,
 } from "./dist/src/poda/p05-1-continuity-pilot.js";
-import { createIsolatedCockpitAgentDir } from "./dist/src/poda/pi-cockpit-extension.js";
+import {
+  auditCockpitIsolationEnvironment,
+  createIsolatedCockpitAgentDir,
+} from "./dist/src/poda/pi-cockpit-extension.js";
 
 const runDir = process.env.P051_RUN_DIR;
 const isDryRun = process.env.P051_DRY_RUN === "1";
@@ -122,8 +125,9 @@ if (!baseline.failedAsExpected) {
   throw new Error(`Baseline defect check failed: ${baseline.detail}`);
 }
 const cockpit = createIsolatedCockpitAgentDir(cockpitDir);
-if (cockpit.credentialLeaks > 0) {
-  throw new Error("Cockpit dir leaked credentials.");
+const cockpitEnvAudit = auditCockpitIsolationEnvironment(cockpitDir, process.env);
+if (cockpit.credentialLeaks > 0 || !cockpitEnvAudit.isolated || cockpitEnvAudit.remainingProviderEnvKeys.length > 0) {
+  throw new Error(`Cockpit isolation failed: leaks=${cockpit.credentialLeaks}, reasons=${cockpitEnvAudit.reasons.join("; ")}`);
 }
 
 let preflight;
@@ -133,14 +137,17 @@ if (isDryRun) {
     mode: "dry_run_offline",
     dryRunOnly: true,
     exactCliVersionMatched: true,
-    cockpitIsolationVerified: true,
+    cockpitIsolationVerified: cockpitEnvAudit.isolated,
     cockpitCredentialLeaks: cockpit.credentialLeaks,
-    preflightPassed: drySim.allVerifierStagesPassed && !drySim.verifierTampered && drySim.nativeIdDistinctFromPodaId && drySim.turn2CatchupDelivered && drySim.revocationBlockedPriorSession && drySim.concurrentDoubleLockBlocked && drySim.unknownOutcomeNoAutoRetry,
+    cockpitRemainingProviderEnvKeys: cockpitEnvAudit.remainingProviderEnvKeys,
+    preflightPassed: cockpitEnvAudit.isolated && drySim.allVerifierStagesPassed && !drySim.verifierTampered && drySim.nativeIdDistinctFromPodaId && drySim.turn2CatchupDelivered && drySim.revocationBlockedPriorSession && drySim.concurrentDoubleLockBlocked && drySim.unknownOutcomeNoAutoRetry,
     dryRunSimulation: drySim,
   };
 } else {
   preflight = await runP051Preflight({ cockpitAgentDir: cockpitDir });
-  if (!preflight.preflightPassed) {
+  preflight.cockpitRemainingProviderEnvKeys = cockpitEnvAudit.remainingProviderEnvKeys;
+  preflight.cockpitPiOfflineEnv = cockpitEnvAudit.sanitizedEnv.PI_OFFLINE === "1";
+  if (!preflight.preflightPassed || !cockpitEnvAudit.isolated) {
     throw new Error(`Live preflight failed: ${preflight.blockingReasons.join("; ")}`);
   }
 }

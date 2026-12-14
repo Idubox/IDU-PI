@@ -19,6 +19,8 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { parseCmdcCreditsPayload } from "../quota.js";
+import type { QuotaSnapshot } from "../types.js";
 import { createDefaultControlPlaneAuthority } from "../idu-do.js";
 import { sha256Hex } from "../capability-catalog.js";
 import { DEFAULT_ADVISOR_POLICY, type ExperienceRecord, type RouteCandidate } from "../routing-advisor.js";
@@ -26,7 +28,11 @@ import type { PrepareWorkerCapsuleOptions } from "../worker-capsule.js";
 import { PodaController } from "./controller.js";
 import { discoverEcosystemCatalog } from "./ecosystem-catalog.js";
 import { runP043A2PiPreflight, type P043A2PiPreflightReport } from "./p04-3-a-2-pi-pilot.js";
-import { readLocalCommandCodeKeyInMemory } from "./p04-3-a-pilot.js";
+import {
+	probeCommandCodeBillingCheck,
+	readLocalCommandCodeKeyInMemory,
+	type P043ACommandCodeBillingCheck,
+} from "./p04-3-a-pilot.js";
 import { createIsolatedCockpitAgentDir } from "./pi-cockpit-extension.js";
 import {
 	acquireSessionExecutionLock,
@@ -888,4 +894,115 @@ export async function runP051DryRunSimulation(tempRoot: string): Promise<P051Dry
 
 export function resolveLocalCommandCodeKeyForCapsule(homeDir = homedir()): string | null {
 	return readLocalCommandCodeKeyInMemory(homeDir);
+}
+
+/** Creates a fail-closed live CommandCode `/v1/billing/credits` quota reader for `RealStockExecutorAdapter`. */
+export function createCommandCodeQuotaReaderForP051(homeDir = homedir()): () => Promise<QuotaSnapshot> {
+	return async () => {
+		const now = Date.now();
+		const key = readLocalCommandCodeKeyInMemory(homeDir);
+		if (!key) {
+			return {
+				source: "cmdc",
+				harness: "commandcode",
+				billingModel: null,
+				plan: null,
+				meters: {},
+				capturedAt: new Date(now).toISOString(),
+				stale: false,
+				unknownReason: "missing in-memory key",
+			};
+		}
+		try {
+			const res = await fetch("https://api.commandcode.ai/v1/billing/credits", {
+				headers: { Authorization: `Bearer ${key}` },
+				signal: AbortSignal.timeout(8000),
+			});
+			if (!res.ok) {
+				return {
+					source: "cmdc",
+					harness: "commandcode",
+					billingModel: null,
+					plan: null,
+					meters: {},
+					capturedAt: new Date(now).toISOString(),
+					stale: false,
+					unknownReason: `endpoint HTTP ${res.status}`,
+				};
+			}
+			return parseCmdcCreditsPayload(await res.json(), now);
+		} catch {
+			return {
+				source: "cmdc",
+				harness: "commandcode",
+				billingModel: null,
+				plan: null,
+				meters: {},
+				capturedAt: new Date(now).toISOString(),
+				stale: false,
+				unknownReason: "network error",
+			};
+		}
+	};
+}
+
+export interface P051CommandCodeBillingGateResult {
+	safe: boolean;
+	reason: string | null;
+	billing: P043ACommandCodeBillingCheck | null;
+	remaining5hPct: number | null;
+	remainingWeeklyPct: number | null;
+}
+
+/** Probes `/v1/billing/credits` before or after a turn and fails closed on overage risk or depleted quota reserve. */
+export async function checkCommandCodeBillingGateForP051(
+	homeDir = homedir(),
+): Promise<P051CommandCodeBillingGateResult> {
+	const b = await probeCommandCodeBillingCheck(homeDir);
+	const rem5h =
+		b?.fiveHourCap && b.fiveHourUsed !== null && b.fiveHourCap > 0
+			? Math.round((1 - b.fiveHourUsed / b.fiveHourCap) * 10000) / 100
+			: null;
+	const remWeek =
+		b?.weeklyCap && b.weeklyUsed !== null && b.weeklyCap > 0
+			? Math.round((1 - b.weeklyUsed / b.weeklyCap) * 10000) / 100
+			: null;
+	if (
+		!b ||
+		b.httpStatus !== 200 ||
+		b.purchasedCredits !== 0 ||
+		b.belowThreshold !== false ||
+		b.windowLimitsLimited !== true ||
+		b.monthlyCredits === null ||
+		b.monthlyCredits < P051_PI_FROZEN_BUDGET.minMonthlyCreditsHeadroomUsd ||
+		rem5h === null ||
+		remWeek === null
+	) {
+		return {
+			safe: false,
+			reason: `BILLING_GATE_FAIL_CLOSED(status=${b?.httpStatus ?? "null"}, purchasedCredits=${b?.purchasedCredits ?? "null"}, belowThreshold=${b?.belowThreshold ?? "null"}, limited=${b?.windowLimitsLimited ?? "null"}, monthlyCredits=${b?.monthlyCredits ?? "null"}, rem5h=${rem5h ?? "null"}, remWeek=${remWeek ?? "null"})`,
+			billing: b,
+			remaining5hPct: rem5h,
+			remainingWeeklyPct: remWeek,
+		};
+	}
+	if (
+		rem5h < P051_PI_FROZEN_BUDGET.reserve5hPct ||
+		remWeek < P051_PI_FROZEN_BUDGET.reserveWeeklyPct
+	) {
+		return {
+			safe: false,
+			reason: `QUOTA_RESERVE_FLOOR_BREACHED(rem5h=${rem5h}%, remWeek=${remWeek}%)`,
+			billing: b,
+			remaining5hPct: rem5h,
+			remainingWeeklyPct: remWeek,
+		};
+	}
+	return {
+		safe: true,
+		reason: null,
+		billing: b,
+		remaining5hPct: rem5h,
+		remainingWeeklyPct: remWeek,
+	};
 }

@@ -27,10 +27,11 @@ import {
 	verifyP051BaselineExpectedDefect,
 } from "../src/poda/p05-1-continuity-pilot.js";
 import {
+	auditCockpitIsolationEnvironment,
 	createIsolatedCockpitAgentDir,
 	PiExtensionCockpitAdapter,
 } from "../src/poda/pi-cockpit-extension.js";
-import { REAL_HARNESS_DRIVERS } from "../src/poda/real-executor.js";
+import { EXPLICIT_LIVE_AUTH_TOKEN, REAL_HARNESS_DRIVERS, RealStockExecutorAdapter } from "../src/poda/real-executor.js";
 import {
 	acquireSessionExecutionLock,
 	getAuthorizedSessionStoreDir,
@@ -38,6 +39,7 @@ import {
 	pruneOperationalSessions,
 	scanDirectoryForCredentialLeaks,
 	SessionExecutionLockError,
+	verifyLockOwnerIdentity,
 } from "../src/poda/stores.js";
 import type { PodaOperationalState } from "../src/poda/types.js";
 import { cleanupWorkerCapsule, prepareWorkerCapsule } from "../src/worker-capsule.js";
@@ -559,6 +561,279 @@ test("P05.1 Sections 4-6: Preflight exact version gate, new D0 corpus baseline/v
 		assert.equal(sim.allVerifierStagesPassed, true);
 		assert.equal(sim.verifierTampered, false);
 		assert.ok(sim.shadowPredictionCount >= 3);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("P05.1 Pre-live hardening: cockpit env audit, PID identity verification, catch-up delivery, and declaredPiTools persistence", async () => {
+	const root = makeTempDir("poda-p051-hardening-");
+	try {
+		// 1. auditCockpitIsolationEnvironment strips env provider keys and flags missing/invalid artifacts
+		const cockpitDir = join(root, "cockpit-agent");
+		createIsolatedCockpitAgentDir(cockpitDir, join(root, "fake-home"));
+		const envAudit = auditCockpitIsolationEnvironment(
+			cockpitDir,
+			{
+				PATH: process.env.PATH ?? "",
+				OPENAI_API_KEY: "sk-proj-forbidden",
+				COMMANDCODE_API_KEY: "cc_live_forbidden",
+				CUSTOM_SERVICE_AUTH_TOKEN: "tok-forbidden",
+			},
+			join(root, "fake-home"),
+		);
+		assert.equal(envAudit.isolated, true);
+		assert.equal(envAudit.remainingProviderEnvKeys.length, 0);
+		assert.equal(envAudit.sanitizedEnv.PI_OFFLINE, "1");
+		assert.equal("OPENAI_API_KEY" in envAudit.sanitizedEnv, false);
+		assert.equal("COMMANDCODE_API_KEY" in envAudit.sanitizedEnv, false);
+		assert.equal("CUSTOM_SERVICE_AUTH_TOKEN" in envAudit.sanitizedEnv, false);
+
+		// Writing auth.json or non-empty models.json must fail cockpit audit
+		writeFileSync(join(cockpitDir, "auth.json"), "{\"commandcode\":{\"key\":\"secret\"}}\n", "utf8");
+		const leakedAudit = auditCockpitIsolationEnvironment(cockpitDir, {}, join(root, "fake-home"));
+		assert.equal(leakedAudit.isolated, false);
+		assert.ok(leakedAudit.reasons.some((r) => r.includes("auth.json")));
+
+		// 2. verifyLockOwnerIdentity refuses recycled OS PID and unverified old locks without bare PID blind trust
+		const now = Date.now();
+		assert.equal(
+			verifyLockOwnerIdentity(
+				{ pid: 4242, acquiredAt: now - 60_000, ownerProcessStartedAtMs: now - 61_000 },
+				{ readStartTimeFn: () => now - 5_000 },
+			),
+			false,
+		);
+		assert.equal(
+			verifyLockOwnerIdentity(
+				{ pid: 4242, acquiredAt: now - 600_000 },
+				{ staleMs: 300_000, readStartTimeFn: () => null },
+			),
+			false,
+		);
+		assert.equal(
+			verifyLockOwnerIdentity(
+				{ pid: 4242, acquiredAt: now - 10_000, ownerProcessStartedAtMs: now - 11_000 },
+				{ readStartTimeFn: () => now - 11_000 },
+			),
+			true,
+		);
+
+		// 3. PodaController prepends [PODA ABSENCE CATCH-UP] directly into resumed executor prompt
+		const ws = join(root, "ws");
+		const stateDir = join(root, "state");
+		mkdirSync(ws, { recursive: true });
+		const receivedPrompts: string[] = [];
+		const capNativeId = "019d9000-0000-7000-8000-catchup00001";
+		const stubExec = {
+			adapterId: "sim:catchup-check",
+			harness: "pi" as const,
+			cliVersion: P051_EXPECTED_PI_VERSION,
+			dryRunSafe: true,
+			canApproveSecurity: false as const,
+			async execute(plan: any) {
+				receivedPrompts.push(plan.prompt);
+				if (plan.authorizedSessionDir) {
+					mkdirSync(plan.authorizedSessionDir, { recursive: true });
+					writeFileSync(join(plan.authorizedSessionDir, "sess.jsonl"), JSON.stringify({ type: "session", id: capNativeId }) + "\n", "utf8");
+				}
+				return {
+					ok: true,
+					provenance: "simulated_adapter" as const,
+					outcomeUnknown: false,
+					nativeSessionId: plan.nativeSessionId ?? capNativeId,
+					summary: "ok",
+					changedFiles: [],
+					commitRef: null,
+					observedCacheWarmth: "unknown" as const,
+					observedCacheReuseRatio: null,
+					firstStepCacheReuseRatio: null,
+					cacheReuseDenominatorKind: "pi_additive" as const,
+					observedPrefixTokens: 10,
+					observedCacheReadTokens: 0,
+					observedCacheWriteTokens: 0,
+					observedInputTokens: 10,
+					observedOutputTokens: 5,
+					observedReasoningTokens: 0,
+					observedGrossTokens: 15,
+					observedNewTokens: 15,
+					processTermination: "completed" as const,
+					interruptionCause: null,
+					capsuleIsolation: "stock_with_residuals" as const,
+					capsuleResiduals: [],
+					agentProcessesStarted: 1,
+					streamStepEventsObserved: 1,
+					streamEventKind: "pi_turn_end" as const,
+					observedModelInferences: 1,
+					inferenceCountSemantics: "step_events_not_proven_1to1_model_calls" as const,
+					meteredCostUsd: 0,
+					additionalMonetarySpendUsd: 0,
+					apiEquivalentUsd: 0,
+					quotaDelta: null,
+					latencyMs: 5,
+				};
+			},
+		};
+		const cand = {
+			candidateId: "pi-sim",
+			routeClass: "R1_SINGLE_EXECUTOR" as const,
+			mechanism: "existing_session" as const,
+			label: "sim pi",
+			harness: "pi" as const,
+			model: "deepseek/deepseek-v4.1-flash",
+			billingKind: "subscription" as const,
+			permissions: "workspace" as const,
+			capsuleIsolation: "stock_with_residuals" as const,
+			privacy: {
+				egress: "remote_endpoint" as const,
+				training: "unknown" as const,
+				retention: "unknown" as const,
+				policyVerified: true,
+				effectiveProvider: "commandcode",
+				effectiveAccount: "test-acct",
+				effectiveEndpoint: "https://api.commandcode.ai/provider/v1",
+				noFallbackToUnapproved: true,
+			},
+			tools: [],
+			activeControls: ["sandbox", "independent_verifier"],
+			economics: {
+				meteredCostUsd: 0,
+				apiEquivalentUsd: 0,
+				quotaDeltaByAccount: {},
+				latencyMs: 5,
+				overhead: { startupMs: 1, startupUsdEq: 0, sessionSwitchUsdEq: 0, cacheLossUsdEq: 0, toolSurfaceUsdEq: 0, classificationUsdEq: 0, auditAndReviewUsdEq: 0, expectedReworkUsdEq: 0, coordinationIncludedInParentTelemetry: true },
+			},
+			quality: { sampleSize: 1, verifiedPasses: 1, verifiedFailures: 0, reworkRate: 0, meanDefects: 0, fromSyntheticFixtures: true },
+		};
+		const makeCtrl = () =>
+			new PodaController({
+				conversationId: "conv-catchup",
+				projectId: "proj-catchup",
+				workspacePath: ws,
+				stateRootDir: stateDir,
+				dryRun: false,
+				authority: createDefaultControlPlaneAuthority({ projectId: "proj-catchup", floorDataClass: "D0", maxAllowedIntent: "write" }),
+				executors: { pi: stubExec },
+			});
+		const c1 = makeCtrl();
+		await c1.handleTurn({ taskId: "t1", prompt: "First task", taskClass: "small_edit", requiresWrite: true, divisible: false, canResolveWithDirectTool: false, candidates: [cand] });
+		const c2 = makeCtrl();
+		c2.getOperationalState().workspaceDeltas.push({
+			eventId: "ext-1",
+			turnNumber: 1.5,
+			timestamp: new Date().toISOString(),
+			actorSessionId: "external-op",
+			actorRoute: "R0_DIRECT_TOOL",
+			actorHarness: "git",
+			summary: "Added paddingRatioPermille field to src/grid/types.ts",
+			changedFiles: ["src/grid/types.ts"],
+			commitRef: null,
+		});
+		const t2 = await c2.handleTurn({ taskId: "t2", prompt: "Second task", taskClass: "small_edit", requiresWrite: true, divisible: false, canResolveWithDirectTool: false, candidates: [cand] });
+		assert.equal(Boolean(t2.route.absenceCatchup), true);
+		assert.ok(receivedPrompts[1]?.includes("[PODA ABSENCE CATCH-UP]"));
+		assert.ok(receivedPrompts[1]?.includes("paddingRatioPermille"));
+
+		// 4. RealStockExecutorAdapter records declaredPiTools in auditLog & keeps authorizedSessionDir intact after capsule cleanup
+		const iduHome = join(root, "idu-home");
+		const fakeHome = join(root, "fake-home");
+		const authSessDir = join(root, "state", "sessions", "pi", "poda-audit-1");
+		const stubBin = join(root, "stub-pi.mjs");
+		writeFileSync(
+			stubBin,
+			[
+				'import { mkdirSync, writeFileSync } from "node:fs";',
+				'import { join } from "node:path";',
+				'const sd = process.env.PI_CODING_AGENT_SESSION_DIR;',
+				'if (sd) { mkdirSync(sd, { recursive: true }); writeFileSync(join(sd, "nat.jsonl"), JSON.stringify({ type: "session", version: 3, id: "019d9000-0000-7000-8000-auditnat0001" }) + "\\n", "utf8"); }',
+				'console.log(JSON.stringify({ type: "session", version: 3, id: "019d9000-0000-7000-8000-auditnat0001" }));',
+				'console.log(JSON.stringify({ type: "tool_execution_start", toolName: "read", args: {} }));',
+				'console.log(JSON.stringify({ type: "turn_end", message: { role: "assistant", provider: "commandcode", model: "deepseek/deepseek-v4.1-flash", usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15 } } }));',
+			].join("\n"),
+			"utf8",
+		);
+		const realAdapter = new RealStockExecutorAdapter({
+			harness: "pi",
+			cliVersion: P051_EXPECTED_PI_VERSION,
+			workspacePath: ws,
+			budgetLedgerPath: join(root, "ledger.json"),
+			homeDir: fakeHome,
+			iduHome,
+			dataClass: "D0",
+			isolatePiAgentDir: true,
+			piTools: ["read", "edit", "write", "bash"],
+			piAgentProviderConfig: {
+				providerId: "commandcode",
+				baseUrl: "https://api.commandcode.ai/provider/v1",
+				api: "openai-completions",
+				apiKeyEnvVar: "COMMANDCODE_API_KEY",
+				models: [{ id: "deepseek/deepseek-v4.1-flash", name: "DS" }],
+			},
+			modelAttestation: {
+				harness: "pi",
+				provider: "commandcode",
+				model: "deepseek/deepseek-v4.1-flash",
+				endpoint: "https://api.commandcode.ai/provider/v1",
+				account: "test-acct",
+				billingKind: "free",
+				tariffVerifiedAt: new Date().toISOString(),
+				attestationSource: "operator_verified_preflight",
+				preflightEvidenceRef: "stub",
+				noFallbackToUnapproved: true,
+				disallowPaidFallback: true,
+				internalDataTiersNotContractualProof: true,
+			},
+			preventiveLimits: {
+				allowLiveExecution: true,
+				liveAuthorizationToken: EXPLICIT_LIVE_AUTH_TOKEN,
+				allowedDataClasses: ["D0"],
+				maxProcessesTotal: 1,
+				maxCumulativeTokensTotal: 1000,
+				maxCumulativeNewTokensTotal: 1000,
+				maxCumulativeStreamStepEvents: 5,
+				maxCumulativeWallClockMs: 10_000,
+				reactiveMaxMeteredUsd: 0,
+				providerBillingCapGuaranteed: false,
+				requirePureStockS0: true,
+				minAllowedIsolation: "stock_with_residuals",
+				unknownQuotaException: {
+					enabled: true,
+					scope: "canary_d0_only",
+					maxProcesses: 1,
+					rationale: "offline_stub_test",
+				},
+			},
+			reactiveLimits: {
+				maxStreamStepEventsPerTurn: 5,
+				maxTotalTokensPerTurn: 1000,
+				maxNewTokensPerTurn: 1000,
+				maxWallClockMs: 10_000,
+				maxObservedMeteredUsd: 0,
+			},
+			quotaKnown: false,
+			testCommandOverride: { command: process.execPath, args: [stubBin] },
+		});
+		const execRes = await realAdapter.execute({
+			routeClass: "R1_SINGLE_EXECUTOR",
+			mechanism: "new_stock_session",
+			mediation: "none",
+			sessionId: "poda-audit-1",
+			nativeSessionId: null,
+			resumed: false,
+			parentSessionId: null,
+			identity: {} as any,
+			prompt: "test prompt",
+			absenceCatchup: null,
+			allowedMcps: [],
+			authorizedSessionDir: authSessDir,
+			preserveAuthorizedSessionDir: true,
+			dryRun: false,
+		});
+		assert.equal(execRes.ok, true, execRes.summary);
+		const auditEntry = realAdapter.auditLog[0];
+		assert.deepEqual(auditEntry?.declaredPiTools, ["read", "edit", "write", "bash"]);
+		assert.equal(auditEntry?.capsuleCleanedUp, true);
+		assert.equal(existsSync(join(authSessDir, "nat.jsonl")), true);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

@@ -22,7 +22,7 @@ Push-Location $repoRoot
 try {
     $env:P051_RUN_DIR = $resolvedRunDir
     @'
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createDefaultControlPlaneAuthority } from "./dist/src/idu-do.js";
 import { PodaController } from "./dist/src/poda/controller.js";
@@ -30,6 +30,8 @@ import { discoverEcosystemCatalog } from "./dist/src/poda/ecosystem-catalog.js";
 import {
   applyP051ExternalWorkspaceMutation,
   buildP051PiCommandCodeCandidate,
+  checkCommandCodeBillingGateForP051,
+  createCommandCodeQuotaReaderForP051,
   getP051PiProviderConfig,
   P051_EXPECTED_PI_VERSION,
   P051_PI_FROZEN_BUDGET,
@@ -41,6 +43,7 @@ import {
   runP051ExternalVerifier,
 } from "./dist/src/poda/p05-1-continuity-pilot.js";
 import { EXPLICIT_LIVE_AUTH_TOKEN, getDefaultBudgetLedgerPath, RealStockExecutorAdapter } from "./dist/src/poda/real-executor.js";
+import { scanDirectoryForCredentialLeaks } from "./dist/src/poda/stores.js";
 import { DEFAULT_ADVISOR_POLICY } from "./dist/src/routing-advisor.js";
 
 const runDir = process.env.P051_RUN_DIR;
@@ -48,11 +51,28 @@ const artifactsDir = join(runDir, "artifacts");
 const stateDir = join(runDir, "state");
 const wsDir = join(runDir, "workspace");
 const cockpitDir = join(runDir, "pi-cockpit-agent");
+const iduCapsulesHome = join(runDir, "idu-capsules");
 const layout = JSON.parse(readFileSync(join(artifactsDir, "corpus-layout.json"), "utf8"));
 const att = JSON.parse(readFileSync(join(artifactsDir, "preflight-attestation.json"), "utf8"));
 const p1 = JSON.parse(readFileSync(join(artifactsDir, "process1-result.json"), "utf8"));
 if (!p1?.verifier1?.passed || !p1?.sess?.nativeSessionId) {
   throw new Error("Process 1 did not complete cleanly with valid nativeSessionId; halting before Process 2.");
+}
+
+const billingBefore = await checkCommandCodeBillingGateForP051();
+if (!billingBefore.safe) {
+  throw new Error(`Process 2 pre-turn billing/quota check failed closed: ${billingBefore.reason}`);
+}
+const p1Start5h = p1?.billingBefore?.remaining5hPct ?? null;
+const p1StartWk = p1?.billingBefore?.remainingWeeklyPct ?? null;
+const used5hBefore = (typeof p1Start5h === "number" && typeof billingBefore.remaining5hPct === "number")
+  ? Math.round((p1Start5h - billingBefore.remaining5hPct) * 100) / 100
+  : null;
+const usedWkBefore = (typeof p1StartWk === "number" && typeof billingBefore.remainingWeeklyPct === "number")
+  ? Math.round((p1StartWk - billingBefore.remainingWeeklyPct) * 100) / 100
+  : null;
+if (used5hBefore === null || usedWkBefore === null || used5hBefore < 0 || usedWkBefore < 0 || used5hBefore >= P051_PI_FROZEN_BUDGET.commandCodeMax5hPp || usedWkBefore >= P051_PI_FROZEN_BUDGET.commandCodeMaxWeeklyPp) {
+  throw new Error(`Process 2 quota attribution fail-closed: used5hBefore=${used5hBefore}, usedWkBefore=${usedWkBefore}`);
 }
 
 const ccKey = resolveLocalCommandCodeKeyForCapsule();
@@ -66,6 +86,7 @@ const executor = new RealStockExecutorAdapter({
   workspacePath: wsDir,
   budgetLedgerPath: getDefaultBudgetLedgerPath(stateDir, "p051-live"),
   sessionLockStateRootDir: stateDir,
+  iduHome: iduCapsulesHome,
   dataClass: "D0",
   isolatePiAgentDir: true,
   cockpitPiAgentDir: cockpitDir,
@@ -73,6 +94,7 @@ const executor = new RealStockExecutorAdapter({
   piAgentProviderConfig: getP051PiProviderConfig("COMMANDCODE_API_KEY"),
   ephemeralEnvProvider: () => ({ COMMANDCODE_API_KEY: ccKey }),
   stripForeignProviderApiKeys: true,
+  quotaReader: createCommandCodeQuotaReaderForP051(),
   modelAttestation: {
     harness: "pi",
     provider: P051_TARGET_PROVIDER,
@@ -157,10 +179,46 @@ const turn2 = await ctrl.handleTurn({
 });
 const sess2 = ctrl.getOperationalState().sessions[ctrl.getOperationalState().activeSessionId];
 const exactNativeResumed = sess2?.nativeSessionId === p1.sess.nativeSessionId && turn2.route.reusedSessionId === p1.sess.sessionId;
+const leaks2 = sess2?.authorizedSessionDir ? scanDirectoryForCredentialLeaks(sess2.authorizedSessionDir).length : 0;
+if (leaks2 > 0) throw new Error(`Credential leak detected inside authorizedSessionDir: ${leaks2}`);
+const billingAfter = await checkCommandCodeBillingGateForP051();
+const audit = executor.auditLog[0] ?? null;
+const authorizedSessionFiles = sess2?.authorizedSessionDir && existsSync(sess2.authorizedSessionDir)
+  ? readdirSync(sess2.authorizedSessionDir).filter((f) => f.endsWith(".jsonl"))
+  : [];
+const capsuleRuntimeDir = join(iduCapsulesHome, "runtime", "capsules");
+const remainingCapsules = existsSync(capsuleRuntimeDir) ? readdirSync(capsuleRuntimeDir) : [];
+const effectiveToolSurface = {
+  declaredPiTools: audit?.declaredPiTools ?? null,
+  observedToolNames: audit?.observedToolNames ?? [],
+  argsToolsFlag: audit?.args ? (audit.args.includes("--tools") ? audit.args[audit.args.indexOf("--tools") + 1] ?? null : null) : null,
+};
+const absenceCatchupDelivered = Boolean(turn2.route.absenceCatchup && turn2.route.absenceCatchup.missedEvents.length >= 1 && turn2.route.absenceCatchup.summaryText.includes("paddingRatioPermille"));
 const ver2 = runP051ExternalVerifier({ layout, stage: 2 });
-writeFileSync(join(artifactsDir, "process2-result.json"), JSON.stringify({ turn2, sess2, exactNativeResumed, verifier2: ver2 }, null, 2) + "\n", "utf8");
-if (!exactNativeResumed || !ver2.passed || ctrl.getOperationalState().pendingUnknownOutcomes.length > 0) {
-  throw new Error(`Process 2 failed continuity or verifier (resumed=${exactNativeResumed}, ver2=${ver2.passed}).`);
+writeFileSync(
+  join(artifactsDir, "process2-result.json"),
+  JSON.stringify(
+    {
+      turn2,
+      sess2,
+      audit,
+      exactNativeResumed,
+      absenceCatchupDelivered,
+      billingBefore,
+      billingAfter,
+      effectiveToolSurface,
+      authorizedSessionFiles,
+      capsuleCleanedUp: audit?.capsuleCleanedUp ?? null,
+      remainingCapsules,
+      verifier2: ver2,
+    },
+    null,
+    2,
+  ) + "\n",
+  "utf8",
+);
+if (!exactNativeResumed || !ver2.passed || ctrl.getOperationalState().pendingUnknownOutcomes.length > 0 || authorizedSessionFiles.length === 0 || !billingAfter.safe) {
+  throw new Error(`Process 2 failed continuity/verifier/billing (resumed=${exactNativeResumed}, ver2=${ver2.passed}, sessFiles=${authorizedSessionFiles.length}, billingSafe=${billingAfter.safe}).`);
 }
 '@ | & node --input-type=module
     if ($LASTEXITCODE -ne 0) { throw "Process 2 failed with exit code $LASTEXITCODE" }

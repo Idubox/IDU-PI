@@ -13,7 +13,7 @@
  * 5. Enforces strict directory separation between cockpit `PI_CODING_AGENT_DIR` and
  *    worker capsules (never sharing global `~/.pi/agent` or worker capsule dirs).
  */
-import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { RouteCandidate } from "../routing-advisor.js";
@@ -176,6 +176,99 @@ export function createIsolatedCockpitAgentDir(
 	}
 	const leaks = scanDirectoryForCredentialLeaks(dir);
 	return { dir, credentialLeaks: leaks.length };
+}
+
+export const COCKPIT_STRIPPED_PROVIDER_ENV_KEYS = [
+	"OPENAI_API_KEY",
+	"OPENAI_ORG_ID",
+	"ANTHROPIC_API_KEY",
+	"ANTHROPIC_AUTH_TOKEN",
+	"ANTHROPIC_OAUTH_TOKEN",
+	"GEMINI_API_KEY",
+	"GOOGLE_API_KEY",
+	"COMMANDCODE_API_KEY",
+	"DEEPSEEK_API_KEY",
+	"OPENCODE_API_KEY",
+	"OPENROUTER_API_KEY",
+	"XAI_API_KEY",
+	"GROQ_API_KEY",
+	"MISTRAL_API_KEY",
+	"MINIMAX_API_KEY",
+	"MOONSHOT_API_KEY",
+	"ZAI_API_KEY",
+	"KIMI_API_KEY",
+	"NVIDIA_API_KEY",
+	"TOGETHER_API_KEY",
+	"FIREWORKS_API_KEY",
+	"CEREBRAS_API_KEY",
+	"AWS_ACCESS_KEY_ID",
+	"AWS_SECRET_ACCESS_KEY",
+	"AWS_BEARER_TOKEN_BEDROCK",
+	"AZURE_OPENAI_API_KEY",
+] as const;
+
+export function buildSanitizedCockpitEnv(
+	sourceEnv: NodeJS.ProcessEnv | Record<string, string | undefined>,
+	cockpitPiAgentDir: string,
+): Record<string, string> {
+	const env: Record<string, string> = {};
+	const stripSet = new Set<string>(COCKPIT_STRIPPED_PROVIDER_ENV_KEYS);
+	for (const [k, v] of Object.entries(sourceEnv)) {
+		if (v === undefined) continue;
+		if (stripSet.has(k) || /(?:_API_KEY|_AUTH_TOKEN|_OAUTH_TOKEN)$/i.test(k)) {
+			continue;
+		}
+		env[k] = v;
+	}
+	env.PI_CODING_AGENT_DIR = resolve(cockpitPiAgentDir);
+	env.PI_OFFLINE = "1";
+	return env;
+}
+
+export function auditCockpitIsolationEnvironment(
+	cockpitPiAgentDir: string,
+	sourceEnv: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env,
+	homeDir?: string,
+): {
+	isolated: boolean;
+	reasons: string[];
+	remainingProviderEnvKeys: string[];
+	sanitizedEnv: Record<string, string>;
+} {
+	const dir = resolve(cockpitPiAgentDir);
+	const reasons: string[] = [];
+	try {
+		assertCockpitAgentDirIsolated({ cockpitPiAgentDir: dir, homeDir });
+	} catch (err: unknown) {
+		reasons.push(err instanceof Error ? err.message : String(err));
+	}
+	if (existsSync(join(dir, "auth.json"))) {
+		reasons.push("Cockpit dir must not contain auth.json.");
+	}
+	try {
+		const models = JSON.parse(readFileSync(join(dir, "models.json"), "utf8")) as {
+			providers?: Record<string, unknown>;
+		};
+		if (!models.providers || Object.keys(models.providers).length > 0) {
+			reasons.push("Cockpit models.json must declare zero usable providers.");
+		}
+	} catch {
+		reasons.push("Cockpit models.json missing or unreadable.");
+	}
+	const sanitizedEnv = buildSanitizedCockpitEnv(sourceEnv, dir);
+	const remainingProviderEnvKeys = Object.keys(sanitizedEnv).filter((k) =>
+		/(?:_API_KEY|_AUTH_TOKEN|_OAUTH_TOKEN)$/i.test(k) ||
+		(COCKPIT_STRIPPED_PROVIDER_ENV_KEYS as readonly string[]).includes(k),
+	);
+	if (remainingProviderEnvKeys.length > 0) {
+		reasons.push(`Sanitized cockpit env retained provider keys: ${remainingProviderEnvKeys.join(", ")}`);
+	}
+	return {
+		isolated: reasons.length === 0 && remainingProviderEnvKeys.length === 0,
+		reasons,
+		remainingProviderEnvKeys,
+		sanitizedEnv,
+	};
 }
 
 export interface PiCockpitExtensionConfig {

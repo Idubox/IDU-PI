@@ -31,13 +31,15 @@ try {
     $env:P051_RUN_DIR = $resolvedRunDir
     $env:P051_LIVE = if ($Live) { "1" } else { "0" }
     @'
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createDefaultControlPlaneAuthority } from "./dist/src/idu-do.js";
 import { PodaController } from "./dist/src/poda/controller.js";
 import { discoverEcosystemCatalog } from "./dist/src/poda/ecosystem-catalog.js";
 import {
   buildP051PiCommandCodeCandidate,
+  checkCommandCodeBillingGateForP051,
+  createCommandCodeQuotaReaderForP051,
   getP051PiProviderConfig,
   P051_EXPECTED_PI_VERSION,
   P051_PI_FROZEN_BUDGET,
@@ -48,6 +50,7 @@ import {
   resolveLocalCommandCodeKeyForCapsule,
   runP051ExternalVerifier,
 } from "./dist/src/poda/p05-1-continuity-pilot.js";
+import { auditCockpitIsolationEnvironment } from "./dist/src/poda/pi-cockpit-extension.js";
 import { EXPLICIT_LIVE_AUTH_TOKEN, getDefaultBudgetLedgerPath, RealStockExecutorAdapter } from "./dist/src/poda/real-executor.js";
 import { scanDirectoryForCredentialLeaks } from "./dist/src/poda/stores.js";
 import { DEFAULT_ADVISOR_POLICY } from "./dist/src/routing-advisor.js";
@@ -62,8 +65,18 @@ const artifactsDir = join(runDir, "artifacts");
 const stateDir = join(runDir, "state");
 const wsDir = join(runDir, "workspace");
 const cockpitDir = join(runDir, "pi-cockpit-agent");
+const iduCapsulesHome = join(runDir, "idu-capsules");
 const layout = JSON.parse(readFileSync(join(artifactsDir, "corpus-layout.json"), "utf8"));
 const att = JSON.parse(readFileSync(join(artifactsDir, "preflight-attestation.json"), "utf8"));
+
+const cockpitAudit = auditCockpitIsolationEnvironment(cockpitDir, process.env);
+if (!cockpitAudit.isolated || cockpitAudit.remainingProviderEnvKeys.length > 0) {
+  throw new Error(`Cockpit env isolation check failed before Process 1: ${cockpitAudit.reasons.join("; ")}`);
+}
+const billingBefore = await checkCommandCodeBillingGateForP051();
+if (!billingBefore.safe) {
+  throw new Error(`Process 1 pre-turn billing/quota check failed closed: ${billingBefore.reason}`);
+}
 
 const ccKey = resolveLocalCommandCodeKeyForCapsule();
 if (!ccKey) throw new Error("CommandCode credential unavailable in local storage.");
@@ -74,6 +87,7 @@ const executor = new RealStockExecutorAdapter({
   workspacePath: wsDir,
   budgetLedgerPath: getDefaultBudgetLedgerPath(stateDir, "p051-live"),
   sessionLockStateRootDir: stateDir,
+  iduHome: iduCapsulesHome,
   dataClass: "D0",
   isolatePiAgentDir: true,
   cockpitPiAgentDir: cockpitDir,
@@ -81,6 +95,7 @@ const executor = new RealStockExecutorAdapter({
   piAgentProviderConfig: getP051PiProviderConfig("COMMANDCODE_API_KEY"),
   ephemeralEnvProvider: () => ({ COMMANDCODE_API_KEY: ccKey }),
   stripForeignProviderApiKeys: true,
+  quotaReader: createCommandCodeQuotaReaderForP051(),
   modelAttestation: {
     harness: "pi",
     provider: P051_TARGET_PROVIDER,
@@ -160,10 +175,42 @@ const op = ctrl.getOperationalState();
 const sess = op.activeSessionId ? op.sessions[op.activeSessionId] : null;
 const leaks = sess?.authorizedSessionDir ? scanDirectoryForCredentialLeaks(sess.authorizedSessionDir).length : 0;
 if (leaks > 0) throw new Error(`Credential leak detected inside authorizedSessionDir: ${leaks}`);
+const billingAfter = await checkCommandCodeBillingGateForP051();
+const audit = executor.auditLog[0] ?? null;
+const authorizedSessionFiles = sess?.authorizedSessionDir && existsSync(sess.authorizedSessionDir)
+  ? readdirSync(sess.authorizedSessionDir).filter((f) => f.endsWith(".jsonl"))
+  : [];
+const capsuleRuntimeDir = join(iduCapsulesHome, "runtime", "capsules");
+const remainingCapsules = existsSync(capsuleRuntimeDir) ? readdirSync(capsuleRuntimeDir) : [];
+const effectiveToolSurface = {
+  declaredPiTools: audit?.declaredPiTools ?? null,
+  observedToolNames: audit?.observedToolNames ?? [],
+  argsToolsFlag: audit?.args ? (audit.args.includes("--tools") ? audit.args[audit.args.indexOf("--tools") + 1] ?? null : null) : null,
+};
 const ver1 = runP051ExternalVerifier({ layout, stage: 1 });
-writeFileSync(join(artifactsDir, "process1-result.json"), JSON.stringify({ turn1, sess, verifier1: ver1 }, null, 2) + "\n", "utf8");
-if (!ver1.passed || op.pendingUnknownOutcomes.length > 0 || !sess?.nativeSessionId) {
-  throw new Error(`Process 1 gate stopped cleanly (ver1=${ver1.passed}, nativeId=${sess?.nativeSessionId ?? "null"}, unknown=${op.pendingUnknownOutcomes.length}). Do NOT proceed to Process 2.`);
+writeFileSync(
+  join(artifactsDir, "process1-result.json"),
+  JSON.stringify(
+    {
+      turn1,
+      sess,
+      audit,
+      cockpitIsolationAudit: { isolated: cockpitAudit.isolated, remainingProviderEnvKeys: cockpitAudit.remainingProviderEnvKeys, piOffline: cockpitAudit.sanitizedEnv.PI_OFFLINE === "1" },
+      billingBefore,
+      billingAfter,
+      effectiveToolSurface,
+      authorizedSessionFiles,
+      capsuleCleanedUp: audit?.capsuleCleanedUp ?? null,
+      remainingCapsules,
+      verifier1: ver1,
+    },
+    null,
+    2,
+  ) + "\n",
+  "utf8",
+);
+if (!ver1.passed || op.pendingUnknownOutcomes.length > 0 || !sess?.nativeSessionId || authorizedSessionFiles.length === 0 || !billingAfter.safe) {
+  throw new Error(`Process 1 gate stopped cleanly (ver1=${ver1.passed}, nativeId=${sess?.nativeSessionId ?? "null"}, sessFiles=${authorizedSessionFiles.length}, unknown=${op.pendingUnknownOutcomes.length}, billingSafe=${billingAfter.safe}). Do NOT proceed to Process 2.`);
 }
 '@ | & node --input-type=module
     if ($LASTEXITCODE -ne 0) { throw "Process 1 failed with exit code $LASTEXITCODE" }

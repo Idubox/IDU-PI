@@ -1841,6 +1841,10 @@ export class PodaController {
 			}
 		}
 
+		if (absenceCatchup?.summaryText) {
+			execPrompt = `[PODA ABSENCE CATCH-UP]\n${absenceCatchup.summaryText}\n\n---\n\n${execPrompt}`;
+		}
+
 		if (crossExecutorHandoff?.transferAuthorized && crossExecutorHandoff.compactPromptBlock) {
 			execPrompt = `[PODA CROSS-SESSION HANDOFF]\n${crossExecutorHandoff.compactPromptBlock}\n\n---\n\n${execPrompt}`;
 		}

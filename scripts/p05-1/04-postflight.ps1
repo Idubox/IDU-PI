@@ -35,8 +35,9 @@ try {
     $env:P051_RUN_DIR = $resolvedRunDir
     $env:P051_CONFIG_CHANGED = if ($configChanged) { "1" } else { "0" }
     @'
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { getDefaultBudgetLedgerPath, loadCumulativeLiveBudgetUsage } from "./dist/src/poda/real-executor.js";
 import { scanDirectoryForCredentialLeaks } from "./dist/src/poda/stores.js";
 
 const runDir = process.env.P051_RUN_DIR;
@@ -44,12 +45,17 @@ const configChanged = process.env.P051_CONFIG_CHANGED === "1";
 const artifactsDir = join(runDir, "artifacts");
 const stateDir = join(runDir, "state");
 const cockpitDir = join(runDir, "pi-cockpit-agent");
+const iduCapsulesDir = join(runDir, "idu-capsules", "runtime", "capsules");
 
 const sessionLeaks = existsSync(join(stateDir, "sessions")) ? scanDirectoryForCredentialLeaks(join(stateDir, "sessions")).length : 0;
 const cockpitLeaks = existsSync(cockpitDir) ? scanDirectoryForCredentialLeaks(cockpitDir).length : 0;
+const stateLeaks = existsSync(stateDir) ? scanDirectoryForCredentialLeaks(stateDir).length : 0;
+const leftoverCapsules = existsSync(iduCapsulesDir) ? readdirSync(iduCapsulesDir) : [];
 
 const preflight = JSON.parse(readFileSync(join(artifactsDir, "preflight-report.json"), "utf8"));
 const readIf = (n) => existsSync(join(artifactsDir, n)) ? JSON.parse(readFileSync(join(artifactsDir, n), "utf8")) : null;
+const budgetLedgerPath = getDefaultBudgetLedgerPath(stateDir, "p051-live");
+const cumulativeBudget = existsSync(budgetLedgerPath) ? loadCumulativeLiveBudgetUsage(budgetLedgerPath) : null;
 
 const summary = {
   runDir,
@@ -57,6 +63,9 @@ const summary = {
   globalConfigUntouched: !configChanged,
   sessionDirCredentialLeaks: sessionLeaks,
   cockpitDirCredentialLeaks: cockpitLeaks,
+  stateDirCredentialLeaks: stateLeaks,
+  leftoverCapsules,
+  cumulativeBudget,
   preflight,
   process1: readIf("process1-result.json"),
   process2: readIf("process2-result.json"),

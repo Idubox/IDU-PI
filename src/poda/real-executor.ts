@@ -2025,6 +2025,8 @@ export interface RealExecutorAuditArtifact {
 	rolloutTelemetry?: CodexRolloutTelemetrySummary | null;
 	/** Optional verified delivered backpack report when compiled from PlannedBackpack (P03.1). */
 	deliveredBackpack?: DeliveredBackpackReport | null;
+	/** Non-secret list of Pi `--tools` explicitly declared for this invocation (null on non-Pi harnesses or default). */
+	declaredPiTools?: string[] | null;
 	/** Non-secret list of unique tool names observed in the provider JSON stream (P03.1-Live). */
 	observedToolNames?: string[];
 	/** Corroborated nested MCP invocations inside OpenCode JS `execute` code-mode (P03.3). */
@@ -3142,6 +3144,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				effectivePolicies,
 				rolloutTelemetry,
 				deliveredBackpack,
+				declaredPiTools: this.harness === "pi" ? (this.config.piTools ?? null) : null,
 				observedToolNames: [...observedToolNamesSet].sort(),
 				observedNestedExecuteCalls,
 				materializedSurfaceStats,

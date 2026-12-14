@@ -16,6 +16,7 @@
  *    uses atomic rename-before-unlink during dead-owner reclaim.
  */
 import { createHash, randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import {
 	appendFileSync,
 	chmodSync,
@@ -590,13 +591,93 @@ function lockKeyNorm(lockPath: string): string {
 	return process.platform === "win32" ? r.toLowerCase() : r;
 }
 
+export function readOsProcessStartTimeMs(pid: number): number | null {
+	if (!Number.isInteger(pid) || pid <= 0) return null;
+	if (pid === process.pid) {
+		return Math.round(Date.now() - process.uptime() * 1000);
+	}
+	try {
+		if (process.platform === "linux" && existsSync(`/proc/${pid}/stat`)) {
+			const statRaw = readFileSync(`/proc/${pid}/stat`, "utf8");
+			const rparen = statRaw.lastIndexOf(")");
+			if (rparen > 0) {
+				const fields = statRaw.slice(rparen + 2).trim().split(/\s+/);
+				const startTicks = Number(fields[19]);
+				if (Number.isFinite(startTicks) && startTicks > 0) {
+					const uptimeRaw = readFileSync("/proc/uptime", "utf8");
+					const hostUptimeSec = Number(uptimeRaw.trim().split(/\s+/)[0]);
+					if (Number.isFinite(hostUptimeSec)) {
+						const clkTck = 100;
+						const procAgeSec = Math.max(0, hostUptimeSec - startTicks / clkTck);
+						return Math.round(Date.now() - procAgeSec * 1000);
+					}
+				}
+			}
+		} else if (process.platform === "win32") {
+			const out = execFileSync(
+				"powershell",
+				[
+					"-NoProfile",
+					"-NonInteractive",
+					"-Command",
+					`(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().ToString('o')`,
+				],
+				{ encoding: "utf8", timeout: 2500 },
+			).trim();
+			const parsed = Date.parse(out);
+			if (Number.isFinite(parsed)) return parsed;
+		}
+	} catch {
+		return null;
+	}
+	return null;
+}
+
+export function verifyLockOwnerIdentity(
+	info: {
+		pid: number;
+		acquiredAt: number;
+		ownerProcessStartedAtMs?: number;
+		ownerInstanceTag?: string;
+	},
+	options?: {
+		staleMs?: number;
+		readStartTimeFn?: (pid: number) => number | null;
+	},
+): boolean {
+	const readStart = options?.readStartTimeFn ?? readOsProcessStartTimeMs;
+	const osStartedAt = readStart(info.pid);
+	if (osStartedAt !== null) {
+		// If the OS process at `pid` started AFTER the lock was acquired (>2s clock tolerance),
+		// the original lock owner died and the OS recycled the PID!
+		if (osStartedAt > info.acquiredAt + 2_000) {
+			return false;
+		}
+		if (
+			typeof info.ownerProcessStartedAtMs === "number" &&
+			Math.abs(osStartedAt - info.ownerProcessStartedAtMs) > 5_000
+		) {
+			return false;
+		}
+		return true;
+	}
+	// If OS start time could not be proven on a stale lock older than staleMs, do NOT blindly trust bare PID.
+	const staleMs = options?.staleMs ?? 300_000;
+	return Date.now() - info.acquiredAt <= staleMs;
+}
+
 export function isSessionExecutionLocked(
 	stateRootDir: string,
 	sessionId: string,
 	options?: {
 		staleMs?: number;
 		isPidAliveFn?: (pid: number) => boolean;
-		verifyPidIdentityFn?: (info: { pid: number; acquiredAt: number; ownerInstanceTag?: string }) => boolean;
+		verifyPidIdentityFn?: (info: {
+			pid: number;
+			acquiredAt: number;
+			ownerProcessStartedAtMs?: number;
+			ownerInstanceTag?: string;
+		}) => boolean;
 	},
 ): boolean {
 	const lockPath = getSessionExecutionLockPath(stateRootDir, sessionId);
@@ -605,30 +686,33 @@ export function isSessionExecutionLocked(
 	}
 	if (!existsSync(lockPath)) return false;
 	const checkAlive = options?.isPidAliveFn ?? isProcessAlive;
-	const staleMs = options?.staleMs ?? 30_000;
+	const staleMs = options?.staleMs ?? 300_000;
 	try {
 		const st = statSync(lockPath);
 		const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as {
 			pid?: unknown;
 			acquiredAt?: unknown;
+			ownerProcessStartedAtMs?: unknown;
 			ownerInstanceTag?: unknown;
 		};
 		if (typeof parsed?.pid !== "number") {
 			return Date.now() - st.mtimeMs <= staleMs;
 		}
 		if (!checkAlive(parsed.pid)) return false;
-		if (
-			options?.verifyPidIdentityFn &&
-			!options.verifyPidIdentityFn({
-				pid: parsed.pid,
-				acquiredAt: typeof parsed.acquiredAt === "number" ? parsed.acquiredAt : st.mtimeMs,
-				ownerInstanceTag:
-					typeof parsed.ownerInstanceTag === "string" ? parsed.ownerInstanceTag : undefined,
-			})
-		) {
-			return false;
-		}
-		return true;
+		const info = {
+			pid: parsed.pid,
+			acquiredAt: typeof parsed.acquiredAt === "number" ? parsed.acquiredAt : st.mtimeMs,
+			ownerProcessStartedAtMs:
+				typeof parsed.ownerProcessStartedAtMs === "number"
+					? parsed.ownerProcessStartedAtMs
+					: undefined,
+			ownerInstanceTag:
+				typeof parsed.ownerInstanceTag === "string" ? parsed.ownerInstanceTag : undefined,
+		};
+		const idOk = options?.verifyPidIdentityFn
+			? options.verifyPidIdentityFn(info)
+			: verifyLockOwnerIdentity(info, { staleMs });
+		return idOk;
 	} catch {
 		return false;
 	}
@@ -649,7 +733,12 @@ export function acquireSessionExecutionLock(
 		ownerPid?: number;
 		ownerInstanceTag?: string;
 		isPidAliveFn?: (pid: number) => boolean;
-		verifyPidIdentityFn?: (info: { pid: number; acquiredAt: number; ownerInstanceTag?: string }) => boolean;
+		verifyPidIdentityFn?: (info: {
+			pid: number;
+			acquiredAt: number;
+			ownerProcessStartedAtMs?: number;
+			ownerInstanceTag?: string;
+		}) => boolean;
 	},
 ): { status: SessionLockStatus; release: () => void } {
 	const lockPath = getSessionExecutionLockPath(stateRootDir, sessionId);
@@ -674,11 +763,13 @@ export function acquireSessionExecutionLock(
 	const locksDir = dirname(lockPath);
 	mkdirSync(locksDir, { recursive: true });
 	enforceRestrictivePermissions(locksDir, true);
-	const staleMs = options?.staleMs ?? 30_000;
+	const staleMs = options?.staleMs ?? 300_000;
 	const maxAttempts = options?.maxWaitAttempts ?? 1;
 	const waitIntervalMs = options?.waitIntervalMs ?? 2;
 	const checkAlive = options?.isPidAliveFn ?? isProcessAlive;
 	const ownerToken = randomUUID();
+	const ownerProcessStartedAtMs =
+		ownerPid === process.pid ? Math.round(Date.now() - process.uptime() * 1000) : undefined;
 	const ownerInstanceTag = options?.ownerInstanceTag ?? `${process.pid}-${process.hrtime.bigint().toString()}`;
 
 	let lastBlockedByPid: number | null = null;
@@ -693,6 +784,7 @@ export function acquireSessionExecutionLock(
 					JSON.stringify({
 						pid: ownerPid,
 						ownerToken,
+						ownerProcessStartedAtMs,
 						ownerInstanceTag,
 						sessionId,
 						acquiredAt,
@@ -734,6 +826,7 @@ export function acquireSessionExecutionLock(
 
 			let lockOwnerPid: number | null = null;
 			let lockAcquiredAt: number | null = null;
+			let lockProcessStartedAtMs: number | undefined;
 			let lockInstanceTag: string | undefined;
 			let mtimeMs = Date.now();
 			try {
@@ -742,24 +835,39 @@ export function acquireSessionExecutionLock(
 				const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as {
 					pid?: unknown;
 					acquiredAt?: unknown;
+					ownerProcessStartedAtMs?: unknown;
 					ownerInstanceTag?: unknown;
 				};
 				if (typeof parsed?.pid === "number") lockOwnerPid = parsed.pid;
 				if (typeof parsed?.acquiredAt === "number") lockAcquiredAt = parsed.acquiredAt;
+				if (typeof parsed?.ownerProcessStartedAtMs === "number") {
+					lockProcessStartedAtMs = parsed.ownerProcessStartedAtMs;
+				}
 				if (typeof parsed?.ownerInstanceTag === "string") lockInstanceTag = parsed.ownerInstanceTag;
 			} catch {
 				// Partial/corrupt lock: check staleness only.
 			}
 			const ownerDead = lockOwnerPid !== null && !checkAlive(lockOwnerPid);
-			const pidReused =
-				lockOwnerPid !== null &&
-				checkAlive(lockOwnerPid) &&
-				options?.verifyPidIdentityFn !== undefined &&
-				!options.verifyPidIdentityFn({
-					pid: lockOwnerPid,
-					acquiredAt: lockAcquiredAt ?? mtimeMs,
-					ownerInstanceTag: lockInstanceTag,
-				});
+			const identityCheck =
+				lockOwnerPid !== null && checkAlive(lockOwnerPid)
+					? options?.verifyPidIdentityFn
+						? options.verifyPidIdentityFn({
+								pid: lockOwnerPid,
+								acquiredAt: lockAcquiredAt ?? mtimeMs,
+								ownerProcessStartedAtMs: lockProcessStartedAtMs,
+								ownerInstanceTag: lockInstanceTag,
+							})
+						: verifyLockOwnerIdentity(
+								{
+									pid: lockOwnerPid,
+									acquiredAt: lockAcquiredAt ?? mtimeMs,
+									ownerProcessStartedAtMs: lockProcessStartedAtMs,
+									ownerInstanceTag: lockInstanceTag,
+								},
+								{ staleMs },
+							)
+					: false;
+			const pidReused = lockOwnerPid !== null && checkAlive(lockOwnerPid) && !identityCheck;
 			const corruptAndStale = lockOwnerPid === null && Date.now() - mtimeMs > staleMs;
 			if (ownerDead || pidReused || corruptAndStale) {
 				const tombPath = `${lockPath}.reclaim.${process.pid}.${randomUUID().slice(0, 8)}`;
@@ -836,19 +944,12 @@ export function pruneOperationalSessions(
 	let retainedCount = 0;
 	for (const rec of sortedDesc) {
 		const isActive = Boolean(policy.preserveActiveSession && state.activeSessionId === rec.sessionId);
-		const isLocked = isSessionExecutionLocked(stateRootDir, rec.sessionId);
 		const lastActiveMs = Date.parse(rec.lastActiveAt || rec.createdAt || "");
 		const ageMs = Number.isFinite(lastActiveMs) ? Math.max(0, nowMs - lastActiveMs) : 0;
 		const expiredByAge = policy.maxIdleAgeMs > 0 && ageMs > policy.maxIdleAgeMs;
 		const overMaxCount =
 			policy.maxSessionsPerConversation >= 0 && retainedCount >= policy.maxSessionsPerConversation;
 
-		if (isLocked) {
-			keptSessionIds.push(rec.sessionId);
-			keptReasonBySessionId[rec.sessionId] = "execution_lock_active";
-			retainedCount += 1;
-			continue;
-		}
 		if (isActive) {
 			keptSessionIds.push(rec.sessionId);
 			keptReasonBySessionId[rec.sessionId] = "active_session_preserved";
@@ -856,22 +957,41 @@ export function pruneOperationalSessions(
 			continue;
 		}
 		if (rec.retentionState === "revoked" || expiredByAge || overMaxCount) {
-			prunedSessionIds.push(rec.sessionId);
-			delete state.sessions[rec.sessionId];
-			if (policy.deleteAuthorizedSessionDirsOnPrune && rec.authorizedSessionDir) {
-				const resolvedDir = resolve(rec.authorizedSessionDir);
-				const containment = isContainedRealpath(sessionsRoot, resolvedDir);
-				if (containment.contained && existsSync(resolvedDir)) {
-					try {
-						rmSync(resolvedDir, { recursive: true, force: true });
-						removedSessionDirs.push(resolvedDir);
-					} catch {
-						// Best-effort bounded cleanup
-					}
-				} else if (containment.isSymlinkOrJunction && existsSync(resolvedDir)) {
-					// Refused recursive deletion across symlink/junction escaping sessions root!
-					keptReasonBySessionId[rec.sessionId] = `symlink_or_junction_escape_blocked:${containment.reason ?? ""}`;
+			// Hold the session execution lock under mutual exclusion BEFORE mutating/deleting session state
+			// or directory on disk — eliminating check-then-act TOCTOU races between execution and pruning.
+			let lockHandle: { release: () => void } | null = null;
+			try {
+				lockHandle = acquireSessionExecutionLock(stateRootDir, rec.sessionId, {
+					maxWaitAttempts: 1,
+				});
+			} catch (err: unknown) {
+				if (err instanceof SessionExecutionLockError) {
+					keptSessionIds.push(rec.sessionId);
+					keptReasonBySessionId[rec.sessionId] = "execution_lock_active";
+					retainedCount += 1;
+					continue;
 				}
+				throw err;
+			}
+			try {
+				prunedSessionIds.push(rec.sessionId);
+				delete state.sessions[rec.sessionId];
+				if (policy.deleteAuthorizedSessionDirsOnPrune && rec.authorizedSessionDir) {
+					const resolvedDir = resolve(rec.authorizedSessionDir);
+					const containment = isContainedRealpath(sessionsRoot, resolvedDir);
+					if (containment.contained && existsSync(resolvedDir)) {
+						try {
+							rmSync(resolvedDir, { recursive: true, force: true });
+							removedSessionDirs.push(resolvedDir);
+						} catch {
+							// Best-effort bounded cleanup
+						}
+					} else if (containment.isSymlinkOrJunction && existsSync(resolvedDir)) {
+						keptReasonBySessionId[rec.sessionId] = `symlink_or_junction_escape_blocked:${containment.reason ?? ""}`;
+					}
+				}
+			} finally {
+				lockHandle.release();
 			}
 			continue;
 		}
