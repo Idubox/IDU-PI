@@ -234,6 +234,8 @@ export interface RouteCandidate {
 	label: string;
 	harness: string | null;
 	model: string | null;
+	/** Optional observed/declared provider model revision; never inferred from the API alias. */
+	modelRevision?: string | null;
 	billingKind: BillingKind;
 	permissions: "read-only" | "workspace";
 	capsuleIsolation: CapsuleIsolationLevel | "not_applicable";

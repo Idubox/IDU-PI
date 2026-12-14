@@ -2428,6 +2428,7 @@ export class PodaController {
 						? this.config.executors[cand.harness].cliVersion
 						: null,
 				model: cand?.model ?? null,
+				modelRevision: cand?.modelRevision ?? null,
 				billingKind: cand?.billingKind ?? "none",
 				effectiveProvider: cand?.privacy.effectiveProvider ?? null,
 				effectiveEndpoint: cand?.privacy.effectiveEndpoint ?? null,
