@@ -2,6 +2,8 @@
 
 Status: **prepared, not activated**. No real CommandCode call, no LIVE budget/policy activation, no P07-A, no autonomy. The real transport, minimal LIVE contract and corrected first mission contract are ready for a focused activation review.
 
+Prepared against code revision `6820eba`. Evidence report: `C:\Users\elmas\poda-runs\p07-5\activation\readiness-report.json`.
+
 ## 1. Real Pi + CommandCode transport readiness
 
 `src/poda/p07-5-live-readiness.ts` defines the activation boundary. Activation is an **approved artifact**, never `PODA_ALLOW_REAL_PROVIDER=1` alone.
