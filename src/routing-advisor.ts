@@ -986,10 +986,17 @@ export interface ExperiencePostVerificationRecord {
  * Each execution gets its own unique `experienceId` so episodes NEVER collide
  * or overwrite each other via shared `topic_key`s.
  */
+export type ExperienceProvenance =
+	| "service_window_unpinned"
+	| "revision_pinned"
+	| "unclassified";
+
 export interface ExperienceRecord {
 	experienceId: string;
 	schemaVersion: 1;
 	recordedAt: string;
+	/** Effective provenance classification; service-window records are descriptive only. */
+	provenance?: ExperienceProvenance | null;
 	sourceKind: ExperienceSourceKind;
 	task: {
 		taskId: string;

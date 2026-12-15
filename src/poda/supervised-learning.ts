@@ -67,7 +67,8 @@ export type NormalizedEvidenceBucket =
 	| "compromised_excluded_from_causal"
 	| "incomplete_or_unknown"
 	| "simulated_or_synthetic"
-	| "counterfactual_unobserved";
+	| "counterfactual_unobserved"
+	| "service_window_descriptive_only";
 
 export type FailureAttributionKind =
 	| "none"
@@ -107,6 +108,8 @@ export interface ReconciledOutcomeSummary {
 export interface NormalizedExperienceEntry {
 	readonly record: ExperienceRecord;
 	readonly bucket: NormalizedEvidenceBucket;
+	/** Effective runtime provenance (e.g. service_window_unpinned descriptive-only records). */
+	readonly provenance: "service_window_unpinned" | "revision_pinned" | "unclassified";
 	readonly canonicalModel: string;
 	readonly provider: string;
 	readonly harness: string;
@@ -145,6 +148,7 @@ export interface NormalizedExperienceEntry {
 export interface SupervisedExperienceCorpus {
 	readonly normalizedEntries: readonly NormalizedExperienceEntry[];
 	readonly countsByBucket: Record<NormalizedEvidenceBucket, number>;
+	readonly countsByProvenance: Record<string, number>;
 	readonly countsByAttribution: Record<FailureAttributionKind, number>;
 	readonly ignoredCorruptedCorrections: number;
 	readonly inventory: CorpusRecoveryInventory;
@@ -540,7 +544,9 @@ export function buildSupervisedExperienceCorpus(params: {
 		incomplete_or_unknown: 0,
 		simulated_or_synthetic: 0,
 		counterfactual_unobserved: 0,
+		service_window_descriptive_only: 0,
 	};
+	const countsByProvenance: Record<string, number> = {};
 	const countsByAttribution: Record<FailureAttributionKind, number> = {
 		none: 0,
 		model: 0,
@@ -679,8 +685,26 @@ export function buildSupervisedExperienceCorpus(params: {
 			rec.outcome.processTermination === "preventive_gate_blocked" ||
 			rateLimited429;
 
+		const provenance =
+			rec.provenance === "service_window_unpinned" || rec.provenance === "revision_pinned"
+				? rec.provenance
+				: ("unclassified" as const);
+		const isServiceWindow = provenance === "service_window_unpinned";
+		countsByProvenance[provenance] = (countsByProvenance[provenance] ?? 0) + 1;
+
 		let bucket: NormalizedEvidenceBucket;
-		if (isSimulated) {
+		if (isServiceWindow) {
+			bucket = "service_window_descriptive_only";
+			exclusionReasons.push(
+				"service_window_unpinned: descriptive-only window observation; excluded from causal/quality/consumption/availability learning and policy promotion.",
+			);
+			incExclusion("service_window_unpinned_descriptive_only");
+			quarantinedEntries.push({
+				experienceId: rec.experienceId,
+				milestone,
+				reason: "service_window_unpinned_descriptive_only",
+			});
+		} else if (isSimulated) {
 			bucket = "simulated_or_synthetic";
 			exclusionReasons.push("Synthetic fixture excluded from real empirical model estimation.");
 			incExclusion("synthetic_fixture");
@@ -735,11 +759,14 @@ export function buildSupervisedExperienceCorpus(params: {
 			bucket = "observed_clean";
 		}
 
-		const causalEligible = bucket === "observed_clean" || bucket === "corrected_observed";
+		const causalEligible =
+			!isServiceWindow &&
+			(bucket === "observed_clean" || bucket === "corrected_observed");
 		const hasConsumptionTelemetry =
 			effNew !== null || effGross !== null || effLat !== null;
 		const eligibilityDimensions: ExperienceEligibilityDimensions = {
 			qualityEligible:
+				!isServiceWindow &&
 				!isSimulated &&
 				!hasLabCausalCompromise &&
 				!reconciledOutcome.conflictingVerifiers &&
@@ -748,13 +775,14 @@ export function buildSupervisedExperienceCorpus(params: {
 				rec.outcome.processTermination !== "preventive_gate_blocked" &&
 				effPass !== null,
 			consumptionEligible:
+				!isServiceWindow &&
 				!isSimulated &&
 				hasConsumptionTelemetry &&
 				!rateLimited429 &&
 				rec.outcome.processTermination !== "reactive_limit_abort" &&
 				rec.outcome.processTermination !== "preventive_gate_blocked" &&
 				(!hasTelemetryCorruptionOrBlindspot || telCorrs.length > 0 || effNew !== null),
-			availabilityEligible: !isSimulated,
+			availabilityEligible: !isServiceWindow && !isSimulated,
 			causalEligible,
 		};
 		countsByBucket[bucket] += 1;
@@ -766,6 +794,7 @@ export function buildSupervisedExperienceCorpus(params: {
 		normalizedEntries.push({
 			record: rec,
 			bucket,
+			provenance,
 			canonicalModel,
 			provider,
 			harness,
@@ -841,6 +870,7 @@ export function buildSupervisedExperienceCorpus(params: {
 	return {
 		normalizedEntries,
 		countsByBucket,
+		countsByProvenance,
 		countsByAttribution,
 		ignoredCorruptedCorrections,
 		inventory,
@@ -984,7 +1014,8 @@ export function predictTaskOutcome(
 		(e) =>
 			e.bucket !== "simulated_or_synthetic" &&
 			e.bucket !== "compromised_excluded_from_causal" &&
-			e.bucket !== "counterfactual_unobserved",
+			e.bucket !== "counterfactual_unobserved" &&
+			e.bucket !== "service_window_descriptive_only",
 	);
 
 	// 1. Provider availability tracks all non-synthetic, non-counterfactual attempts carrying availability signal (including HTTP 429)

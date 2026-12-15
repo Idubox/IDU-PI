@@ -781,6 +781,8 @@ export interface PodaControllerConfig {
 	experimentRunId?: string | null;
 	/** Optional git commit SHA of the controller/harness build running this experiment. */
 	controllerCommitRef?: string | null;
+	/** Provenance written onto every produced ExperienceRecord (e.g. service_window_unpinned). */
+	experienceProvenance?: "service_window_unpinned" | "revision_pinned" | "unclassified" | null;
 	/** Dry-run MUST stay `true` in P00 to guarantee $0.00 and zero real model calls. */
 	dryRun: boolean;
 	authority: ControlPlaneAuthority;

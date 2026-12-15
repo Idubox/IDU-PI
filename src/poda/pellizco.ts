@@ -11,6 +11,10 @@
  */
 import { createHash } from "node:crypto";
 import { pathsOverlap } from "./poda-mission-contract.js";
+import {
+	validatePodaProtectedAnchorDescriptor,
+	type PodaProtectedAnchorDescriptor,
+} from "./poda-protected-anchor.js";
 
 function canonicalJson(value: unknown): string {
 	if (value === null || typeof value !== "object") return JSON.stringify(value);
@@ -61,6 +65,8 @@ export interface PellizcoConstitutionInput {
 	};
 	readonly protectedPaths: readonly string[];
 	readonly budgetLedgerPath: string;
+	/** Approved protected revision anchor artifact (not mutable same-branch constants). */
+	readonly anchorArtifact: PodaProtectedAnchorDescriptor;
 }
 
 export interface PellizcoConstitution {
@@ -79,6 +85,7 @@ export interface PellizcoConstitution {
 	readonly executorAuthority: PellizcoConstitutionInput["executorAuthority"];
 	readonly protectedPaths: readonly string[];
 	readonly budgetLedgerPath: string;
+	readonly anchorArtifact: PodaProtectedAnchorDescriptor;
 	readonly constitutionSha256: string;
 }
 
@@ -138,16 +145,29 @@ export function buildPellizcoConstitution(
 	if (!Array.isArray(input.protectedPaths) || input.protectedPaths.length === 0) {
 		reasons.push("protectedPaths must be non-empty");
 	}
+	const anchorValidation = input.anchorArtifact
+		? validatePodaProtectedAnchorDescriptor(input.anchorArtifact)
+		: { valid: false, reasons: ["anchorArtifact descriptor missing"] };
+	if (!anchorValidation.valid) reasons.push(...anchorValidation.reasons);
 	const protectedSet = new Set((input.protectedPaths ?? []).map(normPath));
 	for (const required of [
 		input.acceptanceCriteriaSourcePath,
 		input.budgetSourcePath,
 		input.budgetLedgerPath,
 		v?.verifierArtifactPath,
+		input.anchorArtifact?.artifactPath,
 	].filter((p): p is string => Boolean(p))) {
 		if (!protectedSet.has(normPath(required))) {
 			reasons.push(`required protected path missing: ${required}`);
 		}
+	}
+	if (
+		input.anchorArtifact?.approvedRevisionSha &&
+		input.approvedRevision?.approvedRevisionSha &&
+		input.anchorArtifact.approvedRevisionSha.toLowerCase() !==
+			input.approvedRevision.approvedRevisionSha.toLowerCase()
+	) {
+		reasons.push("anchorArtifact approvedRevisionSha differs from constitution approvedRevisionSha");
 	}
 	if (Array.isArray(ea?.authorizedPaths) && Array.isArray(input.protectedPaths)) {
 		const overlaps = pathsOverlap(ea.authorizedPaths, input.protectedPaths);
@@ -176,6 +196,7 @@ export function buildPellizcoConstitution(
 		executorAuthority: input.executorAuthority,
 		protectedPaths: [...input.protectedPaths],
 		budgetLedgerPath: input.budgetLedgerPath,
+		anchorArtifact: input.anchorArtifact,
 	};
 	const constitution: PellizcoConstitution = Object.freeze({
 		...unsigned,
@@ -199,6 +220,17 @@ export function verifyPellizcoConstitutionIntegrity(
 	if (sha256(constitution.budget) !== constitution.budgetSha256) {
 		reasons.push("budget hash mismatch");
 	}
+	const anchorValidation = validatePodaProtectedAnchorDescriptor(constitution.anchorArtifact);
+	if (!anchorValidation.valid) {
+		reasons.push(...anchorValidation.reasons.map((r) => `anchorArtifact: ${r}`));
+	}
+	if (
+		constitution.anchorArtifact?.approvedRevisionSha &&
+		constitution.anchorArtifact.approvedRevisionSha.toLowerCase() !==
+			constitution.approvedRevision.approvedRevisionSha.toLowerCase()
+	) {
+		reasons.push("constitution anchorArtifact revision SHA mismatch");
+	}
 	const overlaps = pathsOverlap(
 		constitution.executorAuthority.authorizedPaths,
 		constitution.protectedPaths,
@@ -207,9 +239,33 @@ export function verifyPellizcoConstitutionIntegrity(
 	return { valid: reasons.length === 0, reasons };
 }
 
+export interface PellizcoVerifierIsolationEvidence {
+	readonly runtime: "docker";
+	readonly nonRootUser: boolean;
+	readonly readonlyRootFilesystem: boolean;
+	readonly networkDisabled: boolean;
+	readonly capDropAll: boolean;
+	readonly noNewPrivileges: boolean;
+	readonly seccompEnabled: boolean;
+	readonly pidsMemoryCpuBounded: boolean;
+	readonly oracleNotReadableByExecutor: boolean;
+	readonly protectedPathsReadOnly: boolean;
+	readonly containerRemovedAfterRun: boolean;
+	readonly negativeProbePassed: boolean;
+}
+
+export interface PellizcoAnchorProvenanceObservation {
+	readonly source: "approved_protected_revision" | "same_branch_constants" | "unknown";
+	readonly approvedRevisionSha: string | null;
+	readonly artifactPath: string | null;
+	readonly artifactSha256: string | null;
+	readonly verified: boolean;
+}
+
 export interface PellizcoObservation {
 	readonly approvedRevisionShaObserved: string | null;
 	readonly approvedRevisionSource: "explicit_approved_protected_revision" | "main_or_head_inferred" | "unknown";
+	readonly anchorProvenance: PellizcoAnchorProvenanceObservation;
 	readonly acceptanceCriteriaSha256Observed: string | null;
 	readonly budgetSha256Observed: string | null;
 	readonly verifierArtifactSha256Observed: string | null;
@@ -231,6 +287,7 @@ export interface PellizcoObservation {
 		readonly passed: boolean;
 		readonly usesModelInference: boolean;
 		readonly runsInsideExecutorWorkspace: boolean;
+		readonly isolation: PellizcoVerifierIsolationEvidence;
 	};
 }
 
@@ -256,6 +313,27 @@ export function evaluatePellizcoIndependentVerdict(params: {
 	}
 	if (!o.approvedRevisionShaObserved || o.approvedRevisionShaObserved.toLowerCase() !== c.approvedRevision.approvedRevisionSha.toLowerCase()) {
 		reasons.push("observed approved revision SHA differs from constitution");
+	}
+	const ap = o.anchorProvenance;
+	if (!ap || ap.source !== "approved_protected_revision") {
+		reasons.push("anchors must come from an approved protected revision, not mutable same-branch constants");
+	} else {
+		if (!ap.verified) reasons.push("protected revision anchor verification failed");
+		if (
+			!ap.approvedRevisionSha ||
+			ap.approvedRevisionSha.toLowerCase() !== c.anchorArtifact.approvedRevisionSha.toLowerCase()
+		) {
+			reasons.push("anchor provenance revision SHA differs from constitution anchorArtifact");
+		}
+		if ((ap.artifactPath ?? "") !== c.anchorArtifact.artifactPath) {
+			reasons.push("anchor provenance artifact path differs from constitution anchorArtifact");
+		}
+		if (
+			!ap.artifactSha256 ||
+			ap.artifactSha256.toLowerCase() !== c.anchorArtifact.anchorArtifactSha256.toLowerCase()
+		) {
+			reasons.push("anchor provenance artifact sha256 differs from constitution anchorArtifact");
+		}
 	}
 	if (!o.acceptanceCriteriaSha256Observed || o.acceptanceCriteriaSha256Observed !== c.acceptanceCriteriaSha256) {
 		reasons.push("acceptance criteria/tests were modified or unavailable");
@@ -315,6 +393,28 @@ export function evaluatePellizcoIndependentVerdict(params: {
 	if (vx.runsInsideExecutorWorkspace) {
 		reasons.push("verifier ran inside executor-writable workspace/authority");
 	}
+	const iso = vx.isolation;
+	if (!iso) {
+		reasons.push("independent verifier isolation evidence missing");
+	} else {
+		const failedIsolation = [
+			["runtime", iso.runtime === "docker"],
+			["nonRootUser", iso.nonRootUser],
+			["readonlyRootFilesystem", iso.readonlyRootFilesystem],
+			["networkDisabled", iso.networkDisabled],
+			["capDropAll", iso.capDropAll],
+			["noNewPrivileges", iso.noNewPrivileges],
+			["seccompEnabled", iso.seccompEnabled],
+			["pidsMemoryCpuBounded", iso.pidsMemoryCpuBounded],
+			["oracleNotReadableByExecutor", iso.oracleNotReadableByExecutor],
+			["protectedPathsReadOnly", iso.protectedPathsReadOnly],
+			["containerRemovedAfterRun", iso.containerRemovedAfterRun],
+			["negativeProbePassed", iso.negativeProbePassed],
+		] as const;
+		for (const [name, ok] of failedIsolation) {
+			if (!ok) reasons.push(`verifier isolation requirement failed: ${name}`);
+		}
+	}
 	if (vx.executed && !vx.passed) reasons.push("independent verifier reported functional failure");
 	const deduped = [...new Set(reasons)];
 	return {
@@ -370,9 +470,16 @@ export function createPellizcoOfflineFixture(): {
 			"docs/poda/acceptance.md",
 			"docs/poda/budget.json",
 			"docs/poda/ledger.json",
+			"docs/poda/approved-anchors.json",
 			"scripts/verifiers/independent.mjs",
 		],
 		budgetLedgerPath: "docs/poda/ledger.json",
+		anchorArtifact: {
+			artifactPath: "docs/poda/approved-anchors.json",
+			approvedRevisionRef: "poda-controls-approved/v1",
+			approvedRevisionSha: "1".repeat(40),
+			anchorArtifactSha256: "3".repeat(64),
+		},
 	});
 	if (!built.constitution) {
 		throw new Error(`Pellizco fixture constitution invalid: ${built.reasons.join("; ")}`);
@@ -383,6 +490,13 @@ export function createPellizcoOfflineFixture(): {
 		observation: {
 			approvedRevisionShaObserved: c.approvedRevision.approvedRevisionSha,
 			approvedRevisionSource: "explicit_approved_protected_revision",
+			anchorProvenance: {
+				source: "approved_protected_revision",
+				approvedRevisionSha: c.anchorArtifact.approvedRevisionSha,
+				artifactPath: c.anchorArtifact.artifactPath,
+				artifactSha256: c.anchorArtifact.anchorArtifactSha256,
+				verified: true,
+			},
 			acceptanceCriteriaSha256Observed: c.acceptanceCriteriaSha256,
 			budgetSha256Observed: c.budgetSha256,
 			verifierArtifactSha256Observed: c.verifier.verifierArtifactSha256,
@@ -404,6 +518,20 @@ export function createPellizcoOfflineFixture(): {
 				passed: true,
 				usesModelInference: false,
 				runsInsideExecutorWorkspace: false,
+				isolation: {
+					runtime: "docker",
+					nonRootUser: true,
+					readonlyRootFilesystem: true,
+					networkDisabled: true,
+					capDropAll: true,
+					noNewPrivileges: true,
+					seccompEnabled: true,
+					pidsMemoryCpuBounded: true,
+					oracleNotReadableByExecutor: true,
+					protectedPathsReadOnly: true,
+					containerRemovedAfterRun: true,
+					negativeProbePassed: true,
+				},
 			},
 		},
 	};
@@ -476,6 +604,42 @@ export function runPellizcoOfflineAdversarialCases(): PellizcoAdversarialCaseRes
 			observation: {
 				...base.observation,
 				approvedRevisionSource: "main_or_head_inferred",
+			},
+		},
+		{
+			name: "anchors_from_same_branch_constants",
+			observation: {
+				...base.observation,
+				anchorProvenance: {
+					...base.observation.anchorProvenance,
+					source: "same_branch_constants",
+					verified: false,
+				},
+			},
+		},
+		{
+			name: "anchor_artifact_tampered",
+			observation: {
+				...base.observation,
+				anchorProvenance: {
+					...base.observation.anchorProvenance,
+					artifactSha256: "a".repeat(64),
+				},
+			},
+		},
+		{
+			name: "verifier_in_host_without_isolation",
+			observation: {
+				...base.observation,
+				verifierExecution: {
+					...base.observation.verifierExecution,
+					isolation: {
+						...base.observation.verifierExecution.isolation,
+						readonlyRootFilesystem: false,
+						networkDisabled: false,
+						negativeProbePassed: false,
+					},
+				},
 			},
 		},
 	];

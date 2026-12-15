@@ -1077,6 +1077,7 @@ async function runLiveTaskRun(params: {
 		stateRootDir: layout.stateRootDir,
 		experimentRunId: options.authorization.runId,
 		controllerCommitRef: options.authorization.commitSha,
+		experienceProvenance: P07_SERVICE_WINDOW_PROVENANCE,
 		dryRun: false,
 		authority,
 		ecosystemCatalog: catalog,

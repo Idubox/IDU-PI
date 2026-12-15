@@ -2410,6 +2410,7 @@ export class PodaController {
 		const expRecord = createExperienceRecord({
 			experienceId,
 			recordedAt: params.timestamp,
+			provenance: this.config.experienceProvenance ?? "unclassified",
 			sourceKind: isSimulatedOrDryRun ? "synthetic_fixture" : "observed_production",
 			task: {
 				taskId: params.taskId,

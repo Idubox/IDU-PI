@@ -866,7 +866,7 @@ test("P07.3 El Pellizco constitution/verdict is independent, anchored and reject
 	assert.equal(pass.appliesChanges, false);
 	assert.equal(pass.requiresHumanReviewBeforeApply, true);
 	const cases = runPellizcoOfflineAdversarialCases();
-	assert.equal(cases.length, 8);
+	assert.equal(cases.length, 11);
 	for (const c of cases) {
 		assert.equal(c.rejected, true, `${c.name}: ${c.reasons.join("; ")}`);
 	}
@@ -901,8 +901,14 @@ test("P07.3 El Pellizco constitution/verdict is independent, anchored and reject
 			approverId: "same",
 			authorizedPaths: ["scripts/v.mjs"],
 		},
-		protectedPaths: ["docs/a.md", "docs/b.json", "docs/ledger.json", "scripts/v.mjs"],
+		protectedPaths: ["docs/a.md", "docs/b.json", "docs/ledger.json", "docs/anchors.json", "scripts/v.mjs"],
 		budgetLedgerPath: "docs/ledger.json",
+		anchorArtifact: {
+			artifactPath: "docs/anchors.json",
+			approvedRevisionRef: "poda-approved/v1",
+			approvedRevisionSha: "1".repeat(40),
+			anchorArtifactSha256: "3".repeat(64),
+		},
 	});
 	assert.equal(badBuild.valid, false);
 	assert.ok(badBuild.reasons.some((r) => /main/.test(r)));
