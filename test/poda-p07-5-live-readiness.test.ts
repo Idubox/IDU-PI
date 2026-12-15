@@ -23,6 +23,7 @@ import {
 import {
 	buildPodaMinimalLiveMissionSpec,
 	buildPodaObserverFirstMissionSpec,
+	PODA_OBSERVER_MAX_OUTPUT_TOKENS_PER_REQUEST,
 	PODA_OBSERVER_REQUIRED_FILES,
 	PODA_OBSERVER_WORKSPACE_PLAN,
 } from "../src/poda/p07-5-first-mission.js";
@@ -508,6 +509,15 @@ test("H09 observer prepare links operator/authorization, emits activation templa
 		offlineRehearsalScript: string;
 		offlineRehearsalNote: string;
 		supervisedCycle: { enabled: boolean; earlyFinishOnPass: boolean; controllerRunsProtectedCommands: boolean };
+		outputLimit: { maxOutputTokensPerRequest: number; scope: string };
+		uiDecisions: {
+			visualSpecification: {
+				concept: string;
+				layout: { mainAreaWidthApproxPct: number; sidePanelWidthApproxPct: number };
+				aesthetic: { background: string; borders: string; typography: string };
+				visualReview: { humanUsabilityApprovalRequired: boolean; separateFromFunctionalVerdict: boolean };
+			};
+		};
 	};
 	const spec = JSON.parse(readFileSync(missionPath, "utf8")) as {
 		authorization: { operatorId: string; authorizationReference: string };
@@ -517,7 +527,7 @@ test("H09 observer prepare links operator/authorization, emits activation templa
 		turns: Array<{ prompt: string }>;
 		supervisedCycle: { enabled: boolean; maxAttempts: number };
 		upstream: { policy: { policyVersion: string; observerIsReadOnly: boolean } };
-		executor: { tools: string[] };
+		executor: { tools: string[]; maxOutputTokensPerRequest: number };
 		verification: { criteria: { commands: Array<{ id: string; stage?: string }> } };
 	};
 	const activation = JSON.parse(readFileSync(activationPath, "utf8")) as {
@@ -546,7 +556,32 @@ test("H09 observer prepare links operator/authorization, emits activation templa
 	assert.equal(spec.supervisedCycle.maxAttempts, 8);
 	assert.equal(plan.supervisedCycle.earlyFinishOnPass, true);
 	assert.equal(plan.supervisedCycle.controllerRunsProtectedCommands, true);
+	assert.equal(spec.executor.maxOutputTokensPerRequest, PODA_OBSERVER_MAX_OUTPUT_TOKENS_PER_REQUEST);
+	assert.equal(spec.executor.maxOutputTokensPerRequest, 8192);
+	assert.equal(plan.outputLimit.maxOutputTokensPerRequest, 8192);
+	assert.match(plan.outputLimit.scope, /per_request_policy_ceiling_not_a_verified_model_capability/);
+	const visual = plan.uiDecisions.visualSpecification;
+	assert.match(visual.concept, /PODA Cockpit operational panel in neon.*Gentle Shell/);
+	assert.equal(visual.layout.mainAreaWidthApproxPct, 70);
+	assert.equal(visual.layout.sidePanelWidthApproxPct, 30);
+	assert.match(visual.aesthetic.background, /very dark navy/);
+	assert.match(visual.aesthetic.borders, /thin violet/);
+	assert.match(visual.aesthetic.typography, /legible monospace/);
+	assert.equal(visual.visualReview.humanUsabilityApprovalRequired, true);
+	assert.equal(visual.visualReview.separateFromFunctionalVerdict, true);
 	assert.deepEqual(spec.executor.tools, ["read", "write", "edit"]);
+	const allPrompts = spec.turns.map((turn) => turn.prompt).join("\n");
+	assert.match(allPrompts, /PODA Cockpit operational panel in neon/);
+	assert.match(allPrompts, /70%/);
+	assert.match(allPrompts, /very dark navy/);
+	assert.match(allPrompts, /thin violet/);
+	assert.match(allPrompts, /monospace/);
+	assert.match(allPrompts, /private reasoning/);
+	assert.match(allPrompts, /existing cockpit|new cockpit|input area/);
+	assert.match(
+		readFileSync(join(output, "workspace", "docs", "poda", "poda-mission-contract.md"), "utf8"),
+		/PODA Cockpit operational panel in neon/,
+	);
 	assert.equal(spec.turns.some((turn) => /Run the build and unit tests|protected acceptance, and report/.test(turn.prompt)), false);
 	assert.ok(spec.verification.criteria.commands.some((command) => command.id === "typescript-build" && command.stage === "build"));
 	assert.ok(spec.verification.criteria.commands.some((command) => command.id === "observer-unit-tests" && command.stage === "test"));
