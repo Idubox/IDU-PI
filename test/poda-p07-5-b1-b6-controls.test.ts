@@ -569,6 +569,11 @@ test("B6 minimal LIVE acceptance requires nonce, native tools, observed usage, h
 		status: "completed",
 		chunksSent: 4,
 		realProviderCalls: 1,
+		providerAttempted: true,
+		providerAttempts: 1,
+		requestSent: true,
+		responseHeadersReceived: true,
+		usageObserved: true,
 		usage: { observed: true, input: 200, cached: 0, output: 25, gross: 225, newTokens: 225 },
 		observedIdentity: {
 			provider: "commandcode",
@@ -755,6 +760,50 @@ test("B6 minimal LIVE acceptance requires nonce, native tools, observed usage, h
 	});
 	assert.equal(emptySummary.passed, false);
 	assert.ok(emptySummary.reasons.some((reason) => /generative response/.test(reason)));
+
+	const live002TransportFailure = evaluate({
+		...base,
+		status: "cancelled",
+		turns: [
+			{
+				ok: false,
+				summary: "[CommandCode via PODA broker] Pi exited unknown",
+				observedGrossTokens: 0,
+			},
+		],
+		verification: null,
+		broker: {
+			realProviderCalls: 0,
+			requests: [
+				{
+					status: "failed",
+					providerAttempted: true,
+					providerAttempts: 1,
+					requestSent: false,
+					responseHeadersReceived: false,
+					realProviderCalls: 0,
+					usage: { observed: false, gross: 0, newTokens: 0 },
+					settlement: "reservation_released_before_send",
+				},
+			],
+			cleanup: { containerRemoved: true, networkRemoved: true, leftoversFound: false },
+		},
+		memory: { journalEvidence: [] },
+		billing: {
+			ok: true,
+			turns: [{ ok: true }],
+			baseline: { purchasedCredits: 0, belowThreshold: false, monthlyCredits: 30 },
+			final: { ok: true, purchasedCredits: 0, belowThreshold: false },
+		},
+	});
+	assert.equal(live002TransportFailure.passed, false);
+	assert.equal(live002TransportFailure.checks.response_generative_observed, false);
+	assert.equal(live002TransportFailure.checks.provider_attempt_recorded, true);
+	assert.equal(live002TransportFailure.checks.provider_request_sent, false);
+	assert.equal(live002TransportFailure.checks.provider_response_received, false);
+	assert.equal(live002TransportFailure.checks.real_provider_call_observed, false);
+	assert.equal(live002TransportFailure.checks.provider_usage_observed, false);
+	assert.equal(live002TransportFailure.checks.cleanup, true);
 });
 
 test("LIVE 001 cleanup classification distinguishes not_created, removed, not_removed and unknown resources", () => {

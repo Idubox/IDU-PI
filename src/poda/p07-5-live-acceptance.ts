@@ -144,8 +144,13 @@ export function evaluatePodaMinimalLiveAcceptance(params: {
 			r.verification?.changedFiles.includes("live-minimal-output.txt"),
 	);
 	if (!checks.output_contains_nonce) reasons.push("authorized output file not observed in verification manifest");
+	const cleanedSummary = (r.turns[0]?.summary ?? "")
+		.replace(/^\[(?:simulated model responses through PODA broker|CommandCode via PODA broker)\]\s*/, "")
+		.trim();
 	checks.response_generative_observed =
-		r.turns[0]?.summary?.replace("[simulated model responses through PODA broker]", "").trim().length > 0;
+		r.turns[0]?.ok === true &&
+		cleanedSummary.length > 0 &&
+		!/^Pi exited\b/.test(cleanedSummary);
 	if (!checks.response_generative_observed) reasons.push("no generative response observed");
 
 	const completed = r.broker.requests.filter((record) => record.status === "completed");
@@ -165,10 +170,28 @@ export function evaluatePodaMinimalLiveAcceptance(params: {
 			return (usage.output ?? 0) > 0;
 		});
 	if (!checks.provider_usage_observed) reasons.push("provider usage (input/cached/output) was not observed");
+	const attempted = r.broker.requests.filter(
+		(record) => record.providerAttempted === true || Number(record.providerAttempts) > 0,
+	);
+	checks.provider_attempt_recorded = attempted.length > 0;
+	checks.provider_request_sent = r.broker.requests.some((record) => record.requestSent === true);
+	checks.provider_response_received = r.broker.requests.some(
+		(record) => record.responseHeadersReceived === true,
+	);
 	checks.real_provider_call_observed =
 		r.broker.realProviderCalls > 0 &&
-		completed.some((record) => Number(record.realProviderCalls) > 0);
-	if (!checks.real_provider_call_observed) reasons.push("real provider call was not observed in accounting");
+		completed.some(
+			(record) =>
+				Number(record.realProviderCalls) > 0 &&
+				record.requestSent === true &&
+				record.responseHeadersReceived === true,
+		);
+	if (!checks.provider_attempt_recorded) reasons.push("no provider transport attempt was recorded");
+	if (!checks.provider_request_sent) reasons.push("no provider HTTP request was observed as sent");
+	if (!checks.provider_response_received) reasons.push("no provider response headers were observed");
+	if (!checks.real_provider_call_observed) {
+		reasons.push("no completed provider response with a sent request and observed usage was recorded");
+	}
 	checks.streaming_observed = completed.some((record) => Number(record.chunksSent) > 0);
 	if (!checks.streaming_observed) reasons.push("streaming chunks were not observed");
 

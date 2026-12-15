@@ -37,6 +37,7 @@ export interface PodaDockerPiExecutorOptions {
 	readonly brokerBaseUrl: string;
 	readonly brokerNetwork: string;
 	readonly workerToken: string;
+	readonly upstreamMode?: "fake_script" | "real_provider";
 	readonly modelAlias: string;
 	readonly tools: readonly string[];
 	readonly piPackageDir: string;
@@ -101,7 +102,8 @@ export interface PodaDockerPiTurnEvidence {
 	readonly sessionFiles: readonly { readonly name: string; readonly sizeBytes: number }[];
 	readonly changedFiles: readonly string[];
 	readonly toolEvents: readonly { readonly toolName: string; readonly path: string | null; readonly isError: boolean }[];
-	readonly modelResponsesSimulated: true;
+	readonly modelResponsesSimulated: boolean;
+	readonly upstreamMode: "fake_script" | "real_provider";
 	readonly hostFallbackUsed: false;
 }
 
@@ -361,11 +363,17 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 		return this.options.docker ?? runDocker;
 	}
 
+	private get isRealProvider(): boolean {
+		return this.options.upstreamMode === "real_provider";
+	}
+
 	private writeModelsConfig(): void {
 		const config = {
 			providers: {
 				poda: {
-					name: "PODA operational broker (fictitious upstream)",
+					name: this.isRealProvider
+						? "PODA operational broker (CommandCode via broker)"
+						: "PODA operational broker (fictitious upstream)",
 					baseUrl: this.options.brokerBaseUrl,
 					api: "openai-completions",
 					apiKey: "$PODA_WORKER_TOKEN",
@@ -373,7 +381,7 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 					models: [
 						{
 							id: this.options.modelAlias,
-							name: "PODA fictitious model",
+							name: this.isRealProvider ? "PODA CommandCode model" : "PODA fictitious model",
 							reasoning: false,
 							input: ["text"],
 							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -638,7 +646,9 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 				processTermination: "preventive_gate_blocked",
 				interruptionCause: abortReason,
 				capsuleIsolation: "stock_with_residuals",
-				capsuleResiduals: ["docker_desktop_shared_kernel", "fictitious_model_upstream"],
+				capsuleResiduals: this.isRealProvider
+					? ["docker_desktop_shared_kernel"]
+					: ["docker_desktop_shared_kernel", "fictitious_model_upstream"],
 				meteredCostUsd: 0,
 				apiEquivalentUsd: 0,
 				latencyMs: Date.now() - startedMs,
@@ -691,17 +701,21 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 			sessionFiles,
 			changedFiles,
 			toolEvents,
-			modelResponsesSimulated: true,
+			modelResponsesSimulated: !this.isRealProvider,
+			upstreamMode: this.options.upstreamMode ?? "fake_script",
 			hostFallbackUsed: false,
 		};
 		this.turnEvidence.push(evidence);
+		const responseLabel = this.isRealProvider
+			? "[CommandCode via PODA broker]"
+			: "[simulated model responses through PODA broker]";
 
 		return {
 			ok,
 			provenance: "real_stock_executor",
 			outcomeUnknown: aborted,
 			nativeSessionId: observedSessionId ?? sessionId,
-			summary: `[simulated model responses through PODA broker] ${summaryText || `Pi exited ${exitCode ?? "unknown"}`}`.slice(0, 900),
+			summary: `${responseLabel} ${summaryText || `Pi exited ${exitCode ?? "unknown"}`}`.slice(0, 900),
 			changedFiles,
 			commitRef: null,
 			observedCacheWarmth: "unknown",
@@ -717,11 +731,9 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 			processTermination,
 			interruptionCause: abortReason,
 			capsuleIsolation: "stock_with_residuals",
-			capsuleResiduals: [
-				"docker_desktop_shared_kernel",
-				"fictitious_model_upstream",
-				"simulated_model_cache_not_provider_cache",
-			],
+			capsuleResiduals: this.isRealProvider
+				? ["docker_desktop_shared_kernel"]
+				: ["docker_desktop_shared_kernel", "fictitious_model_upstream", "simulated_model_cache_not_provider_cache"],
 			meteredCostUsd: 0,
 			apiEquivalentUsd: 0,
 			latencyMs: Date.now() - startedMs,

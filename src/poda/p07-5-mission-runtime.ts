@@ -427,24 +427,31 @@ function buildMissionBudgetShape(budget: PodaMissionBudget): PodaBudgetShape {
 }
 
 function buildCandidate(spec: PodaV01MissionSpec): RouteCandidate {
+	const isRealProvider = spec.upstream.mode === "real_provider";
 	return {
-		candidateId: "poda-v01-pi-docker-fictitious-upstream",
+		candidateId: isRealProvider
+			? "poda-v01-pi-docker-commandcode-real"
+			: "poda-v01-pi-docker-fictitious-upstream",
 		routeClass: "R1_SINGLE_EXECUTOR",
 		mechanism: "new_stock_session",
-		label: "PODA v0.1 isolated Pi inside Docker (fictitious upstream)",
+		label: isRealProvider
+			? "PODA v0.1 isolated Pi inside Docker (CommandCode via broker)"
+			: "PODA v0.1 isolated Pi inside Docker (fictitious upstream)",
 		harness: "pi",
 		model: spec.executor.model,
-		billingKind: "none",
+		billingKind: isRealProvider ? "subscription" : "none",
 		permissions: "workspace",
 		capsuleIsolation: "stock_with_residuals",
 		privacy: {
-			egress: "local_only",
+			egress: isRealProvider ? "remote_endpoint" : "local_only",
 			training: "deny",
 			retention: "zero",
 			policyVerified: true,
-			effectiveProvider: "poda-fake-upstream",
+			effectiveProvider: isRealProvider ? "commandcode" : "poda-fake-upstream",
 			effectiveAccount: null,
-			effectiveEndpoint: "http://broker:8787/provider/v1",
+			effectiveEndpoint: isRealProvider
+				? "https://api.commandcode.ai/provider/v1"
+				: "http://broker:8787/provider/v1",
 			noFallbackToUnapproved: true,
 			secretSafeMechanism: true,
 		},
@@ -952,6 +959,7 @@ export async function runPodaV01Mission(options: {
 			brokerBaseUrl: "http://broker:8787/provider/v1",
 			brokerNetwork: broker.networkName,
 			workerToken,
+			upstreamMode,
 			modelAlias: spec.executor.model,
 			tools: spec.executor.tools,
 			piPackageDir: spec.executor.piPackageDir,

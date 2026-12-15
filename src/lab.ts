@@ -52,12 +52,20 @@ server.on("connect", (req, client, head) => {
     client.end("HTTP/1.1 403 Forbidden\\r\\n\\r\\n");
     return;
   }
+  let connected = false;
   const upstream = net.connect(443, host, () => {
+    connected = true;
     client.write("HTTP/1.1 200 OK\\r\\n\\r\\n");
     upstream.write(head);
     upstream.pipe(client).pipe(upstream);
   });
-  upstream.on("error", () => client.destroy());
+  upstream.on("error", () => {
+    if (!connected) {
+      try { client.end("HTTP/1.1 502 Bad Gateway\\r\\n\\r\\n"); } catch (_) {}
+    } else {
+      try { client.destroy(); } catch (_) {}
+    }
+  });
   client.on("close", () => upstream.destroy());
 });
 server.on("clientError", (_err, socket) => socket.destroy());

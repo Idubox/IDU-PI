@@ -59,6 +59,18 @@ let rejectedRequests = 0;
 let completedRequests = 0;
 let cancelledRequests = 0;
 let realProviderCalls = 0;
+let providerAttempts = 0;
+let providerResponsesReceived = 0;
+let usageObservedCount = 0;
+const DEFAULT_TRANSPORT_TIMEOUTS = {
+  proxyTcpMs: 5000,
+  proxyConnectMs: 10000,
+  tlsHandshakeMs: 15000,
+  requestSendMs: 10000,
+  responseHeadersMs: 60000,
+  streamIdleMs: 60000
+};
+const TRANSPORT_TIMEOUTS = Object.assign({}, DEFAULT_TRANSPORT_TIMEOUTS, CONFIG.transportTimeouts || {});
 const settled = { gross: 0, newTokens: 0 };
 const reserved = { gross: 0, newTokens: 0 };
 const inFlight = new Set();
@@ -72,10 +84,14 @@ function writeStatus() {
     missionId: CONFIG.missionId,
     sessionId: CONFIG.sessionId,
     executionId: CONFIG.executionId,
-    provider: 'poda-fake-upstream',
+    provider: CONFIG.upstream.mode === 'real_provider' ? 'commandcode' : 'poda-fake-upstream',
     expectedModel: CONFIG.expectedModel,
     upstreamMode: CONFIG.upstream.mode,
     realProviderCalls,
+    providerAttempts,
+    providerRequestsSent: realProviderCalls,
+    providerResponsesReceived,
+    usageObservedCount,
     tokenExpiresAtEpochMs: CONFIG.tokenExpiresAtEpochMs,
     deadlineEpochMs: CONFIG.deadlineEpochMs,
     revoked,
@@ -368,20 +384,82 @@ function extractUsageFromSse(raw) {
   return { input, cached, cacheWrite, output, total, observed, model, provider, responseId };
 }
 
+function sanitizeTransportReason(value) {
+  let text = String(value == null ? '' : value)
+    .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
+    .replace(/\b[a-fA-F0-9]{32,}\b/g, '[redacted]');
+  return text.slice(0, 160);
+}
+
 function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
   return new Promise((resolve) => {
     let finished = false;
     let chunks = 0;
     let raw = '';
     let upstreamReq = null;
-    let sent = false;
-    const settle = (status, reason) => {
+    let proxySocket = null;
+    let tlsSocket = null;
+    let agent = null;
+    let requestSent = false;
+    let responseHeadersReceived = false;
+    let firstByteReceived = false;
+    let proxyConnectOk = false;
+    let tlsHandshakeOk = false;
+    let usageObserved = false;
+    let failurePhase = null;
+    let currentPhase = 'provider_attempt';
+    const startMs = Date.parse(accountingBase.startedAt) || Date.now();
+    const phases = [];
+    const timers = {};
+    const markPhase = (name, extra) => {
+      const entry = { phase: name, atMs: Math.max(0, Date.now() - startMs) };
+      if (extra && typeof extra === 'object') Object.assign(entry, extra);
+      if (phases.length < 40) phases.push(entry);
+    };
+    const remainingDeadlineMs = () => Math.max(0, CONFIG.deadlineEpochMs - Date.now());
+    const phaseTimeoutMs = (configured) => {
+      const remaining = remainingDeadlineMs();
+      if (remaining <= 0) return 1;
+      return Math.max(1, Math.min(Number(configured) || 1000, remaining));
+    };
+    const clearTimer = (name) => {
+      if (timers[name]) { clearTimeout(timers[name]); delete timers[name]; }
+    };
+    const clearAllTimers = () => {
+      for (const name of Object.keys(timers)) clearTimer(name);
+    };
+    const destroyTransport = () => {
+      try { if (upstreamReq) upstreamReq.destroy(); } catch (_) {}
+      try { if (tlsSocket) tlsSocket.destroy(); } catch (_) {}
+      try { if (proxySocket) proxySocket.destroy(); } catch (_) {}
+      try { if (agent) agent.destroy(); } catch (_) {}
+    };
+    const transportSummary = () => ({
+      attempt: true,
+      providerAttempted: true,
+      phases: [...phases],
+      proxyConnectOk,
+      tlsHandshakeOk,
+      requestSent,
+      responseHeadersReceived,
+      firstByteReceived,
+      usageObserved,
+      streamingObserved: chunks > 0,
+      failurePhase
+    });
+    let handle = null;
+    const settle = (status, reason, workerErrorStatus) => {
       if (finished) return;
       finished = true;
+      clearAllTimers();
+      if (handle) {
+        try { inFlight.delete(handle); } catch (_) {}
+      }
       active -= 1;
-      inFlight.delete(handle);
+      const safeReason = reason ? sanitizeTransportReason(reason) : null;
       if (status === 'completed') {
         const usage = extractUsageFromSse(raw);
+        usageObserved = usage.observed;
         if (usage.observed) {
           const gross = (usage.input || 0) + (usage.output || 0);
           const fresh = Math.max(0, (usage.input || 0) - (usage.cached || 0)) + (usage.output || 0);
@@ -390,11 +468,19 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
           settled.gross += gross;
           settled.newTokens += fresh;
           completedRequests += 1;
+          usageObservedCount += 1;
+          markPhase('stream_completed');
           record({
             ...accountingBase,
             status: 'completed',
             httpStatus: 200,
             chunksSent: chunks,
+            providerAttempted: true,
+            providerAttempts: 1,
+            requestSent,
+            responseHeadersReceived,
+            usageObserved: true,
+            transport: transportSummary(),
             observedIdentity: {
               provider: typeof usage.provider === 'string' ? usage.provider : null,
               model: typeof usage.model === 'string' ? usage.model : null,
@@ -420,7 +506,7 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
             cacheSimulated: false,
             reservation,
             settlement: 'observed_provider_usage',
-            realProviderCalls: 1,
+            realProviderCalls: requestSent ? 1 : 0,
             budgetAfter: { settledGross: settled.gross, settledNewTokens: settled.newTokens }
           });
         } else {
@@ -428,39 +514,63 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
           reserved.newTokens -= reservation.newTokens;
           settled.gross += reservation.gross;
           settled.newTokens += reservation.newTokens;
+          markPhase('stream_completed_usage_unobserved');
           record({
             ...accountingBase,
             status: 'failed',
             reason: 'provider_usage_unobserved',
             httpStatus: 200,
             chunksSent: chunks,
+            providerAttempted: true,
+            providerAttempts: 1,
+            requestSent,
+            responseHeadersReceived,
+            usageObserved: false,
+            transport: transportSummary(),
             usage: { observed: false, simulated: false, gross: reservation.gross, newTokens: reservation.newTokens },
             reservation,
             settlement: 'conservative_usage_unobserved',
-            realProviderCalls: 1,
+            realProviderCalls: requestSent ? 1 : 0,
             budgetAfter: { settledGross: settled.gross, settledNewTokens: settled.newTokens }
           });
         }
       } else if (status === 'cancelled') {
+        markPhase('cancelled', { reason: safeReason });
         reserved.gross -= reservation.gross;
         reserved.newTokens -= reservation.newTokens;
-        settled.gross += reservation.gross;
-        settled.newTokens += reservation.newTokens;
+        const charged = requestSent;
+        if (charged) {
+          settled.gross += reservation.gross;
+          settled.newTokens += reservation.newTokens;
+        }
         cancelledRequests += 1;
         record({
           ...accountingBase,
           status: 'cancelled',
           httpStatus: 0,
           chunksSent: chunks,
-          usage: { observed: false, simulated: false, gross: reservation.gross, newTokens: reservation.newTokens },
+          providerAttempted: true,
+          providerAttempts: 1,
+          requestSent,
+          responseHeadersReceived,
+          usageObserved: false,
+          transport: transportSummary(),
+          usage: {
+            observed: false,
+            simulated: false,
+            gross: charged ? reservation.gross : 0,
+            newTokens: charged ? reservation.newTokens : 0
+          },
           reservation,
-          settlement: 'conservative_reservation_charge',
-          interruptionReason: reason,
-          realProviderCalls: 1,
+          settlement: charged ? 'conservative_reservation_charge' : 'reservation_released_before_send',
+          interruptionReason: safeReason || 'cancelled',
+          realProviderCalls: requestSent ? 1 : 0,
           budgetAfter: { settledGross: settled.gross, settledNewTokens: settled.newTokens }
         });
       } else {
-        if (sent) {
+        const httpStatus = workerErrorStatus || 502;
+        markPhase('transport_failed', { reason: safeReason });
+        if (requestSent) {
           reserved.gross -= reservation.gross;
           reserved.newTokens -= reservation.newTokens;
           settled.gross += reservation.gross;
@@ -468,9 +578,15 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
           record({
             ...accountingBase,
             status: 'failed',
-            reason: reason || 'upstream_unavailable',
-            httpStatus: 502,
+            reason: safeReason || 'upstream_unavailable',
+            httpStatus,
             chunksSent: chunks,
+            providerAttempted: true,
+            providerAttempts: 1,
+            requestSent: true,
+            responseHeadersReceived,
+            usageObserved: false,
+            transport: transportSummary(),
             usage: { observed: false, simulated: false, gross: reservation.gross, newTokens: reservation.newTokens },
             reservation,
             settlement: 'conservative_reservation_charge',
@@ -483,66 +599,214 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
           record({
             ...accountingBase,
             status: 'failed',
-            reason: reason || 'upstream_unavailable',
-            httpStatus: 502,
+            reason: safeReason || 'upstream_unavailable',
+            httpStatus,
             chunksSent: chunks,
-            realProviderCalls: 1
+            providerAttempted: true,
+            providerAttempts: 1,
+            requestSent: false,
+            responseHeadersReceived,
+            usageObserved: false,
+            transport: transportSummary(),
+            usage: { observed: false, simulated: false, gross: 0, newTokens: 0 },
+            reservation,
+            settlement: 'reservation_released_before_send',
+            realProviderCalls: 0,
+            budgetAfter: { settledGross: settled.gross, settledNewTokens: settled.newTokens }
           });
         }
+        if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+          sendJson(res, httpStatus, {
+            error: 'provider_transport_failed',
+            phase: failurePhase || currentPhase,
+            reason: safeReason || 'upstream_unavailable'
+          });
+        } else if (!res.writableEnded && !res.destroyed) {
+          try { res.end(); } catch (_) {}
+        }
       }
+      destroyTransport();
       resolve();
     };
-    const handle = {
+    const fail = (phase, errOrMessage, workerStatus) => {
+      if (finished) return;
+      failurePhase = phase;
+      const message = typeof errOrMessage === 'string'
+        ? errOrMessage
+        : (errOrMessage && (errOrMessage.message || errOrMessage.code)) || String(errOrMessage);
+      settle('failed', phase + ': ' + message, workerStatus || 502);
+    };
+    const armPhaseTimeout = (timerName, phaseName, configuredMs) => {
+      clearTimer(timerName);
+      const ms = phaseTimeoutMs(configuredMs);
+      timers[timerName] = setTimeout(() => {
+        if (finished) return;
+        failurePhase = phaseName;
+        settle('failed', 'transport_timeout:' + phaseName + ' (' + ms + 'ms)', 504);
+      }, ms);
+      if (typeof timers[timerName].unref === 'function') timers[timerName].unref();
+    };
+    handle = {
       abort: (reason) => {
+        if (finished) return;
+        markPhase('cancel_requested', { reason: sanitizeTransportReason(reason) });
         try { if (upstreamReq) upstreamReq.destroy(); } catch (_) {}
         try { res.destroy(); } catch (_) {}
-        settle('cancelled', reason);
+        settle('cancelled', reason || 'cancelled');
       }
     };
     inFlight.add(handle);
-    openProxyTunnel((err, socket) => {
-      if (finished) { try { if (socket) socket.destroy(); } catch (_) {} return; }
-      if (err) { settle('failed', err.message); return; }
-      const credential = PROVIDER_CREDENTIAL;
-      if (!credential) { settle('failed', 'broker-only provider credential missing'); return; }
-      realProviderCalls += 1;
+    providerAttempts += 1;
+    markPhase('broker_request_received');
+    const proxy = CONFIG.upstream.proxy;
+    const host = CONFIG.upstream.allowedHost;
+    const credential = PROVIDER_CREDENTIAL;
+    if (!proxy || proxy.host !== 'egress-proxy') {
+      fail('proxy_config', 'allowlist egress proxy is not configured');
+      return;
+    }
+    if (!credential) {
+      fail('credential', 'broker-only provider credential missing');
+      return;
+    }
+    currentPhase = 'proxy_tcp_connect';
+    markPhase('proxy_tcp_connecting', { proxyHost: proxy.host, proxyPort: Number(proxy.port) || 8080 });
+    armPhaseTimeout('proxy_tcp', 'proxy_tcp_connect', TRANSPORT_TIMEOUTS.proxyTcpMs);
+    proxySocket = net.connect(Number(proxy.port) || 8080, proxy.host);
+    let connectHeader = '';
+    const onProxyData = (chunk) => {
+      if (finished) return;
+      connectHeader += chunk.toString('latin1');
+      if (!connectHeader.includes('\r\n\r\n')) return;
+      proxySocket.removeListener('data', onProxyData);
+      clearTimer('proxy_connect');
+      const statusMatch = /^HTTP\/1\.[01] (\d{3})/.exec(connectHeader);
+      const statusCode = statusMatch ? Number(statusMatch[1]) : 0;
+      markPhase('proxy_connect_response', { statusCode });
+      if (statusCode !== 200) {
+        fail('proxy_connect_response', 'egress proxy refused CONNECT with HTTP ' + statusCode);
+        return;
+      }
+      proxyConnectOk = true;
+      currentPhase = 'tls_handshake';
+      markPhase('tls_handshake_started', { servername: host });
+      armPhaseTimeout('tls', 'tls_handshake', TRANSPORT_TIMEOUTS.tlsHandshakeMs);
+      tlsSocket = tls.connect({ socket: proxySocket, servername: host, rejectUnauthorized: true });
+      tlsSocket.once('secureConnect', () => {
+        if (finished) return;
+        if (!tlsSocket || tlsSocket.authorized !== true) {
+          fail('tls_handshake', 'tls certificate authorization failed: ' + String(tlsSocket && tlsSocket.authorizationError || 'unauthorized'));
+          return;
+        }
+        clearTimer('tls');
+        tlsHandshakeOk = true;
+        markPhase('tls_connected', { protocol: tlsSocket.getProtocol() });
+        startHttpRequest();
+      });
+      tlsSocket.once('error', (err) => fail('tls_handshake', err));
+    };
+    proxySocket.once('connect', () => {
+      if (finished) return;
+      clearTimer('proxy_tcp');
+      markPhase('proxy_tcp_connected');
+      currentPhase = 'proxy_connect_response';
+      armPhaseTimeout('proxy_connect', 'proxy_connect_response', TRANSPORT_TIMEOUTS.proxyConnectMs);
+      proxySocket.write('CONNECT ' + host + ':443 HTTP/1.1\r\nHost: ' + host + ':443\r\n\r\n');
+      markPhase('proxy_connect_sent');
+    });
+    proxySocket.on('data', onProxyData);
+    proxySocket.once('error', (err) => fail(currentPhase, err));
+    proxySocket.once('close', () => {
+      if (!finished) fail(currentPhase, 'transport connection closed unexpectedly');
+    });
+    function startHttpRequest() {
+      if (finished) return;
+      currentPhase = 'request_send';
+      const requestBody = JSON.stringify(parsed);
+      markPhase('http_request_started', {
+        path: CONFIG.upstream.providerPath || '/provider/v1/chat/completions',
+        bodyBytes: Buffer.byteLength(requestBody)
+      });
+      armPhaseTimeout('request_send', 'request_send', TRANSPORT_TIMEOUTS.requestSendMs);
+      agent = new https.Agent({ keepAlive: false, maxSockets: 1 });
+      agent.createConnection = () => tlsSocket;
       upstreamReq = https.request({
-        host: CONFIG.upstream.allowedHost,
+        host,
         port: 443,
         path: CONFIG.upstream.providerPath || '/provider/v1/chat/completions',
         method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + credential, accept: 'text/event-stream' },
-        createConnection: () => socket,
-        agent: false
+        headers: {
+          host,
+          'content-type': 'application/json',
+          authorization: 'Bearer ' + credential,
+          accept: 'text/event-stream',
+          'content-length': Buffer.byteLength(requestBody)
+        },
+        agent
       }, (upstream) => {
-        if ((upstream.statusCode || 500) >= 400) {
-          let errorBody = '';
-          upstream.on('data', (chunk) => { errorBody += chunk; });
-          upstream.on('end', () => settle('failed', 'provider_status_' + upstream.statusCode + ':' + errorBody.slice(0, 160)));
+        if (finished) { try { upstream.destroy(); } catch (_) {} return; }
+        clearTimer('response_headers');
+        clearTimer('request_send');
+        responseHeadersReceived = true;
+        providerResponsesReceived += 1;
+        const statusCode = upstream.statusCode || 0;
+        markPhase('provider_headers_received', { statusCode });
+        if (statusCode >= 400) {
+          let errorBytes = 0;
+          upstream.on('data', (chunk) => { errorBytes = Math.min(65536, errorBytes + chunk.length); });
+          upstream.on('end', () => {
+            markPhase('provider_error_body_ignored', { bytes: errorBytes });
+            fail('provider_http_status', 'provider_status_' + statusCode);
+          });
+          upstream.on('error', (err) => fail('provider_http_status', err));
           return;
         }
-        res.writeHead(upstream.statusCode || 200, {
+        currentPhase = 'streaming';
+        res.writeHead(statusCode || 200, {
           'content-type': upstream.headers['content-type'] || 'text/event-stream',
           'cache-control': 'no-cache',
           connection: 'keep-alive'
         });
+        armPhaseTimeout('stream_idle', 'stream_idle', TRANSPORT_TIMEOUTS.streamIdleMs);
         upstream.on('data', (chunk) => {
           if (finished) return;
+          clearTimer('stream_idle');
+          armPhaseTimeout('stream_idle', 'stream_idle', TRANSPORT_TIMEOUTS.streamIdleMs);
+          if (!firstByteReceived) {
+            firstByteReceived = true;
+            markPhase('first_byte_received');
+          }
           if (raw.length < 2 * 1024 * 1024) raw += chunk.toString('utf8');
           chunks += 1;
           try { res.write(chunk); } catch (_) {}
         });
-        upstream.on('end', () => { try { res.end(); } catch (_) {} settle('completed', null); });
-        upstream.on('error', (upstreamErr) => settle('failed', String(upstreamErr && upstreamErr.message || upstreamErr)));
+        upstream.on('end', () => {
+          if (finished) return;
+          clearTimer('stream_idle');
+          markPhase('provider_stream_end');
+          try { res.end(); } catch (_) {}
+          settle('completed', null);
+        });
+        upstream.on('error', (err) => fail('streaming', err));
+        upstream.on('aborted', () => fail('streaming', 'provider stream aborted'));
       });
-      upstreamReq.on('error', (reqErr) => settle('failed', String(reqErr && reqErr.message || reqErr)));
+      upstreamReq.on('finish', () => {
+        if (finished) return;
+        if (!requestSent) {
+          requestSent = true;
+          realProviderCalls += 1;
+          clearTimer('request_send');
+          markPhase('http_request_sent');
+          currentPhase = 'response_headers';
+          armPhaseTimeout('response_headers', 'response_headers', TRANSPORT_TIMEOUTS.responseHeadersMs);
+        }
+      });
+      upstreamReq.on('error', (err) => fail(currentPhase, err));
       res.on('close', () => { if (!finished) settle('cancelled', 'client_close'); });
-      upstreamReq.end(JSON.stringify(parsed));
-      sent = true;
-    });
+      upstreamReq.end(requestBody);
+    }
   });
 }
-
 async function handle(req, res) {
   const requestId = 'brk-' + crypto.randomBytes(4).toString('hex') + '-' + (++requestCounter);
   const startedAt = nowIso();
@@ -563,6 +827,12 @@ async function handle(req, res) {
       : { provider: 'poda-fake-upstream', model: CONFIG.expectedModel, sessionId: CONFIG.sessionId, executionId: CONFIG.executionId },
     providerCredentialUsedByBrokerOnly: true,
     realProviderCalls: 0,
+    providerAttempted: false,
+    providerAttempts: 0,
+    requestSent: false,
+    responseHeadersReceived: false,
+    usageObserved: false,
+    transport: null,
     upstreamMode: CONFIG.upstream.mode,
     startedAt
   };
@@ -730,6 +1000,35 @@ export type PodaBrokerScriptStep = {
 	readonly finishReason?: "stop" | "tool_calls";
 };
 
+export interface PodaRealTransportPhase {
+	readonly phase: string;
+	readonly atMs: number;
+	readonly [key: string]: unknown;
+}
+
+export interface PodaRealTransportEvidence {
+	readonly attempt: boolean;
+	readonly providerAttempted: boolean;
+	readonly phases: readonly PodaRealTransportPhase[];
+	readonly proxyConnectOk: boolean;
+	readonly tlsHandshakeOk: boolean;
+	readonly requestSent: boolean;
+	readonly responseHeadersReceived: boolean;
+	readonly firstByteReceived: boolean;
+	readonly usageObserved: boolean;
+	readonly streamingObserved: boolean;
+	readonly failurePhase: string | null;
+}
+
+export interface PodaRealTransportTimeouts {
+	readonly proxyTcpMs?: number;
+	readonly proxyConnectMs?: number;
+	readonly tlsHandshakeMs?: number;
+	readonly requestSendMs?: number;
+	readonly responseHeadersMs?: number;
+	readonly streamIdleMs?: number;
+}
+
 export interface PodaBrokerAccountingRecord {
 	readonly schemaVersion?: number;
 	readonly requestId?: string;
@@ -738,20 +1037,33 @@ export interface PodaBrokerAccountingRecord {
 	readonly httpStatus?: number;
 	readonly chunksSent?: number;
 	readonly usage?: {
-		readonly input?: number;
-		readonly cached?: number;
-		readonly output?: number;
+		readonly input?: number | null;
+		readonly cached?: number | null;
+		readonly output?: number | null;
 		readonly gross?: number;
 		readonly newTokens?: number;
+		readonly observed?: boolean;
 		readonly simulated?: boolean;
 	};
 	readonly settlement?: string;
 	readonly interruptionReason?: string;
 	readonly reservation?: { readonly gross: number; readonly newTokens: number };
 	readonly requestedIdentity?: { readonly model: string | null; readonly sessionHeader: string | null };
-	readonly observedIdentity?: { readonly provider: string; readonly model: string; readonly sessionId: string; readonly executionId: string };
+	readonly observedIdentity?: {
+		readonly provider: string | null;
+		readonly model: string | null;
+		readonly sessionId: string;
+		readonly executionId: string;
+		readonly responseId?: string | null;
+	};
 	readonly providerCredentialUsedByBrokerOnly?: boolean;
 	readonly realProviderCalls?: number;
+	readonly providerAttempted?: boolean;
+	readonly providerAttempts?: number;
+	readonly requestSent?: boolean;
+	readonly responseHeadersReceived?: boolean;
+	readonly usageObserved?: boolean;
+	readonly transport?: PodaRealTransportEvidence | null;
 	readonly upstreamMode?: string;
 	readonly cacheSimulated?: boolean;
 	readonly bodyBytes?: number;
@@ -763,8 +1075,13 @@ export interface PodaBrokerStatus {
 	readonly missionId?: string;
 	readonly sessionId?: string;
 	readonly executionId?: string;
+	readonly provider?: string;
 	readonly upstreamMode?: string;
 	readonly realProviderCalls?: number;
+	readonly providerAttempts?: number;
+	readonly providerRequestsSent?: number;
+	readonly providerResponsesReceived?: number;
+	readonly usageObservedCount?: number;
 	readonly revoked?: boolean;
 	readonly cancelled?: boolean;
 	readonly cancelReason?: string | null;
@@ -799,6 +1116,10 @@ export interface PodaOperationalBrokerOptions {
 	readonly activation?: PodaLiveActivationEnvelope | null;
 	/** Broker-only CommandCode credential. Never passed to the worker. */
 	readonly providerCredential?: string;
+	/** Optional per-phase timeouts (bounded by the global mission deadline). */
+	readonly transportTimeouts?: PodaRealTransportTimeouts;
+	/** Test-only extra broker env (e.g. NODE_EXTRA_CA_CERTS for a controlled local TLS upstream). */
+	readonly brokerExtraEnv?: Readonly<Record<string, string>>;
 	readonly missionDir: string;
 	readonly imageTag?: string;
 	readonly docker?: Docker;
@@ -909,6 +1230,7 @@ export async function startPodaOperationalBroker(
 		},
 		script: options.script,
 		simulatedCache: true,
+		...(options.transportTimeouts ? { transportTimeouts: options.transportTimeouts } : {}),
 	};
 	writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
 	const image = await resolveP07ImmutableLocalImage(options.imageTag ?? "node:24", docker);
@@ -1000,6 +1322,7 @@ export async function startPodaOperationalBroker(
 							{ source: controlDir, target: "/control", readOnly: false },
 						],
 						extraEnv: {
+							...(options.brokerExtraEnv ?? {}),
 							PODA_BROKER_CONFIG: "/broker/config.json",
 							PODA_BROKER_STATE: "/state",
 							PODA_BROKER_CONTROL: "/control",
