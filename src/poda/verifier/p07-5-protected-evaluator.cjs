@@ -31,6 +31,127 @@ function pathAllowed(path, authorizedPaths) {
 	return false;
 }
 
+const OBSERVER_REQUIRED_SECTIONS = ['quotas', 'tokens', 'cache', 'memory', 'cerebelo', 'pellizco'];
+
+function evaluateObserverDriver(result, expected) {
+	const reasons = [];
+	const checks = {};
+	const commands = Array.isArray(result && result.commands) ? result.commands : [];
+	const command = commands.find((entry) => entry && entry.id === 'observer-protected-acceptance');
+	checks.observerCommandCaptured = Boolean(command && typeof command.stdoutText === 'string');
+	const driverLine = checks.observerCommandCaptured
+		? String(command.stdoutText)
+				.split(/\r?\n/)
+				.map((line) => line.trim())
+				.filter((line) => line.startsWith('PODA_OBSERVER_DRIVER_RESULT:'))
+				.at(-1)
+		: null;
+	let driver = null;
+	try {
+		driver = driverLine ? JSON.parse(driverLine.slice('PODA_OBSERVER_DRIVER_RESULT:'.length)) : null;
+	} catch (_) {
+		driver = null;
+	}
+	checks.observerDriverStructured = Boolean(driver && driver.schemaVersion === 1);
+	checks.observerTagMatches = Boolean(driver && driver.tag === expected.tag);
+	checks.observerChildStructured = Boolean(
+		driver &&
+			driver.childStatus === 'structured_result' &&
+			driver.candidateResult &&
+			driver.candidateResult.ok === true,
+	);
+	// Driver/candidate exit codes are intentionally NOT consulted.
+	if (!checks.observerCommandCaptured) reasons.push('observer acceptance command output was not captured');
+	if (!checks.observerDriverStructured) reasons.push('observer driver structured result missing/malformed');
+	if (!checks.observerTagMatches) reasons.push('observer driver tag mismatch');
+	if (!checks.observerChildStructured) reasons.push('observer candidate did not return a structured result');
+
+	if (checks.observerDriverStructured && checks.observerTagMatches && checks.observerChildStructured) {
+		const tag = expected.tag;
+		const c = driver.candidateResult;
+		const view = c.view;
+		const observation = c.observation || {};
+		const requiredSections = Array.isArray(expected.requiredSections) && expected.requiredSections.length > 0
+			? expected.requiredSections
+			: OBSERVER_REQUIRED_SECTIONS;
+		checks.observerViewPresent = Boolean(view && typeof view === 'object');
+		checks.observerMissionId = Boolean(view && view.missionId === 'mission-' + tag);
+		checks.observerStatus = Boolean(view && view.status === 'running');
+		checks.observerReadOnlyDeclaration = Boolean(view && view.inferenceConsumedByObserver === false);
+		checks.observerObservationHooks =
+			observation.networkCalls === 0 &&
+			observation.childProcessCalls === 0 &&
+			observation.fsWriteCalls === 0;
+		checks.observerExternalObservation =
+			typeof observation.networkCalls === 'number' &&
+			typeof observation.childProcessCalls === 'number' &&
+			typeof observation.fsWriteCalls === 'number';
+		checks.observerTopBar =
+			Boolean(view && view.topBar) &&
+			view.topBar.executorCount === 1 &&
+			view.topBar.sessionCount === 1;
+		checks.observerCostSeparation =
+			Boolean(view && view.topBar && view.topBar.costs) &&
+			view.topBar.costs.accumulatedApiEquivalentUsd &&
+			view.topBar.costs.accumulatedApiEquivalentUsd.known === true &&
+			view.topBar.costs.realSpendUsd &&
+			view.topBar.costs.realSpendUsd.known === false;
+		const viewJson = JSON.stringify(view || {});
+		checks.observerRandomAgent = viewJson.includes('exec-' + tag);
+		checks.observerRandomResponse = viewJson.includes('public response ' + tag);
+		checks.observerRandomTool = viewJson.includes('tool-' + tag);
+		checks.observerSideCards =
+			Boolean(view && Array.isArray(view.sideCards)) &&
+			requiredSections.every((id) => view.sideCards.some((card) => card && card.id === id));
+		checks.observerConversation =
+			Boolean(view && Array.isArray(view.conversation)) &&
+			view.conversation.some((entry) => String(entry && entry.text || '').includes('public response ' + tag));
+		const terminal = String(c.terminal || '');
+		const html = String(c.html || '');
+		checks.observerTerminalRandom =
+			terminal.includes('exec-' + tag) &&
+			terminal.includes('public response ' + tag) &&
+			terminal.includes('tool-' + tag);
+		checks.observerTerminalSections = requiredSections.every((section) =>
+			new RegExp(section, 'i').test(terminal),
+		);
+		checks.observerTerminalUnknown = /unknown/i.test(terminal);
+		checks.observerTerminalCostLabels =
+			/api.?equivalent/i.test(terminal) && /real spend/i.test(terminal) && /quota/i.test(terminal);
+		checks.observerHtmlSections = requiredSections.every((section) =>
+			new RegExp('data-card=["\\\']' + section + '["\\\']', 'i').test(html),
+		);
+		checks.observerHtmlRandom =
+			html.includes('exec-' + tag) && html.includes('public response ' + tag);
+		checks.observerIncrementalUpdate = JSON.stringify(c.updated || {}).includes('incremental-' + tag);
+		for (const [name, ok] of Object.entries({
+			observerViewPresent: checks.observerViewPresent,
+			observerMissionId: checks.observerMissionId,
+			observerStatus: checks.observerStatus,
+			observerReadOnlyDeclaration: checks.observerReadOnlyDeclaration,
+			observerExternalObservation: checks.observerExternalObservation,
+			observerObservationHooks: checks.observerObservationHooks,
+			observerTopBar: checks.observerTopBar,
+			observerCostSeparation: checks.observerCostSeparation,
+			observerRandomAgent: checks.observerRandomAgent,
+			observerRandomResponse: checks.observerRandomResponse,
+			observerRandomTool: checks.observerRandomTool,
+			observerSideCards: checks.observerSideCards,
+			observerConversation: checks.observerConversation,
+			observerTerminalRandom: checks.observerTerminalRandom,
+			observerTerminalSections: checks.observerTerminalSections,
+			observerTerminalUnknown: checks.observerTerminalUnknown,
+			observerTerminalCostLabels: checks.observerTerminalCostLabels,
+			observerHtmlSections: checks.observerHtmlSections,
+			observerHtmlRandom: checks.observerHtmlRandom,
+			observerIncrementalUpdate: checks.observerIncrementalUpdate,
+		})) {
+			if (!ok) reasons.push('observer check failed: ' + name);
+		}
+	}
+	return { passed: reasons.length === 0, reasons: [...new Set(reasons)], checks };
+}
+
 function main() {
 	const input = JSON.parse(fs.readFileSync(INPUT_PATH, 'utf8'));
 	const criteria = input.criteria;
@@ -149,6 +270,13 @@ function main() {
 		String(result && result.runnerSha256 || '').toLowerCase() === String(criteria.candidateExecutorSha256).toLowerCase();
 	if (!checks.expectedRunnerArtifact) reasons.push('candidate executor artifact hash mismatch');
 
+	if (criteria.observerAcceptance) {
+		const observer = evaluateObserverDriver(result, criteria.observerAcceptance);
+		checks.observerAcceptance = observer.passed;
+		Object.assign(checks, observer.checks);
+		reasons.push(...observer.reasons);
+	}
+
 	checks.evaluatorExecutedCandidateCode = false;
 	checks.candidateStdoutUsedForVerdict = false;
 	checks.verdictSource = 'protected_criteria_and_hash_manifest';
@@ -168,19 +296,23 @@ function main() {
 	process.exitCode = verdict.passed ? 0 : 1;
 }
 
-try {
-	main();
-} catch (err) {
-	const verdict = {
-		schemaVersion: 1,
-		passed: false,
-		reasons: ['protected evaluator error: ' + String(err && err.message ? err.message : err)],
-		checks: {},
-		executedCandidateCode: false,
-		candidateStdoutUsedForVerdict: false,
-	};
+if (require.main === module) {
 	try {
-		fs.writeFileSync(OUTPUT_PATH, JSON.stringify(verdict, null, 2));
-	} catch (_) { /* ignore */ }
-	process.exitCode = 1;
+		main();
+	} catch (err) {
+		const verdict = {
+			schemaVersion: 1,
+			passed: false,
+			reasons: ['protected evaluator error: ' + String(err && err.message ? err.message : err)],
+			checks: {},
+			executedCandidateCode: false,
+			candidateStdoutUsedForVerdict: false,
+		};
+		try {
+			fs.writeFileSync(OUTPUT_PATH, JSON.stringify(verdict, null, 2));
+		} catch (_) { /* ignore */ }
+		process.exitCode = 1;
+	}
 }
+
+module.exports = { evaluateObserverDriver, OBSERVER_REQUIRED_SECTIONS };

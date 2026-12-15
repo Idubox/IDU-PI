@@ -108,6 +108,8 @@ export interface PodaObserverMissionBuildOptions {
 	readonly candidateExecutorArtifactPath: string;
 	readonly evaluatorArtifactPath: string;
 	readonly observerAcceptanceArtifactPath: string;
+	readonly observerHarnessArtifactPath: string;
+	readonly observerObservationArtifactPath: string;
 	readonly piPackageDir: string;
 	readonly dependencySourceDir: string;
 	readonly workspaceSourceDir: string;
@@ -136,8 +138,17 @@ function observerCriteria(missionId: string): PodaVerifierCriteria {
 		commands: [
 			{ id: "typescript-build", command: "node", args: ["node_modules/typescript/bin/tsc", "-p", "tsconfig.json"], timeoutMs: 120_000 },
 			{ id: "observer-unit-tests", command: "node", args: ["--test", "dist/test/poda-observer.test.js"], timeoutMs: 120_000 },
-			{ id: "observer-protected-acceptance", command: "node", args: ["/verifier/observer-acceptance.cjs"], timeoutMs: 120_000 },
+			{
+				id: "observer-protected-acceptance",
+				command: "node",
+				args: ["/verifier/observer-acceptance.cjs", "--tag", "{{RANDOM_TAG}}"],
+				timeoutMs: 120_000,
+				captureStdout: true,
+			},
 		],
+		observerAcceptance: {
+			requiredSections: ["quotas", "tokens", "cache", "memory", "cerebelo", "pellizco"],
+		},
 	};
 }
 
@@ -151,6 +162,16 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 		repoRoot: options.verifierRepoRoot,
 		revisionSha: options.approvedRevisionSha,
 		artifactPath: options.observerAcceptanceArtifactPath,
+	});
+	const harness = artifactSource({
+		repoRoot: options.verifierRepoRoot,
+		revisionSha: options.approvedRevisionSha,
+		artifactPath: options.observerHarnessArtifactPath,
+	});
+	const observation = artifactSource({
+		repoRoot: options.verifierRepoRoot,
+		revisionSha: options.approvedRevisionSha,
+		artifactPath: options.observerObservationArtifactPath,
 	});
 	const budget = {
 		maxTurns: 8,
@@ -242,7 +263,11 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 				artifactPath: options.candidateExecutorArtifactPath,
 			}),
 			evaluator,
-			protectedArtifacts: [{ source: acceptance, targetName: "observer-acceptance.cjs" }],
+			protectedArtifacts: [
+				{ source: acceptance, targetName: "observer-acceptance.cjs" },
+				{ source: harness, targetName: "p07-5-observer-candidate-harness.cjs" },
+				{ source: observation, targetName: "p07-5-observer-observation.cjs" },
+			],
 			dependencySourceDir: options.dependencySourceDir,
 		},
 		workspace: { kind: "existing", sourceDir: options.workspaceSourceDir },

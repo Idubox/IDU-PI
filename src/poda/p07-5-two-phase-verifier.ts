@@ -8,7 +8,7 @@
  * absence of the oracle in Phase A, never by a writability check.
  */
 import { execFileSync, spawnSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { LAB_LABEL, removeLab, runDocker, type Docker } from "../lab.js";
@@ -27,6 +27,7 @@ export interface PodaVerifierCommandSpec {
 	readonly command: string;
 	readonly args: readonly string[];
 	readonly timeoutMs?: number;
+	readonly captureStdout?: boolean;
 }
 
 export interface PodaVerifierCriteria {
@@ -43,6 +44,7 @@ export interface PodaVerifierCriteria {
 		readonly containsText?: string;
 	}[];
 	readonly commands: readonly PodaVerifierCommandSpec[];
+	readonly observerAcceptance?: { readonly requiredSections: readonly string[] };
 }
 
 export interface PodaVerifierProtectedArtifact {
@@ -286,9 +288,23 @@ export async function runPodaTwoPhaseVerification(options: {
 	mkdirSync(verifierMountDir, { recursive: true });
 	mkdirSync(outDir, { recursive: true });
 	copyWorkspace(options.workspacePath, candidateWorkspace);
+	const observerTag = options.criteria.observerAcceptance ? randomBytes(6).toString("hex") : null;
+	const effectiveCriteria: PodaVerifierCriteria = observerTag
+		? {
+				...options.criteria,
+				commands: options.criteria.commands.map((command) => ({
+					...command,
+					args: command.args.map((arg) => arg.replaceAll("{{RANDOM_TAG}}", observerTag)),
+				})),
+				observerAcceptance: {
+					requiredSections: options.criteria.observerAcceptance?.requiredSections ?? [],
+					tag: observerTag,
+				} as PodaVerifierCriteria["observerAcceptance"],
+			}
+		: options.criteria;
 	writeFileSync(
 		join(verifierMountDir, "commands.json"),
-		JSON.stringify({ schemaVersion: 1, missionId: options.missionId, commands: options.criteria.commands }, null, 2),
+		JSON.stringify({ schemaVersion: 1, missionId: options.missionId, commands: effectiveCriteria.commands }, null, 2),
 		"utf8",
 	);
 	const candidateExecutor = loadArtifact(options.candidateExecutorSource, protectedDir, "candidate-executor");
@@ -387,7 +403,7 @@ export async function runPodaTwoPhaseVerification(options: {
 	const input = {
 		schemaVersion: 1,
 		missionId: options.missionId,
-		criteria: options.criteria,
+		criteria: effectiveCriteria,
 		candidateResult: result,
 		workspaceManifest,
 		workspaceRoot: candidateWorkspace,

@@ -356,6 +356,8 @@ function prepareFirstMission(args: string[]): number {
 			candidateExecutorArtifactPath: "src/poda/verifier/p07-5-candidate-executor.cjs",
 			evaluatorArtifactPath: "src/poda/verifier/p07-5-protected-evaluator.cjs",
 			observerAcceptanceArtifactPath: "src/poda/verifier/p07-5-observer-acceptance.cjs",
+			observerHarnessArtifactPath: "src/poda/verifier/p07-5-observer-candidate-harness.cjs",
+			observerObservationArtifactPath: "src/poda/verifier/p07-5-observer-observation.cjs",
 			piPackageDir,
 			dependencySourceDir,
 			workspaceSourceDir: sanitized.outputDir,

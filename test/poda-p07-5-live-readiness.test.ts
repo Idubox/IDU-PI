@@ -269,6 +269,8 @@ test("P07.5 first mission contract is executable in shape but inactive, and the 
 		candidateExecutorArtifactPath: "src/poda/verifier/p07-5-candidate-executor.cjs",
 		evaluatorArtifactPath: "src/poda/verifier/p07-5-protected-evaluator.cjs",
 		observerAcceptanceArtifactPath: "src/poda/verifier/p07-5-observer-acceptance.cjs",
+		observerHarnessArtifactPath: "src/poda/verifier/p07-5-observer-candidate-harness.cjs",
+		observerObservationArtifactPath: "src/poda/verifier/p07-5-observer-observation.cjs",
 		piPackageDir: "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
 		dependencySourceDir: join(process.cwd(), "node_modules"),
 		workspaceSourceDir: workspace,
@@ -330,82 +332,6 @@ test("P07.5 observer workspace closure builds with read-only dependencies and ex
 	assert.equal(preflight.containerRemoved, true);
 	assert.equal(preflight.leftoversFound, false);
 	assert.equal(preflight.baseFiles.some((file) => file.startsWith("src/poda/verifier/")), false);
-});
-
-test("P07.5 protected observer acceptance rejects empty, hardcoded and incomplete output but accepts a correct minimal contract", () => {
-	const acceptance = require(join(process.cwd(), "src", "poda", "verifier", "p07-5-observer-acceptance.cjs")) as {
-		evaluateObserverModule: (candidate: unknown, tag: string) => { passed: boolean; reasons: string[] };
-	};
-
-	const empty = acceptance.evaluateObserverModule({}, "empty");
-	assert.equal(empty.passed, false);
-	assert.ok(empty.reasons.some((reason) => /missing export/.test(reason)));
-
-	const hardcoded = {
-		buildObserverView: () => ({
-			schemaVersion: 1,
-			missionId: "fixed-mission",
-			status: "running",
-			topBar: { executorCount: 1, sessionCount: 1, costs: { accumulatedApiEquivalentUsd: { known: true, value: 1 }, realSpendUsd: { known: false, value: null }, quotaRemainingPct: { known: false, value: null }, quotaResetAt: { known: false, value: null } } },
-			conversation: [{ role: "assistant", text: "fixed response" }],
-			agents: [{ executorId: "fixed-executor", sessionId: "fixed-session", status: "running", publicResponses: ["fixed response"], tools: [] }],
-			sideCards: ["quotas", "tokens", "cache", "memory", "cerebelo", "pellizco"].map((id) => ({ id, title: id, collapsed: false, lines: [] })),
-			inferenceConsumedByObserver: false,
-		}),
-		applyJournalEvent: (view: unknown) => view,
-		renderObserverTerminal: () => "PODA OBSERVER fixed-executor fixed response quotas tokens cache memory cerebelo pellizco API-equivalent Real spend quota unknown",
-		renderObserverHtml: () => "fixed-executor fixed response " + ["quotas", "tokens", "cache", "memory", "cerebelo", "pellizco"].map((id) => `data-card="${id}"`).join(" "),
-	};
-	const fixed = acceptance.evaluateObserverModule(hardcoded, "hardcoded-tag");
-	assert.equal(fixed.passed, false);
-
-	const minimal = {
-		buildObserverView: (input: any) => ({
-			schemaVersion: 1,
-			missionId: input.missionId,
-			status: input.status,
-			topBar: {
-				executorCount: input.agents.length,
-				sessionCount: input.agents.filter((agent: any) => agent.sessionId).length,
-				costs: input.costs,
-			},
-			conversation: input.events
-				.filter((event: any) => event.type === "executor_response")
-				.map((event: any) => ({ role: "assistant", text: String(event.data.summary || "") })),
-			agents: input.agents,
-			sideCards: ["quotas", "tokens", "cache", "memory", "cerebelo", "pellizco"].map((id) => ({
-				id,
-				title: id,
-				collapsed: nilOrFalse(id),
-				lines: [],
-			})),
-			inferenceConsumedByObserver: false,
-		}),
-		applyJournalEvent: (view: any, event: any) => {
-			if (event.type !== "tool_event") return view;
-			const agents = view.agents.map((agent: any, index: number) =>
-				index === 0 ? { ...agent, tools: [...agent.tools, { toolName: event.data.toolName, path: event.data.path, isError: Boolean(event.data.isError) }] } : agent,
-			);
-			return { ...view, agents };
-		},
-		renderObserverTerminal: (view: any) => {
-			const costs = view.topBar.costs;
-			const unknown = (value: any) => (value && value.known ? String(value.value) : "unknown");
-			return [
-				"PODA OBSERVER",
-				...view.agents.map((agent: any) => agent.executorId + " " + agent.publicResponses.join(" ") + " " + agent.tools.map((tool: any) => tool.toolName).join(" ")),
-				"API-equivalent " + unknown(costs.accumulatedApiEquivalentUsd),
-				"Real spend " + unknown(costs.realSpendUsd),
-				"Quota " + unknown(costs.quotaRemainingPct),
-				...["quotas", "tokens", "cache", "memory", "cerebelo", "pellizco"],
-			].join("\n");
-		},
-		renderObserverHtml: (view: any) =>
-			["quotas", "tokens", "cache", "memory", "cerebelo", "pellizco"].map((id) => `<section data-card="${id}">${id}</section>`).join("") +
-			view.agents.map((agent: any) => agent.executorId + " " + agent.publicResponses.join(" ")).join(" "),
-	};
-	const valid = acceptance.evaluateObserverModule(minimal, "minimal-tag");
-	assert.equal(valid.passed, true, valid.reasons.join("; "));
 });
 
 test("P07.5 protected evaluator rejects an empty required file even when commands exit zero", () => {

@@ -97,7 +97,11 @@ function runCommand(spec) {
 		stdoutBytes: Buffer.byteLength(String(stdout).slice(0, MAX_CAPTURE)),
 		stderrSha256: sha256(String(stderr).slice(0, MAX_CAPTURE)),
 		stderrBytes: Buffer.byteLength(String(stderr).slice(0, MAX_CAPTURE)),
-		// Deliberately no stdout/stderr text: candidate output cannot reach the evaluator.
+		...(spec.captureStdout === true
+			? { stdoutText: String(stdout).slice(0, 512 * 1024) }
+			: {}),
+		// Deliberately no stdout/stderr text otherwise: candidate output cannot
+		// reach the evaluator except through an explicitly captured structured command.
 	};
 }
 
@@ -140,6 +144,9 @@ function runCommand(spec) {
 	};
 	fs.writeFileSync(OUT_DIR + '/result.json', JSON.stringify(result, null, 2));
 	console.log('PODA_CANDIDATE_PHASE_DONE');
+	// The runner is PID 1 in this container. Writing the result last and exiting
+	// stops the container and kills any descendant process that tried to write
+	// after the result.
 })().catch((err) => {
 	try {
 		fs.mkdirSync(OUT_DIR, { recursive: true });
