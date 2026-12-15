@@ -108,7 +108,7 @@ if ($spec.executor.reasoning.requested.effort -ne $Effort -or
 if ($spec.executor.reasoning.requested.wireParameter.field -ne "reasoning_effort") {
 	throw "Probe reasoning wire parameter field mismatch."
 }
-$expectedWireValue = if ($Effort -eq "off") { "none" } else { "low" }
+$expectedWireValue = if ($Effort -eq "off") { "off" } else { "low" }
 if ($spec.executor.reasoning.requested.wireParameter.value -ne $expectedWireValue -or
 	$spec.executor.reasoning.requested.wireParameter.status -ne "candidate_experimental_unverified") {
 	throw "Probe reasoning wire parameter value/status mismatch."

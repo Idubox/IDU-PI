@@ -583,7 +583,7 @@ test("H09 observer prepare links operator/authorization, emits activation templa
 	assert.match(plan.outputLimit.scope, /per_request_policy_ceiling_not_a_verified_model_capability/);
 	assert.equal(spec.executor.reasoning.requested.effort, "off");
 	assert.equal(spec.executor.reasoning.requested.wireParameter?.field, "reasoning_effort");
-	assert.equal(spec.executor.reasoning.requested.wireParameter?.value, "none");
+	assert.equal(spec.executor.reasoning.requested.wireParameter?.value, "off");
 	assert.equal(spec.executor.reasoning.requested.wireParameter?.status, "candidate_experimental_unverified");
 	assert.equal(spec.executor.reasoning.capabilities.verified.endpointReasoningEffortAcceptance, "unknown");
 	assert.ok(spec.executor.reasoning.capabilities.unknown.includes("commandcode_endpoint_reasoning_effort_acceptance"));

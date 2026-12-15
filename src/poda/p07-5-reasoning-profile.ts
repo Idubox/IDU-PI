@@ -117,6 +117,25 @@ export const PODA_WRITING_THINKING_LEVEL_MAP: Readonly<
 	max: null,
 });
 
+/**
+ * CommandCode-specific mapping. CommandCode's OpenAI-compatible provider route
+ * rejects reasoning_effort:"none" (HTTP 400) and accepts its own top-level
+ * reasoning_effort:"off"; this mapping is scoped only to this profile and does
+ * not alter the generic/other-provider mapping above. Endpoint acceptance and
+ * effective effort remain unknown until observed for our account in Probe 002.
+ */
+export const PODA_COMMANDCODE_THINKING_LEVEL_MAP: Readonly<
+	Record<PodaReasoningEffort, string | null>
+> = Object.freeze({
+	off: "off",
+	minimal: null,
+	low: "low",
+	medium: null,
+	high: null,
+	xhigh: null,
+	max: null,
+});
+
 export interface CreatePodaReasoningProfileInput {
 	readonly profileId: string;
 	readonly model: string;
@@ -286,7 +305,7 @@ export function buildPodaCommandCodeReasoningProfile(params: {
 		},
 		effort,
 		modelReasoningFlag: true,
-		thinkingLevelMap: PODA_WRITING_THINKING_LEVEL_MAP,
+		thinkingLevelMap: PODA_COMMANDCODE_THINKING_LEVEL_MAP,
 		compatSupportsReasoningEffort: true,
 		wireParameterMode: "explicit",
 		unknown: [
@@ -296,7 +315,7 @@ export function buildPodaCommandCodeReasoningProfile(params: {
 			"commandcode_effective_effort_observability",
 		],
 		notes: [
-			"CommandCode acceptance of reasoning_effort is unknown until observed in an authorized real probe; emitting the requested parameter is an explicit experimental candidate, not a verified endpoint capability.",
+			"CommandCode-specific profile maps logical off -> reasoning_effort:\"off\" and low -> reasoning_effort:\"low\"; the generic Pi/other-provider off mapping remains unchanged. External precedent (Hermes issue 150566) is not verification of our account; endpoint acceptance and effective effort remain unknown until a real authorized probe observes them.",
 			"Pi harness reasoning controls and OpenAI-compatible reasoning_effort emission are verified offline with a simulated provider; effective provider effort remains unknown unless the provider supplies observable evidence.",
 			"Writing-task profiles intentionally expose only off and low; this is mission-scoped and not a universal preference.",
 		],

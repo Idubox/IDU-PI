@@ -379,14 +379,14 @@ const scenarios = {};
 							request.reasoning?.requestedEffort === "off" &&
 							request.reasoning?.parameterSent?.present === true &&
 							request.reasoning?.parameterSent?.field === "reasoning_effort" &&
-							request.reasoning?.parameterSent?.value === "none",
+							request.reasoning?.parameterSent?.value === "off",
 					) &&
 				turns.every((turn) =>
 					(turn.requestTelemetry ?? []).every(
 						(record) =>
 							record.reasoning?.parameterSent?.present === true &&
 							record.reasoning?.parameterSent?.field === "reasoning_effort" &&
-							record.reasoning?.parameterSent?.value === "none",
+							record.reasoning?.parameterSent?.value === "off",
 					),
 				),
 			verification_passed: result?.verification?.passed === true,
@@ -533,7 +533,7 @@ const prepareChecks = {
 		preparePlan?.outputLimit?.scope === "per_request_policy_ceiling_not_a_verified_model_capability",
 	prepare_reasoning_profile_work_units:
 		preparedSpec.executor?.reasoning?.requested?.effort === "off" &&
-		preparedSpec.executor?.reasoning?.requested?.wireParameter?.value === "none" &&
+		preparedSpec.executor?.reasoning?.requested?.wireParameter?.value === "off" &&
 		preparedSpec.executor?.reasoning?.capabilities?.verified?.endpointReasoningEffortAcceptance === "unknown" &&
 		preparedSpec.turns?.length === 5 &&
 		preparePlan?.workUnitPlan?.plannedTurns === 5 &&

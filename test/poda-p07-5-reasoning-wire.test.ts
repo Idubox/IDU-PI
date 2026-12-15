@@ -7,7 +7,10 @@ import { join } from "node:path";
 import { runDocker } from "../src/lab.js";
 import { buildPodaV01DemoMission } from "../src/poda/p07-5-mission-fixtures.js";
 import { runPodaV01Mission, type PodaV01MissionResult } from "../src/poda/p07-5-mission-runtime.js";
-import { buildPodaSimulatedReasoningProfile } from "../src/poda/p07-5-reasoning-profile.js";
+import {
+	buildPodaCommandCodeReasoningProfile,
+	buildPodaSimulatedReasoningProfile,
+} from "../src/poda/p07-5-reasoning-profile.js";
 
 const PI_PACKAGE_DIR = "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent";
 
@@ -54,6 +57,8 @@ async function runWireScenario(params: {
 	readonly effort: "off" | "low";
 	readonly supportsReasoningEffort: boolean;
 	readonly missionId: string;
+	readonly scriptOverride?: ReadonlyArray<Record<string, unknown>>;
+	readonly enableSupervised?: boolean;
 }): Promise<{
 	result: PodaV01MissionResult;
 	modelsConfig: {
@@ -89,7 +94,7 @@ async function runWireScenario(params: {
 			maxWallClockMs: 120_000,
 			maxNativeActivityEvents: 20,
 		},
-		scriptOverride: [
+		scriptOverride: (params.scriptOverride ?? [
 			{
 				type: "tool_calls",
 				toolCalls: [
@@ -106,19 +111,34 @@ async function runWireScenario(params: {
 				text: "Wire capture scenario completed.",
 				usage: { input: 30, cached: 0, output: 5 },
 			},
-		],
+		]) as Parameters<typeof buildPodaV01DemoMission>[0]["scriptOverride"],
 	});
-	const spec = {
-		...base,
-		executor: {
-			...base.executor,
-			reasoning: buildPodaSimulatedReasoningProfile({
+	const reasoningProfile = params.supportsReasoningEffort
+		? buildPodaCommandCodeReasoningProfile({
 				effort: params.effort,
-				supportsReasoningEffort: params.supportsReasoningEffort,
+				model: "poda-fake-chat",
+			})
+		: buildPodaSimulatedReasoningProfile({
+				effort: params.effort,
+				supportsReasoningEffort: false,
 				model: "poda-fake-chat",
 				endpointIdentity: "poda-fake-upstream-openai-compatible",
-				profileId: `wire-test/${params.effort}/${params.supportsReasoningEffort ? "supported" : "unsupported"}`,
-			}),
+				profileId: `wire-test/${params.effort}/unsupported`,
+			});
+	const spec = {
+		...base,
+		...(params.enableSupervised
+			? {
+					supervisedCycle: {
+						enabled: true,
+						maxAttempts: 1,
+						maxFeedbackChars: 800,
+					},
+				}
+			: {}),
+		executor: {
+			...base.executor,
+			reasoning: reasoningProfile,
 		},
 	};
 	const result = asResult(
@@ -154,7 +174,7 @@ test("Phase A/F real Pi + simulated OpenAI-compatible provider captures explicit
 		expectedPresent: boolean;
 		expectedValue: string | null;
 	}> = [
-		{ effort: "off", supports: true, expectedPresent: true, expectedValue: "none" },
+		{ effort: "off", supports: true, expectedPresent: true, expectedValue: "off" },
 		{ effort: "low", supports: true, expectedPresent: true, expectedValue: "low" },
 		{ effort: "low", supports: false, expectedPresent: false, expectedValue: null },
 	];
@@ -170,7 +190,7 @@ test("Phase A/F real Pi + simulated OpenAI-compatible provider captures explicit
 		assert.equal(result.broker.realProviderCalls, 0);
 		const model = modelsConfig.providers.poda.models[0]!;
 		assert.equal(model.reasoning, true);
-		assert.equal(model.thinkingLevelMap.off, "none");
+		assert.equal(model.thinkingLevelMap.off, scenario.supports ? "off" : "none");
 		assert.equal(model.thinkingLevelMap.low, "low");
 		assert.equal(model.compat.supportsReasoningEffort, scenario.supports);
 		assert.equal(model.compat.thinkingFormat, "openai");
@@ -191,7 +211,11 @@ test("Phase A/F real Pi + simulated OpenAI-compatible provider captures explicit
 			const reasoning = record.reasoning as Record<string, unknown>;
 			const parameterSent = reasoning.parameterSent as Record<string, unknown>;
 			assert.equal(reasoning.requestedEffort, scenario.effort);
-			assert.equal(reasoning.endpointAcceptance, scenario.supports ? "supported" : "unsupported");
+			assert.equal(
+				reasoning.endpointAcceptance,
+				scenario.supports ? "unknown" : "unsupported",
+			);
+			assert.equal(typeof reasoning.evidenceProvenance, "string");
 			assert.equal(parameterSent.present, scenario.expectedPresent);
 			if (scenario.expectedPresent) {
 				assert.equal(parameterSent.field, "reasoning_effort");
@@ -212,7 +236,11 @@ test("Phase A/F real Pi + simulated OpenAI-compatible provider captures explicit
 					record.reasoning.requestedEffort === scenario.effort &&
 					record.reasoning.parameterSent.present === scenario.expectedPresent &&
 					record.reasoning.parameterSent.value === scenario.expectedValue &&
-					record.reasoning.effectiveEffort.status === "unknown",
+					record.reasoning.effectiveEffort.status === "unknown" &&
+					record.reasoning.provenance.requested === "mission_reasoning_profile" &&
+					record.reasoning.provenance.parameterSent === "broker_request_body_capture" &&
+					record.reasoning.provenance.endpointAcceptance ===
+						"mission_profile_metadata_not_endpoint_verified",
 			),
 			true,
 		);
@@ -223,4 +251,50 @@ test("Phase A/F real Pi + simulated OpenAI-compatible provider captures explicit
 		assert.equal(accountingText.includes("Write observer-output.txt with the authorized content."), false);
 		assert.equal(accountingText.includes("Wire capture scenario completed."), false);
 	}
+});
+
+test("Phase E real Pi + simulated provider HTTP 400 is provider_error, not context zero and not functional success", async (t) => {
+	const dockerVersion = await runDocker(["version", "--format", "{{.Server.Version}}"]);
+	if (dockerVersion.code !== 0) return t.skip("Docker daemon unavailable");
+	const { result, modelsConfig } = await runWireScenario({
+		effort: "off",
+		supportsReasoningEffort: true,
+		missionId: "poda-reasoning-wire-http400",
+		enableSupervised: true,
+		scriptOverride: [{ type: "error", statusCode: 400 }],
+	});
+	assert.equal(result.status, "failed");
+	assert.equal(result.verification?.passed, false);
+	assert.equal(result.broker.realProviderCalls, 0);
+	const model = modelsConfig.providers.poda.models[0]!;
+	assert.equal(model.reasoning, true);
+	assert.equal(model.thinkingLevelMap.off, "off");
+	const failed = result.broker.requests.filter((record) => record.status === "failed");
+	assert.equal(failed.length, 1);
+	const reasoning = failed[0]?.reasoning as Record<string, unknown>;
+	const parameterSent = reasoning.parameterSent as Record<string, unknown>;
+	assert.equal(parameterSent.present, true);
+	assert.equal(parameterSent.field, "reasoning_effort");
+	assert.equal(parameterSent.value, "off");
+	const telemetry = result.turns[0]?.requestTelemetry ?? [];
+	assert.equal(telemetry.length, 1);
+	const request = telemetry[0]!;
+	assert.equal(request.termination, "provider_error");
+	assert.equal(request.errorPresent, true);
+	assert.equal(request.errorHttpStatus, 400);
+	assert.equal(request.usage.source, "unknown");
+	assert.equal(request.usage.observedProviderUsage, false);
+	assert.equal(request.usage.input, null);
+	assert.equal(request.usage.output, null);
+	assert.equal(request.usage.reasoning, null);
+	assert.equal(request.usage.gross, null);
+	assert.equal(request.usage.newTokens, null);
+	assert.match(String(request.usage.note), /not proof of zero consumption/);
+	assert.equal(result.containers[0]?.contextObservation?.observedContextTokens, null);
+	assert.equal(result.containers[0]?.contextObservation?.nearCompactionThreshold, null);
+	assert.equal(result.containers[0]?.contextObservation?.observationSource, "unknown");
+	const attempt = result.supervisedCycle?.attempts?.[0];
+	assert.equal(attempt?.functionalSuccess, false);
+	assert.equal(attempt?.terminationClasses?.includes("provider_error"), true);
+	assert.equal(result.turns[0]?.requestTelemetry?.[0]?.termination, "provider_error");
 });

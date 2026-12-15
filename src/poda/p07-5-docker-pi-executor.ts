@@ -689,24 +689,22 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 			observations: readonly PodaPiRequestObservation[],
 		): PodaContextUsageObservation => {
 			let selected: PodaPiRequestObservation["usage"] | null = null;
-			let selectedSum = -1;
 			for (const observation of observations) {
-				const usage = observation.usage;
+				// Failed/errored HTTP responses can report artificial zero usage in
+				// Pi's error message. They are not observed active context and must
+				// not produce a false zero context observation.
 				if (
-					usage.input === null &&
-					usage.cached === null &&
-					usage.cacheWrite === null
+					observation.errorPresent ||
+					observation.stopReason === "error" ||
+					observation.stopReason === "aborted"
 				) {
 					continue;
 				}
+				const usage = observation.usage;
 				const sum = (usage.input ?? 0) + (usage.cached ?? 0) + (usage.cacheWrite ?? 0);
-				if (sum > selectedSum) {
+				if (sum <= 0) continue;
+				if (usage.input !== null || usage.cached !== null || usage.cacheWrite !== null) {
 					selected = usage;
-					selectedSum = sum;
-				}
-				if (sum === 0 && selected === null) {
-					selected = usage;
-					selectedSum = 0;
 				}
 			}
 			return derivePodaContextUsageObservation({

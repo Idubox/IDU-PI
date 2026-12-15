@@ -1056,7 +1056,8 @@ async function handle(req, res) {
     requestedEffort: CONFIG.reasoning && typeof CONFIG.reasoning.requestedEffort === 'string' ? CONFIG.reasoning.requestedEffort : null,
     parameterSent: extractReasoningParameterEvidence(parsed),
     effectiveEffort: { status: 'unknown', value: null, source: null },
-    endpointAcceptance: CONFIG.reasoning && typeof CONFIG.reasoning.endpointAcceptance === 'string' ? CONFIG.reasoning.endpointAcceptance : 'unknown'
+    endpointAcceptance: CONFIG.reasoning && typeof CONFIG.reasoning.endpointAcceptance === 'string' ? CONFIG.reasoning.endpointAcceptance : 'unknown',
+    evidenceProvenance: CONFIG.reasoning && typeof CONFIG.reasoning.evidenceProvenance === 'string' ? CONFIG.reasoning.evidenceProvenance : 'broker_request_body_capture; endpoint_acceptance_from_mission_profile_not_endpoint_verified'
   };
 
   const inputAdmission = buildInputAdmission(body.raw);
@@ -1272,6 +1273,7 @@ export interface PodaBrokerAccountingRecord {
 			readonly source?: string | null;
 		};
 		readonly endpointAcceptance?: string | null;
+		readonly evidenceProvenance?: string | null;
 	};
 	readonly outputLimitRequest?: {
 		readonly field?: string | null;
@@ -1355,6 +1357,7 @@ export interface PodaOperationalBrokerOptions {
 		readonly requestedEffort: string | null;
 		readonly endpointAcceptance?: "supported" | "unsupported" | "unknown";
 		readonly effectiveEffortObservability?: "observable" | "unknown";
+		readonly evidenceProvenance?: string | null;
 	} | null;
 	readonly workerToken: string;
 	readonly tokenExpiresAtEpochMs: number;
@@ -1493,6 +1496,9 @@ export async function startPodaOperationalBroker(
 					endpointAcceptance: options.reasoning.endpointAcceptance ?? "unknown",
 					effectiveEffortObservability:
 						options.reasoning.effectiveEffortObservability ?? "unknown",
+					evidenceProvenance:
+						options.reasoning.evidenceProvenance ??
+						"mission_reasoning_profile; broker_request_body_capture; endpoint_acceptance_unknown",
 				}
 			: null,
 		...(options.transportTimeouts ? { transportTimeouts: options.transportTimeouts } : {}),

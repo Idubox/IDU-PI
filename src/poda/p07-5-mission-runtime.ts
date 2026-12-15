@@ -252,6 +252,7 @@ export interface PodaV01MissionResult {
 			readonly generationLimitExhausted: boolean;
 			readonly truncatedToolCallDetected?: boolean;
 			readonly budgetAdmissionRejected?: boolean;
+			readonly terminationClasses?: readonly string[];
 			readonly requestTelemetry?: readonly PodaRequestTelemetry[];
 			readonly maxOutputTokensPerRequest: number;
 			readonly lastAssistantStopReason: string | null;
@@ -1292,6 +1293,7 @@ export async function runPodaV01Mission(options: {
 		readonly generationLimitExhausted: boolean;
 		readonly truncatedToolCallDetected: boolean;
 		readonly budgetAdmissionRejected: boolean;
+		readonly terminationClasses: readonly string[];
 		readonly requestTelemetry: readonly PodaRequestTelemetry[];
 		readonly maxOutputTokensPerRequest: number;
 		readonly lastAssistantStopReason: string | null;
@@ -1354,6 +1356,7 @@ export async function runPodaV01Mission(options: {
 					resolvedReasoningProfile.capabilities.verified.endpointReasoningEffortAcceptance,
 				effectiveEffortObservability:
 					resolvedReasoningProfile.capabilities.verified.effectiveEffortObservability,
+				evidenceProvenance: `${resolvedReasoningProfile.capabilities.verified.source ?? "profile_source_unknown"}; ${resolvedReasoningProfile.capabilities.verified.acceptanceSource ?? "acceptance_source_unknown"}`,
 			},
 			workerToken,
 			tokenExpiresAtEpochMs: deadlineEpochMs + 30_000,
@@ -1907,6 +1910,7 @@ export async function runPodaV01Mission(options: {
 					generationLimitExhausted: assessment.generationLimitExhausted,
 					truncatedToolCallDetected: assessment.truncatedToolCallDetected,
 					budgetAdmissionRejected: assessment.budgetAdmissionRejected,
+					terminationClasses: assessment.terminationClasses,
 					requestTelemetry: mergedRequestTelemetry,
 					maxOutputTokensPerRequest: resolvedMaxOutputTokensPerRequest,
 					lastAssistantStopReason: attemptSignal.lastAssistantStopReason,

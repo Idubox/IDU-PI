@@ -62,6 +62,10 @@ export interface PodaRequestTelemetry {
 	readonly finishReason: string | null;
 	readonly errorPresent: boolean;
 	readonly errorHttpStatus: number | null;
+	/** Upstream provider HTTP status when recorded by broker transport evidence (distinct from broker/Pi error status). */
+	readonly providerHttpStatus: number | null;
+	/** Bytes reported for an ignored/unpersisted provider error body, or `null` when not reported. */
+	readonly providerErrorBodyBytes: number | null;
 	readonly outputLimit: {
 		readonly requested: number | null;
 		readonly effective: number | null;
@@ -82,6 +86,13 @@ export interface PodaRequestTelemetry {
 			readonly source: string | null;
 		};
 		readonly endpointAcceptance: string | null;
+		readonly provenance: {
+			readonly requested: "mission_reasoning_profile";
+			readonly parameterSent: "broker_request_body_capture" | null;
+			readonly endpointAcceptance: string | null;
+			readonly effectiveEffort: "pi_assistant_message_providerThinkingLevel" | null;
+			readonly profileSource: string | null;
+		};
 	};
 	readonly usage: {
 		readonly source: "pi_message_usage" | "broker_accounting_fallback" | "unknown";
@@ -96,6 +107,12 @@ export interface PodaRequestTelemetry {
 		readonly reasoning: number | null;
 		readonly gross: number | null;
 		readonly newTokens: number | null;
+		readonly observedProviderUsage: boolean | null;
+		readonly conservativeReservationCharge: {
+			readonly gross: number;
+			readonly newTokens: number;
+		} | null;
+		readonly note: string | null;
 	};
 	readonly publicTextPresent: boolean | null;
 	readonly publicTextBytes: number | null;
@@ -216,19 +233,60 @@ function buildMergedRequest(params: {
 		: null;
 	const piUsage = pi?.usage;
 	const brokerUsage = broker?.usage as Record<string, unknown> | undefined;
-	const usePiUsage =
+	const piFailed =
+		pi !== null &&
+		(pi.errorPresent || pi.stopReason === "error" || pi.stopReason === "aborted");
+	const piUsableUsage =
 		piUsage !== null &&
 		piUsage !== undefined &&
+		!piFailed &&
 		[piUsage.input, piUsage.cached, piUsage.cacheWrite, piUsage.output, piUsage.reasoning].some(
 			(value) => value !== null && value !== undefined,
 		);
-	const input = usePiUsage ? piUsage!.input : numberOrNull(brokerUsage?.input);
-	const cached = usePiUsage ? piUsage!.cached : numberOrNull(brokerUsage?.cached);
-	const cacheWrite = usePiUsage ? piUsage!.cacheWrite : numberOrNull(brokerUsage?.cacheWrite);
-	const output = usePiUsage ? piUsage!.output : numberOrNull(brokerUsage?.output);
+	const brokerUsageObserved =
+		broker !== null &&
+		(broker.usageObserved === true || brokerUsage?.observed === true);
+	const usePiUsage =
+		piUsableUsage &&
+		(broker === null ||
+			brokerUsageObserved ||
+			brokerStatus === "completed");
+	const useBrokerObservedUsage =
+		!usePiUsage &&
+		brokerUsageObserved &&
+		brokerUsage !== undefined;
+	const unobservedFailureUsage =
+		!usePiUsage &&
+		!useBrokerObservedUsage &&
+		(brokerStatus === "failed" ||
+			brokerStatus === "cancelled" ||
+			piFailed ||
+			(broker === null && piFailed));
+	const input = usePiUsage
+		? piUsage!.input
+		: useBrokerObservedUsage
+			? numberOrNull(brokerUsage?.input)
+			: null;
+	const cached = usePiUsage
+		? piUsage!.cached
+		: useBrokerObservedUsage
+			? numberOrNull(brokerUsage?.cached)
+			: null;
+	const cacheWrite = usePiUsage
+		? piUsage!.cacheWrite
+		: useBrokerObservedUsage
+			? numberOrNull(brokerUsage?.cacheWrite)
+			: null;
+	const output = usePiUsage
+		? piUsage!.output
+		: useBrokerObservedUsage
+			? numberOrNull(brokerUsage?.output)
+			: null;
 	const reasoning = usePiUsage
 		? piUsage!.reasoning
-		: numberOrNull(brokerUsage?.reasoning);
+		: useBrokerObservedUsage
+			? numberOrNull(brokerUsage?.reasoning)
+			: null;
 	const piGross =
 		usePiUsage &&
 		input !== null &&
@@ -241,8 +299,34 @@ function buildMergedRequest(params: {
 		usePiUsage && input !== null && cacheWrite !== null && output !== null
 			? input + cacheWrite + output
 			: null;
-	const gross = usePiUsage ? piGross : numberOrNull(brokerUsage?.gross);
-	const newTokens = usePiUsage ? piNew : numberOrNull(brokerUsage?.newTokens);
+	const gross = usePiUsage
+		? piGross
+		: useBrokerObservedUsage
+			? numberOrNull(brokerUsage?.gross)
+			: null;
+	const newTokens = usePiUsage
+		? piNew
+		: useBrokerObservedUsage
+			? numberOrNull(brokerUsage?.newTokens)
+			: null;
+	const observedProviderUsage = usePiUsage || useBrokerObservedUsage
+		? true
+		: unobservedFailureUsage
+			? false
+			: null;
+	const conservativeGross = numberOrNull(brokerUsage?.gross);
+	const conservativeNew = numberOrNull(brokerUsage?.newTokens);
+	const conservativeReservationCharge =
+		observedProviderUsage === false &&
+		conservativeGross !== null &&
+		conservativeNew !== null &&
+		(conservativeGross > 0 || conservativeNew > 0)
+			? { gross: conservativeGross, newTokens: conservativeNew }
+			: null;
+	const usageNote =
+		observedProviderUsage === false
+			? "provider usage unobserved; any ledger gross/new tokens are a conservative reservation charge, not confirmed real consumption; Pi error usage=0 is not proof of zero consumption"
+			: null;
 	const publicTextPresent = pi ? pi.publicTextPresent : null;
 	const publicTextBytes = pi ? pi.publicTextBytes : null;
 	const toolCalls = pi
@@ -257,6 +341,25 @@ function buildMergedRequest(params: {
 		(typeof broker?.httpStatus === "number" && broker?.status !== "completed"
 			? broker.httpStatus
 			: null);
+	const transport = broker?.transport as
+		| { readonly phases?: readonly Record<string, unknown>[] }
+		| null
+		| undefined;
+	const transportPhases = Array.isArray(transport?.phases) ? transport!.phases! : [];
+	const providerHeadersPhase = transportPhases.find(
+		(phase) => phase.phase === "provider_headers_received",
+	);
+	const providerErrorBodyPhase = transportPhases.find(
+		(phase) => phase.phase === "provider_error_body_ignored",
+	);
+	const providerStatusFromReason = /provider_status_(\d{3})/.exec(brokerReason ?? "");
+	const providerHttpStatus =
+		numberOrNull(providerHeadersPhase?.statusCode) ??
+		(providerStatusFromReason ? Number(providerStatusFromReason[1]) : null);
+	const providerErrorBodyBytes = numberOrNull(providerErrorBodyPhase?.bytes);
+	const provenanceProfileSource =
+		sanitizeShortText(brokerReasoning?.evidenceProvenance, 200) ??
+		sanitizeShortText(brokerReasoning?.acceptanceSource, 200);
 	const stopReason = pi?.stopReason ?? null;
 	const rawStopReason = pi?.rawStopReason ?? null;
 	const finishReason = pi?.finishReason ?? null;
@@ -274,14 +377,23 @@ function buildMergedRequest(params: {
 	});
 	const usageSource: PodaRequestTelemetry["usage"]["source"] = usePiUsage
 		? "pi_message_usage"
-		: brokerUsage
+		: useBrokerObservedUsage
 			? "broker_accounting_fallback"
 			: "unknown";
 	const inputSemantics: PodaRequestTelemetry["usage"]["inputSemantics"] = usePiUsage
 		? "pi_additive_exclusive_cache"
-		: brokerUsage
+		: useBrokerObservedUsage
 			? "provider_prompt_tokens_inclusive_cache"
 			: "mixed_or_unknown";
+	const reasoningProvenance: PodaRequestTelemetry["reasoning"]["provenance"] = {
+		requested: "mission_reasoning_profile",
+		parameterSent: broker ? "broker_request_body_capture" : null,
+		endpointAcceptance:
+			broker && brokerReasoning ? "mission_profile_metadata_not_endpoint_verified" : null,
+		effectiveEffort:
+			piEffectiveValue !== null ? "pi_assistant_message_providerThinkingLevel" : null,
+		profileSource: provenanceProfileSource,
+	};
 	return Object.freeze({
 		schemaVersion: 1 as const,
 		requestOrdinal: params.ordinal,
@@ -299,6 +411,8 @@ function buildMergedRequest(params: {
 		finishReason,
 		errorPresent,
 		errorHttpStatus,
+		providerHttpStatus,
+		providerErrorBodyBytes,
 		outputLimit: {
 			requested: maxRequested,
 			effective: maxEffective,
@@ -312,6 +426,7 @@ function buildMergedRequest(params: {
 			endpointAcceptance:
 				sanitizeShortText(brokerReasoning?.endpointAcceptance, 64) ??
 				params.endpointAcceptance,
+			provenance: reasoningProvenance,
 		},
 		usage: {
 			source: usageSource,
@@ -323,6 +438,9 @@ function buildMergedRequest(params: {
 			reasoning,
 			gross,
 			newTokens,
+			observedProviderUsage,
+			conservativeReservationCharge,
+			note: usageNote,
 		},
 		publicTextPresent,
 		publicTextBytes,

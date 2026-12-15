@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {
 	buildPodaCommandCodeReasoningProfile,
 	buildPodaSimulatedReasoningProfile,
+	PODA_COMMANDCODE_THINKING_LEVEL_MAP,
+	PODA_WRITING_THINKING_LEVEL_MAP,
 	summarizePodaReasoningObservation,
 	validatePodaReasoningProfile,
 } from "../src/poda/p07-5-reasoning-profile.js";
@@ -135,18 +137,21 @@ test("Phase A modular reasoning profiles separate announced, verified, requested
 	const low = buildPodaCommandCodeReasoningProfile({ effort: "low" });
 	assert.equal(off.requested.effort, "off");
 	assert.equal(off.requested.wireParameter?.field, "reasoning_effort");
-	assert.equal(off.requested.wireParameter?.value, "none");
+	assert.equal(off.requested.wireParameter?.value, "off");
 	assert.equal(off.requested.wireParameter?.status, "candidate_experimental_unverified");
 	assert.equal(low.requested.effort, "low");
 	assert.equal(low.requested.wireParameter?.value, "low");
+	assert.equal(PODA_WRITING_THINKING_LEVEL_MAP.off, "none");
+	assert.equal(PODA_COMMANDCODE_THINKING_LEVEL_MAP.off, "off");
+	assert.equal(PODA_COMMANDCODE_THINKING_LEVEL_MAP.low, "low");
+	assert.equal(off.pi.thinkingLevelMap.off, "off");
+	assert.equal(off.pi.thinkingLevelMap.low, "low");
 	assert.equal(off.capabilities.verified.endpointReasoningEffortAcceptance, "unknown");
 	assert.equal(off.capabilities.verified.piOpenAiReasoningEffortEmission, "supported");
 	assert.match(String(off.capabilities.announced.source), /not_commandcode_endpoint/);
 	assert.ok(off.capabilities.unknown.includes("commandcode_endpoint_reasoning_effort_acceptance"));
 	assert.ok(off.capabilities.unknown.includes("effective_provider_effort"));
 	assert.equal(off.pi.modelReasoningFlag, true);
-	assert.equal(off.pi.thinkingLevelMap.off, "none");
-	assert.equal(off.pi.thinkingLevelMap.low, "low");
 	assert.equal(off.pi.thinkingLevelMap.minimal, null);
 	assert.equal(off.pi.compat.supportsReasoningEffort, true);
 	assert.equal(off.pi.compat.thinkingFormat, "openai");
@@ -542,4 +547,83 @@ test("Phase C feedback sanitization collapses repeated observer scenario lines w
 	assert.ok(grouped);
 	assert.match(grouped!, /observer scenarios failed \(3\): full, unavailable, not_mounted/);
 	assert.match(grouped!, /Cannot find module '\/workspace\/dist\/src\/poda\/observer\/index\.js'/);
+});
+
+test("Phase B/E failed HTTP response keeps provider_error, upstream 400 evidence and conservative charge distinct from real usage", () => {
+	const piError = piObservation({
+		requestOrdinal: 1,
+		responseId: null,
+		stopReason: "error",
+		rawStopReason: null,
+		finishReason: null,
+		errorPresent: true,
+		errorHttpStatus: 502,
+		usage: { input: 0, cached: 0, cacheWrite: 0, output: 0, reasoning: null },
+	});
+	const brokerFailure = brokerRecord({
+		requestId: "brk-probe-1",
+		status: "failed",
+		reason: "provider_http_status: provider_status_400",
+		httpStatus: 502,
+		usageObserved: false,
+		transport: {
+			attempt: true,
+			providerAttempted: true,
+			phases: [
+				{ phase: "provider_headers_received", atMs: 496, statusCode: 400 },
+				{ phase: "provider_error_body_ignored", atMs: 496, bytes: 167 },
+				{ phase: "transport_failed", atMs: 497, reason: "provider_http_status: provider_status_400" },
+			],
+			proxyConnectOk: true,
+			tlsHandshakeOk: true,
+			requestSent: true,
+			responseHeadersReceived: true,
+			firstByteReceived: false,
+			usageObserved: false,
+			streamingObserved: false,
+			failurePhase: "provider_http_status",
+		},
+		observedIdentity: {
+			provider: null,
+			model: null,
+			sessionId: "s1",
+			executionId: "e1",
+		},
+		usage: { observed: false, simulated: false, gross: 11872, newTokens: 11872 },
+		settlement: "conservative_reservation_charge",
+		reasoning: {
+			requestedEffort: "off",
+			parameterSent: { present: true, field: "reasoning_effort", value: "off", fields: [{ field: "reasoning_effort", value: "off" }] },
+			effectiveEffort: { status: "unknown", value: null, source: null },
+			endpointAcceptance: "unknown",
+			evidenceProvenance: "verified-helper-test-profile",
+		},
+	});
+	const merged = mergePodaTurnRequestTelemetry({
+		piObservations: [piError],
+		brokerRecords: [brokerFailure],
+		requestedEffort: "off",
+		configuredMaxOutputTokensPerRequest: 8192,
+		endpointAcceptance: "unknown",
+	});
+	assert.equal(merged.length, 1);
+	const record = merged[0]!;
+	assert.equal(record.termination, "provider_error");
+	assert.equal(record.errorHttpStatus, 502);
+	assert.equal(record.providerHttpStatus, 400);
+	assert.equal(record.providerErrorBodyBytes, 167);
+	assert.equal(record.reasoning.parameterSent.value, "off");
+	assert.equal(record.reasoning.provenance.requested, "mission_reasoning_profile");
+	assert.equal(record.reasoning.provenance.parameterSent, "broker_request_body_capture");
+	assert.equal(record.reasoning.provenance.endpointAcceptance, "mission_profile_metadata_not_endpoint_verified");
+	assert.equal(record.reasoning.provenance.effectiveEffort, null);
+	assert.equal(record.usage.source, "unknown");
+	assert.equal(record.usage.observedProviderUsage, false);
+	assert.equal(record.usage.input, null);
+	assert.equal(record.usage.output, null);
+	assert.equal(record.usage.reasoning, null);
+	assert.equal(record.usage.gross, null);
+	assert.equal(record.usage.newTokens, null);
+	assert.deepEqual(record.usage.conservativeReservationCharge, { gross: 11872, newTokens: 11872 });
+	assert.match(String(record.usage.note), /not proof of zero consumption/);
 });

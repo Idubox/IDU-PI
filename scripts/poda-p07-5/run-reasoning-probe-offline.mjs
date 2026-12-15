@@ -303,7 +303,7 @@ function runScenario(name, spec, expectStatus, extraAssertions) {
 
 const scenarios = {};
 
-// Scenario A: successful small programming write with explicit reasoning_effort="none".
+// Scenario A: successful small programming write with explicit reasoning_effort="off".
 {
 	const spec = buildScenarioSpec("small-write-success", {
 		turns: [{ prompt: preparedSpec.turns[0].prompt }],
@@ -345,7 +345,7 @@ const scenarios = {};
 						record.reasoning?.requestedEffort === "off" &&
 						record.reasoning?.parameterSent?.present === true &&
 						record.reasoning?.parameterSent?.field === "reasoning_effort" &&
-						record.reasoning?.parameterSent?.value === "none",
+						record.reasoning?.parameterSent?.value === "off",
 				),
 			effective_effort_unknown:
 				completed.length >= 2 &&
@@ -357,7 +357,7 @@ const scenarios = {};
 						record.reasoning?.requestedEffort === "off" &&
 						record.reasoning?.parameterSent?.present === true &&
 						record.reasoning?.parameterSent?.field === "reasoning_effort" &&
-						record.reasoning?.parameterSent?.value === "none" &&
+						record.reasoning?.parameterSent?.value === "off" &&
 						record.outputLimit?.requested === 8192 &&
 						typeof record.outputLimit?.effective === "number" &&
 						record.outputLimit.effective <= 8192,
@@ -484,7 +484,7 @@ const prepareChecks = {
 	prepare_reasoning_profile_off_unknown_endpoint:
 		preparedSpec.executor?.reasoning?.requested?.effort === "off" &&
 		preparedSpec.executor?.reasoning?.requested?.wireParameter?.field === "reasoning_effort" &&
-		preparedSpec.executor?.reasoning?.requested?.wireParameter?.value === "none" &&
+		preparedSpec.executor?.reasoning?.requested?.wireParameter?.value === "off" &&
 		preparedSpec.executor?.reasoning?.requested?.wireParameter?.status === "candidate_experimental_unverified" &&
 		preparedSpec.executor?.reasoning?.capabilities?.verified?.endpointReasoningEffortAcceptance === "unknown" &&
 		preparePlan?.reasoningProfile?.requestedEffort === "off",

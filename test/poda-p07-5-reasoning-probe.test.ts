@@ -53,7 +53,7 @@ test("Phase G independent D0 probe mission has programming acceptance, reduced e
 	assert.equal(spec.executor.maxOutputTokensPerRequest, 8192);
 	assert.equal(spec.executor.reasoning?.requested.effort, "off");
 	assert.equal(spec.executor.reasoning?.requested.wireParameter?.field, "reasoning_effort");
-	assert.equal(spec.executor.reasoning?.requested.wireParameter?.value, "none");
+	assert.equal(spec.executor.reasoning?.requested.wireParameter?.value, "off");
 	assert.equal(spec.executor.reasoning?.requested.wireParameter?.status, "candidate_experimental_unverified");
 	assert.equal(spec.executor.reasoning?.capabilities.verified.endpointReasoningEffortAcceptance, "unknown");
 	assert.ok(spec.executor.reasoning?.capabilities.unknown.includes("commandcode_endpoint_reasoning_effort_acceptance"));
@@ -193,7 +193,7 @@ test("Phase G prepare-reasoning-probe writes inactive operator-linked mission, a
 	assert.match(plan.outputLimit.scope, /per_request_policy_ceiling_not_a_verified_model_capability/);
 	assert.equal(plan.reasoningProfile.requestedEffort, "off");
 	assert.equal(plan.reasoningProfile.requested.wireParameter.field, "reasoning_effort");
-	assert.equal(plan.reasoningProfile.requested.wireParameter.value, "none");
+	assert.equal(plan.reasoningProfile.requested.wireParameter.value, "off");
 	assert.equal(plan.reasoningProfile.requested.wireParameter.status, "candidate_experimental_unverified");
 	assert.equal(plan.reasoningProfile.capabilities.verified.endpointReasoningEffortAcceptance, "unknown");
 	assert.deepEqual(plan.task.authorizedPaths, ["temperature.mjs"]);
@@ -207,7 +207,7 @@ test("Phase G prepare-reasoning-probe writes inactive operator-linked mission, a
 	assert.equal(spec.authorization.authorizationReference, "PODA-REASONING-WRITE-PROBE-TEST");
 	assert.equal(spec.executor.maxOutputTokensPerRequest, 8192);
 	assert.equal(spec.executor.reasoning.requested.effort, "off");
-	assert.equal(spec.executor.reasoning.requested.wireParameter.value, "none");
+	assert.equal(spec.executor.reasoning.requested.wireParameter.value, "off");
 	assert.equal(spec.upstream.mode, "real_provider");
 	assert.equal(spec.upstream.activation, null);
 	assert.equal(activation.operatorId, "operator-probe-prepare");
