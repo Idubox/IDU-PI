@@ -724,6 +724,11 @@ export async function runPodaTwoPhaseVerification(options: {
 			if (buildRun.exitCode !== 0) stageFailures.push(`build stage exited ${buildRun.exitCode ?? "unknown"}`);
 		}
 		copyWholeTree(buildWorkspace, sealedBuildWorkspace);
+		// A read-only workspace mount cannot create a nested mountpoint for the
+		// read-only dependency mount; materialize the empty directory in the sealed tree.
+		if (options.dependencySourceDir) {
+			mkdirSync(join(sealedBuildWorkspace, "node_modules"), { recursive: true });
+		}
 		const sealedSourceManifest = buildManifest(sealedBuildWorkspace);
 		const compiledManifest = buildDistManifest(sealedBuildWorkspace);
 		const sourceManifestSha256 = manifestSha256(sealedSourceManifest);

@@ -306,3 +306,51 @@ test("H06 verifier withholds collection and fails closed when Docker cannot posi
 	assert.ok(evidence.reasons.some((reason) => /removal could not be positively confirmed/.test(reason)), evidence.reasons.join("; "));
 	assert.ok(evidence.reasons.some((reason) => /candidate phase result missing/.test(reason)), evidence.reasons.join("; "));
 });
+
+test("H05 staged acceptance mounts read-only workspace with read-only dependency tree", async (t) => {
+	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
+	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const root = mkdtempSync(join(tmpdir(), "poda-verifier-h05-deps-"));
+	const workspace = join(root, "workspace");
+	mkdirSync(workspace, { recursive: true });
+	writeFileSync(join(workspace, "candidate.js"), "module.exports = {};\n", "utf8");
+	const dependencyDir = join(root, "dependencies");
+	mkdirSync(dependencyDir, { recursive: true });
+	writeFileSync(join(dependencyDir, "marker.txt"), "approved-dependency\n", "utf8");
+	const criteria: PodaVerifierCriteria = {
+		schemaVersion: 1,
+		missionId: "h05-deps",
+		authorizedPaths: ["candidate.js"],
+		forbiddenPaths: [],
+		requiredFiles: [{ path: "candidate.js", minBytes: 1 }],
+		commands: [
+			{
+				id: "build",
+				command: "node",
+				args: ["-e", "const fs=require('fs');fs.mkdirSync('dist',{recursive:true});fs.writeFileSync('dist/built.js','built');"],
+				timeoutMs: 10_000,
+				stage: "build",
+			},
+			{
+				id: "acceptance",
+				command: "node",
+				args: ["-e", "const fs=require('fs');if(fs.readFileSync('/workspace/node_modules/marker.txt','utf8').trim()!=='approved-dependency')process.exit(1);if(fs.existsSync('/workspace/dist/built.js')!==true)process.exit(1);"],
+				timeoutMs: 10_000,
+				stage: "acceptance",
+			},
+		],
+	};
+	const evidence = await runPodaTwoPhaseVerification({
+		missionId: "h05-deps",
+		missionDir: join(root, "mission"),
+		workspacePath: workspace,
+		baselineWorkspacePath: null,
+		changedFiles: [],
+		criteria,
+		candidateExecutorSource: artifact(candidateExecutor),
+		evaluatorSource: artifact(evaluator),
+		dependencySourceDir: dependencyDir,
+	});
+	assert.equal(evidence.passed, true, evidence.reasons.join("; "));
+	assert.equal(evidence.candidatePhase.inspect?.mounts.some((mount) => mount.destination === "/workspace" && mount.readOnly), true);
+});
