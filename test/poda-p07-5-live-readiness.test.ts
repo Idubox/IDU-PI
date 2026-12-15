@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { cpSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -27,7 +28,7 @@ import {
 } from "../src/poda/p07-5-first-mission.js";
 import { buildPodaSanitizedWorkspace } from "../src/poda/p07-5-sanitized-workspace.js";
 import { runPodaObserverWorkspacePreflight } from "../src/poda/p07-5-workspace-preflight.js";
-import { runPodaV01Mission } from "../src/poda/p07-5-mission-runtime.js";
+import { evaluatePodaPreTurnBudgetGuard, runPodaV01Mission } from "../src/poda/p07-5-mission-runtime.js";
 import { validatePodaMissionContract } from "../src/poda/poda-mission-contract.js";
 import { runDocker } from "../src/lab.js";
 import type { QuotaSnapshot } from "../src/types.js";
@@ -45,7 +46,7 @@ function tempVerifierRepo(): { root: string; sha: string; ref: string } {
 		"p07-5-candidate-executor.cjs",
 		"p07-5-protected-evaluator.cjs",
 		"p07-5-observer-acceptance.cjs",
-		"p07-5-observer-candidate-harness.cjs",
+		"p07-5-observer-candidate-worker.cjs",
 		"p07-5-observer-observation.cjs",
 	]) {
 		cpSync(join(process.cwd(), "src", "poda", "verifier", file), join(root, "src", "poda", "verifier", file));
@@ -269,7 +270,7 @@ test("P07.5 first mission contract is executable in shape but inactive, and the 
 		candidateExecutorArtifactPath: "src/poda/verifier/p07-5-candidate-executor.cjs",
 		evaluatorArtifactPath: "src/poda/verifier/p07-5-protected-evaluator.cjs",
 		observerAcceptanceArtifactPath: "src/poda/verifier/p07-5-observer-acceptance.cjs",
-		observerHarnessArtifactPath: "src/poda/verifier/p07-5-observer-candidate-harness.cjs",
+		observerWorkerArtifactPath: "src/poda/verifier/p07-5-observer-candidate-worker.cjs",
 		observerObservationArtifactPath: "src/poda/verifier/p07-5-observer-observation.cjs",
 		piPackageDir: "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
 		dependencySourceDir: join(process.cwd(), "node_modules"),
@@ -287,6 +288,9 @@ test("P07.5 first mission contract is executable in shape but inactive, and the 
 	assert.ok(spec.verification.criteria.requiredFiles.every((file) => (file.minBytes ?? 0) > 0));
 	assert.equal(spec.verification.criteria.commands.length, 3);
 	assert.equal(spec.verification.protectedArtifacts?.[0]?.targetName, "observer-acceptance.cjs");
+	assert.equal(spec.verification.protectedArtifacts?.[1]?.targetName, "p07-5-observer-candidate-worker.cjs");
+	assert.equal(spec.verification.protectedArtifacts?.[2]?.targetName, "p07-5-observer-observation.cjs");
+	assert.ok((spec.verification.criteria.observerAcceptance?.requiredSections.length ?? 0) >= 12);
 	assert.equal(spec.missionContract.dataClass, "D0");
 	assert.equal(spec.upstream.mode, "real_provider");
 	assert.equal(spec.upstream.activation, null);
@@ -302,6 +306,76 @@ test("P07.5 first mission contract is executable in shape but inactive, and the 
 		assert.equal(rejected.dockerUsed, false);
 		assert.ok(rejected.reasons.some((reason) => /external operator authorization and activation artifacts/.test(reason)));
 	}
+});
+
+test("P07.5 observer mission prepare aligns copied docs/allowlist and verificationCommands with the executable --tag spec", () => {
+	const output = mkdtempSync(join(tmpdir(), "poda-observer-prepare-align-"));
+	const run = spawnSync(
+		process.execPath,
+		[
+			join(process.cwd(), "dist", "src", "cli.js"),
+			"poda",
+			"mission",
+			"prepare",
+			"--approved-revision",
+			"a".repeat(40),
+			"--source",
+			process.cwd(),
+			"--dependencies",
+			join(process.cwd(), "node_modules"),
+			"--pi-package",
+			"C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+			"--output",
+			output,
+			"--json",
+		],
+		{ encoding: "utf8", timeout: 60_000 },
+	);
+	assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+	const plan = JSON.parse(readFileSync(join(output, "poda-first-selfdev-readonly-observer.plan.json"), "utf8")) as {
+		verificationCommands: string[];
+		sanitizedWorkspace: { valid: boolean; copiedFiles: string[] };
+	};
+	assert.equal(plan.sanitizedWorkspace.valid, true);
+	assert.ok(plan.verificationCommands.some((command) => command.includes("--tag {{RANDOM_TAG}}")));
+	const copiedDoc = readFileSync(join(output, "workspace", "docs", "poda", "poda-mission-contract.md"), "utf8");
+	assert.match(copiedDoc, /Current allowlist \(`PODA_OBSERVER_WORKSPACE_PLAN`\)/);
+	assert.match(copiedDoc, /package\.json.*tsconfig\.json.*poda-observer-contract\.ts.*poda-event-journal\.ts/);
+	const spec = JSON.parse(readFileSync(join(output, "poda-first-selfdev-readonly-observer.mission.json"), "utf8")) as {
+		verification: { criteria: { commands: Array<{ id: string; args: string[] }>; observerAcceptance: { requiredSections: string[] } } };
+	};
+	assert.ok(spec.verification.criteria.commands.some((command) => command.id === "observer-protected-acceptance" && command.args.includes("{{RANDOM_TAG}}")));
+	assert.ok(spec.verification.criteria.observerAcceptance.requiredSections.includes("backpacks"));
+});
+
+test("P07.5 cumulative pre-turn budget guard stops exhausted turns/processes/tokens/events", () => {
+	const budget = {
+		maxTurns: 8,
+		maxGenerativeProcesses: 8,
+		maxGrossTokens: 400_000,
+		maxNewTokens: 80_000,
+		maxWallClockMs: 900_000,
+		maxNativeActivityEvents: 120,
+		maxAdditionalUsd: 0,
+		providerCaps: { commandcode: { max5hPp: 5, maxWeeklyPp: 2 } },
+		reserve5hPct: 20,
+		reserveWeeklyPct: 25,
+	};
+	const baseUsage = {
+		turnsStarted: 0,
+		generativeProcesses: 0,
+		grossTokens: 0,
+		newTokens: 0,
+		wallClockMs: 0,
+		nativeActivityEvents: 0,
+	};
+	assert.deepEqual(evaluatePodaPreTurnBudgetGuard(baseUsage, budget), []);
+	assert.deepEqual(evaluatePodaPreTurnBudgetGuard({ ...baseUsage, turnsStarted: 1 }, { ...budget, maxTurns: 1 }), ["block.maxTurns reached (1/1)"]);
+	assert.deepEqual(evaluatePodaPreTurnBudgetGuard({ ...baseUsage, generativeProcesses: 8 }, budget), ["block.maxGenerativeProcesses reached (8/8)"]);
+	assert.deepEqual(evaluatePodaPreTurnBudgetGuard({ ...baseUsage, grossTokens: 400_000 }, budget), ["block.maxGrossTokens reached (400000/400000)"]);
+	assert.deepEqual(evaluatePodaPreTurnBudgetGuard({ ...baseUsage, newTokens: 80_000 }, budget), ["block.maxNewTokens reached (80000/80000)"]);
+	assert.deepEqual(evaluatePodaPreTurnBudgetGuard({ ...baseUsage, wallClockMs: 900_000 }, budget), ["block.maxWallClockMs reached (900000/900000)"]);
+	assert.deepEqual(evaluatePodaPreTurnBudgetGuard({ ...baseUsage, nativeActivityEvents: 120 }, budget), ["block.maxNativeActivityEvents reached (120/120)"]);
 });
 
 test("P07.5 observer workspace closure builds with read-only dependencies and excludes protected verifiers", async (t) => {
@@ -350,6 +424,7 @@ test("P07.5 protected evaluator rejects an empty required file even when command
 		},
 		candidateResult: {
 			schemaVersion: 1,
+			sealedByRunner: true,
 			runnerSha256: "0".repeat(64),
 			commands: [{ id: "build", exitCode: 0, timedOut: false }],
 			isolation: {
@@ -366,6 +441,7 @@ test("P07.5 protected evaluator rejects an empty required file even when command
 				noNewPrivs: "1",
 				seccomp: "2",
 				capEff: "0000000000000000",
+				allOtherProcessesTerminated: true,
 			},
 		},
 		workspaceManifest: { "observer.ts": { sha256: sha256(""), sizeBytes: 0 } },

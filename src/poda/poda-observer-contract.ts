@@ -1,9 +1,10 @@
 /**
- * PODA P07.3 — preserved future observer/UI decisions (NOT implemented here).
+ * PODA P07.3/P07.5 — preserved observer contract (contract only; NOT implemented here).
  *
  * The future unified observer may run as an independent read-only process. It
  * must not consume model inference, mutate agent context or interrupt sessions.
- * This file is a contract note so the decisions survive later mission planning.
+ * This file is the contract the candidate implementation and the protected
+ * acceptance script read; it does not contain an observer implementation.
  */
 import type { PodaJournalEvent } from "./poda-event-journal.js";
 
@@ -13,25 +14,137 @@ export const PODA_OBSERVER_REQUIRED_SECTIONS = Object.freeze([
 	"conversation",
 	"agent-streams",
 	"tools",
+	"sessions",
+	"backpacks",
+	"changes",
+	"evidence",
+	"engram",
 	"quotas",
 	"tokens",
 	"cache",
+	"economy",
+	"memory",
+	"cerebelo",
+	"pellizco",
+] as const);
+
+/** Collapsible panels that must be rendered by the terminal and HTML views. */
+export const PODA_OBSERVER_SIDE_CARD_IDS = Object.freeze([
+	"sessions",
+	"backpacks",
+	"changes",
+	"evidence",
+	"engram",
+	"quotas",
+	"tokens",
+	"cache",
+	"economy",
 	"memory",
 	"cerebelo",
 	"pellizco",
 ] as const);
 
 export const PODA_OBSERVER_UNKNOWN_LABEL = "unknown" as const;
+export const PODA_OBSERVER_HTML_THEME_ATTRIBUTE = 'data-theme="gentle-shell-dark"' as const;
 
 /** Values the UI must render as unknown instead of zero/false. */
-export type PodaObserverKnown<T> = { readonly known: true; readonly value: T } | { readonly known: false; readonly value: null };
+export type PodaObserverKnown<T> =
+	| { readonly known: true; readonly value: T }
+	| { readonly known: false; readonly value: null };
 
 export interface PodaObserverCostView {
-	/** API-equivalent cost, distinct from real spend and from quota. */
+	/** API-equivalent accumulated cost, distinct from real spend, credits and quota. */
 	readonly accumulatedApiEquivalentUsd: PodaObserverKnown<number>;
-	readonly realSpendUsd: PodaObserverKnown<number>;
+	/** Additional real spend (the "$0 additional" policy surface). */
+	readonly additionalSpendUsd: PodaObserverKnown<number>;
+	/** Included plan/subscription credits, distinct from API-equivalent cost. */
+	readonly includedCreditsUsd: PodaObserverKnown<number>;
 	readonly quotaRemainingPct: PodaObserverKnown<number>;
 	readonly quotaResetAt: PodaObserverKnown<string>;
+}
+
+export interface PodaObserverUsageView {
+	readonly gross: PodaObserverKnown<number>;
+	readonly newTokens: PodaObserverKnown<number>;
+	readonly input: PodaObserverKnown<number>;
+	readonly output: PodaObserverKnown<number>;
+	readonly cacheRead: PodaObserverKnown<number>;
+	readonly cacheWrite: PodaObserverKnown<number>;
+	/** Conservative reservation charges must stay distinguishable from observed usage. */
+	readonly conservativeReservations: PodaObserverKnown<number>;
+}
+
+export interface PodaObserverBackpackCapability {
+	readonly id: string;
+	readonly state: "exposed" | "omitted" | "unknown";
+	readonly evidence: PodaObserverKnown<string>;
+}
+
+export interface PodaObserverBackpackView {
+	readonly tools: PodaObserverKnown<readonly string[]>;
+	readonly skills: PodaObserverKnown<readonly string[]>;
+	readonly mcp: PodaObserverKnown<readonly string[]>;
+	readonly capabilities: readonly PodaObserverBackpackCapability[];
+}
+
+export interface PodaObserverChangeView {
+	readonly path: string;
+	readonly status: "added" | "modified" | "deleted" | "unchanged" | "unknown";
+	readonly authorized: boolean;
+	readonly diff: PodaObserverKnown<string>;
+}
+
+export interface PodaObserverEvidenceView {
+	readonly kind: "journal" | "ledger" | "verification" | "artifact" | "unknown";
+	readonly ref: PodaObserverKnown<string>;
+	readonly status: "present" | "missing" | "unknown";
+}
+
+export interface PodaObserverEngramPermissions {
+	readonly read: PodaObserverKnown<boolean>;
+	readonly write: PodaObserverKnown<boolean>;
+}
+
+export interface PodaObserverEngramView {
+	readonly state: "available" | "unavailable" | "not_mounted" | "unknown";
+	readonly permissions: PodaObserverEngramPermissions;
+}
+
+export interface PodaObserverCerebeloDecision {
+	readonly id: string;
+	readonly route: PodaObserverKnown<string>;
+	readonly reason: PodaObserverKnown<string>;
+	readonly constraints: readonly string[];
+}
+
+export interface PodaObserverCerebeloView {
+	readonly decisions: readonly PodaObserverCerebeloDecision[];
+}
+
+export interface PodaObserverPellizcoDefect {
+	readonly id: string;
+	readonly reason: string;
+}
+
+export interface PodaObserverPellizcoView {
+	readonly verdict: PodaObserverKnown<string>;
+	readonly defects: readonly PodaObserverPellizcoDefect[];
+	readonly reasons: readonly string[];
+	readonly evidenceRefs: readonly string[];
+}
+
+export interface PodaObserverSessionView {
+	readonly sessionId: string;
+	readonly executorIds: readonly string[];
+	readonly continuity: PodaObserverKnown<string>;
+	readonly reused: PodaObserverKnown<boolean>;
+}
+
+export interface PodaObserverToolView {
+	readonly toolName: string;
+	readonly path: string | null;
+	readonly isError: boolean;
+	readonly at?: string | null;
 }
 
 export interface PodaObserverAgentStream {
@@ -39,18 +152,20 @@ export interface PodaObserverAgentStream {
 	readonly sessionId: string | null;
 	readonly status: string;
 	readonly publicResponses: readonly string[];
-	readonly tools: readonly {
-		readonly toolName: string;
-		readonly path: string | null;
-		readonly isError: boolean;
-	}[];
+	readonly tools: readonly PodaObserverToolView[];
 }
 
 export interface PodaObserverSideCard {
-	readonly id: "quotas" | "tokens" | "cache" | "memory" | "cerebelo" | "pellizco";
+	readonly id: (typeof PODA_OBSERVER_SIDE_CARD_IDS)[number];
 	readonly title: string;
 	readonly collapsed: boolean;
 	readonly lines: readonly string[];
+}
+
+export interface PodaObserverConversationEntry {
+	readonly role: string;
+	readonly text: string;
+	readonly at?: string | null;
 }
 
 export interface PodaObserverView {
@@ -62,9 +177,19 @@ export interface PodaObserverView {
 		readonly sessionCount: number;
 		readonly costs: PodaObserverCostView;
 	};
-	readonly conversation: readonly { readonly role: string; readonly text: string }[];
+	readonly conversation: readonly PodaObserverConversationEntry[];
+	readonly sessions: readonly PodaObserverSessionView[];
 	readonly agents: readonly PodaObserverAgentStream[];
+	readonly backpacks: PodaObserverBackpackView;
+	readonly changes: readonly PodaObserverChangeView[];
+	readonly evidence: readonly PodaObserverEvidenceView[];
+	readonly engram: PodaObserverEngramView;
+	readonly usage: PodaObserverUsageView;
+	readonly cerebelo: PodaObserverCerebeloView;
+	readonly pellizco: PodaObserverPellizcoView;
 	readonly sideCards: readonly PodaObserverSideCard[];
+	/** Stable keys of all journal events already reflected in this view. */
+	readonly appliedEventKeys: readonly string[];
 	/** The observer is read-only: consuming it never creates inference. */
 	readonly inferenceConsumedByObserver: false;
 }
@@ -75,24 +200,73 @@ export interface PodaObserverInput {
 	readonly events: readonly PodaJournalEvent[];
 	readonly costs: PodaObserverCostView;
 	readonly agents: readonly PodaObserverAgentStream[];
+	readonly sessions?: readonly PodaObserverSessionView[];
+	readonly backpacks?: PodaObserverBackpackView;
+	readonly changes?: readonly PodaObserverChangeView[];
+	readonly evidence?: readonly PodaObserverEvidenceView[];
+	readonly engram?: PodaObserverEngramView;
+	readonly usage?: PodaObserverUsageView;
+	readonly cerebelo?: PodaObserverCerebeloView;
+	readonly pellizco?: PodaObserverPellizcoView;
 	readonly sideCards?: readonly PodaObserverSideCard[];
 }
+
+/**
+ * Behavioral rules for the candidate module (checked by protected acceptance):
+ *
+ * - `buildObserverView(input)` copies known values and unknown markers without
+ *   fabricating numbers/booleans. Missing optional input becomes explicit
+ *   `unknown`/empty structures (`engram.state="unknown"`, unknown usage fields,
+ *   empty changes/evidence/cerebelo decisions/pellizco lists).
+ * - `applyJournalEvent(view, event)` is pure and idempotent: repeated identical
+ *   events (same missionId/at/type/data) must not duplicate tools, responses,
+ *   decisions or counts. `tool_event.data.executorId`, when present, selects the
+ *   target agent; otherwise append to the first agent. Tool entries keep the
+ *   event's `at` timestamp.
+ * - Each required side card has a non-empty title, a boolean `collapsed`, and
+ *   at least one line of text.
+ * - Terminal and HTML renderers expose every required side card and section,
+ *   preserve public responses per agent, show collapsible panels, represent
+ *   unknown values as `unknown`, render legitimate zero values as `0`, and keep
+ *   API-equivalent, additional spend, included credits and quota separate. HTML
+ *   includes `data-card="<id>"` markers, `<details>/<summary>` collapsible panels,
+ *   and the dark Gentle Shell theme attribute `data-theme="gentle-shell-dark"`.
+ * - The observer is passive: no inference, network, child processes or writes.
+ */
+export function podaObserverEventKey(event: PodaJournalEvent): string {
+	const canonical = (value: unknown): string => {
+		if (value === null || typeof value !== "object") return JSON.stringify(value);
+		if (Array.isArray(value)) return `[${value.map((entry) => canonical(entry)).join(",")}]`;
+		const record = value as Record<string, unknown>;
+		return `{${Object.keys(record)
+			.sort()
+			.map((key) => `${JSON.stringify(key)}:${canonical(record[key])}`)
+			.join(",")}}`;
+	};
+	return `${event.missionId}|${event.at}|${event.type}|${canonical(event.data)}`;
+}
+
 export const PODA_FUTURE_OBSERVER_CONTRACT = Object.freeze({
 	schemaVersion: 1,
 	status: "decisions_preserved_not_implemented",
 	visualDecisions: Object.freeze([
 		"terminal aesthetic inspired by Gentle Shell",
+		"dark theme marker data-theme=\"gentle-shell-dark\"",
 		"top bar with executors, sessions and accumulated API-equivalent cost of the whole conversation",
 		"collapsible side cards",
 		"central conversation area",
 		"individual streaming view of each agent",
 		"available tools, public responses and events",
-		"quotas, tokens, cache and Engram indicators",
-		"Cerebelo and El Pellizco surfaces",
+		"backpacks: tools, skills, MCP, exposed/omitted/unknown capabilities with evidence",
+		"changes: paths, status and authorized diff/evidence",
+		"evidence references: journal, ledger, verifications and artifacts",
+		"Engram: available/unavailable/not_mounted/unknown and effective permissions",
+		"quotas, tokens, cache, economy, Cerebelo and El Pellizco surfaces",
+		"sessions: identifiers, executors, continuity and reuse",
 	]),
 	topBarSummary: Object.freeze(["executors", "sessions", "accumulatedApiEquivalentCost"]),
 	agentStreaming: "individual_per_agent" as const,
-	telemetryIndicators: Object.freeze(["quotas", "tokens", "cache", "engram"]),
+	telemetryIndicators: Object.freeze(["quotas", "tokens", "cache", "economy", "engram", "backpacks", "changes", "evidence"]),
 	observerProcessPolicy: Object.freeze({
 		independentReadOnlyProcessAllowed: true as const,
 		unifiedVisualExperienceRequired: true as const,

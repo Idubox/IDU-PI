@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -29,6 +29,7 @@ import {
 } from "../src/poda/p07-5-live-acceptance.js";
 import { buildPodaMinimalLiveMissionSpec } from "../src/poda/p07-5-first-mission.js";
 import { startPodaOperationalBroker } from "../src/poda/p07-5-operational-broker.js";
+import { runPodaV01Mission } from "../src/poda/p07-5-mission-runtime.js";
 import type { QuotaSnapshot } from "../src/types.js";
 import type { P051CommandCodeBillingGateResult } from "../src/poda/p05-1-continuity-pilot.js";
 
@@ -45,7 +46,7 @@ function tempVerifierRepo(): { root: string; sha: string; ref: string } {
 		"p07-5-candidate-executor.cjs",
 		"p07-5-protected-evaluator.cjs",
 		"p07-5-observer-acceptance.cjs",
-		"p07-5-observer-candidate-harness.cjs",
+		"p07-5-observer-candidate-worker.cjs",
 		"p07-5-observer-observation.cjs",
 	]) {
 		cpSync(join(process.cwd(), "src", "poda", "verifier", file), join(root, "src", "poda", "verifier", file));
@@ -340,6 +341,68 @@ test("B5 independent authorization binds full spec bytes and rejects mutations, 
 		consumePodaLiveAuthorization({ authorization: concurrentAuth, registryPath: concurrentRegistry }),
 	]);
 	assert.equal(results.filter((result) => result.consumed).length, 1);
+});
+
+test("B3 canonical authorization registry rejects overrides in real_provider and keeps offline replay/concurrency isolated", async () => {
+	const { spec, authorization } = makeSpecAndActivation();
+	const tempRoot = mkdtempSync(join(tmpdir(), "poda-registry-b3-"));
+	const registryA = join(tempRoot, "registry-a.json");
+	const registryB = join(tempRoot, "registry-b.json");
+
+	// The primitive is intentionally registry-local; alternate temporary files can replay.
+	const firstA = await consumePodaLiveAuthorization({ authorization, registryPath: registryA });
+	const firstB = await consumePodaLiveAuthorization({ authorization, registryPath: registryB });
+	assert.equal(firstA.consumed, true, firstA.reasons.join("; "));
+	assert.equal(firstB.consumed, true, firstB.reasons.join("; "));
+
+	// Concurrent consumption inside one canonical-equivalent registry remains single-use.
+	const concurrentAuth = { ...authorization, authorizationId: "auth-b3-concurrent", runId: "run-b3-concurrent" };
+	const concurrentRegistry = join(tempRoot, "registry-concurrent.json");
+	const concurrent = await Promise.all([
+		consumePodaLiveAuthorization({ authorization: concurrentAuth, registryPath: concurrentRegistry }),
+		consumePodaLiveAuthorization({ authorization: concurrentAuth, registryPath: concurrentRegistry }),
+	]);
+	assert.equal(concurrent.filter((result) => result.consumed).length, 1);
+
+	// CLI rejects --authorization-registry in real_provider mode before any credential/runtime work.
+	const missionFile = join(tempRoot, "real.mission.json");
+	writeFileSync(missionFile, JSON.stringify(spec, null, 2), "utf8");
+	const cli = spawnSync(
+		process.execPath,
+		[
+			join(process.cwd(), "dist", "src", "cli.js"),
+			"poda",
+			"mission",
+			"run",
+			"--mission",
+			missionFile,
+			"--authorize",
+			"P07.5-B1-B6-TEST",
+			"--operator",
+			"operator-test",
+			"--authorization-registry",
+			registryA,
+		],
+		{ encoding: "utf8", timeout: 30_000 },
+	);
+	assert.equal(cli.status, 2);
+	assert.match(`${cli.stderr ?? ""}${cli.stdout ?? ""}`, /authorization-registry is only permitted with explicit --offline-rehearsal/);
+
+	// Runtime independently rejects the same override for real_provider before Docker/auth consumption.
+	const runtimeRejected = await runPodaV01Mission({
+		spec,
+		operatorId: "operator-test",
+		authorizationReference: "P07.5-B1-B6-TEST",
+		missionRootDir: join(tempRoot, "missions"),
+		authorizationRegistryPath: registryB,
+	});
+	assert.equal(runtimeRejected.status, "rejected");
+	if ("dockerUsed" in runtimeRejected) {
+		assert.equal(runtimeRejected.dockerUsed, false);
+		assert.equal(runtimeRejected.executorLaunched, false);
+	}
+	assert.ok(runtimeRejected.reasons.some((reason) => /authorizationRegistryPath override is not permitted in real_provider mode/.test(reason)));
+	assert.equal(existsSync(join(tempRoot, "missions")), false);
 });
 
 test("B3 live billing cycle enforces baseline, fresh before/after reads, reserves, caps and fail-closed gates", async () => {

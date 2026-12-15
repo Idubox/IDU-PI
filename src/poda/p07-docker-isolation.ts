@@ -97,6 +97,8 @@ export interface P07DockerHardenedOptions {
 	/** Defaults to "none" for offline probes; live split demos may use an internal Docker network. */
 	readonly networkMode?: string;
 	readonly networkAliases?: readonly string[];
+	/** Required only when the host supplies a one-run seal token on stdin. */
+	readonly openStdin?: boolean;
 }
 
 export function buildP07HardenedDockerCreateArgs(
@@ -115,6 +117,7 @@ export function buildP07HardenedDockerCreateArgs(
 		`${LAB_LABEL}=${options.runId}`,
 		"--user",
 		"1000:1000",
+		...(options.openStdin ? ["--interactive"] : []),
 		"--read-only",
 		"--tmpfs",
 		`/tmp:rw,noexec,nosuid,nodev,size=${tmpfsSizeMb}m`,

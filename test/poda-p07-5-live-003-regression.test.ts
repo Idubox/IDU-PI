@@ -55,6 +55,7 @@ function runLiveEvaluator(params: {
 		criteria,
 		candidateResult: {
 			schemaVersion: 1,
+			sealedByRunner: true,
 			runnerSha256: "0".repeat(64),
 			commands: criteria.commands.map((command) => ({
 				id: command.id,
@@ -76,6 +77,7 @@ function runLiveEvaluator(params: {
 				noNewPrivs: "1",
 				seccomp: "2",
 				capEff: "0000000000000000",
+				allOtherProcessesTerminated: true,
 			},
 			oracleAttempts: {
 				protectedCriteria: { ok: false, error: "ENOENT" },

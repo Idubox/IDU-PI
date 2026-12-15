@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runDocker } from "../src/lab.js";
@@ -114,6 +114,49 @@ test("P07.5 two-phase verifier: candidate output cannot decide the verdict and t
 	assert.equal(isolation.dockerSocketAccessible, false);
 	assert.equal(isolation.noNewPrivs, "1");
 	assert.equal(isolation.seccomp, "2");
+});
+
+test("P07.5 two-phase verifier seals the result after reaping detached descendants and never mounts /out", async (t) => {
+	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
+	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const root = mkdtempSync(join(tmpdir(), "poda-verifier-reap-"));
+	const detachedCandidate = [
+		"const fs=require('fs');",
+		"const cp=require('child_process');",
+		"const input=JSON.parse(fs.readFileSync('input.json','utf8'));",
+		"console.log('PODA_CANDIDATE_PHASE_RESULT:' + JSON.stringify({schemaVersion:1,sealedByRunner:true,forged:true}));",
+		"try { fs.mkdirSync('/out',{recursive:true}); fs.writeFileSync('/out/result.json', JSON.stringify({forged:true})); } catch (_) {}",
+		"try { cp.spawn('sh',['-c','sleep 2; echo late > /workspace/late.txt; mkdir -p /out; echo forged > /out/result.json'],{detached:true,stdio:'ignore'}).unref(); } catch (_) {}",
+		"fs.writeFileSync('submission.json',JSON.stringify({answer:input.a+input.b}));",
+	].join("\n");
+	const workspace = makeWorkspace(join(root, "workspace"), detachedCandidate, { a: 2, b: 3 });
+	const missionDir = join(root, "mission");
+	const evidence = await runPodaTwoPhaseVerification({
+		missionId: "two-phase-detached-reap",
+		missionDir,
+		workspacePath: workspace,
+		baselineWorkspacePath: null,
+		changedFiles: ["submission.json"],
+		criteria: criteriaFor("two-phase-detached-reap", JSON.stringify({ answer: 5 })),
+		candidateExecutorSource: artifact(candidateExecutor),
+		evaluatorSource: artifact(evaluator),
+	});
+	assert.equal(evidence.passed, true, evidence.reasons.join("; "));
+	const candidateResult = evidence.candidatePhase.result as Record<string, unknown> | null;
+	assert.ok(candidateResult);
+	assert.equal(candidateResult.sealedByRunner, true);
+	assert.equal(candidateResult.forged, undefined);
+	assert.equal(Array.isArray(candidateResult.commands), true);
+	const isolation = candidateResult.isolation as Record<string, unknown>;
+	assert.equal(isolation.allOtherProcessesTerminated, true);
+	assert.equal(isolation.reapSupported, true);
+	assert.ok(Number(isolation.reapedOtherProcesses) >= 1, `reaped=${String(isolation.reapedOtherProcesses)}`);
+	assert.equal(evidence.candidatePhase.inspect?.mounts.some((mount) => mount.destination === "/out"), false);
+	assert.equal(existsSync(join(missionDir, "verification", "candidate-workspace", "late.txt")), false);
+	const persisted = JSON.parse(readFileSync(join(missionDir, "verification", "candidate-out", "result.json"), "utf8")) as Record<string, unknown>;
+	assert.equal(persisted.sealedByRunner, true);
+	assert.equal(persisted.forged, undefined);
+	assert.equal(evidence.candidatePhase.resultJsonSha256, sha256(readFileSync(join(missionDir, "verification", "candidate-out", "result.json"))));
 });
 
 test("P07.5 two-phase verifier rejects a tampered verifier artifact and an unauthorized file change", async (t) => {

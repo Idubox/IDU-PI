@@ -43,7 +43,7 @@ function tempVerifierRepo() {
 		"p07-5-candidate-executor.cjs",
 		"p07-5-protected-evaluator.cjs",
 		"p07-5-observer-acceptance.cjs",
-		"p07-5-observer-candidate-harness.cjs",
+		"p07-5-observer-candidate-worker.cjs",
 		"p07-5-observer-observation.cjs",
 	]) {
 		cpSync(join(repoRoot, "src", "poda", "verifier", file), join(root, "src", "poda", "verifier", file));

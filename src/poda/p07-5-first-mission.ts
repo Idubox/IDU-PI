@@ -13,6 +13,7 @@ import { join } from "node:path";
 import type { PodaV01MissionSpec } from "./p07-5-mission-runtime.js";
 import type { PodaVerifierArtifactSource, PodaVerifierCriteria } from "./p07-5-two-phase-verifier.js";
 import type { PodaSanitizedSelfDevWorkspacePlan } from "./poda-mission-contract.js";
+import { PODA_OBSERVER_SIDE_CARD_IDS } from "./poda-observer-contract.js";
 import type {
 	PodaLiveActivationEnvelope,
 } from "./p07-5-live-readiness.js";
@@ -108,7 +109,7 @@ export interface PodaObserverMissionBuildOptions {
 	readonly candidateExecutorArtifactPath: string;
 	readonly evaluatorArtifactPath: string;
 	readonly observerAcceptanceArtifactPath: string;
-	readonly observerHarnessArtifactPath: string;
+	readonly observerWorkerArtifactPath: string;
 	readonly observerObservationArtifactPath: string;
 	readonly piPackageDir: string;
 	readonly dependencySourceDir: string;
@@ -129,6 +130,8 @@ function observerCriteria(missionId: string): PodaVerifierCriteria {
 			"src/poda/poda-observer-contract.ts",
 			"src/poda/poda-event-journal.ts",
 			"src/poda/verifier/observer-acceptance.cjs",
+			"src/poda/verifier/p07-5-observer-candidate-worker.cjs",
+			"src/poda/verifier/p07-5-observer-observation.cjs",
 		],
 		generatedPaths: ["dist/**"],
 		requiredFiles: PODA_OBSERVER_REQUIRED_FILES.map((file) => ({
@@ -147,7 +150,7 @@ function observerCriteria(missionId: string): PodaVerifierCriteria {
 			},
 		],
 		observerAcceptance: {
-			requiredSections: ["quotas", "tokens", "cache", "memory", "cerebelo", "pellizco"],
+			requiredSections: [...PODA_OBSERVER_SIDE_CARD_IDS],
 		},
 	};
 }
@@ -163,10 +166,10 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 		revisionSha: options.approvedRevisionSha,
 		artifactPath: options.observerAcceptanceArtifactPath,
 	});
-	const harness = artifactSource({
+	const worker = artifactSource({
 		repoRoot: options.verifierRepoRoot,
 		revisionSha: options.approvedRevisionSha,
-		artifactPath: options.observerHarnessArtifactPath,
+		artifactPath: options.observerWorkerArtifactPath,
 	});
 	const observation = artifactSource({
 		repoRoot: options.verifierRepoRoot,
@@ -194,11 +197,13 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 				"Develop PODA's first read-only observability interface from the sanitized dependency-closed workspace, preserving the Gentle Shell terminal aesthetic and separating equivalent cost, real spend and quotas.",
 			acceptanceCriteria: [
 				"The sanitized workspace builds and the observer unit tests pass.",
-				"The protected randomized acceptance script passes: top bar, collapsible side cards, conversation, per-agent streams, tools/events, quotas/tokens/cache/memory and Cerebelo/El Pellizco surfaces are present.",
-				"Unknown quota/cost/cache values render as unknown, never as zero or fabricated values.",
-				"API-equivalent cost, real spend and quotas remain visibly separate.",
-				"Observing consumes no inference, alters no agent context and interrupts no session.",
-				"Empty files, missing exports, incomplete surfaces and hardcoded/fictitious output are rejected by El Pellizco.",
+				"The protected randomized acceptance script passes all required surfaces with content and behavior checks: top bar, collapsible side cards, conversation, per-agent streams, tools/events, sessions, backpacks, changes, evidence, Engram, quotas, tokens, cache, economy, memory, Cerebelo and El Pellizco.",
+				"Backpacks expose tools, skills, MCP and exposed/omitted/unknown capabilities with evidence; changes show paths, status and authorized diff state; evidence references journal/ledger/verifications/artifacts; sessions show identifiers, executors, continuity and reuse.",
+				"Engram renders available, unavailable, not_mounted and unknown states plus effective read/write permissions without fabricating data.",
+				"Tokens/cache differentiate gross, new, input, output, cacheRead, cacheWrite and conservative reservations; economy keeps additional spend, API-equivalent cost, included credits and quotas separate.",
+				"Missing data renders as unknown or explicit states; legitimate zero values render as 0. Public responses per agent, incremental journal updates and duplicate-event idempotence are preserved.",
+				"Observing consumes no inference, alters no agent context/cache/sessions/controller state, writes no files and interrupts no session.",
+				"Empty files, missing exports, incomplete surfaces, forged output and hardcoded/fictitious output are rejected by El Pellizco.",
 			],
 			authorizedPaths: [...PODA_OBSERVER_AUTHORIZED_PATHS],
 			dataClass: "D0",
@@ -243,9 +248,9 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 			dependencySourceDir: options.dependencySourceDir,
 		},
 		turns: [
-			{ prompt: "Read the observer contract and mission plan in the sanitized workspace. Implement the pure observer view model, incremental journal application, and its unit tests. Do not consume inference from the observer." },
-			{ prompt: "Implement the terminal renderer with the top bar, collapsible side cards, central conversation, per-agent streams, tools/events and quotas/tokens/cache/memory/Cerebelo/Pellizco surfaces. Preserve unknown values as unknown and keep equivalent cost, real spend and quotas separate." },
-			{ prompt: "Implement the HTML renderer with the same required sections and data-card markers, plus randomized/streaming-safe rendering. Run the build and unit tests and fix failures within the authorized paths." },
+			{ prompt: "Read the observer contract and mission plan in the sanitized workspace. Implement the pure observer view model, idempotent incremental journal application, and its unit tests. Do not consume inference from the observer." },
+			{ prompt: "Implement the terminal renderer with the top bar, collapsible side cards, central conversation, per-agent public responses/streams, tools/events, sessions, backpacks, changes, evidence, Engram, quotas/tokens/cache/economy/memory, Cerebelo and El Pellizco surfaces. Preserve unknown values as unknown, legitimate zeroes as 0, and keep API-equivalent cost, additional spend, included credits and quotas separate." },
+			{ prompt: "Implement the HTML renderer with dark Gentle Shell theme marker, details/summary collapsible panels, the same required data-card sections and randomized/streaming-safe rendering. Run the build and unit tests and fix failures within the authorized paths." },
 			{ prompt: "Final verification pass: build, unit tests, protected acceptance, and report what remains unknown. Do not modify protected dependencies, package.json, tsconfig or verifier artifacts." },
 		],
 		upstream: {
@@ -265,7 +270,7 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 			evaluator,
 			protectedArtifacts: [
 				{ source: acceptance, targetName: "observer-acceptance.cjs" },
-				{ source: harness, targetName: "p07-5-observer-candidate-harness.cjs" },
+				{ source: worker, targetName: "p07-5-observer-candidate-worker.cjs" },
 				{ source: observation, targetName: "p07-5-observer-observation.cjs" },
 			],
 			dependencySourceDir: options.dependencySourceDir,

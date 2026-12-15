@@ -181,6 +181,15 @@ async function runMissionCommand(args: string[]): Promise<number> {
 		const parsed = Number(cancelAfter);
 		if (Number.isFinite(parsed) && parsed > 0) spec = { ...spec, cancelAfterMs: parsed };
 	}
+	if (
+		authorizationRegistry &&
+		(!offlineRehearsal || spec.upstream.mode !== "fake_script")
+	) {
+		console.error(
+			"--authorization-registry is only permitted with explicit --offline-rehearsal and a fake_script upstream",
+		);
+		return 2;
+	}
 	let authorizationFileData: PodaLiveAuthorizationFile | null = null;
 	if (authorizationFile) {
 		try {
@@ -281,11 +290,13 @@ function prepareFirstMission(args: string[]): number {
 			"Develop PODA's first read-only observability interface from the sanitized dependency-closed workspace, preserving the Gentle Shell aesthetic and separating equivalent cost, real spend and quotas.",
 		acceptanceCriteria: [
 			"The sanitized workspace builds and the observer unit tests pass.",
-			"The protected randomized acceptance test passes top bar, collapsible side cards, conversation, per-agent streams, tools/events, quotas/tokens/cache/memory and Cerebelo/Pellizco surfaces.",
-			"Unknown cost/quota/cache values render as unknown, never zero or fabricated.",
-			"API-equivalent cost, real spend and quotas remain visibly separate.",
-			"Observing consumes no inference, alters no agent context and interrupts no session.",
-			"Empty files, missing exports, incomplete surfaces and hardcoded/fictitious output are rejected by El Pellizco.",
+			"The protected randomized acceptance test passes content and behavior checks for top bar, collapsible side cards, conversation, per-agent public responses/streams, tools/events, sessions, backpacks, changes, evidence, Engram, quotas/tokens/cache/economy/memory, Cerebelo and El Pellizco surfaces.",
+			"Backpacks expose tools/skills/MCP and exposed/omitted/unknown capabilities with evidence; changes show paths, status and authorized diff state; evidence references journal/ledger/verifications/artifacts; sessions show identifiers, executors, continuity and reuse.",
+			"Engram renders available/unavailable/not_mounted/unknown plus effective read/write permissions without fabricating data.",
+			"Tokens/cache separate gross/new/input/output/cacheRead/cacheWrite/conservative reservations; economy separates additional spend, API-equivalent cost, included credits and quotas.",
+			"Missing data renders as unknown or explicit state, legitimate zeroes render as 0, incremental updates are idempotent under duplicate events, and public responses per agent are preserved.",
+			"Observing consumes no inference, alters no agent context/cache/sessions/controller state, writes no files and interrupts no session.",
+			"Empty files, missing exports, incomplete surfaces, forged output and hardcoded/fictitious output are rejected by El Pellizco.",
 		],
 		authorizedPaths: ["src/poda/observer/**", "test/poda-observer.test.ts"],
 		requiredFiles: PODA_OBSERVER_REQUIRED_FILES,
@@ -323,7 +334,7 @@ function prepareFirstMission(args: string[]): number {
 		verificationCommands: [
 			"node node_modules/typescript/bin/tsc -p tsconfig.json",
 			"node --test dist/test/poda-observer.test.js",
-			"node /verifier/observer-acceptance.cjs",
+			"node /verifier/observer-acceptance.cjs --tag {{RANDOM_TAG}}",
 		],
 		uiDecisions: PODA_V01_UI_DECISIONS,
 		sanitizedWorkspace: {
@@ -356,7 +367,7 @@ function prepareFirstMission(args: string[]): number {
 			candidateExecutorArtifactPath: "src/poda/verifier/p07-5-candidate-executor.cjs",
 			evaluatorArtifactPath: "src/poda/verifier/p07-5-protected-evaluator.cjs",
 			observerAcceptanceArtifactPath: "src/poda/verifier/p07-5-observer-acceptance.cjs",
-			observerHarnessArtifactPath: "src/poda/verifier/p07-5-observer-candidate-harness.cjs",
+			observerWorkerArtifactPath: "src/poda/verifier/p07-5-observer-candidate-worker.cjs",
 			observerObservationArtifactPath: "src/poda/verifier/p07-5-observer-observation.cjs",
 			piPackageDir,
 			dependencySourceDir,

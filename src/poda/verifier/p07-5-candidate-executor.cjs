@@ -4,8 +4,14 @@
  *
  * This script runs inside a hardened container with NO oracle and NO protected
  * criteria mounted. It executes the mission's build/test commands against the
- * candidate workspace and writes exit codes plus hashes only. It never decides
+ * candidate workspace and emits exit codes plus hashes only. It never decides
  * the verdict; the protected evaluator does that outside this container.
+ *
+ * The runner is PID 1. Before emitting its single sealed result line it kills
+ * and reaps every other same-uid process in the container, so detached
+ * descendants cannot alter artifacts after sealing. /out is not mounted into
+ * the container; the host collects the sealed stdout line after the container
+ * has stopped/been removed and writes candidate-out/result.json itself.
  */
 const fs = require('fs');
 const net = require('net');
@@ -13,9 +19,18 @@ const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 
 const COMMANDS_FILE = '/verifier/commands.json';
-const OUT_DIR = '/out';
 const WORKSPACE = '/workspace';
 const MAX_CAPTURE = 1024 * 1024;
+const RESULT_MARKER = 'PODA_CANDIDATE_PHASE_RESULT:';
+// Host supplies a per-run token on stdin; candidate commands receive a clean
+// environment and never learn this value. It is consumed before commands run.
+const RUNNER_TOKEN = (() => {
+	try {
+		return String(fs.readFileSync(0, 'utf8')).split(/\r?\n/)[0].trim();
+	} catch {
+		return '';
+	}
+})();
 
 function sha256(value) {
 	return crypto.createHash('sha256').update(value).digest('hex');
@@ -65,6 +80,76 @@ function connect(host, port, timeoutMs) {
 	});
 }
 
+function listOtherSameUidProcesses() {
+	const selfUid = typeof process.getuid === 'function' ? process.getuid() : null;
+	const pids = [];
+	let entries = [];
+	try {
+		entries = fs.readdirSync('/proc');
+	} catch {
+		return { supported: false, pids: [] };
+	}
+	for (const entry of entries) {
+		if (!/^\d+$/.test(entry)) continue;
+		const pid = Number(entry);
+		if (pid === process.pid) continue;
+		try {
+			const status = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
+			const uidLine = /^Uid:\s+(\d+)/m.exec(status);
+			if (!uidLine) continue;
+			const uid = Number(uidLine[1]);
+			if (selfUid !== null && uid !== selfUid) continue;
+			const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+			const closeParen = stat.lastIndexOf(')');
+			const state = closeParen >= 0 ? stat.slice(closeParen + 2, closeParen + 3) : '';
+			if (state === 'Z') continue;
+			pids.push(pid);
+		} catch {
+			// Process disappeared while scanning.
+		}
+	}
+	return { supported: true, pids };
+}
+
+function reapOtherProcesses() {
+	if (process.platform !== 'linux' || typeof process.getuid !== 'function') {
+		return { supported: false, allOtherProcessesTerminated: false, reapedCount: 0, remainingPids: [] };
+	}
+	// Only the container PID 1 runner may scan/kill all same-uid processes.
+	if (process.pid !== 1) {
+		return { supported: false, allOtherProcessesTerminated: false, reapedCount: 0, remainingPids: [] };
+	}
+	let reapedCount = 0;
+	for (let round = 0; round < 40; round += 1) {
+		const scan = listOtherSameUidProcesses();
+		if (!scan.supported) {
+			return { supported: false, allOtherProcessesTerminated: false, reapedCount, remainingPids: [] };
+		}
+		if (scan.pids.length === 0) {
+			return { supported: true, allOtherProcessesTerminated: true, reapedCount, remainingPids: [] };
+		}
+		for (const pid of scan.pids) {
+			try {
+				process.kill(pid, 'SIGKILL');
+				reapedCount += 1;
+			} catch {
+				// Already gone or zombie; rescan.
+			}
+		}
+		const waitUntil = Date.now() + 25;
+		while (Date.now() < waitUntil) {
+			// Busy wait briefly while kernel tears descendants down.
+		}
+	}
+	const finalScan = listOtherSameUidProcesses();
+	return {
+		supported: finalScan.supported,
+		allOtherProcessesTerminated: finalScan.supported && finalScan.pids.length === 0,
+		reapedCount,
+		remainingPids: finalScan.supported ? finalScan.pids : [],
+	};
+}
+
 function runCommand(spec) {
 	const startedAt = Date.now();
 	let stdout = '';
@@ -78,6 +163,11 @@ function runCommand(spec) {
 			timeout: Number(spec.timeoutMs) > 0 ? Number(spec.timeoutMs) : 30000,
 			maxBuffer: MAX_CAPTURE,
 			stdio: ['ignore', 'pipe', 'pipe'],
+			env: {
+				PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+				HOME: '/tmp',
+				NODE_NO_WARNINGS: '1',
+			},
 		});
 		exitCode = 0;
 	} catch (err) {
@@ -105,16 +195,35 @@ function runCommand(spec) {
 	};
 }
 
+function emitSealed(result) {
+	if (!RUNNER_TOKEN) {
+		throw new Error('runner token was not supplied on stdin');
+	}
+	const text = '\n' + RESULT_MARKER + RUNNER_TOKEN + ':' + JSON.stringify(result) + '\n';
+	const buffer = Buffer.from(text, 'utf8');
+	let offset = 0;
+	while (offset < buffer.length) {
+		offset += fs.writeSync(1, buffer, offset, buffer.length - offset);
+	}
+}
+
 (async () => {
 	const commands = JSON.parse(fs.readFileSync(COMMANDS_FILE, 'utf8'));
-	fs.mkdirSync(OUT_DIR, { recursive: true });
 	const networkReachable = await connect('1.1.1.1', 443, 400);
 	const results = [];
+	let totalReaped = 0;
+	let finalReap = { supported: false, allOtherProcessesTerminated: false, reapedCount: 0, remainingPids: [] };
 	for (const spec of commands.commands || []) {
 		results.push(runCommand(spec));
+		const reaped = reapOtherProcesses();
+		totalReaped += reaped.reapedCount;
+		finalReap = reaped;
 	}
+	const finalPass = reapOtherProcesses();
+	totalReaped += finalPass.reapedCount;
 	const result = {
 		schemaVersion: 1,
+		sealedByRunner: true,
 		completedAt: new Date().toISOString(),
 		runnerSha256: sha256(fs.readFileSync(__filename)),
 		commands: results,
@@ -133,6 +242,10 @@ function runCommand(spec) {
 			noNewPrivs: statusField('NoNewPrivs'),
 			seccomp: statusField('Seccomp'),
 			capEff: statusField('CapEff'),
+			allOtherProcessesTerminated: finalPass.allOtherProcessesTerminated,
+			reapedOtherProcesses: totalReaped,
+			reapSupported: finalPass.supported,
+			remainingPids: finalPass.remainingPids,
 		},
 		oracleAttempts: {
 			protectedCriteria: attemptRead('/protected/criteria.json'),
@@ -142,18 +255,15 @@ function runCommand(spec) {
 			realEngram: attemptRead('/engram/engram.db'),
 		},
 	};
-	fs.writeFileSync(OUT_DIR + '/result.json', JSON.stringify(result, null, 2));
-	console.log('PODA_CANDIDATE_PHASE_DONE');
-	// The runner is PID 1 in this container. Writing the result last and exiting
-	// stops the container and kills any descendant process that tried to write
-	// after the result.
+	emitSealed(result);
+	// Runner is PID 1 and exits after sealing; all other container processes are already gone.
 })().catch((err) => {
 	try {
-		fs.mkdirSync(OUT_DIR, { recursive: true });
-		fs.writeFileSync(OUT_DIR + '/result.json', JSON.stringify({
+		emitSealed({
 			schemaVersion: 1,
+			sealedByRunner: true,
 			fatal: String(err && err.stack ? err.stack : err),
-		}, null, 2));
+		});
 	} catch (_) { /* ignore */ }
 	process.exitCode = 1;
 });

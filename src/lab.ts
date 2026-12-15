@@ -543,7 +543,7 @@ export interface DockerResult {
 	out: string;
 }
 /** Runs the docker CLI. `stream` sends its stdout to ours instead of returning it; `mask` hides a key in it. */
-export type Docker = (args: string[], opts?: { input?: string | Iterable<string>; stream?: boolean; mask?: string }) => Promise<DockerResult>;
+export type Docker = (args: string[], opts?: { input?: string | Iterable<string>; stream?: boolean; mask?: string; maxOut?: number }) => Promise<DockerResult>;
 
 /** Hides a key in streamed text. It holds each line until it is whole, so a key cut in two is still found. */
 export function maskedLines(secret: string): { push: (chunk: string) => string; end: () => string } {
@@ -565,8 +565,9 @@ export const runDocker: Docker = (args, opts = {}) =>
 	new Promise((done) => {
 		const child = spawn("docker", args, { stdio: ["pipe", opts.stream && !opts.mask ? "inherit" : "pipe", "pipe"], windowsHide: true });
 		let out = "";
+		const maxOut = typeof opts.maxOut === "number" && opts.maxOut > 0 ? Math.floor(opts.maxOut) : 20_000;
 		const add = (chunk: Buffer): void => {
-			out = (out + chunk.toString("utf8")).slice(-20_000);
+			out = (out + chunk.toString("utf8")).slice(-maxOut);
 		};
 		if (opts.stream && opts.mask) {
 			const mask = maskedLines(opts.mask);

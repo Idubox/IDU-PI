@@ -109,6 +109,16 @@ test("P07.5 integral mission: two real Pi turns in Docker, broker limits, sessio
 	}
 	assert.ok(result.ledger.usage.grossTokens > 0);
 	assert.equal(result.ledger.capViolations.length, 0);
+	const completedGross = result.broker.requests
+		.filter((record) => record.status === "completed")
+		.reduce((sum, record) => sum + Number((record.usage as { gross?: number } | undefined)?.gross ?? 0), 0);
+	const completedNew = result.broker.requests
+		.filter((record) => record.status === "completed")
+		.reduce((sum, record) => sum + Number((record.usage as { newTokens?: number } | undefined)?.newTokens ?? 0), 0);
+	assert.equal(result.ledger.usage.grossTokens, completedGross);
+	assert.equal(result.ledger.usage.newTokens, completedNew);
+	assert.equal(result.ledger.usage.turnsStarted, 2);
+	assert.equal(result.ledger.usage.generativeProcesses, 2);
 	const journal = readFileSync(result.journalPath!, "utf8");
 	assert.match(journal, /mission_started/);
 	assert.match(journal, /tool_event/);
@@ -180,6 +190,79 @@ test("P07.5 mission cancellation interrupts the broker stream, revokes the token
 	assert.equal(result.containers[0]?.containerRemoved, true);
 	assert.equal(result.containers[0]?.dockerTopAfterStopFailed, true);
 	assert.equal(result.isolation.leftoversFound, false);
+});
+
+test("P07.5 multi-turn mission applies cumulative budget guards between turns and never launches an over-limit process", async (t) => {
+	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
+	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const root = mkdtempSync(join(tmpdir(), "poda-mission-multiturn-guard-"));
+	const options = commonOptions(root);
+	const result = asResult(await runPodaV01Mission({
+		spec: buildPodaV01DemoMission({
+			...options,
+			missionId: "poda-p07-5-multiturn-guard",
+			budgetOverride: { maxTurns: 1, maxGenerativeProcesses: 1 },
+		}),
+		operatorId: options.operatorId,
+		authorizationReference: options.authorizationReference,
+		missionRootDir: join(root, "missions"),
+	}));
+	assert.equal(result.status, "failed");
+	assert.ok(result.reasons.some((reason) => /block\.maxTurns reached \(1\/1\)/.test(reason)));
+	assert.equal(result.turns.length, 1);
+	assert.equal(result.containers.length, 1);
+	assert.equal(result.ledger.usage.turnsStarted, 1);
+	assert.equal(result.ledger.usage.generativeProcesses, 1);
+	assert.equal(result.isolation.leftoversFound, false);
+	assert.equal(result.cleanup?.effective, true);
+	const brokerStatus = JSON.parse(readFileSync(join(result.missionDir!, "broker-state", "status.json"), "utf8")) as {
+		budget: { settledGross: number; settledNewTokens: number; reservedGross: number; reservedNewTokens: number };
+	};
+	assert.equal(brokerStatus.budget.reservedGross, 0);
+	assert.equal(brokerStatus.budget.reservedNewTokens, 0);
+	assert.equal(brokerStatus.budget.settledGross, result.ledger.usage.grossTokens);
+	assert.equal(brokerStatus.budget.settledNewTokens, result.ledger.usage.newTokens);
+	const journal = readFileSync(result.journalPath!, "utf8").trim().split(/\r?\n/).map((line) => JSON.parse(line) as { type: string; data: Record<string, unknown> });
+	const blocked = journal.find((event) => event.type === "budget_guard" && event.data.allowed === false);
+	assert.ok(blocked);
+	assert.equal(blocked?.data.turn, 2);
+});
+
+test("P07.5 cancellation between turns stops before the next process, revokes the token and preserves cumulative accounting", async (t) => {
+	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
+	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const root = mkdtempSync(join(tmpdir(), "poda-mission-cancel-between-"));
+	const options = commonOptions(root);
+	const abortController = new AbortController();
+	const result = asResult(await runPodaV01Mission({
+		spec: buildPodaV01DemoMission({ ...options, missionId: "poda-p07-5-cancel-between" }),
+		operatorId: options.operatorId,
+		authorizationReference: options.authorizationReference,
+		missionRootDir: join(root, "missions"),
+		abortSignal: abortController.signal,
+		onJournal: (event) => {
+			if (event.type === "executor_response" && event.data.turn === 1 && !abortController.signal.aborted) {
+				abortController.abort();
+			}
+		},
+	}));
+	assert.equal(result.status, "cancelled");
+	assert.ok(result.reasons.some((reason) => /mission cancelled: operator_cancel/.test(reason)));
+	assert.equal(result.turns.length, 1);
+	assert.equal(result.containers.length, 1);
+	assert.equal(result.ledger.usage.turnsStarted, 1);
+	assert.ok(result.ledger.usage.grossTokens > 0);
+	assert.equal(result.ledger.capViolations.length, 0);
+	assert.equal((result.broker.tokenRevocationEvidence as { status?: number } | null)?.status, 401);
+	assert.equal(result.isolation.leftoversFound, false);
+	assert.equal(result.cleanup?.effective, true);
+	const brokerStatus = JSON.parse(readFileSync(join(result.missionDir!, "broker-state", "status.json"), "utf8")) as {
+		budget: { settledGross: number; settledNewTokens: number; reservedGross: number; reservedNewTokens: number };
+	};
+	assert.equal(brokerStatus.budget.reservedGross, 0);
+	assert.equal(brokerStatus.budget.reservedNewTokens, 0);
+	assert.equal(brokerStatus.budget.settledGross, result.ledger.usage.grossTokens);
+	assert.equal(brokerStatus.budget.settledNewTokens, result.ledger.usage.newTokens);
 });
 
 test("P07.5 mission deadline aborts an in-flight mission and records the deadline reason", async (t) => {

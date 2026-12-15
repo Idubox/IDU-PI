@@ -45,6 +45,8 @@ export interface PodaVerifierCriteria {
 	}[];
 	readonly commands: readonly PodaVerifierCommandSpec[];
 	readonly observerAcceptance?: { readonly requiredSections: readonly string[] };
+	/** Bound by the verifier from the loaded runner artifact; never supplied by the candidate. */
+	readonly candidateExecutorSha256?: string;
 }
 
 export interface PodaVerifierProtectedArtifact {
@@ -329,27 +331,30 @@ export async function runPodaTwoPhaseVerification(options: {
 	mkdirSync(verifierMountDir, { recursive: true });
 	mkdirSync(outDir, { recursive: true });
 	copyWorkspace(options.workspacePath, candidateWorkspace);
+	const candidateExecutor = loadArtifact(options.candidateExecutorSource, protectedDir, "candidate-executor");
+	const evaluator = loadArtifact(options.evaluatorSource, protectedDir, "protected-evaluator");
 	const observerTag = options.criteria.observerAcceptance ? randomBytes(6).toString("hex") : null;
-	const effectiveCriteria: PodaVerifierCriteria = observerTag
-		? {
-				...options.criteria,
-				commands: options.criteria.commands.map((command) => ({
-					...command,
-					args: command.args.map((arg) => arg.replaceAll("{{RANDOM_TAG}}", observerTag)),
-				})),
-				observerAcceptance: {
-					requiredSections: options.criteria.observerAcceptance?.requiredSections ?? [],
-					tag: observerTag,
-				} as PodaVerifierCriteria["observerAcceptance"],
-			}
-		: options.criteria;
+	const effectiveCriteria: PodaVerifierCriteria = {
+		...(observerTag
+			? {
+					...options.criteria,
+					commands: options.criteria.commands.map((command) => ({
+						...command,
+						args: command.args.map((arg) => arg.replaceAll("{{RANDOM_TAG}}", observerTag)),
+					})),
+					observerAcceptance: {
+						requiredSections: options.criteria.observerAcceptance?.requiredSections ?? [],
+						tag: observerTag,
+					} as PodaVerifierCriteria["observerAcceptance"],
+				}
+			: options.criteria),
+		candidateExecutorSha256: candidateExecutor.artifactSha256,
+	};
 	writeFileSync(
 		join(verifierMountDir, "commands.json"),
 		JSON.stringify({ schemaVersion: 1, missionId: options.missionId, commands: effectiveCriteria.commands }, null, 2),
 		"utf8",
 	);
-	const candidateExecutor = loadArtifact(options.candidateExecutorSource, protectedDir, "candidate-executor");
-	const evaluator = loadArtifact(options.evaluatorSource, protectedDir, "protected-evaluator");
 	writeFileSync(join(verifierMountDir, "runner.cjs"), readFileSync(candidateExecutor.localPath));
 	const protectedEvidence: Array<{ targetName: string; artifactPath: string; artifactSha256: string }> = [];
 	for (const protectedArtifact of options.protectedArtifacts ?? []) {
@@ -370,6 +375,8 @@ export async function runPodaTwoPhaseVerification(options: {
 	let leftovers: string[] = [];
 	let result: Record<string, unknown> | null = null;
 	let resultJsonSha256: string | null = null;
+	let startedOutput: string | null = null;
+	let runnerTokenForResult: string | null = null;
 	try {
 		const created = await docker(
 			buildP07HardenedDockerCreateArgs({
@@ -379,7 +386,6 @@ export async function runPodaTwoPhaseVerification(options: {
 				mounts: [
 					{ source: candidateWorkspace, target: "/workspace", readOnly: false },
 					{ source: verifierMountDir, target: "/verifier", readOnly: true },
-					{ source: outDir, target: "/out", readOnly: false },
 					...(options.dependencySourceDir
 						? [{ source: options.dependencySourceDir, target: "/workspace/node_modules", readOnly: true }]
 						: []),
@@ -389,22 +395,19 @@ export async function runPodaTwoPhaseVerification(options: {
 				pidsLimit: 64,
 				memoryMb: 384,
 				cpus: 1,
+				openStdin: true,
 			}),
 		);
 		if (created.code !== 0) throw new Error(`candidate phase container create failed: ${created.out.slice(-500)}`);
 		inspectSummary = summarizeInspect(await inspectJson(docker, containerName));
-		const started = await docker(["start", "-a", containerName]);
+		const runnerToken = randomBytes(16).toString("hex");
+		const started = await docker(["start", "-a", "-i", containerName], {
+			input: `${runnerToken}\n`,
+			maxOut: 2_000_000,
+		});
 		exitCode = started.code;
-		const resultPath = join(outDir, "result.json");
-		if (existsSync(resultPath)) {
-			const bytes = readFileSync(resultPath);
-			resultJsonSha256 = sha256Bytes(bytes);
-			try {
-				result = JSON.parse(bytes.toString("utf8")) as Record<string, unknown>;
-			} catch {
-				result = null;
-			}
-		}
+		startedOutput = started.out;
+		runnerTokenForResult = runnerToken;
 	} finally {
 		await docker(["rm", "-f", containerName]).catch(() => {});
 		const inspect = await docker(["inspect", containerName]);
@@ -413,6 +416,31 @@ export async function runPodaTwoPhaseVerification(options: {
 		const left = await docker(["ps", "-aq", "--filter", `label=${LAB_LABEL}=${runId}`]);
 		const ids = left.code === 0 ? left.out.split(/\r?\n/).map((line) => line.trim()).filter(Boolean) : [];
 		leftovers = ids;
+	}
+	// The runner seals its result only after reaping every other container process
+	// and prints it on stdout; /out is never mounted. Collect host-side only after
+	// the container has been forcefully removed.
+	const candidateMarker = runnerTokenForResult
+		? `PODA_CANDIDATE_PHASE_RESULT:${runnerTokenForResult}:`
+		: "PODA_CANDIDATE_PHASE_RESULT:";
+	const sealedLines = String(startedOutput ?? "")
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.filter((line) => line.startsWith(candidateMarker));
+	if (sealedLines.length === 1) {
+		try {
+			result = JSON.parse(sealedLines[0].slice(candidateMarker.length)) as Record<string, unknown>;
+		} catch {
+			result = null;
+		}
+	}
+	const resultPath = join(outDir, "result.json");
+	if (result !== null) {
+		const bytes = Buffer.from(`${JSON.stringify(result, null, 2)}\n`, "utf8");
+		writeFileSync(resultPath, bytes);
+		resultJsonSha256 = sha256Bytes(bytes);
+	} else {
+		rmSync(resultPath, { force: true });
 	}
 
 	const workspaceManifest = buildManifest(candidateWorkspace);
@@ -530,7 +558,8 @@ export async function runPodaTwoPhaseVerification(options: {
 		limitations: [
 			"Candidate code executes only in Phase A; the oracle and protected criteria are not mounted there.",
 			"Phase B is a deterministic protected evaluator loaded from an approved revision; it executes no candidate code and ignores candidate stdout.",
-			"Docker Desktop shares the host kernel; this is an effective container boundary with residual kernel risk, not an absolute security proof.",
+			"Docker Desktop shares the host kernel; container isolation plus the observer worker's Node permission model is an effective boundary with residual kernel/runtime risk, not an absolute security proof.",
+			"Observer observation hooks are supplementary in-process telemetry; external container controls, process separation and protected host evaluation are the effective security boundary.",
 			"Verification is real and deterministic regardless of whether model responses come from the real provider or a scripted rehearsal upstream.",
 		],
 	};

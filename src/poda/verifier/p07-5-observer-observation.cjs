@@ -1,10 +1,13 @@
 'use strict';
 /**
- * PODA — preload observation hooks for the candidate observer child process.
+ * PODA — preload observation hooks for the candidate observer worker process.
  *
  * These hooks are OBSERVATIONAL, not an OS isolation boundary. Effective
  * external controls are the verifier container (`--network none`, read-only
- * rootfs, no credentials) plus the separate protected evaluator process.
+ * rootfs, no credentials), Node's permission model in the worker process, and
+ * the separate protected evaluator process on the host. The worker captures
+ * this hook before loading candidate code and reports its counters as
+ * supplementary evidence only.
  */
 const observation = {
 	networkCalls: 0,
@@ -29,6 +32,13 @@ try {
 			mark('network', 'request');
 			return original.apply(this, arguments);
 		};
+		const originalGet = mod.get;
+		if (typeof originalGet === 'function') {
+			mod.get = function () {
+				mark('network', 'get');
+				return originalGet.apply(this, arguments);
+			};
+		}
 	}
 	const net = require('net');
 	const tls = require('tls');
@@ -38,6 +48,23 @@ try {
 			mark('network', 'connect');
 			return original.apply(this, arguments);
 		};
+		const originalCreateConnection = mod.createConnection;
+		if (typeof originalCreateConnection === 'function') {
+			mod.createConnection = function () {
+				mark('network', 'createConnection');
+				return originalCreateConnection.apply(this, arguments);
+			};
+		}
+	}
+	const dns = require('dns');
+	for (const name of ['lookup', 'resolve', 'resolve4', 'resolve6']) {
+		const original = dns[name];
+		if (typeof original === 'function') {
+			dns[name] = function () {
+				mark('network', 'dns.' + name);
+				return original.apply(this, arguments);
+			};
+		}
 	}
 } catch (_) { /* ignore */ }
 try {
@@ -63,13 +90,25 @@ try {
 } catch (_) { /* ignore */ }
 try {
 	const fs = require('fs');
-	for (const name of ['writeFileSync', 'appendFileSync', 'writeFile', 'appendFile', 'createWriteStream']) {
+	for (const name of ['writeFileSync', 'appendFileSync', 'writeFile', 'appendFile', 'createWriteStream', 'renameSync', 'rename', 'unlinkSync', 'unlink', 'mkdirSync', 'mkdir', 'rmSync', 'rm']) {
 		const original = fs[name];
 		if (typeof original === 'function') {
 			fs[name] = function () {
 				mark('fs_write', name);
 				return original.apply(this, arguments);
 			};
+		}
+	}
+	const promises = fs.promises;
+	if (promises) {
+		for (const name of ['writeFile', 'appendFile', 'rename', 'unlink', 'mkdir', 'rm']) {
+			const original = promises[name];
+			if (typeof original === 'function') {
+				promises[name] = function () {
+					mark('fs_write', 'promises.' + name);
+					return original.apply(this, arguments);
+				};
+			}
 		}
 	}
 } catch (_) { /* ignore */ }

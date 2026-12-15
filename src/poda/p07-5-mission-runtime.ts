@@ -395,6 +395,44 @@ function validateAuthorization(
 	return [...new Set(reasons)];
 }
 
+/**
+ * Cumulative pre-turn guard. The broker enforces token reservation ceilings,
+ * but turns/processes/native events and already-settled token totals must also
+ * stop the next turn BEFORE a new Pi process is launched.
+ */
+export function evaluatePodaPreTurnBudgetGuard(
+	usage: {
+		readonly turnsStarted: number;
+		readonly generativeProcesses: number;
+		readonly grossTokens: number;
+		readonly newTokens: number;
+		readonly wallClockMs: number;
+		readonly nativeActivityEvents: number;
+	},
+	budget: PodaMissionBudget,
+): string[] {
+	const reasons: string[] = [];
+	if (usage.turnsStarted >= budget.maxTurns) {
+		reasons.push(`block.maxTurns reached (${usage.turnsStarted}/${budget.maxTurns})`);
+	}
+	if (usage.generativeProcesses >= budget.maxGenerativeProcesses) {
+		reasons.push(`block.maxGenerativeProcesses reached (${usage.generativeProcesses}/${budget.maxGenerativeProcesses})`);
+	}
+	if (usage.grossTokens >= budget.maxGrossTokens) {
+		reasons.push(`block.maxGrossTokens reached (${usage.grossTokens}/${budget.maxGrossTokens})`);
+	}
+	if (usage.newTokens >= budget.maxNewTokens) {
+		reasons.push(`block.maxNewTokens reached (${usage.newTokens}/${budget.maxNewTokens})`);
+	}
+	if (usage.wallClockMs >= budget.maxWallClockMs) {
+		reasons.push(`block.maxWallClockMs reached (${usage.wallClockMs}/${budget.maxWallClockMs})`);
+	}
+	if (usage.nativeActivityEvents >= budget.maxNativeActivityEvents) {
+		reasons.push(`block.maxNativeActivityEvents reached (${usage.nativeActivityEvents}/${budget.maxNativeActivityEvents})`);
+	}
+	return reasons;
+}
+
 function buildMissionBudgetShape(budget: PodaMissionBudget): PodaBudgetShape {
 	return {
 		additionalUsd: 0,
@@ -668,6 +706,13 @@ export async function runPodaV01Mission(options: {
 			),
 		);
 	} else {
+		if (options.authorizationRegistryPath && options.offlineRehearsal !== true) {
+			authorizationReasons.push(
+				spec.upstream.mode === "real_provider"
+					? "authorizationRegistryPath override is not permitted in real_provider mode; use the canonical host registry"
+					: "authorizationRegistryPath override is only permitted with explicit offline rehearsal",
+			);
+		}
 		const credential = options.brokerProviderCredential?.trim() ?? "";
 		if (!credential) authorizationReasons.push("live path requires the broker-only credential from protected stdin");
 		if (!options.quotaReader) authorizationReasons.push("live path requires a fresh quota reader before every turn");
@@ -725,8 +770,9 @@ export async function runPodaV01Mission(options: {
 						const consumed = await consumePodaLiveAuthorization({
 							authorization: options.liveAuthorization,
 							registryPath:
-								options.authorizationRegistryPath ??
-								join(getIduHome(), "poda", "live-authorization-registry.json"),
+								options.offlineRehearsal === true && options.authorizationRegistryPath
+									? options.authorizationRegistryPath
+									: join(getIduHome(), "poda", "live-authorization-registry.json"),
 						});
 						authorizationReasons.push(...consumed.reasons);
 						if (consumed.consumed) {
@@ -1059,6 +1105,20 @@ export async function runPodaV01Mission(options: {
 
 		for (let index = 0; index < spec.turns.length; index += 1) {
 			if (abortController.signal.aborted) break;
+			const preTurnBudgetReasons = evaluatePodaPreTurnBudgetGuard(
+				ledger.usage,
+				spec.missionContract.budget,
+			);
+			emit("budget_guard", {
+				turn: index + 1,
+				allowed: preTurnBudgetReasons.length === 0,
+				reasons: preTurnBudgetReasons,
+				usage: ledger.usage,
+			});
+			if (preTurnBudgetReasons.length > 0) {
+				reasons.push(...preTurnBudgetReasons);
+				break;
+			}
 			if (liveContext) {
 				const probe = async () => ({
 					quota: await options.quotaReader!(),
