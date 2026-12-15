@@ -107,6 +107,8 @@ The script invokes `dist/src/cli.js poda mission run` (the real cockpit entry) f
 
 Observed (fictitious upstream only):
 
+Acceptance run against code revision `b4611fa4e7c39d65f1ebaf4e773572e166307618` (the P07.5 commit) produced `C:\Users\elmas\poda-runs\p07-5\acceptance-report.json`: 28/28 checks PASS. Representative evidence:
+
 | Scenario | Result |
 |---|---|
 | Two-turn mission | `completed`; 2 turns; same native session id; verification PASS; Pellizco `independent_verdict_pass`; 3 broker requests; 4153 gross / 4033 new tokens; ledger caps clean |
