@@ -39,6 +39,20 @@ export interface PodaLiveBillingSnapshot {
 	readonly ok: boolean;
 }
 
+export interface PodaLiveBillingAttribution {
+	/** Account-wide observed consumption from baseline to the latest snapshot (all intervals). */
+	readonly observedAccount5hPp: number | null;
+	readonly observedAccountWeeklyPp: number | null;
+	/** Consumption measured only across before-turn -> after-turn mission intervals. */
+	readonly missionAttributable5hPp: number | null;
+	readonly missionAttributableWeeklyPp: number | null;
+	/** Observed account consumption that cannot be attributed to mission turn intervals. */
+	readonly unattributedOrAmbiguous5hPp: number | null;
+	readonly unattributedOrAmbiguousWeeklyPp: number | null;
+	readonly attributionStatus: "attributable" | "unattributed_or_ambiguous" | "unknown";
+	readonly precautionaryPolicy: string;
+}
+
 export interface PodaLiveBillingTurnEvidence {
 	readonly turn: number;
 	readonly before: PodaLiveBillingSnapshot;
@@ -47,6 +61,12 @@ export interface PodaLiveBillingTurnEvidence {
 	readonly deltaWeeklyPp: number | null;
 	readonly cumulative5hPp: number | null;
 	readonly cumulativeWeeklyPp: number | null;
+	readonly observedAccount5hPp: number | null;
+	readonly observedAccountWeeklyPp: number | null;
+	readonly missionAttributable5hPp: number | null;
+	readonly missionAttributableWeeklyPp: number | null;
+	readonly unattributedOrAmbiguous5hPp: number | null;
+	readonly unattributedOrAmbiguousWeeklyPp: number | null;
 	readonly reasons: readonly string[];
 	readonly ok: boolean;
 }
@@ -56,8 +76,10 @@ export interface PodaLiveBillingCycleEvidence {
 	readonly baseline: PodaLiveBillingSnapshot;
 	readonly turns: readonly PodaLiveBillingTurnEvidence[];
 	readonly final: PodaLiveBillingSnapshot | null;
+	/** Conservative account-wide observed consumption (all intervals); not only turn deltas. */
 	readonly cumulative5hPp: number | null;
 	readonly cumulativeWeeklyPp: number | null;
+	readonly attribution: PodaLiveBillingAttribution;
 	readonly limits: PodaLiveBillingLimits;
 	readonly accountCredentialFingerprintSha256: string;
 	readonly accountLabel: string;
@@ -152,8 +174,12 @@ export class PodaLiveBillingCycle {
 	private baseline: PodaLiveBillingSnapshot | null = null;
 	private previous: PodaLiveBillingSnapshot | null = null;
 	private turns: PodaLiveBillingTurnEvidence[] = [];
-	private cumulative5h: number | null = 0;
-	private cumulativeWeekly: number | null = 0;
+	/** Conservative account-wide observed consumption from baseline. */
+	private observed5h: number | null = 0;
+	private observedWeekly: number | null = 0;
+	/** Subset measured across before-turn -> after-turn intervals only. */
+	private mission5h: number | null = 0;
+	private missionWeekly: number | null = 0;
 	private failedReasons: string[] = [];
 	private finalSnapshot: PodaLiveBillingSnapshot | null = null;
 
@@ -238,27 +264,98 @@ export class PodaLiveBillingCycle {
 		return { delta5h, deltaWeekly, reasons };
 	}
 
+	private roundPp(value: number): number {
+		return Math.round(value * 100) / 100;
+	}
+
+	private applyObservedDelta(
+		delta5h: number | null,
+		deltaWeekly: number | null,
+		kind: "between_turn" | "turn" | "post_last_turn",
+	): void {
+		if (this.observed5h === null || delta5h === null) this.observed5h = null;
+		else this.observed5h = this.roundPp(this.observed5h + delta5h);
+		if (this.observedWeekly === null || deltaWeekly === null) this.observedWeekly = null;
+		else this.observedWeekly = this.roundPp(this.observedWeekly + deltaWeekly);
+		if (kind === "turn") {
+			if (this.mission5h === null || delta5h === null) this.mission5h = null;
+			else this.mission5h = this.roundPp(this.mission5h + delta5h);
+			if (this.missionWeekly === null || deltaWeekly === null) this.missionWeekly = null;
+			else this.missionWeekly = this.roundPp(this.missionWeekly + deltaWeekly);
+		}
+	}
+
+	private attribution(): PodaLiveBillingAttribution {
+		const unattributed5h =
+			this.observed5h === null || this.mission5h === null
+				? null
+				: this.roundPp(Math.max(0, this.observed5h - this.mission5h));
+		const unattributedWeekly =
+			this.observedWeekly === null || this.missionWeekly === null
+				? null
+				: this.roundPp(Math.max(0, this.observedWeekly - this.missionWeekly));
+		const unknown = this.observed5h === null || this.observedWeekly === null || this.mission5h === null || this.missionWeekly === null;
+		const attributionStatus: PodaLiveBillingAttribution["attributionStatus"] = unknown
+			? "unknown"
+			: (unattributed5h ?? 0) > 0 || (unattributedWeekly ?? 0) > 0
+				? "unattributed_or_ambiguous"
+				: "attributable";
+		return {
+			observedAccount5hPp: this.observed5h,
+			observedAccountWeeklyPp: this.observedWeekly,
+			missionAttributable5hPp: this.mission5h,
+			missionAttributableWeeklyPp: this.missionWeekly,
+			unattributedOrAmbiguous5hPp: unattributed5h,
+			unattributedOrAmbiguousWeeklyPp: unattributedWeekly,
+			attributionStatus,
+			precautionaryPolicy: "All observed account intervals (baseline, before/after turns and post-turn final) count against caps; consumption outside mission turn intervals is reported separately as unattributed/ambiguous and fails closed at the cap.",
+		};
+	}
+
+	private appendObservedCapReasons(reasons: string[], mode: "pre_dispatch" | "post_turn" | "final"): void {
+		if (this.observed5h === null || this.observedWeekly === null) {
+			reasons.push(`cumulative observed account quota consumption unknown (${mode}; fail closed)`);
+			return;
+		}
+		if (mode === "pre_dispatch") {
+			if (this.observed5h >= this.limits.max5hPp) {
+				reasons.push(`cumulative observed 5h consumption ${this.observed5h}pp reached cap ${this.limits.max5hPp}pp (precautionary account-wide; next turn blocked)`);
+			}
+			if (this.observedWeekly >= this.limits.maxWeeklyPp) {
+				reasons.push(`cumulative observed weekly consumption ${this.observedWeekly}pp reached cap ${this.limits.maxWeeklyPp}pp (precautionary account-wide; next turn blocked)`);
+			}
+		} else {
+			if (this.observed5h > this.limits.max5hPp) {
+				reasons.push(`cumulative observed 5h consumption ${this.observed5h}pp exceeds ${this.limits.max5hPp}pp`);
+			}
+			if (this.observedWeekly > this.limits.maxWeeklyPp) {
+				reasons.push(`cumulative observed weekly consumption ${this.observedWeekly}pp exceeds ${this.limits.maxWeeklyPp}pp`);
+			}
+		}
+	}
+
 	private applyDelta(turn: number, next: PodaLiveBillingSnapshot): PodaLiveBillingTurnEvidence {
 		const previous = this.previous!;
 		const reasons = [...next.reasons];
 		const step = this.deltaStep("turn-delta", next, previous);
 		reasons.push(...step.reasons);
-		if (step.delta5h !== null) this.cumulative5h = Math.round(((this.cumulative5h ?? 0) + step.delta5h) * 100) / 100;
-		if (step.deltaWeekly !== null) this.cumulativeWeekly = Math.round(((this.cumulativeWeekly ?? 0) + step.deltaWeekly) * 100) / 100;
-		if (this.cumulative5h === null || this.cumulative5h > this.limits.max5hPp) {
-			reasons.push(`cumulative 5h consumption ${String(this.cumulative5h)}pp exceeds ${this.limits.max5hPp}pp`);
-		}
-		if (this.cumulativeWeekly === null || this.cumulativeWeekly > this.limits.maxWeeklyPp) {
-			reasons.push(`cumulative weekly consumption ${String(this.cumulativeWeekly)}pp exceeds ${this.limits.maxWeeklyPp}pp`);
-		}
+		this.applyObservedDelta(step.delta5h, step.deltaWeekly, "turn");
+		this.appendObservedCapReasons(reasons, "post_turn");
+		const attribution = this.attribution();
 		const evidence: PodaLiveBillingTurnEvidence = {
 			turn,
 			before: previous,
 			after: next,
 			delta5hPp: step.delta5h,
 			deltaWeeklyPp: step.deltaWeekly,
-			cumulative5hPp: this.cumulative5h,
-			cumulativeWeeklyPp: this.cumulativeWeekly,
+			cumulative5hPp: this.observed5h,
+			cumulativeWeeklyPp: this.observedWeekly,
+			observedAccount5hPp: attribution.observedAccount5hPp,
+			observedAccountWeeklyPp: attribution.observedAccountWeeklyPp,
+			missionAttributable5hPp: attribution.missionAttributable5hPp,
+			missionAttributableWeeklyPp: attribution.missionAttributableWeeklyPp,
+			unattributedOrAmbiguous5hPp: attribution.unattributedOrAmbiguous5hPp,
+			unattributedOrAmbiguousWeeklyPp: attribution.unattributedOrAmbiguousWeeklyPp,
 			reasons: [...new Set(reasons)],
 			ok: reasons.length === 0,
 		};
@@ -271,20 +368,34 @@ export class PodaLiveBillingCycle {
 	public async beforeTurn(
 		turn: number,
 		probe: () => Promise<{ quota: QuotaSnapshot; gate: P051CommandCodeBillingGateResult }>,
-	): Promise<{ ok: boolean; reasons: string[]; snapshot: PodaLiveBillingSnapshot }> {
+	): Promise<{
+		ok: boolean;
+		reasons: string[];
+		snapshot: PodaLiveBillingSnapshot;
+		attribution: PodaLiveBillingAttribution;
+	}> {
 		const { quota, gate } = await probe();
 		const snapshot = snapshotOk(quota, gate, this.limits, this.nowFn());
 		const reasons = [...snapshot.reasons];
 		const previous = this.previous;
-		if (!previous) reasons.push("billing baseline not established");
-		else {
+		if (!previous) {
+			reasons.push("billing baseline not established");
+		} else {
 			const step = this.deltaStep("pre-turn-delta", snapshot, previous);
 			reasons.push(...step.reasons);
+			this.applyObservedDelta(step.delta5h, step.deltaWeekly, "between_turn");
+		}
+		this.appendObservedCapReasons(reasons, "pre_dispatch");
+		const attribution = this.attribution();
+		if (attribution.attributionStatus === "unattributed_or_ambiguous") {
+			// Precautionary policy: observed account consumption outside turn
+			// intervals is still counted against the cap and surfaced explicitly.
+			reasons.push("observed account consumption includes unattributed/ambiguous intervals; precautionary account-wide cap applied");
 		}
 		const ok = reasons.length === 0;
 		this.previous = { ...snapshot, reasons: [...new Set(reasons)], ok };
 		if (!ok) this.failedReasons.push(...reasons);
-		return { ok, reasons: [...new Set(reasons)], snapshot: this.previous };
+		return { ok, reasons: [...new Set(reasons)], snapshot: this.previous, attribution };
 	}
 
 	public async afterTurn(
@@ -298,27 +409,31 @@ export class PodaLiveBillingCycle {
 
 	public async finalize(
 		probe: () => Promise<{ quota: QuotaSnapshot; gate: P051CommandCodeBillingGateResult }>,
-	): Promise<{ ok: boolean; reasons: string[]; snapshot: PodaLiveBillingSnapshot | null }> {
+	): Promise<{ ok: boolean; reasons: string[]; snapshot: PodaLiveBillingSnapshot | null; attribution: PodaLiveBillingAttribution }> {
 		const { quota, gate } = await probe();
 		const snapshot = snapshotOk(quota, gate, this.limits, this.nowFn());
 		const reasons = [...snapshot.reasons];
 		if (this.previous) {
 			const step = this.deltaStep("final-delta", snapshot, this.previous);
 			reasons.push(...step.reasons);
-			if (step.delta5h !== null) this.cumulative5h = Math.round(((this.cumulative5h ?? 0) + step.delta5h) * 100) / 100;
-			if (step.deltaWeekly !== null) this.cumulativeWeekly = Math.round(((this.cumulativeWeekly ?? 0) + step.deltaWeekly) * 100) / 100;
-			if (this.cumulative5h === null || this.cumulative5h > this.limits.max5hPp) reasons.push("final cumulative 5h cap exceeded");
-			if (this.cumulativeWeekly === null || this.cumulativeWeekly > this.limits.maxWeeklyPp) reasons.push("final cumulative weekly cap exceeded");
+			this.applyObservedDelta(step.delta5h, step.deltaWeekly, "post_last_turn");
+			this.appendObservedCapReasons(reasons, "final");
+			this.previous = snapshot;
+		}
+		const attribution = this.attribution();
+		if (attribution.attributionStatus === "unattributed_or_ambiguous") {
+			reasons.push("observed account consumption includes unattributed/ambiguous intervals; precautionary account-wide record");
 		}
 		const ok = reasons.length === 0;
 		this.finalSnapshot = { ...snapshot, reasons: [...new Set(reasons)], ok };
 		if (!ok) this.failedReasons.push(...reasons);
-		return { ok, reasons: [...new Set(reasons)], snapshot: this.finalSnapshot };
+		return { ok, reasons: [...new Set(reasons)], snapshot: this.finalSnapshot, attribution };
 	}
 
 	public evidence(): PodaLiveBillingCycleEvidence {
 		const baseline = this.baseline;
 		const reasons = [...new Set(this.failedReasons)];
+		const attribution = this.attribution();
 		return {
 			schemaVersion: 1,
 			baseline: baseline ?? snapshotOk(
@@ -329,8 +444,9 @@ export class PodaLiveBillingCycle {
 			),
 			turns: [...this.turns],
 			final: this.finalSnapshot,
-			cumulative5hPp: this.cumulative5h,
-			cumulativeWeeklyPp: this.cumulativeWeekly,
+			cumulative5hPp: this.observed5h,
+			cumulativeWeeklyPp: this.observedWeekly,
+			attribution,
 			limits: this.limits,
 			accountCredentialFingerprintSha256: this.credentialFingerprintSha256,
 			accountLabel: this.accountLabel,

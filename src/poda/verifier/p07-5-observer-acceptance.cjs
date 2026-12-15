@@ -43,14 +43,107 @@ function buildInputs(tag, name) {
 	const suffix = `${tag}-${name}`;
 	const at = '2026-06-01T00:00:00.000Z';
 	const laterAt = '2026-06-01T00:00:01.000Z';
+	const special = '<script>alert("xss")</script>&"\'><img src=x onerror=alert(1)>';
 	const executorA = `exec-${suffix}-alpha`;
 	const executorB = `exec-${suffix}-beta`;
 	const sessionOne = `session-${suffix}-one`;
 	const sessionTwo = `session-${suffix}-two`;
-	const responseA = `public response ${suffix} alpha`;
-	const responseB = `public response ${suffix} beta`;
+	const responseA = `public response ${suffix} alpha ${special}`;
+	const responseB = `public response ${suffix} beta ${special}`;
 	const toolA = `tool-${suffix}-read`;
 	const toolB = `tool-${suffix}-write`;
+	const randInt = (min, max) => crypto.randomInt(min, max + 1);
+	const randomMoney = () => Math.round((randInt(1, 999) / 100) * 100) / 100;
+	const randomInput = randInt(200, 900);
+	const randomCached = randInt(100, 500);
+	const randomOutput = randInt(20, 180);
+	const randomFullUsage = {
+		input: randomInput,
+		cached: randomCached,
+		output: randomOutput,
+		gross: randomInput + randomCached + randomOutput,
+		newTokens: randomInput + randomOutput,
+		reservations: randInt(10, 300),
+	};
+	const randomUnavailableInput = randInt(100, 500);
+	const randomUnavailableOutput = randInt(10, 80);
+	const randomUnavailableUsage = {
+		input: randomUnavailableInput,
+		output: randomUnavailableOutput,
+		gross: randomUnavailableInput + randomUnavailableOutput,
+		newTokens: randomUnavailableInput + randomUnavailableOutput,
+	};
+	const fullCosts = {
+		apiEquivalent: randomMoney(),
+		includedCredits: randomMoney(),
+		quotaRemaining: randInt(50, 99),
+	};
+	const fullCapabilityEvidence = `evidence-${suffix}-exposed ${special}`;
+	const fullEvidenceRef = `journal:${suffix}:1 ${special}`;
+	const fullReason = `reason-${suffix} ${special}`;
+	const fullConstraint = `constraint-${suffix} ${special}`;
+	const fullPellizcoReason = `verified-${suffix} ${special}`;
+	const incrementalAt = '2026-06-01T00:00:02.000Z';
+	const incrementalAt2 = '2026-06-01T00:00:03.000Z';
+	const incrementalAt3 = '2026-06-01T00:00:04.000Z';
+	const makeIncrementalEvents = (targetExecutor) => {
+		const toolEvent = {
+			schemaVersion: 1,
+			at: incrementalAt,
+			missionId,
+			type: 'tool_event',
+			data: {
+				turn: 2,
+				executorId: targetExecutor,
+				toolName: `incremental-${suffix}`,
+				path: `src/updated-${suffix}.ts`,
+				isError: false,
+			},
+		};
+		const responseEvent = {
+			schemaVersion: 1,
+			at: incrementalAt2,
+			missionId,
+			type: 'executor_response',
+			data: {
+				turn: 2,
+				ok: true,
+				summary: `incremental response ${suffix} ${special}`,
+				changedFiles: [],
+				nativeSessionId: sessionTwo,
+			},
+		};
+		const decisionEvent = {
+			schemaVersion: 1,
+			at: incrementalAt3,
+			missionId,
+			type: 'controller_decision',
+			data: {
+				turn: 2,
+				decisionId: `decision-incremental-${suffix}`,
+				route: 'R1_SINGLE_EXECUTOR',
+				reason: fullReason,
+				constraints: [fullConstraint],
+			},
+		};
+		const otherEvent = {
+			schemaVersion: 1,
+			at: '2026-06-01T00:00:05.000Z',
+			missionId,
+			type: 'mission_started',
+			data: { note: `non-mutating event ${suffix} ${special}` },
+		};
+		return [
+			toolEvent,
+			toolEvent,
+			responseEvent,
+			responseEvent,
+			decisionEvent,
+			decisionEvent,
+			otherEvent,
+			otherEvent,
+		];
+	};
 	const baseAgents = [
 		{
 			executorId: executorA,
@@ -96,21 +189,6 @@ function buildInputs(tag, name) {
 			},
 		},
 	];
-	const incrementalAt = '2026-06-01T00:00:02.000Z';
-	const incrementalEvent = {
-		schemaVersion: 1,
-		at: incrementalAt,
-		missionId,
-		type: 'tool_event',
-		data: {
-			turn: 2,
-			executorId: executorB,
-			toolName: `incremental-${suffix}`,
-			path: `src/updated-${suffix}.ts`,
-			isError: false,
-		},
-	};
-
 	if (name === 'full') {
 		return {
 			input: {
@@ -118,20 +196,20 @@ function buildInputs(tag, name) {
 				status: 'running',
 				events,
 				costs: {
-					accumulatedApiEquivalentUsd: known(1.2345),
+					accumulatedApiEquivalentUsd: known(fullCosts.apiEquivalent),
 					additionalSpendUsd: known(0),
-					includedCreditsUsd: known(36.33),
-					quotaRemainingPct: known(100),
+					includedCreditsUsd: known(fullCosts.includedCredits),
+					quotaRemainingPct: known(fullCosts.quotaRemaining),
 					quotaResetAt: known('2026-06-02T00:00:00.000Z'),
 				},
 				usage: {
-					gross: known(4419),
-					newTokens: known(451),
-					input: known(300),
-					output: known(151),
-					cacheRead: known(3968),
+					gross: known(randomFullUsage.gross),
+					newTokens: known(randomFullUsage.newTokens),
+					input: known(randomFullUsage.input),
+					output: known(randomFullUsage.output),
+					cacheRead: known(randomFullUsage.cached),
 					cacheWrite: known(0),
-					conservativeReservations: known(1802),
+					conservativeReservations: known(randomFullUsage.reservations),
 				},
 				agents: baseAgents,
 				sessions: [
@@ -150,20 +228,20 @@ function buildInputs(tag, name) {
 				],
 				backpacks: {
 					tools: known([toolA, toolB]),
-					skills: known([`skill-${suffix}-plan`]),
+					skills: known([`skill-${suffix}-plan ${special}`]),
 					mcp: known([`mcp-${suffix}-docs`]),
 					capabilities: [
-						{ id: `cap-${suffix}-exposed`, state: 'exposed', evidence: known(`evidence-${suffix}-exposed`) },
+						{ id: `cap-${suffix}-exposed`, state: 'exposed', evidence: known(fullCapabilityEvidence) },
 						{ id: `cap-${suffix}-omitted`, state: 'omitted', evidence: known(`evidence-${suffix}-omitted`) },
 						{ id: `cap-${suffix}-unknown`, state: 'unknown', evidence: unknown() },
 					],
 				},
 				changes: [
-					{ path: `src/feature-${suffix}.ts`, status: 'modified', authorized: true, diff: known(`diff-${suffix}-authorized`) },
+					{ path: `src/feature-${suffix}.ts`, status: 'modified', authorized: true, diff: known(`diff-${suffix}-authorized ${special}`) },
 					{ path: `scratch-${suffix}.tmp`, status: 'added', authorized: false, diff: unknown() },
 				],
 				evidence: [
-					{ kind: 'journal', ref: known(`journal:${suffix}:1`), status: 'present' },
+					{ kind: 'journal', ref: known(fullEvidenceRef), status: 'present' },
 					{ kind: 'ledger', ref: known(`ledger:${suffix}:1`), status: 'present' },
 					{ kind: 'verification', ref: unknown(), status: 'unknown' },
 				],
@@ -176,19 +254,19 @@ function buildInputs(tag, name) {
 						{
 							id: `decision-${suffix}`,
 							route: known('R1_SINGLE_EXECUTOR'),
-							reason: known(`reason-${suffix}`),
-							constraints: ['authorized-paths-only', `constraint-${suffix}`],
+							reason: known(fullReason),
+							constraints: ['authorized-paths-only', fullConstraint],
 						},
 					],
 				},
 				pellizco: {
 					verdict: known('pass'),
 					defects: [],
-					reasons: [`verified-${suffix}`],
-					evidenceRefs: [`pellizco-evidence-${suffix}`],
+					reasons: [fullPellizcoReason],
+					evidenceRefs: [`pellizco-evidence-${suffix} ${special}`],
 				},
 			},
-			incrementalEvent,
+			incrementalEvents: makeIncrementalEvents(executorB),
 		};
 	}
 
@@ -206,10 +284,10 @@ function buildInputs(tag, name) {
 					quotaResetAt: unknown(),
 				},
 				usage: {
-					gross: known(1383),
-					newTokens: known(103),
-					input: known(1325),
-					output: known(58),
+					gross: known(randomUnavailableUsage.gross),
+					newTokens: known(randomUnavailableUsage.newTokens),
+					input: known(randomUnavailableUsage.input),
+					output: known(randomUnavailableUsage.output),
 					cacheRead: known(0),
 					cacheWrite: known(0),
 					conservativeReservations: known(0),
@@ -252,19 +330,19 @@ function buildInputs(tag, name) {
 						{
 							id: `decision-${suffix}`,
 							route: unknown(),
-							reason: known(`reason-${suffix}`),
+							reason: known(`reason-${suffix} ${special}`),
 							constraints: [],
 						},
 					],
 				},
 				pellizco: {
 					verdict: known('failed'),
-					defects: [{ id: `defect-${suffix}`, reason: `blocked-${suffix}` }],
-					reasons: [`failure-${suffix}`],
+					defects: [{ id: `defect-${suffix}`, reason: `blocked-${suffix} ${special}` }],
+					reasons: [`failure-${suffix} ${special}`],
 					evidenceRefs: [`evidence-${suffix}-failure`],
 				},
 			},
-			incrementalEvent,
+			incrementalEvents: makeIncrementalEvents(executorA),
 		};
 	}
 
@@ -319,10 +397,7 @@ function buildInputs(tag, name) {
 					evidenceRefs: [],
 				},
 			},
-			incrementalEvent: {
-				...incrementalEvent,
-				data: { ...incrementalEvent.data, executorId: executorA },
-			},
+			incrementalEvents: makeIncrementalEvents(executorA),
 		};
 	}
 
@@ -349,10 +424,7 @@ function buildInputs(tag, name) {
 				},
 			],
 		},
-		incrementalEvent: {
-			...incrementalEvent,
-			data: { ...incrementalEvent.data, executorId: executorA },
-		},
+		incrementalEvents: makeIncrementalEvents(executorA),
 	};
 }
 
@@ -360,8 +432,8 @@ function runScenario(name, scenario, candidatePath, workerPath, observationPath)
 	return new Promise((resolve) => {
 		const token = crypto.randomBytes(16).toString('hex');
 		const input = scenario.input;
-		const incrementalEvent = scenario.incrementalEvent;
-		const payload = JSON.stringify({ token, input, incrementalEvent });
+		const incrementalEvents = scenario.incrementalEvents;
+		const payload = JSON.stringify({ token, input, incrementalEvents });
 		const args = [
 			'--permission',
 			'--disallow-code-generation-from-strings',
@@ -417,7 +489,7 @@ function runScenario(name, scenario, candidatePath, workerPath, observationPath)
 			resolve({
 				name,
 				input,
-				incrementalEvent,
+				incrementalEvents,
 				candidateResult,
 				worker: {
 					exitCode: typeof child.exitCode === 'number' ? child.exitCode : null,

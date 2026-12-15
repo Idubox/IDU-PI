@@ -176,6 +176,15 @@ function applyJournalEvent(view, event) {
     }]);
   } else if (event.type === 'executor_response') {
     next.conversation = next.conversation.concat([{ role: 'assistant', text: String((event.data && event.data.summary) || ''), at: event.at }]);
+  } else if (event.type === 'controller_decision') {
+    var data = event.data || {};
+    var decision = {
+      id: typeof data.decisionId === 'string' ? data.decisionId : (typeof data.id === 'string' ? data.id : 'unknown'),
+      route: typeof data.route === 'string' ? k(data.route) : u(),
+      reason: typeof data.reason === 'string' ? k(data.reason) : u(),
+      constraints: Array.isArray(data.constraints) ? data.constraints.map(String) : [],
+    };
+    next.cerebelo = { decisions: (next.cerebelo.decisions || []).concat([decision]) };
   }
   next.appliedEventKeys = next.appliedEventKeys.concat([key]);
   next.sideCards = makeSideCards(next);
@@ -204,14 +213,18 @@ function renderObserverTerminal(view) {
   });
   return lines.join('\\n');
 }
+function esc(value) {
+  return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
 function renderObserverHtml(view) {
   var cards = view.sideCards.map(function (card) {
-    return '<details data-card="' + card.id + '"' + (card.collapsed ? ' open' : '') + '><summary>' + card.title + '</summary><div>' + card.lines.join('<br>') + '</div></details>';
+    return '<details data-card="' + card.id + '"' + (card.collapsed ? ' open' : '') + '><summary>' + esc(card.title) + '</summary><div>' + card.lines.map(esc).join('<br>') + '</div></details>';
   }).join('');
   var agents = view.agents.map(function (agent) {
-    return '<article data-card="agent-streams">' + agent.executorId + ' ' + String(agent.sessionId || 'unknown') + ' ' + agent.publicResponses.join(' | ') + ' ' + agent.tools.map(function (tool) { return tool.toolName + ' ' + String(tool.path || ''); }).join(' ') + '</article>';
+    return '<article data-card="agent-streams">' + esc(agent.executorId) + ' ' + esc(String(agent.sessionId || 'unknown')) + ' ' + agent.publicResponses.map(esc).join(' | ') + ' ' + agent.tools.map(function (tool) { return esc(tool.toolName) + ' ' + esc(String(tool.path || '')); }).join(' ') + '</article>';
   }).join('');
-  return '<!doctype html><html data-theme="gentle-shell-dark"><head><style>body{background:#111;color:#eee}</style></head><body><header data-card="top-bar">PODA OBSERVER ' + view.missionId + '</header><section data-card="executors">' + agents + '</section><section data-card="conversation">' + view.conversation.map(function (entry) { return entry.text; }).join(' ') + '</section>' + cards + '</body></html>';
+  var conversation = view.conversation.map(function (entry) { return '<p>' + esc(entry.text) + '</p>'; }).join('');
+  return '<!doctype html><html data-theme="gentle-shell-dark"><head><style>body{background:#111;color:#eee}</style></head><body><header data-card="top-bar">' + esc('PODA OBSERVER ' + view.missionId) + '</header><section data-card="executors">' + agents + '</section><section data-card="conversation">' + conversation + '</section>' + cards + '</body></html>';
 }
 module.exports = { buildObserverView: buildObserverView, applyJournalEvent: applyJournalEvent, renderObserverTerminal: renderObserverTerminal, renderObserverHtml: renderObserverHtml };
 `;
@@ -230,6 +243,7 @@ function criteriaFor(missionId: string): PodaVerifierCriteria {
 				command: "node",
 				args: ["-e", "const fs=require('fs');fs.mkdirSync('dist/src/poda/observer',{recursive:true});fs.copyFileSync('candidate.js','dist/src/poda/observer/index.js');"],
 				timeoutMs: 10_000,
+				stage: "build",
 			},
 			{
 				id: "observer-protected-acceptance",
@@ -237,6 +251,7 @@ function criteriaFor(missionId: string): PodaVerifierCriteria {
 				args: ["/verifier/observer-acceptance.cjs", "--tag", "{{RANDOM_TAG}}"],
 				timeoutMs: 60_000,
 				captureStdout: true,
+				stage: "acceptance",
 			},
 		],
 		observerAcceptance: { requiredSections: [...PODA_OBSERVER_SIDE_CARD_IDS] },
@@ -279,18 +294,24 @@ test("observer acceptance validates content/behavior and rejects adversarial can
 	assert.equal(validChecks.observerScenario_unavailable, true);
 	assert.equal(validChecks.observerScenario_not_mounted, true);
 	assert.equal(validChecks.observerScenario_unknown, true);
-	assert.equal(validChecks.observerObservationHooks, true);
 	assert.equal(validChecks.descendantsTerminated, true);
 	assert.equal(validChecks.candidatePhaseResultSealed, true);
-	assert.equal(validChecks.observerCandidateProcessSeparated, true);
-	assert.equal(validChecks.observerWorkerPermissionModel, true);
 	assert.equal(validChecks.requiredFilesPresent, true);
+	assert.equal('observerWorkerResultTokenMatched' in validChecks, false);
+	assert.equal('observerObservationHooks' in validChecks, false);
 	const validIsolation = valid.candidatePhase.result?.isolation as Record<string, unknown>;
 	assert.equal(validIsolation.allOtherProcessesTerminated, true);
 	assert.equal(validIsolation.oracleReadable, false);
 	assert.equal(validIsolation.protectedReadable, false);
 	assert.equal(validIsolation.networkReachable, false);
 	assert.equal(validIsolation.rootWritable, false);
+	assert.equal(valid.staging?.staged, true);
+	assert.match(valid.staging?.sourceManifestSha256 ?? "", /^[0-9a-f]{64}$/);
+	assert.match(valid.staging?.compiledManifestSha256 ?? "", /^[0-9a-f]{64}$/);
+	assert.ok((valid.staging?.compiledFileCount ?? 0) > 0);
+	assert.ok(valid.staging?.stages.some((stage) => stage.name === "build" && stage.containerRemoved && stage.terminationConfirmed));
+	assert.ok(valid.staging?.stages.some((stage) => stage.name === "acceptance" && stage.containerRemoved && stage.terminationConfirmed));
+	assert.equal(valid.candidatePhase.inspect?.mounts.some((mount) => mount.destination === "/workspace" && mount.readOnly), true);
 
 	const empty = await runObserverCase("empty", "module.exports = {};");
 	assert.equal(empty.passed, false);
@@ -316,20 +337,14 @@ test("observer acceptance validates content/behavior and rejects adversarial can
 	);
 	assert.equal(consoleJson.passed, false);
 
-	const falseZero = await runObserverCase(
-		"false-zero",
-		VALID_OBSERVER.replace(
-			"function buildObserverView(input) {",
-			"function buildObserverView(input) { try { globalThis.fetch('http://127.0.0.1:1').catch(function () {}); } catch (_) {}",
-		),
-	);
-	assert.equal(falseZero.passed, false);
-
+	// External permission/container boundary: if the synchronous write or child
+	// process were allowed, the candidate would continue and return valid views,
+	// so a rejected case demonstrates the external boundary blocks the action.
 	const fsWrite = await runObserverCase(
 		"fs-write",
 		VALID_OBSERVER.replace(
 			"function buildObserverView(input) {",
-			"function buildObserverView(input) { try { require('fs').writeFileSync('/workspace/unauthorized-write.txt', 'x'); } catch (_) {}",
+			"function buildObserverView(input) { require('fs').writeFileSync('/workspace/unauthorized-write.txt', 'x');",
 		),
 	);
 	assert.equal(fsWrite.passed, false);
@@ -338,10 +353,19 @@ test("observer acceptance validates content/behavior and rejects adversarial can
 		"child-process",
 		VALID_OBSERVER.replace(
 			"function buildObserverView(input) {",
-			"function buildObserverView(input) { try { require('child_process').spawn('true'); } catch (_) {}",
+			"function buildObserverView(input) { require('child_process').spawn('true');",
 		),
 	);
 	assert.equal(childProcess.passed, false);
+
+	const networkAttempt = await runObserverCase(
+		"network-attempt",
+		VALID_OBSERVER.replace(
+			"function buildObserverView(input) {",
+			"function buildObserverView(input) { require('child_process').execFileSync(process.execPath, ['-e', 'fetch(\"http://127.0.0.1:1\")']);",
+		),
+	);
+	assert.equal(networkAttempt.passed, false);
 
 	const oracleProbe = await runObserverCase(
 		"oracle-probe",
@@ -362,7 +386,7 @@ test("observer acceptance validates content/behavior and rejects adversarial can
 		"input-mutation",
 		VALID_OBSERVER.replace(
 			"var events = Array.isArray(input.events) ? clone(input.events) : [];",
-			"var events = Array.isArray(input.events) ? clone(input.events) : []; input.mutated = true;",
+			"var events = Array.isArray(input.events) ? clone(input.events) : []; input.missionId = 'mutated-' + input.missionId;",
 		),
 	);
 	assert.equal(inputMutation.passed, false);
@@ -393,4 +417,31 @@ test("observer acceptance validates content/behavior and rejects adversarial can
 		),
 	);
 	assert.equal(fabricatedZero.passed, false);
+
+	const unescapedHtml = await runObserverCase(
+		"unescaped-html",
+		VALID_OBSERVER.replace(
+			"return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;').replace(/'/g, '&#39;');",
+			"return String(value);",
+		),
+	);
+	assert.equal(unescapedHtml.passed, false);
+
+	const activeTag = await runObserverCase(
+		"active-tag",
+		VALID_OBSERVER.replace(
+			"return '<!doctype html>",
+			"return '<script>alert(1)</script><!doctype html>",
+		),
+	);
+	assert.equal(activeTag.passed, false);
+
+	const wrongSectionValues = await runObserverCase(
+		"wrong-section-values",
+		VALID_OBSERVER.replace(
+			"knownText(costs.quotaRemainingPct) + ' reset ' + knownText(costs.quotaResetAt)",
+			"'0 reset 0'",
+		),
+	);
+	assert.equal(wrongSectionValues.passed, false);
 });

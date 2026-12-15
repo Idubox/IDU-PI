@@ -20,6 +20,8 @@ import {
 import {
 	buildPodaLiveAuthorization,
 	consumePodaLiveAuthorization,
+	inspectPodaAuthorizationRegistry,
+	resolvePodaCanonicalAuthorizationRegistryPath,
 	verifyPodaLiveAuthorization,
 } from "../src/poda/p07-5-live-authorization.js";
 import { createPodaLiveBillingCycle } from "../src/poda/p07-5-live-billing.js";
@@ -29,6 +31,7 @@ import {
 } from "../src/poda/p07-5-live-acceptance.js";
 import { buildPodaMinimalLiveMissionSpec } from "../src/poda/p07-5-first-mission.js";
 import { startPodaOperationalBroker } from "../src/poda/p07-5-operational-broker.js";
+import { PodaDockerPiExecutor } from "../src/poda/p07-5-docker-pi-executor.js";
 import { runPodaV01Mission } from "../src/poda/p07-5-mission-runtime.js";
 import type { QuotaSnapshot } from "../src/types.js";
 import type { P051CommandCodeBillingGateResult } from "../src/poda/p05-1-continuity-pilot.js";
@@ -550,6 +553,182 @@ test("B3 live billing cycle enforces baseline, fresh before/after reads, reserve
 	assert.ok(capAfter.reasons.some((reason) => /cumulative/.test(reason)));
 });
 
+test("H07/H08 authority root is OS-account based, canonical registry fails closed, and expiry is revalidated in the consume lock", async () => {
+	const original = {
+		IDU_HOME: process.env.IDU_HOME,
+		HOME: process.env.HOME,
+		USERPROFILE: process.env.USERPROFILE,
+	};
+	const canonicalBefore = resolvePodaCanonicalAuthorizationRegistryPath();
+	try {
+		process.env.IDU_HOME = "C:\\tmp-idu-override";
+		process.env.HOME = "C:\\tmp-home-override";
+		process.env.USERPROFILE = "C:\\tmp-profile-override";
+		const canonicalAfter = resolvePodaCanonicalAuthorizationRegistryPath();
+		assert.equal(canonicalAfter, canonicalBefore);
+		assert.match(canonicalAfter.replace(/\\/g, "/"), /\/\.idu\/poda\/live-authorization-registry\.json$/);
+		assert.equal(canonicalAfter.includes("tmp-idu-override"), false);
+		assert.equal(canonicalAfter.includes("tmp-profile-override"), false);
+	} finally {
+		if (original.IDU_HOME === undefined) delete process.env.IDU_HOME; else process.env.IDU_HOME = original.IDU_HOME;
+		if (original.HOME === undefined) delete process.env.HOME; else process.env.HOME = original.HOME;
+		if (original.USERPROFILE === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = original.USERPROFILE;
+	}
+
+	const { authorization } = makeSpecAndActivation();
+	const tempDir = mkdtempSync(join(tmpdir(), "poda-h07-h08-"));
+	const missingCanonical = join(tempDir, "missing", "registry.json");
+	const missing = await consumePodaLiveAuthorization({
+		authorization,
+		registryPath: missingCanonical,
+		requireExistingRegistry: true,
+	});
+	assert.equal(missing.consumed, false);
+	assert.ok(missing.reasons.some((reason) => /missing; refusing to restart history/.test(reason)));
+	assert.equal(existsSync(missingCanonical), false);
+	assert.equal(inspectPodaAuthorizationRegistry(missingCanonical, { requireExisting: true }).ok, false);
+
+	const corrupted = join(tempDir, "corrupted.json");
+	writeFileSync(corrupted, "{not-json", "utf8");
+	const corruptedResult = await consumePodaLiveAuthorization({ authorization, registryPath: corrupted });
+	assert.equal(corruptedResult.consumed, false);
+	assert.ok(corruptedResult.reasons.some((reason) => /corrupted/.test(reason)));
+
+	const duplicateRegistry = join(tempDir, "duplicate.json");
+	writeFileSync(
+		duplicateRegistry,
+		JSON.stringify({
+			schemaVersion: 1,
+			used: [
+				{ authorizationId: "same", runId: "r1", specSha256: "a".repeat(64), usedAt: new Date().toISOString() },
+				{ authorizationId: "same", runId: "r2", specSha256: "b".repeat(64), usedAt: new Date().toISOString() },
+			],
+		}),
+		"utf8",
+	);
+	const duplicateResult = await consumePodaLiveAuthorization({ authorization, registryPath: duplicateRegistry });
+	assert.equal(duplicateResult.consumed, false);
+	assert.ok(duplicateResult.reasons.some((reason) => /duplicates an existing authorization identity/.test(reason)));
+
+	// Expiry is rechecked inside the lock after contention: verification before lock would still be valid.
+	const contentionRegistry = join(tempDir, "contention-registry.json");
+	const expiringAuth = {
+		...authorization,
+		authorizationId: "auth-expiring-contention",
+		runId: "run-expiring-contention",
+		issuedAt: new Date(Date.now() - 1_000).toISOString(),
+		expiresAt: new Date(Date.now() + 60).toISOString(),
+	};
+	const lockPath = `${contentionRegistry}.lock`;
+	mkdirSync(lockPath, { recursive: true });
+	const pending = consumePodaLiveAuthorization({ authorization: expiringAuth, registryPath: contentionRegistry });
+	await new Promise((resolve) => setTimeout(resolve, 160));
+	execFileSync(process.execPath, ["-e", "const fs=require('fs');fs.rmdirSync(process.argv[1])", lockPath]);
+	const expired = await pending;
+	assert.equal(expired.consumed, false);
+	assert.ok(expired.reasons.some((reason) => /expired at consumption critical section/.test(reason)));
+	assert.equal(existsSync(contentionRegistry), false);
+});
+
+test("H11 billing cycle reconciles every snapshot interval, separates attribution, and blocks at cap including exact equality", async () => {
+	const limits = { max5hPp: 5, maxWeeklyPp: 2, reserve5hPct: 20, reserveWeeklyPct: 25, minMonthlyCreditsUsd: 5 };
+	const weeklyReset = new Date(Date.now() + 4 * 86_400_000).toISOString();
+	const shape = (remaining5h: number, remainingWeekly = 96.83) =>
+		quota(remaining5h, remainingWeekly, new Date().toISOString(), weeklyReset, false, null);
+	const cycle = createPodaLiveBillingCycle({ limits, accountLabel: "cc-h11", credentialFingerprintSha256: sha256("fake") });
+	const probes = [
+		{ quota: shape(100), gate: gate() },
+		{ quota: shape(100), gate: gate() },
+		{ quota: shape(96), gate: gate() },
+		{ quota: shape(93), gate: gate() },
+		{ quota: shape(92), gate: gate() },
+		{ quota: shape(92), gate: gate() },
+	];
+	let index = 0;
+	const probe = async () => probes[Math.min(index++, probes.length - 1)]!;
+	const start = await cycle.start(probe);
+	assert.equal(start.ok, true, start.reasons.join("; "));
+	const before1 = await cycle.beforeTurn(1, probe);
+	assert.equal(before1.ok, true, before1.reasons.join("; "));
+	const after1 = await cycle.afterTurn(1, probe);
+	assert.equal(after1.ok, true, after1.reasons.join("; "));
+	assert.equal(after1.delta5hPp, 4);
+	assert.equal(after1.observedAccount5hPp, 4);
+	assert.equal(after1.missionAttributable5hPp, 4);
+	assert.equal(after1.unattributedOrAmbiguous5hPp, 0);
+
+	const before2 = await cycle.beforeTurn(2, probe);
+	assert.equal(before2.ok, false);
+	assert.ok(before2.reasons.some((reason) => /cumulative observed 5h consumption 7pp reached cap 5pp/.test(reason)));
+	assert.ok(before2.reasons.some((reason) => /unattributed\/ambiguous/.test(reason)));
+	assert.equal(before2.attribution.observedAccount5hPp, 7);
+	assert.equal(before2.attribution.missionAttributable5hPp, 4);
+	assert.equal(before2.attribution.unattributedOrAmbiguous5hPp, 3);
+	assert.equal(before2.attribution.attributionStatus, "unattributed_or_ambiguous");
+
+	const after2 = await cycle.afterTurn(2, probe);
+	assert.equal(after2.ok, false);
+	assert.equal(after2.observedAccount5hPp, 8);
+	assert.equal(after2.missionAttributable5hPp, 5);
+	assert.equal(after2.unattributedOrAmbiguous5hPp, 3);
+	assert.ok(after2.reasons.some((reason) => /cumulative observed 5h consumption 8pp exceeds 5pp/.test(reason)));
+
+	const final = await cycle.finalize(probe);
+	assert.equal(final.ok, false);
+	const evidence = cycle.evidence();
+	assert.equal(evidence.ok, false);
+	assert.equal(evidence.cumulative5hPp, 8);
+	assert.equal(evidence.attribution.observedAccount5hPp, 8);
+	assert.equal(evidence.attribution.missionAttributable5hPp, 5);
+	assert.equal(evidence.attribution.unattributedOrAmbiguous5hPp, 3);
+	assert.equal(evidence.attribution.attributionStatus, "unattributed_or_ambiguous");
+	assert.equal(evidence.turns[0].cumulative5hPp, 4);
+	assert.equal(evidence.turns[1].cumulative5hPp, 8);
+
+	// Exact cap: the next pre-dispatch check must reject equality, not only > cap.
+	const exactCap = createPodaLiveBillingCycle({ limits, accountLabel: "cc-h11-exact", credentialFingerprintSha256: sha256("fake") });
+	const exactProbes = [
+		{ quota: shape(100), gate: gate() },
+		{ quota: shape(100), gate: gate() },
+		{ quota: shape(95), gate: gate() },
+		{ quota: shape(95), gate: gate() },
+	];
+	let exactIndex = 0;
+	const exactProbe = async () => exactProbes[Math.min(exactIndex++, exactProbes.length - 1)]!;
+	await exactCap.start(exactProbe);
+	await exactCap.beforeTurn(1, exactProbe);
+	const exactAfter = await exactCap.afterTurn(1, exactProbe);
+	assert.equal(exactAfter.ok, true, exactAfter.reasons.join("; "));
+	assert.equal(exactAfter.observedAccount5hPp, 5);
+	const exactBefore2 = await exactCap.beforeTurn(2, exactProbe);
+	assert.equal(exactBefore2.ok, false);
+	assert.ok(exactBefore2.reasons.some((reason) => /cumulative observed 5h consumption 5pp reached cap 5pp/.test(reason)));
+
+	// Post-last-turn consumption before finalize is counted and attributed separately.
+	const finalGap = createPodaLiveBillingCycle({ limits, accountLabel: "cc-h11-final", credentialFingerprintSha256: sha256("fake") });
+	const finalGapProbes = [
+		{ quota: shape(100), gate: gate() },
+		{ quota: shape(100), gate: gate() },
+		{ quota: shape(98), gate: gate() },
+		{ quota: shape(98), gate: gate() },
+		{ quota: shape(97), gate: gate() },
+		{ quota: shape(95), gate: gate() },
+	];
+	let finalIndex = 0;
+	const finalProbe = async () => finalGapProbes[Math.min(finalIndex++, finalGapProbes.length - 1)]!;
+	await finalGap.start(finalProbe);
+	await finalGap.beforeTurn(1, finalProbe);
+	await finalGap.afterTurn(1, finalProbe);
+	await finalGap.beforeTurn(2, finalProbe);
+	await finalGap.afterTurn(2, finalProbe);
+	const finalGapResult = await finalGap.finalize(finalProbe);
+	assert.equal(finalGapResult.ok, false);
+	const finalGapEvidence = finalGap.evidence();
+	assert.equal(finalGapEvidence.cumulative5hPp, 5);
+	assert.equal(finalGapEvidence.attribution.missionAttributable5hPp, 3);
+	assert.equal(finalGapEvidence.attribution.unattributedOrAmbiguous5hPp, 2);
+});
+
 test("B2 broker real mode delivers credential via stdin, keeps it out of inspect/env/args/files and separates worker/proxy networks", async (t) => {
 	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
 	if (version.code !== 0) return t.skip("Docker daemon unavailable");
@@ -960,4 +1139,41 @@ test("LIVE 001 cleanup classification distinguishes not_created, removed, not_re
 	});
 	assert.equal(unknownDockerTop.worker, "unknown");
 	assert.equal(unknownDockerTop.effective, false);
+});
+
+test("H13 Pi retries are explicitly disabled and effective configuration is verified through Pi SettingsManager", async () => {
+	const root = mkdtempSync(join(tmpdir(), "poda-h13-retry-"));
+	const piPackageDir = "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent";
+	const executor = new PodaDockerPiExecutor({
+		missionId: "poda-h13-retry-unit",
+		workspacePath: join(root, "workspace"),
+		missionDir: join(root, "mission"),
+		brokerBaseUrl: "http://broker:8787/provider/v1",
+		brokerNetwork: "poda-h13-retry-net",
+		workerToken: "f".repeat(32),
+		modelAlias: "poda-fake-chat",
+		tools: ["read", "write", "edit"],
+		piPackageDir,
+		expectedPiVersion: "1.10.0",
+		maxWallClockMs: 10_000,
+	});
+	const settingsPath = join(root, "mission", "pi-agent", "settings.json");
+	const settings = JSON.parse(readFileSync(settingsPath, "utf8")) as {
+		retry?: { enabled?: boolean; maxRetries?: number; provider?: { maxRetries?: number } };
+	};
+	assert.equal(settings.retry?.enabled, false);
+	assert.equal(settings.retry?.maxRetries, 0);
+	assert.equal(settings.retry?.provider?.maxRetries, 0);
+	const effective = await (executor as unknown as {
+		effectivePiRetryConfig(): Promise<{
+			enabled: boolean;
+			maxRetries: number;
+			providerMaxRetries: number | null;
+			source: string;
+		}>;
+	}).effectivePiRetryConfig();
+	assert.equal(effective.enabled, false);
+	assert.equal(effective.maxRetries, 0);
+	assert.equal(effective.providerMaxRetries, 0);
+	assert.match(effective.source, /SettingsManager/);
 });

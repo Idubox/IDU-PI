@@ -463,3 +463,95 @@ test("P07.5 protected evaluator rejects an empty required file even when command
 function nilOrFalse(id: string): boolean {
 	return id === "memory" ? false : false;
 }
+
+test("H09 observer prepare links operator/authorization, emits activation template and definitive hashes, and uses a distinct observer policy", () => {
+	const output = mkdtempSync(join(tmpdir(), "poda-observer-prepare-h09-"));
+	const run = spawnSync(
+		process.execPath,
+		[
+			join(process.cwd(), "dist", "src", "cli.js"),
+			"poda",
+			"mission",
+			"prepare",
+			"--approved-revision",
+			"a".repeat(40),
+			"--source",
+			process.cwd(),
+			"--dependencies",
+			join(process.cwd(), "node_modules"),
+			"--pi-package",
+			"C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+			"--operator",
+			"operator-h09",
+			"--authorize",
+			"P07.5-H09-OFFLINE",
+			"--output",
+			output,
+			"--json",
+		],
+		{ encoding: "utf8", timeout: 60_000 },
+	);
+	assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+	const planPath = join(output, "poda-first-selfdev-readonly-observer.plan.json");
+	const missionPath = join(output, "poda-first-selfdev-readonly-observer.mission.json");
+	const activationPath = join(output, "poda-first-selfdev-readonly-observer.activation-template.json");
+	const plan = JSON.parse(readFileSync(planPath, "utf8")) as {
+		status: string;
+		operatorLinked: boolean;
+		operatorId: string;
+		authorizationReference: string;
+		policy: { policyVersion: string; observerIsReadOnly: boolean; observerConsumesInference: boolean };
+		missionSpecSha256: string;
+		activationTemplateSha256: string;
+		activationTemplateFile: string;
+		submitCommand: string;
+		supervisedCycle: { enabled: boolean; earlyFinishOnPass: boolean; controllerRunsProtectedCommands: boolean };
+	};
+	const spec = JSON.parse(readFileSync(missionPath, "utf8")) as {
+		authorization: { operatorId: string; authorizationReference: string };
+		turns: Array<{ prompt: string }>;
+		supervisedCycle: { enabled: boolean; maxAttempts: number };
+		upstream: { policy: { policyVersion: string; observerIsReadOnly: boolean } };
+		executor: { tools: string[] };
+		verification: { criteria: { commands: Array<{ id: string; stage?: string }> } };
+	};
+	const activation = JSON.parse(readFileSync(activationPath, "utf8")) as {
+		operatorId: string;
+		authorizationReference: string;
+		missionContractSha256: string;
+		budgetSha256: string;
+		policySha256: string;
+	};
+	assert.equal(plan.status, "prepared_inactive_ready_for_activation");
+	assert.equal(plan.operatorLinked, true);
+	assert.equal(plan.operatorId, "operator-h09");
+	assert.equal(plan.authorizationReference, "P07.5-H09-OFFLINE");
+	assert.equal(plan.policy.policyVersion, "poda-observer-readonly/v1");
+	assert.notEqual(plan.policy.policyVersion, PODA_LIVE_MINIMAL_POLICY.policyVersion);
+	assert.equal(plan.policy.observerIsReadOnly, true);
+	assert.equal(plan.policy.observerConsumesInference, false);
+	assert.equal(plan.missionSpecSha256, sha256(readFileSync(missionPath)));
+	assert.equal(plan.activationTemplateSha256, sha256(readFileSync(activationPath)));
+	assert.equal(plan.activationTemplateFile, activationPath);
+	assert.equal(spec.authorization.operatorId, "operator-h09");
+	assert.equal(spec.authorization.authorizationReference, "P07.5-H09-OFFLINE");
+	assert.equal(spec.upstream.policy.policyVersion, "poda-observer-readonly/v1");
+	assert.equal(spec.upstream.policy.observerIsReadOnly, true);
+	assert.equal(spec.supervisedCycle.enabled, true);
+	assert.equal(spec.supervisedCycle.maxAttempts, 8);
+	assert.equal(plan.supervisedCycle.earlyFinishOnPass, true);
+	assert.equal(plan.supervisedCycle.controllerRunsProtectedCommands, true);
+	assert.deepEqual(spec.executor.tools, ["read", "write", "edit"]);
+	assert.equal(spec.turns.some((turn) => /Run the build and unit tests|protected acceptance, and report/.test(turn.prompt)), false);
+	assert.ok(spec.verification.criteria.commands.some((command) => command.id === "typescript-build" && command.stage === "build"));
+	assert.ok(spec.verification.criteria.commands.some((command) => command.id === "observer-unit-tests" && command.stage === "test"));
+	assert.ok(spec.verification.criteria.commands.some((command) => command.id === "observer-protected-acceptance" && command.stage === "acceptance"));
+	assert.equal(activation.operatorId, "operator-h09");
+	assert.equal(activation.authorizationReference, "P07.5-H09-OFFLINE");
+	assert.match(activation.missionContractSha256, /^[0-9a-f]{64}$/);
+	assert.match(activation.budgetSha256, /^[0-9a-f]{64}$/);
+	assert.match(activation.policySha256, /^[0-9a-f]{64}$/);
+	assert.ok(plan.submitCommand.includes("--authorization-file"));
+	assert.ok(plan.submitCommand.includes("--credential-stdin"));
+	assert.ok(plan.submitCommand.includes("--follow"));
+});

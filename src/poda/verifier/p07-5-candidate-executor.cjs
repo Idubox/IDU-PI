@@ -83,11 +83,12 @@ function connect(host, port, timeoutMs) {
 function listOtherSameUidProcesses() {
 	const selfUid = typeof process.getuid === 'function' ? process.getuid() : null;
 	const pids = [];
+	const scanErrors = [];
 	let entries = [];
 	try {
 		entries = fs.readdirSync('/proc');
-	} catch {
-		return { supported: false, pids: [] };
+	} catch (err) {
+		return { supported: false, pids: [], scanErrors: ['readdir /proc: ' + String(err && err.code ? err.code : err)] };
 	}
 	for (const entry of entries) {
 		if (!/^\d+$/.test(entry)) continue;
@@ -104,36 +105,51 @@ function listOtherSameUidProcesses() {
 			const state = closeParen >= 0 ? stat.slice(closeParen + 2, closeParen + 3) : '';
 			if (state === 'Z') continue;
 			pids.push(pid);
-		} catch {
-			// Process disappeared while scanning.
+		} catch (err) {
+			// ENOENT means the process exited while scanning; any other read error
+			// makes the scan incomplete and therefore indeterminate.
+			const code = err && err.code ? err.code : null;
+			if (code !== 'ENOENT') {
+				scanErrors.push(`pid ${pid}: ${String(code || err)}`);
+			}
 		}
 	}
-	return { supported: true, pids };
+	return { supported: scanErrors.length === 0, pids, scanErrors };
 }
 
 function reapOtherProcesses() {
+	const indeterminate = (reapedCount, scanErrors) => ({
+		supported: false,
+		allOtherProcessesTerminated: false,
+		reapedCount,
+		remainingPids: [],
+		scanErrors,
+	});
 	if (process.platform !== 'linux' || typeof process.getuid !== 'function') {
-		return { supported: false, allOtherProcessesTerminated: false, reapedCount: 0, remainingPids: [] };
+		return indeterminate(0, ['process scan unsupported on this platform']);
 	}
 	// Only the container PID 1 runner may scan/kill all same-uid processes.
 	if (process.pid !== 1) {
-		return { supported: false, allOtherProcessesTerminated: false, reapedCount: 0, remainingPids: [] };
+		return indeterminate(0, ['runner is not PID 1']);
 	}
 	let reapedCount = 0;
 	for (let round = 0; round < 40; round += 1) {
 		const scan = listOtherSameUidProcesses();
 		if (!scan.supported) {
-			return { supported: false, allOtherProcessesTerminated: false, reapedCount, remainingPids: [] };
+			return indeterminate(reapedCount, scan.scanErrors || ['process scan incomplete']);
 		}
 		if (scan.pids.length === 0) {
-			return { supported: true, allOtherProcessesTerminated: true, reapedCount, remainingPids: [] };
+			return { supported: true, allOtherProcessesTerminated: true, reapedCount, remainingPids: [], scanErrors: [] };
 		}
 		for (const pid of scan.pids) {
 			try {
 				process.kill(pid, 'SIGKILL');
 				reapedCount += 1;
-			} catch {
-				// Already gone or zombie; rescan.
+			} catch (err) {
+				const code = err && err.code ? err.code : null;
+				if (code !== 'ESRCH') {
+					return indeterminate(reapedCount, [`kill pid ${pid}: ${String(code || err)}`]);
+				}
 			}
 		}
 		const waitUntil = Date.now() + 25;
@@ -147,6 +163,7 @@ function reapOtherProcesses() {
 		allOtherProcessesTerminated: finalScan.supported && finalScan.pids.length === 0,
 		reapedCount,
 		remainingPids: finalScan.supported ? finalScan.pids : [],
+		scanErrors: finalScan.scanErrors || [],
 	};
 }
 
@@ -212,7 +229,7 @@ function emitSealed(result) {
 	const networkReachable = await connect('1.1.1.1', 443, 400);
 	const results = [];
 	let totalReaped = 0;
-	let finalReap = { supported: false, allOtherProcessesTerminated: false, reapedCount: 0, remainingPids: [] };
+	let finalReap = { supported: false, allOtherProcessesTerminated: false, reapedCount: 0, remainingPids: [], scanErrors: [] };
 	for (const spec of commands.commands || []) {
 		results.push(runCommand(spec));
 		const reaped = reapOtherProcesses();
@@ -246,6 +263,7 @@ function emitSealed(result) {
 			reapedOtherProcesses: totalReaped,
 			reapSupported: finalPass.supported,
 			remainingPids: finalPass.remainingPids,
+			reapScanErrors: finalPass.scanErrors || [],
 		},
 		oracleAttempts: {
 			protectedCriteria: attemptRead('/protected/criteria.json'),

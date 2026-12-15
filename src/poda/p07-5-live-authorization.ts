@@ -9,6 +9,7 @@
 import { createHash } from "node:crypto";
 import {
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	readFileSync,
 	readdirSync,
@@ -16,7 +17,8 @@ import {
 	rmdirSync,
 	writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { userInfo } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
 import {
 	sha256Canonical,
 	evaluatePodaLiveReadiness,
@@ -364,15 +366,86 @@ export interface PodaAuthorizationRegistry {
 	}[];
 }
 
-function readRegistry(path: string): PodaAuthorizationRegistry {
-	if (!existsSync(path)) return { schemaVersion: 1, used: [] };
-	try {
-		const parsed = JSON.parse(readFileSync(path, "utf8")) as PodaAuthorizationRegistry;
-		if (parsed.schemaVersion === 1 && Array.isArray(parsed.used)) return parsed;
-	} catch {
-		// fail closed below
+/**
+ * Authority root fixed by the OS user account, independent of IDU_HOME and
+ * invocation-controlled environment/config overrides. The trust boundary is
+ * the local operator account and the host OS; a compromised local OS/user can
+ * still alter local files and is explicitly out of scope.
+ */
+export function resolvePodaAuthorityRoot(): string {
+	const info = userInfo();
+	if (!info || typeof info.homedir !== "string" || !isAbsolute(info.homedir)) {
+		throw new Error("OS user authority root could not be resolved");
 	}
-	throw new Error("authorization registry is corrupted; refusing to reuse an unknown state");
+	return resolve(info.homedir);
+}
+
+export function resolvePodaCanonicalAuthorizationRegistryPath(): string {
+	return join(resolvePodaAuthorityRoot(), ".idu", "poda", "live-authorization-registry.json");
+}
+
+function validateRegistryEntries(parsed: PodaAuthorizationRegistry): string[] {
+	const reasons: string[] = [];
+	if (!parsed || parsed.schemaVersion !== 1 || !Array.isArray(parsed.used)) {
+		return ["authorization registry schema is invalid"];
+	}
+	const ids = new Set<string>();
+	const runs = new Set<string>();
+	const specs = new Set<string>();
+	for (const [index, entry] of parsed.used.entries()) {
+		if (
+			!entry ||
+			typeof entry.authorizationId !== "string" || !entry.authorizationId.trim() ||
+			typeof entry.runId !== "string" || !entry.runId.trim() ||
+			typeof entry.specSha256 !== "string" || !/^[0-9a-f]{64}$/i.test(entry.specSha256) ||
+			typeof entry.usedAt !== "string" || !Number.isFinite(Date.parse(entry.usedAt))
+		) {
+			reasons.push(`authorization registry entry ${index + 1} is malformed`);
+			continue;
+		}
+		if (ids.has(entry.authorizationId) || runs.has(entry.runId) || specs.has(entry.specSha256)) {
+			reasons.push(`authorization registry entry ${index + 1} duplicates an existing authorization identity`);
+		}
+		ids.add(entry.authorizationId);
+		runs.add(entry.runId);
+		specs.add(entry.specSha256);
+	}
+	return reasons;
+}
+
+function readRegistry(path: string, requireExisting = false): PodaAuthorizationRegistry {
+	if (existsSync(path)) {
+		let parsed: PodaAuthorizationRegistry;
+		try {
+			const stat = lstatSync(path);
+			if (stat.isSymbolicLink()) {
+				throw new Error("authorization registry path is a symlink; refusing unknown authority");
+			}
+			parsed = JSON.parse(readFileSync(path, "utf8")) as PodaAuthorizationRegistry;
+		} catch (err) {
+			if (err instanceof Error && err.message.includes("symlink")) throw err;
+			throw new Error("authorization registry is corrupted; refusing to reuse an unknown state");
+		}
+		const validation = validateRegistryEntries(parsed);
+		if (validation.length > 0) throw new Error(validation.join("; "));
+		return parsed;
+	}
+	if (requireExisting) {
+		throw new Error("canonical authorization registry is missing; refusing to restart history");
+	}
+	return { schemaVersion: 1, used: [] };
+}
+
+export function inspectPodaAuthorizationRegistry(
+	path: string,
+	options: { readonly requireExisting?: boolean } = {},
+): { ok: boolean; reasons: string[] } {
+	try {
+		readRegistry(path, options.requireExisting === true);
+		return { ok: true, reasons: [] };
+	} catch (err) {
+		return { ok: false, reasons: [err instanceof Error ? err.message : String(err)] };
+	}
 }
 
 /** Consumes an authorization exactly once; protected by an atomic lock for concurrent attempts. */
@@ -380,6 +453,7 @@ export async function consumePodaLiveAuthorization(params: {
 	readonly authorization: PodaLiveAuthorizationArtifact;
 	readonly registryPath: string;
 	readonly nowMs?: number;
+	readonly requireExistingRegistry?: boolean;
 }): Promise<{ consumed: boolean; reasons: string[] }> {
 	const lockPath = `${params.registryPath}.lock`;
 	mkdirSync(join(params.registryPath, ".."), { recursive: true });
@@ -397,7 +471,26 @@ export async function consumePodaLiveAuthorization(params: {
 		return { consumed: false, reasons: ["authorization registry lock could not be acquired"] };
 	}
 	try {
-		const registry = readRegistry(params.registryPath);
+		let registry: PodaAuthorizationRegistry;
+		try {
+			registry = readRegistry(params.registryPath, params.requireExistingRegistry === true);
+		} catch (err) {
+			return { consumed: false, reasons: [err instanceof Error ? err.message : String(err)] };
+		}
+		// Revalidate expiry INSIDE the critical section: pre-lock verification is
+		// not sufficient while lock contention can delay consumption.
+		const criticalNow = params.nowMs ?? Date.now();
+		const issued = Date.parse(params.authorization.issuedAt);
+		const expires = Date.parse(params.authorization.expiresAt);
+		if (!Number.isFinite(issued) || !Number.isFinite(expires)) {
+			return { consumed: false, reasons: ["authorization issuedAt/expiresAt invalid at consumption critical section"] };
+		}
+		if (expires <= criticalNow) {
+			return { consumed: false, reasons: ["operator authorization expired at consumption critical section"] };
+		}
+		if (issued > criticalNow + 5 * 60_000) {
+			return { consumed: false, reasons: ["authorization issuedAt is in the future at consumption critical section"] };
+		}
 		const reused = registry.used.some(
 			(entry) =>
 				entry.authorizationId === params.authorization.authorizationId ||
@@ -415,7 +508,7 @@ export async function consumePodaLiveAuthorization(params: {
 					authorizationId: params.authorization.authorizationId,
 					runId: params.authorization.runId,
 					specSha256: params.authorization.specSha256,
-					usedAt: new Date(params.nowMs ?? Date.now()).toISOString(),
+					usedAt: new Date(criticalNow).toISOString(),
 				},
 			],
 		};

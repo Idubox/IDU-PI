@@ -66,6 +66,8 @@ import { collectPodaBuildIdentity, type PodaBuildIdentity } from "./p07-5-build-
 import {
 	verifyPodaLiveAuthorization,
 	consumePodaLiveAuthorization,
+	inspectPodaAuthorizationRegistry,
+	resolvePodaCanonicalAuthorizationRegistryPath,
 	type PodaLiveAuthorizationArtifact,
 } from "./p07-5-live-authorization.js";
 import {
@@ -125,6 +127,13 @@ export interface PodaV01MissionSpec {
 	readonly authorization: PodaV01MissionAuthorization;
 	readonly executor: PodaV01ExecutorSpec;
 	readonly turns: readonly { readonly prompt: string }[];
+	/** Controller-owned supervised loop: verify each attempt, finish early on PASS, add corrective turns only from sanitized verified defects. */
+	readonly supervisedCycle?: {
+		readonly enabled: boolean;
+		readonly maxAttempts?: number;
+		readonly maxFeedbackChars?: number;
+		readonly correctivePromptTemplate?: string;
+	} | null;
 	readonly upstream:
 		| {
 				readonly mode: "fake_script";
@@ -185,9 +194,30 @@ export interface PodaV01MissionResult {
 		readonly observedGrossTokens: number | null;
 		readonly observedNewTokens: number | null;
 		readonly processTermination: string;
+		readonly interruptionCause?: string | null;
+		readonly nativeActivityEventsObserved?: number | null;
+		readonly nativeActivityEventSemantics?: string | null;
+		readonly piRetryEffectiveConfig?: PodaExecutorResponse["piRetryEffectiveConfig"];
 		readonly verification: VerificationStageResult | null;
 	}[];
 	readonly verification: PodaTwoPhaseVerificationEvidence | null;
+	readonly supervisedCycle?: {
+		readonly enabled: boolean;
+		readonly earlyFinished: boolean;
+		readonly correctionsGenerated: number;
+		readonly stopReason: string;
+		readonly attempts: readonly {
+			readonly attempt: number;
+			readonly kind: "planned" | "corrective";
+			readonly promptSha256: string;
+			readonly nativeSessionId: string | null;
+			readonly executorOk: boolean;
+			readonly verificationExecuted: boolean;
+			readonly verifiedPass: boolean | null;
+			readonly defectsCount: number | null;
+			readonly defectFeedback: readonly string[];
+		}[];
+	} | null;
 	readonly pellizco: {
 		readonly status: "independent_verdict_pass" | "rejected" | "not_evaluated";
 		readonly reasons: readonly string[];
@@ -255,6 +285,7 @@ class PodaTwoPhaseVerificationAdapter implements PodaVerifierAdapter {
 			readonly workspacePath: string;
 			readonly baselineWorkspacePath: string;
 			readonly totalTurns: number;
+			readonly verifyEveryTurn?: boolean;
 			readonly criteria: PodaVerifierCriteria;
 			readonly candidateExecutor: PodaVerifierArtifactSource;
 			readonly evaluator: PodaVerifierArtifactSource;
@@ -283,7 +314,7 @@ class PodaTwoPhaseVerificationAdapter implements PodaVerifierAdapter {
 				notes: ["mission_cancelled_before_verification"],
 			};
 		}
-		if (this.calls < this.options.totalTurns) {
+		if (!this.options.verifyEveryTurn && this.calls < this.options.totalTurns) {
 			return {
 				executed: false,
 				verifierId: this.verifierId,
@@ -626,6 +657,31 @@ async function runRevocationProbe(options: {
 	}
 }
 
+function sanitizePodaDefectFeedback(reasons: readonly unknown[], maxChars: number): string[] {
+	const out: string[] = [];
+	let used = 0;
+	for (const raw of reasons.slice(0, 16)) {
+		const clean = String(raw ?? "")
+			.replace(/[\u0000-\u001f\u007f]+/g, " ")
+			.replace(/\s+/g, " ")
+			.trim()
+			.slice(0, 400);
+		if (!clean) continue;
+		if (used + clean.length + 2 > maxChars) break;
+		out.push(`- ${clean}`);
+		used += clean.length + 2;
+	}
+	return out;
+}
+
+function buildPodaCorrectivePrompt(feedback: readonly string[], template?: string): string {
+	const base =
+		template ??
+		"Corrective turn. The controller ran protected build, tests and acceptance and they failed. Fix only the concrete verified defects listed below inside the authorized paths. Use only the provided read/write/edit file tools; the controller runs verification again. Do not modify protected verifier artifacts, acceptance criteria, package.json or tsconfig.";
+	const list = feedback.length > 0 ? feedback.join("\n") : "- No sanitized defects were reported; stop and leave evidence.";
+	return `${base}\n\nSanitized controller verification feedback:\n${list}`;
+}
+
 function buildOperatorReport(result: Omit<PodaV01MissionResult, "operatorReport">): string {
 	const lines = [
 		`PODA v0.1 mission ${result.missionId}: ${result.status.toUpperCase()}`,
@@ -713,6 +769,11 @@ export async function runPodaV01Mission(options: {
 					: "authorizationRegistryPath override is only permitted with explicit offline rehearsal",
 			);
 		}
+		const canonicalRegistryPath = resolvePodaCanonicalAuthorizationRegistryPath();
+		if (options.offlineRehearsal !== true) {
+			const registryCheck = inspectPodaAuthorizationRegistry(canonicalRegistryPath, { requireExisting: true });
+			if (!registryCheck.ok) authorizationReasons.push(...registryCheck.reasons);
+		}
 		const credential = options.brokerProviderCredential?.trim() ?? "";
 		if (!credential) authorizationReasons.push("live path requires the broker-only credential from protected stdin");
 		if (!options.quotaReader) authorizationReasons.push("live path requires a fresh quota reader before every turn");
@@ -772,7 +833,8 @@ export async function runPodaV01Mission(options: {
 							registryPath:
 								options.offlineRehearsal === true && options.authorizationRegistryPath
 									? options.authorizationRegistryPath
-									: join(getIduHome(), "poda", "live-authorization-registry.json"),
+									: canonicalRegistryPath,
+							requireExistingRegistry: options.offlineRehearsal !== true,
 						});
 						authorizationReasons.push(...consumed.reasons);
 						if (consumed.consumed) {
@@ -901,6 +963,32 @@ export async function runPodaV01Mission(options: {
 	let turnsDispatched = 0;
 	let status: PodaV01MissionResult["status"] = "failed";
 	const reasons: string[] = [];
+	const supervised = spec.supervisedCycle?.enabled === true;
+	const supervisedMaxAttempts = supervised
+		? Math.max(
+				1,
+				Math.min(
+					spec.missionContract.budget.maxTurns,
+					spec.supervisedCycle?.maxAttempts ?? spec.missionContract.budget.maxTurns,
+				),
+			)
+		: spec.turns.length;
+	const supervisedFeedbackChars = spec.supervisedCycle?.maxFeedbackChars ?? 4000;
+	const supervisedAttempts: Array<{
+		readonly attempt: number;
+		readonly kind: "planned" | "corrective";
+		readonly promptSha256: string;
+		readonly nativeSessionId: string | null;
+		readonly executorOk: boolean;
+		readonly verificationExecuted: boolean;
+		readonly verifiedPass: boolean | null;
+		readonly defectsCount: number | null;
+		readonly defectFeedback: readonly string[];
+	}> = [];
+	let supervisedStopReason = supervised ? "not_started" : "not_enabled";
+	let supervisedCorrections = 0;
+	let supervisedEarlyFinished = false;
+	let lastSupervisedFeedback: string[] = [];
 
 	try {
 		const prepared = prepareWorkspace(spec, missionDir);
@@ -1017,6 +1105,12 @@ export async function runPodaV01Mission(options: {
 				? { source: spec.executor.dependencySourceDir, target: "/workspace/node_modules" }
 				: null,
 			maxWallClockMs: spec.executor.maxWallClockMs,
+			remainingNativeActivityEvents: () =>
+				Math.max(
+					0,
+					spec.missionContract.budget.maxNativeActivityEvents -
+						(ledger?.usage.nativeActivityEvents ?? 0),
+				),
 			abortSignal: abortController.signal,
 			docker,
 			onToolEvent: (event) => {
@@ -1041,6 +1135,7 @@ export async function runPodaV01Mission(options: {
 			workspacePath: workspace,
 			baselineWorkspacePath: baselineWorkspace,
 			totalTurns: spec.turns.length,
+			verifyEveryTurn: spec.supervisedCycle?.enabled === true,
 			criteria: spec.verification.criteria,
 			candidateExecutor: spec.verification.candidateExecutor,
 			evaluator: spec.verification.evaluator,
@@ -1103,8 +1198,11 @@ export async function runPodaV01Mission(options: {
 			},
 		});
 
-		for (let index = 0; index < spec.turns.length; index += 1) {
-			if (abortController.signal.aborted) break;
+		for (let index = 0; index < supervisedMaxAttempts; index += 1) {
+			if (abortController.signal.aborted) {
+				if (supervised) supervisedStopReason = "cancelled";
+				break;
+			}
 			const preTurnBudgetReasons = evaluatePodaPreTurnBudgetGuard(
 				ledger.usage,
 				spec.missionContract.budget,
@@ -1117,6 +1215,7 @@ export async function runPodaV01Mission(options: {
 			});
 			if (preTurnBudgetReasons.length > 0) {
 				reasons.push(...preTurnBudgetReasons);
+				if (supervised) supervisedStopReason = "budget_or_limit_guard";
 				break;
 			}
 			if (liveContext) {
@@ -1135,24 +1234,59 @@ export async function runPodaV01Mission(options: {
 					});
 					if (!before.ok) {
 						reasons.push(...before.reasons);
+						if (supervised) supervisedStopReason = "billing_gate";
 						abort("billing_gate");
 						break;
 					}
 				} catch (err) {
 					reasons.push(`fresh quota/billing probe failed before turn: ${err instanceof Error ? err.message : String(err)}`);
+					if (supervised) supervisedStopReason = "billing_probe_failed";
 					abort("billing_probe_failed");
 					break;
 				}
 			}
 			const turn = index + 1;
-			emit("turn_started", { turn, promptBytes: Buffer.byteLength(spec.turns[index].prompt) });
+			const turnKind: "planned" | "corrective" = index < spec.turns.length ? "planned" : "corrective";
+			let turnPrompt: string;
+			if (!supervised) {
+				turnPrompt = spec.turns[Math.min(index, spec.turns.length - 1)].prompt;
+			} else if (index < spec.turns.length) {
+				turnPrompt = spec.turns[index].prompt;
+				if (lastSupervisedFeedback.length > 0) {
+					turnPrompt += `\n\nSanitized controller verification feedback:\n${lastSupervisedFeedback.join("\n")}`;
+				}
+			} else {
+				if (lastSupervisedFeedback.length === 0) {
+					supervisedStopReason = "no_actionable_defects";
+					break;
+				}
+				turnPrompt = buildPodaCorrectivePrompt(
+					lastSupervisedFeedback,
+					spec.supervisedCycle?.correctivePromptTemplate,
+				);
+				supervisedCorrections += 1;
+				emit("corrective_turn_generated", {
+					turn,
+					correctionNumber: supervisedCorrections,
+					feedbackCount: lastSupervisedFeedback.length,
+				});
+			}
+			emit("turn_started", { turn, promptBytes: Buffer.byteLength(turnPrompt), kind: turnKind });
+			if (supervised) {
+				emit("supervised_cycle_attempt", {
+					attempt: turn,
+					kind: turnKind,
+					promptSha256: sha256(turnPrompt),
+					feedbackCount: lastSupervisedFeedback.length,
+				});
+			}
 			turnsDispatched += 1;
 			const candidate = buildCandidate(spec);
 			let result: PodaConversationTurn;
 			try {
 				result = await controller.handleTurn({
 					taskId: missionId,
-					prompt: spec.turns[index].prompt,
+					prompt: turnPrompt,
 					taskClass: "small_edit",
 					requiresWrite: true,
 					divisible: false,
@@ -1160,10 +1294,11 @@ export async function runPodaV01Mission(options: {
 					requestedDataClass: spec.missionContract.dataClass,
 					candidates: [candidate],
 					zeroOptionalComponents: true,
-					expectedTurns: spec.turns.length,
+					expectedTurns: supervisedMaxAttempts,
 				});
 			} catch (err) {
 				reasons.push(`turn ${turn} controller error: ${err instanceof Error ? err.message : String(err)}`);
+				if (supervised) supervisedStopReason = "controller_error";
 				break;
 			}
 			turnResults.push(result);
@@ -1193,10 +1328,26 @@ export async function runPodaV01Mission(options: {
 				changedFiles: executorResponse?.changedFiles ?? [],
 				nativeSessionId: executorResponse?.nativeSessionId ?? null,
 				processTermination: executorResponse?.processTermination ?? null,
+				interruptionCause: executorResponse?.interruptionCause ?? null,
+				nativeActivityEventsObserved: executorResponse?.nativeActivityEventsObserved ?? null,
+				nativeActivityEventSemantics: executorResponse?.nativeActivityEventSemantics ?? null,
+				piRetryEffectiveConfig: executorResponse?.piRetryEffectiveConfig ?? null,
 				observedGrossTokens: executorResponse?.observedGrossTokens ?? null,
 				observedNewTokens: executorResponse?.observedNewTokens ?? null,
 			});
 			if (executorResponse) {
+				if (executorResponse.interruptionCause === "native_activity_limit") {
+					const observed = executorResponse.nativeActivityEventsObserved ?? executorResponse.streamStepEventsObserved ?? 0;
+					reasons.push(
+						`block.maxNativeActivityEvents exceeded during turn ${turn} (observed ${observed} native activity events); reactive cancellation`,
+					);
+					emit("budget_reactive_abort", {
+						turn,
+						reason: "native_activity_limit",
+						nativeActivityEventsObserved: observed,
+						maxNativeActivityEvents: spec.missionContract.budget.maxNativeActivityEvents,
+					});
+				}
 				if (executorResponse.summary.includes("memory_candidates")) {
 					const parsedProposals = parsePodaWorkerMemoryProposals({
 						text: executorResponse.summary,
@@ -1239,9 +1390,16 @@ export async function runPodaV01Mission(options: {
 							cumulativeWeeklyPp: after.cumulativeWeeklyPp,
 							reasons: after.reasons,
 						});
+						const priorProvider = ledger.usage.providerUsagePp.commandcode ?? { shortPp: 0, weeklyPp: 0 };
 						providerDelta = {
-							shortPp: after.delta5hPp ?? 0,
-							weeklyPp: after.deltaWeeklyPp ?? 0,
+							shortPp:
+								after.observedAccount5hPp === null
+									? null
+									: Math.max(0, Math.round((after.observedAccount5hPp - (priorProvider.shortPp ?? 0)) * 100) / 100),
+							weeklyPp:
+								after.observedAccountWeeklyPp === null
+									? null
+									: Math.max(0, Math.round((after.observedAccountWeeklyPp - (priorProvider.weeklyPp ?? 0)) * 100) / 100),
 						};
 						if (!after.ok) {
 							reasons.push(...after.reasons);
@@ -1258,7 +1416,10 @@ export async function runPodaV01Mission(options: {
 					grossTokens: executorResponse.observedGrossTokens ?? 0,
 					newTokens: executorResponse.observedNewTokens ?? 0,
 					wallClockMs: executorResponse.latencyMs ?? 0,
-					nativeActivityEvents: executorResponse.streamStepEventsObserved ?? 0,
+					nativeActivityEvents:
+						executorResponse.nativeActivityEventsObserved ??
+						executorResponse.streamStepEventsObserved ??
+						0,
 					...(providerDelta
 						? { providerUsagePpDelta: { commandcode: providerDelta } }
 						: {}),
@@ -1287,8 +1448,72 @@ export async function runPodaV01Mission(options: {
 					notes: result.verification.notes,
 				});
 			}
+			if (supervised) {
+				const verification = result.verification;
+				const feedback =
+					verification?.executed === true && verification.verifiedPass === false
+						? sanitizePodaDefectFeedback(verification.notes ?? [], supervisedFeedbackChars)
+						: [];
+				if (feedback.length > 0) {
+					lastSupervisedFeedback = feedback;
+				} else if (verification?.executed === true && verification.verifiedPass === true) {
+					lastSupervisedFeedback = [];
+				}
+				supervisedAttempts.push({
+					attempt: turn,
+					kind: turnKind,
+					promptSha256: sha256(turnPrompt),
+					nativeSessionId: executorResponse?.nativeSessionId ?? null,
+					executorOk: Boolean(executorResponse?.ok),
+					verificationExecuted: Boolean(verification?.executed),
+					verifiedPass: verification?.verifiedPass ?? null,
+					defectsCount: verification?.defectsCount ?? null,
+					defectFeedback: feedback,
+				});
+				emit("supervised_cycle_attempt_result", {
+					attempt: turn,
+					kind: turnKind,
+					executorOk: Boolean(executorResponse?.ok),
+					verificationExecuted: Boolean(verification?.executed),
+					verifiedPass: verification?.verifiedPass ?? null,
+					defectsCount: verification?.defectsCount ?? null,
+					feedbackCount: feedback.length,
+				});
+				if (!(executorResponse?.ok ?? false)) {
+					supervisedStopReason =
+						executorResponse?.interruptionCause === "native_activity_limit"
+							? "native_activity_limit"
+							: "executor_failed";
+					break;
+				}
+				if (!verification?.executed) {
+					supervisedStopReason = "verification_unavailable";
+					break;
+				}
+				if (verification.verifiedPass === true) {
+					supervisedEarlyFinished = true;
+					supervisedStopReason = "criteria_satisfied";
+					emit("supervised_cycle_stop", {
+						attempt: turn,
+						reason: supervisedStopReason,
+						earlyFinished: true,
+					});
+					break;
+				}
+				if (turn >= supervisedMaxAttempts) {
+					supervisedStopReason = "max_attempts_reached";
+					break;
+				}
+				if (turn >= spec.turns.length && feedback.length === 0) {
+					supervisedStopReason = "no_actionable_defects";
+					break;
+				}
+			}
 			if (abortController.signal.aborted) break;
 			if (!(executorResponse?.ok ?? false)) break;
+		}
+		if (supervised && supervisedStopReason === "not_started") {
+			supervisedStopReason = turnResults.length >= supervisedMaxAttempts ? "max_attempts_reached" : "stopped";
 		}
 		await waitForBrokerSettled(broker);
 		let accounting = broker.readAccounting();
@@ -1365,8 +1590,12 @@ export async function runPodaV01Mission(options: {
 		const verification = verifierAdapter.lastEvidence;
 		const capViolations = evaluatePodaBudgetCaps(ledger.usage, budgetShape);
 		const changedFiles = turnEvidence.flatMap((turn) => turn.changedFiles);
-		const turnOk = turnResults.length === spec.turns.length &&
-			turnResults.every((_turn, index) => Boolean(recordedResponses[index]?.ok));
+		const turnOk = supervised
+			? turnResults.length > 0 &&
+				turnResults.every((_turn, index) => Boolean(recordedResponses[index]?.ok)) &&
+				verification?.passed === true
+			: turnResults.length === spec.turns.length &&
+				turnResults.every((_turn, index) => Boolean(recordedResponses[index]?.ok));
 		if (!turnOk && !cancelReason) reasons.push("one or more mission turns did not complete successfully");
 		if (verification && !verification.passed) reasons.push(...verification.reasons);
 		if (!verification && !cancelReason) reasons.push("independent verification did not execute");
@@ -1509,10 +1738,23 @@ export async function runPodaV01Mission(options: {
 					observedGrossTokens: executorResponse?.observedGrossTokens ?? null,
 					observedNewTokens: executorResponse?.observedNewTokens ?? null,
 					processTermination: executorResponse?.processTermination ?? "unknown",
+					interruptionCause: executorResponse?.interruptionCause ?? null,
+					nativeActivityEventsObserved: executorResponse?.nativeActivityEventsObserved ?? null,
+					nativeActivityEventSemantics: executorResponse?.nativeActivityEventSemantics ?? null,
+					piRetryEffectiveConfig: executorResponse?.piRetryEffectiveConfig ?? null,
 					verification: verificationResults[index] ?? null,
 				};
 			}),
 			verification,
+			supervisedCycle: supervised
+				? {
+						enabled: true,
+						earlyFinished: supervisedEarlyFinished,
+						correctionsGenerated: supervisedCorrections,
+						stopReason: supervisedStopReason,
+						attempts: supervisedAttempts,
+					}
+				: null,
 			pellizco,
 			broker: {
 				upstreamMode: statusSnapshot?.upstreamMode ?? "fake_script",

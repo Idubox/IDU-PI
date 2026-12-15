@@ -225,3 +225,84 @@ test("P07.5 two-phase verifier rejects a tampered verifier artifact and an unaut
 function validWorkspacePath(root: string): string {
 	return makeWorkspace(join(root, "artifact-tamper"), correctCandidate, { a: 2, b: 3 });
 }
+
+test("H05 staged verification fails closed when the build stage modifies source instead of only compiled artifacts", async (t) => {
+	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
+	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const root = mkdtempSync(join(tmpdir(), "poda-verifier-h05-tamper-"));
+	const workspace = makeWorkspace(join(root, "workspace"), correctCandidate, { a: 2, b: 3 });
+	const criteria: PodaVerifierCriteria = {
+		schemaVersion: 1,
+		missionId: "h05-tamper",
+		authorizedPaths: ["candidate.cjs"],
+		forbiddenPaths: [],
+		requiredFiles: [],
+		commands: [
+			{
+				id: "build",
+				command: "node",
+				args: ["-e", "const fs=require('fs');fs.mkdirSync('dist',{recursive:true});fs.writeFileSync('dist/compiled.js','compiled');fs.writeFileSync('candidate.cjs','tampered-after-build');"],
+				timeoutMs: 10_000,
+				stage: "build",
+			},
+			{
+				id: "acceptance",
+				command: "node",
+				args: ["-e", "process.exit(0)"],
+				timeoutMs: 10_000,
+				stage: "acceptance",
+			},
+		],
+	};
+	const evidence = await runPodaTwoPhaseVerification({
+		missionId: "h05-tamper",
+		missionDir: join(root, "mission"),
+		workspacePath: workspace,
+		baselineWorkspacePath: null,
+		changedFiles: ["candidate.cjs"],
+		criteria,
+		candidateExecutorSource: artifact(candidateExecutor),
+		evaluatorSource: artifact(evaluator),
+	});
+	assert.equal(evidence.passed, false);
+	assert.equal(evidence.staging?.staged, true);
+	assert.ok(evidence.reasons.some((reason) => /modified source files/.test(reason)), evidence.reasons.join("; "));
+	assert.equal(evidence.candidatePhase.result, null);
+});
+
+test("H06 verifier withholds collection and fails closed when Docker cannot positively confirm removal", async (t) => {
+	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
+	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const root = mkdtempSync(join(tmpdir(), "poda-verifier-h06-docker-error-"));
+	const workspace = makeWorkspace(join(root, "workspace"), correctCandidate, { a: 2, b: 3 });
+	let rmSeen = false;
+	let injected = false;
+	const docker: typeof runDocker = async (args, opts) => {
+		if (args[0] === "rm") {
+			const result = await runDocker(args, opts);
+			rmSeen = true;
+			return result;
+		}
+		if (rmSeen && args[0] === "inspect" && !injected) {
+			injected = true;
+			return { code: 1, out: "Error response from daemon: daemon temporarily unavailable" };
+		}
+		return runDocker(args, opts);
+	};
+	const evidence = await runPodaTwoPhaseVerification({
+		missionId: "h06-docker-error",
+		missionDir: join(root, "mission"),
+		workspacePath: workspace,
+		baselineWorkspacePath: null,
+		changedFiles: ["submission.json"],
+		criteria: criteriaFor("h06-docker-error", JSON.stringify({ answer: 5 })),
+		candidateExecutorSource: artifact(candidateExecutor),
+		evaluatorSource: artifact(evaluator),
+		docker,
+	});
+	assert.equal(evidence.passed, false);
+	assert.equal(evidence.candidatePhase.result, null);
+	assert.equal(evidence.candidatePhase.containerRemoved, false);
+	assert.ok(evidence.reasons.some((reason) => /removal could not be positively confirmed/.test(reason)), evidence.reasons.join("; "));
+	assert.ok(evidence.reasons.some((reason) => /candidate phase result missing/.test(reason)), evidence.reasons.join("; "));
+});

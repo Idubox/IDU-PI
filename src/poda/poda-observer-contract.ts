@@ -218,19 +218,43 @@ export interface PodaObserverInput {
  *   fabricating numbers/booleans. Missing optional input becomes explicit
  *   `unknown`/empty structures (`engram.state="unknown"`, unknown usage fields,
  *   empty changes/evidence/cerebelo decisions/pellizco lists).
- * - `applyJournalEvent(view, event)` is pure and idempotent: repeated identical
- *   events (same missionId/at/type/data) must not duplicate tools, responses,
- *   decisions or counts. `tool_event.data.executorId`, when present, selects the
- *   target agent; otherwise append to the first agent. Tool entries keep the
- *   event's `at` timestamp.
+ * - `applyJournalEvent(view, event)` is pure and idempotent using the canonical
+ *   event key from `podaObserverEventKey(event)` (`appliedEventKeys` MUST match
+ *   that key format exactly, in application order, without duplicates). Repeated
+ *   identical events (same missionId/at/type/data) must return an equal view
+ *   without duplicating tools, responses, decisions, keys or counters. Supported
+ *   state-mutating events:
+ *   - `tool_event`: `data.executorId` (when present) selects the target agent,
+ *     otherwise the first agent; append one tool entry `{toolName, path, isError,
+ *     at: event.at}`.
+ *   - `executor_response`: append one conversation entry `{role:"assistant",
+ *     text: String(data.summary || ""), at: event.at}`; preserve existing entries.
+ *   - `controller_decision`: append one Cerebelo decision with `id` from
+ *     `data.decisionId`/`data.id` (or `"unknown"`), `route`/`reason` mapped to
+ *     `PodaObserverKnown<string>` (`unknown` when absent), and `constraints` as
+ *     an array of strings (empty when absent); preserve existing decisions.
+ *   Other event types may append their key but must not corrupt existing state.
  * - Each required side card has a non-empty title, a boolean `collapsed`, and
- *   at least one line of text.
+ *   at least one line of text. Card lines and the HTML card element for a section
+ *   must contain that section's own values (known values exact, `unknown` per
+ *   missing field, legitimate `0` as `0`); terminal output includes each side
+ *   card's lines verbatim alongside its sections.
  * - Terminal and HTML renderers expose every required side card and section,
  *   preserve public responses per agent, show collapsible panels, represent
  *   unknown values as `unknown`, render legitimate zero values as `0`, and keep
- *   API-equivalent, additional spend, included credits and quota separate. HTML
- *   includes `data-card="<id>"` markers, `<details>/<summary>` collapsible panels,
- *   and the dark Gentle Shell theme attribute `data-theme="gentle-shell-dark"`.
+ *   API-equivalent, additional spend, included credits and quota separate.
+ * - HTML safety: every dynamic text value (agent/session ids, public responses,
+ *   conversation text, tool paths, backpack/change/evidence/Engram/Cerebelo/
+ *   Pellizco strings, card lines) MUST be HTML-escaped (`&`, `<`, `>`, `"`, `'`)
+ *   so it is rendered only as text. HTML includes `data-card="<id>"` markers,
+ *   `<details>/<summary>` collapsible panels, and the dark Gentle Shell theme
+ *   attribute `data-theme="gentle-shell-dark"`. Only safe structural tags
+ *   (`html`, `head`, `style`, `body`, `header`, `main`, `section`, `article`,
+ *   `div`, `span`, `h1`-`h6`, `p`, `ul`, `ol`, `li`, `pre`, `code`, `details`,
+ *   `summary`, `table`, `thead`, `tbody`, `tr`, `th`, `td`, `strong`, `em`,
+ *   `br`, `hr`) and safe attributes (`data-card`, `data-theme`, `class`, `id`,
+ *   `open`, `style` without url/expression/import) may be emitted; dynamic data
+ *   must never create tags, event handlers or active content.
  * - The observer is passive: no inference, network, child processes or writes.
  */
 export function podaObserverEventKey(event: PodaJournalEvent): string {

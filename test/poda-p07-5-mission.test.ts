@@ -286,3 +286,190 @@ test("P07.5 mission deadline aborts an in-flight mission and records the deadlin
 	assert.equal((result.broker.tokenRevocationEvidence as { status?: number } | null)?.status, 401);
 	assert.equal(result.containers.every((container) => container.containerRemoved), true);
 });
+
+test("H13 transient upstream error is not retried by Pi and records effective retry config", async (t) => {
+	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
+	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const root = mkdtempSync(join(tmpdir(), "poda-mission-transient-error-"));
+	const options = commonOptions(root);
+	const result = asResult(await runPodaV01Mission({
+		spec: buildPodaV01DemoMission({
+			...options,
+			missionId: "poda-h13-transient-error",
+			budgetOverride: { maxTurns: 1, maxGenerativeProcesses: 1 },
+			turnsOverride: [{ prompt: "Transient upstream error must not trigger hidden retries." }],
+			scriptOverride: [{ type: "error", statusCode: 503 }],
+		}),
+		operatorId: options.operatorId,
+		authorizationReference: options.authorizationReference,
+		missionRootDir: join(root, "missions"),
+	}));
+	assert.equal(result.status, "failed");
+	const failedRequests = result.broker.requests.filter((record) => record.status !== undefined);
+	assert.equal(failedRequests.length, 1, `expected exactly one upstream request without retries, got ${failedRequests.length}`);
+	assert.equal(failedRequests[0]?.status, "failed");
+	assert.equal(failedRequests[0]?.reason, "scripted_transient_error");
+	assert.equal(result.containers[0]?.piRetryEffectiveConfig?.enabled, false);
+	assert.equal(result.containers[0]?.piRetryEffectiveConfig?.maxRetries, 0);
+	assert.equal(result.turns[0]?.piRetryEffectiveConfig?.enabled, false);
+	assert.equal(result.containers[0]?.containerRemoved, true);
+});
+
+test("H13 native activity budget is enforced reactively during a turn, not only between turns", async (t) => {
+	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
+	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const root = mkdtempSync(join(tmpdir(), "poda-mission-activity-limit-"));
+	const options = commonOptions(root);
+	const result = asResult(await runPodaV01Mission({
+		spec: buildPodaV01DemoMission({
+			...options,
+			missionId: "poda-h13-activity-limit",
+			budgetOverride: {
+				maxTurns: 1,
+				maxGenerativeProcesses: 1,
+				maxGrossTokens: 20000,
+				maxNewTokens: 16000,
+				maxNativeActivityEvents: 2,
+			},
+			turnsOverride: [{ prompt: "Exceed the native activity event budget during the turn." }],
+			scriptOverride: [
+				{
+					type: "tool_calls",
+					toolCalls: [
+						{ id: "call_read_memory", name: "read", arguments: { path: "/memory/mission-note.txt" } },
+						{ id: "call_read_other_arm", name: "read", arguments: { path: "/memory/other-arm.txt" } },
+						{ id: "call_write_observer", name: "write", arguments: { path: "observer-output.txt", content: "PODA_OBSERVER_V01" } },
+					],
+					usage: { input: 240, cached: 0, output: 48 },
+				},
+				{ type: "message", text: "Should not complete after reactive abort.", usage: { input: 20, cached: 0, output: 5 } },
+			],
+		}),
+		operatorId: options.operatorId,
+		authorizationReference: options.authorizationReference,
+		missionRootDir: join(root, "missions"),
+	}));
+	assert.equal(result.status, "failed");
+	assert.ok(result.reasons.some((reason) => /block\.maxNativeActivityEvents exceeded during turn 1.*reactive cancellation/.test(reason)), result.reasons.join("; "));
+	assert.equal(result.turns.length, 1);
+	assert.equal(result.turns[0]?.interruptionCause, "native_activity_limit");
+	assert.equal(result.turns[0]?.processTermination, "reactive_limit_abort");
+	assert.ok((result.turns[0]?.nativeActivityEventsObserved ?? 0) >= 3);
+	assert.equal(result.turns[0]?.nativeActivityEventSemantics, "unique_assistant_message_end_plus_unique_tool_call");
+	assert.equal(result.containers[0]?.containerRemoved, true);
+	assert.ok(result.containers[0]?.abortedReason === "native_activity_limit");
+});
+
+test("H10 supervised cycle rejects a defect, dispatches a corrective turn from sanitized evidence and finishes early on PASS", async (t) => {
+	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
+	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const root = mkdtempSync(join(tmpdir(), "poda-mission-h10-supervised-"));
+	const options = commonOptions(root);
+	const missionId = "poda-h10-supervised-cycle";
+	const base = buildPodaV01DemoMission({
+		...options,
+		missionId,
+		budgetOverride: {
+			maxTurns: 3,
+			maxGenerativeProcesses: 3,
+			maxGrossTokens: 20000,
+			maxNewTokens: 16000,
+			maxWallClockMs: 180000,
+			maxNativeActivityEvents: 40,
+		},
+		turnsOverride: [{ prompt: "Write the authorized output fixture; the controller verifies every attempt." }],
+		scriptOverride: [
+			{
+				type: "tool_calls",
+				toolCalls: [{ id: "call_write_bad", name: "write", arguments: { path: "observer-output.txt", content: "WRONG_OUTPUT" } }],
+				usage: { input: 100, cached: 0, output: 20 },
+			},
+			{ type: "message", text: "Attempt 1 wrote the wrong output.", usage: { input: 30, cached: 0, output: 8 } },
+			{
+				type: "tool_calls",
+				toolCalls: [{ id: "call_write_good", name: "write", arguments: { path: "observer-output.txt", content: "PODA_OBSERVER_V01" } }],
+				usage: { input: 120, cached: 0, output: 24 },
+			},
+			{ type: "message", text: "Corrective attempt fixed the verified defect.", usage: { input: 36, cached: 0, output: 10 } },
+		],
+	});
+	const spec = {
+		...base,
+		missionContract: {
+			...base.missionContract,
+			missionId,
+			acceptanceCriteria: ["The controller verifies each attempt, rejects WRONG_OUTPUT, sends sanitized defects and finishes early on PASS."],
+		},
+		turns: [{ prompt: "Write the authorized output fixture; the controller verifies every attempt." }],
+		supervisedCycle: { enabled: true, maxAttempts: 3, maxFeedbackChars: 1200 },
+		upstream: {
+			mode: "fake_script" as const,
+			script: [
+				{
+					type: "tool_calls" as const,
+					toolCalls: [{ id: "call_write_bad", name: "write", arguments: { path: "observer-output.txt", content: "WRONG_OUTPUT" } }],
+					usage: { input: 100, cached: 0, output: 20 },
+				},
+				{ type: "message" as const, text: "Attempt 1 wrote the wrong output.", usage: { input: 30, cached: 0, output: 8 } },
+				{
+					type: "tool_calls" as const,
+					toolCalls: [{ id: "call_write_good", name: "write", arguments: { path: "observer-output.txt", content: "PODA_OBSERVER_V01" } }],
+					usage: { input: 120, cached: 0, output: 24 },
+				},
+				{ type: "message" as const, text: "Corrective attempt fixed the verified defect.", usage: { input: 36, cached: 0, output: 10 } },
+			],
+			cacheSimulated: true as const,
+		},
+		verification: {
+			...base.verification,
+			criteria: {
+				schemaVersion: 1 as const,
+				missionId,
+				authorizedPaths: ["observer-output.txt"],
+				forbiddenPaths: ["package.json", "tsconfig.json"],
+				generatedPaths: ["dist/**"],
+				requiredFiles: [{ path: "observer-output.txt", containsText: "PODA_OBSERVER_V01" }],
+				commands: [
+					{
+						id: "build",
+						command: "node",
+						args: ["-e", "const fs=require('fs');fs.mkdirSync('dist',{recursive:true});fs.writeFileSync('dist/built.txt','ok');"],
+						timeoutMs: 10_000,
+						stage: "build" as const,
+					},
+					{ id: "test", command: "node", args: ["-e", "process.exit(0)"], timeoutMs: 10_000, stage: "test" as const },
+					{ id: "acceptance", command: "node", args: ["-e", "process.exit(0)"], timeoutMs: 10_000, stage: "acceptance" as const },
+				],
+			},
+		},
+	};
+	const result = asResult(await runPodaV01Mission({
+		spec,
+		operatorId: options.operatorId,
+		authorizationReference: options.authorizationReference,
+		missionRootDir: join(root, "missions"),
+	}));
+	assert.equal(result.status, "completed", result.reasons.join("; "));
+	assert.equal(result.verification?.passed, true);
+	const cycle = result.supervisedCycle;
+	assert.ok(cycle);
+	assert.equal(cycle.earlyFinished, true);
+	assert.equal(cycle.stopReason, "criteria_satisfied");
+	assert.equal(cycle.correctionsGenerated, 1);
+	assert.equal(cycle.attempts.length, 2);
+	assert.equal(cycle.attempts[0]?.kind, "planned");
+	assert.equal(cycle.attempts[0]?.verificationExecuted, true);
+	assert.equal(cycle.attempts[0]?.verifiedPass, false);
+	assert.ok((cycle.attempts[0]?.defectsCount ?? 0) > 0);
+	assert.ok((cycle.attempts[0]?.defectFeedback?.length ?? 0) > 0);
+	assert.equal(cycle.attempts[1]?.kind, "corrective");
+	assert.equal(cycle.attempts[1]?.verifiedPass, true);
+	assert.equal(result.turns.length, 2);
+	assert.equal(result.containers.length, 2);
+	assert.equal(result.turns[0]?.nativeSessionId, result.turns[1]?.nativeSessionId);
+	assert.equal(result.containers.every((container) => container.containerRemoved), true);
+	assert.equal(result.isolation.leftoversFound, false);
+	const journal = readFileSync(result.journalPath!, "utf8");
+	assert.match(journal, /corrective_turn_generated/);
+	assert.match(journal, /supervised_cycle_attempt_result/);
+});

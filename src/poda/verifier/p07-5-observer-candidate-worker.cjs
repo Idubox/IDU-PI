@@ -38,7 +38,23 @@ function emit(token, payload) {
 	captured.writeStdout('PODA_OBSERVER_WORKER_RESULT:' + token + ':' + captured.stringify(payload) + '\n');
 }
 
-function main() {
+async function loadCandidate(candidatePath) {
+	try {
+		return require(candidatePath);
+	} catch (err) {
+		const code = err && err.code ? err.code : '';
+		const message = String((err && err.message) || err);
+		if (code === 'ERR_REQUIRE_ESM' || /require\(\) of ES Module|ES Module/i.test(message)) {
+			const { pathToFileURL } = require('url');
+			const imported = await import(pathToFileURL(candidatePath).href);
+			const merged = { ...(imported && imported.default && typeof imported.default === 'object' ? imported.default : {}), ...imported };
+			return merged;
+		}
+		throw err;
+	}
+}
+
+async function main() {
 	let token = '';
 	let payload = null;
 	try {
@@ -56,12 +72,12 @@ function main() {
 		return;
 	}
 	const input = payload.input;
-	const incrementalEvent = payload.incrementalEvent;
+	const incrementalEvents = Array.isArray(payload.incrementalEvents) ? payload.incrementalEvents : [];
 	const candidatePath = process.argv[2] || '/workspace/dist/src/poda/observer/index.js';
 	const inputSnapshotBefore = captured.stringify(input);
 	let result;
 	try {
-		const candidate = require(candidatePath);
+		const candidate = await loadCandidate(candidatePath);
 		const required = ['buildObserverView', 'applyJournalEvent', 'renderObserverTerminal', 'renderObserverHtml'];
 		for (const name of required) {
 			if (!candidate || typeof candidate[name] !== 'function') {
@@ -70,11 +86,14 @@ function main() {
 		}
 		const view = candidate.buildObserverView(input);
 		const viewSnapshotBefore = captured.stringify(view);
-		const updated = candidate.applyJournalEvent(view, incrementalEvent);
+		let current = view;
+		const incrementalViews = [];
+		for (const event of incrementalEvents) {
+			current = candidate.applyJournalEvent(current, event);
+			incrementalViews.push(current);
+		}
 		const viewSnapshotAfter = captured.stringify(view);
-		const updatedSnapshotFirst = captured.stringify(updated);
-		const duplicateUpdated = candidate.applyJournalEvent(updated, incrementalEvent);
-		const updatedSnapshotSecond = captured.stringify(duplicateUpdated);
+		const updated = current;
 		const initialTerminal = String(candidate.renderObserverTerminal(view));
 		const initialHtml = String(candidate.renderObserverHtml(view));
 		const updatedTerminal = String(candidate.renderObserverTerminal(updated));
@@ -83,8 +102,8 @@ function main() {
 		result = {
 			ok: true,
 			view,
+			incrementalViews,
 			updated,
-			duplicateUpdated,
 			terminal: initialTerminal,
 			html: initialHtml,
 			updatedTerminal,
@@ -92,7 +111,6 @@ function main() {
 			protocol: {
 				inputUnchanged: inputSnapshotBefore === inputSnapshotAfter,
 				viewNotMutated: viewSnapshotBefore === viewSnapshotAfter,
-				duplicateEventIdempotent: updatedSnapshotFirst === updatedSnapshotSecond,
 			},
 			observation: observationSnapshot(),
 		};
@@ -107,4 +125,9 @@ function main() {
 	captured.exit(0);
 }
 
-main();
+main().catch((err) => {
+	try {
+		emit('', { ok: false, error: String((err && err.message) || err) });
+	} catch (_) { /* ignore */ }
+	captured.exit(0);
+});

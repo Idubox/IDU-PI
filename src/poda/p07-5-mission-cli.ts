@@ -17,6 +17,7 @@ import { validatePodaMissionContract } from "./poda-mission-contract.js";
 import {
 	buildPodaMinimalLiveMissionSpec,
 	buildPodaObserverFirstMissionSpec,
+	PODA_OBSERVER_POLICY,
 	PODA_OBSERVER_REQUIRED_FILES,
 	PODA_OBSERVER_WORKSPACE_PLAN,
 } from "./p07-5-first-mission.js";
@@ -43,6 +44,24 @@ function getOpt(args: string[], flag: string): string | undefined {
 	return index >= 0 && args[index + 1] && !args[index + 1].startsWith("-")
 		? args[index + 1]
 		: undefined;
+}
+
+function canonicalJson(value: unknown): string {
+	if (value === null || typeof value !== "object") return JSON.stringify(value);
+	if (Array.isArray(value)) return `[${value.map((entry) => canonicalJson(entry)).join(",")}]`;
+	const record = value as Record<string, unknown>;
+	return `{${Object.keys(record)
+		.sort()
+		.map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
+		.join(",")}}`;
+}
+
+function sha256Value(value: unknown): string {
+	return createHash("sha256").update(canonicalJson(value)).digest("hex");
+}
+
+function sha256Bytes(value: Buffer | string): string {
+	return createHash("sha256").update(value).digest("hex");
 }
 
 function printMissionHelp(): void {
@@ -277,11 +296,63 @@ function prepareFirstMission(args: string[]): number {
 		getOpt(args, "--pi-package")
 		?? (detectedPiPackage && existsSync(detectedPiPackage) ? detectedPiPackage : "<PI_PACKAGE_DIR>");
 	const dependencySourceDir = resolve(getOpt(args, "--dependencies") ?? join(sourceRepo, "node_modules"));
+	const operatorId = getOpt(args, "--operator")?.trim() || "PENDING_OPERATOR";
+	const authorizationReference = getOpt(args, "--authorize")?.trim() || "PENDING_AUTHORIZATION";
+	const operatorLinked =
+		operatorId !== "PENDING_OPERATOR" && authorizationReference !== "PENDING_AUTHORIZATION";
 	const status = !sanitized.valid
 		? "blocked_by_sanitization"
 		: !approvedRevision
 			? "prepared_pending_approved_revision"
-			: "prepared_pending_operator_authorization";
+			: !operatorLinked
+				? "prepared_pending_operator_authorization"
+				: "prepared_inactive_ready_for_activation";
+	const activationFile = join(outputDir, "poda-first-selfdev-readonly-observer.activation-template.json");
+	const operatorArg = operatorLinked ? operatorId : "<OPERATOR_ID>";
+	const authorizeArg = operatorLinked ? authorizationReference : "<AUTHORIZATION_REF>";
+	let missionSpecSha256: string | null = null;
+	let activationTemplateSha256: string | null = null;
+	let activationTemplate: ReturnType<typeof buildPodaLiveActivationTemplate> | null = null;
+	let specForPlan: PodaV01MissionSpec | null = null;
+	if (sanitized.valid && approvedRevision) {
+		const spec = buildPodaObserverFirstMissionSpec({
+			verifierRepoRoot: verifierRepo,
+			approvedRevisionRef: "PODA-OBSERVER-APPROVED",
+			approvedRevisionSha: approvedRevision,
+			candidateExecutorArtifactPath: "src/poda/verifier/p07-5-candidate-executor.cjs",
+			evaluatorArtifactPath: "src/poda/verifier/p07-5-protected-evaluator.cjs",
+			observerAcceptanceArtifactPath: "src/poda/verifier/p07-5-observer-acceptance.cjs",
+			observerWorkerArtifactPath: "src/poda/verifier/p07-5-observer-candidate-worker.cjs",
+			observerObservationArtifactPath: "src/poda/verifier/p07-5-observer-observation.cjs",
+			piPackageDir,
+			dependencySourceDir,
+			workspaceSourceDir: sanitized.outputDir,
+			operatorId,
+			authorizationReference,
+			activation: null,
+		});
+		specForPlan = spec;
+		const missionBytes = Buffer.from(`${JSON.stringify(spec, null, 2)}\n`, "utf8");
+		writeFileSync(missionFile, missionBytes, "utf8");
+		missionSpecSha256 = sha256Bytes(missionBytes);
+		activationTemplate = buildPodaLiveActivationTemplate({
+			missionContract: spec.missionContract,
+			policy: PODA_OBSERVER_POLICY,
+			runId: "PENDING_RUN_ID",
+			operatorId,
+			authorizationReference,
+			approvedRevisionRef: spec.missionContract.independentVerifier.approvedRevisionRef,
+			approvedRevisionSha: approvedRevision,
+			verifierArtifactSha256: spec.missionContract.independentVerifier.verifierArtifactSha256,
+			accountLabel: "PENDING_COMMANDCODE_ACCOUNT",
+			credentialFingerprintSha256: "0".repeat(64),
+			build: buildIdentityAsExpected(collectPodaBuildIdentity({ repoRoot: sourceRepo })),
+			quotaSnapshot: null,
+		});
+		const activationBytes = Buffer.from(`${JSON.stringify(activationTemplate, null, 2)}\n`, "utf8");
+		writeFileSync(activationFile, activationBytes, "utf8");
+		activationTemplateSha256 = sha256Bytes(activationBytes);
+	}
 	const plan = {
 		schemaVersion: 1,
 		missionId: "poda-first-selfdev-readonly-observer",
@@ -313,14 +384,22 @@ function prepareFirstMission(args: string[]): number {
 			reserve5hPct: 20,
 			reserveWeeklyPct: 25,
 		},
+		operatorId,
+		authorizationReference,
+		operatorLinked,
 		policy: {
+			policyVersion: PODA_OBSERVER_POLICY.policyVersion,
+			policySha256: sha256Value(PODA_OBSERVER_POLICY),
 			upstream: "commandcode_real_provider_prepared_inactive",
 			activation: "approved_activation_artifact_required",
 			noHostFallback: true,
 			noRealCredentialsInWorker: true,
 			controllerOwnsMemoryWrites: true,
+			controllerRunsProtectedCommands: true,
 			verifierRunsOutsideExecutorAuthority: true,
 			verifierMustComeFromApprovedRevision: true,
+			observerIsReadOnly: true,
+			observerConsumesInference: false,
 			serviceWindowProvenance: "service_window_unpinned",
 			unknownModelRevisionAttribution: "none",
 		},
@@ -352,32 +431,34 @@ function prepareFirstMission(args: string[]): number {
 			"Independently approve the activation artifact bound to contract, revision, verifier/budget/policy hashes, RunId, operator and fresh quota.",
 			"Provide an explicit operator authorization reference and broker-only CommandCode credential.",
 		],
+		activationTemplateFile: activationTemplateSha256 ? activationFile : null,
+		activationTemplateSha256,
+		missionSpecSha256,
+		definitiveHashes: {
+			missionSpecSha256,
+			activationTemplateSha256,
+			policySha256: sha256Value(PODA_OBSERVER_POLICY),
+			contractSha256: specForPlan ? sha256Value(specForPlan.missionContract) : null,
+			budgetSha256: specForPlan ? sha256Value(specForPlan.missionContract.budget) : null,
+			verifierArtifactSha256: specForPlan?.missionContract.independentVerifier.verifierArtifactSha256 ?? null,
+		},
+		policySha256: sha256Value(PODA_OBSERVER_POLICY),
+		supervisedCycle: {
+			enabled: true,
+			maxAttempts: 8,
+			correctiveTurns: "only_from_sanitized_verified_defects",
+			earlyFinishOnPass: true,
+			controllerRunsProtectedCommands: true,
+		},
+		offlineRehearsalCommand:
+			`node dist/src/cli.js poda mission run --mission "${missionFile}" --authorize "${authorizationReference}" --operator "${operatorId}" --offline-rehearsal --follow`,
 		openPodaCommand: "idu-pi poda cockpit",
 		submitCommand:
-			`idu-pi poda mission run --mission "${missionFile}" --authorize <AUTHORIZATION_REF> --operator <OPERATOR_ID> --follow`,
+			`idu-pi poda mission run --mission "${missionFile}" --authorize "${authorizeArg}" --operator "${operatorArg}" --authorization-file <AUTHORIZATION_FILE> --credential-stdin --follow`,
 		specFile: missionFile,
 		notExecuted: true,
 	};
 	writeJson(planFile, plan);
-	if (sanitized.valid && approvedRevision) {
-		const spec = buildPodaObserverFirstMissionSpec({
-			verifierRepoRoot: verifierRepo,
-			approvedRevisionRef: "PODA-OBSERVER-APPROVED",
-			approvedRevisionSha: approvedRevision,
-			candidateExecutorArtifactPath: "src/poda/verifier/p07-5-candidate-executor.cjs",
-			evaluatorArtifactPath: "src/poda/verifier/p07-5-protected-evaluator.cjs",
-			observerAcceptanceArtifactPath: "src/poda/verifier/p07-5-observer-acceptance.cjs",
-			observerWorkerArtifactPath: "src/poda/verifier/p07-5-observer-candidate-worker.cjs",
-			observerObservationArtifactPath: "src/poda/verifier/p07-5-observer-observation.cjs",
-			piPackageDir,
-			dependencySourceDir,
-			workspaceSourceDir: sanitized.outputDir,
-			operatorId: "PENDING_OPERATOR",
-			authorizationReference: "PENDING_AUTHORIZATION",
-			activation: null,
-		});
-		writeJson(missionFile, spec);
-	}
 	if (asJson) {
 		console.log(JSON.stringify(plan, null, 2));
 	} else {

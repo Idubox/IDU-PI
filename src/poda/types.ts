@@ -588,6 +588,16 @@ export interface PodaExecutorResponse {
 	/** Raw provider stream events (`step_finish` for OpenCode, `turn.completed` for Codex). */
 	streamStepEventsObserved?: number;
 	streamEventKind?: StreamEventKind;
+	/** Budget-native activity events: unique assistant responses + unique tool calls (start/end deduplicated). */
+	nativeActivityEventsObserved?: number;
+	nativeActivityEventSemantics?: string;
+	/** Effective Pi retry configuration verified through Pi's SettingsManager, not only requested args. */
+	piRetryEffectiveConfig?: {
+		enabled: boolean;
+		maxRetries: number;
+		providerMaxRetries: number | null;
+		source: string;
+	} | null;
 	/** Proven model call count, or `null` when step/turn events are not proven 1:1 with model calls. */
 	observedModelInferences?: number | null;
 	inferenceCountSemantics?: InferenceCountSemantics;

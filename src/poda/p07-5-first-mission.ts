@@ -27,6 +27,22 @@ import {
 export const PODA_OBSERVER_MISSION_ID = "poda-first-selfdev-readonly-observer";
 export const PODA_LIVE_MINIMAL_MISSION_ID = "poda-live-minimal-d0";
 
+/**
+ * Observer mission policy. It preserves the minimal LIVE safety invariants but
+ * is a distinct policy identity: the observer mission is multi-turn, read-only
+ * in its product behavior, has controller-owned protected command execution and
+ * permits corrective turns only from sanitized verified defects.
+ */
+export const PODA_OBSERVER_POLICY = Object.freeze({
+	...PODA_LIVE_MINIMAL_POLICY,
+	policyVersion: "poda-observer-readonly/v1",
+	observerIsReadOnly: true,
+	observerConsumesInference: false,
+	controllerRunsProtectedCommands: true,
+	correctiveTurnsFromSanitizedDefectsOnly: true,
+	agentTools: Object.freeze(["read", "write", "edit"]),
+});
+
 export const PODA_OBSERVER_REQUIRED_FILES = Object.freeze([
 	{ path: "src/poda/observer/index.ts", minBytes: 120 },
 	{ path: "src/poda/observer/observer-model.ts", minBytes: 600 },
@@ -139,14 +155,15 @@ function observerCriteria(missionId: string): PodaVerifierCriteria {
 			minBytes: file.minBytes,
 		})),
 		commands: [
-			{ id: "typescript-build", command: "node", args: ["node_modules/typescript/bin/tsc", "-p", "tsconfig.json"], timeoutMs: 120_000 },
-			{ id: "observer-unit-tests", command: "node", args: ["--test", "dist/test/poda-observer.test.js"], timeoutMs: 120_000 },
+			{ id: "typescript-build", command: "node", args: ["node_modules/typescript/bin/tsc", "-p", "tsconfig.json"], timeoutMs: 120_000, stage: "build" },
+			{ id: "observer-unit-tests", command: "node", args: ["--test", "dist/test/poda-observer.test.js"], timeoutMs: 120_000, stage: "test" },
 			{
 				id: "observer-protected-acceptance",
 				command: "node",
 				args: ["/verifier/observer-acceptance.cjs", "--tag", "{{RANDOM_TAG}}"],
 				timeoutMs: 120_000,
 				captureStdout: true,
+				stage: "acceptance",
 			},
 		],
 		observerAcceptance: {
@@ -248,15 +265,32 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 			dependencySourceDir: options.dependencySourceDir,
 		},
 		turns: [
-			{ prompt: "Read the observer contract and mission plan in the sanitized workspace. Implement the pure observer view model, idempotent incremental journal application, and its unit tests. Do not consume inference from the observer." },
-			{ prompt: "Implement the terminal renderer with the top bar, collapsible side cards, central conversation, per-agent public responses/streams, tools/events, sessions, backpacks, changes, evidence, Engram, quotas/tokens/cache/economy/memory, Cerebelo and El Pellizco surfaces. Preserve unknown values as unknown, legitimate zeroes as 0, and keep API-equivalent cost, additional spend, included credits and quotas separate." },
-			{ prompt: "Implement the HTML renderer with dark Gentle Shell theme marker, details/summary collapsible panels, the same required data-card sections and randomized/streaming-safe rendering. Run the build and unit tests and fix failures within the authorized paths." },
-			{ prompt: "Final verification pass: build, unit tests, protected acceptance, and report what remains unknown. Do not modify protected dependencies, package.json, tsconfig or verifier artifacts." },
+			{
+				prompt:
+					"Read src/poda/poda-observer-contract.ts, src/poda/poda-event-journal.ts and docs/poda/poda-mission-contract.md in the sanitized workspace; package.json and tsconfig.json define the build. Implement the pure observer view model in src/poda/observer/observer-model.ts, the entrypoint src/poda/observer/index.ts and unit tests in test/poda-observer.test.ts. Use only the provided read/write/edit file tools. The controller, not the agent, runs build, unit tests and protected acceptance.",
+			},
+			{
+				prompt:
+					"Implement the terminal renderer in src/poda/observer/observer-render.ts with the top bar, collapsible side cards, central conversation, per-agent public responses/streams, tools/events, sessions, backpacks, changes, evidence, Engram, quotas/tokens/cache/economy/memory, Cerebelo and El Pellizco surfaces. Preserve unknown values as unknown, legitimate zeroes as 0, keep API-equivalent cost, additional spend, included credits and quotas separate, and escape untrusted text only as text. Use only the provided file tools; the controller runs protected verification.",
+			},
+			{
+				prompt:
+					"Implement the HTML renderer in src/poda/observer/observer-html.ts with the dark Gentle Shell theme marker, details/summary collapsible panels, the same required data-card sections, escaped dynamic text and active-content-safe structural markup. Keep all edits inside the authorized paths; the controller runs build, unit tests and protected acceptance.",
+			},
+			{
+				prompt:
+					"Review the observer implementation against src/poda/poda-observer-contract.ts and docs/poda/poda-mission-contract.md. Complete any missing required sections or edge cases inside the authorized paths. Do not modify protected dependencies, package.json, tsconfig or verifier artifacts. The controller runs final protected verification and ends the mission early when criteria pass.",
+			},
 		],
+		supervisedCycle: {
+			enabled: true,
+			maxAttempts: 8,
+			maxFeedbackChars: 4000,
+		},
 		upstream: {
 			mode: "real_provider",
 			activation: options.activation,
-			policy: PODA_LIVE_MINIMAL_POLICY,
+			policy: PODA_OBSERVER_POLICY,
 			quotaSnapshot: null,
 			cacheSimulated: false,
 		},

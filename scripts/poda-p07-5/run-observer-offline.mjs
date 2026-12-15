@@ -1,0 +1,541 @@
+#!/usr/bin/env node
+/**
+ * PODA v0.1 — integral offline observer rehearsal (no real provider, no auto-apply).
+ *
+ * Exercises the prepared observer contract end to end through the real CLI:
+ * prepare with operator/authorization linkage + definitive hashes, fictitious
+ * external authorization/activation, scripted broker upstream, real Pi in
+ * Docker, staged build/test/acceptance, intermediate verification, defective
+ * rejection, corrective turn from sanitized verified defects in the same
+ * native session, early PASS finish, budget exhaustion, cancellation/cleanup.
+ *
+ * Candidate files are controlled fixtures written only into temporary mission
+ * workspaces via scripted Pi tool calls. No observer implementation is added
+ * to the repository and nothing is applied, committed or merged.
+ */
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+	buildIdentityAsExpected,
+	collectPodaBuildIdentity,
+} from "../../dist/src/poda/p07-5-build-identity.js";
+import {
+	buildPodaLiveActivationTemplate,
+	PODA_LIVE_MINIMAL_POLICY,
+} from "../../dist/src/poda/p07-5-live-readiness.js";
+import { buildPodaLiveAuthorization } from "../../dist/src/poda/p07-5-live-authorization.js";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const repoRoot = resolve(here, "..", "..");
+const cliEntry = join(repoRoot, "dist", "src", "cli.js");
+const outRoot = resolve(
+	process.argv.includes("--output")
+		? process.argv[process.argv.indexOf("--output") + 1]
+		: join(homedir(), "poda-runs", "p07-5", "observer-offline"),
+);
+mkdirSync(outRoot, { recursive: true });
+
+function sha256(value) {
+	return createHash("sha256").update(value).digest("hex");
+}
+
+function canonicalJson(value) {
+	if (value === null || typeof value !== "object") return JSON.stringify(value);
+	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+	return `{${Object.keys(value)
+		.sort()
+		.map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`)
+		.join(",")}}`;
+}
+
+const buildIdentity = collectPodaBuildIdentity({ repoRoot });
+if (buildIdentity.treeStatus !== "clean") {
+	throw new Error(`offline observer rehearsal requires a clean worktree; got ${buildIdentity.treeStatus}`);
+}
+const expectedBuild = buildIdentityAsExpected(buildIdentity);
+const approvedRevision = execFileSync("git", ["-C", repoRoot, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+const piPackageDir = "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent";
+const dependencySourceDir = join(repoRoot, "node_modules");
+const operatorId = "operator-observer-offline";
+const authorizationReference = "P07.5-OBSERVER-OFFLINE";
+
+// Canonical registry is OS-authority state and must never be touched by offline rehearsal.
+const canonicalRegistryPath = join(homedir(), ".idu", "poda", "live-authorization-registry.json");
+const canonicalRegistryShaBefore = existsSync(canonicalRegistryPath)
+	? sha256(readFileSync(canonicalRegistryPath))
+	: null;
+const repoStatusBefore = execFileSync("git", ["-C", repoRoot, "status", "--porcelain"], { encoding: "utf8" });
+
+// 1) Run the real prepare CLI with operator/authorization linkage.
+const preparedDir = join(outRoot, "prepared");
+const prepare = spawnSync(
+	process.execPath,
+	[
+		cliEntry,
+		"poda", "mission", "prepare",
+		"--approved-revision", approvedRevision,
+		"--source", repoRoot,
+		"--dependencies", dependencySourceDir,
+		"--pi-package", piPackageDir,
+		"--operator", operatorId,
+		"--authorize", authorizationReference,
+		"--output", preparedDir,
+		"--json",
+	],
+	{ cwd: repoRoot, encoding: "utf8", timeout: 120_000, maxBuffer: 32 * 1024 * 1024 },
+);
+let preparePlan = null;
+try { preparePlan = JSON.parse(prepare.stdout); } catch { preparePlan = null; }
+const preparedPlanPath = join(preparedDir, "poda-first-selfdev-readonly-observer.plan.json");
+const preparedMissionPath = join(preparedDir, "poda-first-selfdev-readonly-observer.mission.json");
+const preparedActivationPath = join(preparedDir, "poda-first-selfdev-readonly-observer.activation-template.json");
+const preparedSpec = JSON.parse(readFileSync(preparedMissionPath, "utf8"));
+
+// 2) Extract the controlled valid observer fixture from the acceptance test
+// (same fixture used by the protected acceptance test; no repo implementation).
+const acceptanceTestSource = readFileSync(
+	join(repoRoot, "test", "poda-p07-5-observer-acceptance.test.ts"),
+	"utf8",
+);
+const marker = "const VALID_OBSERVER = `";
+const start = acceptanceTestSource.indexOf(marker) + marker.length;
+const end = acceptanceTestSource.indexOf("\n`;", start);
+if (start < marker.length || end < 0) throw new Error("could not extract controlled VALID_OBSERVER fixture");
+const validObserverJs = new Function("return `" + acceptanceTestSource.slice(start, end) + "`")();
+const validObserverTs = `// @ts-nocheck\n${validObserverJs
+	.replace(/^'use strict';\n/, "")
+	.replace(
+		/module\.exports = \{([^}]+)\};\s*$/,
+		"export { buildObserverView, applyJournalEvent, renderObserverTerminal, renderObserverHtml };",
+	)}`;
+const pad = (prefix, minBytes) => {
+	let text = `// @ts-nocheck\n${prefix}\n`;
+	while (Buffer.byteLength(`${text}// controlled offline fixture padding\n`, "utf8") < minBytes) {
+		text += `// ${"fixture-accessory ".repeat(4)}${text.length}\n`;
+	}
+	return `${text}// controlled offline fixture padding\n`;
+};
+const fixtureFiles = {
+	"src/poda/observer/index.ts": validObserverTs,
+	"src/poda/observer/observer-model.ts": pad("export const observerModelFixture = true;", 700),
+	"src/poda/observer/observer-render.ts": pad("export const observerRenderFixture = true;", 700),
+	"src/poda/observer/observer-html.ts": pad("export const observerHtmlFixture = true;", 400),
+	"test/poda-observer.test.ts": `// @ts-nocheck
+import test from "node:test";
+import assert from "node:assert/strict";
+import { buildObserverView } from "../src/poda/observer/index.js";
+test("observer fixture smoke", () => {
+  assert.equal(typeof buildObserverView, "function");
+});
+// ${"controlled offline fixture test padding ".repeat(12)}
+`,
+};
+const defectiveStub = `// @ts-nocheck
+export function buildObserverView() { return { schemaVersion: 1, incomplete: true }; }
+export function applyJournalEvent(view) { return view; }
+export function renderObserverTerminal() { return "incomplete"; }
+export function renderObserverHtml() { return "incomplete"; }
+// Deliberately incomplete attempt 1: missing model/render/html/test files and required surfaces.
+`;
+
+const now = Date.now();
+const resetsAt = new Date(now + 4 * 86_400_000).toISOString();
+function quotaFixture(remaining5h, remainingWeek) {
+	return {
+		source: "cmdc",
+		harness: "commandcode",
+		billingModel: "plan",
+		plan: null,
+		meters: {
+			plan: {
+				id: "plan",
+				label: "credits",
+				windows: {
+					"5h": { remainingPercent: remaining5h, resetsAt: null, resetsInSeconds: null, windowSeconds: 18000 },
+					week: { remainingPercent: remainingWeek, resetsAt, resetsInSeconds: 4 * 86_400, windowSeconds: 604800 },
+				},
+			},
+		},
+		capturedAt: new Date(now).toISOString(),
+		stale: false,
+		unknownReason: null,
+	};
+}
+function gateFixture(capturedAt) {
+	return {
+		safe: true,
+		reason: null,
+		remaining5hPct: 80,
+		remainingWeeklyPct: 70,
+		billing: {
+			capturedAt,
+			httpStatus: 200,
+			purchasedCredits: 0,
+			monthlyCredits: 30,
+			freeCredits: 0,
+			belowThreshold: false,
+			windowLimitsLimited: true,
+			fiveHourUsed: 2,
+			fiveHourCap: 14,
+			weeklyUsed: 10,
+			weeklyCap: 35,
+		},
+	};
+}
+const quotaSnapshots = Array.from({ length: 120 }, () => quotaFixture(80, 70));
+const fixtureFile = join(outRoot, "offline-fixture.json");
+writeFileSync(
+	fixtureFile,
+	`${JSON.stringify({
+		quotaSnapshots,
+		billingGates: quotaSnapshots.map((snapshot) => gateFixture(snapshot.capturedAt)),
+	}, null, 2)}\n`,
+	"utf8",
+);
+
+function buildScenarioSpec(name, options) {
+	const missionId = `poda-observer-offline-${name}`;
+	const spec = JSON.parse(JSON.stringify(preparedSpec));
+	spec.missionContract.missionId = missionId;
+	spec.missionContract.budget = {
+		...spec.missionContract.budget,
+		maxTurns: 4,
+		maxGenerativeProcesses: 4,
+		maxGrossTokens: 400_000,
+		maxNewTokens: 80_000,
+		maxWallClockMs: 300_000,
+		maxNativeActivityEvents: 120,
+		...options.budgetOverride,
+	};
+	spec.missionContract.deadline = {
+		maxWallClockMs: spec.missionContract.budget.maxWallClockMs,
+		deadlineAt: null,
+	};
+	spec.turns = options.turns;
+	spec.supervisedCycle = options.supervisedCycle ?? { enabled: true, maxAttempts: 4, maxFeedbackChars: 2000 };
+	spec.upstream = {
+		mode: "fake_script",
+		script: options.script,
+		cacheSimulated: true,
+	};
+	spec.verification.criteria.missionId = missionId;
+	spec.workspace = { kind: "existing", sourceDir: preparedSpec.workspace.sourceDir };
+	spec.cancelWhen = options.cancelWhen ?? null;
+	spec.cancelAfterMs = null;
+	spec.executor.maxWallClockMs = 120_000;
+	return spec;
+}
+
+function runScenario(name, spec, expectStatus, extraAssertions) {
+	const runId = `run-observer-offline-${name}-${randomBytes(4).toString("hex")}`;
+	const credential = `FAKE_COMMANDCODE_CREDENTIAL_${randomBytes(8).toString("hex")}`;
+	const scenarioDir = join(outRoot, name);
+	mkdirSync(scenarioDir, { recursive: true });
+	const missionFile = join(scenarioDir, `${name}.mission.json`);
+	const missionBytes = Buffer.from(`${JSON.stringify(spec, null, 2)}\n`, "utf8");
+	writeFileSync(missionFile, missionBytes);
+	const rawSpecSha256 = sha256(missionBytes);
+	const activation = buildPodaLiveActivationTemplate({
+		missionContract: spec.missionContract,
+		policy: null,
+		runId,
+		operatorId,
+		authorizationReference,
+		approvedRevisionRef: spec.missionContract.independentVerifier.approvedRevisionRef,
+		approvedRevisionSha: spec.missionContract.independentVerifier.approvedRevisionSha,
+		verifierArtifactSha256: spec.missionContract.independentVerifier.verifierArtifactSha256,
+		accountLabel: "cc-offline-fake-observer",
+		credentialFingerprintSha256: sha256(credential),
+		build: expectedBuild,
+		quotaSnapshot: quotaSnapshots[0],
+		activationArtifactSha256: "a".repeat(64),
+	});
+	const authorization = buildPodaLiveAuthorization({
+		spec,
+		activation,
+		rawSpecSha256,
+		authorizationId: `auth-observer-${runId}`,
+		runId,
+		operatorId,
+		authorizationReference,
+		issuedAt: new Date(now).toISOString(),
+		expiresAt: new Date(now + 10 * 60_000).toISOString(),
+		build: expectedBuild,
+	});
+	const authorizationFile = join(scenarioDir, `${name}.authorization.json`);
+	writeFileSync(
+		authorizationFile,
+		`${JSON.stringify({ schemaVersion: 1, authorization, activation }, null, 2)}\n`,
+		"utf8",
+	);
+	const registryFile = join(scenarioDir, `${name}.registry.json`);
+	const missionRoot = join(scenarioDir, "missions");
+	const cliRun = spawnSync(
+		process.execPath,
+		[
+			cliEntry,
+			"poda", "mission", "run",
+			"--mission", missionFile,
+			"--authorize", authorizationReference,
+			"--operator", operatorId,
+			"--authorization-file", authorizationFile,
+			"--credential-stdin",
+			"--offline-rehearsal",
+			"--offline-fixture", fixtureFile,
+			"--authorization-registry", registryFile,
+			"--mission-root", missionRoot,
+			"--json",
+		],
+		{
+			cwd: repoRoot,
+			encoding: "utf8",
+			input: `${credential}\n`,
+			timeout: 300_000,
+			maxBuffer: 32 * 1024 * 1024,
+		},
+	);
+	let result = null;
+	try { result = JSON.parse(cliRun.stdout); } catch { result = null; }
+	const checks = {
+		cli_exit_expected: cliRun.status === (expectStatus === "completed" ? 0 : 1),
+		status_expected: result?.status === expectStatus,
+		no_real_provider_call:
+			result?.broker?.realProviderCalls === 0 && result?.isolation?.externalInferenceCalls === 0,
+		no_credential_leak: !`${cliRun.stdout}\n${cliRun.stderr}`.includes(credential),
+		...(extraAssertions ? extraAssertions(result) : {}),
+	};
+	return { name, runId, credential, missionFile, authorizationFile, cliExit: cliRun.status, stderr: cliRun.stderr, result, checks };
+}
+
+const scenarios = {};
+
+// Scenario A: defective rejection → corrective turn from verified evidence → PASS early finish.
+{
+	const spec = buildScenarioSpec("defective-corrective-pass", {
+		turns: [{ prompt: preparedSpec.turns[0].prompt }],
+		script: [
+			{
+				type: "tool_calls",
+				toolCalls: [{ id: "call_write_stub", name: "write", arguments: { path: "src/poda/observer/index.ts", content: defectiveStub } }],
+				usage: { input: 500, cached: 0, output: 60 },
+			},
+			{
+				type: "message",
+				text: "Attempt 1 wrote an incomplete stub; controller verification should reject it.",
+				usage: { input: 80, cached: 0, output: 18 },
+			},
+			{
+				type: "tool_calls",
+				toolCalls: Object.entries(fixtureFiles).map(([path, content]) => ({
+					id: `call_write_${path.replace(/[^a-z0-9]/gi, "_")}`,
+					name: "write",
+					arguments: { path, content },
+				})),
+				usage: { input: 700, cached: 0, output: 90 },
+			},
+			{
+				type: "message",
+				text: "Corrective attempt implemented the observer fixture from sanitized controller feedback.",
+				usage: { input: 100, cached: 0, output: 22 },
+			},
+		],
+	});
+	scenarios.defectiveCorrectivePass = runScenario("defective-corrective-pass", spec, "completed", (result) => {
+		const cycle = result?.supervisedCycle;
+		const turns = result?.turns ?? [];
+		const stageNames = result?.verification?.staging?.stages?.map((stage) => stage.name) ?? [];
+		return {
+			verification_passed: result?.verification?.passed === true,
+			intermediate_verification_recorded:
+				cycle?.attempts?.length === 2 &&
+				cycle.attempts[0].verificationExecuted === true &&
+				cycle.attempts[0].verifiedPass === false &&
+				cycle.attempts[0].defectsCount > 0 &&
+				cycle.attempts[0].defectFeedback.length > 0 &&
+				cycle.attempts[1].verificationExecuted === true &&
+				cycle.attempts[1].verifiedPass === true,
+			corrective_turn_from_evidence:
+				cycle?.attempts?.[1]?.kind === "corrective" &&
+				cycle?.correctionsGenerated === 1 &&
+				(result?.missionDir
+					? readFileSync(join(result.missionDir, "journal.jsonl"), "utf8").includes("corrective_turn_generated")
+					: false),
+			early_pass_finish:
+				cycle?.earlyFinished === true &&
+				cycle?.stopReason === "criteria_satisfied" &&
+				turns.length === 2 &&
+				(result?.containers?.length ?? 0) === 2,
+			compatible_session_reuse:
+				turns.length === 2 &&
+				typeof turns[0].nativeSessionId === "string" &&
+				turns[0].nativeSessionId === turns[1].nativeSessionId,
+			staged_immutable_build:
+				result?.verification?.staging?.staged === true &&
+				/^[0-9a-f]{64}$/.test(result?.verification?.staging?.sourceManifestSha256 ?? "") &&
+				/^[0-9a-f]{64}$/.test(result?.verification?.staging?.compiledManifestSha256 ?? "") &&
+				(result?.verification?.staging?.compiledFileCount ?? 0) > 0 &&
+				stageNames.includes("build") &&
+				stageNames.includes("test") &&
+				stageNames.includes("acceptance"),
+			cleanup_effective:
+				(result?.containers ?? []).every((container) => container.containerRemoved === true) &&
+				result?.isolation?.leftoversFound === false &&
+				result?.cleanup?.effective === true,
+			no_auto_apply: result?.verification?.isolation?.evaluatorDidNotExecuteCandidateCode === true,
+		};
+	});
+}
+
+// Scenario B: budget exhaustion blocks the next turn before it is launched.
+{
+	const spec = buildScenarioSpec("budget-exhaustion", {
+		turns: [{ prompt: preparedSpec.turns[0].prompt }, { prompt: preparedSpec.turns[1].prompt }],
+		budgetOverride: { maxTurns: 3, maxGenerativeProcesses: 3, maxNativeActivityEvents: 3 },
+		script: [
+			{
+				type: "tool_calls",
+				toolCalls: [{ id: "call_write_stub_budget", name: "write", arguments: { path: "src/poda/observer/index.ts", content: defectiveStub } }],
+				usage: { input: 500, cached: 0, output: 60 },
+			},
+			{
+				type: "message",
+				text: "Attempt 1 consumes the entire native activity budget.",
+				usage: { input: 80, cached: 0, output: 18 },
+			},
+			{ type: "message", text: "This turn must never be launched.", usage: { input: 10, cached: 0, output: 5 } },
+		],
+	});
+	scenarios.budgetExhaustion = runScenario("budget-exhaustion", spec, "failed", (result) => ({
+		budget_guard_blocked_next_turn:
+			result?.reasons?.some((reason) => /block\.maxNativeActivityEvents reached/.test(reason)) === true &&
+			result?.supervisedCycle?.stopReason === "budget_or_limit_guard" &&
+			result?.turns?.length === 1 &&
+			(result?.ledger?.usage?.nativeActivityEvents ?? 0) >= 3,
+		cleanup_effective:
+			(result?.containers ?? []).every((container) => container.containerRemoved === true) &&
+			result?.isolation?.leftoversFound === false &&
+			result?.cleanup?.effective === true,
+	}));
+}
+
+// Scenario C: operator cancellation interrupts the stream, revokes token and cleans up.
+{
+	const spec = buildScenarioSpec("cancellation-cleanup", {
+		turns: [{ prompt: preparedSpec.turns[0].prompt }],
+		cancelWhen: { when: "broker_active" },
+		script: [
+			{
+				type: "message",
+				text: "x".repeat(80_000),
+				usage: { input: 120, cached: 0, output: 20_000 },
+			},
+		],
+	});
+	scenarios.cancellationCleanup = runScenario("cancellation-cleanup", spec, "cancelled", (result) => ({
+		cancelled_reason: result?.reasons?.some((reason) => /mission cancelled: operator_cancel/.test(reason)) === true,
+		conservative_partial_accounting:
+			result?.broker?.requests?.some(
+				(record) =>
+					record.status === "cancelled" &&
+					record.settlement === "conservative_reservation_charge",
+			) === true && (result?.ledger?.usage?.grossTokens ?? 0) > 0,
+		token_revoked: result?.broker?.tokenRevocationEvidence?.status === 401,
+		cleanup_effective:
+			(result?.containers ?? []).every((container) => container.containerRemoved === true) &&
+			result?.isolation?.leftoversFound === false &&
+			result?.cleanup?.effective === true,
+	}));
+}
+
+// Secret scan across all generated files.
+const secretLeaks = [];
+function scan(dir) {
+	if (!existsSync(dir)) return;
+	for (const entry of readdirSync(dir, { withFileTypes: true })) {
+		const abs = join(dir, entry.name);
+		if (entry.isDirectory()) scan(abs);
+		else if (entry.isFile()) {
+			try {
+				const text = readFileSync(abs, "utf8");
+				for (const scenario of Object.values(scenarios)) {
+					if (text.includes(scenario.credential)) secretLeaks.push(abs);
+				}
+			} catch { /* ignore binary */ }
+		}
+	}
+}
+scan(outRoot);
+
+const canonicalRegistryShaAfter = existsSync(canonicalRegistryPath)
+	? sha256(readFileSync(canonicalRegistryPath))
+	: null;
+const repoStatusAfter = execFileSync("git", ["-C", repoRoot, "status", "--porcelain"], { encoding: "utf8" });
+
+const prepareChecks = {
+	prepare_exit_0: prepare.status === 0,
+	prepare_plan_linked:
+		preparePlan?.status === "prepared_inactive_ready_for_activation" &&
+		preparePlan?.operatorLinked === true &&
+		preparePlan?.operatorId === operatorId &&
+		preparePlan?.authorizationReference === authorizationReference,
+	prepare_policy_distinct:
+		preparePlan?.policy?.policyVersion === "poda-observer-readonly/v1" &&
+		preparePlan?.policy?.policyVersion !== PODA_LIVE_MINIMAL_POLICY.policyVersion &&
+		preparePlan?.policy?.observerIsReadOnly === true &&
+		preparePlan?.policy?.observerConsumesInference === false,
+	prepare_definitive_hashes:
+		preparePlan?.missionSpecSha256 === sha256(readFileSync(preparedMissionPath)) &&
+		preparePlan?.activationTemplateSha256 === sha256(readFileSync(preparedActivationPath)) &&
+		preparedSpec.authorization.operatorId === operatorId &&
+		preparedSpec.authorization.authorizationReference === authorizationReference,
+	prepare_activation_template_linked:
+		existsSync(preparedActivationPath) &&
+		JSON.parse(readFileSync(preparedActivationPath, "utf8")).operatorId === operatorId &&
+		JSON.parse(readFileSync(preparedActivationPath, "utf8")).policySha256 === sha256(Buffer.from(canonicalJson(preparePlan?.policy ? preparedSpec.upstream.policy : null))),
+	prepare_submit_command_complete:
+		typeof preparePlan?.submitCommand === "string" &&
+		preparePlan.submitCommand.includes("--authorization-file") &&
+		preparePlan.submitCommand.includes("--credential-stdin") &&
+		preparePlan.submitCommand.includes("--follow"),
+};
+
+const checks = {
+	...prepareChecks,
+	scenario_defective_corrective_pass: Object.values(scenarios.defectiveCorrectivePass.checks).every(Boolean),
+	scenario_budget_exhaustion: Object.values(scenarios.budgetExhaustion.checks).every(Boolean),
+	scenario_cancellation_cleanup: Object.values(scenarios.cancellationCleanup.checks).every(Boolean),
+	no_secret_leaks: secretLeaks.length === 0,
+	canonical_authority_registry_untouched: canonicalRegistryShaBefore === canonicalRegistryShaAfter,
+	no_repo_mutation_or_auto_apply: repoStatusBefore === repoStatusAfter,
+	no_observer_implementation_added_to_repo: !existsSync(join(repoRoot, "src", "poda", "observer")),
+};
+
+const report = {
+	schemaVersion: 1,
+	generatedAt: new Date().toISOString(),
+	entryPoint: "node dist/src/cli.js poda mission prepare && poda mission run --offline-rehearsal",
+	offlineRehearsal: true,
+	realProviderCalls: 0,
+	buildIdentity,
+	approvedRevision,
+	preparePlan,
+	scenarios,
+	secretLeaks,
+	canonicalAuthorityRegistryUntouched: canonicalRegistryShaBefore === canonicalRegistryShaAfter,
+	checks,
+	passed: Object.values(checks).every(Boolean),
+};
+writeFileSync(join(outRoot, "observer-offline-report.json"), `${JSON.stringify(report, null, 2)}\n`, "utf8");
+console.log(`PODA observer offline rehearsal: ${report.passed ? "PASS" : "FAIL"}`);
+for (const [name, ok] of Object.entries(checks)) console.log(`  ${ok ? "ok" : "FAIL"} ${name}`);
+for (const scenario of Object.values(scenarios)) {
+	for (const [name, ok] of Object.entries(scenario.checks)) {
+		if (!ok) console.log(`  FAIL ${scenario.name}.${name}`);
+	}
+}
+console.log(`  report: ${join(outRoot, "observer-offline-report.json")}`);
+process.exit(report.passed ? 0 : 1);

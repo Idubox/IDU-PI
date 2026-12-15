@@ -205,7 +205,37 @@ function selectStep(body) {
   return Object.assign({ scriptIndex: index, scriptExhausted: stepIndex >= script.length }, script[index]);
 }
 
-function estimateInputTokens(raw) { return Math.max(1, Math.ceil(Buffer.byteLength(raw) / 4)); }
+// No verified provider tokenizer/upper-bound is available for the effective
+// CommandCode model. We must not present bytes/4 as a guaranteed upper bound.
+// Admission uses an explicitly labelled precautionary ceiling (serialized body
+// bytes + unverified chat-template overhead) plus a safety margin, and rejects
+// requests that cannot prove sufficient remaining margin.
+const INPUT_TEMPLATE_OVERHEAD_TOKENS = 64;
+const ADMISSION_SAFETY_MARGIN_TOKENS = 128;
+const INPUT_ADMISSION_POLICY = 'no_verified_provider_tokenizer_bound; precautionary byte ceiling plus template overhead; not a guaranteed token upper bound';
+function buildInputAdmission(raw) {
+  const bytes = typeof raw === 'string' ? Buffer.byteLength(raw) : NaN;
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return {
+      known: false,
+      bytes: null,
+      ceiling: null,
+      templateOverheadTokens: INPUT_TEMPLATE_OVERHEAD_TOKENS,
+      safetyMarginTokens: ADMISSION_SAFETY_MARGIN_TOKENS,
+      verifiedUpperBound: false,
+      policy: INPUT_ADMISSION_POLICY
+    };
+  }
+  return {
+    known: true,
+    bytes,
+    ceiling: bytes + INPUT_TEMPLATE_OVERHEAD_TOKENS,
+    templateOverheadTokens: INPUT_TEMPLATE_OVERHEAD_TOKENS,
+    safetyMarginTokens: ADMISSION_SAFETY_MARGIN_TOKENS,
+    verifiedUpperBound: false,
+    policy: INPUT_ADMISSION_POLICY
+  };
+}
 function tokenCapFromBody(body) {
   const requested = typeof body.max_completion_tokens === 'number'
     ? body.max_completion_tokens
@@ -217,17 +247,21 @@ function tokenCapFromBody(body) {
 
 function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
-async function streamStep(res, step, reservation, accountingBase, inputEstimate) {
+async function streamStep(res, step, reservation, accountingBase, inputAdmission) {
   let finished = false;
   let abortedReason = null;
   let chunksSent = 0;
+  // Fake upstream usage is scripted, not derived from the admission ceiling;
+  // the conservative reservation is settled against this observed simulated
+  // usage exactly as a real provider usage observation would be.
+  const fallbackInput = inputAdmission && inputAdmission.known ? Math.max(1, Math.min(Number(inputAdmission.ceiling) || 1, 32)) : 1;
   const usage = step.usage && typeof step.usage === 'object'
     ? {
-        input: Math.max(inputEstimate, Number(step.usage.input) || 0),
+        input: Math.max(1, Number(step.usage.input) || fallbackInput),
         cached: Math.max(0, Number(step.usage.cached) || 0),
         output: Math.min(Math.max(0, Number(step.usage.output) || 0), Number(accountingBase.effectiveMaxTokens) || 0)
       }
-    : { input: inputEstimate, cached: 0, output: Math.min(10, Number(accountingBase.effectiveMaxTokens) || 0) };
+    : { input: fallbackInput, cached: 0, output: Math.min(10, Number(accountingBase.effectiveMaxTokens) || 0) };
   const settleCompleted = () => {
     const gross = usage.input + usage.output;
     const fresh = Math.max(0, usage.input - usage.cached) + usage.output;
@@ -281,6 +315,30 @@ async function streamStep(res, step, reservation, accountingBase, inputEstimate)
 
   const id = 'chatcmpl-poda-' + accountingBase.requestId;
   const base = { id, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model: CONFIG.expectedModel, provider: 'poda-fake-upstream' };
+  if (step.type === 'error') {
+    finished = true;
+    const statusCode = Number.isFinite(Number(step.statusCode)) && Number(step.statusCode) >= 400 ? Number(step.statusCode) : 503;
+    reserved.gross -= reservation.gross;
+    reserved.newTokens -= reservation.newTokens;
+    record({
+      ...accountingBase,
+      status: 'failed',
+      httpStatus: statusCode,
+      chunksSent: 0,
+      reason: 'scripted_transient_error',
+      usage: { input: 0, cached: 0, output: 0, gross: 0, newTokens: 0, simulated: true },
+      reservation,
+      settlement: 'failed_no_usage',
+      budgetAfter: { settledGross: settled.gross, settledNewTokens: settled.newTokens }
+    });
+    try {
+      res.writeHead(statusCode, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'scripted_transient_error' }));
+    } catch (_) { /* ignore */ }
+    active -= 1;
+    inFlight.delete(handle);
+    return;
+  }
   res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
   const write = (payload) => {
     if (finished || res.destroyed) return false;
@@ -929,13 +987,28 @@ async function handle(req, res) {
     return;
   }
 
-  const inputEstimate = estimateInputTokens(body.raw);
+  const inputAdmission = buildInputAdmission(body.raw);
+  if (!inputAdmission.known) {
+    reject('admission_input_bound_unknown', 'input admission ceiling is unknown; refusing request fail-closed', 402, { inputAdmission, bodyBytes: body.bytes });
+    return;
+  }
   const requestedOutputTokens = tokenCapFromBody(parsed);
-  const remainingGrossForOutput = CONFIG.budget.maxGrossTokens - settled.gross - reserved.gross - inputEstimate;
-  const remainingNewForOutput = CONFIG.budget.maxNewTokens - settled.newTokens - reserved.newTokens - inputEstimate;
-  const allowedOutputTokens = Math.floor(Math.min(remainingGrossForOutput, remainingNewForOutput));
+  const inputCeiling = Number(inputAdmission.ceiling);
+  const remainingGrossForOutput = CONFIG.budget.maxGrossTokens - settled.gross - reserved.gross - inputCeiling;
+  const remainingNewForOutput = CONFIG.budget.maxNewTokens - settled.newTokens - reserved.newTokens - inputCeiling;
+  const admissibleOutputGross = Math.floor(remainingGrossForOutput - ADMISSION_SAFETY_MARGIN_TOKENS);
+  const admissibleOutputNew = Math.floor(remainingNewForOutput - ADMISSION_SAFETY_MARGIN_TOKENS);
+  const allowedOutputTokens = Math.min(admissibleOutputGross, admissibleOutputNew);
   if (allowedOutputTokens < 1) {
-    reject('budget_exceeded', 'no remaining output budget', 402, { inputEstimate, requestedOutputTokens, remainingGrossForOutput, remainingNewForOutput, bodyBytes: body.bytes });
+    reject('budget_exceeded', 'insufficient admission margin after conservative input ceiling and safety reserve', 402, {
+      inputAdmission,
+      requestedOutputTokens,
+      remainingGrossForOutput,
+      remainingNewForOutput,
+      admissibleOutputGross,
+      admissibleOutputNew,
+      bodyBytes: body.bytes
+    });
     return;
   }
   const outputReservation = Math.min(requestedOutputTokens, allowedOutputTokens);
@@ -948,13 +1021,14 @@ async function handle(req, res) {
     if (typeof parsed.max_tokens === 'number') parsed.max_tokens = outputReservation;
   }
   base.maxTokens = { requested: requestedOutputTokens, effective: outputReservation, clamped };
-  const reservation = { gross: inputEstimate + outputReservation, newTokens: inputEstimate + outputReservation };
+  base.inputAdmission = inputAdmission;
+  const reservation = { gross: inputCeiling + outputReservation, newTokens: inputCeiling + outputReservation };
   if (settled.gross + reserved.gross + reservation.gross > CONFIG.budget.maxGrossTokens) {
-    reject('budget_exceeded', 'gross token budget would be exceeded', 402, { reservation, bodyBytes: body.bytes });
+    reject('budget_exceeded', 'gross token budget would be exceeded', 402, { reservation, inputAdmission, bodyBytes: body.bytes });
     return;
   }
   if (settled.newTokens + reserved.newTokens + reservation.newTokens > CONFIG.budget.maxNewTokens) {
-    reject('budget_exceeded', 'new-token budget would be exceeded', 402, { reservation, bodyBytes: body.bytes });
+    reject('budget_exceeded', 'new-token budget would be exceeded', 402, { reservation, inputAdmission, bodyBytes: body.bytes });
     return;
   }
   totalRequests += 1;
@@ -972,7 +1046,7 @@ async function handle(req, res) {
   }
 
   const step = selectStep(parsed);
-  await streamStep(res, step, reservation, { ...base, bodyBytes: body.bytes, scriptStep: step.scriptIndex, effectiveMaxTokens: outputReservation }, inputEstimate);
+  await streamStep(res, step, reservation, { ...base, bodyBytes: body.bytes, scriptStep: step.scriptIndex, effectiveMaxTokens: outputReservation }, inputAdmission);
 }
 
 const server = http.createServer((req, res) => {
@@ -1048,8 +1122,9 @@ if (CONFIG.upstream.mode === 'real_provider') {
 `;
 
 export type PodaBrokerScriptStep = {
-	readonly type: "message" | "tool_calls";
+	readonly type: "message" | "tool_calls" | "error";
 	readonly text?: string;
+	readonly statusCode?: number;
 	readonly toolCalls?: ReadonlyArray<{
 		readonly id: string;
 		readonly name: string;

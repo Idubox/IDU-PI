@@ -8,6 +8,7 @@
  */
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { pathToFileURL } from "node:url";
 import {
 	existsSync,
 	mkdirSync,
@@ -47,6 +48,8 @@ export interface PodaDockerPiExecutorOptions {
 	/** Read-only approved dependency tree mounted into the workspace (e.g. node_modules). */
 	readonly dependencyMount?: { readonly source: string; readonly target: string } | null;
 	readonly maxWallClockMs: number;
+	/** Remaining native-activity budget for the current turn; enforced reactively during streaming. */
+	readonly remainingNativeActivityEvents?: () => number;
 	readonly abortSignal?: AbortSignal;
 	readonly docker?: Docker;
 	readonly nowFn?: () => string;
@@ -88,6 +91,9 @@ export interface PodaDockerContainerSummary {
 export interface PodaDockerPiTurnEvidence {
 	readonly schemaVersion: 1;
 	readonly turn: number;
+	readonly nativeActivityEventsObserved?: number;
+	readonly nativeActivityEventSemantics?: string;
+	readonly piRetryEffectiveConfig?: PodaExecutorResponse["piRetryEffectiveConfig"];
 	readonly sessionId: string;
 	readonly resumed: boolean;
 	readonly containerName: string;
@@ -376,6 +382,7 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 		mkdirSync(this.sessionDir, { recursive: true });
 		mkdirSync(this.options.workspacePath, { recursive: true });
 		this.writeModelsConfig();
+		this.writePiSettingsConfig();
 	}
 
 	public get piPackageEvidence(): ReturnType<typeof validatePiPackage> | null {
@@ -426,6 +433,50 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 		writeFileSync(join(this.agentDir, "models.json"), `${JSON.stringify(config, null, 2)}\n`, "utf8");
 	}
 
+	private writePiSettingsConfig(): void {
+		// Pi 1.10.0 defaults retry.enabled=true/maxRetries=3. PODA disables
+		// automatic retries explicitly; the effective configuration is verified
+		// through Pi's own SettingsManager before each turn.
+		const settings = {
+			retry: {
+				enabled: false,
+				maxRetries: 0,
+				baseDelayMs: 0,
+				maxAgentDelayMs: 0,
+				provider: { maxRetries: 0, maxRetryDelayMs: 0 },
+			},
+		};
+		writeFileSync(join(this.agentDir, "settings.json"), `${JSON.stringify(settings, null, 2)}\n`, "utf8");
+	}
+
+	private async effectivePiRetryConfig(): Promise<NonNullable<PodaExecutorResponse["piRetryEffectiveConfig"]>> {
+		const modulePath = join(this.options.piPackageDir, "dist", "core", "settings-manager.js");
+		const imported = (await import(pathToFileURL(modulePath).href)) as {
+			SettingsManager?: {
+				create: (cwd: string, agentDir?: string) => {
+					getRetrySettings: () => { enabled: boolean; maxRetries: number };
+					getProviderRetrySettings: () => { maxRetries?: number | null };
+				};
+			};
+		};
+		if (!imported.SettingsManager || typeof imported.SettingsManager.create !== "function") {
+			throw new Error("Pi SettingsManager is unavailable; cannot verify effective retry configuration");
+		}
+		const manager = imported.SettingsManager.create(this.options.workspacePath, this.agentDir);
+		const retry = manager.getRetrySettings();
+		const provider = manager.getProviderRetrySettings();
+		const effective = {
+			enabled: retry.enabled,
+			maxRetries: retry.maxRetries,
+			providerMaxRetries: provider.maxRetries === undefined ? null : provider.maxRetries,
+			source: "Pi SettingsManager.create(workspace, agentDir)",
+		};
+		if (effective.enabled !== false || effective.maxRetries !== 0 || (effective.providerMaxRetries ?? 0) !== 0) {
+			throw new Error(`Pi effective retry configuration is not disabled: ${JSON.stringify(effective)}`);
+		}
+		return effective;
+	}
+
 	private async resolveImage(): Promise<P07ImmutableLocalImage> {
 		if (!this.imagePromise) {
 			this.imagePromise = resolveP07ImmutableLocalImage(this.options.imageTag ?? "node:24", this.docker);
@@ -445,6 +496,18 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 		const toolEventsById = new Map<string, { toolName: string; path: string | null; isError: boolean }>();
 		const assistantTexts: string[] = [];
 		const usages: Array<{ input: number; output: number; cached: number; cacheWrite: number }> = [];
+		const seenAssistantEvents = new Set<string>();
+		const seenToolCalls = new Set<string>();
+		let anonymousAssistantEvents = 0;
+		let anonymousToolCalls = 0;
+		let nativeActivityEvents = 0;
+		const remainingActivityBudget =
+			typeof this.options.remainingNativeActivityEvents === "function"
+				? this.options.remainingNativeActivityEvents()
+				: null;
+		let turnAbortRef: AbortController | null = null;
+		let killContainerRef: (() => void) | null = null;
+		let piRetryEffectiveConfig: PodaExecutorResponse["piRetryEffectiveConfig"] = null;
 		let observedSessionId: string | null = null;
 		let abortReason: string | null = null;
 		let containerCreated = false;
@@ -456,6 +519,19 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 		let descendantProcessesObserved = false;
 		let captureKill: (() => void) | null = null;
 		let lineBuffer = "";
+
+		const recordNativeActivity = (kind: "assistant_response" | "tool_call", key: string | null): void => {
+			const seen = kind === "assistant_response" ? seenAssistantEvents : seenToolCalls;
+			const identity = key && key.trim() ? key : `${kind}-anonymous-${kind === "assistant_response" ? ++anonymousAssistantEvents : ++anonymousToolCalls}`;
+			if (seen.has(identity)) return;
+			seen.add(identity);
+			nativeActivityEvents += 1;
+			if (remainingActivityBudget !== null && nativeActivityEvents > remainingActivityBudget && abortReason === null) {
+				abortReason = "native_activity_limit";
+				try { turnAbortRef?.abort(); } catch { /* ignore */ }
+				killContainerRef?.();
+			}
+		};
 
 		const handleLine = (line: string): void => {
 			const trimmed = line.trim();
@@ -479,6 +555,13 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 			if (type === "message_end") {
 				const message = event.message as Record<string, unknown> | undefined;
 				if (message?.role === "assistant") {
+					const messageId =
+						typeof message.id === "string"
+							? `assistant:${message.id}`
+							: typeof event.messageId === "string"
+								? `assistant:${event.messageId}`
+								: null;
+					recordNativeActivity("assistant_response", messageId);
 					const usage = message.usage as Record<string, unknown> | undefined;
 					if (usage) {
 						usages.push({
@@ -514,6 +597,7 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 				toolEvents.push(entry);
 				const callId = typeof event.toolCallId === "string" ? event.toolCallId : "";
 				if (callId) toolEventsById.set(callId, entry);
+				recordNativeActivity("tool_call", callId ? `tool:${callId}` : null);
 				if (toolName === "bash") descendantProcessesObserved = true;
 				return;
 			}
@@ -528,6 +612,7 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 					entry.isError = isError;
 				} else {
 					toolEvents.push({ toolName, path: null, isError });
+					recordNativeActivity("tool_call", callId ? `tool:${callId}` : null);
 				}
 				this.options.onToolEvent?.({ turn, toolName, path: entry?.path ?? null, isError });
 				if (toolEvents.length > 0) descendantProcessesObserved = true;
@@ -535,6 +620,7 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 		};
 
 		try {
+			piRetryEffectiveConfig = await this.effectivePiRetryConfig();
 			const image = await this.resolveImage();
 			const mounts: Array<{ source: string; target: string; readOnly: boolean }> = [
 				{ source: this.options.piPackageDir, target: "/opt/pi", readOnly: true },
@@ -613,10 +699,14 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 
 			const timeoutMs = Math.max(1, this.options.maxWallClockMs);
 			const turnAbort = new AbortController();
+			turnAbortRef = turnAbort;
+			killContainerRef = () => {
+				void this.docker(["kill", "--signal", "SIGKILL", containerName]);
+			};
 			const onExternalAbort = (): void => {
 				abortReason = abortReason ?? "external_abort";
 				turnAbort.abort();
-				void this.docker(["kill", "--signal", "SIGKILL", containerName]);
+				killContainerRef?.();
 			};
 			if (this.options.abortSignal) {
 				if (this.options.abortSignal.aborted) onExternalAbort();
@@ -685,8 +775,11 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 				apiEquivalentUsd: 0,
 				latencyMs: Date.now() - startedMs,
 				agentProcessesStarted: containerCreated ? 1 : 0,
-				streamStepEventsObserved: 0,
+				streamStepEventsObserved: nativeActivityEvents,
 				streamEventKind: "unknown",
+				nativeActivityEventsObserved: nativeActivityEvents,
+				nativeActivityEventSemantics: "unique_assistant_message_end_plus_unique_tool_call",
+				piRetryEffectiveConfig,
 				observedModelInferences: null,
 				inferenceCountSemantics: "unknown",
 			};
@@ -721,6 +814,9 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 		const evidence: PodaDockerPiTurnEvidence = {
 			schemaVersion: 1,
 			turn,
+			nativeActivityEventsObserved: nativeActivityEvents,
+			nativeActivityEventSemantics: "unique_assistant_message_end_plus_unique_tool_call",
+			piRetryEffectiveConfig,
 			sessionId,
 			resumed: plan.resumed,
 			containerName,
@@ -772,8 +868,11 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 			apiEquivalentUsd: 0,
 			latencyMs: Date.now() - startedMs,
 			agentProcessesStarted: 1,
-			streamStepEventsObserved: usages.length,
+			streamStepEventsObserved: nativeActivityEvents,
 			streamEventKind: "pi_turn_end",
+			nativeActivityEventsObserved: nativeActivityEvents,
+			nativeActivityEventSemantics: "unique_assistant_message_end_plus_unique_tool_call",
+			piRetryEffectiveConfig,
 			observedModelInferences: null,
 			inferenceCountSemantics: "unknown",
 		};

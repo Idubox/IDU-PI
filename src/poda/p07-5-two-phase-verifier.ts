@@ -28,6 +28,8 @@ export interface PodaVerifierCommandSpec {
 	readonly args: readonly string[];
 	readonly timeoutMs?: number;
 	readonly captureStdout?: boolean;
+	/** Optional staged verification: build/test run in isolated writable copies; acceptance runs read-only on the sealed build. */
+	readonly stage?: "build" | "test" | "acceptance";
 }
 
 export interface PodaVerifierCriteria {
@@ -122,6 +124,21 @@ export interface PodaTwoPhaseVerificationEvidence {
 	readonly evaluatorPhase: PodaProtectedEvaluationEvidence;
 	readonly changedFiles: readonly string[];
 	readonly workspaceManifest: Readonly<Record<string, { readonly sha256: string | null; readonly sizeBytes: number }>>;
+	readonly staging?: {
+		readonly staged: boolean;
+		readonly sourceManifestSha256: string | null;
+		readonly compiledManifestSha256: string | null;
+		readonly compiledFileCount: number | null;
+		readonly stages: readonly {
+			readonly name: string;
+			readonly containerName: string;
+			readonly exitCode: number | null;
+			readonly containerRemoved: boolean;
+			readonly terminationConfirmed: boolean;
+			readonly resultJsonSha256: string | null;
+			readonly failures: readonly string[];
+		}[];
+	};
 	readonly passed: boolean;
 	readonly reasons: readonly string[];
 	readonly isolation: {
@@ -267,6 +284,280 @@ function copyWorkspace(source: string, destination: string): void {
 	}
 }
 
+function copyWholeTree(source: string, destination: string): void {
+	rmSync(destination, { recursive: true, force: true });
+	mkdirSync(destination, { recursive: true });
+	const skip = new Set(["node_modules", ".git", ".pnpm-store", ".codegraph"]);
+	const walk = (srcDir: string, dstDir: string): void => {
+		for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
+			if (entry.isSymbolicLink()) continue;
+			if (skip.has(entry.name)) continue;
+			const from = join(srcDir, entry.name);
+			const to = join(dstDir, entry.name);
+			if (entry.isDirectory()) {
+				mkdirSync(to, { recursive: true });
+				walk(from, to);
+			} else if (entry.isFile()) {
+				cpSync(from, to);
+			}
+		}
+	};
+	walk(source, destination);
+}
+
+function buildDistManifest(root: string): Record<string, { sha256: string | null; sizeBytes: number }> {
+	const manifest: Record<string, { sha256: string | null; sizeBytes: number }> = {};
+	const distRoot = join(root, "dist");
+	if (!existsSync(distRoot)) return manifest;
+	const walk = (dir: string): void => {
+		if (Object.keys(manifest).length >= MAX_MANIFEST_FILES) return;
+		let entries: import("node:fs").Dirent[];
+		try {
+			entries = readdirSync(dir, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const entry of entries) {
+			if (Object.keys(manifest).length >= MAX_MANIFEST_FILES) return;
+			if (entry.isSymbolicLink()) continue;
+			const abs = join(dir, entry.name);
+			if (entry.isDirectory()) {
+				walk(abs);
+				continue;
+			}
+			if (!entry.isFile()) continue;
+			const rel = relative(root, abs).replace(/\\/g, "/");
+			try {
+				const stat = statSync(abs);
+				manifest[rel] = {
+					sha256:
+						stat.size <= MAX_MANIFEST_HASH_BYTES
+							? sha256Bytes(readFileSync(abs))
+							: null,
+					sizeBytes: stat.size,
+				};
+			} catch {
+				manifest[rel] = { sha256: null, sizeBytes: 0 };
+			}
+		}
+	};
+	walk(distRoot);
+	return manifest;
+}
+
+function manifestSha256(manifest: Readonly<Record<string, { readonly sha256: string | null; readonly sizeBytes: number }>>): string {
+	const canonical = Object.keys(manifest)
+		.sort()
+		.map((key) => `${JSON.stringify(key)}:${JSON.stringify(manifest[key]?.sha256 ?? null)}:${manifest[key]?.sizeBytes ?? 0}`)
+		.join("\n");
+	return createHash("sha256").update(canonical).digest("hex");
+}
+
+type PodaInspectState =
+	| { readonly status: "present"; readonly inspect: Record<string, unknown> }
+	| { readonly status: "missing"; readonly confirmedMissing: true }
+	| { readonly status: "error"; readonly message: string };
+
+async function inspectContainerStateForVerifier(docker: Docker, name: string): Promise<PodaInspectState> {
+	let res: Awaited<ReturnType<Docker>>;
+	try {
+		res = await docker(["inspect", name]);
+	} catch (err) {
+		return { status: "error", message: err instanceof Error ? err.message : String(err) };
+	}
+	if (res.code === 0) {
+		try {
+			const parsed = JSON.parse(res.out) as Array<Record<string, unknown>>;
+			if (parsed[0] && typeof parsed[0] === "object") return { status: "present", inspect: parsed[0] };
+			return { status: "error", message: "inspect returned no container object" };
+		} catch {
+			return { status: "error", message: "inspect output was not valid JSON" };
+		}
+	}
+	const out = String(res.out ?? "");
+	if (/no such (object|container|image)/i.test(out)) {
+		return { status: "missing", confirmedMissing: true };
+	}
+	return {
+		status: "error",
+		message: `docker inspect failed with code ${res.code ?? "null"}: ${out.slice(-300)}`,
+	};
+}
+
+interface PodaSealedPhaseRun {
+	readonly containerName: string;
+	readonly inspect: PodaCandidatePhaseEvidence["inspect"];
+	readonly exitCode: number | null;
+	readonly result: Record<string, unknown> | null;
+	readonly containerRemoved: boolean;
+	readonly terminationConfirmed: boolean;
+	readonly leftovers: readonly string[];
+	readonly failures: readonly string[];
+}
+
+async function runSealedPhaseContainer(params: {
+	readonly docker: Docker;
+	readonly imageRef: string;
+	readonly verificationRoot: string;
+	readonly phaseLabel: string;
+	readonly containerName: string;
+	readonly runId: string;
+	readonly mounts: readonly { readonly source: string; readonly target: string; readonly readOnly: boolean }[];
+	readonly commands: readonly PodaVerifierCommandSpec[];
+	readonly runnerBytes: Buffer;
+	readonly protectedFiles?: readonly { readonly targetName: string; readonly sourcePath: string }[];
+	readonly missionId: string;
+	readonly openStdin?: boolean;
+}): Promise<PodaSealedPhaseRun> {
+	const docker = params.docker;
+	const failures: string[] = [];
+	const verifierMountDir = join(params.verificationRoot, `verifier-${params.phaseLabel}`);
+	rmSync(verifierMountDir, { recursive: true, force: true });
+	mkdirSync(verifierMountDir, { recursive: true });
+	writeFileSync(join(verifierMountDir, "runner.cjs"), params.runnerBytes);
+	writeFileSync(
+		join(verifierMountDir, "commands.json"),
+		JSON.stringify({ schemaVersion: 1, missionId: params.missionId, commands: params.commands }, null, 2),
+		"utf8",
+	);
+	for (const file of params.protectedFiles ?? []) {
+		writeFileSync(join(verifierMountDir, file.targetName), readFileSync(file.sourcePath));
+	}
+	let inspectSummary: PodaCandidatePhaseEvidence["inspect"] = null;
+	let exitCode: number | null = null;
+	let result: Record<string, unknown> | null = null;
+	let containerRemoved = false;
+	let terminationConfirmed = false;
+	let leftovers: string[] = [];
+	let rawOutput: string | null = null;
+	let runnerToken: string | null = null;
+	let containerCreated = false;
+	try {
+		const created = await docker(
+			buildP07HardenedDockerCreateArgs({
+				name: params.containerName,
+				runId: params.runId,
+				imageRef: params.imageRef,
+				mounts: [
+					...params.mounts,
+					{ source: verifierMountDir, target: "/verifier", readOnly: true },
+				],
+				command: ["node", "/verifier/runner.cjs"],
+				tmpfsSizeMb: 32,
+				pidsLimit: 64,
+				memoryMb: 384,
+				cpus: 1,
+				openStdin: params.openStdin !== false,
+			}),
+		);
+		if (created.code !== 0) {
+			throw new Error(`container create failed: ${created.out.slice(-500)}`);
+		}
+		containerCreated = true;
+		const beforeState = await inspectContainerStateForVerifier(docker, params.containerName);
+		if (beforeState.status !== "present") {
+			throw new Error(
+				beforeState.status === "missing"
+					? "container disappeared before start"
+					: `Docker inspect before start failed: ${beforeState.message}`,
+			);
+		}
+		inspectSummary = summarizeInspect(beforeState.inspect);
+		runnerToken = randomBytes(16).toString("hex");
+		const started = await docker(["start", "-a", "-i", params.containerName], {
+			input: `${runnerToken}\n`,
+			maxOut: 2_000_000,
+		});
+		exitCode = started.code;
+		rawOutput = started.out;
+		const afterStartState = await inspectContainerStateForVerifier(docker, params.containerName);
+		if (afterStartState.status === "present") {
+			const state = (afterStartState.inspect.State ?? {}) as Record<string, unknown>;
+			if (state.Running === false) {
+				terminationConfirmed = true;
+			} else {
+				failures.push("phase container was still running after execution completed");
+			}
+		} else if (afterStartState.status === "missing") {
+			failures.push("phase container disappeared before termination could be positively confirmed");
+		} else {
+			failures.push(`Docker inspect after execution failed: ${afterStartState.message}`);
+		}
+	} catch (err) {
+		failures.push(err instanceof Error ? err.message : String(err));
+	} finally {
+		try {
+			await docker(["rm", "-f", params.containerName]);
+		} catch (err) {
+			failures.push(`docker rm failed: ${err instanceof Error ? err.message : String(err)}`);
+		}
+		const afterRemoval = await inspectContainerStateForVerifier(docker, params.containerName);
+		if (afterRemoval.status === "missing") {
+			containerRemoved = true;
+		} else if (afterRemoval.status === "present") {
+			failures.push("phase container remains present after forced removal");
+		} else {
+			failures.push(`container removal could not be positively confirmed: ${afterRemoval.message}`);
+		}
+		await removeLab(params.runId, docker).catch((err: unknown) => {
+			failures.push(`removeLab failed: ${err instanceof Error ? err.message : String(err)}`);
+		});
+		try {
+			const left = await docker(["ps", "-aq", "--filter", `label=${LAB_LABEL}=${params.runId}`]);
+			if (left.code !== 0) {
+				failures.push(`leftover container query failed with code ${left.code ?? "null"}`);
+			} else {
+				leftovers = left.out.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+			}
+		} catch (err) {
+			failures.push(`leftover container query failed: ${err instanceof Error ? err.message : String(err)}`);
+		}
+		if (leftovers.length > 0) failures.push(`leftover containers found: ${leftovers.join(",")}`);
+		if (!containerRemoved) failures.push("phase container removal not positively confirmed");
+		if (!terminationConfirmed) failures.push("phase container termination not positively confirmed");
+	}
+	if (runnerToken && rawOutput !== null) {
+		const marker = `PODA_CANDIDATE_PHASE_RESULT:${runnerToken}:`;
+		const sealedLines = String(rawOutput)
+			.split(/\r?\n/)
+			.map((line) => line.trim())
+			.filter((line) => line.startsWith(marker));
+		if (sealedLines.length === 1) {
+			try {
+				result = JSON.parse(sealedLines[0].slice(marker.length)) as Record<string, unknown>;
+			} catch {
+				failures.push("sealed runner result was not valid JSON");
+				result = null;
+			}
+		} else {
+			failures.push(`sealed runner result marker count was ${sealedLines.length} (expected 1)`);
+		}
+	} else if (runnerToken === null) {
+		failures.push("runner token was not generated");
+	}
+	if (result !== null) {
+		const isolation = result.isolation as Record<string, unknown> | undefined;
+		if (!isolation || isolation.reapSupported !== true || isolation.allOtherProcessesTerminated !== true) {
+			failures.push("runner did not positively confirm descendant termination");
+		}
+	}
+	// Collection is irrevocably withheld unless termination and removal are both
+	// positively confirmed and there are no indeterminate Docker states.
+	if (failures.length > 0 || !containerRemoved || !terminationConfirmed) {
+		result = null;
+	}
+	return {
+		containerName: params.containerName,
+		inspect: inspectSummary,
+		exitCode,
+		result,
+		containerRemoved,
+		terminationConfirmed,
+		leftovers,
+		failures,
+	};
+}
+
 function summarizeInspect(inspect: Record<string, unknown> | null): PodaCandidatePhaseEvidence["inspect"] {
 	if (!inspect) return null;
 	const config = (inspect.Config ?? {}) as Record<string, unknown>;
@@ -325,12 +616,9 @@ export async function runPodaTwoPhaseVerification(options: {
 	const verificationRoot = join(options.missionDir, "verification");
 	const protectedDir = join(verificationRoot, "protected");
 	const candidateWorkspace = join(verificationRoot, "candidate-workspace");
-	const verifierMountDir = join(verificationRoot, "candidate-executor");
 	const outDir = join(verificationRoot, "candidate-out");
 	mkdirSync(protectedDir, { recursive: true });
-	mkdirSync(verifierMountDir, { recursive: true });
 	mkdirSync(outDir, { recursive: true });
-	copyWorkspace(options.workspacePath, candidateWorkspace);
 	const candidateExecutor = loadArtifact(options.candidateExecutorSource, protectedDir, "candidate-executor");
 	const evaluator = loadArtifact(options.evaluatorSource, protectedDir, "protected-evaluator");
 	const observerTag = options.criteria.observerAcceptance ? randomBytes(6).toString("hex") : null;
@@ -350,16 +638,12 @@ export async function runPodaTwoPhaseVerification(options: {
 			: options.criteria),
 		candidateExecutorSha256: candidateExecutor.artifactSha256,
 	};
-	writeFileSync(
-		join(verifierMountDir, "commands.json"),
-		JSON.stringify({ schemaVersion: 1, missionId: options.missionId, commands: effectiveCriteria.commands }, null, 2),
-		"utf8",
-	);
-	writeFileSync(join(verifierMountDir, "runner.cjs"), readFileSync(candidateExecutor.localPath));
+	const runnerBytes = readFileSync(candidateExecutor.localPath);
+	const loadedProtectedFiles: Array<{ targetName: string; sourcePath: string }> = [];
 	const protectedEvidence: Array<{ targetName: string; artifactPath: string; artifactSha256: string }> = [];
 	for (const protectedArtifact of options.protectedArtifacts ?? []) {
 		const loaded = loadArtifact(protectedArtifact.source, protectedDir, protectedArtifact.targetName.replace(/[^a-z0-9_-]/gi, "-"));
-		writeFileSync(join(verifierMountDir, protectedArtifact.targetName), readFileSync(loaded.localPath));
+		loadedProtectedFiles.push({ targetName: protectedArtifact.targetName, sourcePath: loaded.localPath });
 		protectedEvidence.push({
 			targetName: protectedArtifact.targetName,
 			artifactPath: loaded.artifactPath,
@@ -368,71 +652,257 @@ export async function runPodaTwoPhaseVerification(options: {
 	}
 	const image = await resolveP07ImmutableLocalImage(options.imageTag ?? "node:24", docker);
 	const runId = `p07-5-verify-${randomUUID().slice(0, 8)}`;
-	const containerName = `poda-p07-5-verify-${runId}`;
+	const staged = effectiveCriteria.commands.some((command) => command.stage !== undefined);
+	let containerName = `poda-p07-5-verify-${runId}`;
 	let exitCode: number | null = null;
 	let inspectSummary: PodaCandidatePhaseEvidence["inspect"] = null;
 	let containerRemoved = false;
 	let leftovers: string[] = [];
 	let result: Record<string, unknown> | null = null;
 	let resultJsonSha256: string | null = null;
-	let startedOutput: string | null = null;
-	let runnerTokenForResult: string | null = null;
-	try {
-		const created = await docker(
-			buildP07HardenedDockerCreateArgs({
-				name: containerName,
-				runId,
-				imageRef: image.immutableRef,
-				mounts: [
-					{ source: candidateWorkspace, target: "/workspace", readOnly: false },
-					{ source: verifierMountDir, target: "/verifier", readOnly: true },
-					...(options.dependencySourceDir
-						? [{ source: options.dependencySourceDir, target: "/workspace/node_modules", readOnly: true }]
-						: []),
-				],
-				command: ["node", "/verifier/runner.cjs"],
-				tmpfsSizeMb: 32,
-				pidsLimit: 64,
-				memoryMb: 384,
-				cpus: 1,
-				openStdin: true,
-			}),
-		);
-		if (created.code !== 0) throw new Error(`candidate phase container create failed: ${created.out.slice(-500)}`);
-		inspectSummary = summarizeInspect(await inspectJson(docker, containerName));
-		const runnerToken = randomBytes(16).toString("hex");
-		const started = await docker(["start", "-a", "-i", containerName], {
-			input: `${runnerToken}\n`,
-			maxOut: 2_000_000,
-		});
-		exitCode = started.code;
-		startedOutput = started.out;
-		runnerTokenForResult = runnerToken;
-	} finally {
-		await docker(["rm", "-f", containerName]).catch(() => {});
-		const inspect = await docker(["inspect", containerName]);
-		containerRemoved = inspect.code !== 0;
-		await removeLab(runId, docker).catch(() => {});
-		const left = await docker(["ps", "-aq", "--filter", `label=${LAB_LABEL}=${runId}`]);
-		const ids = left.code === 0 ? left.out.split(/\r?\n/).map((line) => line.trim()).filter(Boolean) : [];
-		leftovers = ids;
-	}
-	// The runner seals its result only after reaping every other container process
-	// and prints it on stdout; /out is never mounted. Collect host-side only after
-	// the container has been forcefully removed.
-	const candidateMarker = runnerTokenForResult
-		? `PODA_CANDIDATE_PHASE_RESULT:${runnerTokenForResult}:`
-		: "PODA_CANDIDATE_PHASE_RESULT:";
-	const sealedLines = String(startedOutput ?? "")
-		.split(/\r?\n/)
-		.map((line) => line.trim())
-		.filter((line) => line.startsWith(candidateMarker));
-	if (sealedLines.length === 1) {
-		try {
-			result = JSON.parse(sealedLines[0].slice(candidateMarker.length)) as Record<string, unknown>;
-		} catch {
-			result = null;
+	let evaluationWorkspace = candidateWorkspace;
+	const stageFailures: string[] = [];
+	let stagingEvidence: NonNullable<PodaTwoPhaseVerificationEvidence["staging"]> = {
+		staged: false,
+		sourceManifestSha256: null,
+		compiledManifestSha256: null,
+		compiledFileCount: null,
+		stages: [],
+	};
+	const validateStageIsolation = (label: string, inspect: PodaCandidatePhaseEvidence["inspect"], expectReadOnlyWorkspace: boolean): void => {
+		if (!inspect) {
+			stageFailures.push(`${label}: container inspect missing`);
+			return;
 		}
+		if (inspect.networkMode !== "none") stageFailures.push(`${label}: network mode ${inspect.networkMode || "missing"} != none`);
+		if (inspect.user !== "1000:1000") stageFailures.push(`${label}: did not run as uid 1000`);
+		if (!inspect.readonlyRootfs) stageFailures.push(`${label}: rootfs not read-only`);
+		if (inspect.mounts.some((mount) => mount.destination === "/verifier" && !mount.readOnly)) {
+			stageFailures.push(`${label}: verifier mount was not read-only`);
+		}
+		if (expectReadOnlyWorkspace && inspect.mounts.some((mount) => mount.destination === "/workspace" && !mount.readOnly)) {
+			stageFailures.push(`${label}: acceptance workspace was not mounted read-only`);
+		}
+	};
+	if (staged) {
+		const buildCommands = effectiveCriteria.commands.filter((command) => command.stage === "build");
+		const testCommands = effectiveCriteria.commands.filter((command) => command.stage === "test");
+		const acceptanceCommands = effectiveCriteria.commands.filter((command) => command.stage === "acceptance");
+		const otherCommands = effectiveCriteria.commands.filter(
+			(command) => command.stage !== "build" && command.stage !== "test" && command.stage !== "acceptance",
+		);
+		if (buildCommands.length === 0) stageFailures.push("staged verification requires at least one build command");
+		if (acceptanceCommands.length === 0) stageFailures.push("staged verification requires at least one acceptance command");
+		if (otherCommands.length > 0) stageFailures.push("staged verification has commands without a known stage");
+		const buildWorkspace = join(verificationRoot, "stage-build-workspace");
+		const sealedBuildWorkspace = join(verificationRoot, "sealed-build");
+		const testWorkspace = join(verificationRoot, "stage-test-workspace");
+		const initialSourceManifest = buildManifest(options.workspacePath);
+		copyWorkspace(options.workspacePath, buildWorkspace);
+		const depMounts = options.dependencySourceDir
+			? [{ source: options.dependencySourceDir, target: "/workspace/node_modules", readOnly: true }]
+			: [];
+		let buildRun: PodaSealedPhaseRun | null = null;
+		if (buildCommands.length > 0) {
+			buildRun = await runSealedPhaseContainer({
+				docker,
+				imageRef: image.immutableRef,
+				verificationRoot,
+				phaseLabel: "build",
+				containerName: `poda-p07-5-verify-${runId}-build`,
+				runId: `${runId}-build`,
+				mounts: [
+					{ source: buildWorkspace, target: "/workspace", readOnly: false },
+					...depMounts,
+				],
+				commands: buildCommands,
+				runnerBytes,
+				missionId: options.missionId,
+			});
+			stageFailures.push(...buildRun.failures.map((failure) => `build: ${failure}`));
+			validateStageIsolation("build", buildRun.inspect, false);
+			if (buildRun.exitCode !== 0) stageFailures.push(`build stage exited ${buildRun.exitCode ?? "unknown"}`);
+		}
+		copyWholeTree(buildWorkspace, sealedBuildWorkspace);
+		const sealedSourceManifest = buildManifest(sealedBuildWorkspace);
+		const compiledManifest = buildDistManifest(sealedBuildWorkspace);
+		const sourceManifestSha256 = manifestSha256(sealedSourceManifest);
+		const compiledManifestSha256 = manifestSha256(compiledManifest);
+		const compiledFileCount = Object.keys(compiledManifest).length;
+		if (sourceManifestSha256 !== manifestSha256(initialSourceManifest)) {
+			stageFailures.push("build stage modified source files; sealed source differs from reviewed candidate source");
+		}
+		if (compiledFileCount === 0) {
+			stageFailures.push("build stage produced no compiled artifacts under dist/");
+		}
+		evaluationWorkspace = sealedBuildWorkspace;
+		stagingEvidence = {
+			staged: true,
+			sourceManifestSha256,
+			compiledManifestSha256,
+			compiledFileCount,
+			stages: [],
+		};
+		const pushStage = (name: string, run: PodaSealedPhaseRun) => {
+			stagingEvidence = {
+				...stagingEvidence,
+				stages: [
+					...stagingEvidence.stages,
+					{
+						name,
+						containerName: run.containerName,
+						exitCode: run.exitCode,
+						containerRemoved: run.containerRemoved,
+						terminationConfirmed: run.terminationConfirmed,
+						resultJsonSha256: run.result ? sha256Bytes(Buffer.from(`${JSON.stringify(run.result, null, 2)}\n`, "utf8")) : null,
+						failures: run.failures,
+					},
+				],
+			};
+		};
+		let testRun: PodaSealedPhaseRun | null = null;
+		let acceptanceRun: PodaSealedPhaseRun | null = null;
+		if (buildRun) pushStage("build", buildRun);
+		const buildAcceptable = Boolean(buildRun && buildRun.result !== null && buildRun.exitCode === 0 && stageFailures.length === 0);
+		if (buildAcceptable && testCommands.length > 0) {
+			copyWholeTree(sealedBuildWorkspace, testWorkspace);
+			testRun = await runSealedPhaseContainer({
+				docker,
+				imageRef: image.immutableRef,
+				verificationRoot,
+				phaseLabel: "test",
+				containerName: `poda-p07-5-verify-${runId}-test`,
+				runId: `${runId}-test`,
+				mounts: [
+					{ source: testWorkspace, target: "/workspace", readOnly: false },
+					...depMounts,
+				],
+				commands: testCommands,
+				runnerBytes,
+				missionId: options.missionId,
+			});
+			stageFailures.push(...testRun.failures.map((failure) => `test: ${failure}`));
+			validateStageIsolation("test", testRun.inspect, false);
+			if (testRun.exitCode !== 0) stageFailures.push(`test stage exited ${testRun.exitCode ?? "unknown"}`);
+			pushStage("test", testRun);
+		}
+		const testsAcceptable = stageFailures.length === 0 && (!testCommands.length || Boolean(testRun && testRun.result !== null && testRun.exitCode === 0));
+		if (buildAcceptable && testsAcceptable) {
+			acceptanceRun = await runSealedPhaseContainer({
+				docker,
+				imageRef: image.immutableRef,
+				verificationRoot,
+				phaseLabel: "acceptance",
+				containerName: `poda-p07-5-verify-${runId}-acceptance`,
+				runId: `${runId}-acceptance`,
+				mounts: [
+					{ source: sealedBuildWorkspace, target: "/workspace", readOnly: true },
+					...depMounts,
+				],
+				commands: acceptanceCommands,
+				runnerBytes,
+				protectedFiles: loadedProtectedFiles,
+				missionId: options.missionId,
+			});
+			stageFailures.push(...acceptanceRun.failures.map((failure) => `acceptance: ${failure}`));
+			validateStageIsolation("acceptance", acceptanceRun.inspect, true);
+			if (acceptanceRun.exitCode !== 0) stageFailures.push(`acceptance stage exited ${acceptanceRun.exitCode ?? "unknown"}`);
+			pushStage("acceptance", acceptanceRun);
+		}
+		const finalCompiled = buildDistManifest(sealedBuildWorkspace);
+		const finalSource = buildManifest(sealedBuildWorkspace);
+		if (manifestSha256(finalCompiled) !== compiledManifestSha256 || manifestSha256(finalSource) !== sourceManifestSha256) {
+			stageFailures.push("sealed build artifacts changed during test or acceptance stages");
+		}
+		if (acceptanceRun) {
+			containerName = acceptanceRun.containerName;
+			exitCode = acceptanceRun.exitCode;
+			inspectSummary = acceptanceRun.inspect;
+			containerRemoved = acceptanceRun.containerRemoved;
+			leftovers = [...acceptanceRun.leftovers];
+		} else {
+			containerRemoved = true;
+			leftovers = [];
+		}
+		const stageRuns = [buildRun, testRun, acceptanceRun].filter((run): run is PodaSealedPhaseRun => run !== null);
+		const allStageResultsPresent =
+			buildRun?.result !== null &&
+			buildRun?.result !== undefined &&
+			(!testCommands.length || (testRun?.result !== null && testRun?.result !== undefined)) &&
+			acceptanceRun?.result !== null &&
+			acceptanceRun?.result !== undefined;
+		if (allStageResultsPresent && stageFailures.length === 0) {
+			const commandResults = new Map<string, unknown>();
+			for (const run of stageRuns) {
+				const commands = Array.isArray(run.result?.commands) ? (run.result?.commands as Array<Record<string, unknown>>) : [];
+				for (const entry of commands) {
+					if (entry && typeof entry.id === "string") commandResults.set(entry.id, entry);
+				}
+			}
+			const acceptanceResult = acceptanceRun?.result ?? {};
+			const acceptanceIsolation = (acceptanceResult.isolation ?? {}) as Record<string, unknown>;
+			const combinedIsolation: Record<string, unknown> = { ...acceptanceIsolation };
+			const allStagesRemoved = stageRuns.every((run) => run.containerRemoved);
+			const allStagesTerminated = stageRuns.every((run) => run.terminationConfirmed);
+			if (!allStagesRemoved || !allStagesTerminated) {
+				stageFailures.push("not all staged containers were positively terminated and removed");
+			}
+			if (stageFailures.length === 0) {
+				result = {
+					...acceptanceResult,
+					commands: effectiveCriteria.commands.map((command) => commandResults.get(command.id)).filter(Boolean),
+					isolation: {
+						...combinedIsolation,
+						allOtherProcessesTerminated:
+							allStageResultsPresent &&
+							stageRuns.every(
+								(run) =>
+									(run.result?.isolation as Record<string, unknown> | undefined)?.allOtherProcessesTerminated === true,
+							),
+					},
+					stagedExecution: {
+						stages: stageRuns.map((run) => ({
+							containerName: run.containerName,
+							exitCode: run.exitCode,
+							containerRemoved: run.containerRemoved,
+							terminationConfirmed: run.terminationConfirmed,
+						})),
+						sourceManifestSha256,
+						compiledManifestSha256,
+					},
+				};
+			}
+		} else {
+			stageFailures.push("one or more staged phase results were missing or withheld");
+		}
+	} else {
+		copyWorkspace(options.workspacePath, candidateWorkspace);
+		const phase = await runSealedPhaseContainer({
+			docker,
+			imageRef: image.immutableRef,
+			verificationRoot,
+			phaseLabel: "candidate",
+			containerName,
+			runId,
+			mounts: [
+				{ source: candidateWorkspace, target: "/workspace", readOnly: false },
+				...(options.dependencySourceDir
+					? [{ source: options.dependencySourceDir, target: "/workspace/node_modules", readOnly: true }]
+					: []),
+			],
+			commands: effectiveCriteria.commands,
+			runnerBytes,
+			protectedFiles: loadedProtectedFiles,
+			missionId: options.missionId,
+		});
+		stageFailures.push(...phase.failures);
+		validateStageIsolation("candidate", phase.inspect, false);
+		exitCode = phase.exitCode;
+		inspectSummary = phase.inspect;
+		containerRemoved = phase.containerRemoved;
+		leftovers = [...phase.leftovers];
+		result = phase.result;
+		evaluationWorkspace = candidateWorkspace;
 	}
 	const resultPath = join(outDir, "result.json");
 	if (result !== null) {
@@ -443,7 +913,7 @@ export async function runPodaTwoPhaseVerification(options: {
 		rmSync(resultPath, { force: true });
 	}
 
-	const workspaceManifest = buildManifest(candidateWorkspace);
+	const workspaceManifest = buildManifest(evaluationWorkspace);
 	const changedFiles = (options.changedFiles ??
 		(options.baselineWorkspacePath
 			? (() => {
@@ -475,8 +945,16 @@ export async function runPodaTwoPhaseVerification(options: {
 		criteria: effectiveCriteria,
 		candidateResult: result,
 		workspaceManifest,
-		workspaceRoot: candidateWorkspace,
+		workspaceRoot: evaluationWorkspace,
 		changedFiles,
+		sealedBuild: stagingEvidence.staged
+			? {
+					sourceManifestSha256: stagingEvidence.sourceManifestSha256,
+					compiledManifestSha256: stagingEvidence.compiledManifestSha256,
+					compiledFileCount: stagingEvidence.compiledFileCount,
+					stages: stagingEvidence.stages,
+				}
+			: null,
 	};
 	writeFileSync(inputPath, `${JSON.stringify(input, null, 2)}\n`, "utf8");
 	const inputSha256 = sha256Bytes(readFileSync(inputPath));
@@ -513,9 +991,12 @@ export async function runPodaTwoPhaseVerification(options: {
 		protectedPathsReadOnly:
 			inspectSummary?.mounts.some((mount) => mount.destination === "/verifier" && mount.readOnly) === true,
 	};
-	const reasons: string[] = [];
+	const reasons: string[] = [...stageFailures];
 	if (!result) reasons.push("candidate phase result missing");
 	if (!verdict) reasons.push("protected evaluator verdict missing");
+	if (stagingEvidence.staged && stageFailures.length > 0) {
+		reasons.push("staged verification failed closed before/at acceptance");
+	}
 	if (evaluation.status !== 0) reasons.push(`protected evaluator exited ${evaluation.status ?? "unknown"}`);
 	if (verdict && !verdict.passed) reasons.push(...verdict.reasons);
 	if (exitCode !== 0) reasons.push(`candidate phase container exited ${exitCode ?? "unknown"}`);
@@ -552,6 +1033,7 @@ export async function runPodaTwoPhaseVerification(options: {
 		},
 		changedFiles,
 		workspaceManifest,
+		staging: stagingEvidence,
 		passed: reasons.length === 0,
 		reasons: [...new Set(reasons)],
 		isolation,

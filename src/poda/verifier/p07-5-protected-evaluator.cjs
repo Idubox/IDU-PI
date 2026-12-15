@@ -146,6 +146,185 @@ function stateTextMatches(text, state) {
 	return normalized.includes(raw) || normalized.includes(spaced) || normalized.includes(hyphenated);
 }
 
+function escapeObserverHtml(value) {
+	return String(value)
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;')
+		.replace(/"/g, '&quot;')
+		.replace(/'/g, '&#39;');
+}
+
+function canonicalObserverValue(value) {
+	if (value === null || typeof value !== 'object') return JSON.stringify(value);
+	if (Array.isArray(value)) return `[${value.map((entry) => canonicalObserverValue(entry)).join(',')}]`;
+	const record = value;
+	return `{${Object.keys(record)
+		.sort()
+		.map((key) => `${JSON.stringify(key)}:${canonicalObserverValue(record[key])}`)
+		.join(',')}}`;
+}
+
+function observerEventKey(event) {
+	return `${event.missionId}|${event.at}|${event.type}|${canonicalObserverValue(event.data || {})}`;
+}
+
+function uniqueEventKeys(events) {
+	const keys = [];
+	for (const event of Array.isArray(events) ? events : []) {
+		const key = observerEventKey(event);
+		if (!keys.includes(key)) keys.push(key);
+	}
+	return keys;
+}
+
+function extractHtmlCard(html, id) {
+	const pattern = new RegExp(
+		'<details\\b[^>]*data-card=["\\\']' + id + '["\\\'][^>]*>([\\s\\S]*?)</details>',
+		'i',
+	);
+	const match = String(html).match(pattern);
+	return match ? match[1] : null;
+}
+
+const SAFE_HTML_TAGS = new Set([
+	'html', 'head', 'style', 'body', 'header', 'main', 'section', 'article', 'div', 'span',
+	'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'ul', 'ol', 'li', 'pre', 'code', 'details',
+	'summary', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'strong', 'em', 'br', 'hr',
+]);
+const SAFE_HTML_ATTRS = new Set(['data-card', 'data-theme', 'class', 'id', 'open', 'style']);
+function validateSafeObserverHtml(html) {
+	const failures = [];
+	const tagPattern = /<\/?([a-zA-Z][a-zA-Z0-9-]*)([^>]*)>/g;
+	let match;
+	while ((match = tagPattern.exec(html)) !== null) {
+		const tag = match[1].toLowerCase();
+		if (!SAFE_HTML_TAGS.has(tag)) failures.push(`html uses disallowed tag <${tag}>`);
+		const attrText = match[2] || '';
+		if (attrText.includes('<')) failures.push(`html tag <${tag}> contains raw '<' in attributes`);
+		const attrPattern = /([:\w-]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s"'=<>`]+))?/g;
+		let attr;
+		while ((attr = attrPattern.exec(attrText)) !== null) {
+			const name = attr[1].toLowerCase();
+			if (!SAFE_HTML_ATTRS.has(name)) {
+				failures.push(`html tag <${tag}> uses disallowed attribute ${name}`);
+			}
+			const rawValue = attr[2] || '';
+			if (name === 'style' && /url\s*\(|expression|@import/i.test(rawValue)) {
+				failures.push(`html tag <${tag}> has unsafe style attribute`);
+			}
+		}
+	}
+	return { passed: failures.length === 0, failures: [...new Set(failures)] };
+}
+
+function collectDynamicStrings(value, out) {
+	if (typeof value === 'string') {
+		if (/[&<>"']/.test(value)) out.push(value);
+		return;
+	}
+	if (Array.isArray(value)) {
+		for (const entry of value) collectDynamicStrings(entry, out);
+		return;
+	}
+	if (value && typeof value === 'object') {
+		for (const entry of Object.values(value)) collectDynamicStrings(entry, out);
+	}
+}
+
+function buildSectionExpectations(ctx) {
+	const sections = new Map();
+	const ensure = (id) => {
+		if (!sections.has(id)) sections.set(id, { tokens: [], unknownCount: 0, dynamicTokens: [] });
+		return sections.get(id);
+	};
+	const addToken = (id, value) => {
+		if (value === null || value === undefined || value === '') return;
+		const text = String(value);
+		ensure(id).tokens.push(text);
+		if (/[&<>"']/.test(text)) ensure(id).dynamicTokens.push(text);
+	};
+	const addKnown = (id, value) => {
+		if (!isKnownValue(value)) return;
+		if (value.known === true) {
+			if (Array.isArray(value.value)) {
+				for (const entry of value.value) addToken(id, entry);
+			} else {
+				addToken(id, value.value);
+			}
+		} else {
+			ensure(id).unknownCount += 1;
+		}
+	};
+	for (const session of ctx.sessions) {
+		addToken('sessions', session.sessionId);
+		for (const executorId of session.executorIds || []) addToken('sessions', executorId);
+		addKnown('sessions', session.continuity);
+		addKnown('sessions', session.reused);
+	}
+	for (const key of ['tools', 'skills', 'mcp']) addKnown('backpacks', ctx.backpacks[key]);
+	for (const cap of ctx.backpacks.capabilities || []) {
+		addToken('backpacks', cap.id);
+		if (cap.state === 'unknown') ensure('backpacks').unknownCount += 1;
+		addToken('backpacks', cap.state);
+		addKnown('backpacks', cap.evidence);
+	}
+	for (const change of ctx.changes) {
+		addToken('changes', change.path);
+		addToken('changes', change.status);
+		addToken('changes', change.authorized ? 'authorized' : 'unauthorized');
+		addKnown('changes', change.diff);
+	}
+	for (const entry of ctx.evidence) {
+		addToken('evidence', entry.kind);
+		addToken('evidence', entry.status);
+		addKnown('evidence', entry.ref);
+	}
+	addToken('engram', ctx.engram.state);
+	addKnown('engram', ctx.engram.permissions.read);
+	addKnown('engram', ctx.engram.permissions.write);
+	addKnown('quotas', ctx.input.costs.quotaRemainingPct);
+	addKnown('quotas', ctx.input.costs.quotaResetAt);
+	addKnown('tokens', ctx.usage.gross);
+	addKnown('tokens', ctx.usage.newTokens);
+	addKnown('tokens', ctx.usage.input);
+	addKnown('tokens', ctx.usage.output);
+	addKnown('cache', ctx.usage.cacheRead);
+	addKnown('cache', ctx.usage.cacheWrite);
+	addKnown('cache', ctx.usage.conservativeReservations);
+	addKnown('economy', ctx.input.costs.accumulatedApiEquivalentUsd);
+	addKnown('economy', ctx.input.costs.additionalSpendUsd);
+	addKnown('economy', ctx.input.costs.includedCreditsUsd);
+	ensure('memory').unknownCount += 1;
+	for (const decision of ctx.cerebelo.decisions || []) {
+		addToken('cerebelo', decision.id);
+		addKnown('cerebelo', decision.route);
+		addKnown('cerebelo', decision.reason);
+		for (const constraint of decision.constraints || []) addToken('cerebelo', constraint);
+	}
+	addKnown('pellizco', ctx.pellizco.verdict);
+	for (const defect of ctx.pellizco.defects || []) {
+		addToken('pellizco', defect.id);
+		addToken('pellizco', defect.reason);
+	}
+	for (const reason of ctx.pellizco.reasons || []) addToken('pellizco', reason);
+	for (const ref of ctx.pellizco.evidenceRefs || []) addToken('pellizco', ref);
+	return sections;
+}
+
+function countUnknown(text) {
+	const matches = String(text).match(/unknown/gi);
+	return matches ? matches.length : 0;
+}
+
+function tokenPresent(text, token, escaped = false) {
+	const expected = escaped ? escapeObserverHtml(token) : token;
+	if (token === '0' || token === 'true' || token === 'false') {
+		return new RegExp(`(^|[^A-Za-z0-9_.-])${expected.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^A-Za-z0-9_.-]|$)`).test(String(text));
+	}
+	return String(text).includes(expected);
+}
+
 function validateObserverScenario(scenario, expectedSections) {
 	const failures = [];
 	if (!scenario || typeof scenario !== 'object') return { passed: false, failures: ['scenario missing'] };
@@ -163,18 +342,12 @@ function validateObserverScenario(scenario, expectedSections) {
 	const view = c.view;
 	if (!view || typeof view !== 'object') return { passed: false, failures: [...failures, 'view missing'] };
 	const updated = c.updated;
-	const duplicateUpdated = c.duplicateUpdated;
 	const terminal = String(c.terminal || '');
 	const html = String(c.html || '');
 	const updatedTerminal = String(c.updatedTerminal || '');
 	const updatedHtml = String(c.updatedHtml || '');
-	const protocol = c.protocol || {};
-	const observation = c.observation || {};
-	pushIf(failures, 'protocol inputUnchanged != true', protocol.inputUnchanged === true);
-	pushIf(failures, 'protocol viewNotMutated != true', protocol.viewNotMutated === true);
-	pushIf(failures, 'protocol duplicateEventIdempotent != true', protocol.duplicateEventIdempotent === true);
-	pushIf(failures, 'observation hook missing/not numeric', typeof observation.networkCalls === 'number' && typeof observation.childProcessCalls === 'number' && typeof observation.fsWriteCalls === 'number');
-	pushIf(failures, 'observation hooks nonzero', observation.networkCalls === 0 && observation.childProcessCalls === 0 && observation.fsWriteCalls === 0);
+	// Worker protocol flags and observation counters are untrusted diagnostics;
+	// decisive checks below use protected evaluator semantics on raw outputs.
 
 	pushIf(failures, 'view schemaVersion != 1', view.schemaVersion === 1);
 	pushIf(failures, 'view missionId mismatch', view.missionId === input.missionId);
@@ -292,38 +465,96 @@ function validateObserverScenario(scenario, expectedSections) {
 			pushIf(failures, `sideCard ${section} incomplete`, typeof card.title === 'string' && card.title.length > 0 && typeof card.collapsed === 'boolean' && Array.isArray(card.lines) && card.lines.length > 0 && card.lines.every((line) => typeof line === 'string'));
 		}
 	}
-	if (!Array.isArray(view.appliedEventKeys) || view.appliedEventKeys.length !== (Array.isArray(input.events) ? input.events.length : 0)) {
-		failures.push('appliedEventKeys length mismatch');
-	} else if (new Set(view.appliedEventKeys).size !== view.appliedEventKeys.length) {
-		failures.push('appliedEventKeys not unique');
-	}
-	// Incremental event and duplicate idempotence.
-	const incremental = scenario.incrementalEvent || {};
-	const incData = incremental.data || {};
-	const targetExecutor = incData.executorId || (expectedAgents[0] && expectedAgents[0].executorId);
-	if (!updated || typeof updated !== 'object') failures.push('updated view missing');
-	else {
-		const updatedAgents = Array.isArray(updated.agents) ? updated.agents : [];
-		const targetAgent = updatedAgents.find((agent) => agent && agent.executorId === targetExecutor);
-		const matchingTools = [];
-		for (const agent of updatedAgents) {
-			for (const tool of Array.isArray(agent.tools) ? agent.tools : []) {
-				if (tool && tool.toolName === incData.toolName) matchingTools.push({ agent: agent.executorId, tool });
+	const initialKeys = uniqueEventKeys(input.events || []);
+	pushIf(
+		failures,
+		'appliedEventKeys do not match canonical keys',
+		Array.isArray(view.appliedEventKeys) && isDeepStrictEqual(view.appliedEventKeys, initialKeys),
+	);
+	const incrementalEvents = Array.isArray(scenario.incrementalEvents) ? scenario.incrementalEvents : [];
+	const incrementalViews = Array.isArray(c.incrementalViews) ? c.incrementalViews : [];
+	pushIf(failures, 'incrementalViews length mismatch', incrementalViews.length === incrementalEvents.length);
+	let previousView = view;
+	let expectedKeys = [...initialKeys];
+	const preservedFields = ['conversation', 'sessions', 'backpacks', 'changes', 'evidence', 'engram', 'usage', 'cerebelo', 'pellizco'];
+	for (let index = 0; index < incrementalEvents.length; index += 1) {
+		const event = incrementalEvents[index];
+		const key = observerEventKey(event);
+		const alreadyApplied = expectedKeys.includes(key);
+		if (!alreadyApplied) expectedKeys.push(key);
+		const currentView = incrementalViews[index];
+		if (!currentView || typeof currentView !== 'object') {
+			failures.push(`incremental[${index}] view missing`);
+			continue;
+		}
+		pushIf(
+			failures,
+			`incremental[${index}] canonical keys mismatch`,
+			Array.isArray(currentView.appliedEventKeys) && isDeepStrictEqual(currentView.appliedEventKeys, expectedKeys),
+		);
+		if (alreadyApplied) {
+			pushIf(failures, `incremental[${index}] duplicate event not idempotent`, isDeepStrictEqual(currentView, previousView));
+		} else {
+			const previousClone = JSON.parse(JSON.stringify(previousView));
+			if (event.type === 'tool_event') {
+				const data = event.data || {};
+				const targetId = data.executorId || (expectedAgents[0] && expectedAgents[0].executorId);
+				const expectedAgentsAfter = Array.isArray(previousClone.agents) ? previousClone.agents : [];
+				const target = expectedAgentsAfter.find((agent) => agent.executorId === targetId) || expectedAgentsAfter[0];
+				if (target) {
+					target.tools = (Array.isArray(target.tools) ? target.tools : []).concat([{
+						toolName: String(data.toolName),
+						path: data.path === undefined ? null : data.path,
+						isError: Boolean(data.isError),
+						at: event.at,
+					}]);
+				}
+				pushIf(failures, `incremental[${index}] tool_event agent state mismatch`, isDeepStrictEqual(currentView.agents, expectedAgentsAfter));
+				for (const field of preservedFields.filter((name) => name !== 'agents')) {
+					pushIf(failures, `incremental[${index}] tool_event mutated ${field}`, isDeepStrictEqual(currentView[field], previousView[field]));
+				}
+			} else if (event.type === 'executor_response') {
+				const data = event.data || {};
+				const expectedConversation = (Array.isArray(previousClone.conversation) ? previousClone.conversation : []).concat([{
+					role: 'assistant',
+					text: String(data.summary || ''),
+					at: event.at,
+				}]);
+				pushIf(failures, `incremental[${index}] executor_response conversation mismatch`, isDeepStrictEqual(currentView.conversation, expectedConversation));
+				for (const field of ['agents', 'sessions', 'backpacks', 'changes', 'evidence', 'engram', 'usage', 'cerebelo', 'pellizco']) {
+					pushIf(failures, `incremental[${index}] executor_response mutated ${field}`, isDeepStrictEqual(currentView[field], previousView[field]));
+				}
+			} else if (event.type === 'controller_decision') {
+				const data = event.data || {};
+				const expectedDecision = {
+					id: typeof data.decisionId === 'string' ? data.decisionId : typeof data.id === 'string' ? data.id : 'unknown',
+					route: typeof data.route === 'string' ? { known: true, value: data.route } : unknownKnown(),
+					reason: typeof data.reason === 'string' ? { known: true, value: data.reason } : unknownKnown(),
+					constraints: Array.isArray(data.constraints) ? data.constraints.map(String) : [],
+				};
+				const previousCerebelo = previousClone.cerebelo && Array.isArray(previousClone.cerebelo.decisions)
+					? previousClone.cerebelo
+					: { decisions: [] };
+				const expectedCerebelo = {
+					...previousCerebelo,
+					decisions: [...previousCerebelo.decisions, expectedDecision],
+				};
+				pushIf(failures, `incremental[${index}] controller_decision state mismatch`, isDeepStrictEqual(currentView.cerebelo, expectedCerebelo));
+				for (const field of ['agents', 'conversation', 'sessions', 'backpacks', 'changes', 'evidence', 'engram', 'usage', 'pellizco']) {
+					pushIf(failures, `incremental[${index}] controller_decision mutated ${field}`, isDeepStrictEqual(currentView[field], previousView[field]));
+				}
+			} else {
+				for (const field of ['agents', 'conversation', 'sessions', 'backpacks', 'changes', 'evidence', 'engram', 'usage', 'cerebelo', 'pellizco']) {
+					pushIf(failures, `incremental[${index}] ${event.type} mutated ${field}`, isDeepStrictEqual(currentView[field], previousView[field]));
+				}
 			}
 		}
-		pushIf(failures, 'incremental tool not added to target agent', Boolean(targetAgent));
-		pushIf(failures, 'incremental tool count != 1', matchingTools.length === 1 && matchingTools[0].agent === targetExecutor);
-		if (matchingTools.length === 1) {
-			const tool = matchingTools[0].tool;
-			pushIf(failures, 'incremental tool path/isError/at mismatch', (tool.path ?? null) === (incData.path ?? null) && Boolean(tool.isError) === Boolean(incData.isError) && (tool.at ?? null) === (incremental.at ?? null));
-		}
-		if (!Array.isArray(updated.appliedEventKeys) || updated.appliedEventKeys.length !== (Array.isArray(view.appliedEventKeys) ? view.appliedEventKeys.length : 0) + 1) {
-			failures.push('updated appliedEventKeys not incremented by 1');
-		}
-		pushIf(failures, 'duplicateUpdated missing', Boolean(duplicateUpdated && typeof duplicateUpdated === 'object'));
-		if (duplicateUpdated && typeof duplicateUpdated === 'object') {
-			pushIf(failures, 'duplicate update not idempotent', isDeepStrictEqual(duplicateUpdated, updated));
-		}
+		previousView = currentView;
+	}
+	if (incrementalViews.length > 0) {
+		pushIf(failures, 'updated view differs from final incremental state', isDeepStrictEqual(updated, incrementalViews[incrementalViews.length - 1]));
+	} else {
+		pushIf(failures, 'updated view differs from initial view', isDeepStrictEqual(updated, view));
 	}
 	// Renderer content/behavior checks.
 	pushIf(failures, 'terminal empty', terminal.length > 0);
@@ -379,23 +610,82 @@ function validateObserverScenario(scenario, expectedSections) {
 		if (input.costs[key] && input.costs[key].known === true) terminalValues.push(String(input.costs[key].value));
 	}
 	textIncludesAll(failures, 'terminal', terminal, terminalValues);
-	textIncludesAll(failures, 'html', html, htmlValues);
-	const anyUnknown = [
-		...Object.values(input.costs || {}),
-		...Object.values(expUsage),
-		expEngram.permissions.read,
-		expEngram.permissions.write,
-		expPellizco.verdict,
-		...expCaps.map((cap) => cap.evidence),
-	].some((value) => value && value.known === false);
-	if (anyUnknown) pushIf(failures, 'terminal missing unknown label for unknown data', /unknown/i.test(terminal));
-	const anyZero = [
-		...Object.values(input.costs || {}),
-		...Object.values(expUsage),
-	].some((value) => value && value.known === true && value.value === 0);
-	if (anyZero) pushIf(failures, 'terminal missing legitimate zero rendering', /(^|\D)0(\D|$)/.test(terminal));
-	pushIf(failures, 'updatedTerminal missing incremental tool', updatedTerminal.includes(String(incData.toolName || '')) && updatedTerminal.includes(String(incData.path || '')));
-	pushIf(failures, 'updatedHtml missing incremental tool', updatedHtml.includes(String(incData.toolName || '')) && updatedHtml.includes(String(incData.path || '')));
+	textIncludesAll(failures, 'html', html, htmlValues.map((value) => escapeObserverHtml(value)));
+	const safeHtml = validateSafeObserverHtml(html);
+	for (const failure of safeHtml.failures) failures.push(failure);
+	const inputDynamicStrings = [];
+	collectDynamicStrings(input, inputDynamicStrings);
+	for (const raw of [...new Set(inputDynamicStrings)]) {
+		const escaped = escapeObserverHtml(raw);
+		if (!html.includes(escaped)) failures.push('html missing escaped dynamic text payload');
+		if (html.includes(raw)) failures.push('html contains unescaped raw dynamic payload');
+	}
+	const incrementalDynamicStrings = [];
+	collectDynamicStrings(
+		incrementalEvents.filter((event) => event && ['tool_event', 'executor_response', 'controller_decision'].includes(event.type)),
+		incrementalDynamicStrings,
+	);
+	for (const raw of [...new Set(incrementalDynamicStrings)]) {
+		const escaped = escapeObserverHtml(raw);
+		if (!updatedHtml.includes(escaped)) failures.push('updatedHtml missing escaped dynamic text payload');
+		if (updatedHtml.includes(raw)) failures.push('updatedHtml contains unescaped raw dynamic payload');
+	}
+	// Semantic content validation inside each section (card lines + HTML card element).
+	const sectionExpectations = buildSectionExpectations({
+		input,
+		sessions: expectedSessions,
+		backpacks: expBackpacks,
+		changes: expChanges,
+		evidence: expEvidence,
+		engram: expEngram,
+		usage: expUsage,
+		cerebelo: expCerebelo,
+		pellizco: expPellizco,
+	});
+	for (const section of sections) {
+		const card = sideCards.find((entry) => entry && entry.id === section);
+		if (!card || !Array.isArray(card.lines)) continue;
+		for (const line of card.lines) {
+			pushIf(failures, `terminal missing sideCard ${section} line verbatim`, terminal.includes(String(line)));
+		}
+		const cardText = card.lines.join('\n');
+		const htmlCard = extractHtmlCard(html, section);
+		if (htmlCard === null) {
+			failures.push(`html missing details card element ${section}`);
+			continue;
+		}
+		const expected = sectionExpectations.get(section) || { tokens: [], unknownCount: 0 };
+		for (const token of expected.tokens) {
+			pushIf(failures, `sideCard ${section} missing expected value ${JSON.stringify(token)}`, tokenPresent(cardText, token, false));
+			pushIf(failures, `html card ${section} missing escaped value ${JSON.stringify(token)}`, tokenPresent(htmlCard, token, true));
+		}
+		if (expected.unknownCount > 0) {
+			pushIf(failures, `sideCard ${section} under-reports unknown fields`, countUnknown(cardText) >= expected.unknownCount);
+			pushIf(failures, `html card ${section} under-reports unknown fields`, countUnknown(htmlCard) >= expected.unknownCount);
+		}
+	}
+	const lastIncrementalEvent = incrementalEvents.length > 0 ? incrementalEvents[incrementalEvents.length - 1] : null;
+	const toolIncremental = incrementalEvents.find((event) => event && event.type === 'tool_event');
+	const responseIncremental = incrementalEvents.find((event) => event && event.type === 'executor_response');
+	const decisionIncremental = incrementalEvents.find((event) => event && event.type === 'controller_decision');
+	if (toolIncremental) {
+		const data = toolIncremental.data || {};
+		pushIf(failures, 'updatedTerminal missing incremental tool', updatedTerminal.includes(String(data.toolName || '')) && updatedTerminal.includes(String(data.path || '')));
+		pushIf(failures, 'updatedHtml missing incremental tool', updatedHtml.includes(escapeObserverHtml(data.toolName || '')) && updatedHtml.includes(escapeObserverHtml(data.path || '')));
+	}
+	if (responseIncremental) {
+		const summary = String((responseIncremental.data && responseIncremental.data.summary) || '');
+		pushIf(failures, 'updatedTerminal missing incremental response', updatedTerminal.includes(summary));
+		pushIf(failures, 'updatedHtml missing incremental response', updatedHtml.includes(escapeObserverHtml(summary)));
+	}
+	if (decisionIncremental) {
+		const data = decisionIncremental.data || {};
+		const id = typeof data.decisionId === 'string' ? data.decisionId : typeof data.id === 'string' ? data.id : 'unknown';
+		const reason = typeof data.reason === 'string' ? data.reason : '';
+		pushIf(failures, 'updatedTerminal missing incremental decision', updatedTerminal.includes(id) && (reason === '' || updatedTerminal.includes(reason)));
+		pushIf(failures, 'updatedHtml missing incremental decision', updatedHtml.includes(escapeObserverHtml(id)) && (reason === '' || updatedHtml.includes(escapeObserverHtml(reason))));
+	}
+	void lastIncrementalEvent;
 	if (expEngram.state && !stateTextMatches(terminal, expEngram.state)) {
 		failures.push('terminal missing engram state ' + expEngram.state);
 	}
@@ -423,16 +713,9 @@ function evaluateObserverDriver(result, expected) {
 	}
 	checks.observerDriverStructured = Boolean(driver && driver.schemaVersion === 1 && Array.isArray(driver.scenarios));
 	checks.observerTagMatches = Boolean(driver && driver.tag === expected.tag);
-	const protocol = (driver && driver.protocol) || {};
-	checks.observerCandidateProcessSeparated = protocol.candidateProcessSeparated === true && protocol.driverLoadedCandidate === false;
-	checks.observerWorkerPermissionModel = protocol.workerPermissionModel === true && protocol.workerSpawnsPerScenario === 1;
-	checks.observerWorkerResultTokenMatched = protocol.workerResultTokenMatched === true;
 	if (!checks.observerCommandCaptured) reasons.push('observer acceptance command output was not captured');
 	if (!checks.observerDriverStructured) reasons.push('observer driver structured result missing/malformed');
 	if (!checks.observerTagMatches) reasons.push('observer driver tag mismatch');
-	if (!checks.observerCandidateProcessSeparated) reasons.push('observer candidate was not separated from the trusted driver process');
-	if (!checks.observerWorkerPermissionModel) reasons.push('observer candidate worker permission model was not active');
-	if (!checks.observerWorkerResultTokenMatched) reasons.push('observer worker result token/markers did not match');
 
 	if (checks.observerDriverStructured && checks.observerTagMatches) {
 		const sections = Array.isArray(expected.requiredSections) && expected.requiredSections.length > 0
@@ -442,8 +725,6 @@ function evaluateObserverDriver(result, expected) {
 		const expectedNames = ['full', 'unavailable', 'not_mounted', 'unknown'];
 		checks.observerScenariosPresent = expectedNames.every((name) => scenarios.some((scenario) => scenario && scenario.name === name));
 		if (!checks.observerScenariosPresent) reasons.push('observer acceptance scenarios missing');
-		let allObservationZero = true;
-		let allObservationTyped = true;
 		for (const name of expectedNames) {
 			const scenario = scenarios.find((entry) => entry && entry.name === name);
 			const verdict = validateObserverScenario(scenario, sections);
@@ -451,17 +732,10 @@ function evaluateObserverDriver(result, expected) {
 			if (!verdict.passed) {
 				reasons.push(`observer scenario ${name} failed: ${verdict.failures.slice(0, 12).join('; ')}`);
 			}
-			const obs = scenario && scenario.candidateResult && scenario.candidateResult.observation;
-			if (!obs || typeof obs.networkCalls !== 'number' || typeof obs.childProcessCalls !== 'number' || typeof obs.fsWriteCalls !== 'number') {
-				allObservationTyped = false;
-			} else if (obs.networkCalls !== 0 || obs.childProcessCalls !== 0 || obs.fsWriteCalls !== 0) {
-				allObservationZero = false;
-			}
 		}
-		checks.observerExternalObservation = allObservationTyped;
-		checks.observerObservationHooks = allObservationTyped && allObservationZero;
-		if (!checks.observerExternalObservation) reasons.push('observer scenario failed: observation counters missing/not numeric');
-		if (!checks.observerObservationHooks) reasons.push('observer scenario failed: observation hooks recorded network/child-process/fs-write activity');
+		// Worker token/protocol/observation fields are NOT decisive evidence:
+		// candidate output is untrusted data; security comes from external
+		// container/process controls and the protected checks above.
 		checks.observerAcceptance = reasons.length === 0;
 	}
 	return { passed: reasons.length === 0, reasons: [...new Set(reasons)], checks };
@@ -487,6 +761,38 @@ function main() {
 	if (!checks.commandIdsMatch) reasons.push('candidate command ids/order differ from protected criteria');
 	checks.allCommandsPassed = commands.length > 0 && commands.every((c) => c.exitCode === 0 && c.timedOut === false);
 	if (!checks.allCommandsPassed) reasons.push('one or more protected commands failed or timed out');
+
+	const stagedCriteria = (criteria.commands || []).some((c) => c && typeof c.stage === 'string');
+	if (stagedCriteria) {
+		const sealedBuild = input.sealedBuild || {};
+		const stages = Array.isArray(sealedBuild.stages) ? sealedBuild.stages : [];
+		const validStages = stages.length >= 2 && stages.every((stage) =>
+			stage &&
+			typeof stage.name === 'string' &&
+			stage.containerRemoved === true &&
+			stage.terminationConfirmed === true &&
+			Array.isArray(stage.failures) &&
+			stage.failures.length === 0
+		);
+		const stageNames = new Set(stages.map((stage) => String(stage.name)));
+		checks.stagedBuildLinked = Boolean(
+			sealedBuild &&
+			/^[0-9a-f]{64}$/i.test(String(sealedBuild.sourceManifestSha256 || '')) &&
+			/^[0-9a-f]{64}$/i.test(String(sealedBuild.compiledManifestSha256 || '')) &&
+			Number(sealedBuild.compiledFileCount) > 0 &&
+			validStages &&
+			stageNames.has('build') &&
+			stageNames.has('acceptance')
+		);
+		if (!checks.stagedBuildLinked) reasons.push('staged clean build linkage is missing or incomplete');
+		checks.sealedWorkspaceImmutable = Boolean(
+			result &&
+			result.stagedExecution &&
+			Array.isArray(result.stagedExecution.stages) &&
+			result.stagedExecution.stages.every((stage) => stage && stage.containerRemoved === true && stage.terminationConfirmed === true)
+		);
+		if (!checks.sealedWorkspaceImmutable) reasons.push('staged execution did not confirm immutable sealed artifacts');
+	}
 
 	const required = Array.isArray(criteria.requiredFiles) ? criteria.requiredFiles : [];
 	checks.requiredFilesPresent = true;

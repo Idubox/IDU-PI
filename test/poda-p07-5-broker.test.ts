@@ -160,7 +160,7 @@ function request(
 }
 
 test("P07.5 operational broker enforces route, token, identity, size, concurrency and budget controls", async () => {
-	const broker = await startTestBroker({ requestLimits: { maxBytes: 8192, maxConcurrent: 1, maxRequests: 10 }, budget: { maxGrossTokens: 200, maxNewTokens: 200 } });
+	const broker = await startTestBroker({ requestLimits: { maxBytes: 8192, maxConcurrent: 1, maxRequests: 10 }, budget: { maxGrossTokens: 1000, maxNewTokens: 1000 } });
 	try {
 		const wrongRoute = await request(broker, { path: "/wrong" });
 		assert.equal(wrongRoute.status, 404);
@@ -211,19 +211,22 @@ test("P07.5 operational broker enforces route, token, identity, size, concurrenc
 });
 
 test("P07.5 operational broker imposes the request output cap from remaining budget", async () => {
+	const body = {
+		model: "poda-fake-chat",
+		stream: true,
+		max_completion_tokens: 512,
+		messages: [{ role: "user", content: "hello" }],
+	};
+	const rawBytes = Buffer.byteLength(JSON.stringify(body));
+	const ceiling = rawBytes + 64;
+	const margin = 128;
+	const budget = ceiling + margin + 30;
 	const broker = await startTestBroker({
-		budget: { maxGrossTokens: 45, maxNewTokens: 45 },
+		budget: { maxGrossTokens: budget, maxNewTokens: budget },
 		script: [{ type: "message", text: "ok", usage: { input: 10, cached: 0, output: 4 } }],
 	});
 	try {
-		const response = await request(broker, {
-			body: {
-				model: "poda-fake-chat",
-				stream: true,
-				max_completion_tokens: 512,
-				messages: [{ role: "user", content: "hello" }],
-			},
-		});
+		const response = await request(broker, { body });
 		assert.equal(response.status, 200);
 		await response.text();
 		const completed = await waitFor(() => {
@@ -234,10 +237,85 @@ test("P07.5 operational broker imposes the request output cap from remaining bud
 		assert.equal(maxTokens.requested, 64);
 		assert.equal(maxTokens.clamped, true);
 		const effective = Number(maxTokens.effective);
-		assert.ok(effective >= 1 && effective < 64);
+		assert.equal(effective, 30);
 		assert.equal(completed.effectiveMaxTokens, effective);
+		const admission = completed.inputAdmission as Record<string, unknown>;
+		assert.equal(admission.known, true);
+		assert.equal(admission.bytes, rawBytes);
+		assert.equal(admission.ceiling, ceiling);
+		assert.equal(admission.verifiedUpperBound, false);
+		assert.match(String(admission.policy), /no_verified_provider_tokenizer_bound/);
 	} finally {
 		await broker.stop();
+	}
+});
+
+test("H12 broker admission uses a non-guaranteed precautionary byte ceiling and rejects requests lacking remaining margin", async () => {
+	const body = {
+		model: "poda-fake-chat",
+		stream: true,
+		max_completion_tokens: 10,
+		messages: [{ role: "user", content: "margen" }],
+	};
+	const raw = JSON.stringify(body);
+	const rawBytes = Buffer.byteLength(raw);
+	const ceiling = rawBytes + 64;
+	const margin = 128;
+
+	// Exact ceiling+margin leaves zero admissible output -> reject fail-closed.
+	const rejectedBroker = await startTestBroker({
+		budget: { maxGrossTokens: ceiling + margin, maxNewTokens: ceiling + margin },
+		script: [{ type: "message", text: "never", usage: { input: 1, cached: 0, output: 1 } }],
+	});
+	try {
+		const rejected = await request(rejectedBroker, { body });
+		assert.equal(rejected.status, 402);
+		const record = await waitFor(() => {
+			const entry = rejectedBroker.readAccounting().find((row) => row.status === "rejected" && row.reason === "budget_exceeded");
+			return entry ?? null;
+		});
+		const admission = record.inputAdmission as Record<string, unknown>;
+		assert.equal(admission.verifiedUpperBound, false);
+		assert.equal(admission.ceiling, ceiling);
+		assert.equal(Number(record.admissibleOutputGross), 0);
+	} finally {
+		await rejectedBroker.stop();
+	}
+
+	// A small positive margin above ceiling+margin admits exactly the remaining output.
+	const admittedBroker = await startTestBroker({
+		budget: { maxGrossTokens: ceiling + margin + 5, maxNewTokens: ceiling + margin + 5 },
+		script: [{ type: "message", text: "ok", usage: { input: 1, cached: 0, output: 1 } }],
+	});
+	try {
+		const admitted = await request(admittedBroker, { body });
+		assert.equal(admitted.status, 200);
+		await admitted.text();
+		const completed = await waitFor(() => {
+			const entry = admittedBroker.readAccounting().find((row) => row.status === "completed");
+			return entry ?? null;
+		});
+		const maxTokens = completed.maxTokens as Record<string, unknown>;
+		assert.equal(maxTokens.effective, 5);
+		assert.equal(maxTokens.clamped, true);
+		const admission = completed.inputAdmission as Record<string, unknown>;
+		assert.equal(admission.verifiedUpperBound, false);
+		assert.match(String(admission.policy), /not a guaranteed token upper bound/);
+	} finally {
+		await admittedBroker.stop();
+	}
+
+	// Malformed/unknown request shape fails closed before any reservation.
+	const malformed = await startTestBroker();
+	try {
+		const response = await fetch(`${malformed.url}/provider/v1/chat/completions`, {
+			method: "POST",
+			headers: { "content-type": "application/json", authorization: `Bearer ${malformed.token}` },
+			body: "{not-json",
+		});
+		assert.equal(response.status, 400);
+	} finally {
+		await malformed.stop();
 	}
 });
 
