@@ -145,7 +145,7 @@ writeFileSync(missionFile, `${JSON.stringify(offlineSpec, null, 2)}\n`, "utf8");
 const rawSpecSha256 = sha256(readFileSync(missionFile));
 
 const now = Date.now();
-const resetsAt = new Date(now + 3 * 3600_000).toISOString();
+const resetsAt = new Date(now + 4 * 86_400_000).toISOString();
 function quota(remaining5h, remainingWeek) {
 	return {
 		source: "cmdc",
@@ -157,8 +157,10 @@ function quota(remaining5h, remainingWeek) {
 				id: "plan",
 				label: "credits",
 				windows: {
-					"5h": { remainingPercent: remaining5h, resetsAt, resetsInSeconds: 10800, windowSeconds: 18000 },
-					week: { remainingPercent: remainingWeek, resetsAt, resetsInSeconds: 10800, windowSeconds: 604800 },
+					// Observed CommandCode shape: 5h has percentages without resetAt;
+					// weekly has an epoch-ms resetAt rendered as millisecond ISO.
+					"5h": { remainingPercent: remaining5h, resetsAt: null, resetsInSeconds: null, windowSeconds: 18000 },
+					week: { remainingPercent: remainingWeek, resetsAt, resetsInSeconds: 4 * 86_400, windowSeconds: 604800 },
 				},
 			},
 		},
@@ -304,7 +306,17 @@ const checks = {
 		result?.memory?.journalEvidence?.some((e) => e.startsWith("read:input.txt:ok")) === true &&
 		result?.memory?.journalEvidence?.some((e) => e.startsWith("write:live-minimal-output.txt:ok")) === true,
 	no_real_provider_call: result?.broker?.realProviderCalls === 0 && result?.isolation?.externalInferenceCalls === 0,
-	cleanup: result?.containers?.every((c) => c.containerRemoved && c.dockerTopAfterStopFailed) === true && result?.isolation?.leftoversFound === false,
+	cleanup:
+		result?.containers?.every((c) => c.containerRemoved && c.dockerTopAfterStopFailed) === true &&
+		result?.isolation?.leftoversFound === false &&
+		result?.cleanup?.broker === "created_and_removed" &&
+		result?.cleanup?.worker === "created_and_removed" &&
+		result?.cleanup?.effective === true &&
+		result?.cleanup?.leftoversFound === false,
+	five_hour_reset_stays_unknown:
+		result?.billing?.baseline?.resetsAt5h === null &&
+		typeof result?.billing?.baseline?.resetsAtWeekly === "string" &&
+		result?.billing?.turns?.[0]?.after?.resetsAt5h === null,
 	credential_not_in_any_file_or_cli_output: secretLeaks.length === 0 && !cliOutputLeak,
 	authorization_reuse_rejected:
 		second.status === 2 &&

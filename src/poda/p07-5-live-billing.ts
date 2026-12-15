@@ -70,6 +70,12 @@ export interface PodaLiveBillingCycleEvidence {
 	readonly reasons: readonly string[];
 }
 
+function parseResetWindowMs(value: string | null | undefined): number | null {
+	if (typeof value !== "string" || value.trim().length === 0) return null;
+	const parsed = Date.parse(value);
+	return Number.isFinite(parsed) ? parsed : null;
+}
+
 function snapshotOk(snapshot: QuotaSnapshot, gate: P051CommandCodeBillingGateResult, limits: PodaLiveBillingLimits, nowMs: number): PodaLiveBillingSnapshot {
 	const reasons: string[] = [];
 	const maxAge = limits.maxMeasurementAgeMs ?? 10 * 60_000;
@@ -101,6 +107,26 @@ function snapshotOk(snapshot: QuotaSnapshot, gate: P051CommandCodeBillingGateRes
 	}
 	if (windows.remainingWeeklyPct !== null && windows.remainingWeeklyPct < limits.reserveWeeklyPct) {
 		reasons.push(`weekly remaining ${windows.remainingWeeklyPct}% below reserve ${limits.reserveWeeklyPct}%`);
+	}
+	// Observed CommandCode `/v1/billing/credits` payload: the weekly window
+	// carries an epoch-millisecond resetAt, while the 5h window can expose
+	// percentages (used/cap) without a parseable resetAt. The weekly timestamp
+	// is mandatory here; a 5h timestamp, when present, must be parseable and
+	// future-dated. A missing 5h identifier is kept null (never invented) and
+	// delta checks below still fail closed on any remaining-percent increase.
+	const weeklyResetMs = parseResetWindowMs(windows.resetsAtWeekly);
+	if (weeklyResetMs === null) {
+		reasons.push("weekly quota reset window missing/unparseable");
+	} else if (weeklyResetMs <= nowMs) {
+		reasons.push("weekly quota reset window is not in the future");
+	}
+	if (windows.resetsAt5h !== null) {
+		const fiveHourResetMs = parseResetWindowMs(windows.resetsAt5h);
+		if (fiveHourResetMs === null) {
+			reasons.push("5h quota reset window unparseable");
+		} else if (fiveHourResetMs <= nowMs) {
+			reasons.push("5h quota reset window is not in the future");
+		}
 	}
 	return {
 		observedAt: new Date(nowMs).toISOString(),
@@ -162,12 +188,37 @@ export class PodaLiveBillingCycle {
 		allowRemainingIncrease = false,
 	): { delta5h: number | null; deltaWeekly: number | null; reasons: string[] } {
 		const reasons: string[] = [];
-		if (!Number.isFinite(Date.parse(next.resetsAt5h ?? "")) || !Number.isFinite(Date.parse(next.resetsAtWeekly ?? ""))) {
-			reasons.push(`${label}: quota reset windows missing/unparseable`);
+		const nextWeeklyMs = parseResetWindowMs(next.resetsAtWeekly);
+		const previousWeeklyMs = parseResetWindowMs(previous.resetsAtWeekly);
+		if (nextWeeklyMs === null || previousWeeklyMs === null) {
+			reasons.push(`${label}: weekly quota reset window missing/unparseable`);
+		} else if (previous.resetsAtWeekly !== next.resetsAtWeekly) {
+			reasons.push(`${label}: weekly quota reset window changed (ambiguous reset)`);
+		} else if (nextWeeklyMs <= Date.parse(next.observedAt)) {
+			reasons.push(`${label}: weekly quota reset window is not in the future`);
 		}
-		if (previous.resetsAt5h !== next.resetsAt5h || previous.resetsAtWeekly !== next.resetsAtWeekly) {
-			reasons.push(`${label}: quota reset window changed (ambiguous reset)`);
+
+		const next5hRaw = next.resetsAt5h;
+		const previous5hRaw = previous.resetsAt5h;
+		const next5hMs = parseResetWindowMs(next5hRaw);
+		const previous5hMs = parseResetWindowMs(previous5hRaw);
+		if (next5hRaw !== null && next5hMs === null) {
+			reasons.push(`${label}: 5h quota reset window unparseable`);
+		} else if (previous5hRaw !== null && previous5hMs === null) {
+			reasons.push(`${label}: previous 5h quota reset window unparseable`);
+		} else if (previous5hRaw !== null && next5hRaw !== null && previous5hRaw !== next5hRaw) {
+			reasons.push(`${label}: 5h quota reset window changed (ambiguous reset)`);
+		} else if (previous5hRaw !== null && next5hRaw === null) {
+			reasons.push(`${label}: 5h quota reset window disappeared (ambiguous reset)`);
+		} else if (next5hRaw !== null && next5hMs !== null && next5hMs <= Date.parse(next.observedAt)) {
+			reasons.push(`${label}: 5h quota reset window is not in the future`);
 		}
+		// If the provider omits the 5h timestamp on both readings (observed on
+		// CommandCode's experimental account), the percent monotonicity check
+		// below remains the fail-closed reset guard: any increase is rejected.
+		// A first observed 5h timestamp (null -> value) is accepted only when
+		// the percent did not increase and the timestamp is valid/future; it is
+		// recorded as the window identifier from that point on.
 		let delta5h: number | null = null;
 		let deltaWeekly: number | null = null;
 		if (next.remaining5hPct === null || previous.remaining5hPct === null) {

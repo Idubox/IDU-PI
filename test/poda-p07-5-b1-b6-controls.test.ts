@@ -23,7 +23,10 @@ import {
 	verifyPodaLiveAuthorization,
 } from "../src/poda/p07-5-live-authorization.js";
 import { createPodaLiveBillingCycle } from "../src/poda/p07-5-live-billing.js";
-import { evaluatePodaMinimalLiveAcceptance } from "../src/poda/p07-5-live-acceptance.js";
+import {
+	classifyPodaLiveCleanup,
+	evaluatePodaMinimalLiveAcceptance,
+} from "../src/poda/p07-5-live-acceptance.js";
 import { buildPodaMinimalLiveMissionSpec } from "../src/poda/p07-5-first-mission.js";
 import { startPodaOperationalBroker } from "../src/poda/p07-5-operational-broker.js";
 import type { QuotaSnapshot } from "../src/types.js";
@@ -67,7 +70,15 @@ const fakeBuild: PodaBuildIdentity = {
 	generatedAt: "2026-12-15T00:00:00.000Z",
 };
 
-function quota(remaining5h: number, remainingWeek: number, capturedAt = new Date().toISOString(), resetsAt = new Date(Date.now() + 86_400_000).toISOString(), stale = false): QuotaSnapshot {
+function quota(
+	remaining5h: number,
+	remainingWeek: number,
+	capturedAt = new Date().toISOString(),
+	resetsAt = new Date(Date.now() + 86_400_000).toISOString(),
+	stale = false,
+	resetsAt5h: string | null = resetsAt,
+	windowResetOverride?: { fiveHour?: string | null; weekly?: string | null },
+): QuotaSnapshot {
 	return {
 		source: "cmdc",
 		harness: "commandcode",
@@ -78,8 +89,18 @@ function quota(remaining5h: number, remainingWeek: number, capturedAt = new Date
 				id: "plan",
 				label: "credits",
 				windows: {
-					"5h": { remainingPercent: remaining5h, resetsAt, resetsInSeconds: 3600, windowSeconds: 18_000 },
-					week: { remainingPercent: remainingWeek, resetsAt, resetsInSeconds: 86_400, windowSeconds: 604_800 },
+					"5h": {
+						remainingPercent: remaining5h,
+						resetsAt: windowResetOverride && "fiveHour" in windowResetOverride ? windowResetOverride.fiveHour ?? null : resetsAt5h,
+						resetsInSeconds: 3600,
+						windowSeconds: 18_000,
+					},
+					week: {
+						remainingPercent: remainingWeek,
+						resetsAt: windowResetOverride && "weekly" in windowResetOverride ? windowResetOverride.weekly ?? null : resetsAt,
+						resetsInSeconds: 86_400,
+						windowSeconds: 604_800,
+					},
 				},
 			},
 		},
@@ -323,21 +344,28 @@ test("B5 independent authorization binds full spec bytes and rejects mutations, 
 
 test("B3 live billing cycle enforces baseline, fresh before/after reads, reserves, caps and fail-closed gates", async () => {
 	const limits = { max5hPp: 1, maxWeeklyPp: 0.5, reserve5hPct: 20, reserveWeeklyPct: 25, minMonthlyCreditsUsd: 5 };
+	const weeklyReset = new Date(Date.now() + 4 * 86_400_000).toISOString();
+	const observedShape = (remaining5h: number, remainingWeek: number) =>
+		quota(remaining5h, remainingWeek, new Date().toISOString(), weeklyReset, false, null);
 	const cycle = createPodaLiveBillingCycle({
 		limits,
 		accountLabel: "cc-experimental",
 		credentialFingerprintSha256: sha256("fake"),
 	});
+	// LIVE 001 / P053 observed CommandCode shape: 5h percentages valid with no
+	// resetAt, weekly percentages valid with an epoch-millisecond resetAt.
 	const probes = [
-		{ quota: quota(80, 70), gate: gate() },
-		{ quota: quota(80, 70), gate: gate() },
-		{ quota: quota(79.8, 69.9), gate: gate() },
-		{ quota: quota(79.8, 69.9), gate: gate() },
+		{ quota: observedShape(100, 96.83), gate: gate() },
+		{ quota: observedShape(100, 96.83), gate: gate() },
+		{ quota: observedShape(99.8, 96.73), gate: gate() },
+		{ quota: observedShape(99.8, 96.73), gate: gate() },
 	];
 	let index = 0;
 	const probe = async () => probes[Math.min(index++, probes.length - 1)]!;
 	const start = await cycle.start(probe);
 	assert.equal(start.ok, true, start.reasons.join("; "));
+	assert.equal(start.snapshot.resetsAt5h, null);
+	assert.equal(start.snapshot.resetsAtWeekly, weeklyReset);
 	const before = await cycle.beforeTurn(1, probe);
 	assert.equal(before.ok, true, before.reasons.join("; "));
 	const after = await cycle.afterTurn(1, probe);
@@ -348,8 +376,71 @@ test("B3 live billing cycle enforces baseline, fresh before/after reads, reserve
 	assert.equal(final.ok, true, final.reasons.join("; "));
 	const evidence = cycle.evidence();
 	assert.equal(evidence.ok, true, evidence.reasons.join("; "));
+	assert.equal(evidence.baseline.resetsAt5h, null);
+	assert.equal(evidence.baseline.resetsAtWeekly, weeklyReset);
 	assert.equal(evidence.economicRisk.autoReloadStateVerifiable, false);
 	assert.equal(evidence.accountCredentialFingerprintSha256, sha256("fake"));
+
+	const missingWeeklyCycle = createPodaLiveBillingCycle({ limits, accountLabel: "cc", credentialFingerprintSha256: "f".repeat(64) });
+	const missingWeekly = await missingWeeklyCycle.start(async () => ({
+		quota: quota(100, 96.8, new Date().toISOString(), "ignored", false, null, { weekly: null }),
+		gate: gate(),
+	}));
+	assert.equal(missingWeekly.ok, false);
+	assert.ok(missingWeekly.reasons.some((reason) => /weekly quota reset window missing\/unparseable/.test(reason)));
+
+	const invalidFiveCycle = createPodaLiveBillingCycle({ limits, accountLabel: "cc", credentialFingerprintSha256: "f".repeat(64) });
+	const invalidFive = await invalidFiveCycle.start(async () => ({
+		quota: quota(100, 96.8, new Date().toISOString(), weeklyReset, false, null, { fiveHour: "not-a-date" }),
+		gate: gate(),
+	}));
+	assert.equal(invalidFive.ok, false);
+	assert.ok(invalidFive.reasons.some((reason) => /5h quota reset window unparseable/.test(reason)));
+
+	const missingFiveIncreaseCycle = createPodaLiveBillingCycle({ limits, accountLabel: "cc", credentialFingerprintSha256: "f".repeat(64) });
+	const missingFiveIncreaseProbes = [
+		{ quota: observedShape(80, 70), gate: gate() },
+		{ quota: observedShape(80, 70), gate: gate() },
+		{ quota: observedShape(80.5, 70), gate: gate() },
+	];
+	let missingFiveIndex = 0;
+	const missingFiveProbe = async () =>
+		missingFiveIncreaseProbes[Math.min(missingFiveIndex++, missingFiveIncreaseProbes.length - 1)]!;
+	await missingFiveIncreaseCycle.start(missingFiveProbe);
+	await missingFiveIncreaseCycle.beforeTurn(1, missingFiveProbe);
+	const missingFiveIncreaseAfter = await missingFiveIncreaseCycle.afterTurn(1, missingFiveProbe);
+	assert.equal(missingFiveIncreaseAfter.ok, false);
+	assert.ok(missingFiveIncreaseAfter.reasons.some((reason) => /increased|reset ambiguous/.test(reason)));
+
+	const weeklyChangedCycle = createPodaLiveBillingCycle({ limits, accountLabel: "cc", credentialFingerprintSha256: "f".repeat(64) });
+	const changedReset = new Date(Date.now() + 5 * 86_400_000).toISOString();
+	const weeklyChangedProbes = [
+		{ quota: observedShape(80, 70), gate: gate() },
+		{ quota: quota(80, 70, new Date().toISOString(), changedReset, false, null), gate: gate() },
+	];
+	let weeklyChangedIndex = 0;
+	const weeklyChangedProbe = async () =>
+		weeklyChangedProbes[Math.min(weeklyChangedIndex++, weeklyChangedProbes.length - 1)]!;
+	await weeklyChangedCycle.start(weeklyChangedProbe);
+	const weeklyChangedBefore = await weeklyChangedCycle.beforeTurn(1, weeklyChangedProbe);
+	assert.equal(weeklyChangedBefore.ok, false);
+	assert.ok(weeklyChangedBefore.reasons.some((reason) => /weekly quota reset window changed/.test(reason)));
+
+	const fiveActivatedCycle = createPodaLiveBillingCycle({ limits, accountLabel: "cc", credentialFingerprintSha256: "f".repeat(64) });
+	const fiveActivatedReset = new Date(Date.now() + 5 * 3600_000).toISOString();
+	const fiveActivatedProbes = [
+		{ quota: observedShape(100, 96.8), gate: gate() },
+		{ quota: observedShape(100, 96.8), gate: gate() },
+		{ quota: quota(99.8, 96.7, new Date().toISOString(), weeklyReset, false, null, { fiveHour: fiveActivatedReset }), gate: gate() },
+	];
+	let fiveActivatedIndex = 0;
+	const fiveActivatedProbe = async () =>
+		fiveActivatedProbes[Math.min(fiveActivatedIndex++, fiveActivatedProbes.length - 1)]!;
+	await fiveActivatedCycle.start(fiveActivatedProbe);
+	await fiveActivatedCycle.beforeTurn(1, fiveActivatedProbe);
+	const fiveActivatedAfter = await fiveActivatedCycle.afterTurn(1, fiveActivatedProbe);
+	assert.equal(fiveActivatedAfter.ok, true, fiveActivatedAfter.reasons.join("; "));
+	assert.equal(fiveActivatedAfter.after?.resetsAt5h, fiveActivatedReset);
 
 	const badGateCycle = createPodaLiveBillingCycle({ limits, accountLabel: "cc", credentialFingerprintSha256: "f".repeat(64) });
 	const badGate = await badGateCycle.start(async () => ({
@@ -507,9 +598,16 @@ test("B6 minimal LIVE acceptance requires nonce, native tools, observed usage, h
 		broker: {
 			realProviderCalls: 1,
 			requests: [completedRecord],
-			cleanup: { containerRemoved: true, leftoversFound: false },
+			cleanup: { containerRemoved: true, networkRemoved: true, leftoversFound: false },
 		},
 		containers: [{ containerRemoved: true, dockerTopAfterStopFailed: true }],
+		cleanup: classifyPodaLiveCleanup({
+			brokerStarted: true,
+			brokerCleanup: { containerRemoved: true, networkRemoved: true, leftoversFound: false },
+			workerContainers: [{ containerRemoved: true, dockerTopAfterStopFailed: true }],
+			turnsDispatched: 1,
+			isolationLeftoversFound: false,
+		}),
 		memory: {
 			journalEvidence: ["read:input.txt:ok", "write:live-minimal-output.txt:ok"],
 		},
@@ -612,10 +710,142 @@ test("B6 minimal LIVE acceptance requires nonce, native tools, observed usage, h
 	assert.equal(noCleanup.passed, false);
 	assert.ok(noCleanup.reasons.some((reason) => /cleanup/.test(reason)));
 
+	const live001PreTurnCancelled = evaluate({
+		...base,
+		status: "cancelled",
+		turns: [],
+		verification: null,
+		broker: {
+			realProviderCalls: 0,
+			requests: [],
+			cleanup: { containerRemoved: true, networkRemoved: true, leftoversFound: false },
+		},
+		containers: [],
+		cleanup: classifyPodaLiveCleanup({
+			brokerStarted: true,
+			brokerCleanup: { containerRemoved: true, networkRemoved: true, leftoversFound: false },
+			workerContainers: [],
+			turnsDispatched: 0,
+			isolationLeftoversFound: false,
+		}),
+		memory: { journalEvidence: [] },
+		billing: null,
+	});
+	assert.equal(live001PreTurnCancelled.checks.cleanup, true);
+	assert.equal(live001PreTurnCancelled.reasons.some((reason) => /cleanup/.test(reason)), false);
+	assert.equal(live001PreTurnCancelled.passed, false);
+
+	const workerNotRemoved = evaluate({
+		...base,
+		cleanup: classifyPodaLiveCleanup({
+			brokerStarted: true,
+			brokerCleanup: { containerRemoved: true, networkRemoved: true, leftoversFound: false },
+			workerContainers: [{ containerRemoved: false, dockerTopAfterStopFailed: false }],
+			turnsDispatched: 1,
+			isolationLeftoversFound: false,
+		}),
+	});
+	assert.equal(workerNotRemoved.passed, false);
+	assert.ok(workerNotRemoved.reasons.some((reason) => /cleanup/.test(reason)));
+	assert.ok(workerNotRemoved.reasons.some((reason) => /worker=created_not_removed/.test(reason)));
+
 	const emptySummary = evaluate({
 		...base,
 		turns: [{ ok: true, summary: "[simulated model responses through PODA broker]", observedGrossTokens: 225 }],
 	});
 	assert.equal(emptySummary.passed, false);
 	assert.ok(emptySummary.reasons.some((reason) => /generative response/.test(reason)));
+});
+
+test("LIVE 001 cleanup classification distinguishes not_created, removed, not_removed and unknown resources", () => {
+	const brokerRemoved = {
+		containerRemoved: true,
+		networkRemoved: true,
+		leftoversFound: false,
+	};
+	const live001Shape = classifyPodaLiveCleanup({
+		brokerStarted: true,
+		brokerCleanup: brokerRemoved,
+		workerContainers: [],
+		turnsDispatched: 0,
+		isolationLeftoversFound: false,
+	});
+	assert.deepEqual(live001Shape, {
+		broker: "created_and_removed",
+		worker: "not_created",
+		leftoversFound: false,
+		effective: true,
+	});
+
+	const workerRemoved = classifyPodaLiveCleanup({
+		brokerStarted: true,
+		brokerCleanup: brokerRemoved,
+		workerContainers: [{ containerRemoved: true, dockerTopAfterStopFailed: true }],
+		turnsDispatched: 1,
+		isolationLeftoversFound: false,
+	});
+	assert.equal(workerRemoved.worker, "created_and_removed");
+	assert.equal(workerRemoved.effective, true);
+
+	const workerNotRemoved = classifyPodaLiveCleanup({
+		brokerStarted: true,
+		brokerCleanup: brokerRemoved,
+		workerContainers: [{ containerRemoved: false, dockerTopAfterStopFailed: false }],
+		turnsDispatched: 1,
+		isolationLeftoversFound: false,
+	});
+	assert.equal(workerNotRemoved.worker, "created_not_removed");
+	assert.equal(workerNotRemoved.effective, false);
+	assert.equal(workerNotRemoved.leftoversFound, true);
+
+	const workerUnknown = classifyPodaLiveCleanup({
+		brokerStarted: true,
+		brokerCleanup: brokerRemoved,
+		workerContainers: [],
+		turnsDispatched: 1,
+		isolationLeftoversFound: false,
+	});
+	assert.equal(workerUnknown.worker, "unknown");
+	assert.equal(workerUnknown.effective, false);
+
+	const brokerNotRemoved = classifyPodaLiveCleanup({
+		brokerStarted: true,
+		brokerCleanup: { containerRemoved: false, networkRemoved: true, leftoversFound: false },
+		workerContainers: [],
+		turnsDispatched: 0,
+		isolationLeftoversFound: false,
+	});
+	assert.equal(brokerNotRemoved.broker, "created_not_removed");
+	assert.equal(brokerNotRemoved.effective, false);
+
+	const brokerUnknown = classifyPodaLiveCleanup({
+		brokerStarted: true,
+		brokerCleanup: null,
+		workerContainers: [],
+		turnsDispatched: 0,
+		isolationLeftoversFound: false,
+	});
+	assert.equal(brokerUnknown.broker, "unknown");
+	assert.equal(brokerUnknown.effective, false);
+
+	const neitherCreated = classifyPodaLiveCleanup({
+		brokerStarted: false,
+		brokerCleanup: null,
+		workerContainers: [],
+		turnsDispatched: 0,
+		isolationLeftoversFound: false,
+	});
+	assert.equal(neitherCreated.broker, "not_created");
+	assert.equal(neitherCreated.worker, "not_created");
+	assert.equal(neitherCreated.effective, true);
+
+	const unknownDockerTop = classifyPodaLiveCleanup({
+		brokerStarted: true,
+		brokerCleanup: brokerRemoved,
+		workerContainers: [{ containerRemoved: true, dockerTopAfterStopFailed: false }],
+		turnsDispatched: 1,
+		isolationLeftoversFound: false,
+	});
+	assert.equal(unknownDockerTop.worker, "unknown");
+	assert.equal(unknownDockerTop.effective, false);
 });

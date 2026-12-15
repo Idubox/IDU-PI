@@ -56,7 +56,11 @@ import {
 	type PodaLiveActivationEnvelope,
 } from "./p07-5-live-readiness.js";
 import type { QuotaSnapshot } from "../types.js";
-import { evaluatePodaMinimalLiveAcceptance } from "./p07-5-live-acceptance.js";
+import {
+	classifyPodaLiveCleanup,
+	evaluatePodaMinimalLiveAcceptance,
+	type PodaLiveCleanupClassification,
+} from "./p07-5-live-acceptance.js";
 import { collectPodaBuildIdentity, type PodaBuildIdentity } from "./p07-5-build-identity.js";
 import {
 	verifyPodaLiveAuthorization,
@@ -202,6 +206,7 @@ export interface PodaV01MissionResult {
 	};
 	readonly billing?: PodaLiveBillingCycleEvidence | null;
 	readonly liveAcceptance?: ReturnType<typeof evaluatePodaMinimalLiveAcceptance> | null;
+	readonly cleanup?: PodaLiveCleanupClassification | null;
 	readonly build?: {
 		readonly revisionSha: string;
 		readonly buildId: string;
@@ -819,6 +824,7 @@ export async function runPodaV01Mission(options: {
 	});
 
 	let broker: PodaOperationalBroker | null = null;
+	let brokerStarted = false;
 	let brokerCleanup: PodaBrokerCleanupEvidence | null = null;
 	let tokenRevocationEvidence: Record<string, unknown> | null = null;
 	let executor: PodaDockerPiExecutor | null = null;
@@ -838,6 +844,7 @@ export async function runPodaV01Mission(options: {
 	const workerToken = randomUUID().replace(/-/g, "") + randomUUID().replace(/-/g, "");
 	let memoryRecorded = false;
 	let workerProposalCount = 0;
+	let turnsDispatched = 0;
 	let status: PodaV01MissionResult["status"] = "failed";
 	const reasons: string[] = [];
 
@@ -902,6 +909,7 @@ export async function runPodaV01Mission(options: {
 			docker,
 		});
 		await broker.start();
+		brokerStarted = true;
 		if (spec.cancelWhen) {
 			let afterRequestSeenAt: number | null = null;
 			cancelPoll = setInterval(() => {
@@ -1069,6 +1077,7 @@ export async function runPodaV01Mission(options: {
 			}
 			const turn = index + 1;
 			emit("turn_started", { turn, promptBytes: Buffer.byteLength(spec.turns[index].prompt) });
+			turnsDispatched += 1;
 			const candidate = buildCandidate(spec);
 			let result: PodaConversationTurn;
 			try {
@@ -1352,6 +1361,13 @@ export async function runPodaV01Mission(options: {
 			leftoversFound:
 				(turnEvidence.some((turn) => !turn.containerRemoved) || brokerCleanup?.leftoversFound === true),
 		};
+		const cleanup = classifyPodaLiveCleanup({
+			brokerStarted,
+			brokerCleanup,
+			workerContainers: turnEvidence,
+			turnsDispatched,
+			isolationLeftoversFound: isolation.leftoversFound,
+		});
 		let liveAcceptance: ReturnType<typeof evaluatePodaMinimalLiveAcceptance> | null = null;
 		if (missionId === "poda-live-minimal-d0") {
 			const nonce =
@@ -1379,6 +1395,7 @@ export async function runPodaV01Mission(options: {
 					containers: turnEvidence,
 					memory: { journalEvidence: toolJournal },
 					isolation: { leftoversFound: isolation.leftoversFound },
+					cleanup,
 					billing: billingEvidence,
 				},
 				nonce,
@@ -1394,6 +1411,7 @@ export async function runPodaV01Mission(options: {
 			emit("live_acceptance", {
 				passed: acceptance.passed,
 				identityStatus: acceptance.identityStatus,
+				cleanup,
 				reasons: acceptance.reasons,
 			});
 		}
@@ -1442,6 +1460,7 @@ export async function runPodaV01Mission(options: {
 			},
 			billing: billingEvidence,
 			liveAcceptance,
+			cleanup,
 			build: buildIdentity
 				? {
 						revisionSha: buildIdentity.revisionSha,

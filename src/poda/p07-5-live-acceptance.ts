@@ -10,6 +10,67 @@
 import type { PodaLiveBillingCycleEvidence } from "./p07-5-live-billing.js";
 import type { PodaTwoPhaseVerificationEvidence } from "./p07-5-two-phase-verifier.js";
 
+export type PodaCleanupResourceState =
+	| "not_created"
+	| "created_and_removed"
+	| "created_not_removed"
+	| "unknown";
+
+export interface PodaLiveCleanupClassification {
+	readonly broker: PodaCleanupResourceState;
+	readonly worker: PodaCleanupResourceState;
+	readonly leftoversFound: boolean;
+	readonly effective: boolean;
+}
+
+/**
+ * Classifies cleanup without treating "never created" as a cleanup failure,
+ * while keeping effective failures and unknown states fail-closed.
+ */
+export function classifyPodaLiveCleanup(params: {
+	readonly brokerStarted: boolean;
+	readonly brokerCleanup: {
+		readonly containerRemoved: boolean;
+		readonly networkRemoved?: boolean;
+		readonly leftoversFound: boolean;
+	} | null;
+	readonly workerContainers: readonly {
+		readonly containerRemoved: boolean;
+		readonly dockerTopAfterStopFailed: boolean;
+	}[];
+	readonly turnsDispatched: number;
+	readonly isolationLeftoversFound: boolean;
+}): PodaLiveCleanupClassification {
+	const broker: PodaCleanupResourceState = params.brokerCleanup
+		? params.brokerCleanup.containerRemoved &&
+			params.brokerCleanup.networkRemoved === true &&
+			params.brokerCleanup.leftoversFound === false
+			? "created_and_removed"
+			: "created_not_removed"
+		: params.brokerStarted
+			? "unknown"
+			: "not_created";
+	const worker: PodaCleanupResourceState =
+		params.workerContainers.length === 0
+			? params.turnsDispatched === 0
+				? "not_created"
+				: "unknown"
+			: params.workerContainers.some((container) => !container.containerRemoved)
+				? "created_not_removed"
+				: params.workerContainers.every((container) => container.dockerTopAfterStopFailed)
+					? "created_and_removed"
+					: "unknown";
+	const leftoversFound =
+		params.isolationLeftoversFound ||
+		params.brokerCleanup?.leftoversFound === true ||
+		params.workerContainers.some((container) => !container.containerRemoved);
+	const effective =
+		!leftoversFound &&
+		(broker === "not_created" || broker === "created_and_removed") &&
+		(worker === "not_created" || worker === "created_and_removed");
+	return { broker, worker, leftoversFound, effective };
+}
+
 export interface PodaMinimalLiveAcceptanceInput {
 	readonly status: string;
 	readonly turns: readonly {
@@ -29,6 +90,7 @@ export interface PodaMinimalLiveAcceptanceInput {
 	}[];
 	readonly memory: { readonly journalEvidence: readonly string[] };
 	readonly isolation: { readonly leftoversFound: boolean };
+	readonly cleanup: PodaLiveCleanupClassification;
 	readonly billing?: PodaLiveBillingCycleEvidence | null;
 }
 
@@ -150,13 +212,23 @@ export function evaluatePodaMinimalLiveAcceptance(params: {
 		checks.billing_cycle_ok = true;
 	}
 
+	const cleanup = r.cleanup;
+	checks.cleanup_broker_resource =
+		cleanup.broker === "not_created" || cleanup.broker === "created_and_removed";
+	checks.cleanup_worker_resource =
+		cleanup.worker === "not_created" || cleanup.worker === "created_and_removed";
+	checks.cleanup_no_leftovers =
+		cleanup.leftoversFound === false && r.isolation.leftoversFound === false;
 	checks.cleanup =
-		r.containers.length > 0 &&
-		r.containers.every((container) => container.containerRemoved && container.dockerTopAfterStopFailed) &&
-		r.broker.cleanup?.containerRemoved === true &&
-		r.broker.cleanup?.leftoversFound === false &&
-		r.isolation.leftoversFound === false;
-	if (!checks.cleanup) reasons.push("container/broker cleanup was not effective");
+		cleanup.effective === true &&
+		checks.cleanup_broker_resource &&
+		checks.cleanup_worker_resource &&
+		checks.cleanup_no_leftovers;
+	if (!checks.cleanup) {
+		reasons.push(
+			`container/broker cleanup was not effective (broker=${cleanup.broker}, worker=${cleanup.worker}, leftovers=${String(cleanup.leftoversFound || r.isolation.leftoversFound)})`,
+		);
+	}
 
 	return {
 		schemaVersion: 1,
