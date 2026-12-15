@@ -1,0 +1,744 @@
+/**
+ * PODA v0.1 — real Pi executor running inside a hardened Docker container.
+ *
+ * Pi, its native tools and its native session are real. The model provider is
+ * a fictitious broker upstream; the worker receives only a short-lived
+ * capability token and an internal-network broker address. There is no host
+ * fallback: if Docker cannot create or start the container, execution fails.
+ */
+import { spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import {
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	readdirSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { join, relative, resolve } from "node:path";
+import { runDocker, type Docker } from "../lab.js";
+import {
+	buildP07HardenedDockerCreateArgs,
+	resolveP07ImmutableLocalImage,
+	type P07ImmutableLocalImage,
+} from "./p07-docker-isolation.js";
+import type { PodaExecutorAdapter, PodaExecutorPlan, PodaExecutorResponse } from "./types.js";
+
+const SKIP_DIRS = new Set([".git", "node_modules", "dist", ".pnpm-store", ".codegraph"]);
+const MAX_SNAPSHOT_FILES = 2500;
+const MAX_HASH_BYTES = 2 * 1024 * 1024;
+
+export interface PodaDockerPiExecutorOptions {
+	readonly missionId: string;
+	readonly workspacePath: string;
+	readonly workspaceMountPath?: string;
+	readonly missionDir: string;
+	readonly brokerBaseUrl: string;
+	readonly brokerNetwork: string;
+	readonly workerToken: string;
+	readonly modelAlias: string;
+	readonly tools: readonly string[];
+	readonly piPackageDir: string;
+	readonly expectedPiVersion?: string;
+	readonly imageTag?: string;
+	readonly memoryMount?: { readonly source: string; readonly target: string } | null;
+	readonly maxWallClockMs: number;
+	readonly abortSignal?: AbortSignal;
+	readonly docker?: Docker;
+	readonly nowFn?: () => string;
+	readonly onToolEvent?: (event: {
+		readonly turn: number;
+		readonly toolName: string;
+		readonly path: string | null;
+		readonly isError: boolean;
+	}) => void;
+	readonly onSessionEvent?: (event: {
+		readonly turn: number;
+		readonly sessionId: string;
+		readonly event: "created" | "resumed";
+	}) => void;
+}
+
+export interface PodaDockerContainerSummary {
+	readonly containerId: string;
+	readonly containerName: string;
+	readonly imageRef: string;
+	readonly imageId: string | null;
+	readonly user: string;
+	readonly envKeys: readonly string[];
+	readonly networkMode: string;
+	readonly readonlyRootfs: boolean;
+	readonly capDropAll: boolean;
+	readonly noNewPrivileges: boolean;
+	readonly privileged: boolean;
+	readonly pidsLimit: number | null;
+	readonly memoryBytes: number | null;
+	readonly nanoCpus: number | null;
+	readonly mounts: readonly { destination: string; readOnly: boolean }[];
+	readonly dockerSocketMounted: boolean;
+	readonly hostHomeMounted: boolean;
+	readonly running: boolean | null;
+	readonly exitCode: number | null;
+}
+
+export interface PodaDockerPiTurnEvidence {
+	readonly schemaVersion: 1;
+	readonly turn: number;
+	readonly sessionId: string;
+	readonly resumed: boolean;
+	readonly containerName: string;
+	readonly image: P07ImmutableLocalImage;
+	readonly before: PodaDockerContainerSummary | null;
+	readonly after: PodaDockerContainerSummary | null;
+	readonly exitCode: number | null;
+	readonly abortedReason: string | null;
+	readonly descendantProcessesObserved: boolean;
+	readonly dockerTopAfterStopFailed: boolean;
+	readonly containerRemoved: boolean;
+	readonly sessionFiles: readonly { readonly name: string; readonly sizeBytes: number }[];
+	readonly changedFiles: readonly string[];
+	readonly toolEvents: readonly { readonly toolName: string; readonly path: string | null; readonly isError: boolean }[];
+	readonly modelResponsesSimulated: true;
+	readonly hostFallbackUsed: false;
+}
+
+function sha256File(path: string): string | null {
+	try {
+		const stat = statSync(path);
+		if (!stat.isFile() || stat.size > MAX_HASH_BYTES) return null;
+		return createHash("sha256").update(readFileSync(path)).digest("hex");
+	} catch {
+		return null;
+	}
+}
+
+export function snapshotWorkspaceFiles(root: string): Map<string, string | null> {
+	const out = new Map<string, string | null>();
+	const walk = (dir: string): void => {
+		if (out.size >= MAX_SNAPSHOT_FILES) return;
+		let entries: import("node:fs").Dirent[];
+		try {
+			entries = readdirSync(dir, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const entry of entries) {
+			if (out.size >= MAX_SNAPSHOT_FILES) return;
+			if (entry.isSymbolicLink()) continue;
+			const abs = join(dir, entry.name);
+			if (entry.isDirectory()) {
+				if (SKIP_DIRS.has(entry.name)) continue;
+				walk(abs);
+				continue;
+			}
+			if (!entry.isFile()) continue;
+			const rel = relative(root, abs).replace(/\\/g, "/");
+			out.set(rel, sha256File(abs));
+		}
+	};
+	walk(root);
+	return out;
+}
+
+function diffSnapshots(
+	before: Map<string, string | null>,
+	after: Map<string, string | null>,
+): string[] {
+	const changed: string[] = [];
+	for (const [path, hash] of after) {
+		if (!before.has(path) || before.get(path) !== hash) changed.push(path);
+	}
+	for (const path of before.keys()) {
+		if (!after.has(path)) changed.push(`${path} (deleted)`);
+	}
+	return changed.sort();
+}
+
+function summarizeInspect(
+	inspect: Record<string, unknown> | null,
+	containerName: string,
+): PodaDockerContainerSummary | null {
+	if (!inspect) return null;
+	const config = (inspect.Config ?? {}) as Record<string, unknown>;
+	const host = (inspect.HostConfig ?? {}) as Record<string, unknown>;
+	const state = (inspect.State ?? {}) as Record<string, unknown>;
+	const mounts = Array.isArray(inspect.Mounts)
+		? (inspect.Mounts as Array<Record<string, unknown>>)
+		: [];
+	const env = Array.isArray(config.Env) ? (config.Env as unknown[]).map(String) : [];
+	const securityOpt = Array.isArray(host.SecurityOpt)
+		? (host.SecurityOpt as unknown[]).map(String)
+		: [];
+	const capDrop = Array.isArray(host.CapDrop) ? (host.CapDrop as unknown[]).map(String) : [];
+	return {
+		containerId: String(inspect.Id ?? ""),
+		containerName,
+		imageRef: String(config.Image ?? ""),
+		imageId: typeof inspect.Image === "string" ? inspect.Image : null,
+		user: String(config.User ?? ""),
+		envKeys: env.map((entry) => entry.split("=")[0] ?? "").sort(),
+		networkMode: String(host.NetworkMode ?? ""),
+		readonlyRootfs: host.ReadonlyRootfs === true,
+		capDropAll: capDrop.some((value) => value.toUpperCase() === "ALL"),
+		noNewPrivileges: securityOpt.some((value) => /no-new-privileges/i.test(value)),
+		privileged: host.Privileged === true,
+		pidsLimit: typeof host.PidsLimit === "number" ? host.PidsLimit : null,
+		memoryBytes: typeof host.Memory === "number" ? host.Memory : null,
+		nanoCpus: typeof host.NanoCpus === "number" ? host.NanoCpus : null,
+		mounts: mounts.map((mount) => ({
+			destination: String(mount.Destination ?? ""),
+			readOnly: mount.RW === false,
+		})),
+		dockerSocketMounted: mounts.some((mount) =>
+			String(mount.Destination ?? "").includes("docker.sock"),
+		),
+		hostHomeMounted: mounts.some((mount) => {
+			const destination = String(mount.Destination ?? "");
+			return destination === "/root" || destination === "/home" || destination.startsWith("/host-home");
+		}),
+		running: typeof state.Running === "boolean" ? state.Running : null,
+		exitCode: typeof state.ExitCode === "number" ? state.ExitCode : null,
+	};
+}
+
+async function inspectContainer(
+	docker: Docker,
+	name: string,
+): Promise<Record<string, unknown> | null> {
+	const res = await docker(["inspect", name]);
+	if (res.code !== 0) return null;
+	try {
+		const parsed = JSON.parse(res.out) as Array<Record<string, unknown>>;
+		return parsed[0] ?? null;
+	} catch {
+		return null;
+	}
+}
+
+function validatePiPackage(packageDir: string, expectedVersion: string): {
+	readonly version: string;
+	readonly packageBytes: number;
+	readonly fileCount: number;
+	readonly entryPath: string;
+} {
+	const packageJsonPath = join(packageDir, "package.json");
+	if (!existsSync(packageJsonPath)) {
+		throw new Error(`Pi package not found at "${packageDir}" (no package.json)`);
+	}
+	const pkg = JSON.parse(readFileSync(packageJsonPath, "utf8")) as {
+		name?: string;
+		version?: string;
+		engines?: { node?: string };
+		bin?: Record<string, string>;
+	};
+	if (pkg.name !== "@earendil-works/pi-coding-agent") {
+		throw new Error(`Unexpected Pi package name "${pkg.name ?? "missing"}"`);
+	}
+	if (!pkg.version || pkg.version !== expectedVersion) {
+		throw new Error(`Pi version mismatch: expected ${expectedVersion}, found ${pkg.version ?? "missing"}`);
+	}
+	const entry = pkg.bin?.pi ?? "dist/bundle/cli.js";
+	const entryPath = join(packageDir, entry);
+	if (!existsSync(entryPath)) {
+		throw new Error(`Pi entry point missing: ${entryPath}`);
+	}
+	let packageBytes = 0;
+	let fileCount = 0;
+	const walk = (dir: string): void => {
+		for (const entry of readdirSync(dir, { withFileTypes: true })) {
+			const abs = join(dir, entry.name);
+			if (entry.isSymbolicLink()) continue;
+			if (entry.isDirectory()) walk(abs);
+			else if (entry.isFile()) {
+				fileCount += 1;
+				try {
+					packageBytes += statSync(abs).size;
+				} catch {
+					// best effort measurement
+				}
+			}
+		}
+	};
+	walk(packageDir);
+	return { version: pkg.version, packageBytes, fileCount, entryPath };
+}
+
+interface DockerCaptureResult {
+	readonly code: number | null;
+	readonly stdout: string;
+	readonly stderr: string;
+	readonly spawnError: string | null;
+}
+
+function runDockerCapture(
+	args: string[],
+	options: {
+		readonly onStdout?: (chunk: string) => void;
+		readonly onStderr?: (chunk: string) => void;
+		readonly abortSignal?: AbortSignal;
+	},
+): { promise: Promise<DockerCaptureResult>; kill: () => void } {
+	const child = spawn("docker", args, {
+		stdio: ["ignore", "pipe", "pipe"],
+		windowsHide: true,
+	});
+	let stdout = "";
+	let stderr = "";
+	let spawnError: string | null = null;
+	child.stdout?.setEncoding("utf8");
+	child.stderr?.setEncoding("utf8");
+	child.stdout?.on("data", (chunk: string) => {
+		stdout += chunk;
+		options.onStdout?.(chunk);
+	});
+	child.stderr?.on("data", (chunk: string) => {
+		stderr += chunk;
+		options.onStderr?.(chunk);
+	});
+	const kill = (): void => {
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			// already gone
+		}
+	};
+	if (options.abortSignal) {
+		if (options.abortSignal.aborted) kill();
+		else options.abortSignal.addEventListener("abort", kill, { once: true });
+	}
+	const promise = new Promise<DockerCaptureResult>((resolveExit) => {
+		child.on("error", (err) => {
+			spawnError = err.message;
+			resolveExit({ code: null, stdout, stderr, spawnError });
+		});
+		child.on("close", (code) => {
+			if (options.abortSignal) options.abortSignal.removeEventListener("abort", kill);
+			resolveExit({ code, stdout, stderr, spawnError });
+		});
+	});
+	return { promise, kill };
+}
+
+export class PodaDockerPiExecutor implements PodaExecutorAdapter {
+	public readonly adapterId = "poda-docker-pi:p07-5";
+	public readonly harness = "pi";
+	public readonly cliVersion: string;
+	public readonly dryRunSafe = false;
+	public readonly canApproveSecurity = false as const;
+	public readonly turnEvidence: PodaDockerPiTurnEvidence[] = [];
+	private readonly nowFn: () => string;
+	private turnCounter = 0;
+	private imagePromise: Promise<P07ImmutableLocalImage> | null = null;
+	private packageEvidence: ReturnType<typeof validatePiPackage> | null = null;
+
+	public constructor(private readonly options: PodaDockerPiExecutorOptions) {
+		this.nowFn = options.nowFn ?? (() => new Date().toISOString());
+		const pkg = validatePiPackage(options.piPackageDir, options.expectedPiVersion ?? "1.10.0");
+		this.packageEvidence = pkg;
+		this.cliVersion = pkg.version;
+		mkdirSync(this.agentDir, { recursive: true });
+		mkdirSync(this.sessionDir, { recursive: true });
+		mkdirSync(this.options.workspacePath, { recursive: true });
+		this.writeModelsConfig();
+	}
+
+	public get piPackageEvidence(): ReturnType<typeof validatePiPackage> | null {
+		return this.packageEvidence;
+	}
+
+	private get agentDir(): string {
+		return join(this.options.missionDir, "pi-agent");
+	}
+
+	private get sessionDir(): string {
+		return join(this.options.missionDir, "pi-session");
+	}
+
+	private get docker(): Docker {
+		return this.options.docker ?? runDocker;
+	}
+
+	private writeModelsConfig(): void {
+		const config = {
+			providers: {
+				poda: {
+					name: "PODA operational broker (fictitious upstream)",
+					baseUrl: this.options.brokerBaseUrl,
+					api: "openai-completions",
+					apiKey: "$PODA_WORKER_TOKEN",
+					authHeader: true,
+					models: [
+						{
+							id: this.options.modelAlias,
+							name: "PODA fictitious model",
+							reasoning: false,
+							input: ["text"],
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+							contextWindow: 128000,
+							maxTokens: 512,
+						},
+					],
+				},
+			},
+		};
+		writeFileSync(join(this.agentDir, "models.json"), `${JSON.stringify(config, null, 2)}\n`, "utf8");
+	}
+
+	private async resolveImage(): Promise<P07ImmutableLocalImage> {
+		if (!this.imagePromise) {
+			this.imagePromise = resolveP07ImmutableLocalImage(this.options.imageTag ?? "node:24", this.docker);
+		}
+		return this.imagePromise;
+	}
+
+	public async execute(plan: PodaExecutorPlan): Promise<PodaExecutorResponse> {
+		const startedMs = Date.now();
+		this.turnCounter += 1;
+		const turn = this.turnCounter;
+		const sessionId =
+			plan.resumed && plan.nativeSessionId ? plan.nativeSessionId : randomUUID();
+		const containerName = `poda-p07-5-pi-${this.options.missionId.replace(/[^a-z0-9-]/gi, "-").slice(0, 28)}-t${turn}-${randomUUID().slice(0, 6)}`;
+		const workspaceBefore = snapshotWorkspaceFiles(this.options.workspacePath);
+		const toolEvents: Array<{ toolName: string; path: string | null; isError: boolean }> = [];
+		const toolEventsById = new Map<string, { toolName: string; path: string | null; isError: boolean }>();
+		const assistantTexts: string[] = [];
+		const usages: Array<{ input: number; output: number; cached: number }> = [];
+		let observedSessionId: string | null = null;
+		let abortReason: string | null = null;
+		let containerCreated = false;
+		let before: PodaDockerContainerSummary | null = null;
+		let after: PodaDockerContainerSummary | null = null;
+		let exitCode: number | null = null;
+		let dockerTopAfterStopFailed = false;
+		let containerRemoved = false;
+		let descendantProcessesObserved = false;
+		let captureKill: (() => void) | null = null;
+		let lineBuffer = "";
+
+		const handleLine = (line: string): void => {
+			const trimmed = line.trim();
+			if (!trimmed.startsWith("{")) return;
+			let event: Record<string, unknown>;
+			try {
+				event = JSON.parse(trimmed) as Record<string, unknown>;
+			} catch {
+				return;
+			}
+			const type = typeof event.type === "string" ? event.type : "";
+			if (type === "session" && typeof event.id === "string") {
+				observedSessionId = event.id;
+				this.options.onSessionEvent?.({
+					turn,
+					sessionId: event.id,
+					event: plan.resumed ? "resumed" : "created",
+				});
+				return;
+			}
+			if (type === "message_end") {
+				const message = event.message as Record<string, unknown> | undefined;
+				if (message?.role === "assistant") {
+					const usage = message.usage as Record<string, unknown> | undefined;
+					if (usage) {
+						usages.push({
+							input: Number(usage.input) || 0,
+							output: Number(usage.output) || 0,
+							cached: Number(usage.cacheRead) || 0,
+						});
+					}
+					const content = Array.isArray(message.content) ? message.content : [];
+					for (const part of content as Array<Record<string, unknown>>) {
+						if (part.type === "text" && typeof part.text === "string") {
+							assistantTexts.push(part.text);
+						}
+					}
+				}
+				return;
+			}
+			if (type === "tool_execution_start") {
+				const args = event.args as Record<string, unknown> | undefined;
+				const rawPath = typeof args?.path === "string" ? args.path : null;
+				const path = rawPath
+					? rawPath.startsWith(this.options.workspaceMountPath ?? "/workspace")
+						? rawPath.slice((this.options.workspaceMountPath ?? "/workspace").length).replace(/^\/+/, "")
+						: rawPath.startsWith("/memory/")
+							? rawPath
+							: rawPath.startsWith("/")
+								? "<external-path>"
+								: rawPath
+					: null;
+				const toolName = typeof event.toolName === "string" ? event.toolName : "unknown";
+				const entry = { toolName, path, isError: false };
+				toolEvents.push(entry);
+				const callId = typeof event.toolCallId === "string" ? event.toolCallId : "";
+				if (callId) toolEventsById.set(callId, entry);
+				if (toolName === "bash") descendantProcessesObserved = true;
+				return;
+			}
+			if (type === "tool_execution_end") {
+				const isError = event.isError === true;
+				const callId = typeof event.toolCallId === "string" ? event.toolCallId : "";
+				const entry = callId ? toolEventsById.get(callId) ?? null : null;
+				const toolName =
+					entry?.toolName ??
+					(typeof event.toolName === "string" ? event.toolName : "unknown");
+				if (entry) {
+					entry.isError = isError;
+				} else {
+					toolEvents.push({ toolName, path: null, isError });
+				}
+				this.options.onToolEvent?.({ turn, toolName, path: entry?.path ?? null, isError });
+				if (toolEvents.length > 0) descendantProcessesObserved = true;
+			}
+		};
+
+		try {
+			const image = await this.resolveImage();
+			const mounts: Array<{ source: string; target: string; readOnly: boolean }> = [
+				{ source: this.options.piPackageDir, target: "/opt/pi", readOnly: true },
+				{ source: this.options.workspacePath, target: "/workspace", readOnly: false },
+				{ source: this.agentDir, target: "/config", readOnly: false },
+				{ source: this.sessionDir, target: "/session", readOnly: false },
+			];
+			if (this.options.memoryMount) {
+				mounts.push({
+					source: this.options.memoryMount.source,
+					target: this.options.memoryMount.target,
+					readOnly: true,
+				});
+			}
+			const command = [
+				"node",
+				"/opt/pi/dist/bundle/cli.js",
+				"-p",
+				"--mode",
+				"json",
+				"--provider",
+				"poda",
+				"--model",
+				this.options.modelAlias,
+				"--agent-dir",
+				"/config",
+				"--session-dir",
+				"/session",
+				"--session-id",
+				sessionId,
+				"--no-skills",
+				"--no-prompt-templates",
+				"--no-context-files",
+				"--no-mcp",
+				"--no-themes",
+				"--approve",
+				"-t",
+				this.options.tools.join(","),
+				"--",
+				plan.prompt,
+			];
+			const created = await this.docker(
+				buildP07HardenedDockerCreateArgs({
+					name: containerName,
+					runId: this.options.missionId,
+					imageRef: image.immutableRef,
+					networkMode: this.options.brokerNetwork,
+					networkAliases: ["worker"],
+					mounts,
+					extraEnv: {
+						PODA_WORKER_TOKEN: this.options.workerToken,
+						PODA_MISSION_ID: this.options.missionId,
+						PI_OFFLINE: "1",
+						PI_SKIP_VERSION_CHECK: "1",
+					},
+					command,
+					tmpfsSizeMb: 64,
+					pidsLimit: 128,
+					memoryMb: 768,
+					cpus: 1,
+				}),
+			);
+			if (created.code !== 0) {
+				throw new Error(`Pi container create failed: ${created.out.slice(-600)}`);
+			}
+			containerCreated = true;
+			before = summarizeInspect(await inspectContainer(this.docker, containerName), containerName);
+			if (!before) throw new Error("Pi container inspect before start failed");
+
+			const timeoutMs = Math.max(1, this.options.maxWallClockMs);
+			const turnAbort = new AbortController();
+			const onExternalAbort = (): void => {
+				abortReason = abortReason ?? "external_abort";
+				turnAbort.abort();
+				void this.docker(["kill", "--signal", "SIGKILL", containerName]);
+			};
+			if (this.options.abortSignal) {
+				if (this.options.abortSignal.aborted) onExternalAbort();
+				else this.options.abortSignal.addEventListener("abort", onExternalAbort, { once: true });
+			}
+			const timer = setTimeout(() => {
+				abortReason = abortReason ?? "turn_wall_clock";
+				turnAbort.abort();
+				void this.docker(["kill", "--signal", "SIGKILL", containerName]);
+			}, timeoutMs);
+
+			const capture = runDockerCapture(["start", "-a", containerName], {
+				onStdout: (chunk) => {
+					lineBuffer += chunk;
+					let index = lineBuffer.indexOf("\n");
+					while (index >= 0) {
+						handleLine(lineBuffer.slice(0, index));
+						lineBuffer = lineBuffer.slice(index + 1);
+						index = lineBuffer.indexOf("\n");
+					}
+				},
+				abortSignal: turnAbort.signal,
+			});
+			captureKill = capture.kill;
+			const result = await capture.promise;
+			clearTimeout(timer);
+			if (lineBuffer.trim()) handleLine(lineBuffer);
+			if (this.options.abortSignal) {
+				this.options.abortSignal.removeEventListener("abort", onExternalAbort);
+			}
+			exitCode = result.code;
+			if (result.spawnError) throw new Error(`docker start failed: ${result.spawnError}`);
+
+			after = summarizeInspect(await inspectContainer(this.docker, containerName), containerName);
+		} catch (err) {
+			if (!abortReason) abortReason = "execution_error";
+			const message = err instanceof Error ? err.message : String(err);
+			if (containerCreated) {
+				await this.docker(["kill", "--signal", "SIGKILL", containerName]).catch(() => {});
+			}
+			const workspaceAfter = snapshotWorkspaceFiles(this.options.workspacePath);
+			const changedFiles = diffSnapshots(workspaceBefore, workspaceAfter);
+			return {
+				ok: false,
+				provenance: "real_stock_executor",
+				outcomeUnknown: true,
+				nativeSessionId: observedSessionId ?? sessionId,
+				summary: `[simulated model] Docker Pi execution failed without host fallback: ${message}`,
+				changedFiles,
+				commitRef: null,
+				observedCacheWarmth: "unknown",
+				observedPrefixTokens: null,
+				observedCacheReadTokens: null,
+				observedCacheWriteTokens: null,
+				observedInputTokens: 0,
+				observedOutputTokens: 0,
+				observedGrossTokens: 0,
+				observedNewTokens: 0,
+				processTermination: "preventive_gate_blocked",
+				interruptionCause: abortReason,
+				capsuleIsolation: "stock_with_residuals",
+				capsuleResiduals: ["docker_desktop_shared_kernel", "fictitious_model_upstream"],
+				meteredCostUsd: 0,
+				apiEquivalentUsd: 0,
+				latencyMs: Date.now() - startedMs,
+				agentProcessesStarted: containerCreated ? 1 : 0,
+				streamStepEventsObserved: 0,
+				streamEventKind: "unknown",
+				observedModelInferences: null,
+				inferenceCountSemantics: "unknown",
+			};
+		} finally {
+			if (captureKill) captureKill();
+			if (containerCreated) {
+				await this.docker(["kill", "--signal", "SIGKILL", containerName]).catch(() => {});
+				const top = await this.docker(["top", containerName]);
+				dockerTopAfterStopFailed = top.code !== 0;
+				await this.docker(["rm", "-f", containerName]).catch(() => {});
+				const left = await this.docker(["inspect", containerName]);
+				containerRemoved = left.code !== 0;
+			}
+		}
+
+		const workspaceAfter = snapshotWorkspaceFiles(this.options.workspacePath);
+		const changedFiles = diffSnapshots(workspaceBefore, workspaceAfter);
+		const summaryText = assistantTexts.filter(Boolean).join("\n").trim();
+		const inputTokens = usages.reduce((sum, usage) => sum + usage.input, 0);
+		const outputTokens = usages.reduce((sum, usage) => sum + usage.output, 0);
+		const cachedTokens = usages.reduce((sum, usage) => sum + usage.cached, 0);
+		const aborted = abortReason !== null;
+		const ok = !aborted && exitCode === 0;
+		const processTermination = aborted
+			? "reactive_limit_abort"
+			: exitCode === 0
+				? "completed"
+				: "nonzero_exit";
+		const sessionFiles = this.readSessionFiles();
+		const evidence: PodaDockerPiTurnEvidence = {
+			schemaVersion: 1,
+			turn,
+			sessionId,
+			resumed: plan.resumed,
+			containerName,
+			image: await this.resolveImage(),
+			before,
+			after,
+			exitCode,
+			abortedReason: abortReason,
+			descendantProcessesObserved,
+			dockerTopAfterStopFailed,
+			containerRemoved,
+			sessionFiles,
+			changedFiles,
+			toolEvents,
+			modelResponsesSimulated: true,
+			hostFallbackUsed: false,
+		};
+		this.turnEvidence.push(evidence);
+
+		return {
+			ok,
+			provenance: "real_stock_executor",
+			outcomeUnknown: aborted,
+			nativeSessionId: observedSessionId ?? sessionId,
+			summary: `[simulated model responses through PODA broker] ${summaryText || `Pi exited ${exitCode ?? "unknown"}`}`.slice(0, 900),
+			changedFiles,
+			commitRef: null,
+			observedCacheWarmth: "unknown",
+			observedPrefixTokens: null,
+			observedCacheReadTokens: null,
+			observedCacheWriteTokens: null,
+			observedInputTokens: inputTokens,
+			observedOutputTokens: outputTokens,
+			// Simulated broker usage is kept for budget accounting; cache is never
+			// reported as a real provider cache.
+			observedGrossTokens: inputTokens + outputTokens,
+			observedNewTokens: Math.max(0, inputTokens - cachedTokens) + outputTokens,
+			processTermination,
+			interruptionCause: abortReason,
+			capsuleIsolation: "stock_with_residuals",
+			capsuleResiduals: [
+				"docker_desktop_shared_kernel",
+				"fictitious_model_upstream",
+				"simulated_model_cache_not_provider_cache",
+			],
+			meteredCostUsd: 0,
+			apiEquivalentUsd: 0,
+			latencyMs: Date.now() - startedMs,
+			agentProcessesStarted: 1,
+			streamStepEventsObserved: usages.length,
+			streamEventKind: "pi_turn_end",
+			observedModelInferences: null,
+			inferenceCountSemantics: "unknown",
+		};
+	}
+
+	private readSessionFiles(): Array<{ name: string; sizeBytes: number }> {
+		if (!existsSync(this.sessionDir)) return [];
+		const files: Array<{ name: string; sizeBytes: number }> = [];
+		for (const entry of readdirSync(this.sessionDir, { withFileTypes: true })) {
+			if (!entry.isFile()) continue;
+			try {
+				files.push({ name: entry.name, sizeBytes: statSync(join(this.sessionDir, entry.name)).size });
+			} catch {
+				// ignore
+			}
+		}
+		return files.sort((a, b) => a.name.localeCompare(b.name));
+	}
+}
+
+export function resolvePiPackagePath(value: string): string {
+	return resolve(value);
+}

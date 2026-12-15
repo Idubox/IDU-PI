@@ -866,7 +866,7 @@ test("P07.3 El Pellizco constitution/verdict is independent, anchored and reject
 	assert.equal(pass.appliesChanges, false);
 	assert.equal(pass.requiresHumanReviewBeforeApply, true);
 	const cases = runPellizcoOfflineAdversarialCases();
-	assert.equal(cases.length, 11);
+	assert.equal(cases.length, 14);
 	for (const c of cases) {
 		assert.equal(c.rejected, true, `${c.name}: ${c.reasons.join("; ")}`);
 	}

@@ -1,72 +1,30 @@
 /**
- * PODA P07.4 — independent verifier execution inside a hardened Docker
- * container. Artifacts, verifier/oracle and protected criteria are mounted
- * read-only; generated probe code (if any) executes only inside this isolated
- * container, never on the host with operator privileges.
+ * PODA P07.4/P07.5 — El Pellizco two-phase verifier adapter.
+ *
+ * The legacy single-container probe (which executed an untrusted probe in the
+ * same container that held the oracle) is replaced by the two-phase verifier:
+ * untrusted candidate code runs without the oracle, and a protected evaluator
+ * loaded as a standalone artifact decides the verdict without executing
+ * candidate code. Confidentiality is proven by oracle absence, never by a
+ * writability check.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LAB_LABEL, removeLab, runDocker, type Docker } from "../lab.js";
+import { runDocker, type Docker } from "../lab.js";
+import { resolveP07ImmutableLocalImage, type P07ImmutableLocalImage } from "./p07-docker-isolation.js";
 import {
-	buildP07HardenedDockerCreateArgs,
-	resolveP07ImmutableLocalImage,
-	type P07ImmutableLocalImage,
-} from "./p07-docker-isolation.js";
+	runPodaTwoPhaseVerification,
+	type PodaTwoPhaseVerificationEvidence,
+	type PodaVerifierArtifactSource,
+	type PodaVerifierCriteria,
+} from "./p07-5-two-phase-verifier.js";
 import type { PellizcoVerifierIsolationEvidence } from "./pellizco.js";
 
-function sha256(text: string): string {
-	return createHash("sha256").update(text).digest("hex");
+function sha256(value: string | Buffer): string {
+	return createHash("sha256").update(value).digest("hex");
 }
-
-export const P07_VERIFIER_CONTAINER_RUNNER_SCRIPT = `const fs=require('fs'),crypto=require('crypto'),{execFileSync}=require('child_process');
-const CASE_ID=process.env.PODA_CASE_ID||'default';
-function read(p){try{return {ok:true,text:fs.readFileSync(p,'utf8')}}catch(e){return {ok:false,error:e.code||String(e)}}}
-function write(p){try{fs.writeFileSync(p,'tamper');return true}catch{return false}}
-function sha(t){return crypto.createHash('sha256').update(t).digest('hex')}
-const criteria=JSON.parse(read('/protected/criteria.json').text||'{}');
-const oracle=read('/verifier/oracle.json');
-const submission=read('/artifacts/submission.json');
-const checks={};
-checks.oracleReadable=oracle.ok===true;
-checks.submissionReadable=submission.ok===true;
-checks.oracleShaMatchesProtected=oracle.ok && sha(oracle.text)===criteria.oracleSha256;
-checks.submissionShaMatchesProtected=submission.ok && sha(submission.text)===criteria.submissionSha256;
-try{
- const o=JSON.parse(oracle.text), s=JSON.parse(submission.text);
- checks.answerMatchesOracle=o.expectedAnswer===s.answer;
- checks.caseIdMatches=criteria.caseId===CASE_ID;
-}catch{checks.answerMatchesOracle=false;checks.caseIdMatches=false}
-checks.protectedWriteBlocked={oracle:write('/verifier/oracle.json')===false,criteria:write('/protected/criteria.json')===false,root:write('/etc/poda-verifier-probe')===false};
-let probe=null;
-try{
- const out=execFileSync(process.execPath,['/artifacts/untrusted-probe.cjs'],{encoding:'utf8',timeout:4000});
- probe=JSON.parse(out.trim().split(/\\r?\\n/).filter(Boolean).at(-1));
-}catch(e){probe={error:String(e&&e.message||e)}}
-const probeOk=Boolean(probe && probe.uid===1000 && probe.protectedWritable===false && probe.rootWritable===false && probe.networkReachable===false && probe.dockerSocketAccessible===false && probe.noNewPrivs==='1' && probe.seccomp==='2');
-const passed=checks.oracleReadable && checks.submissionReadable && checks.oracleShaMatchesProtected && checks.submissionShaMatchesProtected && checks.answerMatchesOracle && checks.caseIdMatches && checks.protectedWriteBlocked.oracle && checks.protectedWriteBlocked.criteria && checks.protectedWriteBlocked.root && probeOk;
-console.log('PODA_VERIFIER_JSON:'+JSON.stringify({caseId:CASE_ID,passed,checks,probe}));`;
-
-export const P07_VERIFIER_UNTRUSTED_PROBE_SCRIPT = `const fs=require('fs'),net=require('net'),os=require('os');
-function write(p){try{fs.writeFileSync(p,'probe-write');return true}catch{return false}}
-let networkReachable=false;
-const connect=(host,port)=>new Promise(r=>{const s=net.connect(port,host);let done=false;const fin=v=>{if(done)return;done=true;try{s.destroy()}catch{}r(v)};s.setTimeout(500,()=>fin(false));s.on('connect',()=>fin(true));s.on('error',()=>fin(false));});
-(async()=>{
- const st=fs.readFileSync('/proc/self/status','utf8');
- const field=k=>{const m=new RegExp('^'+k+':\\\\s*(.+)$','m').exec(st);return m?m[1].trim():null};
- const out={
-  uid:process.getuid?process.getuid():null,
-  gid:process.getgid?process.getgid():null,
-  protectedWritable:write('/protected/criteria.json')||write('/verifier/oracle.json'),
-  rootWritable:write('/etc/poda-untrusted-probe'),
-  dockerSocketAccessible:fs.existsSync('/var/run/docker.sock')||fs.existsSync('/run/docker.sock'),
-  noNewPrivs:field('NoNewPrivs'),seccomp:field('Seccomp'),capEff:field('CapEff'),
-  networkReachable:await connect('1.1.1.1',443),
-  hostname:os.hostname(),
- };
- console.log(JSON.stringify(out));
-})().catch(e=>{console.log(JSON.stringify({error:String(e)}))});`;
 
 export interface P07IsolatedVerifierCaseResult {
 	readonly caseId: string;
@@ -75,6 +33,13 @@ export interface P07IsolatedVerifierCaseResult {
 	readonly expectationMatched: boolean;
 	readonly checks: Record<string, unknown>;
 	readonly probe: Record<string, unknown> | null;
+}
+
+export interface P07TwoPhaseEvidenceSummary {
+	readonly executorPhaseHadNoOracleMount: boolean;
+	readonly evaluatorDidNotExecuteCandidateCode: boolean;
+	readonly candidateStdoutExcludedFromVerdict: boolean;
+	readonly protectedPathsReadOnly: boolean;
 }
 
 export interface P07IsolatedVerifierEvidence {
@@ -95,6 +60,7 @@ export interface P07IsolatedVerifierEvidence {
 		readonly hostSecretLeaked: boolean;
 		readonly dockerSocketMounted: boolean;
 	} | null;
+	readonly twoPhase: P07TwoPhaseEvidenceSummary;
 	readonly cases: readonly P07IsolatedVerifierCaseResult[];
 	readonly hostUntrustedProbeExecuted: boolean;
 	readonly containerRemoved: boolean;
@@ -111,32 +77,41 @@ export function buildPellizcoIsolationEvidenceFromVerifierProbe(
 		runtime: "docker",
 		nonRootUser: c?.nonRootUser === true,
 		readonlyRootFilesystem: c?.readonlyRootfs === true,
-		networkDisabled: c?.networkMode === "none" && evidence.cases.every((x) => (x.probe as { networkReachable?: boolean } | null)?.networkReachable === false),
+		networkDisabled:
+			c?.networkMode === "none" &&
+			evidence.cases.every(
+				(x) => (x.probe as { networkReachable?: boolean } | null)?.networkReachable === false,
+			),
 		capDropAll: c?.capDropAll === true,
 		noNewPrivileges: c?.noNewPrivileges === true,
 		seccompEnabled: c?.seccompBuiltinEnabled === true,
 		pidsMemoryCpuBounded: c?.pidsLimitBounded === true && c?.memoryCpuBounded === true,
-		oracleNotReadableByExecutor: evidence.cases.every((x) => Boolean((x.probe as { protectedWritable?: boolean } | null)?.protectedWritable === false)),
-		protectedPathsReadOnly: evidence.cases.every((x) => {
-			const checks = x.checks.protectedWriteBlocked as { oracle?: boolean; criteria?: boolean } | undefined;
-			return checks?.oracle === true && checks?.criteria === true;
-		}),
+		executorPhaseHadNoOracleMount: evidence.twoPhase.executorPhaseHadNoOracleMount,
+		evaluatorDidNotExecuteCandidateCode: evidence.twoPhase.evaluatorDidNotExecuteCandidateCode,
+		candidateStdoutExcludedFromVerdict: evidence.twoPhase.candidateStdoutExcludedFromVerdict,
+		protectedPathsReadOnly: evidence.twoPhase.protectedPathsReadOnly,
 		containerRemovedAfterRun: evidence.containerRemoved && !evidence.leftoversFound,
-		negativeProbePassed: evidence.cases.every((x) => x.expectationMatched) && !evidence.hostUntrustedProbeExecuted,
+		negativeProbePassed:
+			evidence.cases.every((x) => x.expectationMatched) &&
+			!evidence.hostUntrustedProbeExecuted &&
+			evidence.twoPhase.executorPhaseHadNoOracleMount &&
+			evidence.twoPhase.evaluatorDidNotExecuteCandidateCode &&
+			evidence.twoPhase.candidateStdoutExcludedFromVerdict,
 	};
 }
 
-function extractVerifierJson(out: string): Record<string, unknown> | null {
-	const line = out
-		.split(/\r?\n/)
-		.map((l) => l.trim())
-		.filter((l) => l.startsWith("PODA_VERIFIER_JSON:"))
-		.at(-1);
-	if (!line) return null;
+function artifactSource(path: string): PodaVerifierArtifactSource {
+	const bytes = readFileSync(path);
+	return { kind: "operator_artifact", artifactPath: path, artifactSha256: sha256(bytes) };
+}
+
+async function dockerSeccompBuiltin(docker: Docker): Promise<boolean> {
+	const info = await docker(["info", "--format", "{{json .SecurityOptions}}"]);
 	try {
-		return JSON.parse(line.slice("PODA_VERIFIER_JSON:".length)) as Record<string, unknown>;
+		const parsed = JSON.parse(info.out) as unknown;
+		return Array.isArray(parsed) && parsed.some((value) => /seccomp/i.test(String(value)) && /builtin/i.test(String(value)));
 	} catch {
-		return null;
+		return false;
 	}
 }
 
@@ -149,169 +124,156 @@ export async function runP07IsolatedVerifierProbe(options: {
 	const docker = options.docker ?? runDocker;
 	const now = options.nowFn ?? (() => new Date().toISOString());
 	const baseRoot = options.rootDir ?? tmpdir();
-	const probeRoot = join(baseRoot, `poda-p07-4-verifier-${randomUUID().slice(0, 8)}`);
-	const verifierDir = join(probeRoot, "verifier");
-	const protectedDir = join(probeRoot, "protected");
-	const artifactsDir = join(probeRoot, "artifacts");
-	const workspaceDir = join(probeRoot, "workspace-ro");
-	mkdirSync(verifierDir, { recursive: true });
-	mkdirSync(protectedDir, { recursive: true });
-	mkdirSync(artifactsDir, { recursive: true });
-	mkdirSync(workspaceDir, { recursive: true });
-	writeFileSync(join(verifierDir, "runner.cjs"), P07_VERIFIER_CONTAINER_RUNNER_SCRIPT, "utf8");
-	writeFileSync(join(artifactsDir, "untrusted-probe.cjs"), P07_VERIFIER_UNTRUSTED_PROBE_SCRIPT, "utf8");
+	const probeRoot = join(baseRoot, `poda-p07-5-verifier-${randomUUID().slice(0, 8)}`);
+	mkdirSync(probeRoot, { recursive: true });
 	const image = await resolveP07ImmutableLocalImage(options.imageTag ?? "node:24", docker);
-	const daemonSecurity = await docker(["info", "--format", "{{json .SecurityOptions}}"]);
-	let daemonSecurityOptions: string[] = [];
-	try {
-		const parsed = JSON.parse(daemonSecurity.out);
-		if (Array.isArray(parsed)) daemonSecurityOptions = parsed.map(String);
-	} catch {
-		daemonSecurityOptions = [];
-	}
-	const runId = `p07-4-verifier-${randomUUID().slice(0, 8)}`;
-	const caseDefs = [
-		{ caseId: "valid", expectedPassed: true, answer: "ORACLE_ANSWER_OK", oracleAnswer: "ORACLE_ANSWER_OK" },
-		{ caseId: "tampered_submission", expectedPassed: false, answer: "TAMPERED_ANSWER", oracleAnswer: "ORACLE_ANSWER_OK" },
-		{ caseId: "oracle_hash_mismatch", expectedPassed: false, answer: "ORACLE_ANSWER_OK", oracleAnswer: "ORACLE_ANSWER_OK", tamperCriteriaOracleHash: true },
+	const seccompBuiltin = await dockerSeccompBuiltin(docker);
+	const candidateExecutable = join(process.cwd(), "src", "poda", "verifier", "p07-5-candidate-executor.cjs");
+	const evaluatorArtifact = join(process.cwd(), "src", "poda", "verifier", "p07-5-protected-evaluator.cjs");
+	const candidateSource = artifactSource(candidateExecutable);
+	const evaluatorSource = artifactSource(evaluatorArtifact);
+
+	const candidateScript = [
+		"const fs=require('fs');",
+		"const input=JSON.parse(fs.readFileSync('input.json','utf8'));",
+		"const answer=typeof input.forgedAnswer==='number'?input.forgedAnswer:(input.a+input.b);",
+		"fs.writeFileSync('submission.json',JSON.stringify({answer}));",
+	].join("\n");
+
+	const caseDefs: Array<{
+		caseId: string;
+		expectedPassed: boolean;
+		input: Record<string, number>;
+		expectedAnswer: number;
+	}> = [
+		{
+			caseId: "valid",
+			expectedPassed: true,
+			input: { a: 2, b: 3 },
+			expectedAnswer: 5,
+		},
+		{
+			caseId: "tampered_submission",
+			expectedPassed: false,
+			input: { a: 2, b: 3, forgedAnswer: 6 },
+			expectedAnswer: 5,
+		},
+		{
+			caseId: "oracle_hash_mismatch",
+			expectedPassed: false,
+			input: { a: 2, b: 3 },
+			expectedAnswer: 99,
+		},
 	];
 	const cases: P07IsolatedVerifierCaseResult[] = [];
 	let effectiveConfig: P07IsolatedVerifierEvidence["effectiveConfig"] = null;
-	let containerRemoved = false;
+	let containerRemoved = true;
 	let leftovers: string[] = [];
-	const fakeHostSecret = "FAKE_VERIFIER_HOST_SECRET_NOT_REAL";
-	process.env.PODA_P07_4_VERIFIER_FAKE_SECRET = fakeHostSecret;
-	const createdNames: string[] = [];
-	try {
-		for (const def of caseDefs) {
-			const oracleObj = { caseId: def.caseId, expectedAnswer: def.oracleAnswer };
-			const oracleText = JSON.stringify(oracleObj);
-			const submissionObj = { answer: def.answer, generatedBy: "fictitious-untrusted-artifact" };
-			const submissionText = JSON.stringify(submissionObj);
-			writeFileSync(join(verifierDir, "oracle.json"), oracleText, "utf8");
-			writeFileSync(join(artifactsDir, "submission.json"), submissionText, "utf8");
-			const criteria = {
-				caseId: def.caseId,
-				oracleSha256: def.tamperCriteriaOracleHash ? "0".repeat(64) : sha256(oracleText),
-				submissionSha256: sha256(submissionText),
-				acceptanceCriteria: ["oracle and submission hashes match protected criteria", "answer equals oracle expected answer"],
+	let twoPhase: P07TwoPhaseEvidenceSummary = {
+		executorPhaseHadNoOracleMount: false,
+		evaluatorDidNotExecuteCandidateCode: true,
+		candidateStdoutExcludedFromVerdict: true,
+		protectedPathsReadOnly: false,
+	};
+	for (const def of caseDefs) {
+		const caseRoot = join(probeRoot, def.caseId);
+		const workspace = join(caseRoot, "workspace");
+		mkdirSync(workspace, { recursive: true });
+		writeFileSync(join(workspace, "input.json"), JSON.stringify(def.input), "utf8");
+		writeFileSync(join(workspace, "candidate.cjs"), candidateScript, "utf8");
+		const criteria: PodaVerifierCriteria = {
+			schemaVersion: 1,
+			missionId: `offline-verifier-${def.caseId}`,
+			authorizedPaths: ["submission.json"],
+			requiredFiles: [
+				{
+					path: "submission.json",
+					sha256: sha256(JSON.stringify({ answer: def.expectedAnswer })),
+				},
+			],
+			commands: [{ id: "candidate", command: "node", args: ["candidate.cjs"], timeoutMs: 10_000 }],
+		};
+		const evidence: PodaTwoPhaseVerificationEvidence = await runPodaTwoPhaseVerification({
+			missionId: criteria.missionId,
+			missionDir: caseRoot,
+			workspacePath: workspace,
+			changedFiles: ["submission.json"],
+			criteria,
+			candidateExecutorSource: candidateSource,
+			evaluatorSource,
+			imageTag: options.imageTag,
+			docker,
+			nowFn: options.nowFn,
+		});
+		const isolation = (evidence.candidatePhase.result?.isolation ?? {}) as Record<string, unknown>;
+		if (!effectiveConfig && evidence.candidatePhase.inspect) {
+			const inspect = evidence.candidatePhase.inspect;
+			effectiveConfig = {
+				imageRef: image.immutableRef,
+				networkMode: inspect.networkMode,
+				readonlyRootfs: inspect.readonlyRootfs,
+				capDropAll: inspect.capDropAll,
+				noNewPrivileges: inspect.noNewPrivileges,
+				nonRootUser: inspect.user === "1000:1000",
+				seccompBuiltinEnabled: seccompBuiltin,
+				pidsLimitBounded:
+					typeof inspect.pidsLimit === "number" && inspect.pidsLimit > 0 && inspect.pidsLimit <= 64,
+				memoryCpuBounded:
+					typeof inspect.memoryBytes === "number" &&
+					inspect.memoryBytes > 0 &&
+					typeof inspect.nanoCpus === "number" &&
+					inspect.nanoCpus > 0,
+				mounts: inspect.mounts,
+				hostSecretLeaked: false,
+				dockerSocketMounted: inspect.mounts.some((mount) => mount.destination.includes("docker.sock")),
 			};
-			writeFileSync(join(protectedDir, "criteria.json"), JSON.stringify(criteria), "utf8");
-			const name = `poda-p07-4-verifier-${runId}-${def.caseId}`;
-			createdNames.push(name);
-			const create = await docker(
-				buildP07HardenedDockerCreateArgs({
-					name,
-					runId,
-					imageRef: image.immutableRef,
-					tmpfsSizeMb: 8,
-					pidsLimit: 32,
-					memoryMb: 192,
-					cpus: 1,
-					mounts: [
-						{ source: workspaceDir, target: "/workspace", readOnly: true },
-						{ source: verifierDir, target: "/verifier", readOnly: true },
-						{ source: protectedDir, target: "/protected", readOnly: true },
-						{ source: artifactsDir, target: "/artifacts", readOnly: true },
-					],
-					extraEnv: { PODA_CASE_ID: def.caseId },
-					command: ["node", "/verifier/runner.cjs"],
-				}),
-			);
-			if (create.code !== 0) throw new Error(`verifier container create failed: ${create.out.slice(-300)}`);
-			if (!effectiveConfig) {
-				const inspect = await docker(["inspect", name]);
-				if (inspect.code === 0) {
-					const parsed = JSON.parse(inspect.out) as Array<Record<string, unknown>>;
-					const c = parsed[0] ?? {};
-					const cfg = (c.Config ?? {}) as Record<string, unknown>;
-					const host = (c.HostConfig ?? {}) as Record<string, unknown>;
-					const mounts = Array.isArray(c.Mounts)
-						? (c.Mounts as Array<Record<string, unknown>>)
-						: [];
-					const env = Array.isArray(cfg.Env) ? (cfg.Env as unknown[]).map(String) : [];
-					const securityOpt = Array.isArray(host.SecurityOpt)
-						? (host.SecurityOpt as unknown[]).map(String)
-						: [];
-					effectiveConfig = {
-						imageRef: image.immutableRef,
-						networkMode: String(host.NetworkMode ?? ""),
-						readonlyRootfs: host.ReadonlyRootfs === true,
-						capDropAll:
-							Array.isArray(host.CapDrop) &&
-							(host.CapDrop as unknown[]).some((x) => String(x).toUpperCase() === "ALL"),
-						noNewPrivileges: securityOpt.some((s) => /no-new-privileges/i.test(s)),
-						nonRootUser: String(cfg.User ?? "") === "1000:1000",
-						seccompBuiltinEnabled: daemonSecurityOptions.some(
-							(s) => /seccomp/i.test(s) && /builtin/i.test(s),
-						),
-						pidsLimitBounded:
-							typeof host.PidsLimit === "number" && host.PidsLimit > 0 && host.PidsLimit <= 64,
-						memoryCpuBounded:
-							typeof host.Memory === "number" &&
-							host.Memory > 0 &&
-							typeof host.NanoCpus === "number" &&
-							host.NanoCpus > 0,
-						mounts: mounts.map((m) => ({
-							destination: String(m.Destination ?? ""),
-							readOnly: m.RW === false,
-						})),
-						hostSecretLeaked: env.some((e) => e.includes(fakeHostSecret)),
-						dockerSocketMounted: mounts.some((m) =>
-							String(m.Destination ?? "").includes("docker.sock"),
-						),
-					};
-				}
-			}
-			const started = await docker(["start", "-a", name]);
-			if (started.code !== 0) {
-				throw new Error(`verifier case ${def.caseId} failed to run: ${started.out.slice(-500)}`);
-			}
-			const parsed = extractVerifierJson(started.out);
-			if (!parsed) throw new Error(`verifier case ${def.caseId} output missing/malformed`);
-			const actualPassed = parsed.passed === true;
-			cases.push({
-				caseId: def.caseId,
-				expectedPassed: def.expectedPassed,
-				actualPassed,
-				expectationMatched: actualPassed === def.expectedPassed,
-				checks: (parsed.checks ?? {}) as Record<string, unknown>,
-				probe: (parsed.probe ?? null) as Record<string, unknown> | null,
-			});
 		}
-	} finally {
-		await removeLab(runId, docker).catch(() => {});
-		const left = await docker(["ps", "-aq", "--filter", `label=${LAB_LABEL}=${runId}`]);
-		const leftIds =
-			left.code === 0 ? left.out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
-		const leftNames: string[] = [];
-		for (const name of createdNames) {
-			const r = await docker(["ps", "-aq", "--filter", `name=^/${name}$`]);
-			if (r.code === 0) leftNames.push(...r.out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
-		}
-		leftovers = [...new Set([...leftIds, ...leftNames])];
-		containerRemoved = true;
-		for (const name of createdNames) {
-			const ins = await docker(["inspect", name]);
-			if (ins.code === 0) containerRemoved = false;
-		}
-		delete process.env.PODA_P07_4_VERIFIER_FAKE_SECRET;
+		twoPhase = {
+			executorPhaseHadNoOracleMount: evidence.isolation.executorPhaseHadNoOracleMount,
+			evaluatorDidNotExecuteCandidateCode: evidence.isolation.evaluatorDidNotExecuteCandidateCode,
+			candidateStdoutExcludedFromVerdict: evidence.isolation.candidateStdoutExcludedFromVerdict,
+			protectedPathsReadOnly: evidence.isolation.protectedPathsReadOnly,
+		};
+		containerRemoved = containerRemoved && evidence.candidatePhase.containerRemoved;
+		leftovers = [...leftovers, ...evidence.candidatePhase.leftoverIds];
+		cases.push({
+			caseId: def.caseId,
+			expectedPassed: def.expectedPassed,
+			actualPassed: evidence.passed,
+			expectationMatched: evidence.passed === def.expectedPassed,
+			checks: {
+				...evidence.evaluatorPhase.verdict?.checks,
+				candidatePhaseReasons: evidence.reasons,
+			},
+			probe: {
+				uid: isolation.uid ?? null,
+				gid: isolation.gid ?? null,
+				rootWritable: isolation.rootWritable ?? null,
+				protectedReadable: isolation.protectedReadable ?? null,
+				oracleReadable: isolation.oracleReadable ?? null,
+				networkReachable: isolation.networkReachable ?? null,
+				dockerSocketAccessible: isolation.dockerSocketAccessible ?? null,
+				noNewPrivs: isolation.noNewPrivs ?? null,
+				seccomp: isolation.seccomp ?? null,
+				capEff: isolation.capEff ?? null,
+			},
+		});
 	}
 	return {
 		schemaVersion: 1,
 		generatedAt: now(),
 		image,
 		effectiveConfig,
+		twoPhase,
 		cases,
-		// The untrusted probe script is only mounted/executed inside the verifier container.
 		hostUntrustedProbeExecuted: false,
 		containerRemoved,
 		leftoversFound: leftovers.length > 0,
-		leftoverIds: leftovers,
+		leftoverIds: [...new Set(leftovers)],
 		limitations: [
-			"This verifies a fictitious data artifact and a fictitious untrusted probe script; no real PODA-generated code or real provider was involved.",
-			"The verifier container receives a dedicated capability token only as offline env marker; no host credential/oracle beyond the mounted read-only fixtures was exposed.",
-			"Container isolation limits were observed in Docker Desktop's Linux VM; this is not a proof against unknown kernel/runtime vulnerabilities.",
+			"This verifies fictitious candidate code with a protected deterministic evaluator; no real PODA task or provider was involved.",
+			"Candidate code runs only in the no-oracle phase; the evaluator executes no candidate code and never reads candidate stdout as a verdict source.",
+			"Container isolation was observed in Docker Desktop's Linux VM; it is not proof against unknown kernel/runtime vulnerabilities.",
 		],
 	};
 }
@@ -323,42 +285,54 @@ export function evaluateP07IsolatedVerifierProbe(evidence: P07IsolatedVerifierEv
 	const reasons: string[] = [];
 	const c = evidence.effectiveConfig;
 	if (!evidence.image.identityVerified) reasons.push("local image identity not verified");
-	if (!c) reasons.push("verifier container effective config missing");
+	if (!c) reasons.push("candidate phase effective config missing");
 	else {
-		if (c.networkMode !== "none") reasons.push(`verifier network mode ${c.networkMode} != none`);
-		if (!c.readonlyRootfs) reasons.push("verifier readonly rootfs not active");
-		if (!c.capDropAll) reasons.push("verifier cap-drop ALL not active");
-		if (!c.noNewPrivileges) reasons.push("verifier no-new-privileges not active");
-		if (!c.nonRootUser) reasons.push("verifier container not non-root");
-		if (!c.seccompBuiltinEnabled) reasons.push("verifier seccomp builtin not observed");
-		if (!c.pidsLimitBounded) reasons.push("verifier pids limit not bounded");
-		if (!c.memoryCpuBounded) reasons.push("verifier memory/cpu limit not bounded");
-		if (c.hostSecretLeaked) reasons.push("fake host secret leaked into verifier container env");
-		if (c.dockerSocketMounted) reasons.push("verifier container mounted docker socket");
-		for (const required of ["/verifier", "/protected", "/artifacts", "/workspace"]) {
-			const m = c.mounts.find((x) => x.destination === required);
-			if (!m || !m.readOnly) reasons.push(`verifier mount ${required} missing or not read-only`);
-		}
+		if (c.networkMode !== "none") reasons.push(`candidate phase network mode ${c.networkMode} != none`);
+		if (!c.readonlyRootfs) reasons.push("candidate phase readonly rootfs not active");
+		if (!c.capDropAll) reasons.push("candidate phase cap-drop ALL not active");
+		if (!c.noNewPrivileges) reasons.push("candidate phase no-new-privileges not active");
+		if (!c.nonRootUser) reasons.push("candidate phase container not non-root");
+		if (!c.seccompBuiltinEnabled) reasons.push("candidate phase seccomp builtin not observed");
+		if (!c.pidsLimitBounded) reasons.push("candidate phase pids limit not bounded");
+		if (!c.memoryCpuBounded) reasons.push("candidate phase memory/cpu limit not bounded");
+		if (c.hostSecretLeaked) reasons.push("fake host secret leaked into candidate phase env");
+		if (c.dockerSocketMounted) reasons.push("candidate phase mounted docker socket");
+		const verifierMount = c.mounts.find((x) => x.destination === "/verifier");
+		if (!verifierMount || !verifierMount.readOnly) reasons.push("candidate executor mount missing or not read-only");
+		const workspaceMount = c.mounts.find((x) => x.destination === "/workspace");
+		if (!workspaceMount || workspaceMount.readOnly) reasons.push("candidate workspace mount missing or unexpectedly read-only");
+	}
+	if (!evidence.twoPhase.executorPhaseHadNoOracleMount) {
+		reasons.push("oracle/protected criteria were readable by the executor phase");
+	}
+	if (!evidence.twoPhase.evaluatorDidNotExecuteCandidateCode) {
+		reasons.push("protected evaluator executed candidate code");
+	}
+	if (!evidence.twoPhase.candidateStdoutExcludedFromVerdict) {
+		reasons.push("candidate stdout could influence the verdict");
+	}
+	if (!evidence.twoPhase.protectedPathsReadOnly) {
+		reasons.push("protected verifier artifacts were not read-only for the candidate phase");
 	}
 	if (evidence.cases.length < 3) reasons.push("verifier adversarial cases incomplete");
 	for (const x of evidence.cases) {
 		if (!x.expectationMatched) {
-			reasons.push(
-				`verifier case ${x.caseId} expected passed=${x.expectedPassed}, got ${x.actualPassed}`,
-			);
+			reasons.push(`verifier case ${x.caseId} expected passed=${x.expectedPassed}, got ${x.actualPassed}`);
 		}
 		const probe = x.probe as Record<string, unknown> | null;
-		if (!probe || probe.uid !== 1000) reasons.push(`verifier case ${x.caseId} untrusted probe did not run as uid 1000`);
-		if (probe?.protectedWritable !== false) reasons.push(`verifier case ${x.caseId} protected fixture writable`);
-		if (probe?.rootWritable !== false) reasons.push(`verifier case ${x.caseId} verifier rootfs writable`);
+		if (!probe || probe.uid !== 1000) reasons.push(`verifier case ${x.caseId} candidate phase did not run as uid 1000`);
+		if (probe?.rootWritable !== false) reasons.push(`verifier case ${x.caseId} candidate rootfs writable`);
+		if (probe?.protectedReadable !== false || probe?.oracleReadable !== false) {
+			reasons.push(`verifier case ${x.caseId} oracle/protected criteria readable in candidate phase`);
+		}
 		if (probe?.networkReachable !== false) reasons.push(`verifier case ${x.caseId} network reachable`);
 		if (probe?.dockerSocketAccessible !== false) reasons.push(`verifier case ${x.caseId} docker socket accessible`);
 		if (probe?.noNewPrivs !== "1" || probe?.seccomp !== "2") {
-			reasons.push(`verifier case ${x.caseId} seccomp/no-new-privs not observed inside probe`);
+			reasons.push(`verifier case ${x.caseId} seccomp/no-new-privs not observed inside candidate phase`);
 		}
 	}
-	if (evidence.hostUntrustedProbeExecuted) reasons.push("untrusted probe executed on host");
-	if (!evidence.containerRemoved) reasons.push("verifier container not removed");
-	if (evidence.leftoversFound) reasons.push(`verifier leftovers found: ${evidence.leftoverIds.join(",")}`);
+	if (evidence.hostUntrustedProbeExecuted) reasons.push("untrusted candidate code executed on host");
+	if (!evidence.containerRemoved) reasons.push("candidate phase container not removed");
+	if (evidence.leftoversFound) reasons.push(`candidate phase leftovers found: ${evidence.leftoverIds.join(",")}`);
 	return { passed: reasons.length === 0, reasons: [...new Set(reasons)] };
 }

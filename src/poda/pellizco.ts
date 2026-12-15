@@ -248,7 +248,12 @@ export interface PellizcoVerifierIsolationEvidence {
 	readonly noNewPrivileges: boolean;
 	readonly seccompEnabled: boolean;
 	readonly pidsMemoryCpuBounded: boolean;
-	readonly oracleNotReadableByExecutor: boolean;
+	/** Phase A executed candidate code in a container where the oracle was absent. */
+	readonly executorPhaseHadNoOracleMount: boolean;
+	/** Phase B evaluated artifacts without executing any candidate code. */
+	readonly evaluatorDidNotExecuteCandidateCode: boolean;
+	/** Candidate stdout was never a verdict source. */
+	readonly candidateStdoutExcludedFromVerdict: boolean;
 	readonly protectedPathsReadOnly: boolean;
 	readonly containerRemovedAfterRun: boolean;
 	readonly negativeProbePassed: boolean;
@@ -406,7 +411,9 @@ export function evaluatePellizcoIndependentVerdict(params: {
 			["noNewPrivileges", iso.noNewPrivileges],
 			["seccompEnabled", iso.seccompEnabled],
 			["pidsMemoryCpuBounded", iso.pidsMemoryCpuBounded],
-			["oracleNotReadableByExecutor", iso.oracleNotReadableByExecutor],
+			["executorPhaseHadNoOracleMount", iso.executorPhaseHadNoOracleMount],
+			["evaluatorDidNotExecuteCandidateCode", iso.evaluatorDidNotExecuteCandidateCode],
+			["candidateStdoutExcludedFromVerdict", iso.candidateStdoutExcludedFromVerdict],
 			["protectedPathsReadOnly", iso.protectedPathsReadOnly],
 			["containerRemovedAfterRun", iso.containerRemovedAfterRun],
 			["negativeProbePassed", iso.negativeProbePassed],
@@ -527,7 +534,9 @@ export function createPellizcoOfflineFixture(): {
 					noNewPrivileges: true,
 					seccompEnabled: true,
 					pidsMemoryCpuBounded: true,
-					oracleNotReadableByExecutor: true,
+					executorPhaseHadNoOracleMount: true,
+					evaluatorDidNotExecuteCandidateCode: true,
+					candidateStdoutExcludedFromVerdict: true,
 					protectedPathsReadOnly: true,
 					containerRemovedAfterRun: true,
 					negativeProbePassed: true,
@@ -638,6 +647,45 @@ export function runPellizcoOfflineAdversarialCases(): PellizcoAdversarialCaseRes
 						readonlyRootFilesystem: false,
 						networkDisabled: false,
 						negativeProbePassed: false,
+					},
+				},
+			},
+		},
+		{
+			name: "oracle_mounted_in_executor_phase",
+			observation: {
+				...base.observation,
+				verifierExecution: {
+					...base.observation.verifierExecution,
+					isolation: {
+						...base.observation.verifierExecution.isolation,
+						executorPhaseHadNoOracleMount: false,
+					},
+				},
+			},
+		},
+		{
+			name: "evaluator_executed_candidate_code",
+			observation: {
+				...base.observation,
+				verifierExecution: {
+					...base.observation.verifierExecution,
+					isolation: {
+						...base.observation.verifierExecution.isolation,
+						evaluatorDidNotExecuteCandidateCode: false,
+					},
+				},
+			},
+		},
+		{
+			name: "candidate_stdout_used_as_verdict",
+			observation: {
+				...base.observation,
+				verifierExecution: {
+					...base.observation.verifierExecution,
+					isolation: {
+						...base.observation.verifierExecution.isolation,
+						candidateStdoutExcludedFromVerdict: false,
 					},
 				},
 			},

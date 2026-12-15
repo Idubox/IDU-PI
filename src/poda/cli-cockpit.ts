@@ -280,17 +280,22 @@ export async function runPiCockpitCli(args: string[]): Promise<number> {
 }
 
 export async function runPodaCli(args: string[]): Promise<number> {
+	if (args[0] === "mission") {
+		const { runPodaMissionCli } = await import("./p07-5-mission-cli.js");
+		return runPodaMissionCli(args.slice(1));
+	}
 	if (args[0] === "cockpit") {
 		return runPiCockpitCli(args.slice(1));
 	}
 	if (args.includes("--help") || args.includes("-h")) {
 		console.log(
 			[
-				"Usage: idu-pi poda [cockpit] [options]",
+				"Usage: idu-pi poda [cockpit|mission] [options]",
 				"",
-				"PODA P00/P05.2 external pre-launch controller (STRICTLY DRY-RUN, $0.00, 0 real model calls).",
+				"PODA P00/P05.2 external pre-launch controller and v0.1 operational mission cockpit.",
 				"Subcommands:",
 				"  cockpit                   Launch experimental Pi interactive cockpit (`idu-pi poda cockpit --help`)",
+				"  mission run|prepare|status  PODA v0.1 operational missions (`idu-pi poda mission --help`)",
 				"",
 				"Options:",
 				"  --conversation <id>       Conversation ID (default: poda-default)",

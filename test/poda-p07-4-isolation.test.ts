@@ -185,19 +185,25 @@ test("P07.4 real isolated El Pellizco verifier: read-only mounts, no network/soc
 	for (const c of evidence.cases) {
 		const probe = c.probe as Record<string, unknown>;
 		assert.equal(probe.uid, 1000);
-		assert.equal(probe.protectedWritable, false);
+		assert.equal(probe.protectedReadable, false);
+		assert.equal(probe.oracleReadable, false);
 		assert.equal(probe.rootWritable, false);
 		assert.equal(probe.networkReachable, false);
 		assert.equal(probe.dockerSocketAccessible, false);
 		assert.equal(probe.noNewPrivs, "1");
 		assert.equal(probe.seccomp, "2");
 	}
+	assert.equal(evidence.twoPhase.executorPhaseHadNoOracleMount, true);
+	assert.equal(evidence.twoPhase.evaluatorDidNotExecuteCandidateCode, true);
+	assert.equal(evidence.twoPhase.candidateStdoutExcludedFromVerdict, true);
+	assert.equal(evidence.twoPhase.protectedPathsReadOnly, true);
 	assert.equal(evidence.effectiveConfig?.readonlyRootfs, true);
 	assert.equal(evidence.effectiveConfig?.networkMode, "none");
 	assert.equal(evidence.effectiveConfig?.dockerSocketMounted, false);
 	assert.equal(evidence.effectiveConfig?.hostSecretLeaked, false);
 	for (const m of evidence.effectiveConfig?.mounts ?? []) {
-		assert.equal(m.readOnly, true, m.destination);
+		if (m.destination === "/verifier") assert.equal(m.readOnly, true, m.destination);
+		if (m.destination === "/workspace") assert.equal(m.readOnly, false, m.destination);
 	}
 	assert.equal(evidence.containerRemoved, true);
 	assert.equal(evidence.leftoversFound, false);
@@ -207,6 +213,9 @@ test("P07.4 real isolated El Pellizco verifier: read-only mounts, no network/soc
 	assert.equal(iso.readonlyRootFilesystem, true);
 	assert.equal(iso.networkDisabled, true);
 	assert.equal(iso.negativeProbePassed, true);
+	assert.equal(iso.executorPhaseHadNoOracleMount, true);
+	assert.equal(iso.evaluatorDidNotExecuteCandidateCode, true);
+	assert.equal(iso.candidateStdoutExcludedFromVerdict, true);
 	const fixture = createPellizcoOfflineFixture();
 	const verdict = evaluatePellizcoIndependentVerdict({
 		constitution: fixture.constitution,

@@ -1,0 +1,205 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { cpSync, mkdtempSync, mkdirSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runDocker } from "../src/lab.js";
+import {
+	buildPodaV01CancellationMission,
+	buildPodaV01DemoMission,
+} from "../src/poda/p07-5-mission-fixtures.js";
+import { runPodaV01Mission, type PodaV01MissionResult } from "../src/poda/p07-5-mission-runtime.js";
+
+const PI_PACKAGE_DIR = "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent";
+
+function makeVerifierRepo(root: string): {
+	readonly repo: string;
+	readonly sha: string;
+	readonly ref: string;
+	readonly candidatePath: string;
+	readonly evaluatorPath: string;
+} {
+	const repo = join(root, "verifier-repo");
+	mkdirSync(join(repo, "verifier"), { recursive: true });
+	cpSync(join(process.cwd(), "src", "poda", "verifier", "p07-5-candidate-executor.cjs"), join(repo, "verifier", "p07-5-candidate-executor.cjs"));
+	cpSync(join(process.cwd(), "src", "poda", "verifier", "p07-5-protected-evaluator.cjs"), join(repo, "verifier", "p07-5-protected-evaluator.cjs"));
+	execFileSync("git", ["init", "-q"], { cwd: repo });
+	execFileSync("git", ["add", "."], { cwd: repo });
+	execFileSync("git", ["-c", "user.name=poda-test", "-c", "user.email=poda@example.invalid", "commit", "-qm", "verifier artifacts"], { cwd: repo });
+	const sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+	return {
+		repo,
+		sha,
+		ref: "poda-p07-5-test-approved",
+		candidatePath: "verifier/p07-5-candidate-executor.cjs",
+		evaluatorPath: "verifier/p07-5-protected-evaluator.cjs",
+	};
+}
+
+function commonOptions(root: string) {
+	const verifier = makeVerifierRepo(root);
+	return {
+		verifierRepoRoot: verifier.repo,
+		approvedRevisionRef: verifier.ref,
+		approvedRevisionSha: verifier.sha,
+		candidateExecutorArtifactPath: verifier.candidatePath,
+		evaluatorArtifactPath: verifier.evaluatorPath,
+		piPackageDir: PI_PACKAGE_DIR,
+		operatorId: "operator-test",
+		authorizationReference: "P07.5-TEST-001",
+		imageTag: "node:24",
+	};
+}
+
+function asResult(value: PodaV01MissionResult | { status: string }): PodaV01MissionResult {
+	assert.notEqual(value.status, "rejected");
+	return value as PodaV01MissionResult;
+}
+
+test("P07.5 integral mission: two real Pi turns in Docker, broker limits, session recovery, independent verification and clean shutdown", async (t) => {
+	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
+	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const root = mkdtempSync(join(tmpdir(), "poda-mission-e2e-"));
+	const options = commonOptions(root);
+	const result = asResult(await runPodaV01Mission({
+		spec: buildPodaV01DemoMission({ ...options, missionId: "poda-p07-5-e2e" }),
+		operatorId: options.operatorId,
+		authorizationReference: options.authorizationReference,
+		missionRootDir: join(root, "missions"),
+	}));
+	assert.equal(result.status, "completed", result.reasons.join("; "));
+	assert.equal(result.turns.length, 2);
+	assert.equal(result.turns[0].nativeSessionId, result.turns[1].nativeSessionId);
+	assert.equal(result.memory.secondTurnSessionRecovered, true);
+	assert.equal(result.memory.mountedReadOnly, true);
+	assert.equal(result.memory.controllerOwnedWrites, true);
+	assert.ok(result.memory.workerProposalCount >= 1);
+	assert.equal(result.verification?.passed, true);
+	assert.equal(result.verification?.isolation.executorPhaseHadNoOracleMount, true);
+	assert.equal(result.verification?.isolation.evaluatorDidNotExecuteCandidateCode, true);
+	assert.equal(result.verification?.isolation.candidateStdoutExcludedFromVerdict, true);
+	assert.equal(result.pellizco?.status, "independent_verdict_pass");
+	assert.equal(result.broker.realProviderCalls, 0);
+	assert.equal(result.broker.requests.filter((record) => record.status === "completed").length, 3);
+	assert.equal(result.isolation.dockerInspectedPerTurn, true);
+	assert.equal(result.isolation.piPackageMountedReadOnly, true);
+	assert.equal(result.isolation.hostFallbackUsed, false);
+	assert.equal(result.isolation.realCredentialsInWorker, false);
+	assert.equal(result.isolation.externalInferenceCalls, 0);
+	assert.equal(result.isolation.leftoversFound, false);
+	assert.equal(result.containers.length, 2);
+	for (const container of result.containers) {
+		assert.equal(container.before?.user, "1000:1000");
+		assert.equal(container.before?.readonlyRootfs, true);
+		assert.equal(container.before?.capDropAll, true);
+		assert.equal(container.before?.noNewPrivileges, true);
+		assert.equal(container.before?.dockerSocketMounted, false);
+		assert.equal(container.before?.hostHomeMounted, false);
+		assert.match(container.before?.networkMode ?? "", /poda-p07-5-net/);
+		assert.ok(container.before?.mounts.some((mount) => mount.destination === "/opt/pi" && mount.readOnly));
+		assert.ok(container.before?.mounts.some((mount) => mount.destination === "/workspace" && !mount.readOnly));
+		assert.ok(container.before?.mounts.some((mount) => mount.destination === "/memory" && mount.readOnly));
+		assert.ok(container.before?.envKeys.includes("PODA_WORKER_TOKEN"));
+		assert.equal(container.before?.envKeys.some((key) => /API_KEY|SECRET|AUTH|CREDENTIAL/i.test(key) && key !== "PODA_WORKER_TOKEN"), false);
+		assert.equal(container.containerRemoved, true);
+		assert.equal(container.dockerTopAfterStopFailed, true);
+		assert.equal(container.modelResponsesSimulated, true);
+		assert.equal(container.hostFallbackUsed, false);
+	}
+	assert.ok(result.ledger.usage.grossTokens > 0);
+	assert.equal(result.ledger.capViolations.length, 0);
+	const journal = readFileSync(result.journalPath!, "utf8");
+	assert.match(journal, /mission_started/);
+	assert.match(journal, /tool_event/);
+	assert.match(journal, /\/memory\/other-arm\.txt/);
+	assert.match(journal, /verification/);
+	assert.match(journal, /mission_finished/);
+	assert.equal(journal.includes("You are PODA's isolated observer worker"), false);
+	const accounting = readFileSync(join(result.missionDir!, "broker-state", "accounting.jsonl"), "utf8");
+	assert.equal(accounting.includes("You are PODA's isolated observer worker"), false);
+	assert.equal(accounting.includes("system prompt"), false);
+	assert.match(accounting, /capability token revoked|providerCredentialUsedByBrokerOnly/);
+});
+
+test("P07.5 mission rejects an unauthorized mission before any Docker use", async () => {
+	const root = mkdtempSync(join(tmpdir(), "poda-mission-unauthorized-"));
+	const options = commonOptions(root);
+	const result = await runPodaV01Mission({
+		spec: buildPodaV01DemoMission({ ...options, missionId: "poda-p07-5-unauthorized" }),
+		operatorId: options.operatorId,
+		authorizationReference: "WRONG-AUTHORIZATION",
+		missionRootDir: join(root, "missions"),
+	});
+	assert.equal(result.status, "rejected");
+	if ("dockerUsed" in result) {
+		assert.equal(result.dockerUsed, false);
+		assert.equal(result.executorLaunched, false);
+		assert.ok(result.reasons.some((reason) => /authorization reference/.test(reason)));
+	}
+});
+
+test("P07.5 mission rejects an over-budget request without provider fallback", async (t) => {
+	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
+	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const root = mkdtempSync(join(tmpdir(), "poda-mission-budget-"));
+	const options = commonOptions(root);
+	const result = asResult(await runPodaV01Mission({
+		spec: buildPodaV01DemoMission({
+			...options,
+			missionId: "poda-p07-5-overbudget",
+			budgetOverride: { maxTurns: 1, maxGenerativeProcesses: 1, maxGrossTokens: 100, maxNewTokens: 100 },
+			turnsOverride: [{ prompt: "This mission is intentionally over budget." }],
+		}),
+		operatorId: options.operatorId,
+		authorizationReference: options.authorizationReference,
+		missionRootDir: join(root, "missions"),
+	}));
+	assert.equal(result.status, "failed");
+	assert.ok(result.broker.requests.some((record) => record.status === "rejected" && record.reason === "budget_exceeded"));
+	assert.equal(result.broker.realProviderCalls, 0);
+	assert.equal(result.isolation.externalInferenceCalls, 0);
+});
+
+test("P07.5 mission cancellation interrupts the broker stream, revokes the token and preserves partial accounting", async (t) => {
+	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
+	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const root = mkdtempSync(join(tmpdir(), "poda-mission-cancel-"));
+	const options = commonOptions(root);
+	const result = asResult(await runPodaV01Mission({
+		spec: buildPodaV01CancellationMission({ ...options, missionId: "poda-p07-5-cancel", cancelMode: "stream" }),
+		operatorId: options.operatorId,
+		authorizationReference: options.authorizationReference,
+		missionRootDir: join(root, "missions"),
+	}));
+	assert.equal(result.status, "cancelled");
+	assert.ok(result.reasons.some((reason) => /mission cancelled: operator_cancel/.test(reason)));
+	assert.equal((result.broker.tokenRevocationEvidence as { status?: number } | null)?.status, 401);
+	assert.ok(result.broker.requests.some((record) => record.status === "cancelled" && record.settlement === "conservative_reservation_charge"));
+	assert.ok(result.ledger.usage.grossTokens > 0);
+	assert.equal(result.containers[0]?.containerRemoved, true);
+	assert.equal(result.containers[0]?.dockerTopAfterStopFailed, true);
+	assert.equal(result.isolation.leftoversFound, false);
+});
+
+test("P07.5 mission deadline aborts an in-flight mission and records the deadline reason", async (t) => {
+	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
+	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const root = mkdtempSync(join(tmpdir(), "poda-mission-deadline-"));
+	const options = commonOptions(root);
+	const result = asResult(await runPodaV01Mission({
+		spec: buildPodaV01DemoMission({
+			...options,
+			missionId: "poda-p07-5-deadline",
+			budgetOverride: { maxTurns: 1, maxGenerativeProcesses: 1, maxWallClockMs: 2500, maxGrossTokens: 5000, maxNewTokens: 4000 },
+			turnsOverride: [{ prompt: "Wait for the mission deadline." }],
+		}),
+		operatorId: options.operatorId,
+		authorizationReference: options.authorizationReference,
+		missionRootDir: join(root, "missions"),
+	}));
+	assert.equal(result.status, "cancelled");
+	assert.ok(result.reasons.some((reason) => /mission cancelled: deadline/.test(reason)));
+	assert.equal((result.broker.tokenRevocationEvidence as { status?: number } | null)?.status, 401);
+	assert.equal(result.containers.every((container) => container.containerRemoved), true);
+});

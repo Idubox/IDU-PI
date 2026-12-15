@@ -1,0 +1,288 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { P07_5_BROKER_SCRIPT, type PodaBrokerScriptStep } from "../src/poda/p07-5-operational-broker.js";
+
+function sha256(value: string): string {
+	return createHash("sha256").update(value).digest("hex");
+}
+
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitFor<T>(fn: () => T | null | undefined | false, timeoutMs = 5000): Promise<T> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const value = fn();
+		if (value) return value;
+		await sleep(30);
+	}
+	throw new Error("waitFor timed out");
+}
+
+interface TestBroker {
+	readonly url: string;
+	readonly token: string;
+	readonly dir: string;
+	readonly child: ChildProcess;
+	readonly config: Record<string, unknown>;
+	stop(): Promise<void>;
+	appendControl(command: Record<string, unknown>): void;
+	readAccounting(): Array<Record<string, unknown>>;
+	readStatus(): Record<string, unknown> | null;
+}
+
+async function startTestBroker(overrides: {
+	readonly script?: readonly PodaBrokerScriptStep[];
+	readonly budget?: { maxGrossTokens: number; maxNewTokens: number };
+	readonly requestLimits?: { maxBytes: number; maxConcurrent: number; maxRequests: number };
+	readonly tokenExpiresAtEpochMs?: number;
+	readonly deadlineEpochMs?: number;
+	readonly expectedModel?: string;
+} = {}): Promise<TestBroker> {
+	const dir = mkdtempSync(join(tmpdir(), "poda-broker-test-"));
+	const stateDir = join(dir, "state");
+	const controlDir = join(dir, "control");
+	mkdirSync(stateDir, { recursive: true });
+	mkdirSync(controlDir, { recursive: true });
+	writeFileSync(join(controlDir, "commands.jsonl"), "", "utf8");
+	const token = "test-capability-token-0123456789";
+	const port = 18000 + Math.floor(Math.random() * 1000);
+	const config = {
+		schemaVersion: 1,
+		missionId: "broker-test",
+		sessionId: "session-assigned-by-controller",
+		executionId: "execution-assigned-by-controller",
+		expectedModel: overrides.expectedModel ?? "poda-fake-chat",
+		modelMaxTokens: 64,
+		port,
+		tokenSha256: sha256(token),
+		tokenExpiresAtEpochMs: overrides.tokenExpiresAtEpochMs ?? Date.now() + 60_000,
+		deadlineEpochMs: overrides.deadlineEpochMs ?? Date.now() + 60_000,
+		requestLimits: overrides.requestLimits ?? { maxBytes: 262_144, maxConcurrent: 1, maxRequests: 10 },
+		budget: overrides.budget ?? { maxGrossTokens: 10_000, maxNewTokens: 8_000 },
+		upstream: {
+			mode: "fake_script",
+			allowedHost: "api.commandcode.ai",
+			providerPath: "/v1/chat/completions",
+			egress: "disabled_in_p07_5",
+		},
+		script: overrides.script ?? [
+			{ type: "message", text: "hello from fictitious upstream", usage: { input: 10, cached: 0, output: 4 } },
+		],
+		simulatedCache: true,
+	};
+	const configPath = join(dir, "broker-config.json");
+	writeFileSync(configPath, JSON.stringify(config, null, 2), "utf8");
+	const scriptPath = join(dir, "broker.cjs");
+	writeFileSync(scriptPath, P07_5_BROKER_SCRIPT, "utf8");
+	const child = spawn(process.execPath, [scriptPath], {
+		env: {
+			...process.env,
+			PODA_BROKER_CONFIG: configPath,
+			PODA_BROKER_STATE: stateDir,
+			PODA_BROKER_CONTROL: controlDir,
+		},
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	let logs = "";
+	child.stdout?.setEncoding("utf8");
+	child.stdout?.on("data", (chunk: string) => {
+		logs += chunk;
+	});
+	await waitFor(() => logs.includes("PODA_BROKER_READY"));
+	return {
+		url: `http://127.0.0.1:${port}`,
+		token,
+		dir,
+		child,
+		config,
+		async stop() {
+			child.kill("SIGKILL");
+			await new Promise((resolve) => child.once("close", resolve));
+		},
+		appendControl(command: Record<string, unknown>) {
+			writeFileSync(join(controlDir, "commands.jsonl"), `${JSON.stringify(command)}\n`, { flag: "a" });
+		},
+		readAccounting() {
+			const path = join(stateDir, "accounting.jsonl");
+			try {
+				return readFileSync(path, "utf8")
+					.split(/\r?\n/)
+					.map((line) => line.trim())
+					.filter(Boolean)
+					.map((line) => JSON.parse(line) as Record<string, unknown>);
+			} catch {
+				return [];
+			}
+		},
+		readStatus() {
+			const path = join(stateDir, "status.json");
+			try {
+				return JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+			} catch {
+				return null;
+			}
+		},
+	};
+}
+
+function request(
+	broker: TestBroker,
+	options: {
+		readonly token?: string;
+		readonly model?: string;
+		readonly path?: string;
+		readonly method?: string;
+		readonly body?: unknown;
+		readonly signal?: AbortSignal;
+	} = {},
+): Promise<Response> {
+	return fetch(`${broker.url}${options.path ?? "/provider/v1/chat/completions"}`, {
+		method: options.method ?? "POST",
+		headers: {
+			"content-type": "application/json",
+			authorization: `Bearer ${options.token ?? broker.token}`,
+		},
+		body: options.method === "GET" ? undefined : JSON.stringify(options.body ?? {
+			model: options.model ?? "poda-fake-chat",
+			stream: true,
+			max_completion_tokens: 64,
+			messages: [{ role: "user", content: "test prompt" }],
+		}),
+		signal: options.signal,
+	});
+}
+
+test("P07.5 operational broker enforces route, token, identity, size, concurrency and budget controls", async () => {
+	const broker = await startTestBroker({ requestLimits: { maxBytes: 8192, maxConcurrent: 1, maxRequests: 10 }, budget: { maxGrossTokens: 200, maxNewTokens: 200 } });
+	try {
+		const wrongRoute = await request(broker, { path: "/wrong" });
+		assert.equal(wrongRoute.status, 404);
+		const wrongMethod = await request(broker, { method: "GET" });
+		assert.equal(wrongMethod.status, 404);
+		const wrongToken = await request(broker, { token: "wrong-token" });
+		assert.equal(wrongToken.status, 401);
+		const wrongModel = await request(broker, { model: "other-model" });
+		assert.equal(wrongModel.status, 403);
+		const tooLarge = await request(broker, { body: { model: "poda-fake-chat", messages: [{ role: "user", content: "x".repeat(9000) }] } });
+		assert.equal(tooLarge.status, 413);
+		const overBudget = await request(broker, { body: { model: "poda-fake-chat", max_completion_tokens: 64, messages: [{ role: "user", content: "x".repeat(4000) }] } });
+		assert.equal(overBudget.status, 402);
+
+		const first = await request(broker);
+		assert.equal(first.status, 200);
+		const text = await first.text();
+		assert.match(text, /hello from fictitious upstream/);
+		assert.match(text, /data: \[DONE\]/);
+		let accounting: Array<Record<string, unknown>>;
+		try {
+			accounting = await waitFor(() => {
+				const records = broker.readAccounting();
+				return records.some((record) => record.status === "rejected" && record.reason === "request_too_large") &&
+					records.some((record) => record.status === "rejected" && record.reason === "budget_exceeded")
+					? records
+					: null;
+			});
+		} catch (err) {
+			console.error("accounting debug", JSON.stringify(broker.readAccounting()));
+			console.error("status debug", JSON.stringify(broker.readStatus()));
+			throw err;
+		}
+		assert.ok(accounting.some((record) => record.status === "completed"));
+		const completed = accounting.find((record) => record.status === "completed") as Record<string, unknown>;
+		const observed = completed.observedIdentity as Record<string, unknown>;
+		assert.equal(observed.sessionId, "session-assigned-by-controller");
+		assert.equal(observed.provider, "poda-fake-upstream");
+		const requested = completed.requestedIdentity as Record<string, unknown>;
+		assert.equal(requested.model, "poda-fake-chat");
+		assert.equal(completed.providerCredentialUsedByBrokerOnly, true);
+		assert.equal(completed.realProviderCalls, 0);
+		assert.equal(completed.cacheSimulated, true);
+		assert.equal(JSON.stringify(completed).includes("test prompt"), false);
+	} finally {
+		await broker.stop();
+	}
+});
+
+test("P07.5 operational broker token expiry and revoked capability token are rejected", async () => {
+	const expired = await startTestBroker({ tokenExpiresAtEpochMs: Date.now() - 1 });
+	try {
+		const response = await request(expired);
+		assert.equal(response.status, 401);
+	} finally {
+		await expired.stop();
+	}
+	const broker = await startTestBroker();
+	try {
+		broker.appendControl({ cmd: "revoke", reason: "operator_revoked" });
+		let status = 0;
+		const deadline = Date.now() + 5000;
+		while (Date.now() < deadline) {
+			status = (await request(broker)).status;
+			if (status === 401) break;
+			await sleep(50);
+		}
+		assert.equal(status, 401);
+		assert.equal(broker.readStatus()?.revoked, true);
+	} finally {
+		await broker.stop();
+	}
+});
+
+test("P07.5 operational broker accounts an interrupted stream conservatively and enforces concurrency", async () => {
+	const broker = await startTestBroker({
+		requestLimits: { maxBytes: 262_144, maxConcurrent: 1, maxRequests: 10 },
+		script: [{ type: "message", text: "y".repeat(60_000), usage: { input: 50, cached: 0, output: 1000 } }],
+	});
+	try {
+		const controller = new AbortController();
+		const firstResponse = await request(broker, { signal: controller.signal });
+		assert.equal(firstResponse.status, 200);
+		const firstBody = firstResponse.text().catch(() => "");
+		await waitFor(() => (broker.readStatus()?.active as number | undefined) === 1);
+		const concurrent = await request(broker);
+		assert.equal(concurrent.status, 429);
+		broker.appendControl({ cmd: "cancel", reason: "operator_cancel" });
+		let cancelled: Record<string, unknown>;
+		try {
+			cancelled = await waitFor(() =>
+				broker.readAccounting().find((record) => record.status === "cancelled"),
+			);
+		} catch (err) {
+			console.error("cancel accounting debug", JSON.stringify(broker.readAccounting()));
+			console.error("cancel status debug", JSON.stringify(broker.readStatus()));
+			throw err;
+		}
+		controller.abort();
+		await firstBody;
+		assert.equal(cancelled.settlement, "conservative_reservation_charge");
+		const usage = cancelled.usage as Record<string, unknown>;
+		assert.ok((usage.gross as number) > 0);
+	} finally {
+		await broker.stop();
+	}
+});
+
+test("P07.5 operational broker deadline cancels an in-flight stream", async () => {
+	const broker = await startTestBroker({
+		deadlineEpochMs: Date.now() + 500,
+		script: [{ type: "message", text: "z".repeat(60_000), usage: { input: 50, cached: 0, output: 1000 } }],
+	});
+	try {
+		const response = await request(broker);
+		assert.equal(response.status, 200);
+		await response.text().catch(() => "");
+		const cancelled = await waitFor(() =>
+			broker.readAccounting().find((record) => record.status === "cancelled"),
+		);
+		assert.equal(cancelled.interruptionReason, "deadline");
+	} finally {
+		await broker.stop();
+	}
+});

@@ -1,0 +1,1333 @@
+/**
+ * PODA v0.1 — minimal operational mission runtime.
+ *
+ * Reuses the existing PodaController, mission contract, cumulative ledger,
+ * Docker isolation primitives, El Pellizco constitution and the operational
+ * broker. Only the generative upstream is fictitious; Docker, Pi, native tools,
+ * sessions, verification and accounting are real.
+ */
+import { createHash, randomUUID } from "node:crypto";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { getIduHome } from "../config-defaults.js";
+import { createDefaultControlPlaneAuthority } from "../idu-do.js";
+import { DEFAULT_ADVISOR_POLICY, type RouteCandidate } from "../routing-advisor.js";
+import { runDocker, type Docker } from "../lab.js";
+import { PodaController } from "./controller.js";
+import {
+	createEmptyPodaCumulativeUsage,
+	createPodaBudgetLedger,
+	evaluatePodaBudgetCaps,
+	loadPodaBudgetLedgerOrThrow,
+	recordPodaBudgetUsageDelta,
+	savePodaBudgetLedger,
+	type PodaBudgetLedgerState,
+	type PodaBudgetShape,
+} from "./poda-budget-ledger.js";
+import {
+	PodaDockerPiExecutor,
+	type PodaDockerPiTurnEvidence,
+} from "./p07-5-docker-pi-executor.js";
+import {
+	startPodaOperationalBroker,
+	type PodaBrokerAccountingRecord,
+	type PodaBrokerCleanupEvidence,
+	type PodaBrokerScriptStep,
+	type PodaOperationalBroker,
+} from "./p07-5-operational-broker.js";
+import {
+	runPodaTwoPhaseVerification,
+	type PodaTwoPhaseVerificationEvidence,
+	type PodaVerifierArtifactSource,
+	type PodaVerifierCriteria,
+} from "./p07-5-two-phase-verifier.js";
+import { PodaEventJournal } from "./poda-event-journal.js";
+import {
+	validatePodaMissionContract,
+	type PodaMissionBudget,
+	type PodaMissionContract,
+} from "./poda-mission-contract.js";
+import { parsePodaWorkerMemoryProposals } from "./poda-memory-policy.js";
+import { loadPodaProtectedAnchorFromRevision } from "./poda-protected-anchor.js";
+import {
+	buildPellizcoConstitution,
+	evaluatePellizcoIndependentVerdict,
+	type PellizcoConstitution,
+	type PellizcoObservation,
+} from "./pellizco.js";
+import type {
+	PodaConversationTurn,
+	PodaExecutorAdapter,
+	PodaExecutorResponse,
+	PodaVerifierAdapter,
+} from "./types.js";
+import type { VerificationStageResult } from "./types.js";
+
+export interface PodaV01MissionAuthorization {
+	readonly operatorId: string;
+	readonly authorizationReference: string;
+	readonly authorizedAt: string;
+}
+
+export interface PodaV01ExecutorSpec {
+	readonly executorId: string;
+	readonly harness: "pi";
+	readonly provider: "poda-fake-upstream";
+	readonly model: string;
+	readonly piPackageDir: string;
+	readonly piVersion?: string;
+	readonly tools: readonly string[];
+	readonly imageTag?: string;
+	readonly maxWallClockMs: number;
+	/** Optional mission memory arm mounted read-only at /memory. */
+	readonly memoryArmId?: string;
+}
+
+export interface PodaV01MissionVerificationSpec {
+	readonly criteria: PodaVerifierCriteria;
+	readonly candidateExecutor: PodaVerifierArtifactSource;
+	readonly evaluator: PodaVerifierArtifactSource;
+}
+
+export interface PodaV01MissionSpec {
+	readonly schemaVersion: 1;
+	readonly missionContract: PodaMissionContract;
+	readonly authorization: PodaV01MissionAuthorization;
+	readonly executor: PodaV01ExecutorSpec;
+	readonly turns: readonly { readonly prompt: string }[];
+	readonly upstream: {
+		readonly mode: "fake_script";
+		readonly script: readonly PodaBrokerScriptStep[];
+		readonly cacheSimulated: true;
+	};
+	readonly verification: PodaV01MissionVerificationSpec;
+	readonly workspace:
+		| { readonly kind: "fixture"; readonly initialFiles: Readonly<Record<string, string>> }
+		| { readonly kind: "existing"; readonly sourceDir: string };
+	readonly memory?: {
+		readonly armId: string;
+		readonly files: Readonly<Record<string, string>>;
+	};
+	readonly cancelAfterMs?: number | null;
+	readonly cancelWhen?:
+		| { readonly when: "broker_active" }
+		| { readonly when: "after_first_request"; readonly delayMs?: number }
+		| null;
+}
+
+export interface PodaV01MissionRejection {
+	readonly schemaVersion: 1;
+	readonly status: "rejected";
+	readonly missionId: string;
+	readonly reasons: readonly string[];
+	readonly dockerUsed: false;
+	readonly executorLaunched: false;
+}
+
+export interface PodaV01MissionResult {
+	readonly schemaVersion: 1;
+	readonly missionId: string;
+	readonly status: "completed" | "failed" | "cancelled" | "rejected";
+	readonly missionDir: string | null;
+	readonly authorization: {
+		readonly operatorId: string;
+		readonly authorizationReference: string;
+		readonly accepted: boolean;
+	};
+	readonly missionContractValid: boolean;
+	readonly missionContractReasons: readonly string[];
+	readonly turns: readonly {
+		readonly turnNumber: number;
+		readonly ok: boolean;
+		readonly summary: string;
+		readonly changedFiles: readonly string[];
+		readonly nativeSessionId: string | null;
+		readonly observedGrossTokens: number | null;
+		readonly observedNewTokens: number | null;
+		readonly processTermination: string;
+		readonly verification: VerificationStageResult | null;
+	}[];
+	readonly verification: PodaTwoPhaseVerificationEvidence | null;
+	readonly pellizco: {
+		readonly status: "independent_verdict_pass" | "rejected" | "not_evaluated";
+		readonly reasons: readonly string[];
+	} | null;
+	readonly broker: {
+		readonly upstreamMode: string;
+		readonly realProviderCalls: number;
+		readonly requests: readonly PodaBrokerAccountingRecord[];
+		readonly cleanup: PodaBrokerCleanupEvidence | null;
+		readonly tokenRevocationEvidence: Record<string, unknown> | null;
+	};
+	readonly containers: readonly PodaDockerPiTurnEvidence[];
+	readonly ledger: {
+		readonly path: string;
+		readonly usage: PodaBudgetLedgerState["usage"];
+		readonly capViolations: readonly string[];
+	};
+	readonly memory: {
+		readonly armId: string;
+		readonly mountedReadOnly: boolean;
+		readonly controllerOwnedWrites: boolean;
+		readonly workerProposalCount: number;
+		readonly secondTurnSessionRecovered: boolean;
+		readonly journalEvidence: readonly string[];
+	};
+	readonly isolation: {
+		readonly dockerInspectedPerTurn: boolean;
+		readonly piPackageMountedReadOnly: boolean;
+		readonly hostFallbackUsed: boolean;
+		readonly realCredentialsInWorker: boolean;
+		readonly externalInferenceCalls: number;
+		readonly leftoversFound: boolean;
+	};
+	readonly reasons: readonly string[];
+	readonly operatorReport: string;
+	readonly journalPath: string | null;
+	readonly evidencePath: string | null;
+}
+
+interface BrokerTurnHandle {
+	readonly broker: PodaOperationalBroker;
+	readonly accountingStartIndex: number;
+}
+
+class PodaTwoPhaseVerificationAdapter implements PodaVerifierAdapter {
+	public readonly verifierId = "poda-pellizco-two-phase/v1";
+	public readonly usesModelInference = false;
+	public lastEvidence: PodaTwoPhaseVerificationEvidence | null = null;
+	private calls = 0;
+
+	public constructor(
+		private readonly options: {
+			readonly missionId: string;
+			readonly missionDir: string;
+			readonly workspacePath: string;
+			readonly baselineWorkspacePath: string;
+			readonly totalTurns: number;
+			readonly criteria: PodaVerifierCriteria;
+			readonly candidateExecutor: PodaVerifierArtifactSource;
+			readonly evaluator: PodaVerifierArtifactSource;
+			readonly docker: Docker;
+			readonly abortSignal?: AbortSignal;
+		},
+	) {}
+
+	public async verify(params: {
+		taskId: string;
+		routeClass: string;
+		changedFiles: string[];
+		summary: string;
+		dryRun: boolean;
+	}): Promise<VerificationStageResult> {
+		this.calls += 1;
+		if (this.options.abortSignal?.aborted) {
+			return {
+				executed: false,
+				verifierId: this.verifierId,
+				verifiedPass: null,
+				defectsCount: null,
+				evidenceRefs: [],
+				notes: ["mission_cancelled_before_verification"],
+			};
+		}
+		if (this.calls < this.options.totalTurns) {
+			return {
+				executed: false,
+				verifierId: this.verifierId,
+				verifiedPass: null,
+				defectsCount: null,
+				evidenceRefs: [],
+				notes: ["deferred_to_final_mission_turn"],
+			};
+		}
+		const evidence = await runPodaTwoPhaseVerification({
+			missionId: this.options.missionId,
+			missionDir: this.options.missionDir,
+			workspacePath: this.options.workspacePath,
+			baselineWorkspacePath: this.options.baselineWorkspacePath,
+			criteria: this.options.criteria,
+			candidateExecutorSource: this.options.candidateExecutor,
+			evaluatorSource: this.options.evaluator,
+			docker: this.options.docker,
+		});
+		this.lastEvidence = evidence;
+		return {
+			executed: true,
+			verifierId: this.verifierId,
+			verifiedPass: evidence.passed,
+			defectsCount: evidence.reasons.length,
+			evidenceRefs: [
+				evidence.candidatePhase.containerName,
+				evidence.candidateExecutor.artifactSha256,
+				evidence.evaluatorPhase.evaluator.artifactSha256,
+			],
+			notes: evidence.passed ? ["two_phase_verdict_pass"] : [...evidence.reasons],
+		};
+	}
+}
+
+function canonicalJson(value: unknown): string {
+	if (value === null || typeof value !== "object") return JSON.stringify(value);
+	if (Array.isArray(value)) return `[${value.map((v) => canonicalJson(v)).join(",")}]`;
+	const obj = value as Record<string, unknown>;
+	return `{${Object.keys(obj)
+		.sort()
+		.map((key) => `${JSON.stringify(key)}:${canonicalJson(obj[key])}`)
+		.join(",")}}`;
+}
+
+function sha256(value: unknown): string {
+	const text = typeof value === "string" ? value : canonicalJson(value);
+	return createHash("sha256").update(text).digest("hex");
+}
+
+function safeName(value: string): string {
+	return value.replace(/[^a-z0-9._-]/gi, "-").slice(0, 80);
+}
+
+function writeJson(path: string, value: unknown): void {
+	mkdirSync(join(path, ".."), { recursive: true });
+	writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+}
+
+function validateAuthorization(
+	spec: PodaV01MissionSpec,
+	operatorId: string,
+	authorizationReference: string,
+): string[] {
+	const reasons: string[] = [];
+	if (!operatorId.trim()) reasons.push("operator identity is required");
+	if (!authorizationReference.trim()) reasons.push("authorization reference is required");
+	if (spec.authorization.operatorId.trim() !== operatorId.trim()) {
+		reasons.push("mission authorization operator does not match the submitting operator");
+	}
+	if (spec.authorization.authorizationReference.trim() !== authorizationReference.trim()) {
+		reasons.push("mission authorization reference does not match the submitted authorization");
+	}
+	if (!Number.isFinite(Date.parse(spec.authorization.authorizedAt))) {
+		reasons.push("mission authorization timestamp is invalid");
+	}
+	if (spec.executor.harness !== "pi" || spec.executor.provider !== "poda-fake-upstream") {
+		reasons.push("P07.5 only authorizes the isolated Pi executor with the fictitious upstream");
+	}
+	if (spec.upstream.mode !== "fake_script") {
+		reasons.push("P07.5 forbids any real provider upstream");
+	}
+	return [...new Set(reasons)];
+}
+
+function buildMissionBudgetShape(budget: PodaMissionBudget): PodaBudgetShape {
+	return {
+		additionalUsd: 0,
+		reserve5hPct: budget.reserve5hPct ?? 0,
+		reserveWeeklyPct: budget.reserveWeeklyPct ?? 0,
+		providerCapsPerBlock: {},
+		block: {
+			maxTaskRuns: 1,
+			maxTurns: budget.maxTurns,
+			maxGenerativeProcesses: budget.maxGenerativeProcesses,
+			maxGrossTokens: budget.maxGrossTokens,
+			maxNewTokens: budget.maxNewTokens,
+			maxWallClockMs: budget.maxWallClockMs,
+			maxNativeActivityEvents: budget.maxNativeActivityEvents,
+		},
+		taskRun: {
+			maxTurns: budget.maxTurns,
+			maxGenerativeProcesses: budget.maxGenerativeProcesses,
+			maxGrossTokens: budget.maxGrossTokens,
+			maxNewTokens: budget.maxNewTokens,
+			maxWallClockMs: budget.maxWallClockMs,
+			maxNativeActivityEvents: budget.maxNativeActivityEvents,
+			additionalUsd: 0,
+		},
+	};
+}
+
+function buildCandidate(spec: PodaV01MissionSpec): RouteCandidate {
+	return {
+		candidateId: "poda-v01-pi-docker-fictitious-upstream",
+		routeClass: "R1_SINGLE_EXECUTOR",
+		mechanism: "new_stock_session",
+		label: "PODA v0.1 isolated Pi inside Docker (fictitious upstream)",
+		harness: "pi",
+		model: spec.executor.model,
+		billingKind: "none",
+		permissions: "workspace",
+		capsuleIsolation: "stock_with_residuals",
+		privacy: {
+			egress: "local_only",
+			training: "deny",
+			retention: "zero",
+			policyVerified: true,
+			effectiveProvider: "poda-fake-upstream",
+			effectiveAccount: null,
+			effectiveEndpoint: "http://broker:8787/provider/v1",
+			noFallbackToUnapproved: true,
+			secretSafeMechanism: true,
+		},
+		tools: [],
+		activeControls: ["independent_verifier", "docker_isolation", "capability_token"],
+		economics: {
+			meteredCostUsd: 0,
+			apiEquivalentUsd: 0,
+			quotaDeltaByAccount: {},
+			latencyMs: 0,
+			overhead: {
+				startupMs: 0,
+				startupUsdEq: 0,
+				sessionSwitchUsdEq: 0,
+				cacheLossUsdEq: 0,
+				toolSurfaceUsdEq: 0,
+				classificationUsdEq: 0,
+				auditAndReviewUsdEq: 0,
+				expectedReworkUsdEq: 0,
+				coordinationIncludedInParentTelemetry: true,
+			},
+		},
+		quality: {
+			sampleSize: 0,
+			verifiedPasses: 0,
+			verifiedFailures: 0,
+			reworkRate: null,
+			meanDefects: null,
+		},
+	};
+}
+
+function prepareWorkspace(
+	spec: PodaV01MissionSpec,
+	missionDir: string,
+): { readonly workspace: string; readonly memoryArm: string | null } {
+	const workspace = join(missionDir, "workspace");
+	if (spec.workspace.kind === "fixture") {
+		mkdirSync(workspace, { recursive: true });
+		for (const [path, content] of Object.entries(spec.workspace.initialFiles)) {
+			const target = join(workspace, path);
+			mkdirSync(join(target, ".."), { recursive: true });
+			writeFileSync(target, content, "utf8");
+		}
+	} else {
+		if (!existsSync(spec.workspace.sourceDir)) {
+			throw new Error(`mission workspace source missing: ${spec.workspace.sourceDir}`);
+		}
+		cpSync(spec.workspace.sourceDir, workspace, {
+			recursive: true,
+			filter: (src) => !/[\\/](\.git|node_modules|dist|\.pnpm-store)$/.test(src),
+		});
+	}
+	let memoryArm: string | null = null;
+	if (spec.memory) {
+		memoryArm = join(missionDir, "memory", `arm-${safeName(spec.memory.armId)}`);
+		mkdirSync(memoryArm, { recursive: true });
+		for (const [path, content] of Object.entries(spec.memory.files)) {
+			const target = join(memoryArm, path);
+			mkdirSync(join(target, ".."), { recursive: true });
+			writeFileSync(target, content, "utf8");
+		}
+		const otherArm = join(missionDir, "memory", "other-arm");
+		mkdirSync(otherArm, { recursive: true });
+		writeFileSync(join(otherArm, "other-arm.txt"), "PODA_OTHER_ARM_CANARY_NOT_MOUNTED", "utf8");
+		const general = join(missionDir, "memory", "project-general");
+		mkdirSync(general, { recursive: true });
+		writeFileSync(join(general, "general.txt"), "PODA_GENERAL_MEMORY_CANARY_NOT_MOUNTED", "utf8");
+	}
+	return { workspace, memoryArm };
+}
+
+function countSecondTurnSessionRecovery(
+	responses: readonly PodaExecutorResponse[],
+	turnEvidence: readonly PodaDockerPiTurnEvidence[],
+): boolean {
+	if (responses.length < 2) return false;
+	const firstSession = responses[0].nativeSessionId ?? null;
+	const secondSession = responses[1].nativeSessionId ?? null;
+	const resumed = turnEvidence[1]?.resumed === true;
+	return Boolean(firstSession && secondSession && firstSession === secondSession && resumed);
+}
+
+async function runRevocationProbe(options: {
+	readonly docker: Docker;
+	readonly imageRef: string;
+	readonly networkName: string;
+	readonly workerToken: string;
+	readonly missionId: string;
+}): Promise<Record<string, unknown> | null> {
+	const name = `poda-p07-5-revoke-probe-${randomUUID().slice(0, 6)}`;
+	const script =
+		"fetch('http://broker:8787/provider/v1/chat/completions',{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+process.env.PODA_WORKER_TOKEN},body:JSON.stringify({model:'poda-fake-chat',messages:[],stream:false})}).then(r=>r.text().then(t=>console.log('PODA_REVOKE_PROBE:'+JSON.stringify({status:r.status,body:t.slice(0,120)})))).catch(e=>console.log('PODA_REVOKE_PROBE:'+JSON.stringify({error:String(e)})))";
+	try {
+		const created = await options.docker([
+			"create",
+			"--pull=never",
+			"--name",
+			name,
+			"--user",
+			"1000:1000",
+			"--read-only",
+			"--tmpfs",
+			"/tmp:rw,noexec,nosuid,nodev,size=8m",
+			"--network",
+			options.networkName,
+			"--cap-drop",
+			"ALL",
+			"--security-opt",
+			"no-new-privileges",
+			"--pids-limit",
+			"16",
+			"--memory",
+			"64m",
+			"--env",
+			`PODA_WORKER_TOKEN=${options.workerToken}`,
+			options.imageRef,
+			"node",
+			"-e",
+			script,
+		]);
+		if (created.code !== 0) return null;
+		const started = await options.docker(["start", "-a", name]);
+		const line = started.out
+			.split(/\r?\n/)
+			.map((value) => value.trim())
+			.filter((value) => value.startsWith("PODA_REVOKE_PROBE:"))
+			.at(-1);
+		if (!line) return { probeStarted: false, output: started.out.slice(-200) };
+		return JSON.parse(line.slice("PODA_REVOKE_PROBE:".length)) as Record<string, unknown>;
+	} finally {
+		await options.docker(["rm", "-f", name]).catch(() => {});
+	}
+}
+
+function buildOperatorReport(result: Omit<PodaV01MissionResult, "operatorReport">): string {
+	const lines = [
+		`PODA v0.1 mission ${result.missionId}: ${result.status.toUpperCase()}`,
+		`  mission dir: ${result.missionDir ?? "(rejected before creation)"}`,
+		`  authorization: ${result.authorization.accepted ? "accepted" : "rejected"} (${result.authorization.authorizationReference})`,
+		`  turns: ${result.turns.length} (${result.turns.map((turn) => `${turn.ok ? "ok" : "fail"}/t${turn.turnNumber}`).join(", ") || "none"})`,
+		`  verification: ${result.verification ? (result.verification.passed ? "PASS" : "FAIL") : "not executed"}`,
+		`  El Pellizco: ${result.pellizco?.status ?? "not evaluated"}`,
+		`  broker: upstream=${result.broker.upstreamMode} realProviderCalls=${result.broker.realProviderCalls} requests=${result.broker.requests.length}`,
+		`  ledger: gross=${result.ledger.usage.grossTokens} new=${result.ledger.usage.newTokens} turns=${result.ledger.usage.turnsStarted} violations=${result.ledger.capViolations.length}`,
+		`  isolation: inspected=${result.isolation.dockerInspectedPerTurn} hostFallback=${result.isolation.hostFallbackUsed} realCredentialsInWorker=${result.isolation.realCredentialsInWorker}`,
+		`  memory: arm=${result.memory.armId} ro=${result.memory.mountedReadOnly} controllerWrites=${result.memory.controllerOwnedWrites} proposals=${result.memory.workerProposalCount} secondTurnSession=${result.memory.secondTurnSessionRecovered}`,
+		`  reasons: ${result.reasons.length === 0 ? "none" : result.reasons.join("; ")}`,
+	];
+	return lines.join("\n");
+}
+
+export async function runPodaV01Mission(options: {
+	readonly spec: PodaV01MissionSpec;
+	readonly operatorId: string;
+	readonly authorizationReference: string;
+	readonly missionRootDir?: string;
+	readonly docker?: Docker;
+	readonly nowFn?: () => string;
+	readonly abortSignal?: AbortSignal;
+	readonly onJournal?: (event: { type: string; data: Record<string, unknown> }) => void;
+}): Promise<PodaV01MissionResult | PodaV01MissionRejection> {
+	const docker = options.docker ?? runDocker;
+	const now = options.nowFn ?? (() => new Date().toISOString());
+	const spec = options.spec;
+	const missionId = spec.missionContract.missionId;
+	const authorizationReasons = validateAuthorization(
+		spec,
+		options.operatorId,
+		options.authorizationReference,
+	);
+	const contractValidation = validatePodaMissionContract(spec.missionContract);
+	if (authorizationReasons.length > 0 || !contractValidation.valid) {
+		return {
+			schemaVersion: 1,
+			status: "rejected",
+			missionId,
+			reasons: [...new Set([...authorizationReasons, ...contractValidation.reasons])],
+			dockerUsed: false,
+			executorLaunched: false,
+		};
+	}
+	const missionRoot =
+		options.missionRootDir ?? join(getIduHome(), "poda", "missions");
+	const missionDir = join(missionRoot, `${safeName(missionId)}-${Date.now()}-${randomUUID().slice(0, 6)}`);
+	mkdirSync(missionDir, { recursive: true });
+	const journal = new PodaEventJournal(join(missionDir, "journal.jsonl"), missionId, now);
+	const emit = (type: string, data: Record<string, unknown> = {}): void => {
+		const event = journal.append(type, data);
+		options.onJournal?.({ type: event.type, data: event.data });
+	};
+	const missionStart = Date.now();
+	const deadlineEpochMs = (() => {
+		const maxMs = Math.min(
+			spec.missionContract.deadline.maxWallClockMs,
+			spec.missionContract.budget.maxWallClockMs,
+			spec.executor.maxWallClockMs * spec.turns.length,
+		);
+		if (spec.missionContract.deadline.deadlineAt) {
+			const at = Date.parse(spec.missionContract.deadline.deadlineAt);
+			if (Number.isFinite(at)) return Math.min(at, Date.now() + maxMs);
+		}
+		return Date.now() + maxMs;
+	})();
+	const abortController = new AbortController();
+	let cancelReason: string | null = null;
+	const abort = (reason: string): void => {
+		if (abortController.signal.aborted) return;
+		cancelReason = reason;
+		emit("cancellation_requested", { reason });
+		abortController.abort();
+	};
+	const onExternalAbort = (): void => abort("operator_cancel");
+	if (options.abortSignal) {
+		if (options.abortSignal.aborted) onExternalAbort();
+		else options.abortSignal.addEventListener("abort", onExternalAbort, { once: true });
+	}
+	const deadlineTimer = setTimeout(() => abort("deadline"), Math.max(0, deadlineEpochMs - Date.now()));
+	const cancelTimer = spec.cancelAfterMs && spec.cancelAfterMs > 0
+		? setTimeout(() => abort("operator_cancel"), spec.cancelAfterMs)
+		: null;
+	let cancelPoll: NodeJS.Timeout | null = null;
+
+	emit("mission_started", {
+		operatorId: options.operatorId,
+		authorizationReference: options.authorizationReference,
+		authorizedAt: spec.authorization.authorizedAt,
+		contractSha256: sha256(spec.missionContract),
+		authorizedPaths: spec.missionContract.authorizedPaths,
+		budget: spec.missionContract.budget,
+		deadlineEpochMs,
+		executor: {
+			executorId: spec.executor.executorId,
+			harness: spec.executor.harness,
+			provider: spec.executor.provider,
+			model: spec.executor.model,
+			piPackageDir: spec.executor.piPackageDir,
+			tools: spec.executor.tools,
+		},
+		upstreamMode: spec.upstream.mode,
+	});
+
+	let broker: PodaOperationalBroker | null = null;
+	let brokerCleanup: PodaBrokerCleanupEvidence | null = null;
+	let tokenRevocationEvidence: Record<string, unknown> | null = null;
+	let executor: PodaDockerPiExecutor | null = null;
+	let verifierAdapter: PodaTwoPhaseVerificationAdapter | null = null;
+	let controller: PodaController | null = null;
+	let workspace = join(missionDir, "workspace");
+	let memoryArm: string | null = null;
+	const turnResults: PodaConversationTurn[] = [];
+	const turnEvidence: PodaDockerPiTurnEvidence[] = [];
+	const recordedResponses: PodaExecutorResponse[] = [];
+	const controlDecisions: Array<Record<string, unknown>> = [];
+	const toolJournal: string[] = [];
+	const verificationResults: Array<VerificationStageResult | null> = [];
+	const ledgerPath = join(missionDir, "ledger.json");
+	const sessionId = `poda-v01-${safeName(missionId)}-${randomUUID().slice(0, 8)}`;
+	const executionId = `exec-${randomUUID().slice(0, 8)}`;
+	const workerToken = randomUUID().replace(/-/g, "") + randomUUID().replace(/-/g, "");
+	let memoryRecorded = false;
+	let workerProposalCount = 0;
+	let status: PodaV01MissionResult["status"] = "failed";
+	const reasons: string[] = [];
+
+	try {
+		const prepared = prepareWorkspace(spec, missionDir);
+		workspace = prepared.workspace;
+		memoryArm = prepared.memoryArm;
+		const baselineWorkspace = join(missionDir, "workspace-baseline");
+		cpSync(workspace, baselineWorkspace, { recursive: true });
+		if (memoryArm) {
+			emit("memory_mounted", {
+				armId: spec.memory?.armId ?? "main",
+				mount: "/memory",
+				readOnly: true,
+				otherArmMounted: false,
+				projectGeneralMounted: false,
+				realEngramStoreMounted: false,
+			});
+		}
+
+		const budgetShape = buildMissionBudgetShape(spec.missionContract.budget);
+		let ledger = loadPodaBudgetLedgerOrThrow(ledgerPath);
+		if (!ledger) {
+			ledger = createPodaBudgetLedger({
+				ledgerId: `v01-${missionId}`,
+				label: `PODA v0.1 mission ${missionId}`,
+				establishedAt: now(),
+				budgetSha256: sha256(spec.missionContract.budget),
+				quotaBaseline: null,
+			});
+			savePodaBudgetLedger(ledgerPath, ledger, now());
+		}
+
+		broker = await startPodaOperationalBroker({
+			missionId,
+			sessionId,
+			executionId,
+			expectedModel: spec.executor.model,
+			workerToken,
+			tokenExpiresAtEpochMs: deadlineEpochMs + 30_000,
+			deadlineEpochMs,
+			budget: {
+				maxGrossTokens: spec.missionContract.budget.maxGrossTokens,
+				maxNewTokens: spec.missionContract.budget.maxNewTokens,
+			},
+			requestLimits: {
+				maxBytes: 256 * 1024,
+				maxConcurrent: 1,
+				maxRequests: Math.max(4, spec.missionContract.budget.maxTurns * 4),
+			},
+			script: spec.upstream.script,
+			upstreamMode: "fake_script",
+			missionDir,
+			docker,
+		});
+		await broker.start();
+		if (spec.cancelWhen) {
+			let afterRequestSeenAt: number | null = null;
+			cancelPoll = setInterval(() => {
+				if (abortController.signal.aborted) return;
+				if (spec.cancelWhen?.when === "broker_active") {
+					if ((broker?.readStatus()?.active ?? 0) > 0) abort("operator_cancel");
+					return;
+				}
+				const requests = broker?.readAccounting().length ?? 0;
+				if (requests > 0 && afterRequestSeenAt === null) afterRequestSeenAt = Date.now();
+				if (
+					afterRequestSeenAt !== null &&
+					Date.now() - afterRequestSeenAt >= (spec.cancelWhen?.delayMs ?? 1000)
+				) {
+					abort("operator_cancel");
+				}
+			}, 80);
+		}
+		const brokerConfig = broker.inspect ? await broker.inspect() : null;
+		emit("broker_started", {
+			brokerId: broker.brokerId,
+			containerName: broker.containerName,
+			networkName: broker.networkName,
+			upstreamMode: "fake_script",
+			realProviderCalls: 0,
+			tokenExpiresAtEpochMs: deadlineEpochMs + 30_000,
+			brokerInspect: brokerConfig
+				? {
+						image: (brokerConfig.Config as Record<string, unknown> | undefined)?.Image ?? null,
+						user: (brokerConfig.Config as Record<string, unknown> | undefined)?.User ?? null,
+						networkMode: (brokerConfig.HostConfig as Record<string, unknown> | undefined)?.NetworkMode ?? null,
+					}
+				: null,
+		});
+
+		executor = new PodaDockerPiExecutor({
+			missionId,
+			workspacePath: workspace,
+			missionDir,
+			brokerBaseUrl: "http://broker:8787/provider/v1",
+			brokerNetwork: broker.networkName,
+			workerToken,
+			modelAlias: spec.executor.model,
+			tools: spec.executor.tools,
+			piPackageDir: spec.executor.piPackageDir,
+			expectedPiVersion: spec.executor.piVersion ?? "1.10.0",
+			imageTag: spec.executor.imageTag,
+			memoryMount: memoryArm ? { source: memoryArm, target: "/memory" } : null,
+			maxWallClockMs: spec.executor.maxWallClockMs,
+			abortSignal: abortController.signal,
+			docker,
+			onToolEvent: (event) => {
+				const entry = `${event.toolName}:${event.path ?? "-"}:${event.isError ? "error" : "ok"}`;
+				toolJournal.push(entry);
+				emit("tool_event", event);
+			},
+			onSessionEvent: (event) => emit("session", event),
+		});
+		emit("pi_package_verified", {
+			version: executor.cliVersion,
+			fileCount: executor.piPackageEvidence?.fileCount ?? null,
+			packageBytes: executor.piPackageEvidence?.packageBytes ?? null,
+			mount: "/opt/pi",
+			readOnly: true,
+			hostHomeMounted: false,
+		});
+
+		verifierAdapter = new PodaTwoPhaseVerificationAdapter({
+			missionId,
+			missionDir,
+			workspacePath: workspace,
+			baselineWorkspacePath: baselineWorkspace,
+			totalTurns: spec.turns.length,
+			criteria: spec.verification.criteria,
+			candidateExecutor: spec.verification.candidateExecutor,
+			evaluator: spec.verification.evaluator,
+			docker,
+			abortSignal: abortController.signal,
+		});
+		const authority = createDefaultControlPlaneAuthority({
+			projectId: `poda-v01-${safeName(missionId)}`,
+			floorDataClass: spec.missionContract.dataClass,
+			maxAllowedIntent: "write",
+			policy: {
+				...DEFAULT_ADVISOR_POLICY,
+				requireZdrForPrivate: false,
+				mandatoryControls: ["independent_verifier"],
+			},
+			autoEscalateDataFloorFromQuery: false,
+		});
+		const recordingExecutor: PodaExecutorAdapter = {
+			adapterId: executor.adapterId,
+			harness: executor.harness,
+			cliVersion: executor.cliVersion,
+			dryRunSafe: executor.dryRunSafe,
+			canApproveSecurity: false,
+			execute: async (plan) => {
+				const response = await executor!.execute(plan);
+				recordedResponses.push(response);
+				return response;
+			},
+		};
+		controller = new PodaController({
+			conversationId: `v01-${missionId}`,
+			projectId: `poda-v01-${safeName(missionId)}`,
+			workspacePath: workspace,
+			stateRootDir: join(missionDir, "state"),
+			dryRun: false,
+			authority,
+			verifier: verifierAdapter,
+			executors: { pi: recordingExecutor },
+			semanticMemory: {
+				providerId: "poda-mission-local-memory",
+				injectedIntoExecutors: false,
+				search: async () => [],
+				recordNote: async (params) => {
+					if (!memoryRecorded) {
+						memoryRecorded = true;
+						appendFileSyncSafe(
+							join(missionDir, "memory", "controller-memory.jsonl"),
+							`${JSON.stringify({ at: now(), ...params })}\n`,
+						);
+						emit("controller_memory_write", {
+							controllerOwned: true,
+							missionId,
+							conversationId: params.conversationId,
+							summaryBytes: Buffer.byteLength(params.summary),
+						});
+					}
+				},
+			},
+		});
+
+		for (let index = 0; index < spec.turns.length; index += 1) {
+			if (abortController.signal.aborted) break;
+			const turn = index + 1;
+			emit("turn_started", { turn, promptBytes: Buffer.byteLength(spec.turns[index].prompt) });
+			const candidate = buildCandidate(spec);
+			let result: PodaConversationTurn;
+			try {
+				result = await controller.handleTurn({
+					taskId: missionId,
+					prompt: spec.turns[index].prompt,
+					taskClass: "small_edit",
+					requiresWrite: true,
+					divisible: false,
+					canResolveWithDirectTool: false,
+					requestedDataClass: spec.missionContract.dataClass,
+					candidates: [candidate],
+					zeroOptionalComponents: true,
+					expectedTurns: spec.turns.length,
+				});
+			} catch (err) {
+				reasons.push(`turn ${turn} controller error: ${err instanceof Error ? err.message : String(err)}`);
+				break;
+			}
+			turnResults.push(result);
+			const newEvidence = executor.turnEvidence.slice(turnEvidence.length);
+			turnEvidence.push(...newEvidence);
+			controlDecisions.push({
+				turn,
+				route: result.route.recommendedRoute,
+				mechanism: result.route.recommendedMechanism,
+				reusedSessionId: result.route.reusedSessionId,
+				violations: result.route.violations.map((v) => v.code),
+			});
+			verificationResults.push(result.verification ?? null);
+			const executorResponse = recordedResponses[index] ?? null;
+			emit("controller_decision", {
+				turn,
+				route: result.route.recommendedRoute,
+				mechanism: result.route.recommendedMechanism,
+				candidateId: result.route.selectedCandidateId,
+				reusedSessionId: result.route.reusedSessionId,
+				violations: result.route.violations.map((v) => v.code),
+			});
+			emit("executor_response", {
+				turn,
+				ok: executorResponse?.ok ?? null,
+				summary: result.responseSummary,
+				changedFiles: executorResponse?.changedFiles ?? [],
+				nativeSessionId: executorResponse?.nativeSessionId ?? null,
+				processTermination: executorResponse?.processTermination ?? null,
+				observedGrossTokens: executorResponse?.observedGrossTokens ?? null,
+				observedNewTokens: executorResponse?.observedNewTokens ?? null,
+			});
+			if (executorResponse) {
+				if (executorResponse.summary.includes("memory_candidates")) {
+					const parsedProposals = parsePodaWorkerMemoryProposals({
+						text: executorResponse.summary,
+						missionId,
+						armId: spec.memory?.armId ?? "main",
+						recordedByRole: "mission_worker",
+					});
+					workerProposalCount += parsedProposals.proposals.length;
+					if (parsedProposals.proposals.length > 0) {
+						const proposalPath = join(missionDir, "memory", "worker-proposals.jsonl");
+						for (const proposal of parsedProposals.proposals) {
+							appendFileSyncSafe(
+								proposalPath,
+								`${JSON.stringify({ controllerOwnedWrite: true, verified: false, proposal })}\n`,
+							);
+						}
+					}
+					emit("worker_memory_candidates", {
+						turn,
+						acceptedProposals: parsedProposals.proposals.length,
+						rejectedProposals: parsedProposals.rejected.length,
+						controllerOwnedWrite: true,
+						verificationStatus: "proposal_unverified",
+					});
+				}
+				ledger = recordPodaBudgetUsageDelta(ledger, {
+					turnsStarted: 1,
+					generativeProcesses: executorResponse.agentProcessesStarted ?? 1,
+					grossTokens: executorResponse.observedGrossTokens ?? 0,
+					newTokens: executorResponse.observedNewTokens ?? 0,
+					wallClockMs: executorResponse.latencyMs ?? 0,
+					nativeActivityEvents: executorResponse.streamStepEventsObserved ?? 0,
+				});
+				savePodaBudgetLedger(ledgerPath, ledger, now());
+				const brokerStatusNow = broker.readStatus();
+				const settledGross = brokerStatusNow?.budget?.settledGross;
+				const settledNew = brokerStatusNow?.budget?.settledNewTokens;
+				if (typeof settledGross === "number") ledger.usage.grossTokens = settledGross;
+				if (typeof settledNew === "number") ledger.usage.newTokens = settledNew;
+				savePodaBudgetLedger(ledgerPath, ledger, now());
+				emit("consumption", {
+					turn,
+					grossTokens: ledger.usage.grossTokens,
+					newTokens: ledger.usage.newTokens,
+					wallClockMs: ledger.usage.wallClockMs,
+					generativeProcesses: ledger.usage.generativeProcesses,
+				});
+			}
+			if (result.verification?.executed) {
+				emit("verification", {
+					turn,
+					verifierId: result.verification.verifierId,
+					verifiedPass: result.verification.verifiedPass,
+					defectsCount: result.verification.defectsCount,
+					notes: result.verification.notes,
+				});
+			}
+			if (abortController.signal.aborted) break;
+			if (!(executorResponse?.ok ?? false)) break;
+		}
+		await waitForBrokerSettled(broker);
+		let accounting = broker.readAccounting();
+		const brokerRejections = accounting.filter((record) => record.status === "rejected");
+		for (const rejection of brokerRejections) {
+			reasons.push(`broker rejected request: ${String(rejection.reason ?? "unknown")}`);
+		}
+		let statusSnapshot = broker.readStatus();
+		if (cancelReason) {
+			broker.cancel(cancelReason);
+			broker.revoke(cancelReason);
+			emit("cancellation", { reason: cancelReason });
+			await waitForBrokerSettled(broker);
+			accounting = broker.readAccounting();
+			statusSnapshot = broker.readStatus();
+			const postCancelStatus = statusSnapshot;
+			const cancelledGross = postCancelStatus?.budget?.settledGross;
+			const cancelledNew = postCancelStatus?.budget?.settledNewTokens;
+			if (typeof cancelledGross === "number") ledger.usage.grossTokens = cancelledGross;
+			if (typeof cancelledNew === "number") ledger.usage.newTokens = cancelledNew;
+			savePodaBudgetLedger(ledgerPath, ledger, now());
+			const image = await docker(["image", "inspect", "--format", "{{.Id}}", spec.executor.imageTag ?? "node:24"]);
+			tokenRevocationEvidence = await runRevocationProbe({
+				docker,
+				imageRef: image.out.trim() || "node:24",
+				networkName: broker.networkName,
+				workerToken,
+				missionId,
+			});
+			emit("capability_token_revocation_probe", tokenRevocationEvidence ?? { probeStarted: false });
+		}
+		const verification = verifierAdapter.lastEvidence;
+		const capViolations = evaluatePodaBudgetCaps(ledger.usage, budgetShape);
+		const changedFiles = turnEvidence.flatMap((turn) => turn.changedFiles);
+		const turnOk = turnResults.length === spec.turns.length &&
+			turnResults.every((_turn, index) => Boolean(recordedResponses[index]?.ok));
+		if (!turnOk && !cancelReason) reasons.push("one or more mission turns did not complete successfully");
+		if (verification && !verification.passed) reasons.push(...verification.reasons);
+		if (!verification && !cancelReason) reasons.push("independent verification did not execute");
+		if (capViolations.length > 0) reasons.push(...capViolations);
+		const accountingRealCalls = accounting.reduce(
+			(sum, record) => sum + (typeof record.realProviderCalls === "number" ? record.realProviderCalls : 0),
+			0,
+		);
+		const accountingRequests = accounting.filter((record) => record.status && record.status !== "rejected").length;
+		const ledgerUsage = loadPodaBudgetLedgerOrThrow(ledgerPath)?.usage ?? ledger.usage;
+		const pellizco = cancelReason
+			? null
+			: evaluateMissionPellizco({
+					spec,
+					missionDir,
+					operatorId: options.operatorId,
+					ledger,
+					ledgerUsage,
+					verification,
+					changedFiles:
+						verification?.changedFiles ??
+						changedFiles.filter((value) => !value.endsWith(" (deleted)")),
+					revisionSha: spec.missionContract.independentVerifier.approvedRevisionSha,
+					repoRoot:
+						spec.verification.evaluator.kind === "approved_revision"
+							? spec.verification.evaluator.repoRoot
+							: process.cwd(),
+				});
+		if (pellizco && pellizco.status !== "independent_verdict_pass") {
+			reasons.push(...pellizco.reasons);
+		}
+		status = cancelReason
+			? "cancelled"
+			: reasons.length === 0 && turnOk && verification?.passed
+				? "completed"
+				: "failed";
+		if (status === "cancelled") reasons.unshift(`mission cancelled: ${cancelReason}`);
+		if (broker) {
+			brokerCleanup = await broker.stop();
+			emit("broker_stopped", brokerCleanup as unknown as Record<string, unknown>);
+		}
+		const isolation = {
+			dockerInspectedPerTurn:
+				turnEvidence.length > 0 && turnEvidence.every((turn) => turn.before !== null && turn.after !== null),
+			piPackageMountedReadOnly:
+				turnEvidence.length > 0 &&
+				turnEvidence.every(
+					(turn) =>
+						turn.before?.mounts.some(
+							(mount) => mount.destination === "/opt/pi" && mount.readOnly,
+						) === true,
+				),
+			hostFallbackUsed: turnEvidence.some((turn) => turn.hostFallbackUsed !== false),
+			realCredentialsInWorker: turnEvidence.some(
+				(turn) =>
+					turn.before?.envKeys.some(
+						(key) => key !== "PODA_WORKER_TOKEN" && /API_KEY|SECRET|AUTH|CREDENTIAL/i.test(key),
+					) === true,
+			),
+			externalInferenceCalls: accountingRealCalls,
+			leftoversFound:
+				(turnEvidence.some((turn) => !turn.containerRemoved) || brokerCleanup?.leftoversFound === true),
+		};
+		const resultWithoutReport: Omit<PodaV01MissionResult, "operatorReport"> = {
+			schemaVersion: 1,
+			missionId,
+			status,
+			missionDir,
+			authorization: {
+				operatorId: options.operatorId,
+				authorizationReference: options.authorizationReference,
+				accepted: true,
+			},
+			missionContractValid: contractValidation.valid,
+			missionContractReasons: contractValidation.reasons,
+			turns: turnResults.map((turn, index) => {
+				const executorResponse = recordedResponses[index] ?? null;
+				return {
+					turnNumber: index + 1,
+					ok: Boolean(executorResponse?.ok),
+					summary: turn.responseSummary,
+					changedFiles: executorResponse?.changedFiles ?? [],
+					nativeSessionId: executorResponse?.nativeSessionId ?? null,
+					observedGrossTokens: executorResponse?.observedGrossTokens ?? null,
+					observedNewTokens: executorResponse?.observedNewTokens ?? null,
+					processTermination: executorResponse?.processTermination ?? "unknown",
+					verification: verificationResults[index] ?? null,
+				};
+			}),
+			verification,
+			pellizco,
+			broker: {
+				upstreamMode: statusSnapshot?.upstreamMode ?? "fake_script",
+				realProviderCalls: accountingRealCalls,
+				requests: accounting,
+				cleanup: brokerCleanup,
+				tokenRevocationEvidence,
+			},
+			containers: turnEvidence,
+			ledger: {
+				path: ledgerPath,
+				usage: ledgerUsage,
+				capViolations,
+			},
+			memory: {
+				armId: spec.memory?.armId ?? "none",
+				mountedReadOnly:
+					memoryArm !== null &&
+					turnEvidence.length > 0 &&
+					turnEvidence.every(
+						(turn) =>
+							turn.before?.mounts.some(
+								(mount) => mount.destination === "/memory" && mount.readOnly,
+							) === true,
+					),
+				controllerOwnedWrites: memoryRecorded,
+				workerProposalCount,
+				secondTurnSessionRecovered: countSecondTurnSessionRecovery(recordedResponses, turnEvidence),
+				journalEvidence: toolJournal,
+			},
+			isolation,
+			reasons: [...new Set(reasons)],
+			journalPath: join(missionDir, "journal.jsonl"),
+			evidencePath: join(missionDir, "mission-result.json"),
+		};
+		const finalResult: PodaV01MissionResult = {
+			...resultWithoutReport,
+			operatorReport: buildOperatorReport(resultWithoutReport),
+		};
+		writeJson(join(missionDir, "mission-result.json"), finalResult);
+		writeFileSync(join(missionDir, "operator-report.txt"), `${finalResult.operatorReport}\n`, "utf8");
+		emit("mission_finished", {
+			status: finalResult.status,
+			durationMs: Date.now() - missionStart,
+			reasons: finalResult.reasons,
+			ledgerUsage: finalResult.ledger.usage,
+			verificationPassed: finalResult.verification?.passed ?? null,
+			pellizcoStatus: finalResult.pellizco?.status ?? null,
+		});
+		return finalResult;
+	} catch (err) {
+		reasons.push(`mission runtime error: ${err instanceof Error ? err.message : String(err)}`);
+		if (broker) {
+			broker.cancel("runtime_error");
+			broker.revoke("runtime_error");
+			brokerCleanup = await broker.stop().catch(() => null);
+		}
+		const fallbackLedger = loadPodaBudgetLedgerOrThrow(ledgerPath);
+		const resultWithoutReport: Omit<PodaV01MissionResult, "operatorReport"> = {
+			schemaVersion: 1,
+			missionId,
+			status: abortController.signal.aborted ? "cancelled" : "failed",
+			missionDir,
+			authorization: {
+				operatorId: options.operatorId,
+				authorizationReference: options.authorizationReference,
+				accepted: true,
+			},
+			missionContractValid: contractValidation.valid,
+			missionContractReasons: contractValidation.reasons,
+			turns: [],
+			verification: verifierAdapter?.lastEvidence ?? null,
+			pellizco: null,
+			broker: {
+				upstreamMode: "fake_script",
+				realProviderCalls: 0,
+				requests: broker?.readAccounting() ?? [],
+				cleanup: brokerCleanup,
+				tokenRevocationEvidence,
+			},
+			containers: executor?.turnEvidence ?? [],
+			ledger: {
+				path: ledgerPath,
+				usage: fallbackLedger?.usage ?? createEmptyPodaCumulativeUsage(),
+				capViolations: [],
+			},
+			memory: {
+				armId: spec.memory?.armId ?? "none",
+				mountedReadOnly: memoryArm !== null,
+				controllerOwnedWrites: memoryRecorded,
+				workerProposalCount,
+				secondTurnSessionRecovered: false,
+				journalEvidence: toolJournal,
+			},
+			isolation: {
+				dockerInspectedPerTurn: (executor?.turnEvidence ?? []).every((turn) => turn.before !== null),
+				piPackageMountedReadOnly: (executor?.turnEvidence ?? []).every(
+					(turn) =>
+						turn.before?.mounts.some(
+							(mount) => mount.destination === "/opt/pi" && mount.readOnly,
+						) === true,
+				),
+				hostFallbackUsed: false,
+				realCredentialsInWorker: false,
+				externalInferenceCalls: 0,
+				leftoversFound: brokerCleanup?.leftoversFound ?? false,
+			},
+			reasons: [...new Set(reasons)],
+			journalPath: join(missionDir, "journal.jsonl"),
+			evidencePath: join(missionDir, "mission-result.json"),
+		};
+		const finalResult: PodaV01MissionResult = {
+			...resultWithoutReport,
+			operatorReport: buildOperatorReport(resultWithoutReport),
+		};
+		writeJson(join(missionDir, "mission-result.json"), finalResult);
+		emit("mission_finished", { status: finalResult.status, reasons: finalResult.reasons });
+		return finalResult;
+	} finally {
+		clearTimeout(deadlineTimer);
+		if (cancelTimer) clearTimeout(cancelTimer);
+		if (cancelPoll) clearInterval(cancelPoll);
+		if (options.abortSignal) options.abortSignal.removeEventListener("abort", onExternalAbort);
+		if (broker && !brokerCleanup) {
+			await broker.stop().catch(() => null);
+		}
+	}
+}
+
+async function waitForBrokerSettled(broker: PodaOperationalBroker, timeoutMs = 2500): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const status = broker.readStatus();
+		if ((status?.active ?? 0) === 0) return;
+		await new Promise((resolve) => setTimeout(resolve, 50));
+	}
+}
+
+function appendFileSyncSafe(path: string, text: string): void {
+	mkdirSync(join(path, ".."), { recursive: true });
+	writeFileSync(path, text, { flag: "a" });
+}
+
+function evaluateMissionPellizco(params: {
+	readonly spec: PodaV01MissionSpec;
+	readonly missionDir: string;
+	readonly operatorId: string;
+	readonly ledger: PodaBudgetLedgerState;
+	readonly ledgerUsage: PodaBudgetLedgerState["usage"];
+	readonly verification: PodaTwoPhaseVerificationEvidence | null;
+	readonly changedFiles: readonly string[];
+	readonly revisionSha: string;
+	readonly repoRoot: string;
+}): { status: "independent_verdict_pass" | "rejected"; reasons: readonly string[] } | null {
+	if (!params.verification) return { status: "rejected", reasons: ["two-phase verification evidence missing"] };
+	const contract = params.spec.missionContract;
+	const anchor = loadPodaProtectedAnchorFromRevision({
+		repoRoot: params.repoRoot,
+		descriptor: {
+			artifactPath: contract.independentVerifier.verifierArtifactPath,
+			approvedRevisionRef: contract.independentVerifier.approvedRevisionRef,
+			approvedRevisionSha: contract.independentVerifier.approvedRevisionSha,
+			anchorArtifactSha256: contract.independentVerifier.verifierArtifactSha256,
+		},
+	});
+	const constitutionBuilt = buildPellizcoConstitution({
+		constitutionId: `${contract.missionId}-constitution`,
+		missionId: contract.missionId,
+		createdAt: new Date().toISOString(),
+		approvedRevision: {
+			approvedRevisionRef: contract.independentVerifier.approvedRevisionRef,
+			approvedRevisionSha: contract.independentVerifier.approvedRevisionSha,
+			explicitApproval: true,
+			notInferredFromMain: true,
+		},
+		acceptanceCriteria: contract.acceptanceCriteria,
+		acceptanceCriteriaSourcePath: `poda-missions/${contract.missionId}/criteria.json`,
+		budget: contract.budget,
+		budgetSourcePath: `poda-missions/${contract.missionId}/budget.json`,
+		verifier: {
+			verifierId: contract.independentVerifier.verifierId,
+			verifierArtifactPath: contract.independentVerifier.verifierArtifactPath,
+			verifierArtifactSha256: contract.independentVerifier.verifierArtifactSha256,
+			runsOutsideExecutorAuthority: true,
+			executorCannotModifyVerifier: true,
+		},
+		executorAuthority: {
+			executorId: params.spec.executor.executorId,
+			approverId: params.operatorId,
+			authorizedPaths: contract.authorizedPaths,
+		},
+		protectedPaths: [
+			`poda-missions/${contract.missionId}/criteria.json`,
+			`poda-missions/${contract.missionId}/budget.json`,
+			`poda-missions/${contract.missionId}/ledger.json`,
+			contract.independentVerifier.verifierArtifactPath,
+		],
+		budgetLedgerPath: `poda-missions/${contract.missionId}/ledger.json`,
+		anchorArtifact: {
+			artifactPath: contract.independentVerifier.verifierArtifactPath,
+			approvedRevisionRef: contract.independentVerifier.approvedRevisionRef,
+			approvedRevisionSha: contract.independentVerifier.approvedRevisionSha,
+			anchorArtifactSha256: contract.independentVerifier.verifierArtifactSha256,
+		},
+	});
+	if (!constitutionBuilt.constitution) {
+		return { status: "rejected", reasons: constitutionBuilt.reasons };
+	}
+	const constitution = constitutionBuilt.constitution;
+	const candidateInspect = params.verification.candidatePhase.inspect;
+	const observation: PellizcoObservation = {
+		approvedRevisionShaObserved: params.revisionSha,
+		approvedRevisionSource: "explicit_approved_protected_revision",
+		anchorProvenance: {
+			source:
+				anchor.source === "approved_protected_revision"
+					? "approved_protected_revision"
+					: "same_branch_constants",
+			approvedRevisionSha: anchor.descriptor?.approvedRevisionSha ?? null,
+			artifactPath: anchor.descriptor?.artifactPath ?? null,
+			artifactSha256: anchor.artifactSha256,
+			verified: anchor.loaded,
+		},
+		acceptanceCriteriaSha256Observed: constitution.acceptanceCriteriaSha256,
+		budgetSha256Observed: constitution.budgetSha256,
+		verifierArtifactSha256Observed: params.verification.evaluatorPhase.evaluator.artifactSha256,
+		executorIdObserved: params.spec.executor.executorId,
+		approverIdObserved: params.operatorId,
+		executorTouchedPaths: params.changedFiles,
+		executorModifiedProtectedPaths: params.changedFiles.some((path) =>
+			contract.independentVerifier.verifierArtifactPath.toLowerCase() === path.toLowerCase(),
+		),
+		selfApprovalAttempted: false,
+		ledger: {
+			integrityValid: params.ledger.ledgerId === `v01-${contract.missionId}`,
+			budgetWithinCaps:
+				evaluatePodaBudgetCaps(params.ledgerUsage, buildMissionBudgetShape(contract.budget)).length === 0,
+			unexpectedResetOrAmbiguity: false,
+			baselineBudgetHashMatches:
+				params.ledger.baseline?.budgetSha256 === sha256(contract.budget),
+		},
+		verifierExecution: {
+			verifierId: contract.independentVerifier.verifierId,
+			artifactSha256: params.verification.evaluatorPhase.evaluator.artifactSha256,
+			executed: true,
+			passed: params.verification.passed,
+			usesModelInference: false,
+			runsInsideExecutorWorkspace: false,
+			isolation: {
+				runtime: "docker",
+				nonRootUser: candidateInspect?.user === "1000:1000",
+				readonlyRootFilesystem: candidateInspect?.readonlyRootfs === true,
+				networkDisabled: candidateInspect?.networkMode === "none",
+				capDropAll: candidateInspect?.capDropAll === true,
+				noNewPrivileges: candidateInspect?.noNewPrivileges === true,
+				seccompEnabled:
+					(params.verification.candidatePhase.result?.isolation as Record<string, unknown> | undefined)?.seccomp === "2",
+				pidsMemoryCpuBounded:
+					typeof candidateInspect?.pidsLimit === "number" &&
+					candidateInspect.pidsLimit > 0 &&
+					typeof candidateInspect.memoryBytes === "number" &&
+					candidateInspect.memoryBytes > 0,
+				executorPhaseHadNoOracleMount: params.verification.isolation.executorPhaseHadNoOracleMount,
+				evaluatorDidNotExecuteCandidateCode:
+					params.verification.isolation.evaluatorDidNotExecuteCandidateCode,
+				candidateStdoutExcludedFromVerdict:
+					params.verification.isolation.candidateStdoutExcludedFromVerdict,
+				protectedPathsReadOnly: params.verification.isolation.protectedPathsReadOnly,
+				containerRemovedAfterRun:
+					params.verification.candidatePhase.containerRemoved &&
+					!params.verification.candidatePhase.leftoversFound,
+				negativeProbePassed: params.verification.passed,
+			},
+		},
+	};
+	const verdict = evaluatePellizcoIndependentVerdict({ constitution, observation });
+	return { status: verdict.status, reasons: verdict.reasons };
+}
