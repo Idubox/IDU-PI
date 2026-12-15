@@ -505,10 +505,15 @@ test("H09 observer prepare links operator/authorization, emits activation templa
 		activationTemplateSha256: string;
 		activationTemplateFile: string;
 		submitCommand: string;
+		offlineRehearsalScript: string;
+		offlineRehearsalNote: string;
 		supervisedCycle: { enabled: boolean; earlyFinishOnPass: boolean; controllerRunsProtectedCommands: boolean };
 	};
 	const spec = JSON.parse(readFileSync(missionPath, "utf8")) as {
 		authorization: { operatorId: string; authorizationReference: string };
+		missionContract: {
+			independentVerifier: { approvedRevisionRef: string; approvedRevisionSha: string };
+		};
 		turns: Array<{ prompt: string }>;
 		supervisedCycle: { enabled: boolean; maxAttempts: number };
 		upstream: { policy: { policyVersion: string; observerIsReadOnly: boolean } };
@@ -554,4 +559,11 @@ test("H09 observer prepare links operator/authorization, emits activation templa
 	assert.ok(plan.submitCommand.includes("--authorization-file"));
 	assert.ok(plan.submitCommand.includes("--credential-stdin"));
 	assert.ok(plan.submitCommand.includes("--follow"));
+	assert.ok(plan.submitCommand.startsWith(`node "${join(process.cwd(), "dist", "src", "cli.js")}" poda mission run`));
+	assert.equal(plan.submitCommand.includes("idu-pi"), false);
+	assert.equal("offlineRehearsalCommand" in plan, false);
+	assert.match(plan.offlineRehearsalScript, /run-observer-offline\.mjs/);
+	assert.match(plan.offlineRehearsalNote, /real_provider.*offline-rehearsal/i);
+	assert.equal(spec.missionContract.independentVerifier.approvedRevisionRef, "a".repeat(40));
+	assert.equal(spec.missionContract.independentVerifier.approvedRevisionSha, "a".repeat(40));
 });

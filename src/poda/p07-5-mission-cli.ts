@@ -281,6 +281,10 @@ function prepareFirstMission(args: string[]): number {
 	const verifierRepo = resolve(getOpt(args, "--verifier-repo") ?? sourceRepo);
 	const approvedRevision = getOpt(args, "--approved-revision")?.trim() ?? "";
 	const asJson = args.includes("--json");
+	if (approvedRevision && !/^[0-9a-f]{40}$/i.test(approvedRevision)) {
+		console.error("prepare requires --approved-revision <full 40-hex commit SHA> for all revision fields");
+		return 2;
+	}
 	const sanitized = buildPodaSanitizedWorkspace({
 		sourceRepoRoot: sourceRepo,
 		outputDir: join(outputDir, "workspace"),
@@ -317,7 +321,7 @@ function prepareFirstMission(args: string[]): number {
 	if (sanitized.valid && approvedRevision) {
 		const spec = buildPodaObserverFirstMissionSpec({
 			verifierRepoRoot: verifierRepo,
-			approvedRevisionRef: "PODA-OBSERVER-APPROVED",
+			approvedRevisionRef: approvedRevision,
 			approvedRevisionSha: approvedRevision,
 			candidateExecutorArtifactPath: "src/poda/verifier/p07-5-candidate-executor.cjs",
 			evaluatorArtifactPath: "src/poda/verifier/p07-5-protected-evaluator.cjs",
@@ -450,11 +454,13 @@ function prepareFirstMission(args: string[]): number {
 			earlyFinishOnPass: true,
 			controllerRunsProtectedCommands: true,
 		},
-		offlineRehearsalCommand:
-			`node dist/src/cli.js poda mission run --mission "${missionFile}" --authorize "${authorizationReference}" --operator "${operatorId}" --offline-rehearsal --follow`,
+		offlineRehearsalScript:
+			`node "${join(sourceRepo, "scripts", "poda-p07-5", "run-observer-offline.mjs")}" --output <OFFLINE_OUTPUT_DIR>`,
+		offlineRehearsalNote:
+			"The prepared observer spec uses real_provider and cannot run with --offline-rehearsal; use the integral offline script with fictitious fixtures instead.",
 		openPodaCommand: "idu-pi poda cockpit",
 		submitCommand:
-			`idu-pi poda mission run --mission "${missionFile}" --authorize "${authorizeArg}" --operator "${operatorArg}" --authorization-file <AUTHORIZATION_FILE> --credential-stdin --follow`,
+			`node "${join(sourceRepo, "dist", "src", "cli.js")}" poda mission run --mission "${missionFile}" --authorize "${authorizeArg}" --operator "${operatorArg}" --authorization-file <AUTHORIZATION_FILE> --credential-stdin --follow`,
 		specFile: missionFile,
 		notExecuted: true,
 	};

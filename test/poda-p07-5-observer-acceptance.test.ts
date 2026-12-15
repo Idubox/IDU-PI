@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runDocker } from "../src/lab.js";
@@ -281,6 +282,255 @@ async function runObserverCase(name: string, source: string) {
 	});
 	return evidence;
 }
+
+const require = createRequire(import.meta.url);
+const observerEvaluator = require(join(process.cwd(), "src", "poda", "verifier", "p07-5-protected-evaluator.cjs"));
+
+function evaluateMutatedObserverDriver(candidateResult: unknown, mutateScenario: (scenario: any) => void) {
+	const clone = JSON.parse(JSON.stringify(candidateResult)) as {
+		commands: Array<{ id: string; stdoutText?: string }>;
+	};
+	const command = clone.commands.find((entry) => entry.id === "observer-protected-acceptance");
+	const marker = "PODA_OBSERVER_DRIVER_RESULT:";
+	const driverLine = String(command?.stdoutText ?? "")
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.filter((line) => line.startsWith(marker))
+		.at(-1);
+	if (!driverLine) throw new Error("driver result line missing");
+	const driver = JSON.parse(driverLine.slice(marker.length)) as { tag: string; scenarios: any[] };
+	for (const scenario of driver.scenarios) mutateScenario(scenario);
+	if (command) command.stdoutText = `${marker}${JSON.stringify(driver)}\n`;
+	return observerEvaluator.evaluateObserverDriver(clone, {
+		tag: driver.tag,
+		requiredSections: [...PODA_OBSERVER_SIDE_CARD_IDS],
+	}) as { passed: boolean; reasons: string[]; checks: Record<string, unknown> };
+}
+
+function rewriteScenarioRender(scenario: any, transform: (text: string) => string) {
+	const c = scenario.candidateResult;
+	for (const field of ["terminal", "html", "updatedTerminal", "updatedHtml"]) {
+		c[field] = transform(String(c[field] ?? ""));
+	}
+	const views = [c.view, c.updated, ...(Array.isArray(c.incrementalViews) ? c.incrementalViews : [])];
+	for (const view of views) {
+		if (!view || !Array.isArray(view.sideCards)) continue;
+		for (const card of view.sideCards) {
+			if (card && Array.isArray(card.lines)) card.lines = card.lines.map((line: unknown) => transform(String(line)));
+		}
+	}
+}
+
+function swapLabeledValues(scenario: any, firstLabel: RegExp, firstValue: string, secondLabel: RegExp, secondValue: string) {
+	const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	const first = new RegExp(`(${firstLabel.source})(\\s+)${escape(firstValue)}`, "gi");
+	const second = new RegExp(`(${secondLabel.source})(\\s+)${escape(secondValue)}`, "gi");
+	rewriteScenarioRender(scenario, (text) => {
+		let out = text.replace(first, (_m, label: string, space: string) => `${label}${space}__SWAP_A__`);
+		out = out.replace(second, (_m, label: string, space: string) => `${label}${space}${firstValue}`);
+		return out.replace(/__SWAP_A__/g, secondValue);
+	});
+}
+
+function escapeRegExpValue(value: string) {
+	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+test("H01/H02 observer evaluator rejects unsafe HTML/CSS and field-value swaps while accepting valid renders", async (t) => {
+	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
+	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const root = mkdtempSync(join(tmpdir(), "poda-observer-evaluator-h01-h02-"));
+	const workspace = join(root, "workspace");
+	mkdirSync(workspace, { recursive: true });
+	writeFileSync(join(workspace, "candidate.js"), VALID_OBSERVER, "utf8");
+	const verifierDir = join(process.cwd(), "src", "poda", "verifier");
+	const valid = await runPodaTwoPhaseVerification({
+		missionId: "observer-evaluator-h01-h02",
+		missionDir: join(root, "mission"),
+		workspacePath: workspace,
+		baselineWorkspacePath: null,
+		changedFiles: ["candidate.js"],
+		criteria: criteriaFor("observer-evaluator-h01-h02"),
+		candidateExecutorSource: artifact(join(verifierDir, "p07-5-candidate-executor.cjs")),
+		evaluatorSource: artifact(join(verifierDir, "p07-5-protected-evaluator.cjs")),
+		protectedArtifacts: [
+			{ source: artifact(join(verifierDir, "p07-5-observer-acceptance.cjs")), targetName: "observer-acceptance.cjs" },
+			{ source: artifact(join(verifierDir, "p07-5-observer-candidate-worker.cjs")), targetName: "p07-5-observer-candidate-worker.cjs" },
+			{ source: artifact(join(verifierDir, "p07-5-observer-observation.cjs")), targetName: "p07-5-observer-observation.cjs" },
+		],
+	});
+	assert.equal(valid.passed, true, valid.reasons.join("; "));
+	const candidateResult = valid.candidatePhase.result;
+	assert.ok(candidateResult);
+
+	const baseline = evaluateMutatedObserverDriver(candidateResult, () => {});
+	assert.equal(baseline.passed, true, baseline.reasons.join("; "));
+
+	const initialIframe = evaluateMutatedObserverDriver(candidateResult, (scenario) => {
+		if (scenario.name !== "full") return;
+		scenario.candidateResult.html = scenario.candidateResult.html.replace(
+			"</body>",
+			'<iframe src="https://evil.example/"></iframe></body>',
+		);
+	});
+	assert.equal(initialIframe.passed, false);
+	assert.ok(initialIframe.reasons.some((reason) => /uses disallowed tag <iframe>/.test(reason)));
+
+	const updatedIframe = evaluateMutatedObserverDriver(candidateResult, (scenario) => {
+		if (scenario.name !== "full") return;
+		scenario.candidateResult.updatedHtml = scenario.candidateResult.updatedHtml.replace(
+			"</body>",
+			'<iframe src="https://evil.example/"></iframe></body>',
+		);
+	});
+	assert.equal(updatedIframe.passed, false);
+	assert.ok(updatedIframe.reasons.some((reason) => /updatedHtml uses disallowed tag <iframe>/.test(reason)));
+
+	const cssImport = evaluateMutatedObserverDriver(candidateResult, (scenario) => {
+		if (scenario.name !== "full") return;
+		scenario.candidateResult.html = scenario.candidateResult.html!.replace(
+			"<style>body{background:#111;color:#eee}</style>",
+			'<style>@import url("https://evil.example/x.css");body{background:#111;color:#eee}</style>',
+		);
+	});
+	assert.equal(cssImport.passed, false);
+	assert.ok(cssImport.reasons.some((reason) => /disallowed CSS at-rule/.test(reason)));
+
+	const cssRemoteUrl = evaluateMutatedObserverDriver(candidateResult, (scenario) => {
+		if (scenario.name !== "full") return;
+		scenario.candidateResult.html = scenario.candidateResult.html!.replace(
+			"<style>body{background:#111;color:#eee}</style>",
+			'<style>body{background:url("https://evil.example/bg.png");color:#eee}</style>',
+		);
+	});
+	assert.equal(cssRemoteUrl.passed, false);
+	assert.ok(cssRemoteUrl.reasons.some((reason) => /disallowed CSS url/.test(reason)));
+
+	const styleAttributeUrl = evaluateMutatedObserverDriver(candidateResult, (scenario) => {
+		if (scenario.name !== "full") return;
+		scenario.candidateResult.updatedHtml = scenario.candidateResult.updatedHtml.replace(
+			"<body>",
+			'<body style="background:url(https://evil.example/bg.png)">',
+		);
+	});
+	assert.equal(styleAttributeUrl.passed, false);
+	assert.ok(styleAttributeUrl.reasons.some((reason) => /style attribute contains disallowed CSS url/.test(reason)));
+
+	const grossNewSwap = evaluateMutatedObserverDriver(candidateResult, (scenario) => {
+		if (scenario.name !== "full") return;
+		const gross = String(scenario.input.usage.gross.value);
+		const newTokens = String(scenario.input.usage.newTokens.value);
+		swapLabeledValues(scenario, /gross/i, gross, /new(?:\s+tokens?)?/i, newTokens);
+	});
+	assert.equal(grossNewSwap.passed, false);
+	assert.ok(grossNewSwap.reasons.some((reason) => /tokens gross label is not associated|newTokens label is not associated/.test(reason)));
+
+	const economySwap = evaluateMutatedObserverDriver(candidateResult, (scenario) => {
+		if (scenario.name !== "full") return;
+		const additional = String(scenario.input.costs.additionalSpendUsd.value);
+		const included = String(scenario.input.costs.includedCreditsUsd.value);
+		swapLabeledValues(scenario, /additional spend/i, additional, /included credits/i, included);
+	});
+	assert.equal(economySwap.passed, false);
+	assert.ok(economySwap.reasons.some((reason) => /additionalSpendUsd label is not associated|includedCreditsUsd label is not associated/.test(reason)));
+
+	const cacheSwap = evaluateMutatedObserverDriver(candidateResult, (scenario) => {
+		if (scenario.name !== "full") return;
+		const cacheRead = String(scenario.input.usage.cacheRead.value);
+		const cacheWrite = String(scenario.input.usage.cacheWrite.value);
+		swapLabeledValues(scenario, /cache read/i, cacheRead, /\bwrite\b/i, cacheWrite);
+	});
+	assert.equal(cacheSwap.passed, false);
+	assert.ok(cacheSwap.reasons.some((reason) => /cacheRead label is not associated|cacheWrite label is not associated/.test(reason)));
+
+	const quotaSwap = evaluateMutatedObserverDriver(candidateResult, (scenario) => {
+		if (scenario.name !== "full") return;
+		const remaining = String(scenario.input.costs.quotaRemainingPct.value);
+		const reset = String(scenario.input.costs.quotaResetAt.value);
+		swapLabeledValues(scenario, /quota remaining/i, remaining, /\breset\b/i, reset);
+	});
+	assert.equal(quotaSwap.passed, false);
+	assert.ok(quotaSwap.reasons.some((reason) => /quotaRemainingPct label is not associated|quotaResetAt label is not associated/.test(reason)));
+
+	const engramSwap = evaluateMutatedObserverDriver(candidateResult, (scenario) => {
+		if (scenario.name !== "full") return;
+		const read = String(scenario.input.engram.permissions.read.value);
+		const write = String(scenario.input.engram.permissions.write.value);
+		swapLabeledValues(scenario, /\bread\b/i, read, /\bwrite\b/i, write);
+	});
+	assert.equal(engramSwap.passed, false);
+	assert.ok(engramSwap.reasons.some((reason) => /engram.permissions.read label is not associated|engram.permissions.write label is not associated/.test(reason)));
+
+	const omittedValue = evaluateMutatedObserverDriver(candidateResult, (scenario) => {
+		if (scenario.name !== "full") return;
+		const newTokens = escapeRegExpValue(String(scenario.input.usage.newTokens.value));
+		const pattern = new RegExp(`(\\bnew\\s+)${newTokens}`, "gi");
+		rewriteScenarioRender(scenario, (text) => text.replace(pattern, "$1"));
+	});
+	assert.equal(omittedValue.passed, false);
+
+	const zeroAsUnknown = evaluateMutatedObserverDriver(candidateResult, (scenario) => {
+		if (scenario.name !== "full") return;
+		reviewZeroMutation(scenario);
+	});
+	assert.equal(zeroAsUnknown.passed, false);
+
+	const unknownAsFake = evaluateMutatedObserverDriver(candidateResult, (scenario) => {
+		if (scenario.name !== "unavailable") return;
+		rewriteScenarioRender(scenario, (text) => text.replace(/continuity unknown/gi, "continuity continued"));
+	});
+	assert.equal(unknownAsFake.passed, false);
+
+	const agentResponseSwap = evaluateMutatedObserverDriver(candidateResult, (scenario) => {
+		if (scenario.name !== "full") return;
+		const [agentA, agentB] = scenario.input.agents;
+		const responseA = String(agentA.publicResponses[0]);
+		const responseB = String(agentB.publicResponses[0]);
+		const htmlEscape = (value: string) => value
+			.replace(/&/g, "&amp;")
+			.replace(/</g, "&lt;")
+			.replace(/>/g, "&gt;")
+			.replace(/"/g, "&quot;")
+			.replace(/'/g, "&#39;");
+		rewriteScenarioRender(scenario, (text) => {
+			let out = text;
+			out = out.replaceAll(responseA, "__AGENT_RESPONSE_A__").replaceAll(responseB, responseA).replaceAll("__AGENT_RESPONSE_A__", responseB);
+			const escapedA = htmlEscape(responseA);
+			const escapedB = htmlEscape(responseB);
+			out = out.replaceAll(escapedA, "__AGENT_ESCAPED_A__").replaceAll(escapedB, escapedA).replaceAll("__AGENT_ESCAPED_A__", escapedB);
+			return out;
+		});
+	});
+	assert.equal(agentResponseSwap.passed, false);
+	assert.ok(agentResponseSwap.reasons.some((reason) => /agent .*not associated with public response|agent.responses label is not associated/.test(reason)));
+
+	const updatedOnlySwap = evaluateMutatedObserverDriver(candidateResult, (scenario) => {
+		if (scenario.name !== "full") return;
+		const gross = String(scenario.input.usage.gross.value);
+		const newTokens = String(scenario.input.usage.newTokens.value);
+		const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+		const first = new RegExp(`(gross)(\\s+)${escape(gross)}`, "gi");
+		const second = new RegExp(`(new)(\\s+)${escape(newTokens)}`, "gi");
+		const swap = (text: string) => text
+			.replace(first, (_m, label: string, space: string) => `${label}${space}__UPDATED_SWAP__`)
+			.replace(second, (_m, label: string, space: string) => `${label}${space}${gross}`)
+			.replace(/__UPDATED_SWAP__/g, newTokens);
+		const c = scenario.candidateResult;
+		c.updatedTerminal = swap(String(c.updatedTerminal));
+		c.updatedHtml = swap(String(c.updatedHtml));
+		const updatedView = c.updated;
+		if (updatedView && Array.isArray(updatedView.sideCards)) {
+			for (const card of updatedView.sideCards) {
+				if (card && Array.isArray(card.lines)) card.lines = card.lines.map((line: unknown) => swap(String(line)));
+			}
+		}
+	});
+	assert.equal(updatedOnlySwap.passed, false);
+
+	function reviewZeroMutation(scenario: any) {
+		rewriteScenarioRender(scenario, (text) => text.replace(/\bwrite 0\b/gi, "write unknown"));
+	}
+});
 
 test("observer acceptance validates content/behavior and rejects adversarial candidates inside Docker", async (t) => {
 	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);

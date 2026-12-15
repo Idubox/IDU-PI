@@ -237,12 +237,15 @@ export interface PodaObserverInput {
  * - Each required side card has a non-empty title, a boolean `collapsed`, and
  *   at least one line of text. Card lines and the HTML card element for a section
  *   must contain that section's own values (known values exact, `unknown` per
- *   missing field, legitimate `0` as `0`); terminal output includes each side
- *   card's lines verbatim alongside its sections.
+ *   missing field, legitimate `0` as `0`) in unambiguous field-label/value
+ *   association; terminal output includes each side card's lines verbatim
+ *   alongside its sections. Swapped values, wrong fields within a card, omitted
+ *   values, fabricated zeros/unknowns and stale incremental renders are rejected.
  * - Terminal and HTML renderers expose every required side card and section,
  *   preserve public responses per agent, show collapsible panels, represent
  *   unknown values as `unknown`, render legitimate zero values as `0`, and keep
- *   API-equivalent, additional spend, included credits and quota separate.
+ *   API-equivalent, additional spend, included credits and quota separate. The
+ *   same label/value checks apply to initial and incremental HTML/terminal renders.
  * - HTML safety: every dynamic text value (agent/session ids, public responses,
  *   conversation text, tool paths, backpack/change/evidence/Engram/Cerebelo/
  *   Pellizco strings, card lines) MUST be HTML-escaped (`&`, `<`, `>`, `"`, `'`)
@@ -253,8 +256,13 @@ export interface PodaObserverInput {
  *   `div`, `span`, `h1`-`h6`, `p`, `ul`, `ol`, `li`, `pre`, `code`, `details`,
  *   `summary`, `table`, `thead`, `tbody`, `tr`, `th`, `td`, `strong`, `em`,
  *   `br`, `hr`) and safe attributes (`data-card`, `data-theme`, `class`, `id`,
- *   `open`, `style` without url/expression/import) may be emitted; dynamic data
- *   must never create tags, event handlers or active content.
+ *   `open`, `style` with safe CSS declarations only) may be emitted; dynamic
+ *   data must never create tags, event handlers or active content. CSS is
+ *   restricted to a safe visual declaration allowlist: no at-rules (`@import`,
+ *   `@font-face`, `@media`, etc.), no `url()`/remote references, no active
+ *   constructs (`expression`, `behavior`, `-moz-binding`, `javascript:`,
+ *   `data:`), no escapes/custom properties, and only safe CSS functions. The
+ *   same structural HTML/CSS checks apply to initial and updated HTML renders.
  * - The observer is passive: no inference, network, child processes or writes.
  */
 export function podaObserverEventKey(event: PodaJournalEvent): string {
