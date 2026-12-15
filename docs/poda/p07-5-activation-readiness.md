@@ -22,7 +22,7 @@ Required activation fields (validated against the live mission):
 - budget equal to the mission contract, reserves ≥ 20%/25%, provider caps present;
 - controls: no fallback, requested/observed separated, deadline/revocation/termination enforced, conservative interrupted accounting, `service_window_unpinned`, no policy promotion.
 
-The broker container refuses real mode unless `/broker/activation.json` bytes match the configured activation hash and carry the approved fields, and a broker-only `PODA_PROVIDER_CREDENTIAL` is present. The worker never receives the provider credential.
+The broker container refuses real mode unless `/broker/activation.json` bytes match the configured activation hash and carry the approved fields, and a broker-only CommandCode credential is delivered on stdin (never via env/argv/files). The worker never receives the provider credential. See `p07-5-b1-b6-closure.md` for the B1–B6 closure, including build identity and external operator authorization.
 
 ### Egress topology (prepared)
 
@@ -157,6 +157,7 @@ Not activated: real provider calls, P07-A LIVE, autonomy/self-repair, real Engra
 
 ## 8. Evidence
 
+- B1–B6 closure and safe authorization procedure: `docs/poda/p07-5-b1-b6-closure.md`
 - `src/poda/p07-5-live-readiness.ts`, `src/poda/p07-5-first-mission.ts`, `src/poda/p07-5-workspace-preflight.ts`, `src/poda/verifier/p07-5-observer-acceptance.cjs`
 - tests: `test/poda-p07-5-live-readiness.test.ts`, `test/poda-p07-5-broker.test.ts` (real-mode refusal), `test/poda-p07-5-mission.test.ts` (existing fake operational path)
 - `mission prepare` writes the plan + inactive executable contract; `mission prepare-live` writes the minimal LIVE contract + activation template; `mission preflight` writes build evidence.
