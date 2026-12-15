@@ -41,6 +41,7 @@ import {
 	PodaDockerPiExecutor,
 	resolvePodaMaxOutputTokensPerRequest,
 } from "../src/poda/p07-5-docker-pi-executor.js";
+import { buildPodaCommandCodeReasoningProfile } from "../src/poda/p07-5-reasoning-profile.js";
 import { runPodaV01Mission } from "../src/poda/p07-5-mission-runtime.js";
 import type { QuotaSnapshot } from "../src/types.js";
 import type { P051CommandCodeBillingGateResult } from "../src/poda/p05-1-continuity-pilot.js";
@@ -1209,4 +1210,20 @@ test("Phase A output token ceiling is mission-scoped, validated and bound into a
 		rawSpecSha256: rawSha,
 	});
 	assert.notEqual(base.executorIdentitySha256, changed.executorIdentitySha256);
+	const reasoningLowSpec = {
+		...spec,
+		executor: {
+			...spec.executor,
+			reasoning: buildPodaCommandCodeReasoningProfile({
+				effort: "low",
+				model: spec.executor.model,
+			}),
+		},
+	};
+	const reasoningChanged = computePodaSpecBindings({
+		spec: reasoningLowSpec,
+		activation,
+		rawSpecSha256: rawSha,
+	});
+	assert.notEqual(base.executorIdentitySha256, reasoningChanged.executorIdentitySha256);
 });

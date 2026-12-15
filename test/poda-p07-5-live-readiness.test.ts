@@ -510,6 +510,18 @@ test("H09 observer prepare links operator/authorization, emits activation templa
 		offlineRehearsalNote: string;
 		supervisedCycle: { enabled: boolean; earlyFinishOnPass: boolean; controllerRunsProtectedCommands: boolean };
 		outputLimit: { maxOutputTokensPerRequest: number; scope: string };
+		reasoningProfile: {
+			profileId: string;
+			requestedEffort: string;
+			requested: { effort: string; wireParameter: { field: string; value: string; status: string } | null };
+			capabilities: { unknown: string[]; verified: { endpointReasoningEffortAcceptance: string } };
+		};
+		workUnitPlan: {
+			plannedTurns: number;
+			maxAttempts: number;
+			strategy: string;
+			turns: Array<{ workUnit: number; promptBytes: number }>;
+		};
 		uiDecisions: {
 			visualSpecification: {
 				concept: string;
@@ -527,7 +539,16 @@ test("H09 observer prepare links operator/authorization, emits activation templa
 		turns: Array<{ prompt: string }>;
 		supervisedCycle: { enabled: boolean; maxAttempts: number };
 		upstream: { policy: { policyVersion: string; observerIsReadOnly: boolean } };
-		executor: { tools: string[]; maxOutputTokensPerRequest: number };
+		executor: {
+			tools: string[];
+			maxOutputTokensPerRequest: number;
+			reasoning: {
+				profileId: string;
+				requested: { effort: string; wireParameter: { field: string; value: string; status: string } | null };
+				capabilities: { verified: { endpointReasoningEffortAcceptance: string }; unknown: string[] };
+				pi: { modelReasoningFlag: boolean; compat: { supportsReasoningEffort: boolean; thinkingFormat: string } };
+			};
+		};
 		verification: { criteria: { commands: Array<{ id: string; stage?: string }> } };
 	};
 	const activation = JSON.parse(readFileSync(activationPath, "utf8")) as {
@@ -560,6 +581,30 @@ test("H09 observer prepare links operator/authorization, emits activation templa
 	assert.equal(spec.executor.maxOutputTokensPerRequest, 8192);
 	assert.equal(plan.outputLimit.maxOutputTokensPerRequest, 8192);
 	assert.match(plan.outputLimit.scope, /per_request_policy_ceiling_not_a_verified_model_capability/);
+	assert.equal(spec.executor.reasoning.requested.effort, "off");
+	assert.equal(spec.executor.reasoning.requested.wireParameter?.field, "reasoning_effort");
+	assert.equal(spec.executor.reasoning.requested.wireParameter?.value, "none");
+	assert.equal(spec.executor.reasoning.requested.wireParameter?.status, "candidate_experimental_unverified");
+	assert.equal(spec.executor.reasoning.capabilities.verified.endpointReasoningEffortAcceptance, "unknown");
+	assert.ok(spec.executor.reasoning.capabilities.unknown.includes("commandcode_endpoint_reasoning_effort_acceptance"));
+	assert.equal(spec.executor.reasoning.pi.modelReasoningFlag, true);
+	assert.equal(spec.executor.reasoning.pi.compat.supportsReasoningEffort, true);
+	assert.equal(spec.executor.reasoning.pi.compat.thinkingFormat, "openai");
+	assert.equal(plan.reasoningProfile.profileId, spec.executor.reasoning.profileId);
+	assert.equal(plan.reasoningProfile.requestedEffort, "off");
+	assert.equal(spec.turns.length, 5);
+	assert.equal(spec.turns.length <= spec.supervisedCycle.maxAttempts, true);
+	assert.equal(plan.workUnitPlan.plannedTurns, 5);
+	assert.equal(plan.workUnitPlan.maxAttempts, 8);
+	assert.match(plan.workUnitPlan.strategy, /small verifiable work units.*one-file-per-turn.*incremental edit/i);
+	assert.equal(plan.workUnitPlan.turns.length, 5);
+	assert.match(spec.turns[0].prompt, /Work unit 1 of 5/);
+	assert.match(spec.turns[0].prompt, /single file deliverable is src\/poda\/observer\/observer-model\.ts/);
+	assert.match(spec.turns[1].prompt, /single file deliverable is src\/poda\/observer\/observer-render\.ts/);
+	assert.match(spec.turns[2].prompt, /single file deliverable is src\/poda\/observer\/observer-html\.ts/);
+	assert.match(spec.turns[3].prompt, /single file deliverable is src\/poda\/observer\/index\.ts/);
+	assert.match(spec.turns[4].prompt, /single file deliverable is test\/poda-observer\.test\.ts/);
+	assert.equal(spec.turns.every((turn) => /incremental edit|small edit/i.test(turn.prompt) || /single file deliverable/.test(turn.prompt)), true);
 	const visual = plan.uiDecisions.visualSpecification;
 	assert.match(visual.concept, /PODA Cockpit operational panel in neon.*Gentle Shell/);
 	assert.equal(visual.layout.mainAreaWidthApproxPct, 70);

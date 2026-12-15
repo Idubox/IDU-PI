@@ -30,6 +30,12 @@ import type {
 	StructuralResolutionMode,
 } from "./structural-resolver.js";
 import type { McpSecurityCore } from "../mcp-security-core.js";
+import type { PodaReasoningProfileEvidence } from "./p07-5-reasoning-profile.js";
+import type { PodaPiRequestObservation } from "./p07-5-request-telemetry.js";
+import type {
+	PodaContextUsageObservation,
+	PodaNativeCompactionEvent,
+} from "./p07-5-context-compaction-contract.js";
 import type {
 	AccountQuotaState,
 	AdaptiveBypassDecision,
@@ -608,6 +614,14 @@ export interface PodaExecutorResponse {
 	assistantVisibleTextBytes?: number | null;
 	/** Tool call events observed in the turn (start/end deduplicated). */
 	toolCallEventsObserved?: number | null;
+	/** Modular reasoning capabilities/requested/effective/observed evidence (never private reasoning text). */
+	reasoningProfile?: PodaReasoningProfileEvidence | null;
+	/** Per-request Pi observations for the turn (one assistant message per provider request). */
+	requestTelemetry?: readonly PodaPiRequestObservation[];
+	/** Native Pi compaction events observed in the turn (metadata only, no summary text). */
+	nativeCompactionEvents?: readonly PodaNativeCompactionEvent[];
+	/** Read-only observed context occupancy estimate and native compaction events. */
+	contextObservation?: PodaContextUsageObservation | null;
 	/** Proven model call count, or `null` when step/turn events are not proven 1:1 with model calls. */
 	observedModelInferences?: number | null;
 	inferenceCountSemantics?: InferenceCountSemantics;

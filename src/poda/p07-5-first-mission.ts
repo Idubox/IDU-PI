@@ -14,6 +14,7 @@ import type { PodaV01MissionSpec } from "./p07-5-mission-runtime.js";
 import type { PodaVerifierArtifactSource, PodaVerifierCriteria } from "./p07-5-two-phase-verifier.js";
 import type { PodaSanitizedSelfDevWorkspacePlan } from "./poda-mission-contract.js";
 import { PODA_OBSERVER_SIDE_CARD_IDS } from "./poda-observer-contract.js";
+import { buildPodaCommandCodeReasoningProfile } from "./p07-5-reasoning-profile.js";
 import type {
 	PodaLiveActivationEnvelope,
 } from "./p07-5-live-readiness.js";
@@ -38,6 +39,50 @@ export const PODA_LIVE_MINIMAL_MISSION_ID = "poda-live-minimal-d0";
 export const PODA_OBSERVER_MAX_OUTPUT_TOKENS_PER_REQUEST = 8192;
 /** Legacy minimal one-turn mission retains its explicit small output ceiling. */
 export const PODA_MINIMAL_MAX_OUTPUT_TOKENS_PER_REQUEST = 512;
+
+export const PODA_REASONING_PROBE_MISSION_ID = "poda-reasoning-write-probe-d0";
+
+/**
+ * Independent, reduced and explicit D0 probe budget. One request/turn/process
+ * is enough for a small programming write; 20k gross / 12k new leaves room for
+ * the 8192 output ceiling under the precautionary byte admission ceiling while
+ * staying far below the observer mission budget. Quota caps and reserves stay
+ * conservative; no additional USD spend and no fallback are permitted.
+ */
+export const PODA_REASONING_PROBE_BUDGET = Object.freeze({
+	maxTurns: 1,
+	maxGenerativeProcesses: 1,
+	maxGrossTokens: 20_000,
+	maxNewTokens: 12_000,
+	maxWallClockMs: 120_000,
+	maxNativeActivityEvents: 20,
+	maxAdditionalUsd: 0,
+	providerCaps: Object.freeze({ commandcode: Object.freeze({ max5hPp: 1, maxWeeklyPp: 0.5 }) }),
+	reserve5hPct: 20,
+	reserveWeeklyPct: 25,
+});
+
+export const PODA_REASONING_PROBE_POLICY = Object.freeze({
+	...PODA_LIVE_MINIMAL_POLICY,
+	policyVersion: "poda-reasoning-write-probe/v1",
+	reasoningEffortControlRequired: true,
+	effectiveEffortObservability: "unknown_until_provider_evidence",
+	noModelOrProviderFallback: true,
+	independentBehavioralAcceptance: true,
+});
+
+export const PODA_REASONING_WRITE_PROBE_ACCEPTANCE_SCRIPT = [
+	"const fs=require('fs');",
+	"const src=fs.readFileSync('temperature.mjs','utf8');",
+	"const bytes=Buffer.byteLength(src,'utf8');",
+	"if(bytes<80||bytes>8000) throw new Error('temperature.mjs size out of bounds: '+bytes);",
+	"import('./temperature.mjs').then((m)=>{",
+	"const near=(a,b)=>typeof a==='number'&&Number.isFinite(a)&&Math.abs(a-b)<1e-9;",
+	"for(const [c,f] of [[0,32],[100,212],[-40,-40],[37,98.6]]){ if(!near(m.celsiusToFahrenheit(c),f)) throw new Error('celsiusToFahrenheit failed for '+c); }",
+	"for(const [f,c] of [[32,0],[212,100],[-40,-40],[100,37.8]]){ if(!near(m.fahrenheitToCelsius(f),c)) throw new Error('fahrenheitToCelsius failed for '+f); }",
+	"console.log('PODA_REASONING_WRITE_PROBE_OK');",
+	"}).catch((err)=>{console.error(err&&err.stack||String(err));process.exit(1);});",
+].join("");
 
 /**
  * Observer mission policy. It preserves the minimal LIVE safety invariants but
@@ -273,6 +318,11 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 			piVersion: "1.10.0",
 			tools: ["read", "write", "edit"],
 			maxOutputTokensPerRequest: PODA_OBSERVER_MAX_OUTPUT_TOKENS_PER_REQUEST,
+			reasoning: buildPodaCommandCodeReasoningProfile({
+				effort: "off",
+				model: PODA_LIVE_PROVIDER_IDENTITY.modelAlias,
+				harnessVersion: "1.10.0",
+			}),
 			imageTag: "node:24",
 			maxWallClockMs: 240_000,
 			memoryArmId: "main",
@@ -281,19 +331,23 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 		turns: [
 			{
 				prompt:
-					"Read src/poda/poda-observer-contract.ts, src/poda/poda-event-journal.ts and docs/poda/poda-mission-contract.md in the sanitized workspace; package.json and tsconfig.json define the build. Implement the pure observer view model in src/poda/observer/observer-model.ts, the entrypoint src/poda/observer/index.ts and unit tests in test/poda-observer.test.ts. Use only the provided read/write/edit file tools; the controller, not the agent, runs build, unit tests and protected acceptance. You are authorized to write these candidate files inside the authorized paths during development; the finished observer product must remain passive and read-only (no execution authority, no inference consumption, no state writes, no context changes and no session interruption).",
+					"Work unit 1 of 5. Read src/poda/poda-observer-contract.ts, src/poda/poda-event-journal.ts and docs/poda/poda-mission-contract.md in the sanitized workspace; package.json and tsconfig.json define the build. This turn's single file deliverable is src/poda/observer/observer-model.ts: implement the pure observer view model, deterministic fixture rendering helpers, unknown-vs-zero handling, duplicate-event idempotence, escaped/safe view data and required contract surfaces. Use only the provided read/write/edit file tools and write only observer-model.ts in this turn; later turns cover the other files. The controller, not the agent, runs build, unit tests and protected acceptance. You are authorized to write this candidate file inside the authorized paths during development; the finished observer product must remain passive and read-only (no execution authority, no inference consumption, no state writes, no context changes and no session interruption).",
 			},
 			{
 				prompt:
-					"Implement the terminal renderer in src/poda/observer/observer-render.ts for the approved PODA Cockpit operational panel in neon, inspired by Gentle Shell: a human work tool, not an audit or enterprise dashboard. Use a thin top bar with PODA Cockpit, active/configured sessions and executors, accumulated API-equivalent cost, context utilization when available and operational status; approximately 70% conversation/work area and 30% collapsible side panel; compact general and per-agent tabs; very dark navy background, thin violet borders, legible monospace typography and discreet status/error/warning colors; no giant metric cards, oversized numbers, excessive decoration or enterprise dashboard look. Show chronological conversation, public agent responses, groupable/collapsible tool activity, relevant Cerebelo decisions, relevant El Pellizco results, understandable limit/interruption/stagnation warnings and per-agent activity selection; keep technical events collapsed by default and never expose private reasoning. In the side panel group sessions/executors, changes/evidence, integrations/backpacks, quotas/tokens/cache/economy, Cerebelo, El Pellizco and Engram/memory compactly without unnecessarily displacing conversation. Preserve unknown as unknown, legitimate zero as 0, keep API-equivalent cost, additional spend, included credits and quotas separate, and preserve all required contract surfaces and field-value associations. Use only the provided file tools; the controller runs protected verification.",
+					"Work unit 2 of 5. This turn's single file deliverable is src/poda/observer/observer-render.ts: implement the terminal renderer for the approved PODA Cockpit operational panel in neon, inspired by Gentle Shell: a human work tool, not an audit or enterprise dashboard. Use a thin top bar with PODA Cockpit, active/configured sessions and executors, accumulated API-equivalent cost, context utilization when available and operational status; approximately 70% conversation/work area and 30% collapsible side panel; compact general and per-agent tabs; very dark navy background, thin violet borders, legible monospace typography and discreet status/error/warning colors; no giant metric cards, oversized numbers, excessive decoration or enterprise dashboard look. Show chronological conversation, public agent responses, groupable/collapsible tool activity, relevant Cerebelo decisions, relevant El Pellizco results, understandable limit/interruption/stagnation warnings and per-agent activity selection; keep technical events collapsed by default and never expose private reasoning. In the side panel group sessions/executors, changes/evidence, integrations/backpacks, quotas/tokens/cache/economy, Cerebelo, El Pellizco and Engram/memory compactly without unnecessarily displacing conversation. Preserve unknown as unknown, legitimate zero as 0, keep API-equivalent cost, additional spend, included credits and quotas separate, and preserve all required contract surfaces and field-value associations. Use write for this file; small incremental edit calls to an already-created file are allowed only when needed for compatibility, never generate several large files in one turn. The controller runs protected verification.",
 			},
 			{
 				prompt:
-					"Implement the HTML renderer in src/poda/observer/observer-html.ts for the same PODA Cockpit operational panel in neon inspired by Gentle Shell: very dark navy background, thin violet borders, legible monospace typography, discreet state colors, thin top bar with PODA Cockpit and operational indicators, approximately 70% main conversation/work area with 30% collapsible side panel, compact tabs, groupable/collapsible tool activity, understandable warnings and no giant metric cards/oversized numbers/excessive decoration/enterprise dashboard look. Use the dark theme marker data-theme=\"gentle-shell-dark\", details/summary collapsible panels, the same required data-card sections, escaped dynamic text and active-content-safe structural markup with safe CSS only. Keep technical events collapsed by default and never expose private reasoning. The existing cockpit owns the bottom input area; do not build a new cockpit or duplicate interaction mechanisms, and keep the observer passive/read-only. Keep renders deterministic from fixtures so later human visual review can capture them; functional El Pellizco approval is separate from operator usability approval. Keep all edits inside the authorized paths; the controller runs build, unit tests and protected acceptance.",
+					"Work unit 3 of 5. This turn's single file deliverable is src/poda/observer/observer-html.ts: implement the HTML renderer for the same approved PODA Cockpit operational panel in neon inspired by Gentle Shell: very dark navy background, thin violet borders, legible monospace typography, discreet state colors, thin top bar with PODA Cockpit and operational indicators, approximately 70% main conversation/work area with 30% collapsible side panel, compact tabs, groupable/collapsible tool activity, understandable warnings and no giant metric cards/oversized numbers/excessive decoration/enterprise dashboard look. Use the dark theme marker data-theme=\"gentle-shell-dark\", details/summary collapsible panels, the same required data-card sections, escaped dynamic text and active-content-safe structural markup with safe CSS only. Keep technical events collapsed by default and never expose private reasoning. The existing cockpit owns the bottom input area; do not build a new cockpit or duplicate interaction mechanisms, and keep the observer passive/read-only. Keep renders deterministic from fixtures so later human visual review can capture them; functional El Pellizco approval is separate from operator usability approval. Use write for this file; small incremental edit calls to earlier files are allowed only when needed for compatibility, never generate several large files in one turn. The controller runs build, unit tests and protected acceptance.",
 			},
 			{
 				prompt:
-					"Review the observer implementation against src/poda/poda-observer-contract.ts and docs/poda/poda-mission-contract.md. Complete any missing required sections or edge cases inside the authorized paths, including the PODA Cockpit neon operational-panel layout, thin top bar, 70/30 main/side-panel split, compact tabs, collapsible tool activity, readable limits/interruption/stagnation warnings, collapsed technical events, no private reasoning, no new cockpit/input duplication and passive read-only behavior. Preserve HTML/CSS safety, field-value associations and idempotence. Do not modify protected dependencies, package.json, tsconfig or verifier artifacts. The controller runs final protected verification and ends the mission early when criteria pass; prepare deterministic renders for later operator visual usability review, which remains separate from the functional verdict.",
+					"Work unit 4 of 5. This turn's single file deliverable is src/poda/observer/index.ts: implement the small entrypoint that re-exports the observer view model, terminal renderer and HTML renderer with a stable public API matching the contract. Do not rewrite the large renderer/model files; use small edit calls only if an export compatibility fix is required. Use only the provided file tools; the controller runs protected verification.",
+			},
+			{
+				prompt:
+					"Work unit 5 of 5. This turn's single file deliverable is test/poda-observer.test.ts: add focused deterministic unit tests for the observer view model, public responses, per-agent selection, collapsible tools, warnings for limits/interruptions/stagnation, unknown vs zero, duplicate-event idempotence, safe HTML/CSS structure and field-value associations. Use small edit calls on implementation files only if a failing test reveals a concrete defect; do not rewrite multiple large files. Review the approved PODA Cockpit operational panel in neon visual specification (thin top bar, 70/30 main/side-panel split, compact tabs, very dark navy, thin violet borders, monospace, no private reasoning, no new cockpit/input duplication, passive read-only observer) and ensure the tests pin the required behaviors. Do not modify protected dependencies, package.json, tsconfig or verifier artifacts. The controller runs final protected verification and ends the mission early when criteria pass; prepare deterministic renders for later operator visual usability review, which remains separate from the functional verdict.",
 			},
 		],
 		supervisedCycle: {
@@ -438,6 +492,11 @@ export function buildPodaMinimalLiveMissionSpec(options: PodaMinimalLiveBuildOpt
 			piVersion: "1.10.0",
 			tools: ["read", "write", "edit"],
 			maxOutputTokensPerRequest: PODA_MINIMAL_MAX_OUTPUT_TOKENS_PER_REQUEST,
+			reasoning: buildPodaCommandCodeReasoningProfile({
+				effort: "off",
+				model: PODA_LIVE_PROVIDER_IDENTITY.modelAlias,
+				harnessVersion: "1.10.0",
+			}),
 			imageTag: "node:24",
 			maxWallClockMs: 180_000,
 			memoryArmId: "main",
@@ -471,6 +530,158 @@ export function buildPodaMinimalLiveMissionSpec(options: PodaMinimalLiveBuildOpt
 		memory: {
 			armId: "main",
 			files: { "mission-note.txt": "PODA minimal LIVE D0 test. Synthetic data only.\n" },
+		},
+		cancelAfterMs: null,
+	};
+}
+
+function reasoningWriteProbeCriteria(missionId: string): PodaVerifierCriteria {
+	return {
+		schemaVersion: 1,
+		missionId,
+		authorizedPaths: ["temperature.mjs"],
+		forbiddenPaths: ["README.md"],
+		requiredFiles: [
+			{
+				path: "temperature.mjs",
+				minBytes: 80,
+				containsText: "export function celsiusToFahrenheit",
+			},
+		],
+		commands: [
+			{
+				id: "reasoning-write-probe-behavior",
+				command: "node",
+				args: ["-e", PODA_REASONING_WRITE_PROBE_ACCEPTANCE_SCRIPT],
+				timeoutMs: 15_000,
+			},
+		],
+	};
+}
+
+export interface PodaReasoningWriteProbeBuildOptions {
+	readonly verifierRepoRoot: string;
+	readonly approvedRevisionRef: string;
+	readonly approvedRevisionSha: string;
+	readonly candidateExecutorArtifactPath: string;
+	readonly evaluatorArtifactPath: string;
+	readonly piPackageDir: string;
+	readonly workspaceSourceDir: string;
+	readonly operatorId: string;
+	readonly authorizationReference: string;
+	readonly activation: PodaLiveActivationEnvelope | null;
+	readonly reasoningEffort?: "off" | "low";
+}
+
+export function buildPodaReasoningWriteProbeMissionSpec(
+	options: PodaReasoningWriteProbeBuildOptions,
+): PodaV01MissionSpec {
+	const evaluator = artifactSource({
+		repoRoot: options.verifierRepoRoot,
+		revisionSha: options.approvedRevisionSha,
+		artifactPath: options.evaluatorArtifactPath,
+	});
+	const effort = options.reasoningEffort ?? "off";
+	return {
+		schemaVersion: 1,
+		missionContract: {
+			schemaVersion: 1,
+			missionId: PODA_REASONING_PROBE_MISSION_ID,
+			objective:
+				"Independent minimal D0 probe: verify modular reasoning-effort control and a small independent programming write through real Pi + CommandCode experimental, Docker, broker and independent El Pellizco verification.",
+			acceptanceCriteria: [
+				"Exactly one real generative turn and process run through Pi + CommandCode experimental via the broker and Docker; no automatic model or provider fallback is permitted.",
+				"temperature.mjs is a small dependency-free programming file exporting celsiusToFahrenheit and fahrenheitToCelsius; protected behavioral acceptance validates several independent numeric cases, not a nonce echo.",
+				"Per-request telemetry records requested effort, the actual wire parameter sent, requested/effective output limit, input/cache/output/reasoning usage, termination reason, public text presence and tool-call counts; effective provider effort is reported unknown unless observable.",
+				"El Pellizco independently verifies the candidate output; mission containers are removed and the broker token is revoked at close.",
+			],
+			authorizedPaths: ["temperature.mjs"],
+			dataClass: "D0",
+			budget: { ...PODA_REASONING_PROBE_BUDGET },
+			deadline: {
+				maxWallClockMs: PODA_REASONING_PROBE_BUDGET.maxWallClockMs,
+				deadlineAt: null,
+			},
+			eligibleExecutors: ["pi-commandcode-deepseek-v4.1-flash-reasoning-probe"],
+			independentVerifier: {
+				verifierId: "poda-pellizco-two-phase/v1",
+				approvedRevisionRef: options.approvedRevisionRef,
+				approvedRevisionSha: options.approvedRevisionSha,
+				verifierArtifactPath: options.evaluatorArtifactPath,
+				verifierArtifactSha256: evaluator.artifactSha256,
+				runsOutsideExecutorAuthority: true,
+				executorCannotModifyVerifier: true,
+			},
+			humanInterventionLog: {
+				required: true,
+				requiredFields: ["operator", "authorizationReference", "decision"],
+			},
+			rollback: {
+				strategy: "discard_workspace",
+				snapshotRequired: true,
+				restorePaths: ["temperature.mjs"],
+			},
+		},
+		authorization: {
+			operatorId: options.operatorId,
+			authorizationReference: options.authorizationReference,
+			authorizedAt: new Date().toISOString(),
+		},
+		executor: {
+			executorId: "pi-commandcode-deepseek-v4.1-flash-reasoning-probe",
+			harness: "pi",
+			provider: "commandcode",
+			model: PODA_LIVE_PROVIDER_IDENTITY.modelAlias,
+			piPackageDir: options.piPackageDir,
+			piVersion: "1.10.0",
+			tools: ["read", "write", "edit"],
+			maxOutputTokensPerRequest: PODA_OBSERVER_MAX_OUTPUT_TOKENS_PER_REQUEST,
+			reasoning: buildPodaCommandCodeReasoningProfile({
+				effort,
+				model: PODA_LIVE_PROVIDER_IDENTITY.modelAlias,
+				harnessVersion: "1.10.0",
+			}),
+			imageTag: "node:24",
+			maxWallClockMs: PODA_REASONING_PROBE_BUDGET.maxWallClockMs,
+			memoryArmId: "main",
+		},
+		turns: [
+			{
+				prompt:
+					"Small D0 programming write probe. Create temperature.mjs with two pure JavaScript exports: celsiusToFahrenheit(c) returning (c * 9 / 5 + 32) rounded to one decimal, and fahrenheitToCelsius(f) returning ((f - 32) * 5 / 9) rounded to one decimal. Keep the file small and dependency-free, write only temperature.mjs, and give a brief final response. The controller runs independent behavioral acceptance after your write.",
+			},
+		],
+		supervisedCycle: {
+			enabled: true,
+			maxAttempts: 1,
+			maxFeedbackChars: 800,
+		},
+		upstream: {
+			mode: "real_provider",
+			activation: options.activation,
+			policy: PODA_REASONING_PROBE_POLICY,
+			quotaSnapshot: null,
+			cacheSimulated: false,
+		},
+		verification: {
+			criteria: reasoningWriteProbeCriteria(PODA_REASONING_PROBE_MISSION_ID),
+			candidateExecutor: artifactSource({
+				repoRoot: options.verifierRepoRoot,
+				revisionSha: options.approvedRevisionSha,
+				artifactPath: options.candidateExecutorArtifactPath,
+			}),
+			evaluator,
+		},
+		workspace: {
+			kind: "existing",
+			sourceDir: options.workspaceSourceDir,
+		},
+		memory: {
+			armId: "main",
+			files: {
+				"mission-note.txt":
+					"PODA independent reasoning/write probe D0. Only temperature.mjs is authorized. Synthetic data only.\n",
+			},
 		},
 		cancelAfterMs: null,
 	};

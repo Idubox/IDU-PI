@@ -474,15 +474,67 @@ test("H10 supervised cycle rejects a defect, dispatches a corrective turn from s
 	assert.match(journal, /corrective_turn_generated/);
 	assert.match(journal, /supervised_cycle_attempt_result/);
 	const modelsConfig = JSON.parse(readFileSync(join(result.missionDir!, "pi-agent", "models.json"), "utf8")) as {
-		providers: { poda: { models: Array<{ maxTokens: number }> } };
+		providers: {
+			poda: {
+				models: Array<{
+					maxTokens: number;
+					reasoning: boolean;
+					thinkingLevelMap: Record<string, string | null>;
+					compat: { supportsReasoningEffort: boolean; thinkingFormat: string };
+				}>;
+			};
+		};
 	};
 	assert.equal(modelsConfig.providers.poda.models[0]?.maxTokens, 2048);
+	assert.equal(modelsConfig.providers.poda.models[0]?.reasoning, true);
+	assert.equal(modelsConfig.providers.poda.models[0]?.thinkingLevelMap.off, "none");
+	assert.equal(modelsConfig.providers.poda.models[0]?.thinkingLevelMap.low, "low");
+	assert.equal(modelsConfig.providers.poda.models[0]?.compat.supportsReasoningEffort, true);
+	assert.equal(modelsConfig.providers.poda.models[0]?.compat.thinkingFormat, "openai");
 	const brokerConfig = JSON.parse(readFileSync(join(result.missionDir!, "broker", "config.json"), "utf8")) as {
 		modelMaxTokens: number;
+		reasoning: { requestedEffort: string; endpointAcceptance: string };
 	};
 	assert.equal(brokerConfig.modelMaxTokens, 2048);
+	assert.equal(brokerConfig.reasoning.requestedEffort, "off");
+	assert.equal(brokerConfig.reasoning.endpointAcceptance, "unknown");
 	assert.equal(result.containers[0]?.maxOutputTokensPerRequest, 2048);
 	assert.equal(result.turns[0]?.maxOutputTokensPerRequest, 2048);
 	assert.equal(cycle.attempts[0]?.verifiableProgress, true);
 	assert.equal(cycle.attempts[1]?.verifiableProgress, true);
+	const accountingRows = readFileSync(join(result.missionDir!, "broker-state", "accounting.jsonl"), "utf8")
+		.split(/\r?\n/)
+		.filter(Boolean)
+		.map((line) => JSON.parse(line) as {
+			status?: string;
+			reasoning?: {
+				requestedEffort?: string;
+				parameterSent?: { present?: boolean; field?: string; value?: string };
+			};
+			maxTokens?: { requested?: number; effective?: number; clamped?: boolean; admitted?: boolean };
+		});
+	const completedRequests = accountingRows.filter((row) => row.status === "completed");
+	assert.ok(completedRequests.length >= 2);
+	assert.equal(
+		completedRequests.every(
+			(row) =>
+				row.reasoning?.requestedEffort === "off" &&
+				row.reasoning?.parameterSent?.present === true &&
+				row.reasoning?.parameterSent?.field === "reasoning_effort" &&
+				row.reasoning?.parameterSent?.value === "none",
+		),
+		true,
+	);
+	assert.equal(
+		completedRequests.every((row) => row.maxTokens?.requested === 2048 && row.maxTokens?.admitted === true),
+		true,
+	);
+	const mergedRequests = result.turns[0]?.requestTelemetry ?? [];
+	assert.ok(mergedRequests.length >= 1);
+	assert.equal(mergedRequests[0]?.requestOrdinal, 1);
+	assert.ok(mergedRequests[0]?.outputLimit.requested === 2048);
+	assert.equal(mergedRequests[0]?.reasoning.parameterSent.present, true);
+	assert.equal(result.turns[0]?.reasoningProfile?.requested.effort, "off");
+	// Protected acceptance and small-write path remain intact with the modular profile.
+	assert.equal(result.turns[0]?.requestTelemetry?.every((record) => record.publicTextPresent !== undefined), true);
 });

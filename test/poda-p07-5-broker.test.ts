@@ -44,6 +44,11 @@ async function startTestBroker(overrides: {
 	readonly tokenExpiresAtEpochMs?: number;
 	readonly deadlineEpochMs?: number;
 	readonly expectedModel?: string;
+	readonly reasoning?: {
+		readonly requestedEffort: string | null;
+		readonly endpointAcceptance?: "supported" | "unsupported" | "unknown";
+		readonly effectiveEffortObservability?: "observable" | "unknown";
+	} | null;
 } = {}): Promise<TestBroker> {
 	const dir = mkdtempSync(join(tmpdir(), "poda-broker-test-"));
 	const stateDir = join(dir, "state");
@@ -76,6 +81,7 @@ async function startTestBroker(overrides: {
 			{ type: "message", text: "hello from fictitious upstream", usage: { input: 10, cached: 0, output: 4 } },
 		],
 		simulatedCache: true,
+		reasoning: overrides.reasoning ?? null,
 	};
 	const configPath = join(dir, "broker-config.json");
 	writeFileSync(configPath, JSON.stringify(config, null, 2), "utf8");
@@ -414,6 +420,122 @@ test("P07.5 operational broker deadline cancels an in-flight stream", async () =
 			broker.readAccounting().find((record) => record.status === "cancelled"),
 		);
 		assert.equal(cancelled.interruptionReason, "deadline");
+	} finally {
+		await broker.stop();
+	}
+});
+
+test("P07.5 operational broker records sanitized per-request reasoning parameter, output limit and reasoning usage", async () => {
+	const broker = await startTestBroker({
+		budget: { maxGrossTokens: 2000, maxNewTokens: 1500 },
+		reasoning: { requestedEffort: "off", endpointAcceptance: "unknown", effectiveEffortObservability: "unknown" },
+		script: [
+			{
+				type: "message",
+				text: "ok",
+				usage: { input: 20, cached: 0, output: 5, reasoning: 2 },
+				finishReason: "stop",
+			},
+		],
+	});
+	try {
+		const explicit = await request(broker, {
+			body: {
+				model: "poda-fake-chat",
+				stream: true,
+				max_completion_tokens: 64,
+				reasoning_effort: "none",
+				messages: [{ role: "user", content: "do not store this prompt body" }],
+			},
+		});
+		assert.equal(explicit.status, 200);
+		await explicit.text();
+		const completed = await waitFor(() =>
+			broker.readAccounting().find((record) => record.status === "completed"),
+		);
+		const outputRequest = completed.outputLimitRequest as Record<string, unknown>;
+		assert.equal(outputRequest.field, "max_completion_tokens");
+		assert.equal(outputRequest.value, 64);
+		const maxTokens = completed.maxTokens as Record<string, unknown>;
+		assert.equal(maxTokens.requested, 64);
+		assert.equal(maxTokens.effective, 64);
+		assert.equal(maxTokens.admitted, true);
+		const reasoning = completed.reasoning as Record<string, unknown>;
+		assert.equal(reasoning.requestedEffort, "off");
+		assert.equal(reasoning.endpointAcceptance, "unknown");
+		const parameterSent = reasoning.parameterSent as Record<string, unknown>;
+		assert.equal(parameterSent.present, true);
+		assert.equal(parameterSent.field, "reasoning_effort");
+		assert.equal(parameterSent.value, "none");
+		const effective = reasoning.effectiveEffort as Record<string, unknown>;
+		assert.equal(effective.status, "unknown");
+		assert.equal(effective.value, null);
+		const usage = completed.usage as Record<string, unknown>;
+		assert.equal(usage.reasoning, 2);
+		assert.equal(JSON.stringify(completed).includes("do not store this prompt body"), false);
+	} finally {
+		await broker.stop();
+	}
+});
+
+test("P07.5 operational broker captures absent reasoning parameter without claiming reasoning disabled", async () => {
+	const broker = await startTestBroker({
+		reasoning: { requestedEffort: "low", endpointAcceptance: "unsupported" },
+	});
+	try {
+		const response = await request(broker, {
+			body: {
+				model: "poda-fake-chat",
+				stream: true,
+				max_completion_tokens: 64,
+				messages: [{ role: "user", content: "unsupported parameter fixture" }],
+			},
+		});
+		assert.equal(response.status, 200);
+		await response.text();
+		const completed = await waitFor(() =>
+			broker.readAccounting().find((record) => record.status === "completed"),
+		);
+		const reasoning = completed.reasoning as Record<string, unknown>;
+		assert.equal(reasoning.requestedEffort, "low");
+		assert.equal(reasoning.endpointAcceptance, "unsupported");
+		const parameterSent = reasoning.parameterSent as Record<string, unknown>;
+		assert.equal(parameterSent.present, false);
+		assert.equal(parameterSent.field, null);
+		assert.equal(parameterSent.value, null);
+		const effective = reasoning.effectiveEffort as Record<string, unknown>;
+		assert.equal(effective.status, "unknown");
+	} finally {
+		await broker.stop();
+	}
+});
+
+test("P07.5 operational broker records budget rejection output-limit requested/effective and wire evidence", async () => {
+	const body = {
+		model: "poda-fake-chat",
+		stream: true,
+		max_completion_tokens: 64,
+		reasoning_effort: "low",
+		messages: [{ role: "user", content: "x".repeat(4000) }],
+	};
+	const broker = await startTestBroker({
+		budget: { maxGrossTokens: 100, maxNewTokens: 100 },
+		reasoning: { requestedEffort: "low", endpointAcceptance: "unknown" },
+	});
+	try {
+		const response = await request(broker, { body });
+		assert.equal(response.status, 402);
+		const rejected = await waitFor(() =>
+			broker.readAccounting().find((record) => record.status === "rejected" && record.reason === "budget_exceeded"),
+		);
+		const maxTokens = rejected.maxTokens as Record<string, unknown>;
+		assert.equal(maxTokens.requested, 64);
+		assert.equal(maxTokens.effective, null);
+		assert.equal(maxTokens.admitted, false);
+		const reasoning = rejected.reasoning as Record<string, unknown>;
+		const parameterSent = reasoning.parameterSent as Record<string, unknown>;
+		assert.equal(parameterSent.present, true);
+		assert.equal(parameterSent.value, "low");
 	} finally {
 		await broker.stop();
 	}

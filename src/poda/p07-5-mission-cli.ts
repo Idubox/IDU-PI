@@ -17,9 +17,13 @@ import { validatePodaMissionContract } from "./poda-mission-contract.js";
 import {
 	buildPodaMinimalLiveMissionSpec,
 	buildPodaObserverFirstMissionSpec,
+	buildPodaReasoningWriteProbeMissionSpec,
 	PODA_OBSERVER_POLICY,
 	PODA_OBSERVER_REQUIRED_FILES,
 	PODA_OBSERVER_WORKSPACE_PLAN,
+	PODA_REASONING_PROBE_BUDGET,
+	PODA_REASONING_PROBE_MISSION_ID,
+	PODA_REASONING_PROBE_POLICY,
 } from "./p07-5-first-mission.js";
 import { PodaEventJournal, readPodaJournal } from "./poda-event-journal.js";
 import { runPodaObserverWorkspacePreflight } from "./p07-5-workspace-preflight.js";
@@ -67,7 +71,7 @@ function sha256Bytes(value: Buffer | string): string {
 function printMissionHelp(): void {
 	console.log(
 		[
-			"Usage: idu-pi poda mission <run|prepare|prepare-live|preflight|watch|status> [options]",
+			"Usage: idu-pi poda mission <run|prepare|prepare-live|prepare-reasoning-probe|preflight|watch|status> [options]",
 			"",
 			"  run --mission <file> --authorize <ref> --operator <id> [options]",
 			"      Execute one authorized mission through PodaController, the isolated Docker Pi",
@@ -85,6 +89,11 @@ function printMissionHelp(): void {
 			"  prepare-live --approved-revision <sha> [--operator <id>] [--authorize <ref>] [--output <dir>] [--json]",
 			"      Prepare the minimal synthetic D0 LIVE contract and inactive activation template.",
 			"      Nothing is launched; the external authorization artifact is still required.",
+			"",
+			"  prepare-reasoning-probe --approved-revision <sha> [--operator <id>] [--authorize <ref>] [--output <dir>] [--json]",
+			"      Prepare the independent minimal D0 reasoning/write probe contract (small programming file,",
+			"      reduced explicit budget, modular reasoning_effort profile off/low) and inactive activation template.",
+			"      Nothing is launched; no real authorization or experimental inference occurs.",
 			"",
 			"  preflight --workspace <dir> --dependencies <dir> [--json]",
 			"      Prove the sanitized workspace builds with the read-only dependency mount.",
@@ -460,6 +469,25 @@ function prepareFirstMission(args: string[]): number {
 			notes:
 				"R3 showed the legacy 512-output-token ceiling can be fully consumed by reasoning; the observer mission uses an explicit mission-scoped 8192-token per-request ceiling while broker admission still clamps against remaining mission gross/new budgets and reserves.",
 		},
+		reasoningProfile: specForPlan?.executor.reasoning
+			? {
+					profileId: specForPlan.executor.reasoning.profileId,
+					requestedEffort: specForPlan.executor.reasoning.requested.effort,
+					requested: specForPlan.executor.reasoning.requested,
+					capabilities: specForPlan.executor.reasoning.capabilities,
+					pi: specForPlan.executor.reasoning.pi,
+				}
+			: null,
+		workUnitPlan: {
+			strategy:
+				"small verifiable work units; one-file-per-turn initial planning within 8 authorized attempts with 3 turns reserved for corrective work; incremental edit allowed when suitable; avoid multiple large files in one write",
+			plannedTurns: specForPlan?.turns.length ?? null,
+			maxAttempts: 8,
+			turns: (specForPlan?.turns ?? []).map((turn, index) => ({
+				workUnit: index + 1,
+				promptBytes: Buffer.byteLength(turn.prompt, "utf8"),
+			})),
+		},
 		offlineRehearsalScript:
 			`node "${join(sourceRepo, "scripts", "poda-p07-5", "run-observer-offline.mjs")}" --output <OFFLINE_OUTPUT_DIR>`,
 		offlineRehearsalNote:
@@ -580,6 +608,166 @@ function prepareMinimalLiveMission(args: string[]): number {
 	return 0;
 }
 
+function prepareReasoningProbeMission(args: string[]): number {
+	const outputDir = resolve(
+		getOpt(args, "--output") ?? join(process.cwd(), "poda-reasoning-probe"),
+	);
+	const sourceRepo = resolve(getOpt(args, "--source") ?? process.cwd());
+	const verifierRepo = resolve(getOpt(args, "--verifier-repo") ?? sourceRepo);
+	const approvedRevision = getOpt(args, "--approved-revision")?.trim() ?? "";
+	const operatorId = getOpt(args, "--operator")?.trim() || "PENDING_OPERATOR";
+	const authorizationReference =
+		getOpt(args, "--authorize")?.trim() || "PENDING_AUTHORIZATION";
+	const requestedEffort = (getOpt(args, "--effort") ?? "off").trim();
+	const asJson = args.includes("--json");
+	if (!approvedRevision || !/^[0-9a-f]{40}$/i.test(approvedRevision)) {
+		console.error(
+			"prepare-reasoning-probe requires --approved-revision <full 40-hex commit SHA>",
+		);
+		return 2;
+	}
+	if (requestedEffort !== "off" && requestedEffort !== "low") {
+		console.error("prepare-reasoning-probe --effort must be off or low");
+		return 2;
+	}
+	const operatorLinked =
+		operatorId !== "PENDING_OPERATOR" &&
+		authorizationReference !== "PENDING_AUTHORIZATION";
+	const workspace = join(outputDir, "workspace");
+	mkdirSync(workspace, { recursive: true });
+	writeFileSync(
+		join(workspace, "README.md"),
+		"PODA independent D0 reasoning/write probe workspace. Only temperature.mjs is authorized. Synthetic data only.\n",
+		"utf8",
+	);
+	const appData = process.env.APPDATA ?? "";
+	const detectedPiPackage = appData
+		? join(appData, "npm", "node_modules", "@earendil-works", "pi-coding-agent")
+		: "";
+	const piPackageDir =
+		getOpt(args, "--pi-package") ??
+		(detectedPiPackage && existsSync(detectedPiPackage)
+			? detectedPiPackage
+			: "<PI_PACKAGE_DIR>");
+	const spec = buildPodaReasoningWriteProbeMissionSpec({
+		verifierRepoRoot: verifierRepo,
+		approvedRevisionRef: approvedRevision,
+		approvedRevisionSha: approvedRevision,
+		candidateExecutorArtifactPath: "src/poda/verifier/p07-5-candidate-executor.cjs",
+		evaluatorArtifactPath: "src/poda/verifier/p07-5-protected-evaluator.cjs",
+		piPackageDir,
+		workspaceSourceDir: workspace,
+		operatorId,
+		authorizationReference,
+		activation: null,
+		reasoningEffort: requestedEffort,
+	});
+	const missionFile = join(outputDir, `${PODA_REASONING_PROBE_MISSION_ID}.mission.json`);
+	const activationFile = join(
+		outputDir,
+		`${PODA_REASONING_PROBE_MISSION_ID}.activation-template.json`,
+	);
+	const missionBytes = Buffer.from(`${JSON.stringify(spec, null, 2)}\n`, "utf8");
+	writeFileSync(missionFile, missionBytes, "utf8");
+	const missionSpecSha256 = sha256Bytes(missionBytes);
+	const activationTemplate = buildPodaLiveActivationTemplate({
+		missionContract: spec.missionContract,
+		policy: PODA_REASONING_PROBE_POLICY,
+		runId: "PENDING_RUN_ID",
+		operatorId,
+		authorizationReference,
+		approvedRevisionRef: spec.missionContract.independentVerifier.approvedRevisionRef,
+		approvedRevisionSha: approvedRevision,
+		verifierArtifactSha256: spec.missionContract.independentVerifier.verifierArtifactSha256,
+		accountLabel: "PENDING_COMMANDCODE_ACCOUNT",
+		credentialFingerprintSha256: "0".repeat(64),
+		build: buildIdentityAsExpected(collectPodaBuildIdentity({ repoRoot: sourceRepo })),
+		quotaSnapshot: null,
+	});
+	const activationBytes = Buffer.from(`${JSON.stringify(activationTemplate, null, 2)}\n`, "utf8");
+	writeFileSync(activationFile, activationBytes, "utf8");
+	const activationTemplateSha256 = sha256Bytes(activationBytes);
+	const policySha256 = sha256Value(PODA_REASONING_PROBE_POLICY);
+	const operatorArg = operatorLinked ? operatorId : "<OPERATOR_ID>";
+	const authorizeArg = operatorLinked ? authorizationReference : "<AUTHORIZATION_REF>";
+	const status = operatorLinked
+		? "prepared_inactive_ready_for_activation"
+		: "prepared_pending_operator_authorization";
+	const plan = {
+		schemaVersion: 1,
+		missionId: PODA_REASONING_PROBE_MISSION_ID,
+		status,
+		objective:
+			"Independent minimal D0 reasoning-effort control and small programming write probe through real Pi + CommandCode experimental, Docker and broker, with no model/provider fallback.",
+		operatorId,
+		authorizationReference,
+		operatorLinked,
+		policy: PODA_REASONING_PROBE_POLICY,
+		policySha256,
+		budget: spec.missionContract.budget,
+		budgetJustification:
+			"One turn/process and a small single-file coding task need only one small provider interaction; 20k gross / 12k new fits the 8192 per-request ceiling under the precautionary byte admission ceiling (small prompt + 64 template + 128 safety + 8192 output) while staying far below observer budget; quotas/reserves/$0 cap unchanged.",
+		outputLimit: {
+			maxOutputTokensPerRequest: spec.executor.maxOutputTokensPerRequest,
+			scope: "per_request_policy_ceiling_not_a_verified_model_capability",
+		},
+		reasoningProfile: {
+			profileId: spec.executor.reasoning?.profileId ?? null,
+			requestedEffort: spec.executor.reasoning?.requested.effort ?? null,
+			requested: spec.executor.reasoning?.requested ?? null,
+			capabilities: spec.executor.reasoning?.capabilities ?? null,
+			pi: spec.executor.reasoning?.pi ?? null,
+		},
+		acceptanceCriteria: spec.missionContract.acceptanceCriteria,
+		task: {
+			authorizedPaths: spec.missionContract.authorizedPaths,
+			requiredFiles:
+				spec.verification.criteria.requiredFiles?.map((file) => ({
+					path: file.path,
+					minBytes: file.minBytes ?? null,
+					containsText: file.containsText ?? null,
+				})) ?? [],
+			behavioralAcceptanceCommandId:
+				spec.verification.criteria.commands?.find(
+					(command) => command.id === "reasoning-write-probe-behavior",
+				)?.id ?? null,
+			workspaceSourceDir: workspace,
+			notNonceOnly: true,
+		},
+		activationTemplateFile: activationFile,
+		activationTemplateSha256,
+		missionSpecSha256,
+		definitiveHashes: {
+			missionSpecSha256,
+			activationTemplateSha256,
+			policySha256,
+			contractSha256: sha256Value(spec.missionContract),
+			budgetSha256: sha256Value(spec.missionContract.budget),
+			verifierArtifactSha256:
+				spec.missionContract.independentVerifier.verifierArtifactSha256,
+		},
+		supervisedCycle: spec.supervisedCycle ?? null,
+		offlineRehearsalScript: `node "${join(sourceRepo, "scripts", "poda-p07-5", "run-reasoning-probe-offline.mjs")}" --output <OFFLINE_OUTPUT_DIR>`,
+		offlineRehearsalNote:
+			"The prepared probe spec uses real_provider and cannot run with --offline-rehearsal; use the integral offline script with fictitious fixtures instead.",
+		submitCommand: `node "${join(sourceRepo, "dist", "src", "cli.js")}" poda mission run --mission "${missionFile}" --authorize "${authorizeArg}" --operator "${operatorArg}" --authorization-file <AUTHORIZATION_FILE> --credential-stdin --follow`,
+		specFile: missionFile,
+		notExecuted: true,
+	};
+	const planFile = join(outputDir, `${PODA_REASONING_PROBE_MISSION_ID}.plan.json`);
+	writeJson(planFile, plan);
+	if (asJson) console.log(JSON.stringify(plan, null, 2));
+	else {
+		console.log(`Reasoning/write probe contract prepared (NOT executed): ${planFile}`);
+		console.log(`  mission: ${missionFile}`);
+		console.log(`  status: ${status}`);
+		console.log(`  budget: ${JSON.stringify(PODA_REASONING_PROBE_BUDGET)}`);
+		console.log(`  reasoning effort: ${requestedEffort} (CommandCode endpoint acceptance remains unverified until a real authorized probe)`);
+		console.log(`  submit when authorized: ${plan.submitCommand}`);
+	}
+	return 0;
+}
+
 async function preflightCommand(args: string[]): Promise<number> {
 	const workspaceDir = getOpt(args, "--workspace");
 	const dependencySourceDir = getOpt(args, "--dependencies");
@@ -671,6 +859,7 @@ export async function runPodaMissionCli(args: string[]): Promise<number> {
 	if (command === "run") return runMissionCommand(args.slice(1));
 	if (command === "prepare") return prepareFirstMission(args.slice(1));
 	if (command === "prepare-live") return prepareMinimalLiveMission(args.slice(1));
+	if (command === "prepare-reasoning-probe") return prepareReasoningProbeMission(args.slice(1));
 	if (command === "preflight") return preflightCommand(args.slice(1));
 	if (command === "watch") return watchMission(args.slice(1));
 	if (command === "status") return statusCommand(args.slice(1));

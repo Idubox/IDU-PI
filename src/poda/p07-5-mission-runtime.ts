@@ -30,6 +30,17 @@ import {
 	type PodaDockerPiTurnEvidence,
 } from "./p07-5-docker-pi-executor.js";
 import {
+	buildPodaLegacyReasoningProfile,
+	validatePodaReasoningProfile,
+	type PodaReasoningProfile,
+	type PodaReasoningProfileEvidence,
+} from "./p07-5-reasoning-profile.js";
+import {
+	mergePodaTurnRequestTelemetry,
+	summarizePodaRequestTerminations,
+	type PodaRequestTelemetry,
+} from "./p07-5-request-telemetry.js";
+import {
 	startPodaOperationalBroker,
 	type PodaBrokerAccountingRecord,
 	type PodaBrokerCleanupEvidence,
@@ -105,6 +116,8 @@ export interface PodaV01ExecutorSpec {
 	readonly model: string;
 	/** Mission-scoped per-request output ceiling; omitted retains the legacy minimal default (512). */
 	readonly maxOutputTokensPerRequest?: number;
+	/** Mission-scoped modular reasoning capability/configuration profile; omitted uses explicit legacy fallback. */
+	readonly reasoning?: PodaReasoningProfile;
 	readonly piPackageDir: string;
 	readonly piVersion?: string;
 	readonly tools: readonly string[];
@@ -209,6 +222,8 @@ export interface PodaV01MissionResult {
 		readonly assistantVisibleTextBytes?: number | null;
 		readonly observedReasoningTokens?: number | null;
 		readonly toolCallEventsObserved?: number | null;
+		readonly reasoningProfile?: PodaReasoningProfileEvidence | null;
+		readonly requestTelemetry?: readonly PodaRequestTelemetry[];
 		readonly verification: VerificationStageResult | null;
 	}[];
 	readonly verification: PodaTwoPhaseVerificationEvidence | null;
@@ -235,6 +250,9 @@ export interface PodaV01MissionResult {
 			readonly defectSignatureSha256: string;
 			readonly stagnationStreak: number;
 			readonly generationLimitExhausted: boolean;
+			readonly truncatedToolCallDetected?: boolean;
+			readonly budgetAdmissionRejected?: boolean;
+			readonly requestTelemetry?: readonly PodaRequestTelemetry[];
 			readonly maxOutputTokensPerRequest: number;
 			readonly lastAssistantStopReason: string | null;
 			readonly lastAssistantRawStopReason: string | null;
@@ -685,9 +703,13 @@ async function runRevocationProbe(options: {
 	}
 }
 
-function sanitizePodaDefectFeedback(reasons: readonly unknown[], maxChars: number): string[] {
-	const out: string[] = [];
-	let used = 0;
+export function sanitizePodaDefectFeedback(reasons: readonly unknown[], maxChars: number): string[] {
+	type FeedbackItem =
+		| { readonly kind: "line"; readonly text: string }
+		| { readonly kind: "scenario"; readonly detail: string; readonly names: string[] };
+	const items: FeedbackItem[] = [];
+	const seenLines = new Set<string>();
+	const scenarioItems = new Map<string, { readonly detail: string; readonly names: string[] }>();
 	for (const raw of reasons.slice(0, 16)) {
 		const clean = String(raw ?? "")
 			.replace(/[\u0000-\u001f\u007f]+/g, " ")
@@ -695,9 +717,36 @@ function sanitizePodaDefectFeedback(reasons: readonly unknown[], maxChars: numbe
 			.trim()
 			.slice(0, 400);
 		if (!clean) continue;
-		if (used + clean.length + 2 > maxChars) break;
-		out.push(`- ${clean}`);
-		used += clean.length + 2;
+		const scenario = /^observer scenario ([^ ]+) failed: (.+)$/.exec(clean);
+		if (scenario) {
+			const name = scenario[1]!;
+			const detail = scenario[2]!;
+			const existing = scenarioItems.get(detail);
+			if (existing) {
+				if (!existing.names.includes(name)) existing.names.push(name);
+			} else {
+				const item = { kind: "scenario" as const, detail, names: [name] };
+				scenarioItems.set(detail, item);
+				items.push(item);
+			}
+			continue;
+		}
+		if (seenLines.has(clean)) continue;
+		seenLines.add(clean);
+		items.push({ kind: "line", text: clean });
+	}
+	const flattened = items.map((item) =>
+		item.kind === "line"
+			? item.text
+			: `observer scenarios failed (${item.names.length}): ${item.names.join(", ")}: ${item.detail}`,
+	);
+	const out: string[] = [];
+	let used = 0;
+	for (const clean of flattened) {
+		const line = `- ${clean}`;
+		if (used + line.length + 1 > maxChars) break;
+		out.push(line);
+		used += line.length + 1;
 	}
 	return out;
 }
@@ -727,6 +776,7 @@ export interface PodaSupervisedAttemptSignal {
 	readonly observedReasoningTokens: number | null;
 	readonly observedOutputTokens: number | null;
 	readonly toolCallEventsObserved: number | null;
+	readonly requestTelemetry?: readonly PodaRequestTelemetry[];
 	readonly configFingerprintSha256: string;
 }
 
@@ -740,11 +790,16 @@ export interface PodaSupervisedAttemptAssessment {
 	readonly defectSignatureSha256: string;
 	readonly workspaceStateSha256: string | null;
 	readonly generationLimitExhausted: boolean;
+	readonly truncatedToolCallDetected: boolean;
+	readonly budgetAdmissionRejected: boolean;
+	readonly terminationClasses: readonly string[];
 	readonly stagnationStreak: number;
 	readonly repeatedCorrectivePrompt: boolean;
 	readonly stopReason:
 		| "criteria_satisfied"
 		| "generation_limit_exhausted"
+		| "truncated_tool_call"
+		| "budget_admission_rejected"
 		| "no_verifiable_progress"
 		| "duplicate_corrective_prompt"
 		| null;
@@ -785,6 +840,9 @@ export function createPodaSupervisedAttemptTracker() {
 			// A successful write/edit that leaves content hashes identical is NOT progress.
 			const verifiableProgress =
 				effectiveContentChange || defectsChanged || defectsReduced;
+			const requestSummary = signal.requestTelemetry
+				? summarizePodaRequestTerminations(signal.requestTelemetry)
+				: null;
 			const lengthTerminated = [
 				signal.lastAssistantStopReason,
 				signal.lastAssistantRawStopReason,
@@ -796,12 +854,21 @@ export function createPodaSupervisedAttemptTracker() {
 			const noToolAction =
 				signal.toolCallEventsObserved !== null &&
 				signal.toolCallEventsObserved === 0;
-			const generationLimitExhausted =
+			const legacyGenerationLimitExhausted =
 				processSuccess &&
 				!functionalSuccess &&
 				lengthTerminated &&
 				noVisibleResponse &&
 				noToolAction;
+			const generationLimitExhausted =
+				requestSummary !== null
+					? requestSummary.generationLimitExhausted
+					: legacyGenerationLimitExhausted;
+			const truncatedToolCallDetected =
+				requestSummary?.truncatedToolCallDetected ?? false;
+			const budgetAdmissionRejected =
+				requestSummary?.budgetAdmissionRejected ?? false;
+			const terminationClasses = requestSummary?.terminationClasses ?? [];
 			if (functionalSuccess) {
 				noProgressStreak = 0;
 				previousDefectSignature = defectSignatureSha256;
@@ -828,6 +895,10 @@ export function createPodaSupervisedAttemptTracker() {
 			} else if (generationLimitExhausted) {
 				// No automatic retry/config change inside an authorized mission; stop and report.
 				stopReason = "generation_limit_exhausted";
+			} else if (truncatedToolCallDetected) {
+				stopReason = "truncated_tool_call";
+			} else if (budgetAdmissionRejected) {
+				stopReason = "budget_admission_rejected";
 			} else if (noProgressStreak >= 2) {
 				stopReason = "no_verifiable_progress";
 			}
@@ -841,6 +912,9 @@ export function createPodaSupervisedAttemptTracker() {
 				defectSignatureSha256,
 				workspaceStateSha256: signal.workspaceStateSha256,
 				generationLimitExhausted,
+				truncatedToolCallDetected,
+				budgetAdmissionRejected,
+				terminationClasses,
 				stagnationStreak: noProgressStreak,
 				repeatedCorrectivePrompt: false,
 				stopReason,
@@ -908,6 +982,20 @@ export async function runPodaV01Mission(options: {
 	const resolvedMaxOutputTokensPerRequest = resolvePodaMaxOutputTokensPerRequest(
 		spec.executor.maxOutputTokensPerRequest,
 	);
+	const reasoningProfileValidation = spec.executor.reasoning
+		? validatePodaReasoningProfile(spec.executor.reasoning)
+		: { valid: true, reasons: [] as readonly string[] };
+	const resolvedReasoningProfile =
+		spec.executor.reasoning && reasoningProfileValidation.valid
+			? spec.executor.reasoning
+			: buildPodaLegacyReasoningProfile({
+					model: spec.executor.model,
+					endpointIdentity:
+						spec.upstream.mode === "real_provider"
+							? "commandcode_provider_v1"
+							: "poda-fake-upstream-openai-compatible",
+					harnessVersion: spec.executor.piVersion ?? "1.10.0",
+				});
 	const contractValidation = validatePodaMissionContract(spec.missionContract);
 	const isLivePath = spec.upstream.mode === "real_provider" || options.offlineRehearsal === true;
 	let buildIdentity: PodaBuildIdentity | null = null;
@@ -917,6 +1005,19 @@ export async function runPodaV01Mission(options: {
 		buildIdentity = null;
 	}
 	const authorizationReasons: string[] = [];
+	if (!reasoningProfileValidation.valid) {
+		authorizationReasons.push(
+			`reasoning profile invalid: ${reasoningProfileValidation.reasons.join("; ")}`,
+		);
+	}
+	if (
+		spec.executor.reasoning &&
+		spec.executor.reasoning.model !== spec.executor.model
+	) {
+		authorizationReasons.push(
+			`reasoning profile model ${spec.executor.reasoning.model} differs from executor model ${spec.executor.model}`,
+		);
+	}
 	if (options.offlineRehearsal === true && spec.upstream.mode !== "fake_script") {
 		authorizationReasons.push(
 			"offline rehearsal requires a fake_script upstream; real_provider cannot run in rehearsal mode",
@@ -1116,6 +1217,7 @@ export async function runPodaV01Mission(options: {
 			provider: spec.executor.provider,
 			model: spec.executor.model,
 			maxOutputTokensPerRequest: resolvedMaxOutputTokensPerRequest,
+			reasoningProfile: resolvedReasoningProfile,
 			piPackageDir: spec.executor.piPackageDir,
 			tools: spec.executor.tools,
 		},
@@ -1133,6 +1235,7 @@ export async function runPodaV01Mission(options: {
 	let memoryArm: string | null = null;
 	const turnResults: PodaConversationTurn[] = [];
 	const turnEvidence: PodaDockerPiTurnEvidence[] = [];
+	const turnRequestTelemetry: PodaRequestTelemetry[][] = [];
 	const recordedResponses: PodaExecutorResponse[] = [];
 	const controlDecisions: Array<Record<string, unknown>> = [];
 	const toolJournal: string[] = [];
@@ -1165,6 +1268,7 @@ export async function runPodaV01Mission(options: {
 		piVersion: spec.executor.piVersion ?? null,
 		imageTag: spec.executor.imageTag ?? null,
 		maxOutputTokensPerRequest: resolvedMaxOutputTokensPerRequest,
+		reasoningProfile: resolvedReasoningProfile,
 	});
 	const supervisedTracker = supervised ? createPodaSupervisedAttemptTracker() : null;
 	let lastSupervisedAssessment: PodaSupervisedAttemptAssessment | null = null;
@@ -1186,6 +1290,9 @@ export async function runPodaV01Mission(options: {
 		readonly defectSignatureSha256: string;
 		readonly stagnationStreak: number;
 		readonly generationLimitExhausted: boolean;
+		readonly truncatedToolCallDetected: boolean;
+		readonly budgetAdmissionRejected: boolean;
+		readonly requestTelemetry: readonly PodaRequestTelemetry[];
 		readonly maxOutputTokensPerRequest: number;
 		readonly lastAssistantStopReason: string | null;
 		readonly lastAssistantRawStopReason: string | null;
@@ -1241,6 +1348,13 @@ export async function runPodaV01Mission(options: {
 			executionId,
 			expectedModel: spec.executor.model,
 			modelMaxTokens: resolvedMaxOutputTokensPerRequest,
+			reasoning: {
+				requestedEffort: resolvedReasoningProfile.requested.effort,
+				endpointAcceptance:
+					resolvedReasoningProfile.capabilities.verified.endpointReasoningEffortAcceptance,
+				effectiveEffortObservability:
+					resolvedReasoningProfile.capabilities.verified.effectiveEffortObservability,
+			},
 			workerToken,
 			tokenExpiresAtEpochMs: deadlineEpochMs + 30_000,
 			deadlineEpochMs,
@@ -1310,6 +1424,7 @@ export async function runPodaV01Mission(options: {
 			modelAlias: spec.executor.model,
 			tools: spec.executor.tools,
 			maxOutputTokensPerRequest: resolvedMaxOutputTokensPerRequest,
+			reasoningProfile: resolvedReasoningProfile,
 			piPackageDir: spec.executor.piPackageDir,
 			expectedPiVersion: spec.executor.piVersion ?? "1.10.0",
 			imageTag: spec.executor.imageTag,
@@ -1522,6 +1637,7 @@ export async function runPodaV01Mission(options: {
 					feedbackCount: lastSupervisedFeedback.length,
 				});
 			}
+			const turnAccountingStartIndex = broker?.readAccounting().length ?? 0;
 			turnsDispatched += 1;
 			const candidate = buildCandidate(spec);
 			let result: PodaConversationTurn;
@@ -1555,6 +1671,26 @@ export async function runPodaV01Mission(options: {
 			});
 			verificationResults.push(result.verification ?? null);
 			const executorResponse = recordedResponses[index] ?? null;
+			if (broker) await waitForBrokerSettled(broker);
+			const turnAccounting = broker
+				? broker.readAccounting().slice(turnAccountingStartIndex)
+				: [];
+			const piRequestObservations =
+				executorResponse?.requestTelemetry ??
+				newEvidence[0]?.requestTelemetry ??
+				[];
+			const mergedRequestTelemetry = mergePodaTurnRequestTelemetry({
+				piObservations: piRequestObservations,
+				brokerRecords: turnAccounting,
+				requestedEffort: resolvedReasoningProfile.requested.effort,
+				configuredMaxOutputTokensPerRequest: resolvedMaxOutputTokensPerRequest,
+				endpointAcceptance:
+					resolvedReasoningProfile.capabilities.verified.endpointReasoningEffortAcceptance,
+			});
+			turnRequestTelemetry.push(mergedRequestTelemetry);
+			for (const requestRecord of mergedRequestTelemetry) {
+				emit("request_telemetry", { turn, ...requestRecord });
+			}
 			emit("controller_decision", {
 				turn,
 				route: result.route.recommendedRoute,
@@ -1584,6 +1720,13 @@ export async function runPodaV01Mission(options: {
 				observedOutputTokens: executorResponse?.observedOutputTokens ?? null,
 				observedGrossTokens: executorResponse?.observedGrossTokens ?? null,
 				observedNewTokens: executorResponse?.observedNewTokens ?? null,
+				reasoningProfile:
+					executorResponse?.reasoningProfile ?? newEvidence[0]?.reasoningProfile ?? null,
+				requestTelemetry: mergedRequestTelemetry,
+				nativeCompactionEvents:
+					executorResponse?.nativeCompactionEvents ?? newEvidence[0]?.nativeCompactionEvents ?? [],
+				contextObservation:
+					executorResponse?.contextObservation ?? newEvidence[0]?.contextObservation ?? null,
 			});
 			if (executorResponse) {
 				if (executorResponse.interruptionCause === "native_activity_limit") {
@@ -1738,6 +1881,7 @@ export async function runPodaV01Mission(options: {
 					observedReasoningTokens: executorResponse?.observedReasoningTokens ?? null,
 					observedOutputTokens: executorResponse?.observedOutputTokens ?? null,
 					toolCallEventsObserved: executorResponse?.toolCallEventsObserved ?? null,
+					requestTelemetry: mergedRequestTelemetry,
 					configFingerprintSha256: supervisedConfigFingerprintSha256,
 				};
 				const assessment = supervisedTracker!.evaluateAttempt(attemptSignal);
@@ -1761,6 +1905,9 @@ export async function runPodaV01Mission(options: {
 					defectSignatureSha256: assessment.defectSignatureSha256,
 					stagnationStreak: assessment.stagnationStreak,
 					generationLimitExhausted: assessment.generationLimitExhausted,
+					truncatedToolCallDetected: assessment.truncatedToolCallDetected,
+					budgetAdmissionRejected: assessment.budgetAdmissionRejected,
+					requestTelemetry: mergedRequestTelemetry,
 					maxOutputTokensPerRequest: resolvedMaxOutputTokensPerRequest,
 					lastAssistantStopReason: attemptSignal.lastAssistantStopReason,
 					lastAssistantRawStopReason: attemptSignal.lastAssistantRawStopReason,
@@ -1787,6 +1934,10 @@ export async function runPodaV01Mission(options: {
 					defectSignatureSha256: assessment.defectSignatureSha256,
 					stagnationStreak: assessment.stagnationStreak,
 					generationLimitExhausted: assessment.generationLimitExhausted,
+					truncatedToolCallDetected: assessment.truncatedToolCallDetected,
+					budgetAdmissionRejected: assessment.budgetAdmissionRejected,
+					terminationClasses: assessment.terminationClasses,
+					requestTelemetry: mergedRequestTelemetry,
 					maxOutputTokensPerRequest: resolvedMaxOutputTokensPerRequest,
 					lastAssistantStopReason: attemptSignal.lastAssistantStopReason,
 					lastAssistantRawStopReason: attemptSignal.lastAssistantRawStopReason,
@@ -1808,12 +1959,43 @@ export async function runPodaV01Mission(options: {
 						toolCallEventsObserved: attemptSignal.toolCallEventsObserved,
 						observedReasoningTokens: attemptSignal.observedReasoningTokens,
 						observedOutputTokens: attemptSignal.observedOutputTokens,
+						requestTelemetry: mergedRequestTelemetry.filter(
+							(record) => record.termination === "generation_limit_exhausted",
+						),
+						terminationClasses: assessment.terminationClasses,
 						generationLimitReason:
-							"assistant terminated with length and produced no visible text and no tool calls",
+							"a request terminated with length and produced no visible text and no tool calls (evaluated per request; earlier reads do not mask a later exhausted generation)",
 						automaticRetryAttempted: false,
 						permittedAdaptationAvailable: false,
 						adaptationNote:
 							"no automatic provider/model/config change is permitted inside this authorized mission; stop and require a new explicit configuration/authorization",
+					});
+				}
+				if (assessment.truncatedToolCallDetected) {
+					emit("truncated_tool_call", {
+						attempt: turn,
+						maxOutputTokensPerRequest: resolvedMaxOutputTokensPerRequest,
+						requestTelemetry: mergedRequestTelemetry.filter(
+							(record) => record.termination === "truncated_tool_call",
+						),
+						automaticRetryAttempted: false,
+						note:
+							"Pi refused to execute tool call(s) from a length-terminated response with truncated arguments",
+					});
+				}
+				if (assessment.budgetAdmissionRejected) {
+					emit("budget_admission_rejected", {
+						attempt: turn,
+						requestTelemetry: mergedRequestTelemetry.filter(
+							(record) => record.termination === "budget_admission_rejected",
+						),
+						reasons: mergedRequestTelemetry
+							.filter((record) => record.termination === "budget_admission_rejected")
+							.map((record) => record.budgetRejectionReason ?? record.brokerReason)
+							.filter((value): value is string => Boolean(value)),
+						automaticRetryAttempted: false,
+						note:
+							"broker precautionary admission rejected the request; budget accounting and reserves were not relaxed",
 					});
 				}
 				if (!(executorResponse?.ok ?? false)) {
@@ -1844,6 +2026,25 @@ export async function runPodaV01Mission(options: {
 						reason: supervisedStopReason,
 						earlyFinished: false,
 						maxOutputTokensPerRequest: resolvedMaxOutputTokensPerRequest,
+					});
+					break;
+				}
+				if (assessment.stopReason === "truncated_tool_call") {
+					supervisedStopReason = "truncated_tool_call";
+					emit("supervised_cycle_stop", {
+						attempt: turn,
+						reason: supervisedStopReason,
+						earlyFinished: false,
+						maxOutputTokensPerRequest: resolvedMaxOutputTokensPerRequest,
+					});
+					break;
+				}
+				if (assessment.stopReason === "budget_admission_rejected") {
+					supervisedStopReason = "budget_admission_rejected";
+					emit("supervised_cycle_stop", {
+						attempt: turn,
+						reason: supervisedStopReason,
+						earlyFinished: false,
 					});
 					break;
 				}
@@ -1968,7 +2169,23 @@ export async function runPodaV01Mission(options: {
 		if (!verification && !cancelReason) reasons.push("independent verification did not execute");
 		if (supervised && supervisedStopReason === "generation_limit_exhausted") {
 			reasons.push(
-				`generation limit exhausted at maxOutputTokensPerRequest=${resolvedMaxOutputTokensPerRequest}: assistant terminated with length and produced no visible text and no tool calls; no automatic repeat or configuration change was attempted`,
+				`generation limit exhausted at maxOutputTokensPerRequest=${resolvedMaxOutputTokensPerRequest}: a request terminated with length and produced no visible text and no tool calls; no automatic repeat or configuration change was attempted`,
+			);
+		}
+		if (supervised && supervisedStopReason === "truncated_tool_call") {
+			const truncated = supervisedAttempts
+				.at(-1)
+				?.requestTelemetry.filter((record) => record.termination === "truncated_tool_call") ?? [];
+			reasons.push(
+				`truncated tool call detected at maxOutputTokensPerRequest=${resolvedMaxOutputTokensPerRequest}: a length-terminated response emitted ${truncated.reduce((sum, record) => sum + (record.toolCalls.truncated ?? 0), 0)} truncated tool call(s) that Pi refused to execute; no automatic repeat or configuration change was attempted`,
+			);
+		}
+		if (supervised && supervisedStopReason === "budget_admission_rejected") {
+			const rejected = supervisedAttempts
+				.at(-1)
+				?.requestTelemetry.filter((record) => record.termination === "budget_admission_rejected") ?? [];
+			reasons.push(
+				`budget admission rejected a request (${[...new Set(rejected.map((record) => record.budgetRejectionReason ?? record.brokerReason ?? "unknown"))].join(", ")}); precautionary admission and reserves were preserved and no automatic retry was attempted`,
 			);
 		}
 		if (supervised && supervisedStopReason === "no_verifiable_progress") {
@@ -2133,6 +2350,9 @@ export async function runPodaV01Mission(options: {
 					assistantVisibleTextBytes: executorResponse?.assistantVisibleTextBytes ?? null,
 					observedReasoningTokens: executorResponse?.observedReasoningTokens ?? null,
 					toolCallEventsObserved: executorResponse?.toolCallEventsObserved ?? null,
+					reasoningProfile:
+						executorResponse?.reasoningProfile ?? turnEvidence[index]?.reasoningProfile ?? null,
+					requestTelemetry: turnRequestTelemetry[index] ?? [],
 					verification: verificationResults[index] ?? null,
 				};
 			}),

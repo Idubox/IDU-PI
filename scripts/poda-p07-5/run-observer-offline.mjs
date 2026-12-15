@@ -368,6 +368,27 @@ const scenarios = {};
 				(result?.broker?.requests ?? []).every(
 					(request) => request.maxTokens?.requested === 8192 && request.maxTokens?.effective <= 8192,
 				),
+			reasoning_profile_and_wire_capture:
+				preparedSpec.executor?.reasoning?.requested?.effort === "off" &&
+				preparedSpec.executor?.reasoning?.capabilities?.verified?.endpointReasoningEffortAcceptance === "unknown" &&
+				(result?.broker?.requests ?? []).length > 0 &&
+				(result?.broker?.requests ?? [])
+					.filter((request) => request.status === "completed")
+					.every(
+						(request) =>
+							request.reasoning?.requestedEffort === "off" &&
+							request.reasoning?.parameterSent?.present === true &&
+							request.reasoning?.parameterSent?.field === "reasoning_effort" &&
+							request.reasoning?.parameterSent?.value === "none",
+					) &&
+				turns.every((turn) =>
+					(turn.requestTelemetry ?? []).every(
+						(record) =>
+							record.reasoning?.parameterSent?.present === true &&
+							record.reasoning?.parameterSent?.field === "reasoning_effort" &&
+							record.reasoning?.parameterSent?.value === "none",
+					),
+				),
 			verification_passed: result?.verification?.passed === true,
 			intermediate_verification_recorded:
 				cycle?.attempts?.length === 2 &&
@@ -510,6 +531,13 @@ const prepareChecks = {
 		preparedSpec.executor?.maxOutputTokensPerRequest === 8192 &&
 		preparePlan?.outputLimit?.maxOutputTokensPerRequest === 8192 &&
 		preparePlan?.outputLimit?.scope === "per_request_policy_ceiling_not_a_verified_model_capability",
+	prepare_reasoning_profile_work_units:
+		preparedSpec.executor?.reasoning?.requested?.effort === "off" &&
+		preparedSpec.executor?.reasoning?.requested?.wireParameter?.value === "none" &&
+		preparedSpec.executor?.reasoning?.capabilities?.verified?.endpointReasoningEffortAcceptance === "unknown" &&
+		preparedSpec.turns?.length === 5 &&
+		preparePlan?.workUnitPlan?.plannedTurns === 5 &&
+		preparePlan?.workUnitPlan?.maxAttempts === 8,
 	prepare_definitive_hashes:
 		preparePlan?.missionSpecSha256 === sha256(readFileSync(preparedMissionPath)) &&
 		preparePlan?.activationTemplateSha256 === sha256(readFileSync(preparedActivationPath)) &&

@@ -244,6 +244,53 @@ function tokenCapFromBody(body) {
       : CONFIG.modelMaxTokens;
   return Math.min(Number.isFinite(requested) && requested > 0 ? requested : CONFIG.modelMaxTokens, CONFIG.modelMaxTokens);
 }
+function readOutputLimitFromBody(body) {
+  if (typeof body.max_completion_tokens === 'number' && Number.isFinite(body.max_completion_tokens)) {
+    return { field: 'max_completion_tokens', value: body.max_completion_tokens };
+  }
+  if (typeof body.max_tokens === 'number' && Number.isFinite(body.max_tokens)) {
+    return { field: 'max_tokens', value: body.max_tokens };
+  }
+  return { field: null, value: null };
+}
+function sanitizeParameterValue(value) {
+  let text;
+  try { text = typeof value === 'string' ? value : JSON.stringify(value); } catch (_) { text = String(value); }
+  if (typeof text !== 'string') text = String(value);
+  return text.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 64);
+}
+function extractReasoningParameterEvidence(body) {
+  const fields = [];
+  if (Object.prototype.hasOwnProperty.call(body, 'reasoning_effort')) {
+    fields.push({ field: 'reasoning_effort', value: sanitizeParameterValue(body.reasoning_effort) });
+  }
+  if (body.reasoning && typeof body.reasoning === 'object' && !Array.isArray(body.reasoning)) {
+    if (Object.prototype.hasOwnProperty.call(body.reasoning, 'effort')) {
+      fields.push({ field: 'reasoning.effort', value: sanitizeParameterValue(body.reasoning.effort) });
+    }
+    if (typeof body.reasoning.enabled === 'boolean') {
+      fields.push({ field: 'reasoning.enabled', value: String(body.reasoning.enabled) });
+    }
+  }
+  if (typeof body.enable_thinking === 'boolean') {
+    fields.push({ field: 'enable_thinking', value: String(body.enable_thinking) });
+  }
+  if (Object.prototype.hasOwnProperty.call(body, 'thinking')) {
+    if (body.thinking && typeof body.thinking === 'object' && !Array.isArray(body.thinking)) {
+      if (typeof body.thinking.type === 'string') {
+        fields.push({ field: 'thinking.type', value: sanitizeParameterValue(body.thinking.type) });
+      }
+    } else if (body.thinking !== undefined) {
+      fields.push({ field: 'thinking', value: sanitizeParameterValue(body.thinking) });
+    }
+  }
+  return {
+    present: fields.length > 0,
+    field: fields.length > 0 ? fields[0].field : null,
+    value: fields.length > 0 ? fields[0].value : null,
+    fields
+  };
+}
 
 function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
@@ -259,9 +306,10 @@ async function streamStep(res, step, reservation, accountingBase, inputAdmission
     ? {
         input: Math.max(1, Number(step.usage.input) || fallbackInput),
         cached: Math.max(0, Number(step.usage.cached) || 0),
-        output: Math.min(Math.max(0, Number(step.usage.output) || 0), Number(accountingBase.effectiveMaxTokens) || 0)
+        output: Math.min(Math.max(0, Number(step.usage.output) || 0), Number(accountingBase.effectiveMaxTokens) || 0),
+        reasoning: Number.isFinite(Number(step.usage.reasoning)) ? Math.max(0, Number(step.usage.reasoning)) : null
       }
-    : { input: fallbackInput, cached: 0, output: Math.min(10, Number(accountingBase.effectiveMaxTokens) || 0) };
+    : { input: fallbackInput, cached: 0, output: Math.min(10, Number(accountingBase.effectiveMaxTokens) || 0), reasoning: null };
   const settleCompleted = () => {
     const gross = usage.input + usage.output;
     const fresh = Math.max(0, usage.input - usage.cached) + usage.output;
@@ -275,7 +323,11 @@ async function streamStep(res, step, reservation, accountingBase, inputAdmission
       status: 'completed',
       httpStatus: 200,
       chunksSent,
-      usage: { input: usage.input, cached: usage.cached, output: usage.output, gross, newTokens: fresh, simulated: true },
+      observedIdentity: {
+        ...(accountingBase.observedIdentity || {}),
+        responseId: id
+      },
+      usage: { input: usage.input, cached: usage.cached, output: usage.output, reasoning: usage.reasoning, gross, newTokens: fresh, simulated: true },
       cacheSimulated: true,
       reservation,
       settlement: 'observed_simulated_usage',
@@ -360,7 +412,8 @@ async function streamStep(res, step, reservation, accountingBase, inputAdmission
         if (!write({ ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: t, function: { arguments: piece } }] }, finish_reason: null }] })) return;
       }
     }
-    if (!write({ ...base, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })) return;
+    const toolFinishReason = step.finishReason === 'length' ? 'length' : 'tool_calls';
+    if (!write({ ...base, choices: [{ index: 0, delta: {}, finish_reason: toolFinishReason }] })) return;
   } else {
     const text = typeof step.text === 'string' ? step.text : 'PODA fake upstream message.';
     const pieces = text.match(/.{1,40}/gs) || [text];
@@ -369,11 +422,19 @@ async function streamStep(res, step, reservation, accountingBase, inputAdmission
       if (finished) return;
       if (!write({ ...base, choices: [{ index: 0, delta: { content: piece }, finish_reason: null }] })) return;
     }
-    if (!write({ ...base, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })) return;
+    const messageFinishReason = step.finishReason === 'length' ? 'length' : 'stop';
+    if (!write({ ...base, choices: [{ index: 0, delta: {}, finish_reason: messageFinishReason }] })) return;
   }
   const gross = usage.input + usage.output;
   const fresh = Math.max(0, usage.input - usage.cached) + usage.output;
-  if (!write({ ...base, choices: [], usage: { prompt_tokens: usage.input, completion_tokens: usage.output, total_tokens: gross, prompt_tokens_details: { cached_tokens: usage.cached } } })) return;
+  const usagePayload = {
+    prompt_tokens: usage.input,
+    completion_tokens: usage.output,
+    total_tokens: gross,
+    prompt_tokens_details: { cached_tokens: usage.cached },
+    ...(usage.reasoning !== null ? { completion_tokens_details: { reasoning_tokens: usage.reasoning } } : {})
+  };
+  if (!write({ ...base, choices: [], usage: usagePayload })) return;
   if (!writeRaw(res, 'data: [DONE]\n\n')) return;
   if (finished) return;
   finished = true;
@@ -417,7 +478,7 @@ function openProxyTunnel(callback) {
 }
 
 function extractUsageFromSse(raw) {
-  let input = null, cached = null, cacheWrite = null, output = null, total = null;
+  let input = null, cached = null, cacheWrite = null, output = null, total = null, reasoning = null;
   let model = null, provider = null, responseId = null;
   for (const line of String(raw).split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -437,9 +498,11 @@ function extractUsageFromSse(raw) {
     if (usage.prompt_tokens_details && typeof usage.prompt_tokens_details.cached_tokens === 'number') cached = usage.prompt_tokens_details.cached_tokens;
     if (typeof usage.cache_read_input_tokens === 'number') cached = usage.cache_read_input_tokens;
     if (typeof usage.cache_creation_input_tokens === 'number') cacheWrite = usage.cache_creation_input_tokens;
+    if (usage.completion_tokens_details && typeof usage.completion_tokens_details.reasoning_tokens === 'number') reasoning = usage.completion_tokens_details.reasoning_tokens;
+    else if (typeof usage.reasoning_tokens === 'number') reasoning = usage.reasoning_tokens;
   }
   const observed = input !== null || cached !== null || output !== null || total !== null;
-  return { input, cached, cacheWrite, output, total, observed, model, provider, responseId };
+  return { input, cached, cacheWrite, output, reasoning, total, observed, model, provider, responseId };
 }
 
 function sanitizeTransportReason(value) {
@@ -556,6 +619,7 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
               cached: usage.cached,
               cacheWrite: usage.cacheWrite,
               output: usage.output,
+              reasoning: usage.reasoning,
               gross,
               newTokens: fresh,
               observed: true,
@@ -633,6 +697,7 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
               cached: cancelledUsage.cached,
               cacheWrite: cancelledUsage.cacheWrite,
               output: cancelledUsage.output,
+              reasoning: cancelledUsage.reasoning,
               gross,
               newTokens: fresh,
               observed: true,
@@ -986,10 +1051,21 @@ async function handle(req, res) {
     reject('model_identity_mismatch', 'requested model differs from controller-assigned model', 403);
     return;
   }
+  base.outputLimitRequest = readOutputLimitFromBody(parsed);
+  base.reasoning = {
+    requestedEffort: CONFIG.reasoning && typeof CONFIG.reasoning.requestedEffort === 'string' ? CONFIG.reasoning.requestedEffort : null,
+    parameterSent: extractReasoningParameterEvidence(parsed),
+    effectiveEffort: { status: 'unknown', value: null, source: null },
+    endpointAcceptance: CONFIG.reasoning && typeof CONFIG.reasoning.endpointAcceptance === 'string' ? CONFIG.reasoning.endpointAcceptance : 'unknown'
+  };
 
   const inputAdmission = buildInputAdmission(body.raw);
   if (!inputAdmission.known) {
-    reject('admission_input_bound_unknown', 'input admission ceiling is unknown; refusing request fail-closed', 402, { inputAdmission, bodyBytes: body.bytes });
+    reject('admission_input_bound_unknown', 'input admission ceiling is unknown; refusing request fail-closed', 402, {
+      inputAdmission,
+      maxTokens: { requested: null, effective: null, clamped: false, admitted: false },
+      bodyBytes: body.bytes
+    });
     return;
   }
   const requestedOutputTokens = tokenCapFromBody(parsed);
@@ -1002,6 +1078,7 @@ async function handle(req, res) {
   if (allowedOutputTokens < 1) {
     reject('budget_exceeded', 'insufficient admission margin after conservative input ceiling and safety reserve', 402, {
       inputAdmission,
+      maxTokens: { requested: requestedOutputTokens, effective: null, clamped: false, admitted: false },
       requestedOutputTokens,
       remainingGrossForOutput,
       remainingNewForOutput,
@@ -1020,15 +1097,15 @@ async function handle(req, res) {
     parsed.max_completion_tokens = outputReservation;
     if (typeof parsed.max_tokens === 'number') parsed.max_tokens = outputReservation;
   }
-  base.maxTokens = { requested: requestedOutputTokens, effective: outputReservation, clamped };
+  base.maxTokens = { requested: requestedOutputTokens, effective: outputReservation, clamped, admitted: true };
   base.inputAdmission = inputAdmission;
   const reservation = { gross: inputCeiling + outputReservation, newTokens: inputCeiling + outputReservation };
   if (settled.gross + reserved.gross + reservation.gross > CONFIG.budget.maxGrossTokens) {
-    reject('budget_exceeded', 'gross token budget would be exceeded', 402, { reservation, inputAdmission, bodyBytes: body.bytes });
+    reject('budget_exceeded', 'gross token budget would be exceeded', 402, { reservation, inputAdmission, maxTokens: { requested: requestedOutputTokens, effective: null, clamped: true, admitted: false }, bodyBytes: body.bytes });
     return;
   }
   if (settled.newTokens + reserved.newTokens + reservation.newTokens > CONFIG.budget.maxNewTokens) {
-    reject('budget_exceeded', 'new-token budget would be exceeded', 402, { reservation, inputAdmission, bodyBytes: body.bytes });
+    reject('budget_exceeded', 'new-token budget would be exceeded', 402, { reservation, inputAdmission, maxTokens: { requested: requestedOutputTokens, effective: null, clamped: true, admitted: false }, bodyBytes: body.bytes });
     return;
   }
   totalRequests += 1;
@@ -1134,8 +1211,9 @@ export type PodaBrokerScriptStep = {
 		readonly input: number;
 		readonly cached?: number;
 		readonly output: number;
+		readonly reasoning?: number | null;
 	};
-	readonly finishReason?: "stop" | "tool_calls";
+	readonly finishReason?: "stop" | "tool_calls" | "length";
 };
 
 export interface PodaRealTransportPhase {
@@ -1174,10 +1252,37 @@ export interface PodaBrokerAccountingRecord {
 	readonly reason?: string;
 	readonly httpStatus?: number;
 	readonly chunksSent?: number;
+	readonly maxTokens?: {
+		readonly requested?: number | null;
+		readonly effective?: number | null;
+		readonly clamped?: boolean | null;
+		readonly admitted?: boolean | null;
+	};
+	readonly reasoning?: {
+		readonly requestedEffort?: string | null;
+		readonly parameterSent?: {
+			readonly present?: boolean | null;
+			readonly field?: string | null;
+			readonly value?: string | null;
+			readonly fields?: readonly { readonly field: string; readonly value: string }[];
+		};
+		readonly effectiveEffort?: {
+			readonly status?: string;
+			readonly value?: string | null;
+			readonly source?: string | null;
+		};
+		readonly endpointAcceptance?: string | null;
+	};
+	readonly outputLimitRequest?: {
+		readonly field?: string | null;
+		readonly value?: number | null;
+	};
 	readonly usage?: {
 		readonly input?: number | null;
 		readonly cached?: number | null;
+		readonly cacheWrite?: number | null;
 		readonly output?: number | null;
+		readonly reasoning?: number | null;
 		readonly gross?: number;
 		readonly newTokens?: number;
 		readonly observed?: boolean;
@@ -1245,6 +1350,12 @@ export interface PodaOperationalBrokerOptions {
 	readonly expectedModel: string;
 	/** Per-request output token ceiling enforced by the broker; defaults to legacy minimal 512 when omitted. */
 	readonly modelMaxTokens?: number;
+	/** Sanitized reasoning metadata mirrored into broker accounting (never capabilities or private reasoning). */
+	readonly reasoning?: {
+		readonly requestedEffort: string | null;
+		readonly endpointAcceptance?: "supported" | "unsupported" | "unknown";
+		readonly effectiveEffortObservability?: "observable" | "unknown";
+	} | null;
 	readonly workerToken: string;
 	readonly tokenExpiresAtEpochMs: number;
 	readonly deadlineEpochMs: number;
@@ -1376,6 +1487,14 @@ export async function startPodaOperationalBroker(
 		},
 		script: options.script,
 		simulatedCache: true,
+		reasoning: options.reasoning
+			? {
+					requestedEffort: options.reasoning.requestedEffort,
+					endpointAcceptance: options.reasoning.endpointAcceptance ?? "unknown",
+					effectiveEffortObservability:
+						options.reasoning.effectiveEffortObservability ?? "unknown",
+				}
+			: null,
 		...(options.transportTimeouts ? { transportTimeouts: options.transportTimeouts } : {}),
 	};
 	writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");

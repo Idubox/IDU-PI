@@ -25,11 +25,28 @@ import {
 	type P07ImmutableLocalImage,
 } from "./p07-docker-isolation.js";
 import type { PodaExecutorAdapter, PodaExecutorPlan, PodaExecutorResponse } from "./types.js";
+import {
+	buildPodaLegacyReasoningProfile,
+	summarizePodaReasoningObservation,
+	validatePodaReasoningProfile,
+	type PodaReasoningProfile,
+	type PodaReasoningProfileEvidence,
+} from "./p07-5-reasoning-profile.js";
+import {
+	derivePodaContextUsageObservation,
+	PODA_CONFIGURED_CONTEXT_WINDOW_TOKENS,
+	type PodaContextUsageObservation,
+	type PodaNativeCompactionEvent,
+} from "./p07-5-context-compaction-contract.js";
+import {
+	extractPodaHttpStatusFromError,
+	type PodaPiRequestObservation,
+} from "./p07-5-request-telemetry.js";
 
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", ".pnpm-store", ".codegraph"]);
 const MAX_SNAPSHOT_FILES = 2500;
 const MAX_HASH_BYTES = 2 * 1024 * 1024;
-const PODA_PI_CONTEXT_WINDOW_TOKENS = 128000;
+const PODA_PI_CONTEXT_WINDOW_TOKENS = PODA_CONFIGURED_CONTEXT_WINDOW_TOKENS;
 
 /**
  * Legacy/minimal default per-request output ceiling. Development missions must
@@ -62,6 +79,8 @@ export interface PodaDockerPiExecutorOptions {
 	readonly tools: readonly string[];
 	/** Per-request output token ceiling for Pi; defaults to the legacy minimal value only when omitted. */
 	readonly maxOutputTokensPerRequest?: number;
+	/** Modular reasoning capability/configuration profile; mission-scoped and optional for legacy callers. */
+	readonly reasoningProfile?: PodaReasoningProfile;
 	readonly piPackageDir: string;
 	readonly expectedPiVersion?: string;
 	readonly imageTag?: string;
@@ -122,6 +141,10 @@ export interface PodaDockerPiTurnEvidence {
 	readonly assistantVisibleTextBytes?: number | null;
 	readonly observedReasoningTokens?: number | null;
 	readonly toolCallEventsObserved?: number | null;
+	readonly reasoningProfile?: PodaReasoningProfileEvidence | null;
+	readonly requestTelemetry?: readonly PodaPiRequestObservation[];
+	readonly nativeCompactionEvents?: readonly PodaNativeCompactionEvent[];
+	readonly contextObservation?: PodaContextUsageObservation | null;
 	readonly sessionId: string;
 	readonly resumed: boolean;
 	readonly containerName: string;
@@ -358,6 +381,40 @@ function runDockerCapture(
 	return { promise, kill };
 }
 
+interface MutablePodaRequestObservation {
+	schemaVersion: 1;
+	requestOrdinal: number;
+	responseId: string | null;
+	stopReason: string | null;
+	rawStopReason: string | null;
+	finishReason: string | null;
+	errorPresent: boolean;
+	errorHttpStatus: number | null;
+	publicTextPresent: boolean;
+	publicTextBytes: number;
+	thinkingBlockPresent: boolean;
+	usage: {
+		input: number | null;
+		cached: number | null;
+		cacheWrite: number | null;
+		output: number | null;
+		reasoning: number | null;
+	};
+	toolCalls: {
+		emitted: number;
+		complete: number;
+		truncated: number;
+		executed: number;
+		rejected: number;
+	};
+	observedThinkingLevel: string | null;
+	observedProviderThinkingLevel: string | null;
+	callIds: Set<string>;
+	truncatedCallIds: Set<string>;
+	executedCallIds: Set<string>;
+	rejectedCallIds: Set<string>;
+}
+
 export interface PodaPiUsageAggregate {
 	readonly inputTokens: number;
 	readonly outputTokens: number;
@@ -396,6 +453,7 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 	public readonly dryRunSafe = false;
 	public readonly canApproveSecurity = false as const;
 	public readonly maxOutputTokensPerRequest: number;
+	public readonly reasoningProfile: PodaReasoningProfile;
 	public readonly turnEvidence: PodaDockerPiTurnEvidence[] = [];
 	private readonly nowFn: () => string;
 	private turnCounter = 0;
@@ -408,6 +466,27 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 		const pkg = validatePiPackage(options.piPackageDir, options.expectedPiVersion ?? "1.10.0");
 		this.packageEvidence = pkg;
 		this.cliVersion = pkg.version;
+		if (options.reasoningProfile) {
+			const validation = validatePodaReasoningProfile(options.reasoningProfile);
+			if (!validation.valid) {
+				throw new Error(`invalid reasoning profile: ${validation.reasons.join("; ")}`);
+			}
+			if (options.reasoningProfile.model !== options.modelAlias) {
+				throw new Error(
+					`reasoning profile model ${options.reasoningProfile.model} differs from executor model ${options.modelAlias}`,
+				);
+			}
+			this.reasoningProfile = options.reasoningProfile;
+		} else {
+			this.reasoningProfile = buildPodaLegacyReasoningProfile({
+				model: options.modelAlias,
+				endpointIdentity:
+					options.upstreamMode === "real_provider"
+						? "commandcode_provider_v1"
+						: "poda-fake-upstream-openai-compatible",
+				harnessVersion: pkg.version,
+			});
+		}
 		mkdirSync(this.agentDir, { recursive: true });
 		mkdirSync(this.sessionDir, { recursive: true });
 		mkdirSync(this.options.workspacePath, { recursive: true });
@@ -450,7 +529,15 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 						{
 							id: this.options.modelAlias,
 							name: this.isRealProvider ? "PODA CommandCode model" : "PODA fictitious model",
-							reasoning: false,
+							// Pi native reasoning configuration from the mission-scoped modular profile.
+							// reasoning:true enables Pi's native thinking-level controls; the profile's
+							// explicit thinkingLevelMap/compat determine which parameter is emitted.
+							reasoning: this.reasoningProfile.pi.modelReasoningFlag,
+							thinkingLevelMap: { ...this.reasoningProfile.pi.thinkingLevelMap },
+							compat: {
+								supportsReasoningEffort: this.reasoningProfile.pi.compat.supportsReasoningEffort,
+								thinkingFormat: this.reasoningProfile.pi.compat.thinkingFormat,
+							},
 							input: ["text"],
 							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 							contextWindow: PODA_PI_CONTEXT_WINDOW_TOKENS,
@@ -555,6 +642,84 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 		let lastAssistantFinishReason: string | null = null;
 		let assistantVisibleTextBytes = 0;
 		let observedReasoningTokens: number | null = null;
+		const requestObservations: MutablePodaRequestObservation[] = [];
+		const toolCallObservationIndex = new Map<
+			string,
+			{ observation: MutablePodaRequestObservation; truncated: boolean }
+		>();
+		const nativeCompactionEvents: PodaNativeCompactionEvent[] = [];
+
+		const snapshotRequestObservations = (): PodaPiRequestObservation[] =>
+			requestObservations.map((observation) => {
+				const truncated = Math.max(
+					observation.toolCalls.truncated,
+					observation.truncatedCallIds.size,
+				);
+				const executed = observation.executedCallIds.size;
+				const rejected = new Set([
+					...observation.rejectedCallIds,
+					...observation.truncatedCallIds,
+				]).size;
+				return {
+					schemaVersion: 1 as const,
+					requestOrdinal: observation.requestOrdinal,
+					responseId: observation.responseId,
+					stopReason: observation.stopReason,
+					rawStopReason: observation.rawStopReason,
+					finishReason: observation.finishReason,
+					errorPresent: observation.errorPresent,
+					errorHttpStatus: observation.errorHttpStatus,
+					publicTextPresent: observation.publicTextPresent,
+					publicTextBytes: observation.publicTextBytes,
+					thinkingBlockPresent: observation.thinkingBlockPresent,
+					usage: { ...observation.usage },
+					toolCalls: {
+						emitted: observation.toolCalls.emitted,
+						complete: Math.max(0, observation.toolCalls.emitted - truncated),
+						truncated,
+						executed,
+						rejected,
+					},
+					observedThinkingLevel: observation.observedThinkingLevel,
+					observedProviderThinkingLevel: observation.observedProviderThinkingLevel,
+				};
+			});
+
+		const buildContextObservation = (
+			observations: readonly PodaPiRequestObservation[],
+		): PodaContextUsageObservation => {
+			let selected: PodaPiRequestObservation["usage"] | null = null;
+			let selectedSum = -1;
+			for (const observation of observations) {
+				const usage = observation.usage;
+				if (
+					usage.input === null &&
+					usage.cached === null &&
+					usage.cacheWrite === null
+				) {
+					continue;
+				}
+				const sum = (usage.input ?? 0) + (usage.cached ?? 0) + (usage.cacheWrite ?? 0);
+				if (sum > selectedSum) {
+					selected = usage;
+					selectedSum = sum;
+				}
+				if (sum === 0 && selected === null) {
+					selected = usage;
+					selectedSum = 0;
+				}
+			}
+			return derivePodaContextUsageObservation({
+				latestUsage: selected
+					? {
+							input: selected.input,
+							cached: selected.cached,
+							cacheWrite: selected.cacheWrite,
+						}
+					: null,
+				nativeCompactionEvents,
+			});
+		};
 
 		const recordNativeActivity = (kind: "assistant_response" | "tool_call", key: string | null): void => {
 			const seen = kind === "assistant_response" ? seenAssistantEvents : seenToolCalls;
@@ -588,6 +753,35 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 				});
 				return;
 			}
+			if (type === "compaction_start") {
+				nativeCompactionEvents.push({
+					type: "compaction_start",
+					reason: typeof event.reason === "string" ? event.reason : null,
+				});
+				return;
+			}
+			if (type === "compaction_end") {
+				const compactionResult = event.result as Record<string, unknown> | undefined;
+				nativeCompactionEvents.push({
+					type: "compaction_end",
+					reason: typeof event.reason === "string" ? event.reason : null,
+					aborted: typeof event.aborted === "boolean" ? event.aborted : null,
+					willRetry: typeof event.willRetry === "boolean" ? event.willRetry : null,
+					errorPresent:
+						typeof event.errorMessage === "string" && event.errorMessage.trim().length > 0,
+					tokensBefore:
+						typeof compactionResult?.tokensBefore === "number" &&
+						Number.isFinite(compactionResult.tokensBefore)
+							? compactionResult.tokensBefore
+							: null,
+					estimatedTokensAfter:
+						typeof compactionResult?.estimatedTokensAfter === "number" &&
+						Number.isFinite(compactionResult.estimatedTokensAfter)
+							? compactionResult.estimatedTokensAfter
+							: null,
+				});
+				return;
+			}
 			if (type === "message_end") {
 				const message = event.message as Record<string, unknown> | undefined;
 				if (message?.role === "assistant") {
@@ -598,11 +792,11 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 								? `assistant:${event.messageId}`
 								: null;
 					recordNativeActivity("assistant_response", messageId);
-					lastAssistantStopReason =
+					const stopReason =
 						typeof message.stopReason === "string" ? message.stopReason : null;
-					lastAssistantRawStopReason =
+					const rawStopReason =
 						typeof message.rawStopReason === "string" ? message.rawStopReason : null;
-					lastAssistantFinishReason =
+					const finishReason =
 						typeof message.finishReason === "string"
 							? message.finishReason
 							: typeof message.finish_reason === "string"
@@ -610,7 +804,19 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 								: typeof event.finish_reason === "string"
 									? event.finish_reason
 									: null;
+					lastAssistantStopReason = stopReason;
+					lastAssistantRawStopReason = rawStopReason;
+					lastAssistantFinishReason = finishReason;
 					const usage = message.usage as Record<string, unknown> | undefined;
+					const num = (value: unknown): number | null =>
+						typeof value === "number" && Number.isFinite(value) ? value : null;
+					const usageRecord = {
+						input: num(usage?.input),
+						cached: num(usage?.cacheRead),
+						cacheWrite: num(usage?.cacheWrite),
+						output: num(usage?.output),
+						reasoning: num(usage?.reasoning),
+					};
 					if (usage) {
 						usages.push({
 							input: Number(usage.input) || 0,
@@ -623,12 +829,80 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 						}
 					}
 					const content = Array.isArray(message.content) ? message.content : [];
+					let publicTextBytes = 0;
+					let thinkingBlockPresent = false;
+					let emittedToolCalls = 0;
+					let truncatedToolCalls = 0;
+					const lengthTerminated = [stopReason, rawStopReason, finishReason].some(
+						(value) => value === "length",
+					);
+					const observation: MutablePodaRequestObservation = {
+						schemaVersion: 1,
+						requestOrdinal: requestObservations.length + 1,
+						responseId:
+							typeof message.responseId === "string" ? message.responseId : null,
+						stopReason,
+						rawStopReason,
+						finishReason,
+						errorPresent:
+							(typeof message.errorMessage === "string" &&
+								message.errorMessage.trim().length > 0) ||
+							stopReason === "error",
+						errorHttpStatus: extractPodaHttpStatusFromError(message.errorMessage),
+						publicTextPresent: false,
+						publicTextBytes: 0,
+						thinkingBlockPresent: false,
+						usage: usageRecord,
+						toolCalls: {
+							emitted: 0,
+							complete: 0,
+							truncated: 0,
+							executed: 0,
+							rejected: 0,
+						},
+						observedThinkingLevel:
+							typeof message.thinkingLevel === "string"
+								? message.thinkingLevel
+								: null,
+						observedProviderThinkingLevel:
+							typeof message.providerThinkingLevel === "string"
+								? message.providerThinkingLevel
+								: null,
+						callIds: new Set<string>(),
+						truncatedCallIds: new Set<string>(),
+						executedCallIds: new Set<string>(),
+						rejectedCallIds: new Set<string>(),
+					};
 					for (const part of content as Array<Record<string, unknown>>) {
 						if (part.type === "text" && typeof part.text === "string") {
 							assistantTexts.push(part.text);
-							assistantVisibleTextBytes += Buffer.byteLength(part.text, "utf8");
+							const bytes = Buffer.byteLength(part.text, "utf8");
+							assistantVisibleTextBytes += bytes;
+							publicTextBytes += bytes;
+						} else if (part.type === "thinking") {
+							thinkingBlockPresent = true;
+						} else if (part.type === "toolCall") {
+							emittedToolCalls += 1;
+							const callId = typeof part.id === "string" ? part.id : "";
+							const hasArgumentsError =
+								typeof part.argumentsError === "string" &&
+								part.argumentsError.trim().length > 0;
+							const truncated = lengthTerminated || hasArgumentsError;
+							if (truncated) truncatedToolCalls += 1;
+							if (callId) {
+								observation.callIds.add(callId);
+								if (truncated) observation.truncatedCallIds.add(callId);
+								toolCallObservationIndex.set(callId, { observation, truncated });
+							}
 						}
 					}
+					observation.publicTextBytes = publicTextBytes;
+					observation.publicTextPresent = publicTextBytes > 0;
+					observation.thinkingBlockPresent = thinkingBlockPresent;
+					observation.toolCalls.emitted = emittedToolCalls;
+					observation.toolCalls.complete = emittedToolCalls - truncatedToolCalls;
+					observation.toolCalls.truncated = truncatedToolCalls;
+					requestObservations.push(observation);
 				}
 				return;
 			}
@@ -665,6 +939,22 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 				} else {
 					toolEvents.push({ toolName, path: null, isError });
 					recordNativeActivity("tool_call", callId ? `tool:${callId}` : null);
+				}
+				if (callId) {
+					const mapped = toolCallObservationIndex.get(callId);
+					if (mapped) {
+						if (isError || mapped.truncated) {
+							mapped.observation.rejectedCallIds.add(callId);
+						} else {
+							mapped.observation.executedCallIds.add(callId);
+						}
+						mapped.observation.toolCalls.executed =
+							mapped.observation.executedCallIds.size;
+						mapped.observation.toolCalls.rejected = new Set([
+							...mapped.observation.rejectedCallIds,
+							...mapped.observation.truncatedCallIds,
+						]).size;
+					}
 				}
 				this.options.onToolEvent?.({ turn, toolName, path: entry?.path ?? null, isError });
 				if (toolEvents.length > 0) descendantProcessesObserved = true;
@@ -704,6 +994,8 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 				"poda",
 				"--model",
 				this.options.modelAlias,
+				"--thinking",
+				this.reasoningProfile.requested.effort,
 				"--agent-dir",
 				"/config",
 				"--session-dir",
@@ -801,6 +1093,12 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 			}
 			const workspaceAfter = snapshotWorkspaceFiles(this.options.workspacePath);
 			const changedFiles = diffSnapshots(workspaceBefore, workspaceAfter);
+			const observations = snapshotRequestObservations();
+			const reasoningProfileEvidence = summarizePodaReasoningObservation({
+				profile: this.reasoningProfile,
+				observations,
+			});
+			const contextObservation = buildContextObservation(observations);
 			return {
 				ok: false,
 				provenance: "real_stock_executor",
@@ -839,6 +1137,10 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 				assistantVisibleTextBytes,
 				observedReasoningTokens,
 				toolCallEventsObserved: toolEvents.length,
+				reasoningProfile: reasoningProfileEvidence,
+				requestTelemetry: observations,
+				nativeCompactionEvents,
+				contextObservation,
 				observedModelInferences: null,
 				inferenceCountSemantics: "unknown",
 			};
@@ -870,6 +1172,12 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 				? "completed"
 				: "nonzero_exit";
 		const sessionFiles = this.readSessionFiles();
+		const observations = snapshotRequestObservations();
+		const reasoningProfileEvidence = summarizePodaReasoningObservation({
+			profile: this.reasoningProfile,
+			observations,
+		});
+		const contextObservation = buildContextObservation(observations);
 		const evidence: PodaDockerPiTurnEvidence = {
 			schemaVersion: 1,
 			turn,
@@ -883,6 +1191,10 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 			assistantVisibleTextBytes,
 			observedReasoningTokens,
 			toolCallEventsObserved: toolEvents.length,
+			reasoningProfile: reasoningProfileEvidence,
+			requestTelemetry: observations,
+			nativeCompactionEvents,
+			contextObservation,
 			sessionId,
 			resumed: plan.resumed,
 			containerName,
@@ -946,6 +1258,10 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 			assistantVisibleTextBytes,
 			observedReasoningTokens,
 			toolCallEventsObserved: toolEvents.length,
+			reasoningProfile: reasoningProfileEvidence,
+			requestTelemetry: observations,
+			nativeCompactionEvents,
+			contextObservation,
 			observedModelInferences: null,
 			inferenceCountSemantics: "unknown",
 		};
