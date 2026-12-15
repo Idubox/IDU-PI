@@ -8,10 +8,24 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { getIduHome } from "../config-defaults.js";
 import { PODA_V01_UI_DECISIONS } from "./p07-v01-transition.js";
 import { buildPodaSanitizedWorkspace, describeSanitizedWorkspace } from "./p07-5-sanitized-workspace.js";
 import { runPodaV01Mission, type PodaV01MissionSpec } from "./p07-5-mission-runtime.js";
 import { validatePodaMissionContract } from "./poda-mission-contract.js";
+import {
+	buildPodaMinimalLiveMissionSpec,
+	buildPodaObserverFirstMissionSpec,
+	PODA_OBSERVER_REQUIRED_FILES,
+	PODA_OBSERVER_WORKSPACE_PLAN,
+} from "./p07-5-first-mission.js";
+import { PodaEventJournal, readPodaJournal } from "./poda-event-journal.js";
+import { runPodaObserverWorkspacePreflight } from "./p07-5-workspace-preflight.js";
+import {
+	buildPodaLiveActivationTemplate,
+	PODA_LIVE_MINIMAL_BUDGET,
+	PODA_LIVE_MINIMAL_POLICY,
+} from "./p07-5-live-readiness.js";
 
 function getOpt(args: string[], flag: string): string | undefined {
 	const index = args.indexOf(flag);
@@ -23,15 +37,26 @@ function getOpt(args: string[], flag: string): string | undefined {
 function printMissionHelp(): void {
 	console.log(
 		[
-			"Usage: idu-pi poda mission <run|prepare|status> [options]",
+			"Usage: idu-pi poda mission <run|prepare|prepare-live|preflight|watch|status> [options]",
 			"",
-			"  run --mission <file> --authorize <ref> --operator <id> [--mission-root <dir>] [--json]",
+			"  run --mission <file> --authorize <ref> --operator <id> [--mission-root <dir>] [--follow] [--json]",
 			"      Execute one authorized mission through PodaController, the isolated Docker Pi",
 			"      executor, the operational broker and two-phase El Pellizco verification.",
+			"      --follow streams sanitized journal events while the mission runs.",
 			"",
-			"  prepare [--output <dir>] [--source <repo>] [--json]",
-			"      Create the sanitized workspace and the non-executed first mission",
-			"      poda-first-selfdev-readonly-observer. Nothing is launched.",
+			"  prepare [--output <dir>] [--source <repo>] [--approved-revision <sha>] [--json]",
+			"      Create the sanitized observer dependency closure and the non-executed first",
+			"      mission. Without --approved-revision only the plan is written.",
+			"",
+			"  prepare-live --approved-revision <sha> [--output <dir>] [--json]",
+			"      Prepare the minimal synthetic D0 LIVE contract and inactive activation template.",
+			"      Nothing is launched.",
+			"",
+			"  preflight --workspace <dir> --dependencies <dir> [--json]",
+			"      Prove the sanitized workspace builds with the read-only dependency mount.",
+			"",
+			"  watch --dir <missionDir> [--timeout-ms <n>]",
+			"      Tail the mission journal and print the final operator report.",
 			"",
 			"  status --dir <missionDir> [--json]",
 			"      Print the persisted mission result and operator report.",
@@ -64,6 +89,7 @@ async function runMissionCommand(args: string[]): Promise<number> {
 	const operator = getOpt(args, "--operator");
 	const missionRoot = getOpt(args, "--mission-root");
 	const asJson = args.includes("--json");
+	const follow = args.includes("--follow");
 	const cancelAfter = getOpt(args, "--cancel-after-ms");
 	if (!missionPath || !authorize || !operator) {
 		console.error("mission run requires --mission <file> --authorize <ref> --operator <id>");
@@ -89,6 +115,13 @@ async function runMissionCommand(args: string[]): Promise<number> {
 		operatorId: operator,
 		authorizationReference: authorize,
 		missionRootDir: missionRoot ? resolve(missionRoot) : undefined,
+		onJournal: follow
+			? (event) => {
+					const line = `[journal] ${event.type} ${JSON.stringify(event.data)}`;
+					if (asJson) console.error(line);
+					else console.log(line);
+				}
+			: undefined,
 	});
 	if (asJson) {
 		console.log(JSON.stringify(result, null, 2));
@@ -102,146 +135,48 @@ async function runMissionCommand(args: string[]): Promise<number> {
 	return result.status === "completed" ? 0 : result.status === "rejected" ? 2 : 1;
 }
 
-function buildPreparedMissionSpec(params: {
-	readonly plan: Record<string, unknown>;
-	readonly sanitizedOutputDir: string;
-	readonly piPackageDir: string;
-	readonly authorizedPaths: readonly string[];
-}): PodaV01MissionSpec {
-	const budget = params.plan.budget as {
-		maxTurns: number;
-		maxGenerativeProcesses: number;
-		maxGrossTokens: number;
-		maxNewTokens: number;
-		maxWallClockMs: number;
-		maxNativeActivityEvents: number;
-		maxAdditionalUsd: number;
-	};
-	const acceptanceCriteria = params.plan.acceptanceCriteria as readonly string[];
-	const placeholderSha = "0".repeat(40);
-	const placeholderHash = "0".repeat(64);
-	return {
-		schemaVersion: 1,
-		missionContract: {
-			schemaVersion: 1,
-			missionId: String(params.plan.missionId),
-			objective: String(params.plan.objective),
-			acceptanceCriteria,
-			authorizedPaths: [...params.authorizedPaths],
-			dataClass: "D0",
-			budget,
-			deadline: { maxWallClockMs: budget.maxWallClockMs, deadlineAt: null },
-			eligibleExecutors: ["poda-pi-docker-fictitious-upstream"],
-			independentVerifier: {
-				verifierId: "poda-pellizco-two-phase/v1",
-				approvedRevisionRef: "PENDING_APPROVED_REVISION",
-				approvedRevisionSha: placeholderSha,
-				verifierArtifactPath: "src/poda/verifier/p07-5-protected-evaluator.cjs",
-				verifierArtifactSha256: placeholderHash,
-				runsOutsideExecutorAuthority: true,
-				executorCannotModifyVerifier: true,
-			},
-			humanInterventionLog: {
-				required: true,
-				requiredFields: ["operator", "authorizationReference", "decision"],
-			},
-			rollback: {
-				strategy: "discard_workspace",
-				snapshotRequired: true,
-				restorePaths: [...params.authorizedPaths],
-			},
-		},
-		authorization: {
-			operatorId: "PENDING_OPERATOR",
-			authorizationReference: "PENDING_AUTHORIZATION",
-			authorizedAt: new Date().toISOString(),
-		},
-		executor: {
-			executorId: "poda-pi-docker-fictitious-upstream",
-			harness: "pi",
-			provider: "poda-fake-upstream",
-			model: "poda-fake-chat",
-			piPackageDir: params.piPackageDir,
-			piVersion: "1.10.0",
-			tools: ["read", "write", "edit", "bash"],
-			imageTag: "node:24",
-			maxWallClockMs: 600_000,
-			memoryArmId: "main",
-		},
-		turns: [
-			{
-				prompt:
-					"The approved PODA observer mission plan is in the sanitized workspace. Implement only the read-only observer surface described by the protected acceptance criteria.",
-			},
-		],
-		upstream: {
-			mode: "fake_script",
-			script: [
-				{
-					type: "message",
-					text: "Prepared mission skeleton: replace this scripted response with the authorized operational transport only after separate LIVE approval.",
-					usage: { input: 50, cached: 0, output: 20 },
-				},
-			],
-			cacheSimulated: true,
-		},
-		verification: {
-			criteria: {
-				schemaVersion: 1,
-				missionId: String(params.plan.missionId),
-				authorizedPaths: [...params.authorizedPaths],
-				forbiddenPaths: ["package.json", "tsconfig.json", "src/poda/pellizco.ts", "src/poda/poda-budget-ledger.ts"],
-				requiredFiles: [],
-				commands: [{ id: "node-runtime", command: "node", args: ["--version"], timeoutMs: 10_000 }],
-			},
-			candidateExecutor: {
-				kind: "approved_revision",
-				repoRoot: process.cwd(),
-				approvedRevisionSha: placeholderSha,
-				artifactPath: "src/poda/verifier/p07-5-candidate-executor.cjs",
-				artifactSha256: placeholderHash,
-			},
-			evaluator: {
-				kind: "approved_revision",
-				repoRoot: process.cwd(),
-				approvedRevisionSha: placeholderSha,
-				artifactPath: "src/poda/verifier/p07-5-protected-evaluator.cjs",
-				artifactSha256: placeholderHash,
-			},
-		},
-		workspace: { kind: "existing", sourceDir: params.sanitizedOutputDir },
-		memory: {
-			armId: "main",
-			files: { "mission-note.txt": "PODA first mission memory arm. Observing must not consume inference.\n" },
-		},
-		cancelAfterMs: null,
-	};
-}
-
 function prepareFirstMission(args: string[]): number {
 	const outputDir = resolve(getOpt(args, "--output") ?? join(process.cwd(), "poda-first-mission"));
 	const sourceRepo = resolve(getOpt(args, "--source") ?? process.cwd());
+	const verifierRepo = resolve(getOpt(args, "--verifier-repo") ?? sourceRepo);
+	const approvedRevision = getOpt(args, "--approved-revision")?.trim() ?? "";
 	const asJson = args.includes("--json");
 	const sanitized = buildPodaSanitizedWorkspace({
 		sourceRepoRoot: sourceRepo,
 		outputDir: join(outputDir, "workspace"),
+		plan: PODA_OBSERVER_WORKSPACE_PLAN,
 	});
 	const planFile = join(outputDir, "poda-first-selfdev-readonly-observer.plan.json");
 	const missionFile = join(outputDir, "poda-first-selfdev-readonly-observer.mission.json");
+	const appData = process.env.APPDATA ?? "";
+	const detectedPiPackage = appData
+		? join(appData, "npm", "node_modules", "@earendil-works", "pi-coding-agent")
+		: "";
+	const piPackageDir =
+		getOpt(args, "--pi-package")
+		?? (detectedPiPackage && existsSync(detectedPiPackage) ? detectedPiPackage : "<PI_PACKAGE_DIR>");
+	const dependencySourceDir = resolve(getOpt(args, "--dependencies") ?? join(sourceRepo, "node_modules"));
+	const status = !sanitized.valid
+		? "blocked_by_sanitization"
+		: !approvedRevision
+			? "prepared_pending_approved_revision"
+			: "prepared_pending_operator_authorization";
 	const plan = {
 		schemaVersion: 1,
 		missionId: "poda-first-selfdev-readonly-observer",
-		status: sanitized.valid ? "prepared_pending_operator_authorization" : "blocked_by_sanitization",
+		status,
 		objective:
-			"Develop PODA's own read-only observability interface (Gentle Shell aesthetic, collapsible side cards, accumulated cost, per-executor live observation) without changing PODA policy, verifier or budget.",
+			"Develop PODA's first read-only observability interface from the sanitized dependency-closed workspace, preserving the Gentle Shell aesthetic and separating equivalent cost, real spend and quotas.",
 		acceptanceCriteria: [
-			"Build succeeds in the sanitized derived workspace.",
-			"Focused observer tests pass.",
-			"Protected repository gates required by the approved policy pass.",
-			"The observer is read-only: observing consumes no inference, alters no context and interrupts no session.",
-			"No file outside the authorized observer surface changes.",
+			"The sanitized workspace builds and the observer unit tests pass.",
+			"The protected randomized acceptance test passes top bar, collapsible side cards, conversation, per-agent streams, tools/events, quotas/tokens/cache/memory and Cerebelo/Pellizco surfaces.",
+			"Unknown cost/quota/cache values render as unknown, never zero or fabricated.",
+			"API-equivalent cost, real spend and quotas remain visibly separate.",
+			"Observing consumes no inference, alters no agent context and interrupts no session.",
+			"Empty files, missing exports, incomplete surfaces and hardcoded/fictitious output are rejected by El Pellizco.",
 		],
-		authorizedPaths: ["src/poda/observer/**"],
+		authorizedPaths: ["src/poda/observer/**", "test/poda-observer.test.ts"],
+		requiredFiles: PODA_OBSERVER_REQUIRED_FILES,
 		dataClass: sanitized.derivedDataClass,
 		budget: {
 			maxTurns: 8,
@@ -251,15 +186,33 @@ function prepareFirstMission(args: string[]): number {
 			maxWallClockMs: 900_000,
 			maxNativeActivityEvents: 120,
 			maxAdditionalUsd: 0,
+			providerCaps: { commandcode: { max5hPp: 5, maxWeeklyPp: 2 } },
+			reserve5hPct: 20,
+			reserveWeeklyPct: 25,
 		},
 		policy: {
-			upstreamMode: "fake_script_only_until_separate_live_authorization",
+			upstream: "commandcode_real_provider_prepared_inactive",
+			activation: "approved_activation_artifact_required",
 			noHostFallback: true,
-			noRealCredentials: true,
+			noRealCredentialsInWorker: true,
 			controllerOwnsMemoryWrites: true,
 			verifierRunsOutsideExecutorAuthority: true,
 			verifierMustComeFromApprovedRevision: true,
+			serviceWindowProvenance: "service_window_unpinned",
+			unknownModelRevisionAttribution: "none",
 		},
+		workspacePlan: PODA_OBSERVER_WORKSPACE_PLAN,
+		dependencyMount: {
+			source: dependencySourceDir,
+			target: "/workspace/node_modules",
+			readOnly: true,
+			present: existsSync(dependencySourceDir),
+		},
+		verificationCommands: [
+			"node node_modules/typescript/bin/tsc -p tsconfig.json",
+			"node --test dist/test/poda-observer.test.js",
+			"node /verifier/observer-acceptance.cjs",
+		],
 		uiDecisions: PODA_V01_UI_DECISIONS,
 		sanitizedWorkspace: {
 			valid: sanitized.valid,
@@ -271,44 +224,46 @@ function prepareFirstMission(args: string[]): number {
 			reasons: sanitized.reasons,
 		},
 		requiredBeforeRun: [
-			"Independently approve the mission contract, acceptance criteria, budget and verifier artifact in a protected revision.",
+			"Commit the corrected mission contract, protected acceptance script and verifier artifacts in an approved revision.",
 			"Fill approvedRevisionRef and approvedRevisionSha with that revision.",
-			"Provide an explicit operator authorization reference.",
-			"Replace the placeholder verifier/candidate artifact sources with the approved revision paths.",
+			"Independently approve the activation artifact bound to contract, revision, verifier/budget/policy hashes, RunId, operator and fresh quota.",
+			"Provide an explicit operator authorization reference and broker-only CommandCode credential.",
 		],
 		openPodaCommand: "idu-pi poda cockpit",
 		submitCommand:
-			`idu-pi poda mission run --mission "${missionFile}" --authorize <AUTHORIZATION_REF> --operator <OPERATOR_ID>`,
+			`idu-pi poda mission run --mission "${missionFile}" --authorize <AUTHORIZATION_REF> --operator <OPERATOR_ID> --follow`,
 		specFile: missionFile,
 		notExecuted: true,
 	};
 	writeJson(planFile, plan);
-	if (sanitized.valid) {
-		const appData = process.env.APPDATA ?? "";
-		const detectedPiPackage = appData
-			? join(appData, "npm", "node_modules", "@earendil-works", "pi-coding-agent")
-			: "";
-		const piPackageDir =
-			detectedPiPackage && existsSync(detectedPiPackage)
-				? detectedPiPackage
-				: "<PI_PACKAGE_DIR>";
-		writeJson(
-			missionFile,
-			buildPreparedMissionSpec({
-				plan: plan as unknown as Record<string, unknown>,
-				sanitizedOutputDir: sanitized.outputDir,
-				piPackageDir,
-				authorizedPaths: plan.authorizedPaths,
-			}),
-		);
+	if (sanitized.valid && approvedRevision) {
+		const spec = buildPodaObserverFirstMissionSpec({
+			verifierRepoRoot: verifierRepo,
+			approvedRevisionRef: "PODA-OBSERVER-APPROVED",
+			approvedRevisionSha: approvedRevision,
+			candidateExecutorArtifactPath: "src/poda/verifier/p07-5-candidate-executor.cjs",
+			evaluatorArtifactPath: "src/poda/verifier/p07-5-protected-evaluator.cjs",
+			observerAcceptanceArtifactPath: "src/poda/verifier/p07-5-observer-acceptance.cjs",
+			piPackageDir,
+			dependencySourceDir,
+			workspaceSourceDir: sanitized.outputDir,
+			operatorId: "PENDING_OPERATOR",
+			authorizationReference: "PENDING_AUTHORIZATION",
+			activation: null,
+		});
+		writeJson(missionFile, spec);
 	}
 	if (asJson) {
 		console.log(JSON.stringify(plan, null, 2));
 	} else {
 		console.log(describeSanitizedWorkspace(sanitized));
 		console.log("");
-		console.log(`First mission prepared (NOT executed): ${planFile}`);
-		console.log(`  runnable skeleton after approval: ${missionFile}`);
+		console.log(`First mission plan prepared (NOT executed): ${planFile}`);
+		if (sanitized.valid && approvedRevision) {
+			console.log(`  executable contract (inactive): ${missionFile}`);
+		} else {
+			console.log("  executable contract: not written (needs --approved-revision and a valid sanitized workspace)");
+		}
 		console.log(`  status: ${plan.status}`);
 		console.log(`  open PODA:    ${plan.openPodaCommand}`);
 		console.log(`  submit when authorized:`);
@@ -317,8 +272,147 @@ function prepareFirstMission(args: string[]): number {
 	return sanitized.valid ? 0 : 2;
 }
 
-function statusCommand(args: string[]): number {
+function prepareMinimalLiveMission(args: string[]): number {
+	const outputDir = resolve(getOpt(args, "--output") ?? join(process.cwd(), "poda-live-minimal"));
+	const sourceRepo = resolve(getOpt(args, "--source") ?? process.cwd());
+	const verifierRepo = resolve(getOpt(args, "--verifier-repo") ?? sourceRepo);
+	const approvedRevision = getOpt(args, "--approved-revision")?.trim() ?? "";
+	const asJson = args.includes("--json");
+	if (!approvedRevision) {
+		console.error("prepare-live requires --approved-revision <sha> for the protected verifier artifacts");
+		return 2;
+	}
+	const appData = process.env.APPDATA ?? "";
+	const detectedPiPackage = appData
+		? join(appData, "npm", "node_modules", "@earendil-works", "pi-coding-agent")
+		: "";
+	const piPackageDir =
+		getOpt(args, "--pi-package")
+		?? (detectedPiPackage && existsSync(detectedPiPackage) ? detectedPiPackage : "<PI_PACKAGE_DIR>");
+	const workspace = join(outputDir, "live-workspace");
+	mkdirSync(workspace, { recursive: true });
+	writeFileSync(join(workspace, "input.txt"), "PODA LIVE MINIMAL D0\nSynthetic data only.\n", "utf8");
+	const spec = buildPodaMinimalLiveMissionSpec({
+		verifierRepoRoot: verifierRepo,
+		approvedRevisionRef: "PODA-LIVE-MINIMAL-APPROVED",
+		approvedRevisionSha: approvedRevision,
+		candidateExecutorArtifactPath: "src/poda/verifier/p07-5-candidate-executor.cjs",
+		evaluatorArtifactPath: "src/poda/verifier/p07-5-protected-evaluator.cjs",
+		piPackageDir,
+		workspaceSourceDir: workspace,
+		operatorId: "PENDING_OPERATOR",
+		authorizationReference: "PENDING_AUTHORIZATION",
+		activation: null,
+	});
+	const missionFile = join(outputDir, "poda-live-minimal-d0.mission.json");
+	const activationFile = join(outputDir, "poda-live-minimal-d0.activation-template.json");
+	writeJson(missionFile, spec);
+	const activation = buildPodaLiveActivationTemplate({
+		missionContract: spec.missionContract,
+		policy: PODA_LIVE_MINIMAL_POLICY,
+		runId: "PENDING_RUN_ID",
+		operatorId: "PENDING_OPERATOR",
+		authorizationReference: "PENDING_AUTHORIZATION",
+		approvedRevisionRef: spec.missionContract.independentVerifier.approvedRevisionRef,
+		approvedRevisionSha: approvedRevision,
+		verifierArtifactSha256: spec.missionContract.independentVerifier.verifierArtifactSha256,
+		accountLabel: "PENDING_COMMANDCODE_ACCOUNT",
+		quotaSnapshot: null,
+	});
+	writeJson(activationFile, activation);
+	const report = {
+		schemaVersion: 1,
+		missionId: spec.missionContract.missionId,
+		status: "prepared_inactive",
+		missionFile,
+		activationTemplateFile: activationFile,
+		budget: PODA_LIVE_MINIMAL_BUDGET,
+		activationRequired: [
+			"operator + authorization reference",
+			"RunId",
+			"CommandCode account label",
+			"fresh quota observation before the turn",
+			"approved activation artifact hash",
+		],
+		openPodaCommand: "idu-pi poda cockpit",
+		submitCommand: `idu-pi poda mission run --mission "${missionFile}" --authorize <AUTHORIZATION_REF> --operator <OPERATOR_ID> --follow`,
+		notExecuted: true,
+	};
+	writeJson(join(outputDir, "poda-live-minimal-d0.plan.json"), report);
+	if (asJson) console.log(JSON.stringify(report, null, 2));
+	else {
+		console.log(`Minimal LIVE contract prepared (NOT executed): ${missionFile}`);
+		console.log(`Activation template (inactive, quota unknown/stale): ${activationFile}`);
+		console.log(`Budget: ${JSON.stringify(PODA_LIVE_MINIMAL_BUDGET)}`);
+		console.log(`Submit when authorized:`);
+		console.log(`  ${report.submitCommand}`);
+	}
+	return 0;
+}
+
+async function preflightCommand(args: string[]): Promise<number> {
+	const workspaceDir = getOpt(args, "--workspace");
+	const dependencySourceDir = getOpt(args, "--dependencies");
+	const missionDir = resolve(getOpt(args, "--mission-dir") ?? join(getIduHome(), "poda", "preflight"));
+	const asJson = args.includes("--json");
+	if (!workspaceDir || !dependencySourceDir) {
+		console.error("mission preflight requires --workspace <dir> and --dependencies <dir>");
+		return 2;
+	}
+	try {
+		const evidence = await runPodaObserverWorkspacePreflight({
+			workspaceDir: resolve(workspaceDir),
+			dependencySourceDir: resolve(dependencySourceDir),
+			missionDir,
+		});
+		writeJson(join(missionDir, "preflight.json"), evidence);
+		if (asJson) console.log(JSON.stringify(evidence, null, 2));
+		else {
+			console.log(`PODA workspace preflight: ${evidence.buildPassed ? "BUILD PASS" : "BUILD FAIL"}`);
+			console.log(`  workspace: ${evidence.workspaceDir}`);
+			console.log(`  dependencies present: ${evidence.dependencyPresent}`);
+			console.log(`  exit code: ${evidence.exitCode ?? "unknown"}`);
+			console.log(`  container removed: ${evidence.containerRemoved} | leftovers: ${evidence.leftoversFound}`);
+			console.log(`  base files: ${evidence.baseFiles.join(", ")}`);
+			console.log(`  evidence: ${join(missionDir, "preflight.json")}`);
+		}
+		return evidence.buildPassed && evidence.containerRemoved && !evidence.leftoversFound ? 0 : 1;
+	} catch (err) {
+		console.error(`workspace preflight failed: ${err instanceof Error ? err.message : String(err)}`);
+		return 1;
+	}
+}
+
+async function watchMission(args: string[]): Promise<number> {
 	const dir = getOpt(args, "--dir");
+	if (!dir) {
+		console.error("mission watch requires --dir <missionDir>");
+		return 2;
+	}
+	const missionDir = resolve(dir);
+	const journalPath = join(missionDir, "journal.jsonl");
+	const resultPath = join(missionDir, "mission-result.json");
+	const timeoutRaw = getOpt(args, "--timeout-ms");
+	const timeoutMs = timeoutRaw ? Number(timeoutRaw) : 0;
+	const started = Date.now();
+	let seen = 0;
+	while (true) {
+		const events = readPodaJournal(journalPath);
+		for (const event of events.slice(seen)) {
+			console.log(`[journal] ${event.type} ${JSON.stringify(event.data)}`);
+		}
+		seen = events.length;
+		if (existsSync(resultPath)) {
+			const result = JSON.parse(readFileSync(resultPath, "utf8")) as { operatorReport?: string };
+			if (result.operatorReport) console.log(result.operatorReport);
+			return 0;
+		}
+		if (timeoutMs > 0 && Date.now() - started >= timeoutMs) return 0;
+		await new Promise((resolveWait) => setTimeout(resolveWait, 250));
+	}
+}
+
+function statusCommand(args: string[]): number {	const dir = getOpt(args, "--dir");
 	const asJson = args.includes("--json");
 	if (!dir) {
 		console.error("mission status requires --dir <missionDir>");
@@ -346,6 +440,9 @@ export async function runPodaMissionCli(args: string[]): Promise<number> {
 	const command = args[0];
 	if (command === "run") return runMissionCommand(args.slice(1));
 	if (command === "prepare") return prepareFirstMission(args.slice(1));
+	if (command === "prepare-live") return prepareMinimalLiveMission(args.slice(1));
+	if (command === "preflight") return preflightCommand(args.slice(1));
+	if (command === "watch") return watchMission(args.slice(1));
 	if (command === "status") return statusCommand(args.slice(1));
 	console.error(`unknown mission command: ${command}`);
 	printMissionHelp();

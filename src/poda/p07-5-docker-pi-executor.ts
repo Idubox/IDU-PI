@@ -43,6 +43,8 @@ export interface PodaDockerPiExecutorOptions {
 	readonly expectedPiVersion?: string;
 	readonly imageTag?: string;
 	readonly memoryMount?: { readonly source: string; readonly target: string } | null;
+	/** Read-only approved dependency tree mounted into the workspace (e.g. node_modules). */
+	readonly dependencyMount?: { readonly source: string; readonly target: string } | null;
 	readonly maxWallClockMs: number;
 	readonly abortSignal?: AbortSignal;
 	readonly docker?: Docker;
@@ -504,6 +506,13 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 				mounts.push({
 					source: this.options.memoryMount.source,
 					target: this.options.memoryMount.target,
+					readOnly: true,
+				});
+			}
+			if (this.options.dependencyMount) {
+				mounts.push({
+					source: this.options.dependencyMount.source,
+					target: this.options.dependencyMount.target,
 					readOnly: true,
 				});
 			}

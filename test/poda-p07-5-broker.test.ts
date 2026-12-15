@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { P07_5_BROKER_SCRIPT, type PodaBrokerScriptStep } from "../src/poda/p07-5-operational-broker.js";
+import { P07_5_BROKER_SCRIPT, startPodaOperationalBroker, type PodaBrokerScriptStep } from "../src/poda/p07-5-operational-broker.js";
 
 function sha256(value: string): string {
 	return createHash("sha256").update(value).digest("hex");
@@ -267,6 +267,29 @@ test("P07.5 operational broker accounts an interrupted stream conservatively and
 	} finally {
 		await broker.stop();
 	}
+});
+
+test("P07.5 operational broker real mode refuses to start without an approved activation artifact", async () => {
+	const missionDir = mkdtempSync(join(tmpdir(), "poda-broker-real-refuse-"));
+	await assert.rejects(
+		startPodaOperationalBroker({
+			missionId: "real-refuse",
+			sessionId: "session",
+			executionId: "execution",
+			expectedModel: "poda-fake-chat",
+			workerToken: "token",
+			tokenExpiresAtEpochMs: Date.now() + 60_000,
+			deadlineEpochMs: Date.now() + 60_000,
+			budget: { maxGrossTokens: 1000, maxNewTokens: 1000 },
+			requestLimits: { maxBytes: 1024, maxConcurrent: 1, maxRequests: 2 },
+			script: [],
+			upstreamMode: "real_provider",
+			activation: null,
+			providerCredential: "broker-only-credential",
+			missionDir,
+		}),
+		/activation artifact is required/,
+	);
 });
 
 test("P07.5 operational broker deadline cancels an in-flight stream", async () => {

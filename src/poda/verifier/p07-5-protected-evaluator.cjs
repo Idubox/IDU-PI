@@ -64,6 +64,10 @@ function main() {
 			checks.requiredFilesPresent = false;
 			reasons.push('required file hash mismatch: ' + file.path);
 		}
+		if (typeof file.minBytes === 'number' && Number(entry.sizeBytes || 0) < file.minBytes) {
+			checks.requiredFilesPresent = false;
+			reasons.push('required file is too small (empty/incomplete): ' + file.path);
+		}
 	}
 
 	const changedFiles = Array.isArray(input.changedFiles) ? input.changedFiles : [];
@@ -132,6 +136,7 @@ function main() {
 	};
 	fs.writeFileSync(OUTPUT_PATH, JSON.stringify(verdict, null, 2));
 	console.log('PODA_PROTECTED_EVALUATION_DONE');
+	process.exitCode = verdict.passed ? 0 : 1;
 }
 
 try {

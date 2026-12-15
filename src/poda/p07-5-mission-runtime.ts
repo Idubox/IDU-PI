@@ -40,14 +40,22 @@ import {
 	type PodaTwoPhaseVerificationEvidence,
 	type PodaVerifierArtifactSource,
 	type PodaVerifierCriteria,
+	type PodaVerifierProtectedArtifact,
 } from "./p07-5-two-phase-verifier.js";
-import { PodaEventJournal } from "./poda-event-journal.js";
+import {
+	PodaEventJournal,
+} from "./poda-event-journal.js";
 import {
 	validatePodaMissionContract,
 	type PodaMissionBudget,
 	type PodaMissionContract,
 } from "./poda-mission-contract.js";
 import { parsePodaWorkerMemoryProposals } from "./poda-memory-policy.js";
+import {
+	evaluatePodaLiveReadiness,
+	type PodaLiveActivationEnvelope,
+} from "./p07-5-live-readiness.js";
+import type { QuotaSnapshot } from "../types.js";
 import { loadPodaProtectedAnchorFromRevision } from "./poda-protected-anchor.js";
 import {
 	buildPellizcoConstitution,
@@ -72,7 +80,7 @@ export interface PodaV01MissionAuthorization {
 export interface PodaV01ExecutorSpec {
 	readonly executorId: string;
 	readonly harness: "pi";
-	readonly provider: "poda-fake-upstream";
+	readonly provider: "poda-fake-upstream" | "commandcode";
 	readonly model: string;
 	readonly piPackageDir: string;
 	readonly piVersion?: string;
@@ -81,12 +89,16 @@ export interface PodaV01ExecutorSpec {
 	readonly maxWallClockMs: number;
 	/** Optional mission memory arm mounted read-only at /memory. */
 	readonly memoryArmId?: string;
+	/** Read-only approved dependency tree mounted at /workspace/node_modules. */
+	readonly dependencySourceDir?: string;
 }
 
 export interface PodaV01MissionVerificationSpec {
 	readonly criteria: PodaVerifierCriteria;
 	readonly candidateExecutor: PodaVerifierArtifactSource;
 	readonly evaluator: PodaVerifierArtifactSource;
+	readonly protectedArtifacts?: readonly PodaVerifierProtectedArtifact[];
+	readonly dependencySourceDir?: string | null;
 }
 
 export interface PodaV01MissionSpec {
@@ -95,11 +107,19 @@ export interface PodaV01MissionSpec {
 	readonly authorization: PodaV01MissionAuthorization;
 	readonly executor: PodaV01ExecutorSpec;
 	readonly turns: readonly { readonly prompt: string }[];
-	readonly upstream: {
-		readonly mode: "fake_script";
-		readonly script: readonly PodaBrokerScriptStep[];
-		readonly cacheSimulated: true;
-	};
+	readonly upstream:
+		| {
+				readonly mode: "fake_script";
+				readonly script: readonly PodaBrokerScriptStep[];
+				readonly cacheSimulated: true;
+		  }
+		| {
+				readonly mode: "real_provider";
+				readonly activation: PodaLiveActivationEnvelope | null;
+				readonly policy: unknown;
+				readonly quotaSnapshot: QuotaSnapshot | null;
+				readonly cacheSimulated: false;
+		  };
 	readonly verification: PodaV01MissionVerificationSpec;
 	readonly workspace:
 		| { readonly kind: "fixture"; readonly initialFiles: Readonly<Record<string, string>> }
@@ -208,6 +228,8 @@ class PodaTwoPhaseVerificationAdapter implements PodaVerifierAdapter {
 			readonly criteria: PodaVerifierCriteria;
 			readonly candidateExecutor: PodaVerifierArtifactSource;
 			readonly evaluator: PodaVerifierArtifactSource;
+			readonly protectedArtifacts?: readonly PodaVerifierProtectedArtifact[];
+			readonly dependencySourceDir?: string | null;
 			readonly docker: Docker;
 			readonly abortSignal?: AbortSignal;
 		},
@@ -249,6 +271,8 @@ class PodaTwoPhaseVerificationAdapter implements PodaVerifierAdapter {
 			criteria: this.options.criteria,
 			candidateExecutorSource: this.options.candidateExecutor,
 			evaluatorSource: this.options.evaluator,
+			protectedArtifacts: this.options.protectedArtifacts,
+			dependencySourceDir: this.options.dependencySourceDir,
 			docker: this.options.docker,
 		});
 		this.lastEvidence = evidence;
@@ -295,6 +319,7 @@ function validateAuthorization(
 	spec: PodaV01MissionSpec,
 	operatorId: string,
 	authorizationReference: string,
+	brokerCredentialPresent: boolean,
 ): string[] {
 	const reasons: string[] = [];
 	if (!operatorId.trim()) reasons.push("operator identity is required");
@@ -308,12 +333,35 @@ function validateAuthorization(
 	if (!Number.isFinite(Date.parse(spec.authorization.authorizedAt))) {
 		reasons.push("mission authorization timestamp is invalid");
 	}
-	if (spec.executor.harness !== "pi" || spec.executor.provider !== "poda-fake-upstream") {
-		reasons.push("P07.5 only authorizes the isolated Pi executor with the fictitious upstream");
+	if (spec.executor.harness !== "pi") {
+		reasons.push("only the isolated Pi executor is authorized");
 	}
-	if (spec.upstream.mode !== "fake_script") {
-		reasons.push("P07.5 forbids any real provider upstream");
+	if (spec.upstream.mode === "fake_script") {
+		if (spec.executor.provider !== "poda-fake-upstream") {
+			reasons.push("fake-script upstream requires the fictitious provider identity");
+		}
+		return [...new Set(reasons)];
 	}
+	if (spec.executor.provider !== "commandcode") {
+		reasons.push("real-provider upstream requires the CommandCode provider identity");
+	}
+	if (!spec.upstream.activation) {
+		reasons.push("real-provider activation artifact is missing; environment flags are not authorization");
+		return [...new Set(reasons)];
+	}
+	const readiness = evaluatePodaLiveReadiness({
+		envelope: spec.upstream.activation,
+		missionContract: spec.missionContract,
+		policy: spec.upstream.policy,
+		approvedRevisionRef: spec.missionContract.independentVerifier.approvedRevisionRef,
+		approvedRevisionSha: spec.missionContract.independentVerifier.approvedRevisionSha,
+		verifierArtifactSha256: spec.missionContract.independentVerifier.verifierArtifactSha256,
+		quotaSnapshot: spec.upstream.quotaSnapshot,
+		brokerCredentialPresent,
+		workerEnvKeys: [],
+		brokerEnvKeys: [],
+	});
+	reasons.push(...readiness.reasons);
 	return [...new Set(reasons)];
 }
 
@@ -523,6 +571,10 @@ export async function runPodaV01Mission(options: {
 	readonly docker?: Docker;
 	readonly nowFn?: () => string;
 	readonly abortSignal?: AbortSignal;
+	/** Broker-only CommandCode credential. Never written into the worker. */
+	readonly brokerProviderCredential?: string;
+	/** Fresh CommandCode quota reader; required before every real-provider turn. */
+	readonly quotaReader?: () => Promise<QuotaSnapshot>;
 	readonly onJournal?: (event: { type: string; data: Record<string, unknown> }) => void;
 }): Promise<PodaV01MissionResult | PodaV01MissionRejection> {
 	const docker = options.docker ?? runDocker;
@@ -533,7 +585,11 @@ export async function runPodaV01Mission(options: {
 		spec,
 		options.operatorId,
 		options.authorizationReference,
+		Boolean(options.brokerProviderCredential),
 	);
+	if (spec.upstream.mode === "real_provider" && !options.quotaReader) {
+		authorizationReasons.push("real-provider mission requires a fresh quota reader before every turn");
+	}
 	const contractValidation = validatePodaMissionContract(spec.missionContract);
 	if (authorizationReasons.length > 0 || !contractValidation.valid) {
 		return {
@@ -658,6 +714,7 @@ export async function runPodaV01Mission(options: {
 			savePodaBudgetLedger(ledgerPath, ledger, now());
 		}
 
+		const upstreamMode = spec.upstream.mode;
 		broker = await startPodaOperationalBroker({
 			missionId,
 			sessionId,
@@ -675,8 +732,11 @@ export async function runPodaV01Mission(options: {
 				maxConcurrent: 1,
 				maxRequests: Math.max(4, spec.missionContract.budget.maxTurns * 4),
 			},
-			script: spec.upstream.script,
-			upstreamMode: "fake_script",
+			script: spec.upstream.mode === "fake_script" ? spec.upstream.script : [],
+			upstreamMode,
+			activation: spec.upstream.mode === "real_provider" ? spec.upstream.activation : null,
+			providerCredential:
+				spec.upstream.mode === "real_provider" ? options.brokerProviderCredential : undefined,
 			missionDir,
 			docker,
 		});
@@ -704,7 +764,7 @@ export async function runPodaV01Mission(options: {
 			brokerId: broker.brokerId,
 			containerName: broker.containerName,
 			networkName: broker.networkName,
-			upstreamMode: "fake_script",
+			upstreamMode,
 			realProviderCalls: 0,
 			tokenExpiresAtEpochMs: deadlineEpochMs + 30_000,
 			brokerInspect: brokerConfig
@@ -729,6 +789,9 @@ export async function runPodaV01Mission(options: {
 			expectedPiVersion: spec.executor.piVersion ?? "1.10.0",
 			imageTag: spec.executor.imageTag,
 			memoryMount: memoryArm ? { source: memoryArm, target: "/memory" } : null,
+			dependencyMount: spec.executor.dependencySourceDir
+				? { source: spec.executor.dependencySourceDir, target: "/workspace/node_modules" }
+				: null,
 			maxWallClockMs: spec.executor.maxWallClockMs,
 			abortSignal: abortController.signal,
 			docker,
@@ -757,6 +820,8 @@ export async function runPodaV01Mission(options: {
 			criteria: spec.verification.criteria,
 			candidateExecutor: spec.verification.candidateExecutor,
 			evaluator: spec.verification.evaluator,
+			protectedArtifacts: spec.verification.protectedArtifacts,
+			dependencySourceDir: spec.verification.dependencySourceDir,
 			docker,
 			abortSignal: abortController.signal,
 		});
@@ -816,6 +881,32 @@ export async function runPodaV01Mission(options: {
 
 		for (let index = 0; index < spec.turns.length; index += 1) {
 			if (abortController.signal.aborted) break;
+			if (spec.upstream.mode === "real_provider") {
+				try {
+					const snapshot = await options.quotaReader!();
+					const capturedAt = Date.parse(snapshot.capturedAt);
+					const fresh =
+						!snapshot.stale &&
+						Number.isFinite(capturedAt) &&
+						Date.now() - capturedAt >= 0 &&
+						Date.now() - capturedAt <= 10 * 60_000;
+					if (!fresh) {
+						reasons.push("fresh CommandCode quota is unavailable before the turn");
+						abort("quota_stale");
+						break;
+					}
+					emit("quota_observed", {
+						turn: index + 1,
+						capturedAt: snapshot.capturedAt,
+						stale: snapshot.stale,
+						meters: Object.keys(snapshot.meters).length,
+					});
+				} catch (err) {
+					reasons.push(`fresh quota read failed: ${err instanceof Error ? err.message : String(err)}`);
+					abort("quota_read_failed");
+					break;
+				}
+			}
 			const turn = index + 1;
 			emit("turn_started", { turn, promptBytes: Buffer.byteLength(spec.turns[index].prompt) });
 			const candidate = buildCandidate(spec);
@@ -933,6 +1024,23 @@ export async function runPodaV01Mission(options: {
 		const brokerRejections = accounting.filter((record) => record.status === "rejected");
 		for (const rejection of brokerRejections) {
 			reasons.push(`broker rejected request: ${String(rejection.reason ?? "unknown")}`);
+		}
+		if (spec.upstream.mode === "real_provider") {
+			const unobserved = accounting.filter(
+				(record) =>
+					record.status === "completed" &&
+					(record.usage as { observed?: boolean } | undefined)?.observed !== true,
+			);
+			if (unobserved.length > 0) {
+				reasons.push("provider usage was not observed for one or more completed requests");
+			}
+			const realCalls = accounting.reduce(
+				(sum, record) => sum + (typeof record.realProviderCalls === "number" ? record.realProviderCalls : 0),
+				0,
+			);
+			if (realCalls === 0 && turnResults.length > 0) {
+				reasons.push("real provider call was not observed");
+			}
 		}
 		let statusSnapshot = broker.readStatus();
 		if (cancelReason) {
@@ -1127,7 +1235,7 @@ export async function runPodaV01Mission(options: {
 			verification: verifierAdapter?.lastEvidence ?? null,
 			pellizco: null,
 			broker: {
-				upstreamMode: "fake_script",
+				upstreamMode: spec.upstream.mode,
 				realProviderCalls: 0,
 				requests: broker?.readAccounting() ?? [],
 				cleanup: brokerCleanup,

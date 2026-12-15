@@ -1,0 +1,397 @@
+/**
+ * PODA v0.1 — executable (but inactive) first self-development mission and
+ * minimal LIVE test contracts.
+ *
+ * The first mission's deliverables are verified by protected build/tests and a
+ * randomized protected acceptance script; an empty, incomplete or hardcoded UI
+ * cannot pass. The minimal LIVE contract is synthetic D0, one turn, and stays
+ * inactive until an approved activation artifact exists.
+ */
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { PodaV01MissionSpec } from "./p07-5-mission-runtime.js";
+import type { PodaVerifierArtifactSource, PodaVerifierCriteria } from "./p07-5-two-phase-verifier.js";
+import type { PodaSanitizedSelfDevWorkspacePlan } from "./poda-mission-contract.js";
+import type {
+	PodaLiveActivationEnvelope,
+} from "./p07-5-live-readiness.js";
+import {
+	PODA_LIVE_MINIMAL_BUDGET,
+	PODA_LIVE_MINIMAL_POLICY,
+	PODA_LIVE_PROVIDER_IDENTITY,
+	PODA_LIVE_SERVICE_WINDOW_PROVENANCE,
+} from "./p07-5-live-readiness.js";
+
+export const PODA_OBSERVER_MISSION_ID = "poda-first-selfdev-readonly-observer";
+export const PODA_LIVE_MINIMAL_MISSION_ID = "poda-live-minimal-d0";
+
+export const PODA_OBSERVER_REQUIRED_FILES = Object.freeze([
+	{ path: "src/poda/observer/index.ts", minBytes: 120 },
+	{ path: "src/poda/observer/observer-model.ts", minBytes: 600 },
+	{ path: "src/poda/observer/observer-render.ts", minBytes: 600 },
+	{ path: "src/poda/observer/observer-html.ts", minBytes: 300 },
+	{ path: "test/poda-observer.test.ts", minBytes: 300 },
+]);
+
+export const PODA_OBSERVER_AUTHORIZED_PATHS = Object.freeze([
+	"src/poda/observer/**",
+	"test/poda-observer.test.ts",
+]);
+
+export const PODA_OBSERVER_WORKSPACE_PLAN: PodaSanitizedSelfDevWorkspacePlan = Object.freeze({
+	schemaVersion: 1,
+	missionId: PODA_OBSERVER_MISSION_ID,
+	sourceRepoRole: "approved_snapshot_source_only",
+	sourceRepoClassifiedAsD0: false,
+	derivedWorkspaceKind: "isolated_copy_without_git_history_secrets_or_global_config",
+	sourceAllowlist: Object.freeze([
+		"package.json",
+		"tsconfig.json",
+		"src/poda/poda-observer-contract.ts",
+		"src/poda/poda-event-journal.ts",
+		"docs/poda/poda-mission-contract.md",
+	]),
+	authorizedNewDirectories: Object.freeze(["src/poda/observer", "test"]),
+	excludedPatterns: Object.freeze([
+		".git/**",
+		".env",
+		".env.*",
+		"**/*secret*",
+		"**/*.key",
+		"**/*.pem",
+		"**/auth.json",
+		"**/credentials*",
+		"**/node_modules/**",
+		"dist/**",
+		"openspec/**",
+		"odd/**",
+		"C:/Users/**",
+		"/home/**",
+		"src/poda/verifier/**",
+		"src/poda/pellizco.ts",
+		"src/poda/poda-budget-ledger.ts",
+	]),
+	requiresSecretAndPiiScan: true,
+	requiresExplicitDataClassAssignmentAfterSanitization: true,
+	proposedDerivedWorkspaceDataClass: "D0",
+	notes: Object.freeze([
+		"Only the explicit observer dependency closure is copied; node_modules is mounted read-only from the approved dependency store.",
+		"Protected verifier artifacts, secrets, private memories and the rest of the repository are never copied.",
+		"The derived copy receives D0 only after a clean secret/PII scan; the source repository remains outside mission authorization.",
+		"Build and tests must run in the derived workspace before the mission is authorized.",
+	]),
+});
+
+function sha256File(path: string): string {
+	return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
+function artifactSource(params: {
+	repoRoot: string;
+	revisionSha: string;
+	artifactPath: string;
+}): PodaVerifierArtifactSource {
+	return {
+		kind: "approved_revision",
+		repoRoot: params.repoRoot,
+		approvedRevisionSha: params.revisionSha,
+		artifactPath: params.artifactPath,
+		artifactSha256: sha256File(join(params.repoRoot, params.artifactPath)),
+	};
+}
+
+export interface PodaObserverMissionBuildOptions {
+	readonly verifierRepoRoot: string;
+	readonly approvedRevisionRef: string;
+	readonly approvedRevisionSha: string;
+	readonly candidateExecutorArtifactPath: string;
+	readonly evaluatorArtifactPath: string;
+	readonly observerAcceptanceArtifactPath: string;
+	readonly piPackageDir: string;
+	readonly dependencySourceDir: string;
+	readonly workspaceSourceDir: string;
+	readonly operatorId: string;
+	readonly authorizationReference: string;
+	readonly activation: PodaLiveActivationEnvelope | null;
+}
+
+function observerCriteria(missionId: string): PodaVerifierCriteria {
+	return {
+		schemaVersion: 1,
+		missionId,
+		authorizedPaths: [...PODA_OBSERVER_AUTHORIZED_PATHS],
+		forbiddenPaths: [
+			"package.json",
+			"tsconfig.json",
+			"src/poda/poda-observer-contract.ts",
+			"src/poda/poda-event-journal.ts",
+			"src/poda/verifier/observer-acceptance.cjs",
+		],
+		generatedPaths: ["dist/**"],
+		requiredFiles: PODA_OBSERVER_REQUIRED_FILES.map((file) => ({
+			path: file.path,
+			minBytes: file.minBytes,
+		})),
+		commands: [
+			{ id: "typescript-build", command: "node", args: ["node_modules/typescript/bin/tsc", "-p", "tsconfig.json"], timeoutMs: 120_000 },
+			{ id: "observer-unit-tests", command: "node", args: ["--test", "dist/test/poda-observer.test.js"], timeoutMs: 120_000 },
+			{ id: "observer-protected-acceptance", command: "node", args: ["/verifier/observer-acceptance.cjs"], timeoutMs: 120_000 },
+		],
+	};
+}
+
+export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBuildOptions): PodaV01MissionSpec {
+	const evaluator = artifactSource({
+		repoRoot: options.verifierRepoRoot,
+		revisionSha: options.approvedRevisionSha,
+		artifactPath: options.evaluatorArtifactPath,
+	});
+	const acceptance = artifactSource({
+		repoRoot: options.verifierRepoRoot,
+		revisionSha: options.approvedRevisionSha,
+		artifactPath: options.observerAcceptanceArtifactPath,
+	});
+	const budget = {
+		maxTurns: 8,
+		maxGenerativeProcesses: 8,
+		maxGrossTokens: 400_000,
+		maxNewTokens: 80_000,
+		maxWallClockMs: 900_000,
+		maxNativeActivityEvents: 120,
+		maxAdditionalUsd: 0,
+		providerCaps: { commandcode: { max5hPp: 5, maxWeeklyPp: 2 } },
+		reserve5hPct: 20,
+		reserveWeeklyPct: 25,
+	};
+	return {
+		schemaVersion: 1,
+		missionContract: {
+			schemaVersion: 1,
+			missionId: PODA_OBSERVER_MISSION_ID,
+			objective:
+				"Develop PODA's first read-only observability interface from the sanitized dependency-closed workspace, preserving the Gentle Shell terminal aesthetic and separating equivalent cost, real spend and quotas.",
+			acceptanceCriteria: [
+				"The sanitized workspace builds and the observer unit tests pass.",
+				"The protected randomized acceptance script passes: top bar, collapsible side cards, conversation, per-agent streams, tools/events, quotas/tokens/cache/memory and Cerebelo/El Pellizco surfaces are present.",
+				"Unknown quota/cost/cache values render as unknown, never as zero or fabricated values.",
+				"API-equivalent cost, real spend and quotas remain visibly separate.",
+				"Observing consumes no inference, alters no agent context and interrupts no session.",
+				"Empty files, missing exports, incomplete surfaces and hardcoded/fictitious output are rejected by El Pellizco.",
+			],
+			authorizedPaths: [...PODA_OBSERVER_AUTHORIZED_PATHS],
+			dataClass: "D0",
+			budget,
+			deadline: { maxWallClockMs: budget.maxWallClockMs, deadlineAt: null },
+			eligibleExecutors: ["pi-commandcode-deepseek-v4.1-flash"],
+			independentVerifier: {
+				verifierId: "poda-pellizco-two-phase/v1",
+				approvedRevisionRef: options.approvedRevisionRef,
+				approvedRevisionSha: options.approvedRevisionSha,
+				verifierArtifactPath: options.evaluatorArtifactPath,
+				verifierArtifactSha256: evaluator.artifactSha256,
+				runsOutsideExecutorAuthority: true,
+				executorCannotModifyVerifier: true,
+			},
+			humanInterventionLog: {
+				required: true,
+				requiredFields: ["operator", "authorizationReference", "decision"],
+			},
+			rollback: {
+				strategy: "discard_workspace",
+				snapshotRequired: true,
+				restorePaths: [...PODA_OBSERVER_AUTHORIZED_PATHS],
+			},
+		},
+		authorization: {
+			operatorId: options.operatorId,
+			authorizationReference: options.authorizationReference,
+			authorizedAt: new Date().toISOString(),
+		},
+		executor: {
+			executorId: "pi-commandcode-deepseek-v4.1-flash",
+			harness: "pi",
+			provider: "commandcode",
+			model: PODA_LIVE_PROVIDER_IDENTITY.modelAlias,
+			piPackageDir: options.piPackageDir,
+			piVersion: "1.10.0",
+			tools: ["read", "write", "edit"],
+			imageTag: "node:24",
+			maxWallClockMs: 240_000,
+			memoryArmId: "main",
+			dependencySourceDir: options.dependencySourceDir,
+		},
+		turns: [
+			{ prompt: "Read the observer contract and mission plan in the sanitized workspace. Implement the pure observer view model, incremental journal application, and its unit tests. Do not consume inference from the observer." },
+			{ prompt: "Implement the terminal renderer with the top bar, collapsible side cards, central conversation, per-agent streams, tools/events and quotas/tokens/cache/memory/Cerebelo/Pellizco surfaces. Preserve unknown values as unknown and keep equivalent cost, real spend and quotas separate." },
+			{ prompt: "Implement the HTML renderer with the same required sections and data-card markers, plus randomized/streaming-safe rendering. Run the build and unit tests and fix failures within the authorized paths." },
+			{ prompt: "Final verification pass: build, unit tests, protected acceptance, and report what remains unknown. Do not modify protected dependencies, package.json, tsconfig or verifier artifacts." },
+		],
+		upstream: {
+			mode: "real_provider",
+			activation: options.activation,
+			policy: PODA_LIVE_MINIMAL_POLICY,
+			quotaSnapshot: null,
+			cacheSimulated: false,
+		},
+		verification: {
+			criteria: observerCriteria(PODA_OBSERVER_MISSION_ID),
+			candidateExecutor: artifactSource({
+				repoRoot: options.verifierRepoRoot,
+				revisionSha: options.approvedRevisionSha,
+				artifactPath: options.candidateExecutorArtifactPath,
+			}),
+			evaluator,
+			protectedArtifacts: [{ source: acceptance, targetName: "observer-acceptance.cjs" }],
+			dependencySourceDir: options.dependencySourceDir,
+		},
+		workspace: { kind: "existing", sourceDir: options.workspaceSourceDir },
+		memory: {
+			armId: "main",
+			files: {
+				"mission-note.txt": "PODA first self-development mission. The observer must remain read-only and consume no inference.\n",
+			},
+		},
+		cancelAfterMs: null,
+	};
+}
+
+function liveCriteria(missionId: string): PodaVerifierCriteria {
+	return {
+		schemaVersion: 1,
+		missionId,
+		authorizedPaths: ["live-minimal-output.txt"],
+		forbiddenPaths: ["input.txt"],
+		requiredFiles: [{ path: "live-minimal-output.txt", minBytes: 1 }],
+		commands: [
+			{
+				id: "minimal-output-nonempty",
+				command: "node",
+				args: [
+					"-e",
+					"const fs=require('fs');const t=fs.readFileSync('live-minimal-output.txt','utf8').trim();if(!t)process.exit(1);",
+				],
+				timeoutMs: 10_000,
+			},
+		],
+	};
+}
+
+export interface PodaMinimalLiveBuildOptions {
+	readonly verifierRepoRoot: string;
+	readonly approvedRevisionRef: string;
+	readonly approvedRevisionSha: string;
+	readonly candidateExecutorArtifactPath: string;
+	readonly evaluatorArtifactPath: string;
+	readonly piPackageDir: string;
+	readonly workspaceSourceDir: string;
+	readonly operatorId: string;
+	readonly authorizationReference: string;
+	readonly activation: PodaLiveActivationEnvelope | null;
+}
+
+export function buildPodaMinimalLiveMissionSpec(options: PodaMinimalLiveBuildOptions): PodaV01MissionSpec {
+	const evaluator = artifactSource({
+		repoRoot: options.verifierRepoRoot,
+		revisionSha: options.approvedRevisionSha,
+		artifactPath: options.evaluatorArtifactPath,
+	});
+	return {
+		schemaVersion: 1,
+		missionContract: {
+			schemaVersion: 1,
+			missionId: PODA_LIVE_MINIMAL_MISSION_ID,
+			objective:
+				"Minimal synthetic D0 LIVE test: one real CommandCode response through real Pi in Docker, one native tool, streaming, observed usage/identity, fresh quota and independent verification.",
+			acceptanceCriteria: [
+				"One real generative response is received through the broker.",
+				"Pi executes at least one native tool and creates the authorized output file.",
+				"Streaming is observed end to end.",
+				"Input, cached and output tokens are observed from the provider.",
+				"Provider response identity matches the approved account/provider/model alias.",
+				"Fresh quotas are read before the turn and observed after it.",
+				"El Pellizco independently verifies the synthetic output.",
+				"Mission containers are removed and the broker token is revoked at close.",
+			],
+			authorizedPaths: ["live-minimal-output.txt"],
+			dataClass: "D0",
+			budget: { ...PODA_LIVE_MINIMAL_BUDGET },
+			deadline: { maxWallClockMs: PODA_LIVE_MINIMAL_BUDGET.maxWallClockMs, deadlineAt: null },
+			eligibleExecutors: ["pi-commandcode-deepseek-v4.1-flash"],
+			independentVerifier: {
+				verifierId: "poda-pellizco-two-phase/v1",
+				approvedRevisionRef: options.approvedRevisionRef,
+				approvedRevisionSha: options.approvedRevisionSha,
+				verifierArtifactPath: options.evaluatorArtifactPath,
+				verifierArtifactSha256: evaluator.artifactSha256,
+				runsOutsideExecutorAuthority: true,
+				executorCannotModifyVerifier: true,
+			},
+			humanInterventionLog: {
+				required: true,
+				requiredFields: ["operator", "authorizationReference", "decision"],
+			},
+			rollback: {
+				strategy: "discard_workspace",
+				snapshotRequired: true,
+				restorePaths: ["live-minimal-output.txt"],
+			},
+		},
+		authorization: {
+			operatorId: options.operatorId,
+			authorizationReference: options.authorizationReference,
+			authorizedAt: new Date().toISOString(),
+		},
+		executor: {
+			executorId: "pi-commandcode-deepseek-v4.1-flash",
+			harness: "pi",
+			provider: "commandcode",
+			model: PODA_LIVE_PROVIDER_IDENTITY.modelAlias,
+			piPackageDir: options.piPackageDir,
+			piVersion: "1.10.0",
+			tools: ["read", "write", "edit"],
+			imageTag: "node:24",
+			maxWallClockMs: 180_000,
+			memoryArmId: "main",
+		},
+		turns: [
+			{
+				prompt:
+					"Synthetic D0 LIVE test. Read input.txt, use a native tool to create live-minimal-output.txt with a short non-empty summary, then give a brief final response. Do not access any other resource.",
+			},
+		],
+		upstream: {
+			mode: "real_provider",
+			activation: options.activation,
+			policy: PODA_LIVE_MINIMAL_POLICY,
+			quotaSnapshot: null,
+			cacheSimulated: false,
+		},
+		verification: {
+			criteria: liveCriteria(PODA_LIVE_MINIMAL_MISSION_ID),
+			candidateExecutor: artifactSource({
+				repoRoot: options.verifierRepoRoot,
+				revisionSha: options.approvedRevisionSha,
+				artifactPath: options.candidateExecutorArtifactPath,
+			}),
+			evaluator,
+		},
+		workspace: {
+			kind: "existing",
+			sourceDir: options.workspaceSourceDir,
+		},
+		memory: {
+			armId: "main",
+			files: { "mission-note.txt": "PODA minimal LIVE D0 test. Synthetic data only.\n" },
+		},
+		cancelAfterMs: null,
+	};
+}
+
+export const PODA_FIRST_MISSION_POLICY = Object.freeze({
+	serviceWindowProvenance: PODA_LIVE_SERVICE_WINDOW_PROVENANCE,
+	unknownModelRevisionAttribution: "none",
+	policyPromotionAllowed: false,
+	observerIsReadOnly: true,
+	observerConsumesInference: false,
+});

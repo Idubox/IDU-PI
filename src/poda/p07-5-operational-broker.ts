@@ -14,8 +14,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { LAB_LABEL, removeLab, runDocker, type Docker } from "../lab.js";
+import { LAB_LABEL, PROXY_SCRIPT, removeLab, runDocker, type Docker } from "../lab.js";
 import { buildP07HardenedDockerCreateArgs, resolveP07ImmutableLocalImage } from "./p07-docker-isolation.js";
+import type { PodaLiveActivationEnvelope } from "./p07-5-live-readiness.js";
 
 const PROVIDER_ROUTE = "/provider/v1/chat/completions";
 const BROKER_PORT = 8787;
@@ -23,6 +24,8 @@ const BROKER_PORT = 8787;
 export const P07_5_BROKER_SCRIPT = String.raw`'use strict';
 const http = require('http');
 const https = require('https');
+const net = require('net');
+const tls = require('tls');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -310,30 +313,204 @@ function writeRaw(res, text) {
   return true;
 }
 
-function proxyRealProvider() {
-  // Prepared only. Never reached in P07.5: CONFIG.upstream.mode is forced to
-  // fake_script, and real mode refuses to start without the operator flag and
-  // a broker-only credential.
-  return new Promise((resolve, reject) => {
-    if (CONFIG.upstream.allowedHost !== 'api.commandcode.ai') {
-      reject(new Error('real provider host is not the authorized provider'));
-      return;
-    }
-    const credential = process.env.PODA_PROVIDER_CREDENTIAL;
-    if (!credential) {
-      reject(new Error('broker-only provider credential missing'));
-      return;
-    }
-    realProviderCalls += 1;
-    const req = https.request({
-      host: CONFIG.upstream.allowedHost,
-      port: 443,
-      path: CONFIG.upstream.providerPath || '/v1/chat/completions',
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + credential }
-    }, resolve);
-    req.on('error', reject);
-    req.end();
+function openProxyTunnel(callback) {
+  const proxy = CONFIG.upstream.proxy;
+  const host = CONFIG.upstream.allowedHost;
+  if (!proxy || proxy.host !== 'egress-proxy') {
+    callback(new Error('allowlist egress proxy is not configured'));
+    return;
+  }
+  const socket = net.connect(Number(proxy.port) || 8080, proxy.host);
+  let settled = false;
+  const fail = (err) => { if (settled) return; settled = true; try { socket.destroy(); } catch (_) {} callback(err); };
+  socket.once('error', fail);
+  socket.once('connect', () => {
+    socket.write('CONNECT ' + host + ':443 HTTP/1.1\r\nHost: ' + host + ':443\r\n\r\n');
+  });
+  let header = '';
+  const onData = (chunk) => {
+    header += chunk.toString('latin1');
+    if (!header.includes('\r\n\r\n')) return;
+    socket.removeListener('data', onData);
+    if (!/^HTTP\/1\.[01] 200/.test(header)) { fail(new Error('egress proxy refused CONNECT')); return; }
+    const secure = tls.connect({ socket, servername: host });
+    secure.once('secureConnect', () => { if (!settled) { settled = true; callback(null, secure); } });
+    secure.once('error', fail);
+  };
+  socket.on('data', onData);
+}
+
+function extractUsageFromSse(raw) {
+  let input = null, cached = null, cacheWrite = null, output = null, total = null;
+  let model = null, provider = null, responseId = null;
+  for (const line of String(raw).split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data:')) continue;
+    const payload = trimmed.slice(5).trim();
+    if (!payload || payload === '[DONE]') continue;
+    let event;
+    try { event = JSON.parse(payload); } catch (_) { continue; }
+    if (typeof event.id === 'string') responseId = event.id;
+    if (typeof event.model === 'string') model = event.model;
+    if (typeof event.provider === 'string') provider = event.provider;
+    const usage = event.usage;
+    if (!usage || typeof usage !== 'object') continue;
+    if (typeof usage.prompt_tokens === 'number') input = usage.prompt_tokens;
+    if (typeof usage.completion_tokens === 'number') output = usage.completion_tokens;
+    if (typeof usage.total_tokens === 'number') total = usage.total_tokens;
+    if (usage.prompt_tokens_details && typeof usage.prompt_tokens_details.cached_tokens === 'number') cached = usage.prompt_tokens_details.cached_tokens;
+    if (typeof usage.cache_read_input_tokens === 'number') cached = usage.cache_read_input_tokens;
+    if (typeof usage.cache_creation_input_tokens === 'number') cacheWrite = usage.cache_creation_input_tokens;
+  }
+  const observed = input !== null || cached !== null || output !== null || total !== null;
+  return { input, cached, cacheWrite, output, total, observed, model, provider, responseId };
+}
+
+function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
+  return new Promise((resolve) => {
+    let finished = false;
+    let chunks = 0;
+    let raw = '';
+    let upstreamReq = null;
+    const settle = (status, reason) => {
+      if (finished) return;
+      finished = true;
+      active -= 1;
+      inFlight.delete(handle);
+      if (status === 'completed') {
+        const usage = extractUsageFromSse(raw);
+        if (usage.observed) {
+          const gross = (usage.input || 0) + (usage.output || 0);
+          const fresh = Math.max(0, (usage.input || 0) - (usage.cached || 0)) + (usage.output || 0);
+          reserved.gross -= reservation.gross;
+          reserved.newTokens -= reservation.newTokens;
+          settled.gross += gross;
+          settled.newTokens += fresh;
+          completedRequests += 1;
+          record({
+            ...accountingBase,
+            status: 'completed',
+            httpStatus: 200,
+            chunksSent: chunks,
+            observedIdentity: {
+              provider: usage.provider || 'commandcode',
+              model: usage.model || CONFIG.expectedModel,
+              sessionId: CONFIG.sessionId,
+              executionId: CONFIG.executionId,
+              responseId: usage.responseId
+            },
+            usage: {
+              input: usage.input,
+              cached: usage.cached,
+              cacheWrite: usage.cacheWrite,
+              output: usage.output,
+              gross,
+              newTokens: fresh,
+              observed: true,
+              simulated: false
+            },
+            cacheSimulated: false,
+            reservation,
+            settlement: 'observed_provider_usage',
+            realProviderCalls: 1,
+            budgetAfter: { settledGross: settled.gross, settledNewTokens: settled.newTokens }
+          });
+        } else {
+          reserved.gross -= reservation.gross;
+          reserved.newTokens -= reservation.newTokens;
+          settled.gross += reservation.gross;
+          settled.newTokens += reservation.newTokens;
+          record({
+            ...accountingBase,
+            status: 'failed',
+            reason: 'provider_usage_unobserved',
+            httpStatus: 200,
+            chunksSent: chunks,
+            usage: { observed: false, simulated: false, gross: reservation.gross, newTokens: reservation.newTokens },
+            reservation,
+            settlement: 'conservative_usage_unobserved',
+            realProviderCalls: 1,
+            budgetAfter: { settledGross: settled.gross, settledNewTokens: settled.newTokens }
+          });
+        }
+      } else if (status === 'cancelled') {
+        reserved.gross -= reservation.gross;
+        reserved.newTokens -= reservation.newTokens;
+        settled.gross += reservation.gross;
+        settled.newTokens += reservation.newTokens;
+        cancelledRequests += 1;
+        record({
+          ...accountingBase,
+          status: 'cancelled',
+          httpStatus: 0,
+          chunksSent: chunks,
+          usage: { observed: false, simulated: false, gross: reservation.gross, newTokens: reservation.newTokens },
+          reservation,
+          settlement: 'conservative_reservation_charge',
+          interruptionReason: reason,
+          realProviderCalls: 1,
+          budgetAfter: { settledGross: settled.gross, settledNewTokens: settled.newTokens }
+        });
+      } else {
+        reserved.gross -= reservation.gross;
+        reserved.newTokens -= reservation.newTokens;
+        record({
+          ...accountingBase,
+          status: 'failed',
+          reason: reason || 'upstream_unavailable',
+          httpStatus: 502,
+          chunksSent: chunks,
+          realProviderCalls: 1
+        });
+      }
+      resolve();
+    };
+    const handle = {
+      abort: (reason) => {
+        try { if (upstreamReq) upstreamReq.destroy(); } catch (_) {}
+        try { res.destroy(); } catch (_) {}
+        settle('cancelled', reason);
+      }
+    };
+    inFlight.add(handle);
+    openProxyTunnel((err, socket) => {
+      if (err) { settle('failed', err.message); return; }
+      const credential = process.env.PODA_PROVIDER_CREDENTIAL;
+      if (!credential) { settle('failed', 'broker-only provider credential missing'); return; }
+      realProviderCalls += 1;
+      upstreamReq = https.request({
+        host: CONFIG.upstream.allowedHost,
+        port: 443,
+        path: CONFIG.upstream.providerPath || '/provider/v1/chat/completions',
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + credential, accept: 'text/event-stream' },
+        createConnection: () => socket,
+        agent: false
+      }, (upstream) => {
+        if ((upstream.statusCode || 500) >= 400) {
+          let errorBody = '';
+          upstream.on('data', (chunk) => { errorBody += chunk; });
+          upstream.on('end', () => settle('failed', 'provider_status_' + upstream.statusCode + ':' + errorBody.slice(0, 160)));
+          return;
+        }
+        res.writeHead(upstream.statusCode || 200, {
+          'content-type': upstream.headers['content-type'] || 'text/event-stream',
+          'cache-control': 'no-cache',
+          connection: 'keep-alive'
+        });
+        upstream.on('data', (chunk) => {
+          if (finished) return;
+          if (raw.length < 2 * 1024 * 1024) raw += chunk.toString('utf8');
+          chunks += 1;
+          try { res.write(chunk); } catch (_) {}
+        });
+        upstream.on('end', () => { try { res.end(); } catch (_) {} settle('completed', null); });
+        upstream.on('error', (upstreamErr) => settle('failed', String(upstreamErr && upstreamErr.message || upstreamErr)));
+      });
+      upstreamReq.on('error', (reqErr) => settle('failed', String(reqErr && reqErr.message || reqErr)));
+      res.on('close', () => { if (!finished) settle('cancelled', 'client_close'); });
+      upstreamReq.end(JSON.stringify(parsed));
+    });
   });
 }
 
@@ -352,7 +529,12 @@ async function handle(req, res) {
       sessionHeader: typeof req.headers['x-poda-session-id'] === 'string' ? req.headers['x-poda-session-id'] : null,
       executionHeader: typeof req.headers['x-poda-execution-id'] === 'string' ? req.headers['x-poda-execution-id'] : null
     },
-    observedIdentity: { provider: 'poda-fake-upstream', model: CONFIG.expectedModel, sessionId: CONFIG.sessionId, executionId: CONFIG.executionId },
+    observedIdentity: {
+      provider: CONFIG.upstream.mode === 'real_provider' ? 'commandcode' : 'poda-fake-upstream',
+      model: CONFIG.expectedModel,
+      sessionId: CONFIG.sessionId,
+      executionId: CONFIG.executionId
+    },
     providerCredentialUsedByBrokerOnly: true,
     realProviderCalls: 0,
     upstreamMode: CONFIG.upstream.mode,
@@ -406,17 +588,11 @@ async function handle(req, res) {
   writeStatus();
 
   if (CONFIG.upstream.mode !== 'fake_script') {
-    try {
-      await proxyRealProvider();
-    } catch (err) {
-      active -= 1;
-      reserved.gross -= reservation.gross;
-      reserved.newTokens -= reservation.newTokens;
-      rejectedRequests += 1;
-      record({ ...base, status: 'failed', reason: 'upstream_unavailable', detail: String(err && err.message || err), httpStatus: 502 });
-      sendJson(res, 502, { error: 'upstream_unavailable' });
-      return;
-    }
+    await proxyRealProviderStream(res, parsed, reservation, {
+      ...base,
+      bodyBytes: body.bytes
+    });
+    return;
   }
 
   const step = selectStep(parsed);
@@ -431,9 +607,32 @@ const server = http.createServer((req, res) => {
 });
 
 if (CONFIG.upstream.mode === 'real_provider') {
-  const allowed = process.env.PODA_ALLOW_REAL_PROVIDER === '1' && Boolean(process.env.PODA_PROVIDER_CREDENTIAL);
-  if (!allowed || CONFIG.upstream.allowedHost !== 'api.commandcode.ai') {
-    console.error('PODA_BROKER_REFUSED real provider mode is not authorized');
+  let activationRaw = null;
+  try { activationRaw = fs.readFileSync('/broker/activation.json'); } catch (_) { activationRaw = null; }
+  const activationHash = activationRaw ? crypto.createHash('sha256').update(activationRaw).digest('hex') : null;
+  let activation = null;
+  try { activation = activationRaw ? JSON.parse(activationRaw.toString('utf8')) : null; } catch (_) { activation = null; }
+  const authorized =
+    Boolean(activationRaw) &&
+    activationHash === CONFIG.upstream.activationSha256 &&
+    activation &&
+    activation.schemaVersion === 1 &&
+    activation.authorizationSource === 'approved_activation_artifact' &&
+    activation.runId &&
+    activation.operatorId &&
+    activation.missionContractSha256 &&
+    activation.approvedRevisionSha &&
+    activation.verifierArtifactSha256 &&
+    activation.budgetSha256 &&
+    activation.policySha256 &&
+    activation.provider && activation.provider.provider === 'commandcode' &&
+    activation.provider.endpoint === 'https://api.commandcode.ai/provider/v1' &&
+    activation.egress && activation.egress.allowedHost === 'api.commandcode.ai' &&
+    activation.egress.generalInternet === false &&
+    activation.credential && activation.credential.brokerOnly === true && activation.credential.workerAccess === false &&
+    Boolean(process.env.PODA_PROVIDER_CREDENTIAL);
+  if (!authorized || CONFIG.upstream.allowedHost !== 'api.commandcode.ai') {
+    console.error('PODA_BROKER_REFUSED real provider mode requires a valid approved activation artifact and broker-only credential');
     process.exit(2);
   }
 } else if (CONFIG.upstream.mode !== 'fake_script') {
@@ -537,6 +736,10 @@ export interface PodaOperationalBrokerOptions {
 	readonly requestLimits: { readonly maxBytes: number; readonly maxConcurrent: number; readonly maxRequests: number };
 	readonly script: readonly PodaBrokerScriptStep[];
 	readonly upstreamMode?: "fake_script" | "real_provider";
+	/** Required for real mode; bound activation artifact, never an env flag alone. */
+	readonly activation?: PodaLiveActivationEnvelope | null;
+	/** Broker-only CommandCode credential. Never passed to the worker. */
+	readonly providerCredential?: string;
 	readonly missionDir: string;
 	readonly imageTag?: string;
 	readonly docker?: Docker;
@@ -608,6 +811,20 @@ export async function startPodaOperationalBroker(
 	mkdirSync(controlDir, { recursive: true });
 	writeFileSync(join(brokerDir, "broker.cjs"), P07_5_BROKER_SCRIPT, "utf8");
 	writeFileSync(join(controlDir, "commands.jsonl"), "", "utf8");
+	const upstreamMode = options.upstreamMode ?? "fake_script";
+	let activationSha256: string | null = null;
+	if (upstreamMode === "real_provider") {
+		if (!options.activation) {
+			throw new Error("real-provider activation artifact is required; environment flags are not authorization");
+		}
+		if (!options.providerCredential) {
+			throw new Error("real-provider mode requires a broker-only CommandCode credential");
+		}
+		const activationJson = `${JSON.stringify(options.activation, null, 2)}\n`;
+		writeFileSync(join(brokerDir, "activation.json"), activationJson, "utf8");
+		activationSha256 = sha256Hex(activationJson);
+	}
+	writeFileSync(join(brokerDir, "proxy.mjs"), PROXY_SCRIPT, "utf8");
 	const configPath = join(brokerDir, "config.json");
 	const config = {
 		schemaVersion: 1,
@@ -623,10 +840,12 @@ export async function startPodaOperationalBroker(
 		requestLimits: options.requestLimits,
 		budget: options.budget,
 		upstream: {
-			mode: options.upstreamMode ?? "fake_script",
+			mode: upstreamMode,
 			allowedHost: "api.commandcode.ai",
-			providerPath: "/v1/chat/completions",
-			egress: "disabled_in_p07_5",
+			providerPath: "/provider/v1/chat/completions",
+			activationSha256,
+			proxy: upstreamMode === "real_provider" ? { host: "egress-proxy", port: 8080 } : null,
+			egress: upstreamMode === "real_provider" ? "allowlist_proxy_only" : "disabled_in_p07_5",
 		},
 		script: options.script,
 		simulatedCache: true,
@@ -659,6 +878,36 @@ export async function startPodaOperationalBroker(
 			if (net.code !== 0) {
 				throw new Error(`broker network create failed: ${net.out.slice(-400)}`);
 			}
+			const proxyName = `poda-p07-5-egress-${runId}`;
+			if (upstreamMode === "real_provider") {
+				const proxyCreated = await docker(
+					buildP07HardenedDockerCreateArgs({
+						name: proxyName,
+						runId,
+						imageRef: image.immutableRef,
+						networkMode: networkName,
+						networkAliases: ["egress-proxy"],
+						mounts: [{ source: brokerDir, target: "/proxy", readOnly: true }],
+						extraEnv: { ALLOW: "api.commandcode.ai", PORT: "8080" },
+						command: ["node", "--input-type=module", "/proxy/proxy.mjs"],
+						tmpfsSizeMb: 8,
+						pidsLimit: 32,
+						memoryMb: 128,
+						cpus: 1,
+					}),
+				);
+				if (proxyCreated.code !== 0) {
+					throw new Error(`egress proxy create failed: ${proxyCreated.out.slice(-500)}`);
+				}
+				const proxyStarted = await docker(["start", proxyName]);
+				if (proxyStarted.code !== 0) {
+					throw new Error(`egress proxy start failed: ${proxyStarted.out.slice(-400)}`);
+				}
+				const bridge = await docker(["network", "connect", "bridge", proxyName]);
+				if (bridge.code !== 0) {
+					throw new Error(`egress proxy could not join its egress network: ${bridge.out.slice(-400)}`);
+				}
+			}
 			const created = await docker(
 				buildP07HardenedDockerCreateArgs({
 					name: containerName,
@@ -675,6 +924,9 @@ export async function startPodaOperationalBroker(
 						PODA_BROKER_CONFIG: "/broker/config.json",
 						PODA_BROKER_STATE: "/state",
 						PODA_BROKER_CONTROL: "/control",
+						...(upstreamMode === "real_provider" && options.providerCredential
+							? { PODA_PROVIDER_CREDENTIAL: options.providerCredential }
+							: {}),
 					},
 					command: ["node", "/broker/broker.cjs"],
 					tmpfsSizeMb: 16,

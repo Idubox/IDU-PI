@@ -34,8 +34,19 @@ export interface PodaVerifierCriteria {
 	readonly missionId: string;
 	readonly authorizedPaths: readonly string[];
 	readonly forbiddenPaths?: readonly string[];
-	readonly requiredFiles: readonly { readonly path: string; readonly sha256?: string | null }[];
+	/** Build/generated outputs ignored when computing changed source files. */
+	readonly generatedPaths?: readonly string[];
+	readonly requiredFiles: readonly {
+		readonly path: string;
+		readonly sha256?: string | null;
+		readonly minBytes?: number;
+	}[];
 	readonly commands: readonly PodaVerifierCommandSpec[];
+}
+
+export interface PodaVerifierProtectedArtifact {
+	readonly source: PodaVerifierArtifactSource;
+	readonly targetName: string;
 }
 
 export type PodaVerifierArtifactSource =
@@ -257,6 +268,8 @@ export async function runPodaTwoPhaseVerification(options: {
 	readonly criteria: PodaVerifierCriteria;
 	readonly candidateExecutorSource: PodaVerifierArtifactSource;
 	readonly evaluatorSource: PodaVerifierArtifactSource;
+	readonly protectedArtifacts?: readonly PodaVerifierProtectedArtifact[];
+	readonly dependencySourceDir?: string | null;
 	readonly imageTag?: string;
 	readonly docker?: Docker;
 	readonly nowFn?: () => string;
@@ -280,6 +293,16 @@ export async function runPodaTwoPhaseVerification(options: {
 	const candidateExecutor = loadArtifact(options.candidateExecutorSource, protectedDir, "candidate-executor");
 	const evaluator = loadArtifact(options.evaluatorSource, protectedDir, "protected-evaluator");
 	writeFileSync(join(verifierMountDir, "runner.cjs"), readFileSync(candidateExecutor.localPath));
+	const protectedEvidence: Array<{ targetName: string; artifactPath: string; artifactSha256: string }> = [];
+	for (const protectedArtifact of options.protectedArtifacts ?? []) {
+		const loaded = loadArtifact(protectedArtifact.source, protectedDir, protectedArtifact.targetName.replace(/[^a-z0-9_-]/gi, "-"));
+		writeFileSync(join(verifierMountDir, protectedArtifact.targetName), readFileSync(loaded.localPath));
+		protectedEvidence.push({
+			targetName: protectedArtifact.targetName,
+			artifactPath: loaded.artifactPath,
+			artifactSha256: loaded.artifactSha256,
+		});
+	}
 	const image = await resolveP07ImmutableLocalImage(options.imageTag ?? "node:24", docker);
 	const runId = `p07-5-verify-${randomUUID().slice(0, 8)}`;
 	const containerName = `poda-p07-5-verify-${runId}`;
@@ -299,6 +322,9 @@ export async function runPodaTwoPhaseVerification(options: {
 					{ source: candidateWorkspace, target: "/workspace", readOnly: false },
 					{ source: verifierMountDir, target: "/verifier", readOnly: true },
 					{ source: outDir, target: "/out", readOnly: false },
+					...(options.dependencySourceDir
+						? [{ source: options.dependencySourceDir, target: "/workspace/node_modules", readOnly: true }]
+						: []),
 				],
 				command: ["node", "/verifier/runner.cjs"],
 				tmpfsSizeMb: 32,
@@ -332,8 +358,7 @@ export async function runPodaTwoPhaseVerification(options: {
 	}
 
 	const workspaceManifest = buildManifest(candidateWorkspace);
-	const changedFiles =
-		options.changedFiles ??
+	const changedFiles = (options.changedFiles ??
 		(options.baselineWorkspacePath
 			? (() => {
 					const baseline = buildManifest(options.baselineWorkspacePath);
@@ -347,7 +372,14 @@ export async function runPodaTwoPhaseVerification(options: {
 					}
 					return changed;
 				})()
-			: []);
+			: [])
+	).filter((path) => {
+		const normalized = path.replace(/\s+\(deleted\)$/, "").replace(/\\/g, "/").toLowerCase();
+		return !(options.criteria.generatedPaths ?? []).some((generated) => {
+			const prefix = generated.replace(/\\/g, "/").replace(/\/\*\*$/, "").replace(/\/\*$/, "").toLowerCase();
+			return normalized === prefix || normalized.startsWith(`${prefix}/`);
+		});
+	});
 
 	const inputPath = join(verificationRoot, "evaluator-input.json");
 	const outputPath = join(verificationRoot, "evaluator-verdict.json");
