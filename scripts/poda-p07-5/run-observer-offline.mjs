@@ -348,7 +348,26 @@ const scenarios = {};
 		const cycle = result?.supervisedCycle;
 		const turns = result?.turns ?? [];
 		const stageNames = result?.verification?.staging?.stages?.map((stage) => stage.name) ?? [];
+		let brokerModelMaxTokens = null;
+		try {
+			brokerModelMaxTokens = result?.missionDir
+				? JSON.parse(readFileSync(join(result.missionDir, "broker", "config.json"), "utf8")).modelMaxTokens
+				: null;
+		} catch {
+			brokerModelMaxTokens = null;
+		}
 		return {
+			output_limit_coherent:
+				preparedSpec.executor?.maxOutputTokensPerRequest === 8192 &&
+				result?.verification?.staging !== undefined &&
+				(result?.containers ?? []).length > 0 &&
+				(result?.containers ?? []).every((container) => container.maxOutputTokensPerRequest === 8192) &&
+				turns.length > 0 &&
+				turns.every((turn) => turn.maxOutputTokensPerRequest === 8192) &&
+				brokerModelMaxTokens === 8192 &&
+				(result?.broker?.requests ?? []).every(
+					(request) => request.maxTokens?.requested === 8192 && request.maxTokens?.effective <= 8192,
+				),
 			verification_passed: result?.verification?.passed === true,
 			intermediate_verification_recorded:
 				cycle?.attempts?.length === 2 &&
@@ -487,6 +506,10 @@ const prepareChecks = {
 		preparePlan?.policy?.policyVersion !== PODA_LIVE_MINIMAL_POLICY.policyVersion &&
 		preparePlan?.policy?.observerIsReadOnly === true &&
 		preparePlan?.policy?.observerConsumesInference === false,
+	prepare_output_limit_8192:
+		preparedSpec.executor?.maxOutputTokensPerRequest === 8192 &&
+		preparePlan?.outputLimit?.maxOutputTokensPerRequest === 8192 &&
+		preparePlan?.outputLimit?.scope === "per_request_policy_ceiling_not_a_verified_model_capability",
 	prepare_definitive_hashes:
 		preparePlan?.missionSpecSha256 === sha256(readFileSync(preparedMissionPath)) &&
 		preparePlan?.activationTemplateSha256 === sha256(readFileSync(preparedActivationPath)) &&

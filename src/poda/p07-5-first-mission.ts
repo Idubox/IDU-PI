@@ -28,6 +28,18 @@ export const PODA_OBSERVER_MISSION_ID = "poda-first-selfdev-readonly-observer";
 export const PODA_LIVE_MINIMAL_MISSION_ID = "poda-live-minimal-d0";
 
 /**
+ * Observer development mission per-request output ceiling. This is a mission
+ * policy value, not a verified provider/model capability claim: the model can
+ * still terminate earlier with length. 512 (legacy minimal) was exhausted
+ * entirely by reasoning in R3; 8192 leaves room for reasoning + visible text +
+ * tool-call arguments while broker admission still clamps against remaining
+ * mission gross/new budgets and reserves. It is intentionally mission-specific.
+ */
+export const PODA_OBSERVER_MAX_OUTPUT_TOKENS_PER_REQUEST = 8192;
+/** Legacy minimal one-turn mission retains its explicit small output ceiling. */
+export const PODA_MINIMAL_MAX_OUTPUT_TOKENS_PER_REQUEST = 512;
+
+/**
  * Observer mission policy. It preserves the minimal LIVE safety invariants but
  * is a distinct policy identity: the observer mission is multi-turn, read-only
  * in its product behavior, has controller-owned protected command execution and
@@ -259,6 +271,7 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 			piPackageDir: options.piPackageDir,
 			piVersion: "1.10.0",
 			tools: ["read", "write", "edit"],
+			maxOutputTokensPerRequest: PODA_OBSERVER_MAX_OUTPUT_TOKENS_PER_REQUEST,
 			imageTag: "node:24",
 			maxWallClockMs: 240_000,
 			memoryArmId: "main",
@@ -423,6 +436,7 @@ export function buildPodaMinimalLiveMissionSpec(options: PodaMinimalLiveBuildOpt
 			piPackageDir: options.piPackageDir,
 			piVersion: "1.10.0",
 			tools: ["read", "write", "edit"],
+			maxOutputTokensPerRequest: PODA_MINIMAL_MAX_OUTPUT_TOKENS_PER_REQUEST,
 			imageTag: "node:24",
 			maxWallClockMs: 180_000,
 			memoryArmId: "main",

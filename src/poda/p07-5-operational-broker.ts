@@ -1243,6 +1243,8 @@ export interface PodaOperationalBrokerOptions {
 	readonly sessionId: string;
 	readonly executionId: string;
 	readonly expectedModel: string;
+	/** Per-request output token ceiling enforced by the broker; defaults to legacy minimal 512 when omitted. */
+	readonly modelMaxTokens?: number;
 	readonly workerToken: string;
 	readonly tokenExpiresAtEpochMs: number;
 	readonly deadlineEpochMs: number;
@@ -1345,13 +1347,19 @@ export async function startPodaOperationalBroker(
 	}
 	writeFileSync(join(brokerDir, "proxy.mjs"), PROXY_SCRIPT, "utf8");
 	const configPath = join(brokerDir, "config.json");
+	const modelMaxTokens = options.modelMaxTokens ?? 512;
+	if (!Number.isInteger(modelMaxTokens) || modelMaxTokens <= 0) {
+		throw new Error("broker modelMaxTokens must be a positive integer per-request output ceiling");
+	}
 	const config = {
 		schemaVersion: 1,
 		missionId: options.missionId,
 		sessionId: options.sessionId,
 		executionId: options.executionId,
 		expectedModel: options.expectedModel,
-		modelMaxTokens: 512,
+		modelMaxTokens,
+		outputLimitSemantics: "per_request_output_token_ceiling_not_a_verified_model_capability",
+		modelMaxOutputCapabilityVerified: false,
 		port: BROKER_PORT,
 		tokenSha256: sha256Hex(options.workerToken),
 		tokenExpiresAtEpochMs: options.tokenExpiresAtEpochMs,

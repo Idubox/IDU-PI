@@ -454,6 +454,12 @@ function prepareFirstMission(args: string[]): number {
 			earlyFinishOnPass: true,
 			controllerRunsProtectedCommands: true,
 		},
+		outputLimit: {
+			maxOutputTokensPerRequest: specForPlan?.executor.maxOutputTokensPerRequest ?? null,
+			scope: "per_request_policy_ceiling_not_a_verified_model_capability",
+			notes:
+				"R3 showed the legacy 512-output-token ceiling can be fully consumed by reasoning; the observer mission uses an explicit mission-scoped 8192-token per-request ceiling while broker admission still clamps against remaining mission gross/new budgets and reserves.",
+		},
 		offlineRehearsalScript:
 			`node "${join(sourceRepo, "scripts", "poda-p07-5", "run-observer-offline.mjs")}" --output <OFFLINE_OUTPUT_DIR>`,
 		offlineRehearsalNote:

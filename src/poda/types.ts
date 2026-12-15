@@ -598,6 +598,16 @@ export interface PodaExecutorResponse {
 		providerMaxRetries: number | null;
 		source: string;
 	} | null;
+	/** Per-request output ceiling configured for this mission (not a claim of verified model capability). */
+	maxOutputTokensPerRequest?: number | null;
+	/** Last assistant message termination signals as reported by Pi; never private reasoning text. */
+	lastAssistantStopReason?: string | null;
+	lastAssistantRawStopReason?: string | null;
+	lastAssistantFinishReason?: string | null;
+	/** Visible assistant text bytes observed in the turn (thinking/private reasoning excluded). */
+	assistantVisibleTextBytes?: number | null;
+	/** Tool call events observed in the turn (start/end deduplicated). */
+	toolCallEventsObserved?: number | null;
 	/** Proven model call count, or `null` when step/turn events are not proven 1:1 with model calls. */
 	observedModelInferences?: number | null;
 	inferenceCountSemantics?: InferenceCountSemantics;

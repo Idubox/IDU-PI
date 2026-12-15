@@ -402,6 +402,7 @@ test("H10 supervised cycle rejects a defect, dispatches a corrective turn from s
 		},
 		turns: [{ prompt: "Write the authorized output fixture; the controller verifies every attempt." }],
 		supervisedCycle: { enabled: true, maxAttempts: 3, maxFeedbackChars: 1200 },
+		executor: { ...base.executor, maxOutputTokensPerRequest: 2048 },
 		upstream: {
 			mode: "fake_script" as const,
 			script: [
@@ -472,4 +473,16 @@ test("H10 supervised cycle rejects a defect, dispatches a corrective turn from s
 	const journal = readFileSync(result.journalPath!, "utf8");
 	assert.match(journal, /corrective_turn_generated/);
 	assert.match(journal, /supervised_cycle_attempt_result/);
+	const modelsConfig = JSON.parse(readFileSync(join(result.missionDir!, "pi-agent", "models.json"), "utf8")) as {
+		providers: { poda: { models: Array<{ maxTokens: number }> } };
+	};
+	assert.equal(modelsConfig.providers.poda.models[0]?.maxTokens, 2048);
+	const brokerConfig = JSON.parse(readFileSync(join(result.missionDir!, "broker", "config.json"), "utf8")) as {
+		modelMaxTokens: number;
+	};
+	assert.equal(brokerConfig.modelMaxTokens, 2048);
+	assert.equal(result.containers[0]?.maxOutputTokensPerRequest, 2048);
+	assert.equal(result.turns[0]?.maxOutputTokensPerRequest, 2048);
+	assert.equal(cycle.attempts[0]?.verifiableProgress, true);
+	assert.equal(cycle.attempts[1]?.verifiableProgress, true);
 });

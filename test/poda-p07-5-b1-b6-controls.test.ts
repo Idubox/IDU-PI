@@ -19,6 +19,7 @@ import {
 } from "../src/poda/p07-5-live-readiness.js";
 import {
 	buildPodaLiveAuthorization,
+	computePodaSpecBindings,
 	consumePodaLiveAuthorization,
 	inspectPodaAuthorizationRegistry,
 	resolvePodaCanonicalAuthorizationRegistryPath,
@@ -29,9 +30,17 @@ import {
 	classifyPodaLiveCleanup,
 	evaluatePodaMinimalLiveAcceptance,
 } from "../src/poda/p07-5-live-acceptance.js";
-import { buildPodaMinimalLiveMissionSpec } from "../src/poda/p07-5-first-mission.js";
+import {
+	buildPodaMinimalLiveMissionSpec,
+	PODA_MINIMAL_MAX_OUTPUT_TOKENS_PER_REQUEST,
+	PODA_OBSERVER_MAX_OUTPUT_TOKENS_PER_REQUEST,
+} from "../src/poda/p07-5-first-mission.js";
 import { startPodaOperationalBroker } from "../src/poda/p07-5-operational-broker.js";
-import { PodaDockerPiExecutor } from "../src/poda/p07-5-docker-pi-executor.js";
+import {
+	PODA_DEFAULT_MAX_OUTPUT_TOKENS_PER_REQUEST,
+	PodaDockerPiExecutor,
+	resolvePodaMaxOutputTokensPerRequest,
+} from "../src/poda/p07-5-docker-pi-executor.js";
 import { runPodaV01Mission } from "../src/poda/p07-5-mission-runtime.js";
 import type { QuotaSnapshot } from "../src/types.js";
 import type { P051CommandCodeBillingGateResult } from "../src/poda/p05-1-continuity-pilot.js";
@@ -1176,4 +1185,28 @@ test("H13 Pi retries are explicitly disabled and effective configuration is veri
 	assert.equal(effective.maxRetries, 0);
 	assert.equal(effective.providerMaxRetries, 0);
 	assert.match(effective.source, /SettingsManager/);
+});
+
+test("Phase A output token ceiling is mission-scoped, validated and bound into authorization identity", () => {
+	assert.equal(PODA_DEFAULT_MAX_OUTPUT_TOKENS_PER_REQUEST, 512);
+	assert.equal(PODA_MINIMAL_MAX_OUTPUT_TOKENS_PER_REQUEST, 512);
+	assert.equal(PODA_OBSERVER_MAX_OUTPUT_TOKENS_PER_REQUEST, 8192);
+	assert.equal(resolvePodaMaxOutputTokensPerRequest(), 512);
+	assert.equal(resolvePodaMaxOutputTokensPerRequest(8192), 8192);
+	assert.throws(() => resolvePodaMaxOutputTokensPerRequest(0), /positive integer/);
+	assert.throws(() => resolvePodaMaxOutputTokensPerRequest(1.5), /positive integer/);
+	assert.throws(() => resolvePodaMaxOutputTokensPerRequest(128001), /positive integer/);
+	const { spec, activation, rawSha } = makeSpecAndActivation();
+	assert.equal(spec.executor.maxOutputTokensPerRequest, 512);
+	const base = computePodaSpecBindings({ spec, activation, rawSpecSha256: rawSha });
+	const observerLimitSpec = {
+		...spec,
+		executor: { ...spec.executor, maxOutputTokensPerRequest: 8192 },
+	};
+	const changed = computePodaSpecBindings({
+		spec: observerLimitSpec,
+		activation,
+		rawSpecSha256: rawSha,
+	});
+	assert.notEqual(base.executorIdentitySha256, changed.executorIdentitySha256);
 });

@@ -29,6 +29,25 @@ import type { PodaExecutorAdapter, PodaExecutorPlan, PodaExecutorResponse } from
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", ".pnpm-store", ".codegraph"]);
 const MAX_SNAPSHOT_FILES = 2500;
 const MAX_HASH_BYTES = 2 * 1024 * 1024;
+const PODA_PI_CONTEXT_WINDOW_TOKENS = 128000;
+
+/**
+ * Legacy/minimal default per-request output ceiling. Development missions must
+ * set an explicit mission-scoped value instead of inheriting this minimal value
+ * indiscriminately. This is a per-request policy ceiling written to Pi
+ * models.json and enforced by the broker; it is NOT a verified model capability.
+ */
+export const PODA_DEFAULT_MAX_OUTPUT_TOKENS_PER_REQUEST = 512;
+
+export function resolvePodaMaxOutputTokensPerRequest(value?: number | null): number {
+	if (value === undefined || value === null) return PODA_DEFAULT_MAX_OUTPUT_TOKENS_PER_REQUEST;
+	if (!Number.isInteger(value) || value <= 0 || value > PODA_PI_CONTEXT_WINDOW_TOKENS) {
+		throw new Error(
+			`maxOutputTokensPerRequest must be a positive integer no greater than the configured context window (${PODA_PI_CONTEXT_WINDOW_TOKENS})`,
+		);
+	}
+	return value;
+}
 
 export interface PodaDockerPiExecutorOptions {
 	readonly missionId: string;
@@ -41,6 +60,8 @@ export interface PodaDockerPiExecutorOptions {
 	readonly upstreamMode?: "fake_script" | "real_provider";
 	readonly modelAlias: string;
 	readonly tools: readonly string[];
+	/** Per-request output token ceiling for Pi; defaults to the legacy minimal value only when omitted. */
+	readonly maxOutputTokensPerRequest?: number;
 	readonly piPackageDir: string;
 	readonly expectedPiVersion?: string;
 	readonly imageTag?: string;
@@ -94,6 +115,13 @@ export interface PodaDockerPiTurnEvidence {
 	readonly nativeActivityEventsObserved?: number;
 	readonly nativeActivityEventSemantics?: string;
 	readonly piRetryEffectiveConfig?: PodaExecutorResponse["piRetryEffectiveConfig"];
+	readonly maxOutputTokensPerRequest?: number | null;
+	readonly lastAssistantStopReason?: string | null;
+	readonly lastAssistantRawStopReason?: string | null;
+	readonly lastAssistantFinishReason?: string | null;
+	readonly assistantVisibleTextBytes?: number | null;
+	readonly observedReasoningTokens?: number | null;
+	readonly toolCallEventsObserved?: number | null;
 	readonly sessionId: string;
 	readonly resumed: boolean;
 	readonly containerName: string;
@@ -367,6 +395,7 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 	public readonly cliVersion: string;
 	public readonly dryRunSafe = false;
 	public readonly canApproveSecurity = false as const;
+	public readonly maxOutputTokensPerRequest: number;
 	public readonly turnEvidence: PodaDockerPiTurnEvidence[] = [];
 	private readonly nowFn: () => string;
 	private turnCounter = 0;
@@ -375,6 +404,7 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 
 	public constructor(private readonly options: PodaDockerPiExecutorOptions) {
 		this.nowFn = options.nowFn ?? (() => new Date().toISOString());
+		this.maxOutputTokensPerRequest = resolvePodaMaxOutputTokensPerRequest(options.maxOutputTokensPerRequest);
 		const pkg = validatePiPackage(options.piPackageDir, options.expectedPiVersion ?? "1.10.0");
 		this.packageEvidence = pkg;
 		this.cliVersion = pkg.version;
@@ -423,8 +453,9 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 							reasoning: false,
 							input: ["text"],
 							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-							contextWindow: 128000,
-							maxTokens: 512,
+							contextWindow: PODA_PI_CONTEXT_WINDOW_TOKENS,
+							// Mission-scoped per-request output ceiling; not a verified provider capability claim.
+							maxTokens: this.maxOutputTokensPerRequest,
 						},
 					],
 				},
@@ -519,6 +550,11 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 		let descendantProcessesObserved = false;
 		let captureKill: (() => void) | null = null;
 		let lineBuffer = "";
+		let lastAssistantStopReason: string | null = null;
+		let lastAssistantRawStopReason: string | null = null;
+		let lastAssistantFinishReason: string | null = null;
+		let assistantVisibleTextBytes = 0;
+		let observedReasoningTokens: number | null = null;
 
 		const recordNativeActivity = (kind: "assistant_response" | "tool_call", key: string | null): void => {
 			const seen = kind === "assistant_response" ? seenAssistantEvents : seenToolCalls;
@@ -562,6 +598,18 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 								? `assistant:${event.messageId}`
 								: null;
 					recordNativeActivity("assistant_response", messageId);
+					lastAssistantStopReason =
+						typeof message.stopReason === "string" ? message.stopReason : null;
+					lastAssistantRawStopReason =
+						typeof message.rawStopReason === "string" ? message.rawStopReason : null;
+					lastAssistantFinishReason =
+						typeof message.finishReason === "string"
+							? message.finishReason
+							: typeof message.finish_reason === "string"
+								? message.finish_reason
+								: typeof event.finish_reason === "string"
+									? event.finish_reason
+									: null;
 					const usage = message.usage as Record<string, unknown> | undefined;
 					if (usage) {
 						usages.push({
@@ -570,11 +618,15 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 							cached: Number(usage.cacheRead) || 0,
 							cacheWrite: Number(usage.cacheWrite) || 0,
 						});
+						if (typeof usage.reasoning === "number" && Number.isFinite(usage.reasoning)) {
+							observedReasoningTokens = (observedReasoningTokens ?? 0) + usage.reasoning;
+						}
 					}
 					const content = Array.isArray(message.content) ? message.content : [];
 					for (const part of content as Array<Record<string, unknown>>) {
 						if (part.type === "text" && typeof part.text === "string") {
 							assistantTexts.push(part.text);
+							assistantVisibleTextBytes += Buffer.byteLength(part.text, "utf8");
 						}
 					}
 				}
@@ -780,6 +832,13 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 				nativeActivityEventsObserved: nativeActivityEvents,
 				nativeActivityEventSemantics: "unique_assistant_message_end_plus_unique_tool_call",
 				piRetryEffectiveConfig,
+				maxOutputTokensPerRequest: this.maxOutputTokensPerRequest,
+				lastAssistantStopReason,
+				lastAssistantRawStopReason,
+				lastAssistantFinishReason,
+				assistantVisibleTextBytes,
+				observedReasoningTokens,
+				toolCallEventsObserved: toolEvents.length,
 				observedModelInferences: null,
 				inferenceCountSemantics: "unknown",
 			};
@@ -817,6 +876,13 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 			nativeActivityEventsObserved: nativeActivityEvents,
 			nativeActivityEventSemantics: "unique_assistant_message_end_plus_unique_tool_call",
 			piRetryEffectiveConfig,
+			maxOutputTokensPerRequest: this.maxOutputTokensPerRequest,
+			lastAssistantStopReason,
+			lastAssistantRawStopReason,
+			lastAssistantFinishReason,
+			assistantVisibleTextBytes,
+			observedReasoningTokens,
+			toolCallEventsObserved: toolEvents.length,
 			sessionId,
 			resumed: plan.resumed,
 			containerName,
@@ -873,6 +939,13 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 			nativeActivityEventsObserved: nativeActivityEvents,
 			nativeActivityEventSemantics: "unique_assistant_message_end_plus_unique_tool_call",
 			piRetryEffectiveConfig,
+			maxOutputTokensPerRequest: this.maxOutputTokensPerRequest,
+			lastAssistantStopReason,
+			lastAssistantRawStopReason,
+			lastAssistantFinishReason,
+			assistantVisibleTextBytes,
+			observedReasoningTokens,
+			toolCallEventsObserved: toolEvents.length,
 			observedModelInferences: null,
 			inferenceCountSemantics: "unknown",
 		};

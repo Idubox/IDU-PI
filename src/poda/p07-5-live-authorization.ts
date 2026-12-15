@@ -150,6 +150,7 @@ export function computePodaSpecBindings(params: {
 			piVersion: spec.executor.piVersion ?? null,
 			imageTag: spec.executor.imageTag ?? null,
 			piPackageDir: spec.executor.piPackageDir,
+			maxOutputTokensPerRequest: spec.executor.maxOutputTokensPerRequest ?? null,
 			dependencySourceDir: spec.executor.dependencySourceDir ?? null,
 		}),
 		providerAccountSha256: sha256Canonical({
