@@ -81,6 +81,41 @@ const server = https.createServer(
 				res.end();
 				return;
 			}
+			if (mode === 'usage_then_hold') {
+				res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+				for (const event of [
+					{
+						id: 'chatcmpl-test-cancel-usage',
+						provider: 'commandcode',
+						model: 'deepseek/deepseek-v4.1-flash',
+						choices: [{ index: 0, delta: { role: 'assistant', content: 'partial' }, finish_reason: null }],
+					},
+					{
+						id: 'chatcmpl-test-cancel-usage',
+						provider: 'commandcode',
+						model: 'deepseek/deepseek-v4.1-flash',
+						choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+					},
+					{
+						id: 'chatcmpl-test-cancel-usage',
+						provider: 'commandcode',
+						model: 'deepseek/deepseek-v4.1-flash',
+						choices: [],
+						usage: {
+							prompt_tokens: 1407,
+							completion_tokens: 65,
+							total_tokens: 1472,
+							prompt_tokens_details: { cached_tokens: 1280 },
+						},
+					},
+				]) {
+					res.write('data: ' + JSON.stringify(event) + '\n\n');
+				}
+				// Keep the upstream response open so the client closes after usage.
+				const keepAlive = setInterval(() => {}, 1_000);
+				res.on('close', () => clearInterval(keepAlive));
+				return;
+			}
 			res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
 			const events = [
 				{

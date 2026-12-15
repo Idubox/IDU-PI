@@ -290,7 +290,9 @@ function liveCriteria(missionId: string, nonce: string): PodaVerifierCriteria {
 		requiredFiles: [
 			{
 				path: "live-minimal-output.txt",
-				minBytes: Math.max(1, nonce.length + 4),
+				// The contract asks for a file containing the nonce; a nonce-only
+				// file is valid and must not fail an arbitrary extra-byte floor.
+				minBytes: Math.max(1, nonce.length),
 				containsText: nonce,
 			},
 		],

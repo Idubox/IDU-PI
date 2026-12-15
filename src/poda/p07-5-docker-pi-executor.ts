@@ -324,6 +324,37 @@ function runDockerCapture(
 	return { promise, kill };
 }
 
+export interface PodaPiUsageAggregate {
+	readonly inputTokens: number;
+	readonly outputTokens: number;
+	readonly cachedTokens: number;
+	readonly cacheWriteTokens: number;
+	readonly grossTokens: number;
+	readonly newTokens: number;
+}
+
+/**
+ * Aggregates Pi `message_end` usage records using Pi's additive semantics:
+ * `input` is already exclusive of cache reads/writes. Gross includes cache
+ * reads/writes; new/uncached consumption excludes cache reads.
+ */
+export function aggregatePodaPiUsage(
+	usages: readonly { readonly input: number; readonly output: number; readonly cached: number; readonly cacheWrite?: number }[],
+): PodaPiUsageAggregate {
+	const inputTokens = usages.reduce((sum, usage) => sum + usage.input, 0);
+	const outputTokens = usages.reduce((sum, usage) => sum + usage.output, 0);
+	const cachedTokens = usages.reduce((sum, usage) => sum + usage.cached, 0);
+	const cacheWriteTokens = usages.reduce((sum, usage) => sum + (usage.cacheWrite ?? 0), 0);
+	return {
+		inputTokens,
+		outputTokens,
+		cachedTokens,
+		cacheWriteTokens,
+		grossTokens: inputTokens + cachedTokens + cacheWriteTokens + outputTokens,
+		newTokens: inputTokens + cacheWriteTokens + outputTokens,
+	};
+}
+
 export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 	public readonly adapterId = "poda-docker-pi:p07-5";
 	public readonly harness = "pi";
@@ -413,7 +444,7 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 		const toolEvents: Array<{ toolName: string; path: string | null; isError: boolean }> = [];
 		const toolEventsById = new Map<string, { toolName: string; path: string | null; isError: boolean }>();
 		const assistantTexts: string[] = [];
-		const usages: Array<{ input: number; output: number; cached: number }> = [];
+		const usages: Array<{ input: number; output: number; cached: number; cacheWrite: number }> = [];
 		let observedSessionId: string | null = null;
 		let abortReason: string | null = null;
 		let containerCreated = false;
@@ -454,6 +485,7 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 							input: Number(usage.input) || 0,
 							output: Number(usage.output) || 0,
 							cached: Number(usage.cacheRead) || 0,
+							cacheWrite: Number(usage.cacheWrite) || 0,
 						});
 					}
 					const content = Array.isArray(message.content) ? message.content : [];
@@ -673,9 +705,11 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 		const workspaceAfter = snapshotWorkspaceFiles(this.options.workspacePath);
 		const changedFiles = diffSnapshots(workspaceBefore, workspaceAfter);
 		const summaryText = assistantTexts.filter(Boolean).join("\n").trim();
-		const inputTokens = usages.reduce((sum, usage) => sum + usage.input, 0);
-		const outputTokens = usages.reduce((sum, usage) => sum + usage.output, 0);
-		const cachedTokens = usages.reduce((sum, usage) => sum + usage.cached, 0);
+		const aggregate = aggregatePodaPiUsage(usages);
+		const inputTokens = aggregate.inputTokens;
+		const outputTokens = aggregate.outputTokens;
+		const cachedTokens = aggregate.cachedTokens;
+		const cacheWriteTokens = aggregate.cacheWriteTokens;
 		const aborted = abortReason !== null;
 		const ok = !aborted && exitCode === 0;
 		const processTermination = aborted
@@ -720,14 +754,14 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 			commitRef: null,
 			observedCacheWarmth: "unknown",
 			observedPrefixTokens: null,
-			observedCacheReadTokens: null,
-			observedCacheWriteTokens: null,
+			observedCacheReadTokens: cachedTokens,
+			observedCacheWriteTokens: cacheWriteTokens,
 			observedInputTokens: inputTokens,
 			observedOutputTokens: outputTokens,
-			// Simulated broker usage is kept for budget accounting; cache is never
-			// reported as a real provider cache.
-			observedGrossTokens: inputTokens + outputTokens,
-			observedNewTokens: Math.max(0, inputTokens - cachedTokens) + outputTokens,
+			// Pi reports additive exclusive input plus separate cacheRead/cacheWrite.
+			// Gross includes cache reads/writes; new excludes only cache reads.
+			observedGrossTokens: aggregate.grossTokens,
+			observedNewTokens: aggregate.newTokens,
 			processTermination,
 			interruptionCause: abortReason,
 			capsuleIsolation: "stock_with_residuals",

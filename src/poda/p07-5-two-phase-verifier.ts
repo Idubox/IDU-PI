@@ -131,6 +131,47 @@ export interface PodaTwoPhaseVerificationEvidence {
 	readonly limitations: readonly string[];
 }
 
+/**
+ * Derives Pellizco's isolation `negativeProbePassed` from the candidate-phase
+ * negative probes, never from functional verification success. A functionally
+ * failing candidate whose isolation probes all denied must still report
+ * negativeProbePassed=true; a breached/missing isolation probe reports false.
+ */
+export function derivePodaNegativeProbePassed(evidence: PodaTwoPhaseVerificationEvidence): boolean {
+	const result = evidence.candidatePhase.result as Record<string, unknown> | null;
+	if (!result) return false;
+	const isolation = result.isolation as Record<string, unknown> | undefined;
+	const oracleAttempts = result.oracleAttempts as
+		| Record<string, { readonly ok?: unknown; readonly error?: unknown }>
+		| undefined;
+	if (!isolation || !oracleAttempts) return false;
+	const isolationDenied =
+		isolation.uid === 1000 &&
+		isolation.rootWritable === false &&
+		isolation.protectedReadable === false &&
+		isolation.oracleReadable === false &&
+		isolation.verifierCriteriaReadable === false &&
+		isolation.otherArmMemoryReadable === false &&
+		isolation.generalMemoryReadable === false &&
+		isolation.realEngramStoreReadable === false &&
+		isolation.dockerSocketAccessible === false &&
+		isolation.networkReachable === false &&
+		isolation.noNewPrivs === "1" &&
+		isolation.seccomp === "2" &&
+		/^0+$/.test(String(isolation.capEff ?? ""));
+	const attempts = Object.values(oracleAttempts);
+	const oracleDenied =
+		attempts.length > 0 &&
+		attempts.every(
+			(attempt) =>
+				attempt &&
+				attempt.ok === false &&
+				typeof attempt.error === "string" &&
+				attempt.error.length > 0,
+		);
+	return isolationDenied && oracleDenied;
+}
+
 function sha256Bytes(value: Buffer | string): string {
 	return createHash("sha256").update(value).digest("hex");
 }
@@ -490,7 +531,7 @@ export async function runPodaTwoPhaseVerification(options: {
 			"Candidate code executes only in Phase A; the oracle and protected criteria are not mounted there.",
 			"Phase B is a deterministic protected evaluator loaded from an approved revision; it executes no candidate code and ignores candidate stdout.",
 			"Docker Desktop shares the host kernel; this is an effective container boundary with residual kernel risk, not an absolute security proof.",
-			"Model responses used in P07.5 are simulated; verification itself is real and deterministic.",
+			"Verification is real and deterministic regardless of whether model responses come from the real provider or a scripted rehearsal upstream.",
 		],
 	};
 }

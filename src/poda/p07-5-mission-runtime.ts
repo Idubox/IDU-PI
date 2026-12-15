@@ -36,6 +36,7 @@ import {
 	type PodaOperationalBroker,
 } from "./p07-5-operational-broker.js";
 import {
+	derivePodaNegativeProbePassed,
 	runPodaTwoPhaseVerification,
 	type PodaTwoPhaseVerificationEvidence,
 	type PodaVerifierArtifactSource,
@@ -1747,7 +1748,7 @@ function evaluateMissionPellizco(params: {
 				containerRemovedAfterRun:
 					params.verification.candidatePhase.containerRemoved &&
 					!params.verification.candidatePhase.leftoversFound,
-				negativeProbePassed: params.verification.passed,
+				negativeProbePassed: derivePodaNegativeProbePassed(params.verification),
 			},
 		},
 	};

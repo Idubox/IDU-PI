@@ -538,35 +538,98 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
         markPhase('cancelled', { reason: safeReason });
         reserved.gross -= reservation.gross;
         reserved.newTokens -= reservation.newTokens;
-        const charged = requestSent;
-        if (charged) {
-          settled.gross += reservation.gross;
-          settled.newTokens += reservation.newTokens;
+        const cancelledUsage = extractUsageFromSse(raw);
+        if (cancelledUsage.observed) {
+          usageObserved = true;
+          const gross = (cancelledUsage.input || 0) + (cancelledUsage.output || 0);
+          const fresh = Math.max(0, (cancelledUsage.input || 0) - (cancelledUsage.cached || 0)) + (cancelledUsage.output || 0);
+          settled.gross += gross;
+          settled.newTokens += fresh;
+          cancelledRequests += 1;
+          usageObservedCount += 1;
+          record({
+            ...accountingBase,
+            status: 'cancelled',
+            httpStatus: 0,
+            chunksSent: chunks,
+            providerAttempted: true,
+            providerAttempts: 1,
+            requestSent,
+            responseHeadersReceived,
+            usageObserved: true,
+            transport: transportSummary(),
+            observedIdentity: {
+              provider: typeof cancelledUsage.provider === 'string' ? cancelledUsage.provider : null,
+              model: typeof cancelledUsage.model === 'string' ? cancelledUsage.model : null,
+              sessionId: CONFIG.sessionId,
+              executionId: CONFIG.executionId,
+              responseId: typeof cancelledUsage.responseId === 'string' ? cancelledUsage.responseId : null
+            },
+            identityObserved: {
+              provider: typeof cancelledUsage.provider === 'string',
+              model: typeof cancelledUsage.model === 'string',
+              responseId: typeof cancelledUsage.responseId === 'string'
+            },
+            usage: {
+              input: cancelledUsage.input,
+              cached: cancelledUsage.cached,
+              cacheWrite: cancelledUsage.cacheWrite,
+              output: cancelledUsage.output,
+              gross,
+              newTokens: fresh,
+              observed: true,
+              simulated: false
+            },
+            cacheSimulated: false,
+            reservation,
+            settlement: 'observed_provider_usage',
+            interruptionReason: safeReason || 'cancelled',
+            realProviderCalls: requestSent ? 1 : 0,
+            budgetAfter: { settledGross: settled.gross, settledNewTokens: settled.newTokens }
+          });
+        } else {
+          const charged = requestSent;
+          if (charged) {
+            settled.gross += reservation.gross;
+            settled.newTokens += reservation.newTokens;
+          }
+          cancelledRequests += 1;
+          record({
+            ...accountingBase,
+            status: 'cancelled',
+            httpStatus: 0,
+            chunksSent: chunks,
+            providerAttempted: true,
+            providerAttempts: 1,
+            requestSent,
+            responseHeadersReceived,
+            usageObserved: false,
+            transport: transportSummary(),
+            observedIdentity: {
+              provider: typeof cancelledUsage.provider === 'string' ? cancelledUsage.provider : null,
+              model: typeof cancelledUsage.model === 'string' ? cancelledUsage.model : null,
+              sessionId: CONFIG.sessionId,
+              executionId: CONFIG.executionId,
+              responseId: typeof cancelledUsage.responseId === 'string' ? cancelledUsage.responseId : null
+            },
+            identityObserved: {
+              provider: typeof cancelledUsage.provider === 'string',
+              model: typeof cancelledUsage.model === 'string',
+              responseId: typeof cancelledUsage.responseId === 'string'
+            },
+            usage: {
+              observed: false,
+              simulated: false,
+              gross: charged ? reservation.gross : 0,
+              newTokens: charged ? reservation.newTokens : 0
+            },
+            reservation,
+            settlement: charged ? 'conservative_reservation_charge' : 'reservation_released_before_send',
+            interruptionReason: safeReason || 'cancelled',
+            realProviderCalls: requestSent ? 1 : 0,
+            budgetAfter: { settledGross: settled.gross, settledNewTokens: settled.newTokens }
+          });
         }
-        cancelledRequests += 1;
-        record({
-          ...accountingBase,
-          status: 'cancelled',
-          httpStatus: 0,
-          chunksSent: chunks,
-          providerAttempted: true,
-          providerAttempts: 1,
-          requestSent,
-          responseHeadersReceived,
-          usageObserved: false,
-          transport: transportSummary(),
-          usage: {
-            observed: false,
-            simulated: false,
-            gross: charged ? reservation.gross : 0,
-            newTokens: charged ? reservation.newTokens : 0
-          },
-          reservation,
-          settlement: charged ? 'conservative_reservation_charge' : 'reservation_released_before_send',
-          interruptionReason: safeReason || 'cancelled',
-          realProviderCalls: requestSent ? 1 : 0,
-          budgetAfter: { settledGross: settled.gross, settledNewTokens: settled.newTokens }
-        });
       } else {
         const httpStatus = workerErrorStatus || 502;
         markPhase('transport_failed', { reason: safeReason });

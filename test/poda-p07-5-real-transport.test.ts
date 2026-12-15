@@ -333,6 +333,29 @@ test("P07.5 real transport exercises CONNECT/TLS/HTTP/SSE successfully and isola
 		assert.equal(noUsage.usageObserved, false);
 		assert.equal(noUsage.settlement, "conservative_usage_unobserved");
 
+		// 2b. Client closes after provider already sent usage: settle observed usage, not reservation.
+		const usageCancel = await runClient(broker, image.immutableRef, workerToken, "usage_then_abort");
+		assert.equal(usageCancel.status, 200);
+		assert.equal((usageCancel as { sawUsage?: boolean }).sawUsage, true);
+		const records2b = await waitFor(() => {
+			const records = broker.readAccounting();
+			return records.length >= 3 ? records : null;
+		});
+		const cancelledObserved = records2b[records2b.length - 1];
+		assert.equal(cancelledObserved.status, "cancelled");
+		assert.equal(cancelledObserved.requestSent, true);
+		assert.equal(cancelledObserved.responseHeadersReceived, true);
+		assert.equal(cancelledObserved.usageObserved, true);
+		assert.equal(cancelledObserved.settlement, "observed_provider_usage");
+		assert.equal(cancelledObserved.usage?.input, 1407);
+		assert.equal(cancelledObserved.usage?.cached, 1280);
+		assert.equal(cancelledObserved.usage?.output, 65);
+		assert.equal(cancelledObserved.usage?.gross, 1472);
+		assert.equal(cancelledObserved.usage?.newTokens, 192);
+		assert.equal(cancelledObserved.observedIdentity?.provider, "commandcode");
+		assert.equal(cancelledObserved.observedIdentity?.model, "deepseek/deepseek-v4.1-flash");
+		assert.equal(cancelledObserved.observedIdentity?.responseId, "chatcmpl-test-cancel-usage");
+
 		// 3. Provider HTTP error: worker gets fast sanitized 502; private body not persisted.
 		const httpError = await runClient(broker, image.immutableRef, workerToken, "http_error");
 		assert.equal(httpError.status, 502);
@@ -341,7 +364,7 @@ test("P07.5 real transport exercises CONNECT/TLS/HTTP/SSE successfully and isola
 		assert.equal((httpError.text ?? "").includes("PROVIDER_PRIVATE_BODY_MARKER"), false);
 		const records3 = await waitFor(() => {
 			const records = broker.readAccounting();
-			return records.length >= 3 ? records : null;
+			return records.length >= 4 ? records : null;
 		});
 		const providerError = records3[records3.length - 1];
 		assert.equal(providerError.status, "failed");
@@ -357,7 +380,7 @@ test("P07.5 real transport exercises CONNECT/TLS/HTTP/SSE successfully and isola
 		assert.match(closeAfter.text ?? "", /provider_transport_failed/);
 		const records4 = await waitFor(() => {
 			const records = broker.readAccounting();
-			return records.length >= 4 ? records : null;
+			return records.length >= 5 ? records : null;
 		});
 		const closed = records4[records4.length - 1];
 		assert.equal(closed.status, "failed");
@@ -373,7 +396,7 @@ test("P07.5 real transport exercises CONNECT/TLS/HTTP/SSE successfully and isola
 		assert.ok(hangMs < 10_000, `hang_headers waited too long: ${hangMs}ms`);
 		const records5 = await waitFor(() => {
 			const records = broker.readAccounting();
-			return records.length >= 5 ? records : null;
+			return records.length >= 6 ? records : null;
 		});
 		const timedOut = records5[records5.length - 1];
 		assert.equal(timedOut.status, "failed");
@@ -398,7 +421,7 @@ test("P07.5 real transport exercises CONNECT/TLS/HTTP/SSE successfully and isola
 		await clientPromise;
 		const records6 = await waitFor(() => {
 			const records = broker.readAccounting();
-			return records.length >= 6 ? records : null;
+			return records.length >= 7 ? records : null;
 		});
 		const cancelled = records6[records6.length - 1];
 		assert.equal(cancelled.status, "cancelled");
@@ -420,6 +443,7 @@ test("P07.5 real transport exercises CONNECT/TLS/HTTP/SSE successfully and isola
 		const upstreamLogs = await runDocker(["logs", upstreamName]);
 		assert.match(upstreamLogs.out, /REQUEST_MODE success/);
 		assert.match(upstreamLogs.out, /REQUEST_MODE usage_missing/);
+		assert.match(upstreamLogs.out, /REQUEST_MODE usage_then_hold/);
 		assert.match(upstreamLogs.out, /REQUEST_MODE http_error/);
 		assert.match(upstreamLogs.out, /REQUEST_MODE close_after_request/);
 		assert.match(upstreamLogs.out, /REQUEST_MODE hang_headers/);
