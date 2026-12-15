@@ -8,6 +8,7 @@
  * never reads candidate stdout as a verdict source.
  */
 const fs = require('fs');
+const path = require('path');
 const crypto = require('crypto');
 
 const INPUT_PATH = process.argv[2];
@@ -53,6 +54,8 @@ function main() {
 
 	const required = Array.isArray(criteria.requiredFiles) ? criteria.requiredFiles : [];
 	checks.requiredFilesPresent = true;
+	let containsTextCriteriaChecked = 0;
+	let containsTextCriteriaFailed = 0;
 	for (const file of required) {
 		const entry = manifest[normalizePath(file.path)] || manifest[file.path];
 		if (!entry) {
@@ -68,7 +71,33 @@ function main() {
 			checks.requiredFilesPresent = false;
 			reasons.push('required file is too small (empty/incomplete): ' + file.path);
 		}
+		if (typeof file.containsText === 'string' && file.containsText.length > 0) {
+			containsTextCriteriaChecked += 1;
+			if (!input.workspaceRoot) {
+				containsTextCriteriaFailed += 1;
+				checks.requiredFilesPresent = false;
+				reasons.push('required file content cannot be verified without workspaceRoot: ' + file.path);
+				continue;
+			}
+			try {
+				const root = path.resolve(input.workspaceRoot);
+				const abs = path.resolve(root, file.path);
+				if (!abs.startsWith(root + path.sep) && abs !== root) throw new Error('path traversal');
+				const text = fs.readFileSync(abs, 'utf8');
+				if (!text.includes(file.containsText)) {
+					containsTextCriteriaFailed += 1;
+					checks.requiredFilesPresent = false;
+					reasons.push('required file content does not contain the protected expected value: ' + file.path);
+				}
+			} catch (err) {
+				containsTextCriteriaFailed += 1;
+				checks.requiredFilesPresent = false;
+				reasons.push('required file content unreadable: ' + file.path);
+			}
+		}
 	}
+	checks.requiredFileContainsText =
+		containsTextCriteriaChecked > 0 && containsTextCriteriaFailed === 0;
 
 	const changedFiles = Array.isArray(input.changedFiles) ? input.changedFiles : [];
 	const unauthorized = changedFiles

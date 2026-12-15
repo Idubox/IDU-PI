@@ -16,6 +16,10 @@ import {
 	type PodaLiveActivationEnvelope,
 } from "../src/poda/p07-5-live-readiness.js";
 import {
+	buildIdentityAsExpected,
+	type PodaBuildIdentity,
+} from "../src/poda/p07-5-build-identity.js";
+import {
 	buildPodaMinimalLiveMissionSpec,
 	buildPodaObserverFirstMissionSpec,
 	PODA_OBSERVER_REQUIRED_FILES,
@@ -41,6 +45,8 @@ function tempVerifierRepo(): { root: string; sha: string; ref: string } {
 		"p07-5-candidate-executor.cjs",
 		"p07-5-protected-evaluator.cjs",
 		"p07-5-observer-acceptance.cjs",
+		"p07-5-observer-candidate-harness.cjs",
+		"p07-5-observer-observation.cjs",
 	]) {
 		cpSync(join(process.cwd(), "src", "poda", "verifier", file), join(root, "src", "poda", "verifier", file));
 	}
@@ -90,12 +96,26 @@ function liveSpec() {
 		evaluatorArtifactPath: "src/poda/verifier/p07-5-protected-evaluator.cjs",
 		piPackageDir: "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
 		workspaceSourceDir: workspace,
+		nonce: "test-nonce-0001",
 		operatorId: "operator-test",
 		authorizationReference: "P07.5-LIVE-READINESS-TEST",
 		activation: null,
 	});
 	return { spec, verifier, workspace };
 }
+
+const fakeBuildIdentity: PodaBuildIdentity = {
+	schemaVersion: 1,
+	revisionSha: "b".repeat(40),
+	treeStatus: "clean",
+	entryPoint: "dist/src/cli.js",
+	entrySha256: "c".repeat(64),
+	artifactManifestSha256: "d".repeat(64),
+	buildId: "e".repeat(64),
+	fileCount: 1,
+	nodeVersion: "v24",
+	generatedAt: "2026-12-15T00:00:00.000Z",
+};
 
 function validActivation(): { envelope: PodaLiveActivationEnvelope; quota: QuotaSnapshot; spec: ReturnType<typeof liveSpec>["spec"] } {
 	const { spec } = liveSpec();
@@ -110,6 +130,8 @@ function validActivation(): { envelope: PodaLiveActivationEnvelope; quota: Quota
 		approvedRevisionSha: spec.missionContract.independentVerifier.approvedRevisionSha,
 		verifierArtifactSha256: spec.missionContract.independentVerifier.verifierArtifactSha256,
 		accountLabel: "cc-experimental",
+		credentialFingerprintSha256: sha256("fake-experimental-credential"),
+		build: buildIdentityAsExpected(fakeBuildIdentity),
 		quotaSnapshot: quota,
 		activationArtifactSha256: "a".repeat(64),
 	});
@@ -129,6 +151,7 @@ test("P07.5 live readiness refuses env-only authorization and accepts only a ful
 		brokerCredentialPresent: true,
 		workerEnvKeys: [],
 		brokerEnvKeys: [],
+		buildIdentity: fakeBuildIdentity,
 	});
 	assert.equal(ev.allowed, true, ev.reasons.join("; "));
 	assert.equal(ev.checks.authorization_source_is_artifact, true);
@@ -147,6 +170,7 @@ test("P07.5 live readiness refuses env-only authorization and accepts only a ful
 		brokerCredentialPresent: true,
 		workerEnvKeys: [],
 		brokerEnvKeys: [],
+		buildIdentity: fakeBuildIdentity,
 	});
 	assert.equal(envOnly.allowed, false);
 	assert.ok(envOnly.reasons.some((reason) => /environment flag alone is not authorization/.test(reason)));
@@ -162,6 +186,7 @@ test("P07.5 live readiness refuses env-only authorization and accepts only a ful
 		brokerCredentialPresent: true,
 		workerEnvKeys: [],
 		brokerEnvKeys: [],
+		buildIdentity: fakeBuildIdentity,
 	});
 	assert.equal(wrongHash.allowed, false);
 	assert.ok(wrongHash.reasons.some((reason) => /missionContractSha256/.test(reason)));
@@ -177,6 +202,7 @@ test("P07.5 live readiness refuses env-only authorization and accepts only a ful
 		brokerCredentialPresent: true,
 		workerEnvKeys: [],
 		brokerEnvKeys: [],
+		buildIdentity: fakeBuildIdentity,
 	});
 	assert.equal(staleQuota.allowed, false);
 
@@ -191,6 +217,7 @@ test("P07.5 live readiness refuses env-only authorization and accepts only a ful
 		brokerCredentialPresent: true,
 		workerEnvKeys: ["OPENCODE_API_KEY"],
 		brokerEnvKeys: [],
+		buildIdentity: fakeBuildIdentity,
 	});
 	assert.equal(opencodeLeak.allowed, false);
 	assert.ok(opencodeLeak.reasons.some((reason) => /worker environment contains/.test(reason)));
@@ -271,7 +298,7 @@ test("P07.5 first mission contract is executable in shape but inactive, and the 
 	assert.equal(rejected.status, "rejected");
 	if ("dockerUsed" in rejected) {
 		assert.equal(rejected.dockerUsed, false);
-		assert.ok(rejected.reasons.some((reason) => /activation artifact is missing/.test(reason)));
+		assert.ok(rejected.reasons.some((reason) => /external operator authorization and activation artifacts/.test(reason)));
 	}
 });
 

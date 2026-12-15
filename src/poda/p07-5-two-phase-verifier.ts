@@ -40,6 +40,7 @@ export interface PodaVerifierCriteria {
 		readonly path: string;
 		readonly sha256?: string | null;
 		readonly minBytes?: number;
+		readonly containsText?: string;
 	}[];
 	readonly commands: readonly PodaVerifierCommandSpec[];
 }
@@ -389,6 +390,7 @@ export async function runPodaTwoPhaseVerification(options: {
 		criteria: options.criteria,
 		candidateResult: result,
 		workspaceManifest,
+		workspaceRoot: candidateWorkspace,
 		changedFiles,
 	};
 	writeFileSync(inputPath, `${JSON.stringify(input, null, 2)}\n`, "utf8");

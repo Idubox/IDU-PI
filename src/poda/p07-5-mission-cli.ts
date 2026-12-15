@@ -6,6 +6,7 @@
  * non-executed first self-development mission; `status` reads persisted
  * evidence without launching anything.
  */
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { getIduHome } from "../config-defaults.js";
@@ -26,6 +27,16 @@ import {
 	PODA_LIVE_MINIMAL_BUDGET,
 	PODA_LIVE_MINIMAL_POLICY,
 } from "./p07-5-live-readiness.js";
+import { buildIdentityAsExpected, collectPodaBuildIdentity } from "./p07-5-build-identity.js";
+import {
+	type PodaLiveAuthorizationFile,
+} from "./p07-5-live-authorization.js";
+import {
+	checkCommandCodeBillingGateForP051WithKey,
+	createCommandCodeQuotaReaderFromKey,
+} from "./p05-1-continuity-pilot.js";
+import type { P051CommandCodeBillingGateResult } from "./p05-1-continuity-pilot.js";
+import type { QuotaSnapshot } from "../types.js";
 
 function getOpt(args: string[], flag: string): string | undefined {
 	const index = args.indexOf(flag);
@@ -39,10 +50,14 @@ function printMissionHelp(): void {
 		[
 			"Usage: idu-pi poda mission <run|prepare|prepare-live|preflight|watch|status> [options]",
 			"",
-			"  run --mission <file> --authorize <ref> --operator <id> [--mission-root <dir>] [--follow] [--json]",
+			"  run --mission <file> --authorize <ref> --operator <id> [options]",
 			"      Execute one authorized mission through PodaController, the isolated Docker Pi",
 			"      executor, the operational broker and two-phase El Pellizco verification.",
 			"      --follow streams sanitized journal events while the mission runs.",
+			"      Live path: --authorization-file <file> --credential-stdin [--authorization-registry <file>]",
+			"      (stdin only; never pass credentials via argv, environment, files or logs).",
+			"      Offline rehearsal (no real provider): --offline-rehearsal --offline-fixture <file>",
+			"      with --authorization-file <file> --credential-stdin; scripted upstream only.",
 			"",
 			"  prepare [--output <dir>] [--source <repo>] [--approved-revision <sha>] [--json]",
 			"      Create the sanitized observer dependency closure and the non-executed first",
@@ -61,13 +76,13 @@ function printMissionHelp(): void {
 			"  status --dir <missionDir> [--json]",
 			"      Print the persisted mission result and operator report.",
 			"",
-			"P07.5 is fictitious-upstream only: no real provider calls and no real credentials.",
+			"Live execution requires the external operator authorization + activation artifact and a",
+			"fresh quota/billing check; a mission spec or environment flag alone never authorizes it.",
 		].join("\n"),
 	);
 }
 
-function loadMissionSpec(path: string): PodaV01MissionSpec {
-	const raw = JSON.parse(readFileSync(path, "utf8")) as PodaV01MissionSpec;
+function loadMissionSpecFromObject(raw: PodaV01MissionSpec): PodaV01MissionSpec {
 	if (!raw || raw.schemaVersion !== 1 || !raw.missionContract) {
 		throw new Error("mission file must contain schemaVersion 1 and a missionContract");
 	}
@@ -78,9 +93,56 @@ function loadMissionSpec(path: string): PodaV01MissionSpec {
 	return raw;
 }
 
+function loadMissionSpec(path: string): PodaV01MissionSpec {
+	return loadMissionSpecFromObject(JSON.parse(readFileSync(path, "utf8")) as PodaV01MissionSpec);
+}
+
 function writeJson(path: string, value: unknown): void {
 	mkdirSync(join(path, ".."), { recursive: true });
 	writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+}
+
+function readStdinLine(): Promise<string> {
+	return new Promise((resolveLine) => {
+		let buffer = "";
+		let settled = false;
+		const done = (value: string) => {
+			if (settled) return;
+			settled = true;
+			try {
+				process.stdin.pause();
+			} catch {
+				// ignore
+			}
+			resolveLine(value.trim());
+		};
+		process.stdin.setEncoding("utf8");
+		process.stdin.on("data", (chunk: string) => {
+			buffer += chunk;
+			const newline = buffer.search(/\r?\n/);
+			if (newline >= 0) done(buffer.slice(0, newline));
+		});
+		process.stdin.on("end", () => done(buffer.split(/\r?\n/)[0] ?? ""));
+		process.stdin.on("error", () => done(""));
+		process.stdin.resume();
+	});
+}
+
+interface PodaOfflineFixture {
+	readonly quotaSnapshots: readonly QuotaSnapshot[];
+	readonly billingGates: readonly P051CommandCodeBillingGateResult[];
+}
+
+function fixtureReader(fixture: PodaOfflineFixture) {
+	if (fixture.quotaSnapshots.length === 0 || fixture.billingGates.length === 0) {
+		throw new Error("offline fixture requires quotaSnapshots and billingGates");
+	}
+	let quotaIndex = 0;
+	let gateIndex = 0;
+	return {
+		quotaReader: async () => fixture.quotaSnapshots[Math.min(quotaIndex++, fixture.quotaSnapshots.length - 1)]!,
+		billingGate: async () => fixture.billingGates[Math.min(gateIndex++, fixture.billingGates.length - 1)]!,
+	};
 }
 
 async function runMissionCommand(args: string[]): Promise<number> {
@@ -88,6 +150,11 @@ async function runMissionCommand(args: string[]): Promise<number> {
 	const authorize = getOpt(args, "--authorize");
 	const operator = getOpt(args, "--operator");
 	const missionRoot = getOpt(args, "--mission-root");
+	const authorizationFile = getOpt(args, "--authorization-file");
+	const authorizationRegistry = getOpt(args, "--authorization-registry");
+	const offlineFixturePath = getOpt(args, "--offline-fixture");
+	const credentialStdin = args.includes("--credential-stdin");
+	const offlineRehearsal = args.includes("--offline-rehearsal");
 	const asJson = args.includes("--json");
 	const follow = args.includes("--follow");
 	const cancelAfter = getOpt(args, "--cancel-after-ms");
@@ -100,8 +167,12 @@ async function runMissionCommand(args: string[]): Promise<number> {
 		return 2;
 	}
 	let spec: PodaV01MissionSpec;
+	let rawSpecSha256: string;
 	try {
-		spec = loadMissionSpec(resolve(missionPath));
+		const rawBytes = readFileSync(resolve(missionPath));
+		rawSpecSha256 = createHash("sha256").update(rawBytes).digest("hex");
+		spec = JSON.parse(rawBytes.toString("utf8")) as PodaV01MissionSpec;
+		spec = loadMissionSpecFromObject(spec);
 	} catch (err) {
 		console.error(err instanceof Error ? err.message : String(err));
 		return 2;
@@ -110,11 +181,52 @@ async function runMissionCommand(args: string[]): Promise<number> {
 		const parsed = Number(cancelAfter);
 		if (Number.isFinite(parsed) && parsed > 0) spec = { ...spec, cancelAfterMs: parsed };
 	}
+	let authorizationFileData: PodaLiveAuthorizationFile | null = null;
+	if (authorizationFile) {
+		try {
+			const parsed = JSON.parse(readFileSync(resolve(authorizationFile), "utf8")) as PodaLiveAuthorizationFile;
+			if (!parsed || parsed.schemaVersion !== 1 || !parsed.authorization || !parsed.activation) {
+				throw new Error("authorization file must contain schemaVersion 1, authorization and activation");
+			}
+			authorizationFileData = parsed;
+		} catch (err) {
+			console.error(`authorization file invalid: ${err instanceof Error ? err.message : String(err)}`);
+			return 2;
+		}
+	}
+	if (offlineFixturePath && !offlineRehearsal) {
+		console.error("--offline-fixture is only permitted together with --offline-rehearsal");
+		return 2;
+	}
+	if (offlineRehearsal && !offlineFixturePath) {
+		console.error("--offline-rehearsal requires --offline-fixture with fictitious quota/billing probes");
+		return 2;
+	}
+	const credential = credentialStdin ? await readStdinLine() : undefined;
+	let quotaReader: (() => Promise<QuotaSnapshot>) | undefined;
+	let liveBillingGate: (() => Promise<P051CommandCodeBillingGateResult>) | undefined;
+	if (offlineFixturePath) {
+		const fixture = JSON.parse(readFileSync(resolve(offlineFixturePath), "utf8")) as PodaOfflineFixture;
+		const readers = fixtureReader(fixture);
+		quotaReader = readers.quotaReader;
+		liveBillingGate = readers.billingGate;
+	} else if (credential) {
+		quotaReader = createCommandCodeQuotaReaderFromKey(credential);
+		liveBillingGate = () => checkCommandCodeBillingGateForP051WithKey(credential);
+	}
 	const result = await runPodaV01Mission({
 		spec,
 		operatorId: operator,
 		authorizationReference: authorize,
 		missionRootDir: missionRoot ? resolve(missionRoot) : undefined,
+		brokerProviderCredential: credential,
+		quotaReader,
+		liveBillingGate,
+		liveAuthorization: authorizationFileData?.authorization ?? null,
+		liveActivation: authorizationFileData?.activation ?? null,
+		specRawSha256: rawSpecSha256,
+		authorizationRegistryPath: authorizationRegistry ? resolve(authorizationRegistry) : undefined,
+		offlineRehearsal,
 		onJournal: follow
 			? (event) => {
 					const line = `[journal] ${event.type} ${JSON.stringify(event.data)}`;
@@ -291,7 +403,12 @@ function prepareMinimalLiveMission(args: string[]): number {
 		?? (detectedPiPackage && existsSync(detectedPiPackage) ? detectedPiPackage : "<PI_PACKAGE_DIR>");
 	const workspace = join(outputDir, "live-workspace");
 	mkdirSync(workspace, { recursive: true });
-	writeFileSync(join(workspace, "input.txt"), "PODA LIVE MINIMAL D0\nSynthetic data only.\n", "utf8");
+	const nonce = randomBytes(8).toString("hex");
+	writeFileSync(
+		join(workspace, "input.txt"),
+		`PODA LIVE MINIMAL D0\nPODA_LIVE_NONCE=${nonce}\nSynthetic data only.\n`,
+		"utf8",
+	);
 	const spec = buildPodaMinimalLiveMissionSpec({
 		verifierRepoRoot: verifierRepo,
 		approvedRevisionRef: "PODA-LIVE-MINIMAL-APPROVED",
@@ -300,6 +417,7 @@ function prepareMinimalLiveMission(args: string[]): number {
 		evaluatorArtifactPath: "src/poda/verifier/p07-5-protected-evaluator.cjs",
 		piPackageDir,
 		workspaceSourceDir: workspace,
+		nonce,
 		operatorId: "PENDING_OPERATOR",
 		authorizationReference: "PENDING_AUTHORIZATION",
 		activation: null,
@@ -317,6 +435,8 @@ function prepareMinimalLiveMission(args: string[]): number {
 		approvedRevisionSha: approvedRevision,
 		verifierArtifactSha256: spec.missionContract.independentVerifier.verifierArtifactSha256,
 		accountLabel: "PENDING_COMMANDCODE_ACCOUNT",
+		credentialFingerprintSha256: "0".repeat(64),
+		build: buildIdentityAsExpected(collectPodaBuildIdentity({ repoRoot: sourceRepo })),
 		quotaSnapshot: null,
 	});
 	writeJson(activationFile, activation);
@@ -332,10 +452,12 @@ function prepareMinimalLiveMission(args: string[]): number {
 			"RunId",
 			"CommandCode account label",
 			"fresh quota observation before the turn",
-			"approved activation artifact hash",
+			"experimental credential fingerprint (sha256; never the credential)",
+			"approved build identity (revision, buildId, artifact manifest, clean tree)",
+			"external operator authorization artifact bound to the raw mission spec bytes",
 		],
 		openPodaCommand: "idu-pi poda cockpit",
-		submitCommand: `idu-pi poda mission run --mission "${missionFile}" --authorize <AUTHORIZATION_REF> --operator <OPERATOR_ID> --follow`,
+		submitCommand: `node dist/src/cli.js poda mission run --mission "${missionFile}" --authorize <AUTHORIZATION_REF> --operator <OPERATOR_ID> --authorization-file <AUTHORIZATION_FILE> --credential-stdin --follow`,
 		notExecuted: true,
 	};
 	writeJson(join(outputDir, "poda-live-minimal-d0.plan.json"), report);

@@ -10,6 +10,11 @@
 import { createHash } from "node:crypto";
 import type { QuotaSnapshot } from "../types.js";
 import type { PodaMissionContract } from "./poda-mission-contract.js";
+import {
+	verifyPodaBuildIdentity,
+	type PodaBuildIdentity,
+	type PodaExpectedBuildIdentity,
+} from "./p07-5-build-identity.js";
 
 export const PODA_LIVE_PROVIDER_IDENTITY = Object.freeze({
 	provider: "commandcode" as const,
@@ -80,6 +85,7 @@ export interface PodaLiveActivationEnvelope {
 	readonly verifierArtifactSha256: string;
 	readonly budgetSha256: string;
 	readonly policySha256: string;
+	readonly build: PodaExpectedBuildIdentity;
 	readonly provider: {
 		readonly provider: "commandcode";
 		readonly accountLabel: string;
@@ -91,6 +97,8 @@ export interface PodaLiveActivationEnvelope {
 		readonly billingKind: "subscription";
 		readonly observedModelRevision: string | null;
 		readonly modelRevisionAttribution: "none";
+		/** sha256 of the broker-only experimental credential; never the credential itself. */
+		readonly credentialFingerprintSha256: string;
 	};
 	readonly egress: {
 		readonly allowedHost: string;
@@ -103,7 +111,7 @@ export interface PodaLiveActivationEnvelope {
 	readonly credential: {
 		readonly brokerOnly: true;
 		readonly workerAccess: false;
-		readonly source: "broker_env_or_stdin";
+		readonly source: "broker_stdin_only";
 		readonly opencodeGoSeparated: true;
 	};
 	readonly quota: {
@@ -151,6 +159,7 @@ export interface PodaLiveReadinessInput {
 	readonly brokerCredentialPresent: boolean;
 	readonly workerEnvKeys: readonly string[];
 	readonly brokerEnvKeys: readonly string[];
+	readonly buildIdentity?: PodaBuildIdentity | null;
 	readonly nowMs?: number;
 	readonly maxQuotaAgeMs?: number;
 }
@@ -159,7 +168,6 @@ const SHA40 = /^[0-9a-f]{40}$/i;
 const SHA64 = /^[0-9a-f]{64}$/i;
 const FORBIDDEN_REFS = new Set(["main", "master", "head", "origin/main", "origin/master"]);
 const WORKER_FORBIDDEN_ENV = /^(OPENCODE_|CODEX_|CLAUDE_|ANTHROPIC_|OPENAI_|COMMANDCODE_|ASTRA_)/i;
-const PROVIDER_CREDENTIAL_ENV = new Set(["COMMANDCODE_API_KEY", "OPENCODE_API_KEY", "OPENAI_API_KEY"]);
 
 export function canonicalJson(value: unknown): string {
 	if (value === null || typeof value !== "object") return JSON.stringify(value);
@@ -231,6 +239,14 @@ export function evaluatePodaLiveReadiness(input: PodaLiveReadinessInput): {
 		SHA40.test(e.approvedRevisionSha) &&
 		e.approvedRevisionSha.toLowerCase() === input.approvedRevisionSha.toLowerCase();
 	if (!checks.approved_revision_sha_matches) reasons.push("activation approved revision SHA differs");
+	if (input.buildIdentity) {
+		const buildCheck = verifyPodaBuildIdentity({ expected: e.build, actual: input.buildIdentity });
+		checks.build_identity_matches = buildCheck.valid;
+		reasons.push(...buildCheck.reasons);
+	} else {
+		checks.build_identity_matches = false;
+		reasons.push("running build identity was not observed");
+	}
 
 	const p = e.provider;
 	checks.provider_exact =
@@ -243,6 +259,8 @@ export function evaluatePodaLiveReadiness(input: PodaLiveReadinessInput): {
 	if (!checks.provider_exact) reasons.push("activation provider identity/endpoint/model/subscription mismatch");
 	checks.account_label = Boolean(p.accountLabel?.trim());
 	if (!checks.account_label) reasons.push("activation provider account label missing");
+	checks.credential_fingerprint = SHA64.test(p.credentialFingerprintSha256 ?? "");
+	if (!checks.credential_fingerprint) reasons.push("activation provider credential fingerprint missing/invalid");
 	checks.model_revision_unknown_only =
 		(p.observedModelRevision === null || p.observedModelRevision === "unknown") &&
 		p.modelRevisionAttribution === "none";
@@ -265,7 +283,7 @@ export function evaluatePodaLiveReadiness(input: PodaLiveReadinessInput): {
 	checks.credential_broker_only =
 		c.brokerOnly === true &&
 		c.workerAccess === false &&
-		c.source === "broker_env_or_stdin" &&
+		c.source === "broker_stdin_only" &&
 		c.opencodeGoSeparated === true;
 	if (!checks.credential_broker_only) reasons.push("credential is not broker-only/OpenCode-Go separated");
 	checks.broker_credential_present = input.brokerCredentialPresent;
@@ -405,7 +423,7 @@ export const PODA_LIVE_READINESS_CONTRACT = Object.freeze({
 	envFlagAloneIsInsufficient: true,
 	provider: PODA_LIVE_PROVIDER_IDENTITY,
 	egress: PODA_LIVE_EGRESS_PLAN,
-	credentialEnvKeysAllowedInBrokerOnly: [...PROVIDER_CREDENTIAL_ENV],
+	credentialDelivery: "broker_stdin_only_no_process_env_no_argv_no_persistent_files",
 	providerUsageObservedFields: ["input", "cached", "cacheWrite", "output", "total", "responseId", "provider", "model"],
 	serviceWindowProvenance: PODA_LIVE_SERVICE_WINDOW_PROVENANCE,
 });
@@ -420,6 +438,8 @@ export function buildPodaLiveActivationTemplate(params: {
 	readonly approvedRevisionSha: string;
 	readonly verifierArtifactSha256: string;
 	readonly accountLabel: string;
+	readonly credentialFingerprintSha256: string;
+	readonly build: PodaExpectedBuildIdentity;
 	readonly quotaSnapshot: QuotaSnapshot | null;
 	readonly activationArtifactSha256?: string;
 }): PodaLiveActivationEnvelope {
@@ -448,6 +468,7 @@ export function buildPodaLiveActivationTemplate(params: {
 		verifierArtifactSha256: params.verifierArtifactSha256,
 		budgetSha256: sha256Canonical(contract.budget),
 		policySha256: sha256Canonical(params.policy),
+		build: params.build,
 		provider: {
 			provider: PODA_LIVE_PROVIDER_IDENTITY.provider,
 			accountLabel: params.accountLabel,
@@ -459,6 +480,7 @@ export function buildPodaLiveActivationTemplate(params: {
 			billingKind: PODA_LIVE_PROVIDER_IDENTITY.billingKind,
 			observedModelRevision: null,
 			modelRevisionAttribution: "none",
+			credentialFingerprintSha256: params.credentialFingerprintSha256,
 		},
 		egress: {
 			allowedHost: PODA_LIVE_EGRESS_PLAN.allowedHost,
@@ -471,7 +493,7 @@ export function buildPodaLiveActivationTemplate(params: {
 		credential: {
 			brokerOnly: true,
 			workerAccess: false,
-			source: "broker_env_or_stdin",
+			source: "broker_stdin_only",
 			opencodeGoSeparated: true,
 		},
 		quota: {

@@ -1176,6 +1176,14 @@ export function readLocalCommandCodeKeyInMemory(homeDir: string): string | null 
 export async function probeCommandCodeBillingCheck(homeDir: string): Promise<P043ACommandCodeBillingCheck | null> {
 	const key = readLocalCommandCodeKeyInMemory(homeDir);
 	if (!key) return null;
+	return probeCommandCodeBillingCheckWithKey(key);
+}
+
+/** Same billing probe using an explicit in-memory credential (never persisted). */
+export async function probeCommandCodeBillingCheckWithKey(
+	key: string,
+): Promise<P043ACommandCodeBillingCheck | null> {
+	if (!key.trim()) return null;
 	try {
 		const res = await fetch("https://api.commandcode.ai/v1/billing/credits", {
 			headers: { Authorization: `Bearer ${key}` },

@@ -210,6 +210,37 @@ test("P07.5 operational broker enforces route, token, identity, size, concurrenc
 	}
 });
 
+test("P07.5 operational broker imposes the request output cap from remaining budget", async () => {
+	const broker = await startTestBroker({
+		budget: { maxGrossTokens: 45, maxNewTokens: 45 },
+		script: [{ type: "message", text: "ok", usage: { input: 10, cached: 0, output: 4 } }],
+	});
+	try {
+		const response = await request(broker, {
+			body: {
+				model: "poda-fake-chat",
+				stream: true,
+				max_completion_tokens: 512,
+				messages: [{ role: "user", content: "hello" }],
+			},
+		});
+		assert.equal(response.status, 200);
+		await response.text();
+		const completed = await waitFor(() => {
+			const record = broker.readAccounting().find((entry) => entry.status === "completed");
+			return record ?? null;
+		});
+		const maxTokens = completed.maxTokens as Record<string, unknown>;
+		assert.equal(maxTokens.requested, 64);
+		assert.equal(maxTokens.clamped, true);
+		const effective = Number(maxTokens.effective);
+		assert.ok(effective >= 1 && effective < 64);
+		assert.equal(completed.effectiveMaxTokens, effective);
+	} finally {
+		await broker.stop();
+	}
+});
+
 test("P07.5 operational broker token expiry and revoked capability token are rejected", async () => {
 	const expired = await startTestBroker({ tokenExpiresAtEpochMs: Date.now() - 1 });
 	try {

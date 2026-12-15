@@ -1,0 +1,621 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { execFileSync, spawnSync } from "node:child_process";
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runDocker } from "../src/lab.js";
+import {
+	buildIdentityAsExpected,
+	collectPodaBuildIdentity,
+	verifyPodaBuildIdentity,
+	type PodaBuildIdentity,
+} from "../src/poda/p07-5-build-identity.js";
+import {
+	buildPodaLiveActivationTemplate,
+	PODA_LIVE_MINIMAL_POLICY,
+} from "../src/poda/p07-5-live-readiness.js";
+import {
+	buildPodaLiveAuthorization,
+	consumePodaLiveAuthorization,
+	verifyPodaLiveAuthorization,
+} from "../src/poda/p07-5-live-authorization.js";
+import { createPodaLiveBillingCycle } from "../src/poda/p07-5-live-billing.js";
+import { evaluatePodaMinimalLiveAcceptance } from "../src/poda/p07-5-live-acceptance.js";
+import { buildPodaMinimalLiveMissionSpec } from "../src/poda/p07-5-first-mission.js";
+import { startPodaOperationalBroker } from "../src/poda/p07-5-operational-broker.js";
+import type { QuotaSnapshot } from "../src/types.js";
+import type { P051CommandCodeBillingGateResult } from "../src/poda/p05-1-continuity-pilot.js";
+
+const require = createRequire(import.meta.url);
+
+function sha256(value: string | Buffer): string {
+	return createHash("sha256").update(value).digest("hex");
+}
+
+function tempVerifierRepo(): { root: string; sha: string; ref: string } {
+	const root = mkdtempSync(join(tmpdir(), "poda-b1-b6-verifier-"));
+	mkdirSync(join(root, "src", "poda", "verifier"), { recursive: true });
+	for (const file of [
+		"p07-5-candidate-executor.cjs",
+		"p07-5-protected-evaluator.cjs",
+		"p07-5-observer-acceptance.cjs",
+		"p07-5-observer-candidate-harness.cjs",
+		"p07-5-observer-observation.cjs",
+	]) {
+		cpSync(join(process.cwd(), "src", "poda", "verifier", file), join(root, "src", "poda", "verifier", file));
+	}
+	execFileSync("git", ["init", "-q"], { cwd: root });
+	execFileSync("git", ["add", "."], { cwd: root });
+	execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "artifacts"], { cwd: root });
+	const sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+	return { root, sha, ref: "PODA-B1-B6-TEST" };
+}
+
+const fakeBuild: PodaBuildIdentity = {
+	schemaVersion: 1,
+	revisionSha: "b".repeat(40),
+	treeStatus: "clean",
+	entryPoint: "dist/src/cli.js",
+	entrySha256: "c".repeat(64),
+	artifactManifestSha256: "d".repeat(64),
+	buildId: "e".repeat(64),
+	fileCount: 1,
+	nodeVersion: "v24",
+	generatedAt: "2026-12-15T00:00:00.000Z",
+};
+
+function quota(remaining5h: number, remainingWeek: number, capturedAt = new Date().toISOString(), resetsAt = new Date(Date.now() + 86_400_000).toISOString(), stale = false): QuotaSnapshot {
+	return {
+		source: "cmdc",
+		harness: "commandcode",
+		billingModel: "plan",
+		plan: null,
+		meters: {
+			plan: {
+				id: "plan",
+				label: "credits",
+				windows: {
+					"5h": { remainingPercent: remaining5h, resetsAt, resetsInSeconds: 3600, windowSeconds: 18_000 },
+					week: { remainingPercent: remainingWeek, resetsAt, resetsInSeconds: 86_400, windowSeconds: 604_800 },
+				},
+			},
+		},
+		capturedAt,
+		stale,
+		unknownReason: null,
+	};
+}
+
+function gate(overrides: Partial<NonNullable<P051CommandCodeBillingGateResult["billing"]>> = {}, safe = true): P051CommandCodeBillingGateResult {
+	const billing = {
+		capturedAt: new Date().toISOString(),
+		httpStatus: 200,
+		purchasedCredits: 0,
+		monthlyCredits: 30,
+		freeCredits: 0,
+		belowThreshold: false,
+		windowLimitsLimited: true,
+		fiveHourUsed: 2,
+		fiveHourCap: 14,
+		weeklyUsed: 5,
+		weeklyCap: 35,
+		...overrides,
+	};
+	return {
+		safe,
+		reason: safe ? null : "BILLING_GATE_FAIL_CLOSED",
+		billing,
+		remaining5hPct: 80,
+		remainingWeeklyPct: 70,
+	};
+}
+
+function makeSpecAndActivation() {
+	const verifier = tempVerifierRepo();
+	const workspace = mkdtempSync(join(tmpdir(), "poda-b1-b6-workspace-"));
+	writeFileSync(join(workspace, "input.txt"), "PODA_LIVE_NONCE=nonce-abc\n", "utf8");
+	const spec = buildPodaMinimalLiveMissionSpec({
+		verifierRepoRoot: verifier.root,
+		approvedRevisionRef: verifier.ref,
+		approvedRevisionSha: verifier.sha,
+		candidateExecutorArtifactPath: "src/poda/verifier/p07-5-candidate-executor.cjs",
+		evaluatorArtifactPath: "src/poda/verifier/p07-5-protected-evaluator.cjs",
+		piPackageDir: "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+		workspaceSourceDir: workspace,
+		nonce: "nonce-abc",
+		operatorId: "operator-test",
+		authorizationReference: "P07.5-B1-B6-TEST",
+		activation: null,
+	});
+	const credential = "fake-commandcode-credential-for-tests";
+	const quotaSnap = quota(80, 70);
+	const activation = buildPodaLiveActivationTemplate({
+		missionContract: spec.missionContract,
+		policy: spec.upstream.mode === "real_provider" ? spec.upstream.policy : null,
+		runId: "run-b1-b6-1",
+		operatorId: "operator-test",
+		authorizationReference: "P07.5-B1-B6-TEST",
+		approvedRevisionRef: spec.missionContract.independentVerifier.approvedRevisionRef,
+		approvedRevisionSha: spec.missionContract.independentVerifier.approvedRevisionSha,
+		verifierArtifactSha256: spec.missionContract.independentVerifier.verifierArtifactSha256,
+		accountLabel: "cc-experimental",
+		credentialFingerprintSha256: sha256(credential),
+		build: buildIdentityAsExpected(fakeBuild),
+		quotaSnapshot: quotaSnap,
+		activationArtifactSha256: "a".repeat(64),
+	});
+	const raw = Buffer.from(JSON.stringify(spec));
+	const rawSha = sha256(raw);
+	const now = Date.now();
+	const authorization = buildPodaLiveAuthorization({
+		spec,
+		activation,
+		rawSpecSha256: rawSha,
+		authorizationId: "auth-b1-b6-1",
+		runId: activation.runId,
+		operatorId: "operator-test",
+		authorizationReference: "P07.5-B1-B6-TEST",
+		issuedAt: new Date(now).toISOString(),
+		expiresAt: new Date(now + 10 * 60_000).toISOString(),
+		build: buildIdentityAsExpected(fakeBuild),
+	});
+	return { spec, activation, authorization, rawSha, credential, quotaSnap, specText: raw.toString("utf8") };
+}
+
+function verify(spec: unknown, activation: unknown, authorization: unknown, rawSha: string, credential = "fake-commandcode-credential-for-tests", overrides: Record<string, unknown> = {}) {
+	return verifyPodaLiveAuthorization({
+		spec: spec as never,
+		rawSpecSha256: rawSha,
+		authorization: authorization as never,
+		activation: activation as never,
+		operatorId: "operator-test",
+		authorizationReference: "P07.5-B1-B6-TEST",
+		buildIdentity: fakeBuild,
+		quotaSnapshot: quota(80, 70),
+		brokerCredentialPresent: true,
+		credentialFingerprintSha256: sha256(credential),
+		workerEnvKeys: [],
+		brokerEnvKeys: [],
+		...overrides,
+	});
+}
+
+test("B4 build identity binds revision, manifest and clean tree and rejects stale/modified builds", () => {
+	const repo = mkdtempSync(join(tmpdir(), "poda-build-identity-"));
+	mkdirSync(join(repo, "dist", "src", "poda"), { recursive: true });
+	writeFileSync(join(repo, "dist", "src", "cli.js"), "console.log('cli v1');\n", "utf8");
+	writeFileSync(join(repo, "dist", "src", "poda", "mod.js"), "export const a = 1;\n", "utf8");
+	execFileSync("git", ["init", "-q"], { cwd: repo });
+	execFileSync("git", ["add", "."], { cwd: repo });
+	execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "v1"], { cwd: repo });
+	const v1 = collectPodaBuildIdentity({ repoRoot: repo });
+	assert.equal(v1.treeStatus, "clean");
+	const ok = verifyPodaBuildIdentity({ expected: buildIdentityAsExpected(v1), actual: v1 });
+	assert.equal(ok.valid, true, ok.reasons.join("; "));
+
+	writeFileSync(join(repo, "dist", "src", "poda", "mod.js"), "export const a = 2;\n", "utf8");
+	const dirty = collectPodaBuildIdentity({ repoRoot: repo });
+	assert.equal(dirty.treeStatus, "dirty");
+	const dirtyCheck = verifyPodaBuildIdentity({ expected: buildIdentityAsExpected(v1), actual: dirty });
+	assert.equal(dirtyCheck.valid, false);
+	assert.ok(dirtyCheck.reasons.some((reason) => /worktree state is dirty/.test(reason)));
+
+	execFileSync("git", ["add", "."], { cwd: repo });
+	execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "v2"], { cwd: repo });
+	const v2 = collectPodaBuildIdentity({ repoRoot: repo });
+	assert.notEqual(v2.revisionSha, v1.revisionSha);
+	const stale = verifyPodaBuildIdentity({ expected: buildIdentityAsExpected(v1), actual: v2 });
+	assert.equal(stale.valid, false);
+	assert.ok(stale.reasons.some((reason) => /revision differs|build identity differs|manifest differs/.test(reason)));
+});
+
+test("B5 independent authorization binds full spec bytes and rejects mutations, expiry, identity and reuse", async () => {
+	const { spec, activation, authorization, rawSha, credential, specText } = makeSpecAndActivation();
+	const base = verify(spec, activation, authorization, rawSha);
+	assert.equal(base.allowed, true, base.reasons.join("; "));
+
+	const rawMismatch = verify(spec, activation, authorization, sha256("different bytes"));
+	assert.equal(rawMismatch.allowed, false);
+	assert.ok(rawMismatch.reasons.some((reason) => /binding mismatch: specSha256|specCanonicalSha256/.test(reason)));
+
+	const toolsMutated = { ...spec, executor: { ...spec.executor, tools: [...spec.executor.tools, "bash"] } };
+	const toolsCheck = verify(toolsMutated, activation, authorization, rawSha);
+	assert.equal(toolsCheck.allowed, false);
+	assert.ok(toolsCheck.reasons.some((reason) => /toolsSha256/.test(reason)));
+
+	const workspaceMutated = {
+		...spec,
+		workspace: { kind: "fixture", initialFiles: { "input.txt": "PODA_LIVE_NONCE=mutated\n" } },
+	};
+	const workspaceCheck = verify(workspaceMutated, activation, authorization, rawSha);
+	assert.equal(workspaceCheck.allowed, false);
+	assert.ok(workspaceCheck.reasons.some((reason) => /workspaceManifestSha256|specCanonicalSha256/.test(reason)));
+
+	const verificationMutated = {
+		...spec,
+		verification: {
+			...spec.verification,
+			criteria: {
+				...spec.verification.criteria,
+				commands: [{ id: "changed", command: "node", args: ["--version"] }],
+			},
+		},
+	};
+	const verificationCheck = verify(verificationMutated, activation, authorization, rawSha);
+	assert.equal(verificationCheck.allowed, false);
+	assert.ok(verificationCheck.reasons.some((reason) => /verificationSha256/.test(reason)));
+
+	const expired = { ...authorization, expiresAt: new Date(Date.now() - 1000).toISOString() };
+	const expiredCheck = verify(spec, activation, expired, rawSha);
+	assert.equal(expiredCheck.allowed, false);
+	assert.ok(expiredCheck.reasons.some((reason) => /expired/.test(reason)));
+
+	const runIdMismatch = verify(spec, activation, { ...authorization, runId: "different-run" }, rawSha);
+	assert.equal(runIdMismatch.allowed, false);
+	assert.ok(runIdMismatch.reasons.some((reason) => /RunId/.test(reason)));
+
+	const operatorMismatch = verify(spec, activation, authorization, rawSha, credential, { operatorId: "other-operator" });
+	assert.equal(operatorMismatch.allowed, false);
+	assert.ok(operatorMismatch.reasons.some((reason) => /operator/.test(reason)));
+
+	const envFlag = verify(spec, { ...activation, authorizationSource: "env_flag" }, authorization, rawSha);
+	assert.equal(envFlag.allowed, false);
+	assert.ok(envFlag.reasons.some((reason) => /approved activation artifact/.test(reason)));
+
+	const fingerprintMismatch = verify(spec, activation, authorization, rawSha, "different-fake-credential");
+	assert.equal(fingerprintMismatch.allowed, false);
+	assert.ok(fingerprintMismatch.reasons.some((reason) => /credential fingerprint/.test(reason)));
+
+	const operatorVerifierSpec = {
+		...spec,
+		verification: {
+			...spec.verification,
+			candidateExecutor: {
+				kind: "operator_artifact" as const,
+				artifactPath: "local.js",
+				artifactSha256: "f".repeat(64),
+			},
+		},
+	};
+	const operatorVerifierRaw = Buffer.from(JSON.stringify(operatorVerifierSpec));
+	const operatorVerifierAuth = buildPodaLiveAuthorization({
+		spec: operatorVerifierSpec,
+		activation,
+		rawSpecSha256: sha256(operatorVerifierRaw),
+		authorizationId: "auth-operator-verifier",
+		runId: activation.runId,
+		operatorId: "operator-test",
+		authorizationReference: "P07.5-B1-B6-TEST",
+		issuedAt: new Date().toISOString(),
+		expiresAt: new Date(Date.now() + 600_000).toISOString(),
+		build: buildIdentityAsExpected(fakeBuild),
+	});
+	const operatorVerifierCheck = verify(
+		operatorVerifierSpec,
+		activation,
+		operatorVerifierAuth,
+		sha256(operatorVerifierRaw),
+	);
+	assert.equal(operatorVerifierCheck.allowed, false);
+	assert.ok(operatorVerifierCheck.reasons.some((reason) => /approved revision/.test(reason)));
+
+	// Raw spec bytes must be the effective file bytes, not a reserialized object.
+	assert.notEqual(sha256(specText), sha256(JSON.stringify(spec, null, 2)));
+
+	const registry = join(mkdtempSync(join(tmpdir(), "poda-auth-registry-")), "registry.json");
+	const first = await consumePodaLiveAuthorization({ authorization, registryPath: registry });
+	assert.equal(first.consumed, true, first.reasons.join("; "));
+	const second = await consumePodaLiveAuthorization({ authorization, registryPath: registry });
+	assert.equal(second.consumed, false);
+	assert.ok(second.reasons.some((reason) => /already used/.test(reason)));
+
+	const concurrentAuth = { ...authorization, authorizationId: "auth-concurrent", runId: "run-concurrent" };
+	const concurrentRegistry = join(mkdtempSync(join(tmpdir(), "poda-auth-registry-concurrent-")), "registry.json");
+	const results = await Promise.all([
+		consumePodaLiveAuthorization({ authorization: concurrentAuth, registryPath: concurrentRegistry }),
+		consumePodaLiveAuthorization({ authorization: concurrentAuth, registryPath: concurrentRegistry }),
+	]);
+	assert.equal(results.filter((result) => result.consumed).length, 1);
+});
+
+test("B3 live billing cycle enforces baseline, fresh before/after reads, reserves, caps and fail-closed gates", async () => {
+	const limits = { max5hPp: 1, maxWeeklyPp: 0.5, reserve5hPct: 20, reserveWeeklyPct: 25, minMonthlyCreditsUsd: 5 };
+	const cycle = createPodaLiveBillingCycle({
+		limits,
+		accountLabel: "cc-experimental",
+		credentialFingerprintSha256: sha256("fake"),
+	});
+	const probes = [
+		{ quota: quota(80, 70), gate: gate() },
+		{ quota: quota(80, 70), gate: gate() },
+		{ quota: quota(79.8, 69.9), gate: gate() },
+		{ quota: quota(79.8, 69.9), gate: gate() },
+	];
+	let index = 0;
+	const probe = async () => probes[Math.min(index++, probes.length - 1)]!;
+	const start = await cycle.start(probe);
+	assert.equal(start.ok, true, start.reasons.join("; "));
+	const before = await cycle.beforeTurn(1, probe);
+	assert.equal(before.ok, true, before.reasons.join("; "));
+	const after = await cycle.afterTurn(1, probe);
+	assert.equal(after.ok, true, after.reasons.join("; "));
+	assert.equal(after.delta5hPp, 0.2);
+	assert.equal(after.deltaWeeklyPp, 0.1);
+	const final = await cycle.finalize(probe);
+	assert.equal(final.ok, true, final.reasons.join("; "));
+	const evidence = cycle.evidence();
+	assert.equal(evidence.ok, true, evidence.reasons.join("; "));
+	assert.equal(evidence.economicRisk.autoReloadStateVerifiable, false);
+	assert.equal(evidence.accountCredentialFingerprintSha256, sha256("fake"));
+
+	const badGateCycle = createPodaLiveBillingCycle({ limits, accountLabel: "cc", credentialFingerprintSha256: "f".repeat(64) });
+	const badGate = await badGateCycle.start(async () => ({
+		quota: quota(80, 70),
+		gate: gate({ purchasedCredits: 2 }, false),
+	}));
+	assert.equal(badGate.ok, false);
+	assert.ok(badGate.reasons.some((reason) => /purchasedCredits/.test(reason)));
+
+	const staleCycle = createPodaLiveBillingCycle({ limits, accountLabel: "cc", credentialFingerprintSha256: "f".repeat(64) });
+	const stale = await staleCycle.start(async () => ({
+		quota: quota(80, 70, new Date(Date.now() - 60 * 60_000).toISOString(), new Date(Date.now() + 86_400_000).toISOString(), true),
+		gate: gate(),
+	}));
+	assert.equal(stale.ok, false);
+	assert.ok(stale.reasons.some((reason) => /stale|age/.test(reason)));
+
+	const resetCycle = createPodaLiveBillingCycle({ limits, accountLabel: "cc", credentialFingerprintSha256: "f".repeat(64) });
+	const resetProbes = [
+		{ quota: quota(80, 70, new Date().toISOString(), new Date(Date.now() + 10_000_000).toISOString()), gate: gate() },
+		{ quota: quota(80, 70, new Date().toISOString(), new Date(Date.now() + 10_000_000).toISOString()), gate: gate() },
+		{ quota: quota(85, 75, new Date().toISOString(), new Date(Date.now() + 20_000_000).toISOString()), gate: gate() },
+	];
+	let resetIndex = 0;
+	const resetProbe = async () => resetProbes[Math.min(resetIndex++, resetProbes.length - 1)]!;
+	await resetCycle.start(resetProbe);
+	await resetCycle.beforeTurn(1, resetProbe);
+	const resetAfter = await resetCycle.afterTurn(1, resetProbe);
+	assert.equal(resetAfter.ok, false);
+	assert.ok(resetAfter.reasons.some((reason) => /reset|increased/.test(reason)));
+
+	const capCycle = createPodaLiveBillingCycle({ limits, accountLabel: "cc", credentialFingerprintSha256: "f".repeat(64) });
+	const capProbes = [
+		{ quota: quota(80, 70), gate: gate() },
+		{ quota: quota(80, 70), gate: gate() },
+		{ quota: quota(78.5, 69.5), gate: gate() },
+	];
+	let capIndex = 0;
+	const capProbe = async () => capProbes[Math.min(capIndex++, capProbes.length - 1)]!;
+	await capCycle.start(capProbe);
+	await capCycle.beforeTurn(1, capProbe);
+	const capAfter = await capCycle.afterTurn(1, capProbe);
+	assert.equal(capAfter.ok, false);
+	assert.ok(capAfter.reasons.some((reason) => /cumulative/.test(reason)));
+});
+
+test("B2 broker real mode delivers credential via stdin, keeps it out of inspect/env/args/files and separates worker/proxy networks", async (t) => {
+	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
+	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const missionDir = mkdtempSync(join(tmpdir(), "poda-b2-broker-"));
+	const secret = "FAKE_CC_BROKER_SECRET_9f3a7c";
+	const activation = {
+		schemaVersion: 1,
+		authorizationSource: "approved_activation_artifact",
+		runId: "run-b2",
+		operatorId: "operator",
+		authorizationReference: "ref",
+		missionContractSha256: "a".repeat(64),
+		approvedRevisionSha: "b".repeat(40),
+		verifierArtifactSha256: "c".repeat(64),
+		budgetSha256: "d".repeat(64),
+		policySha256: "e".repeat(64),
+		provider: {
+			provider: "commandcode",
+			endpoint: "https://api.commandcode.ai/provider/v1",
+			modelAlias: "deepseek/deepseek-v4.1-flash",
+		},
+		egress: { allowedHost: "api.commandcode.ai", generalInternet: false },
+		credential: { brokerOnly: true, workerAccess: false },
+	} as never;
+	const broker = await startPodaOperationalBroker({
+		missionId: "real-b2-test",
+		sessionId: "session-b2",
+		executionId: "exec-b2",
+		expectedModel: "poda-fake-chat",
+		workerToken: "worker-token-b2",
+		tokenExpiresAtEpochMs: Date.now() + 60_000,
+		deadlineEpochMs: Date.now() + 60_000,
+		budget: { maxGrossTokens: 1000, maxNewTokens: 1000 },
+		requestLimits: { maxBytes: 1024, maxConcurrent: 1, maxRequests: 2 },
+		script: [],
+		upstreamMode: "real_provider",
+		activation,
+		providerCredential: secret,
+		missionDir,
+	});
+	try {
+		await broker.start();
+		const inspect = await broker.inspect();
+		const inspectText = JSON.stringify(inspect);
+		assert.equal(inspectText.includes(secret), false);
+		const config = (inspect?.Config ?? {}) as Record<string, unknown>;
+		const env = Array.isArray(config.Env) ? (config.Env as string[]) : [];
+		assert.equal(env.some((entry) => entry.includes("PODA_PROVIDER_CREDENTIAL")), false);
+		assert.equal(env.some((entry) => entry.includes(secret)), false);
+		const cmd = Array.isArray(config.Cmd) ? (config.Cmd as unknown[]).map(String) : [];
+		assert.equal(cmd.some((arg) => arg.includes(secret)), false);
+		assert.equal(inspectText.includes("PODA_PROVIDER_CREDENTIAL"), false);
+
+		const networks = (inspect?.NetworkSettings as { Networks?: Record<string, unknown> } | undefined)?.Networks ?? {};
+		assert.ok(Object.keys(networks).includes(broker.networkName));
+		assert.ok(broker.proxyNetworkName && Object.keys(networks).includes(broker.proxyNetworkName));
+
+		const proxyName = `poda-p07-5-egress-${broker.runId}`;
+		const proxyInspectRaw = await runDocker(["inspect", proxyName]);
+		assert.equal(proxyInspectRaw.code, 0);
+		const proxyInspect = (JSON.parse(proxyInspectRaw.out) as Array<Record<string, unknown>>)[0]!;
+		const proxyNetworks = (proxyInspect.NetworkSettings as { Networks?: Record<string, unknown> } | undefined)?.Networks ?? {};
+		assert.ok(broker.proxyNetworkName && Object.keys(proxyNetworks).includes(broker.proxyNetworkName));
+		assert.equal(Object.keys(proxyNetworks).includes(broker.networkName), false);
+
+		const files = execFileSync("node", ["-e", "const fs=require('fs'),p=require('path');function w(d){let o=[];for(const e of fs.readdirSync(d,{withFileTypes:true})){const a=p.join(d,e.name);if(e.isDirectory())o=o.concat(w(a));else if(e.isFile())o.push(a)}return o}console.log(JSON.stringify(w(process.argv[1])))", missionDir], { encoding: "utf8" });
+		for (const file of JSON.parse(files) as string[]) {
+			assert.equal(readFileSync(file, "utf8").includes(secret), false, `secret leaked into ${file}`);
+		}
+	} finally {
+		const cleanup = await broker.stop();
+		assert.equal(cleanup.containerRemoved, true);
+		assert.equal(cleanup.leftoversFound, false);
+	}
+});
+
+test("B6 minimal LIVE acceptance requires nonce, native tools, observed usage, honest identity, billing and cleanup", () => {
+	const nonce = "live-nonce-1234567890";
+	const completedRecord = {
+		status: "completed",
+		chunksSent: 4,
+		realProviderCalls: 1,
+		usage: { observed: true, input: 200, cached: 0, output: 25, gross: 225, newTokens: 225 },
+		observedIdentity: {
+			provider: "commandcode",
+			model: "deepseek/deepseek-v4.1-flash",
+			sessionId: "session-1",
+			executionId: "exec-1",
+			responseId: "resp-1",
+		},
+	};
+	const base = {
+		status: "completed",
+		turns: [{ ok: true, summary: "Created the requested output from the input nonce.", observedGrossTokens: 225 }],
+		verification: {
+			passed: true,
+			changedFiles: ["live-minimal-output.txt"],
+			workspaceManifest: { "live-minimal-output.txt": { sha256: "a".repeat(64), sizeBytes: 64 } },
+			evaluatorPhase: {
+				verdict: {
+					passed: true,
+					reasons: [],
+					checks: { requiredFileContainsText: true, requiredFilesPresent: true },
+					executedCandidateCode: false,
+					candidateStdoutUsedForVerdict: false,
+				},
+			},
+		},
+		broker: {
+			realProviderCalls: 1,
+			requests: [completedRecord],
+			cleanup: { containerRemoved: true, leftoversFound: false },
+		},
+		containers: [{ containerRemoved: true, dockerTopAfterStopFailed: true }],
+		memory: {
+			journalEvidence: ["read:input.txt:ok", "write:live-minimal-output.txt:ok"],
+		},
+		isolation: { leftoversFound: false },
+		billing: {
+			ok: true,
+			turns: [{ ok: true }],
+			baseline: { purchasedCredits: 0, belowThreshold: false, monthlyCredits: 30 },
+			final: { ok: true, purchasedCredits: 0, belowThreshold: false },
+		},
+	};
+	const evaluate = (result: unknown, nonceValue = nonce) =>
+		evaluatePodaMinimalLiveAcceptance({
+			result: result as never,
+			nonce: nonceValue,
+			expectedProvider: "commandcode",
+			expectedModel: "deepseek/deepseek-v4.1-flash",
+			requireBilling: true,
+		});
+	const valid = evaluate(base);
+	assert.equal(valid.passed, true, valid.reasons.join("; "));
+	assert.equal(valid.identityStatus, "observed");
+
+	const missingIdentity = evaluate({
+		...base,
+		broker: {
+			...base.broker,
+			requests: [{ ...completedRecord, observedIdentity: { provider: null, model: null, sessionId: "s", executionId: "e" } }],
+		},
+	});
+	assert.equal(missingIdentity.passed, true, missingIdentity.reasons.join("; "));
+	assert.equal(missingIdentity.identityStatus, "unavailable");
+
+	const mismatchedIdentity = evaluate({
+		...base,
+		broker: {
+			...base.broker,
+			requests: [{ ...completedRecord, observedIdentity: { ...completedRecord.observedIdentity, provider: "other-provider" } }],
+		},
+	});
+	assert.equal(mismatchedIdentity.passed, false);
+	assert.equal(mismatchedIdentity.identityStatus, "mismatch");
+
+	const noUsage = evaluate({
+		...base,
+		broker: {
+			...base.broker,
+			requests: [{ ...completedRecord, usage: { observed: false } }],
+		},
+	});
+	assert.equal(noUsage.passed, false);
+	assert.ok(noUsage.reasons.some((reason) => /usage/.test(reason)));
+
+	const noNativeRead = evaluate({ ...base, memory: { journalEvidence: ["write:live-minimal-output.txt:ok"] } });
+	assert.equal(noNativeRead.passed, false);
+	assert.ok(noNativeRead.reasons.some((reason) => /native read/.test(reason)));
+
+	const noNonceCriterion = evaluate({
+		...base,
+		verification: {
+			...base.verification,
+			evaluatorPhase: {
+				verdict: {
+					...base.verification.evaluatorPhase.verdict,
+					checks: { requiredFileContainsText: false, requiredFilesPresent: true },
+				},
+			},
+		},
+	});
+	assert.equal(noNonceCriterion.passed, false);
+	assert.ok(noNonceCriterion.reasons.some((reason) => /nonce criterion/.test(reason)));
+
+	const shortNonce = evaluate(base, "short");
+	assert.equal(shortNonce.passed, false);
+
+	const noBilling = evaluate({ ...base, billing: null });
+	assert.equal(noBilling.passed, false);
+	assert.ok(noBilling.reasons.some((reason) => /billing/.test(reason)));
+
+	const billingPurchased = evaluate({
+		...base,
+		billing: {
+			...base.billing,
+			baseline: { purchasedCredits: 1, belowThreshold: false, monthlyCredits: 30 },
+		},
+	});
+	assert.equal(billingPurchased.passed, false);
+
+	const noStream = evaluate({
+		...base,
+		broker: {
+			...base.broker,
+			requests: [{ ...completedRecord, chunksSent: 0 }],
+		},
+	});
+	assert.equal(noStream.passed, false);
+	assert.ok(noStream.reasons.some((reason) => /streaming/.test(reason)));
+
+	const noCleanup = evaluate({ ...base, isolation: { leftoversFound: true } });
+	assert.equal(noCleanup.passed, false);
+	assert.ok(noCleanup.reasons.some((reason) => /cleanup/.test(reason)));
+
+	const emptySummary = evaluate({
+		...base,
+		turns: [{ ok: true, summary: "[simulated model responses through PODA broker]", observedGrossTokens: 225 }],
+	});
+	assert.equal(emptySummary.passed, false);
+	assert.ok(emptySummary.reasons.some((reason) => /generative response/.test(reason)));
+});

@@ -30,6 +30,7 @@ import { discoverEcosystemCatalog } from "./ecosystem-catalog.js";
 import { runP043A2PiPreflight, type P043A2PiPreflightReport } from "./p04-3-a-2-pi-pilot.js";
 import {
 	probeCommandCodeBillingCheck,
+	probeCommandCodeBillingCheckWithKey,
 	readLocalCommandCodeKeyInMemory,
 	type P043ACommandCodeBillingCheck,
 } from "./p04-3-a-pilot.js";
@@ -899,8 +900,15 @@ export function resolveLocalCommandCodeKeyForCapsule(homeDir = homedir()): strin
 /** Creates a fail-closed live CommandCode `/v1/billing/credits` quota reader for `RealStockExecutorAdapter`. */
 export function createCommandCodeQuotaReaderForP051(homeDir = homedir()): () => Promise<QuotaSnapshot> {
 	return async () => {
-		const now = Date.now();
 		const key = readLocalCommandCodeKeyInMemory(homeDir);
+		return createCommandCodeQuotaReaderFromKey(key)();
+	};
+}
+
+/** Quota reader bound to an explicit in-memory experimental credential (never persisted or mixed with OpenCode Go). */
+export function createCommandCodeQuotaReaderFromKey(key: string | null): () => Promise<QuotaSnapshot> {
+	return async () => {
+		const now = Date.now();
 		if (!key) {
 			return {
 				source: "cmdc",
@@ -958,7 +966,15 @@ export interface P051CommandCodeBillingGateResult {
 export async function checkCommandCodeBillingGateForP051(
 	homeDir = homedir(),
 ): Promise<P051CommandCodeBillingGateResult> {
-	const b = await probeCommandCodeBillingCheck(homeDir);
+	const key = readLocalCommandCodeKeyInMemory(homeDir);
+	return checkCommandCodeBillingGateForP051WithKey(key);
+}
+
+/** Same billing gate using an explicit in-memory experimental credential. */
+export async function checkCommandCodeBillingGateForP051WithKey(
+	key: string | null,
+): Promise<P051CommandCodeBillingGateResult> {
+	const b = key ? await probeCommandCodeBillingCheckWithKey(key) : null;
 	const rem5h =
 		b?.fiveHourCap && b.fiveHourUsed !== null && b.fiveHourCap > 0
 			? Math.round((1 - b.fiveHourUsed / b.fiveHourCap) * 10000) / 100

@@ -11,6 +11,7 @@
  * and accounting ledger live in host directories mounted only into the broker,
  * never into the execution worker.
  */
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -48,6 +49,7 @@ let revoked = false;
 let cancelled = false;
 let closeRequested = false;
 let cancelReason = null;
+let PROVIDER_CREDENTIAL = null;
 let controlOffset = 0;
 let requestCounter = 0;
 let stepIndex = 0;
@@ -207,9 +209,9 @@ async function streamStep(res, step, reservation, accountingBase, inputEstimate)
     ? {
         input: Math.max(inputEstimate, Number(step.usage.input) || 0),
         cached: Math.max(0, Number(step.usage.cached) || 0),
-        output: Math.max(0, Number(step.usage.output) || 0)
+        output: Math.min(Math.max(0, Number(step.usage.output) || 0), Number(accountingBase.effectiveMaxTokens) || 0)
       }
-    : { input: inputEstimate, cached: 0, output: 10 };
+    : { input: inputEstimate, cached: 0, output: Math.min(10, Number(accountingBase.effectiveMaxTokens) || 0) };
   const settleCompleted = () => {
     const gross = usage.input + usage.output;
     const fresh = Math.max(0, usage.input - usage.cached) + usage.output;
@@ -372,6 +374,7 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
     let chunks = 0;
     let raw = '';
     let upstreamReq = null;
+    let sent = false;
     const settle = (status, reason) => {
       if (finished) return;
       finished = true;
@@ -393,11 +396,16 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
             httpStatus: 200,
             chunksSent: chunks,
             observedIdentity: {
-              provider: usage.provider || 'commandcode',
-              model: usage.model || CONFIG.expectedModel,
+              provider: typeof usage.provider === 'string' ? usage.provider : null,
+              model: typeof usage.model === 'string' ? usage.model : null,
               sessionId: CONFIG.sessionId,
               executionId: CONFIG.executionId,
-              responseId: usage.responseId
+              responseId: typeof usage.responseId === 'string' ? usage.responseId : null
+            },
+            identityObserved: {
+              provider: typeof usage.provider === 'string',
+              model: typeof usage.model === 'string',
+              responseId: typeof usage.responseId === 'string'
             },
             usage: {
               input: usage.input,
@@ -452,16 +460,35 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
           budgetAfter: { settledGross: settled.gross, settledNewTokens: settled.newTokens }
         });
       } else {
-        reserved.gross -= reservation.gross;
-        reserved.newTokens -= reservation.newTokens;
-        record({
-          ...accountingBase,
-          status: 'failed',
-          reason: reason || 'upstream_unavailable',
-          httpStatus: 502,
-          chunksSent: chunks,
-          realProviderCalls: 1
-        });
+        if (sent) {
+          reserved.gross -= reservation.gross;
+          reserved.newTokens -= reservation.newTokens;
+          settled.gross += reservation.gross;
+          settled.newTokens += reservation.newTokens;
+          record({
+            ...accountingBase,
+            status: 'failed',
+            reason: reason || 'upstream_unavailable',
+            httpStatus: 502,
+            chunksSent: chunks,
+            usage: { observed: false, simulated: false, gross: reservation.gross, newTokens: reservation.newTokens },
+            reservation,
+            settlement: 'conservative_reservation_charge',
+            realProviderCalls: 1,
+            budgetAfter: { settledGross: settled.gross, settledNewTokens: settled.newTokens }
+          });
+        } else {
+          reserved.gross -= reservation.gross;
+          reserved.newTokens -= reservation.newTokens;
+          record({
+            ...accountingBase,
+            status: 'failed',
+            reason: reason || 'upstream_unavailable',
+            httpStatus: 502,
+            chunksSent: chunks,
+            realProviderCalls: 1
+          });
+        }
       }
       resolve();
     };
@@ -474,8 +501,9 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
     };
     inFlight.add(handle);
     openProxyTunnel((err, socket) => {
+      if (finished) { try { if (socket) socket.destroy(); } catch (_) {} return; }
       if (err) { settle('failed', err.message); return; }
-      const credential = process.env.PODA_PROVIDER_CREDENTIAL;
+      const credential = PROVIDER_CREDENTIAL;
       if (!credential) { settle('failed', 'broker-only provider credential missing'); return; }
       realProviderCalls += 1;
       upstreamReq = https.request({
@@ -510,6 +538,7 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
       upstreamReq.on('error', (reqErr) => settle('failed', String(reqErr && reqErr.message || reqErr)));
       res.on('close', () => { if (!finished) settle('cancelled', 'client_close'); });
       upstreamReq.end(JSON.stringify(parsed));
+      sent = true;
     });
   });
 }
@@ -529,12 +558,9 @@ async function handle(req, res) {
       sessionHeader: typeof req.headers['x-poda-session-id'] === 'string' ? req.headers['x-poda-session-id'] : null,
       executionHeader: typeof req.headers['x-poda-execution-id'] === 'string' ? req.headers['x-poda-execution-id'] : null
     },
-    observedIdentity: {
-      provider: CONFIG.upstream.mode === 'real_provider' ? 'commandcode' : 'poda-fake-upstream',
-      model: CONFIG.expectedModel,
-      sessionId: CONFIG.sessionId,
-      executionId: CONFIG.executionId
-    },
+    observedIdentity: CONFIG.upstream.mode === 'real_provider'
+      ? { provider: null, model: null, sessionId: CONFIG.sessionId, executionId: CONFIG.executionId }
+      : { provider: 'poda-fake-upstream', model: CONFIG.expectedModel, sessionId: CONFIG.sessionId, executionId: CONFIG.executionId },
     providerCredentialUsedByBrokerOnly: true,
     realProviderCalls: 0,
     upstreamMode: CONFIG.upstream.mode,
@@ -571,7 +597,24 @@ async function handle(req, res) {
   }
 
   const inputEstimate = estimateInputTokens(body.raw);
-  const outputReservation = tokenCapFromBody(parsed);
+  const requestedOutputTokens = tokenCapFromBody(parsed);
+  const remainingGrossForOutput = CONFIG.budget.maxGrossTokens - settled.gross - reserved.gross - inputEstimate;
+  const remainingNewForOutput = CONFIG.budget.maxNewTokens - settled.newTokens - reserved.newTokens - inputEstimate;
+  const allowedOutputTokens = Math.floor(Math.min(remainingGrossForOutput, remainingNewForOutput));
+  if (allowedOutputTokens < 1) {
+    reject('budget_exceeded', 'no remaining output budget', 402, { inputEstimate, requestedOutputTokens, remainingGrossForOutput, remainingNewForOutput, bodyBytes: body.bytes });
+    return;
+  }
+  const outputReservation = Math.min(requestedOutputTokens, allowedOutputTokens);
+  const clamped = outputReservation < requestedOutputTokens;
+  // The broker, not Pi's models.json, is authoritative for the request cap.
+  if (typeof parsed.max_tokens === 'number' && typeof parsed.max_completion_tokens !== 'number') {
+    parsed.max_tokens = outputReservation;
+  } else {
+    parsed.max_completion_tokens = outputReservation;
+    if (typeof parsed.max_tokens === 'number') parsed.max_tokens = outputReservation;
+  }
+  base.maxTokens = { requested: requestedOutputTokens, effective: outputReservation, clamped };
   const reservation = { gross: inputEstimate + outputReservation, newTokens: inputEstimate + outputReservation };
   if (settled.gross + reserved.gross + reservation.gross > CONFIG.budget.maxGrossTokens) {
     reject('budget_exceeded', 'gross token budget would be exceeded', 402, { reservation, bodyBytes: body.bytes });
@@ -596,7 +639,7 @@ async function handle(req, res) {
   }
 
   const step = selectStep(parsed);
-  await streamStep(res, step, reservation, { ...base, bodyBytes: body.bytes, scriptStep: step.scriptIndex }, inputEstimate);
+  await streamStep(res, step, reservation, { ...base, bodyBytes: body.bytes, scriptStep: step.scriptIndex, effectiveMaxTokens: outputReservation }, inputEstimate);
 }
 
 const server = http.createServer((req, res) => {
@@ -629,8 +672,7 @@ if (CONFIG.upstream.mode === 'real_provider') {
     activation.provider.endpoint === 'https://api.commandcode.ai/provider/v1' &&
     activation.egress && activation.egress.allowedHost === 'api.commandcode.ai' &&
     activation.egress.generalInternet === false &&
-    activation.credential && activation.credential.brokerOnly === true && activation.credential.workerAccess === false &&
-    Boolean(process.env.PODA_PROVIDER_CREDENTIAL);
+    activation.credential && activation.credential.brokerOnly === true && activation.credential.workerAccess === false;
   if (!authorized || CONFIG.upstream.allowedHost !== 'api.commandcode.ai') {
     console.error('PODA_BROKER_REFUSED real provider mode requires a valid approved activation artifact and broker-only credential');
     process.exit(2);
@@ -649,10 +691,27 @@ setTimeout(() => {
   }
 }, Math.max(0, CONFIG.deadlineEpochMs - Date.now())).unref();
 
-server.listen(PORT, '0.0.0.0', () => {
-  writeStatus();
-  console.log('PODA_BROKER_READY');
-});
+function startServer() {
+  server.listen(PORT, '0.0.0.0', () => {
+    writeStatus();
+    console.log('PODA_BROKER_READY');
+  });
+}
+
+if (CONFIG.upstream.mode === 'real_provider') {
+  const readline = require('readline');
+  const rl = readline.createInterface({ input: process.stdin });
+  rl.once('line', (line) => {
+    PROVIDER_CREDENTIAL = String(line || '').trim() || null;
+    if (!PROVIDER_CREDENTIAL) {
+      console.error('PODA_BROKER_REFUSED broker-only provider credential missing on stdin');
+      process.exit(2);
+    }
+    startServer();
+  });
+} else {
+  startServer();
+}
 `;
 
 export type PodaBrokerScriptStep = {
@@ -758,6 +817,7 @@ export interface PodaOperationalBroker {
 	readonly brokerId: string;
 	readonly containerName: string;
 	readonly networkName: string;
+	readonly proxyNetworkName: string | null;
 	readonly runId: string;
 	readonly brokerDir: string;
 	readonly stateDir: string;
@@ -853,11 +913,14 @@ export async function startPodaOperationalBroker(
 	writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
 	const image = await resolveP07ImmutableLocalImage(options.imageTag ?? "node:24", docker);
 	const networkName = `poda-p07-5-net-${runId}`;
+	const proxyNetworkName = upstreamMode === "real_provider" ? `poda-p07-5-proxynet-${runId}` : null;
 	const containerName = `poda-p07-5-broker-${runId}`;
+	let credentialChild: ChildProcess | null = null;
 	const broker: PodaOperationalBroker = {
 		brokerId: `poda-operational-broker:${runId}`,
 		containerName,
 		networkName,
+		proxyNetworkName,
 		runId,
 		brokerDir,
 		stateDir,
@@ -878,6 +941,21 @@ export async function startPodaOperationalBroker(
 			if (net.code !== 0) {
 				throw new Error(`broker network create failed: ${net.out.slice(-400)}`);
 			}
+			if (proxyNetworkName) {
+				const proxyNet = await docker([
+					"network",
+					"create",
+					"--internal",
+					"--opt",
+					"com.docker.network.bridge.gateway_mode_ipv4=isolated",
+					"--label",
+					`${LAB_LABEL}=${runId}`,
+					proxyNetworkName,
+				]);
+				if (proxyNet.code !== 0) {
+					throw new Error(`proxy network create failed: ${proxyNet.out.slice(-400)}`);
+				}
+			}
 			const proxyName = `poda-p07-5-egress-${runId}`;
 			if (upstreamMode === "real_provider") {
 				const proxyCreated = await docker(
@@ -885,11 +963,11 @@ export async function startPodaOperationalBroker(
 						name: proxyName,
 						runId,
 						imageRef: image.immutableRef,
-						networkMode: networkName,
+						networkMode: proxyNetworkName!,
 						networkAliases: ["egress-proxy"],
 						mounts: [{ source: brokerDir, target: "/proxy", readOnly: true }],
 						extraEnv: { ALLOW: "api.commandcode.ai", PORT: "8080" },
-						command: ["node", "--input-type=module", "/proxy/proxy.mjs"],
+						command: ["node", "/proxy/proxy.mjs"],
 						tmpfsSizeMb: 8,
 						pidsLimit: 32,
 						memoryMb: 128,
@@ -909,38 +987,56 @@ export async function startPodaOperationalBroker(
 				}
 			}
 			const created = await docker(
-				buildP07HardenedDockerCreateArgs({
-					name: containerName,
-					runId,
-					imageRef: image.immutableRef,
-					networkMode: networkName,
-					networkAliases: ["broker"],
-					mounts: [
-						{ source: brokerDir, target: "/broker", readOnly: true },
-						{ source: stateDir, target: "/state", readOnly: false },
-						{ source: controlDir, target: "/control", readOnly: false },
-					],
-					extraEnv: {
-						PODA_BROKER_CONFIG: "/broker/config.json",
-						PODA_BROKER_STATE: "/state",
-						PODA_BROKER_CONTROL: "/control",
-						...(upstreamMode === "real_provider" && options.providerCredential
-							? { PODA_PROVIDER_CREDENTIAL: options.providerCredential }
-							: {}),
-					},
-					command: ["node", "/broker/broker.cjs"],
-					tmpfsSizeMb: 16,
-					pidsLimit: 64,
-					memoryMb: 256,
-					cpus: 1,
-				}),
+				(() => {
+					const args = buildP07HardenedDockerCreateArgs({
+						name: containerName,
+						runId,
+						imageRef: image.immutableRef,
+						networkMode: networkName,
+						networkAliases: ["broker"],
+						mounts: [
+							{ source: brokerDir, target: "/broker", readOnly: true },
+							{ source: stateDir, target: "/state", readOnly: false },
+							{ source: controlDir, target: "/control", readOnly: false },
+						],
+						extraEnv: {
+							PODA_BROKER_CONFIG: "/broker/config.json",
+							PODA_BROKER_STATE: "/state",
+							PODA_BROKER_CONTROL: "/control",
+						},
+						command: ["node", "/broker/broker.cjs"],
+						tmpfsSizeMb: 16,
+						pidsLimit: 64,
+						memoryMb: 256,
+						cpus: 1,
+					});
+					if (upstreamMode === "real_provider") args.splice(1, 0, "-i");
+					return args;
+				})(),
 			);
 			if (created.code !== 0) {
 				throw new Error(`broker container create failed: ${created.out.slice(-500)}`);
 			}
-			const started = await docker(["start", containerName]);
-			if (started.code !== 0) {
-				throw new Error(`broker container start failed: ${started.out.slice(-500)}`);
+			if (proxyNetworkName) {
+				const attach = await docker(["network", "connect", proxyNetworkName, containerName]);
+				if (attach.code !== 0) {
+					throw new Error(`broker could not join the proxy network: ${attach.out.slice(-400)}`);
+				}
+			}
+			if (upstreamMode === "real_provider") {
+				credentialChild = spawn("docker", ["start", "-i", containerName], {
+					stdio: ["pipe", "ignore", "ignore"],
+					windowsHide: true,
+				});
+				credentialChild.on("error", () => {
+					credentialChild = null;
+				});
+				credentialChild.stdin?.write(`${options.providerCredential}\n`);
+			} else {
+				const started = await docker(["start", containerName]);
+				if (started.code !== 0) {
+					throw new Error(`broker container start failed: ${started.out.slice(-500)}`);
+				}
 			}
 			for (let i = 0; i < 50; i += 1) {
 				const logs = await docker(["logs", containerName]);
@@ -987,6 +1083,13 @@ export async function startPodaOperationalBroker(
 		async stop() {
 			appendCommand(controlDir, { cmd: "close", at: new Date().toISOString() });
 			await new Promise((resolve) => setTimeout(resolve, 150));
+			try {
+				credentialChild?.stdin?.end();
+				credentialChild?.kill();
+			} catch {
+				// best effort
+			}
+			credentialChild = null;
 			await removeLab(runId, docker).catch(() => {});
 			const left = await docker(["ps", "-aq", "--filter", `label=${LAB_LABEL}=${runId}`]);
 			const leftIds = left.code === 0 ? left.out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
@@ -1011,10 +1114,10 @@ export const P07_5_BROKER_CONTRACT = Object.freeze({
 	providerPort: BROKER_PORT,
 	upstreamModeDuringP07_5: "fake_script",
 	realProviderModeRequires: [
-		"PODA_ALLOW_REAL_PROVIDER=1",
-		"PODA_PROVIDER_CREDENTIAL in broker-only env",
+		"approved activation artifact bound to the external operator authorization",
+		"broker-only CommandCode credential delivered on stdin (never argv/env/history/files)",
 		"allowedHost exactly api.commandcode.ai",
 	],
 	workerReceives: ["short-lived capability token", "internal broker address"],
-	workerNeverReceives: ["provider credential", "general Internet", "broker control channel", "broker ledger"],
+	workerNeverReceives: ["provider credential", "general Internet", "broker control channel", "broker ledger", "egress proxy network"],
 });

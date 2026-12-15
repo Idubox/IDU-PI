@@ -256,13 +256,19 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 	};
 }
 
-function liveCriteria(missionId: string): PodaVerifierCriteria {
+function liveCriteria(missionId: string, nonce: string): PodaVerifierCriteria {
 	return {
 		schemaVersion: 1,
 		missionId,
 		authorizedPaths: ["live-minimal-output.txt"],
 		forbiddenPaths: ["input.txt"],
-		requiredFiles: [{ path: "live-minimal-output.txt", minBytes: 1 }],
+		requiredFiles: [
+			{
+				path: "live-minimal-output.txt",
+				minBytes: Math.max(1, nonce.length + 4),
+				containsText: nonce,
+			},
+		],
 		commands: [
 			{
 				id: "minimal-output-nonempty",
@@ -285,6 +291,7 @@ export interface PodaMinimalLiveBuildOptions {
 	readonly evaluatorArtifactPath: string;
 	readonly piPackageDir: string;
 	readonly workspaceSourceDir: string;
+	readonly nonce: string;
 	readonly operatorId: string;
 	readonly authorizationReference: string;
 	readonly activation: PodaLiveActivationEnvelope | null;
@@ -357,7 +364,7 @@ export function buildPodaMinimalLiveMissionSpec(options: PodaMinimalLiveBuildOpt
 		turns: [
 			{
 				prompt:
-					"Synthetic D0 LIVE test. Read input.txt, use a native tool to create live-minimal-output.txt with a short non-empty summary, then give a brief final response. Do not access any other resource.",
+					"Synthetic D0 LIVE test. Read input.txt with a native tool, use a native tool to create live-minimal-output.txt containing the nonce value found in input.txt, then give a brief final response. Do not access any other resource.",
 			},
 		],
 		upstream: {
@@ -368,7 +375,7 @@ export function buildPodaMinimalLiveMissionSpec(options: PodaMinimalLiveBuildOpt
 			cacheSimulated: false,
 		},
 		verification: {
-			criteria: liveCriteria(PODA_LIVE_MINIMAL_MISSION_ID),
+			criteria: liveCriteria(PODA_LIVE_MINIMAL_MISSION_ID, options.nonce),
 			candidateExecutor: artifactSource({
 				repoRoot: options.verifierRepoRoot,
 				revisionSha: options.approvedRevisionSha,

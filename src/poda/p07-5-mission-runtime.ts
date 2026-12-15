@@ -56,6 +56,19 @@ import {
 	type PodaLiveActivationEnvelope,
 } from "./p07-5-live-readiness.js";
 import type { QuotaSnapshot } from "../types.js";
+import { evaluatePodaMinimalLiveAcceptance } from "./p07-5-live-acceptance.js";
+import { collectPodaBuildIdentity, type PodaBuildIdentity } from "./p07-5-build-identity.js";
+import {
+	verifyPodaLiveAuthorization,
+	consumePodaLiveAuthorization,
+	type PodaLiveAuthorizationArtifact,
+} from "./p07-5-live-authorization.js";
+import {
+	createPodaLiveBillingCycle,
+	type PodaLiveBillingCycleEvidence,
+} from "./p07-5-live-billing.js";
+import type { P051CommandCodeBillingGateResult } from "./p05-1-continuity-pilot.js";
+import { quotaBaselineFromSnapshot } from "./poda-budget-ledger.js";
 import { loadPodaProtectedAnchorFromRevision } from "./poda-protected-anchor.js";
 import {
 	buildPellizcoConstitution,
@@ -153,6 +166,8 @@ export interface PodaV01MissionResult {
 		readonly operatorId: string;
 		readonly authorizationReference: string;
 		readonly accepted: boolean;
+		readonly authorizationId?: string | null;
+		readonly runId?: string | null;
 	};
 	readonly missionContractValid: boolean;
 	readonly missionContractReasons: readonly string[];
@@ -185,6 +200,15 @@ export interface PodaV01MissionResult {
 		readonly usage: PodaBudgetLedgerState["usage"];
 		readonly capViolations: readonly string[];
 	};
+	readonly billing?: PodaLiveBillingCycleEvidence | null;
+	readonly liveAcceptance?: ReturnType<typeof evaluatePodaMinimalLiveAcceptance> | null;
+	readonly build?: {
+		readonly revisionSha: string;
+		readonly buildId: string;
+		readonly artifactManifestSha256: string;
+		readonly entryPoint: string;
+		readonly treeStatus: string;
+	} | null;
 	readonly memory: {
 		readonly armId: string;
 		readonly mountedReadOnly: boolean;
@@ -370,7 +394,12 @@ function buildMissionBudgetShape(budget: PodaMissionBudget): PodaBudgetShape {
 		additionalUsd: 0,
 		reserve5hPct: budget.reserve5hPct ?? 0,
 		reserveWeeklyPct: budget.reserveWeeklyPct ?? 0,
-		providerCapsPerBlock: {},
+		providerCapsPerBlock: Object.fromEntries(
+			Object.entries(budget.providerCaps ?? {}).map(([provider, caps]) => [
+				provider,
+				{ max5hPp: caps.max5hPp, maxWeeklyPp: caps.maxWeeklyPp },
+			]),
+		),
 		block: {
 			maxTaskRuns: 1,
 			maxTurns: budget.maxTurns,
@@ -575,22 +604,137 @@ export async function runPodaV01Mission(options: {
 	readonly brokerProviderCredential?: string;
 	/** Fresh CommandCode quota reader; required before every real-provider turn. */
 	readonly quotaReader?: () => Promise<QuotaSnapshot>;
+	/** Existing P051 billing gate bound to the same credential. */
+	readonly liveBillingGate?: () => Promise<P051CommandCodeBillingGateResult>;
+	/** External operator authorization artifact (never sourced from the spec). */
+	readonly liveAuthorization?: PodaLiveAuthorizationArtifact | null;
+	readonly liveActivation?: PodaLiveActivationEnvelope | null;
+	readonly specRawSha256?: string;
+	readonly authorizationRegistryPath?: string;
+	/** Offline rehearsal: uses external authorization/billing/quota with scripted upstream only. */
+	readonly offlineRehearsal?: boolean;
 	readonly onJournal?: (event: { type: string; data: Record<string, unknown> }) => void;
 }): Promise<PodaV01MissionResult | PodaV01MissionRejection> {
 	const docker = options.docker ?? runDocker;
 	const now = options.nowFn ?? (() => new Date().toISOString());
 	const spec = options.spec;
 	const missionId = spec.missionContract.missionId;
-	const authorizationReasons = validateAuthorization(
-		spec,
-		options.operatorId,
-		options.authorizationReference,
-		Boolean(options.brokerProviderCredential),
-	);
-	if (spec.upstream.mode === "real_provider" && !options.quotaReader) {
-		authorizationReasons.push("real-provider mission requires a fresh quota reader before every turn");
-	}
 	const contractValidation = validatePodaMissionContract(spec.missionContract);
+	const isLivePath = spec.upstream.mode === "real_provider" || options.offlineRehearsal === true;
+	let buildIdentity: PodaBuildIdentity | null = null;
+	try {
+		buildIdentity = collectPodaBuildIdentity();
+	} catch {
+		buildIdentity = null;
+	}
+	const authorizationReasons: string[] = [];
+	if (options.offlineRehearsal === true && spec.upstream.mode !== "fake_script") {
+		authorizationReasons.push(
+			"offline rehearsal requires a fake_script upstream; real_provider cannot run in rehearsal mode",
+		);
+	}
+	if (isLivePath && !buildIdentity) {
+		authorizationReasons.push(
+			"approved worktree build identity could not be collected from dist/src/cli.js; rebuild from the approved revision",
+		);
+	}
+	let liveContext: {
+		readonly activation: PodaLiveActivationEnvelope;
+		readonly authorization: PodaLiveAuthorizationArtifact;
+		readonly billing: ReturnType<typeof createPodaLiveBillingCycle>;
+		readonly baselineQuota: QuotaSnapshot;
+		readonly credentialFingerprintSha256: string;
+	} | null = null;
+	if (!isLivePath) {
+		authorizationReasons.push(
+			...validateAuthorization(
+				spec,
+				options.operatorId,
+				options.authorizationReference,
+				Boolean(options.brokerProviderCredential),
+			),
+		);
+	} else {
+		const credential = options.brokerProviderCredential?.trim() ?? "";
+		if (!credential) authorizationReasons.push("live path requires the broker-only credential from protected stdin");
+		if (!options.quotaReader) authorizationReasons.push("live path requires a fresh quota reader before every turn");
+		if (!options.liveBillingGate) authorizationReasons.push("live path requires the existing P051 billing gate");
+		if (!options.specRawSha256) authorizationReasons.push("live path requires the raw mission spec byte hash");
+		if (!options.liveAuthorization || !options.liveActivation) {
+			authorizationReasons.push("external operator authorization and activation artifacts are required");
+		}
+		if (authorizationReasons.length === 0 && buildIdentity && options.liveAuthorization && options.liveActivation) {
+			const credentialFingerprintSha256 = createHash("sha256").update(credential).digest("hex");
+			let baselineQuota: QuotaSnapshot | null = null;
+			let baselineGate: P051CommandCodeBillingGateResult | null = null;
+			try {
+				baselineQuota = await options.quotaReader!();
+				baselineGate = await options.liveBillingGate!();
+			} catch (err) {
+				authorizationReasons.push(`live baseline probe failed: ${err instanceof Error ? err.message : String(err)}`);
+			}
+			if (baselineQuota && baselineGate) {
+				const verify = verifyPodaLiveAuthorization({
+					spec,
+					rawSpecSha256: options.specRawSha256!,
+					authorization: options.liveAuthorization,
+					activation: options.liveActivation,
+					operatorId: options.operatorId,
+					authorizationReference: options.authorizationReference,
+					buildIdentity,
+					quotaSnapshot: baselineQuota,
+					brokerCredentialPresent: true,
+					credentialFingerprintSha256,
+					workerEnvKeys: [],
+					brokerEnvKeys: [],
+					allowScriptedRehearsal: options.offlineRehearsal === true,
+				});
+				authorizationReasons.push(...verify.reasons);
+				if (verify.allowed) {
+					const budget = spec.missionContract.budget;
+					const cycle = createPodaLiveBillingCycle({
+						limits: {
+							max5hPp: budget.providerCaps?.commandcode?.max5hPp ?? 1,
+							maxWeeklyPp: budget.providerCaps?.commandcode?.maxWeeklyPp ?? 0.5,
+							reserve5hPct: budget.reserve5hPct ?? 20,
+							reserveWeeklyPct: budget.reserveWeeklyPct ?? 25,
+							minMonthlyCreditsUsd: 5,
+						},
+						accountLabel: options.liveActivation.provider.accountLabel,
+						credentialFingerprintSha256,
+					});
+					const baseline = await cycle.start(async () => ({
+						quota: baselineQuota!,
+						gate: baselineGate!,
+					}));
+					authorizationReasons.push(...baseline.reasons);
+					if (baseline.ok) {
+						const consumed = await consumePodaLiveAuthorization({
+							authorization: options.liveAuthorization,
+							registryPath:
+								options.authorizationRegistryPath ??
+								join(getIduHome(), "poda", "live-authorization-registry.json"),
+						});
+						authorizationReasons.push(...consumed.reasons);
+						if (consumed.consumed) {
+							liveContext = {
+								activation: options.liveActivation,
+								authorization: options.liveAuthorization,
+								billing: cycle,
+								baselineQuota,
+								credentialFingerprintSha256,
+							};
+						}
+					}
+				}
+			}
+		}
+		if (!liveContext) {
+			authorizationReasons.push(
+				"live authorization/activation verification did not produce an active one-time authorization context",
+			);
+		}
+	}
 	if (authorizationReasons.length > 0 || !contractValidation.valid) {
 		return {
 			schemaVersion: 1,
@@ -645,7 +789,20 @@ export async function runPodaV01Mission(options: {
 	emit("mission_started", {
 		operatorId: options.operatorId,
 		authorizationReference: options.authorizationReference,
-		authorizedAt: spec.authorization.authorizedAt,
+		authorizedAt:
+			liveContext?.authorization.issuedAt ?? spec.authorization.authorizedAt,
+		authorizationId: liveContext?.authorization.authorizationId ?? null,
+		runId: liveContext?.authorization.runId ?? null,
+		activationSha256: liveContext?.authorization.activationSha256 ?? null,
+		buildIdentity: buildIdentity
+			? {
+					revisionSha: buildIdentity.revisionSha,
+					buildId: buildIdentity.buildId,
+					artifactManifestSha256: buildIdentity.artifactManifestSha256,
+					entryPoint: buildIdentity.entryPoint,
+					treeStatus: buildIdentity.treeStatus,
+				}
+			: null,
 		contractSha256: sha256(spec.missionContract),
 		authorizedPaths: spec.missionContract.authorizedPaths,
 		budget: spec.missionContract.budget,
@@ -709,7 +866,10 @@ export async function runPodaV01Mission(options: {
 				label: `PODA v0.1 mission ${missionId}`,
 				establishedAt: now(),
 				budgetSha256: sha256(spec.missionContract.budget),
-				quotaBaseline: null,
+				quotaBaseline: liveContext?.baselineQuota
+					? quotaBaselineFromSnapshot(liveContext.baselineQuota)
+					: null,
+				providers: liveContext ? ["commandcode"] : [],
 			});
 			savePodaBudgetLedger(ledgerPath, ledger, now());
 		}
@@ -734,9 +894,10 @@ export async function runPodaV01Mission(options: {
 			},
 			script: spec.upstream.mode === "fake_script" ? spec.upstream.script : [],
 			upstreamMode,
-			activation: spec.upstream.mode === "real_provider" ? spec.upstream.activation : null,
+			activation:
+				upstreamMode === "real_provider" ? liveContext?.activation ?? null : null,
 			providerCredential:
-				spec.upstream.mode === "real_provider" ? options.brokerProviderCredential : undefined,
+				upstreamMode === "real_provider" ? options.brokerProviderCredential : undefined,
 			missionDir,
 			docker,
 		});
@@ -881,29 +1042,28 @@ export async function runPodaV01Mission(options: {
 
 		for (let index = 0; index < spec.turns.length; index += 1) {
 			if (abortController.signal.aborted) break;
-			if (spec.upstream.mode === "real_provider") {
+			if (liveContext) {
+				const probe = async () => ({
+					quota: await options.quotaReader!(),
+					gate: await options.liveBillingGate!(),
+				});
 				try {
-					const snapshot = await options.quotaReader!();
-					const capturedAt = Date.parse(snapshot.capturedAt);
-					const fresh =
-						!snapshot.stale &&
-						Number.isFinite(capturedAt) &&
-						Date.now() - capturedAt >= 0 &&
-						Date.now() - capturedAt <= 10 * 60_000;
-					if (!fresh) {
-						reasons.push("fresh CommandCode quota is unavailable before the turn");
-						abort("quota_stale");
+					const before = await liveContext.billing.beforeTurn(index + 1, probe);
+					emit("billing_before_turn", {
+						turn: index + 1,
+						ok: before.ok,
+						remaining5hPct: before.snapshot.remaining5hPct,
+						remainingWeeklyPct: before.snapshot.remainingWeeklyPct,
+						reasons: before.reasons,
+					});
+					if (!before.ok) {
+						reasons.push(...before.reasons);
+						abort("billing_gate");
 						break;
 					}
-					emit("quota_observed", {
-						turn: index + 1,
-						capturedAt: snapshot.capturedAt,
-						stale: snapshot.stale,
-						meters: Object.keys(snapshot.meters).length,
-					});
 				} catch (err) {
-					reasons.push(`fresh quota read failed: ${err instanceof Error ? err.message : String(err)}`);
-					abort("quota_read_failed");
+					reasons.push(`fresh quota/billing probe failed before turn: ${err instanceof Error ? err.message : String(err)}`);
+					abort("billing_probe_failed");
 					break;
 				}
 			}
@@ -984,6 +1144,36 @@ export async function runPodaV01Mission(options: {
 						verificationStatus: "proposal_unverified",
 					});
 				}
+				let providerDelta: { shortPp: number | null; weeklyPp: number | null } | null = null;
+				if (liveContext) {
+					try {
+						const probe = async () => ({
+							quota: await options.quotaReader!(),
+							gate: await options.liveBillingGate!(),
+						});
+						const after = await liveContext.billing.afterTurn(turn, probe);
+						emit("billing_after_turn", {
+							turn,
+							ok: after.ok,
+							delta5hPp: after.delta5hPp,
+							deltaWeeklyPp: after.deltaWeeklyPp,
+							cumulative5hPp: after.cumulative5hPp,
+							cumulativeWeeklyPp: after.cumulativeWeeklyPp,
+							reasons: after.reasons,
+						});
+						providerDelta = {
+							shortPp: after.delta5hPp ?? 0,
+							weeklyPp: after.deltaWeeklyPp ?? 0,
+						};
+						if (!after.ok) {
+							reasons.push(...after.reasons);
+							abort("billing_gate");
+						}
+					} catch (err) {
+						reasons.push(`billing probe failed after turn: ${err instanceof Error ? err.message : String(err)}`);
+						abort("billing_probe_failed");
+					}
+				}
 				ledger = recordPodaBudgetUsageDelta(ledger, {
 					turnsStarted: 1,
 					generativeProcesses: executorResponse.agentProcessesStarted ?? 1,
@@ -991,6 +1181,9 @@ export async function runPodaV01Mission(options: {
 					newTokens: executorResponse.observedNewTokens ?? 0,
 					wallClockMs: executorResponse.latencyMs ?? 0,
 					nativeActivityEvents: executorResponse.streamStepEventsObserved ?? 0,
+					...(providerDelta
+						? { providerUsagePpDelta: { commandcode: providerDelta } }
+						: {}),
 				});
 				savePodaBudgetLedger(ledgerPath, ledger, now());
 				const brokerStatusNow = broker.readStatus();
@@ -1065,6 +1258,31 @@ export async function runPodaV01Mission(options: {
 				missionId,
 			});
 			emit("capability_token_revocation_probe", tokenRevocationEvidence ?? { probeStarted: false });
+		} else {
+			broker.revoke("mission_complete");
+			emit("capability_token_revoked", { reason: "mission_complete" });
+		}
+		let billingEvidence: PodaLiveBillingCycleEvidence | null = liveContext?.billing.evidence() ?? null;
+		if (liveContext) {
+			try {
+				const probe = async () => ({
+					quota: await options.quotaReader!(),
+					gate: await options.liveBillingGate!(),
+				});
+				const finalBilling = await liveContext.billing.finalize(probe);
+				emit("billing_final", {
+					ok: finalBilling.ok,
+					reasons: finalBilling.reasons,
+					cumulative5hPp: billingEvidence?.cumulative5hPp ?? null,
+					cumulativeWeeklyPp: billingEvidence?.cumulativeWeeklyPp ?? null,
+				});
+				if (!finalBilling.ok) reasons.push(...finalBilling.reasons);
+				billingEvidence = liveContext.billing.evidence();
+				if (!billingEvidence.ok) reasons.push(...billingEvidence.reasons);
+			} catch (err) {
+				reasons.push(`final billing probe failed: ${err instanceof Error ? err.message : String(err)}`);
+				emit("billing_final", { ok: false, reasons: ["final probe failed"] });
+			}
 		}
 		const verification = verifierAdapter.lastEvidence;
 		const capViolations = evaluatePodaBudgetCaps(ledger.usage, budgetShape);
@@ -1134,6 +1352,51 @@ export async function runPodaV01Mission(options: {
 			leftoversFound:
 				(turnEvidence.some((turn) => !turn.containerRemoved) || brokerCleanup?.leftoversFound === true),
 		};
+		let liveAcceptance: ReturnType<typeof evaluatePodaMinimalLiveAcceptance> | null = null;
+		if (missionId === "poda-live-minimal-d0") {
+			const nonce =
+				spec.verification.criteria.requiredFiles.find((file) => typeof file.containsText === "string")
+					?.containsText ?? "";
+			const acceptance = evaluatePodaMinimalLiveAcceptance({
+				result: {
+					status,
+					turns: turnResults.map((turn, index) => ({
+						ok: Boolean(recordedResponses[index]?.ok),
+						summary: turn.responseSummary,
+						observedGrossTokens: recordedResponses[index]?.observedGrossTokens ?? null,
+					})),
+					verification,
+					broker: {
+						realProviderCalls: accountingRealCalls,
+						requests: accounting as unknown as Array<Record<string, unknown>>,
+						cleanup: brokerCleanup
+							? {
+									containerRemoved: brokerCleanup.containerRemoved,
+									leftoversFound: brokerCleanup.leftoversFound,
+								}
+							: null,
+					},
+					containers: turnEvidence,
+					memory: { journalEvidence: toolJournal },
+					isolation: { leftoversFound: isolation.leftoversFound },
+					billing: billingEvidence,
+				},
+				nonce,
+				expectedProvider: "commandcode",
+				expectedModel: spec.executor.model,
+				requireBilling: Boolean(liveContext),
+			});
+			liveAcceptance = acceptance;
+			if (!acceptance.passed) {
+				reasons.push(...acceptance.reasons);
+				if (status === "completed") status = "failed";
+			}
+			emit("live_acceptance", {
+				passed: acceptance.passed,
+				identityStatus: acceptance.identityStatus,
+				reasons: acceptance.reasons,
+			});
+		}
 		const resultWithoutReport: Omit<PodaV01MissionResult, "operatorReport"> = {
 			schemaVersion: 1,
 			missionId,
@@ -1143,6 +1406,8 @@ export async function runPodaV01Mission(options: {
 				operatorId: options.operatorId,
 				authorizationReference: options.authorizationReference,
 				accepted: true,
+				authorizationId: liveContext?.authorization.authorizationId ?? null,
+				runId: liveContext?.authorization.runId ?? null,
 			},
 			missionContractValid: contractValidation.valid,
 			missionContractReasons: contractValidation.reasons,
@@ -1175,6 +1440,17 @@ export async function runPodaV01Mission(options: {
 				usage: ledgerUsage,
 				capViolations,
 			},
+			billing: billingEvidence,
+			liveAcceptance,
+			build: buildIdentity
+				? {
+						revisionSha: buildIdentity.revisionSha,
+						buildId: buildIdentity.buildId,
+						artifactManifestSha256: buildIdentity.artifactManifestSha256,
+						entryPoint: buildIdentity.entryPoint,
+						treeStatus: buildIdentity.treeStatus,
+					}
+				: null,
 			memory: {
 				armId: spec.memory?.armId ?? "none",
 				mountedReadOnly:
@@ -1228,6 +1504,8 @@ export async function runPodaV01Mission(options: {
 				operatorId: options.operatorId,
 				authorizationReference: options.authorizationReference,
 				accepted: true,
+				authorizationId: liveContext?.authorization.authorizationId ?? null,
+				runId: liveContext?.authorization.runId ?? null,
 			},
 			missionContractValid: contractValidation.valid,
 			missionContractReasons: contractValidation.reasons,
@@ -1247,6 +1525,16 @@ export async function runPodaV01Mission(options: {
 				usage: fallbackLedger?.usage ?? createEmptyPodaCumulativeUsage(),
 				capViolations: [],
 			},
+			billing: liveContext?.billing.evidence() ?? null,
+			build: buildIdentity
+				? {
+						revisionSha: buildIdentity.revisionSha,
+						buildId: buildIdentity.buildId,
+						artifactManifestSha256: buildIdentity.artifactManifestSha256,
+						entryPoint: buildIdentity.entryPoint,
+						treeStatus: buildIdentity.treeStatus,
+					}
+				: null,
 			memory: {
 				armId: spec.memory?.armId ?? "none",
 				mountedReadOnly: memoryArm !== null,
