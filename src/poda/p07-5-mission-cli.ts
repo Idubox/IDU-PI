@@ -63,9 +63,9 @@ function printMissionHelp(): void {
 			"      Create the sanitized observer dependency closure and the non-executed first",
 			"      mission. Without --approved-revision only the plan is written.",
 			"",
-			"  prepare-live --approved-revision <sha> [--output <dir>] [--json]",
+			"  prepare-live --approved-revision <sha> [--operator <id>] [--authorize <ref>] [--output <dir>] [--json]",
 			"      Prepare the minimal synthetic D0 LIVE contract and inactive activation template.",
-			"      Nothing is launched.",
+			"      Nothing is launched; the external authorization artifact is still required.",
 			"",
 			"  preflight --workspace <dir> --dependencies <dir> [--json]",
 			"      Prove the sanitized workspace builds with the read-only dependency mount.",
@@ -391,6 +391,8 @@ function prepareMinimalLiveMission(args: string[]): number {
 	const sourceRepo = resolve(getOpt(args, "--source") ?? process.cwd());
 	const verifierRepo = resolve(getOpt(args, "--verifier-repo") ?? sourceRepo);
 	const approvedRevision = getOpt(args, "--approved-revision")?.trim() ?? "";
+	const operatorId = getOpt(args, "--operator")?.trim() || "PENDING_OPERATOR";
+	const authorizationReference = getOpt(args, "--authorize")?.trim() || "PENDING_AUTHORIZATION";
 	const asJson = args.includes("--json");
 	if (!approvedRevision) {
 		console.error("prepare-live requires --approved-revision <sha> for the protected verifier artifacts");
@@ -420,8 +422,8 @@ function prepareMinimalLiveMission(args: string[]): number {
 		piPackageDir,
 		workspaceSourceDir: workspace,
 		nonce,
-		operatorId: "PENDING_OPERATOR",
-		authorizationReference: "PENDING_AUTHORIZATION",
+		operatorId,
+		authorizationReference,
 		activation: null,
 	});
 	const missionFile = join(outputDir, "poda-live-minimal-d0.mission.json");
@@ -431,8 +433,8 @@ function prepareMinimalLiveMission(args: string[]): number {
 		missionContract: spec.missionContract,
 		policy: PODA_LIVE_MINIMAL_POLICY,
 		runId: "PENDING_RUN_ID",
-		operatorId: "PENDING_OPERATOR",
-		authorizationReference: "PENDING_AUTHORIZATION",
+		operatorId,
+		authorizationReference,
 		approvedRevisionRef: spec.missionContract.independentVerifier.approvedRevisionRef,
 		approvedRevisionSha: approvedRevision,
 		verifierArtifactSha256: spec.missionContract.independentVerifier.verifierArtifactSha256,

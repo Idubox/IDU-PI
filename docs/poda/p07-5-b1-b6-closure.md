@@ -62,13 +62,13 @@ $repo = "C:\Users\elmas\cross-cli-worktrees\issue-795-stock-capsule"
 $runs = "C:\Users\elmas\poda-runs\p07-5\activation"
 New-Item -ItemType Directory -Force -Path $runs | Out-Null
 
-node node_modules/typescript/bin/tsc -p tsconfig.json
-$head = (git rev-parse HEAD).Trim()
-node dist/src/cli.js poda mission prepare-live --approved-revision $head --source $repo --output $runs --json
-
 $operator = "<OPERATOR_ID>"
 $ref = "PODA-LIVE-MINIMAL-B1-B6"
 $runId = "poda-live-run-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+
+node node_modules/typescript/bin/tsc -p tsconfig.json
+$head = (git rev-parse HEAD).Trim()
+node dist/src/cli.js poda mission prepare-live --approved-revision $head --source $repo --operator $operator --authorize $ref --output $runs --json
 
 $sec = Read-Host -Prompt "CommandCode experimental credential" -AsSecureString
 $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
