@@ -28,7 +28,7 @@ Observed R4 evidence (preserved copy/manifest, read-only diagnosis):
 |---|---|
 | Announced capabilities | `capabilities.announced`: model family reasoning support, reasoning parameter support, supported efforts and source. A model-family catalog announcement on other providers is labelled as such, never as a CommandCode endpoint verification. |
 | Verified capabilities | `capabilities.verified`: endpoint acceptance of `reasoning_effort`, Pi harness controls, OpenAI-compatible emission verification and source. CommandCode endpoint acceptance remains `unknown` until a real authorized probe observes it. |
-| Requested configuration | `requested.effort` (`off` or `low` for writing profiles) and the expected wire parameter (`reasoning_effort: "none"` or `"low"`). |
+| Requested configuration | `requested.effort` (`off` or `low` for writing profiles) and the expected wire parameter (CommandCode profile: `reasoning_effort: "off"` or `"low"`; generic/other-provider writing mapping remains `"none"`/`"low"`). |
 | Effective Pi configuration | `pi`: native Pi `models.json` fields `reasoning`, `thinkingLevelMap`, `compat.supportsReasoningEffort`, `compat.thinkingFormat`, plus the `--thinking` CLI flag recorded in executor evidence. |
 | Observed behavior | Per-request `observedThinkingLevel` / `observedProviderThinkingLevel`, usage, stop reason, public text presence, tool-call counts and broker wire capture. |
 | Unknown values | Explicit `capabilities.unknown` entries (for example `commandcode_endpoint_reasoning_effort_acceptance`, `commandcode_effective_effort_observability`, `effective_provider_effort`). |
@@ -45,7 +45,7 @@ The executor writes the profile into Pi's native `models.json` model entry:
 {
   "reasoning": true,
   "thinkingLevelMap": {
-    "off": "none",
+    "off": "off",
     "minimal": null,
     "low": "low",
     "medium": null,
@@ -62,22 +62,30 @@ The executor writes the profile into Pi's native `models.json` model entry:
 
 and passes `--thinking <off|low>` to Pi. Pi 1.10.0 then:
 
-- `off`: emits `reasoning_effort: "none"` through the OpenAI-compatible completions route;
+- CommandCode profile `off`: emits `reasoning_effort: "off"` through the OpenAI-compatible
+  completions route. The code keeps this CommandCode-specific mapping isolated from the generic
+  Pi/other-provider mapping (`off` -> `"none"`), which is unchanged. External precedent
+  (Hermes issue 150566) reports CommandCode rejects `"none"` with HTTP 400 and accepts `"off"`;
+  this is treated only as external precedent, never as verification of our account.
 - `low`: emits `reasoning_effort: "low"`;
 - when the profile declares the endpoint parameter unsupported (`supportsReasoningEffort: false`),
   Pi omits the parameter and the profile reports `wireParameter: null` with an explicit
   `unknown`/omitted status. Absence of the parameter is never recorded as proof of disabled
   reasoning.
 
-The 8192 per-request output ceiling and existing mission budgets are unchanged.
+The 8192 per-request output ceiling and existing mission budgets are unchanged. Probe 001
+(2026-12-15) was admitted by the broker but CommandCode returned HTTP 400; the broker persisted
+only the status and 167-byte ignored error-body size (not the original message), so `"none"` is
+not claimed as definitively proven cause. See `docs/poda/p07-5-probe-001-diagnosis-and-probe-002.md`.
 
 ## 4. Off vs low evaluation for the writing task
 
 Both `off` and `low` were evaluated offline through the real Pi harness and a simulated
 OpenAI-compatible provider:
 
-- **off**: minimal output-budget risk, deterministic small write, explicit `reasoning_effort: "none"`.
-  Chosen for the future observer mission profile and the minimal D0 probe.
+- **off**: minimal output-budget risk, deterministic small write, CommandCode profile sends
+  `reasoning_effort: "off"` (generic/other-provider off mapping remains `"none"`). Chosen for the
+  future observer mission profile and the minimal D0 probes.
 - **low**: explicit `reasoning_effort: "low"`, available as a mission-scoped alternative profile
   and verified at the Pi request-body level. It is not imposed as a default and remains subject to
   the same budget/admission controls and unknown CommandCode acceptance.
@@ -107,6 +115,16 @@ executed/rejected tool-call counts, observed `thinkingLevel`/`providerThinkingLe
 `src/poda/p07-5-request-telemetry.ts` merges Pi observations with broker rows by `responseId`
 (ordered fallback for rejected requests whose Pi error message has no responseId), preserving
 historical rows. Mission results and `request_telemetry` journal events expose the merged list.
+
+Each merged request includes reasoning `provenance` (requested from mission profile, sent
+parameter from broker request-body capture, endpoint acceptance from profile metadata-not-verified,
+effective effort from Pi `providerThinkingLevel` or absent/unknown, and profile source), plus
+`providerHttpStatus` / `providerErrorBodyBytes` when broker transport phases recorded an upstream
+HTTP error. A failed HTTP response with Pi error usage `0` is recorded as
+`observedProviderUsage: false` with `input/cached/output/reasoning/gross/newTokens` null and a
+separate `conservativeReservationCharge` from accounting; it is never presented as real zero
+consumption, and such a failed response does not produce an observed active context size of zero
+(`contextObservation` stays `unknown`/null).
 
 Distinct termination classes:
 

@@ -53,8 +53,9 @@ Primary probe profile: `commandcode-openai-compatible/off` built by
 `buildPodaCommandCodeReasoningProfile({ effort: "off" })`.
 
 - Requested: `effort: off`, Pi `--thinking off`, `models.json` `reasoning: true`,
-  `thinkingLevelMap.off: "none"`, `compat.supportsReasoningEffort: true`, expected
-  `reasoning_effort: "none"` (candidate experimental parameter emission).
+  `thinkingLevelMap.off: "off"` (CommandCode-specific mapping; generic mapping unchanged),
+  `compat.supportsReasoningEffort: true`, expected `reasoning_effort: "off"` (candidate
+  experimental parameter emission).
 - Capabilities: model-family announcement recorded separately; CommandCode endpoint acceptance,
   model reasoning capability, supported effort values and effective effort observability remain
   explicitly `unknown`.
@@ -75,15 +76,19 @@ Operator procedure (prepared outside the repo under `poda-runs`, not executed he
 
 1. Preflight: clean worktree at approved full 40-hex revision, build identity, Docker `node:24`,
    no residual PODA containers/networks, prepared workspace/plan check.
-2. **Dynamic canonical registry integrity check**: reads
+2. **Dynamic canonical registry integrity check** (reusable
+   `scripts/poda-p07-5/poda-operator-registry.mjs`): reads
    `~/.idu/poda/live-authorization-registry.json`, validates schema `1`, non-empty unique
    `authorizationId`/`runId` pairs, 64-hex `specSha256` and parseable `usedAt`; verifies the
-   current six historical anchors — LIVE 001–004 (`poda-live-run-20261215-070149`,
+   seven historical anchors - LIVE 001-004 (`poda-live-run-20261215-070149`,
    `...-live002`, `...-live003`, `...-live004`), R3 observer
-   (`poda-first-selfdev-observer-20261215-03`) and R4 observer
-   (`poda-first-selfdev-observer-20261215-04`) — are present; refuses reuse of the new probe RunId
-   or authorization reference. The procedure reports the actual consumed count and registry
-   SHA-256 dynamically instead of hardcoding a stale `4` or `5` count/hash.
+   (`poda-first-selfdev-observer-20261215-03`), R4 observer
+   (`poda-first-selfdev-observer-20261215-04`) and Probe 001
+   (`poda-reasoning-write-probe-20261215-01`) - are present; refuses reuse of the new probe RunId
+   or authorization reference. The helper reports the actual consumed count and registry SHA-256
+   dynamically instead of hardcoding a stale count/hash. Probe 002 procedure reuses the verified
+   `scripts/poda-p07-5/poda-operator-helpers.ps1` for dates, canonical provider-account hash and
+   authorization validation.
 3. Operator binding: regenerates/links the probe mission with the supplied operator id and
    authorization reference through the local worktree CLI and verifies definitive hashes/policy/
    budget/profile.
@@ -93,9 +98,11 @@ Operator procedure (prepared outside the repo under `poda-runs`, not executed he
    quota/billing gate; no credential persistence; no automatic retry.
 6. Mission execution with `--follow` and manual diff review only; no auto-apply/auto-merge.
 
-Prepared RunId/authorization reference are exclusive (for example
-`poda-reasoning-write-probe-20261215-01` / `PODA-REASONING-WRITE-PROBE-001`) and never reuse
-R1–R4 authorizations.
+Probe 001 used exclusive `poda-reasoning-write-probe-20261215-01` /
+`PODA-REASONING-WRITE-PROBE-001` and is preserved; Probe 002 uses new exclusive
+`poda-reasoning-write-probe-20261215-02` / `PODA-REASONING-WRITE-PROBE-002` and never reuses
+R1-R4/Probe 001 authorizations. Probe 001 failed after broker admission with CommandCode HTTP
+400; see `docs/poda/p07-5-probe-001-diagnosis-and-probe-002.md`.
 
 ## 6. Offline rehearsal
 
@@ -105,7 +112,7 @@ fictitious scripted provider and real Pi + Docker + broker + two-phase El Pelliz
 - prepare CLI with operator/authorization linkage and definitive hashes;
 - scripted small write (`temperature.mjs`) + final message -> protected behavioral acceptance
   PASS, early finish, `criteria_satisfied`;
-- capture sanitized broker `reasoning.parameterSent` = `reasoning_effort: "none"` and per-request
+- capture sanitized broker `reasoning.parameterSent` = `reasoning_effort: "off"` and per-request
   telemetry including output limit/usage/termination;
 - budget-rejection scenario (tight budget) classifies `budget_admission_rejected` and preserves
   precautionary admission;
