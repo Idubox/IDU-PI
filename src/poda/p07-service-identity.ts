@@ -72,17 +72,21 @@ export async function collectP07CommandCodeCatalogEvidence(params: {
 	requestedModel?: string;
 	fetchFn?: typeof fetch;
 	nowFn?: () => string;
+	/** Network timeout for the non-generative catalog GET (default 15s). */
+	timeoutMs?: number;
 } = {}): Promise<P07CommandCodeCatalogEvidence> {
 	const endpoint = params.endpoint ?? P07_EXECUTOR.endpoint;
 	const requestedModel = params.requestedModel ?? P07_EXECUTOR.requestedModel;
 	const sourceUrl = `${endpoint.replace(/\/+$/, "")}/models`;
 	const fetchedAt = (params.nowFn ?? (() => new Date().toISOString()))();
 	const fetchFn = params.fetchFn ?? fetch;
+	const timeoutMs = params.timeoutMs ?? 15_000;
 	let httpStatus: number | null = null;
 	try {
 		const res = await fetchFn(sourceUrl, {
 			method: "GET",
 			headers: { accept: "application/json" },
+			signal: AbortSignal.timeout(timeoutMs),
 		});
 		httpStatus = res.status;
 		if (res.status !== 200) {
@@ -254,10 +258,22 @@ function extractRevisionFromString(value: string | null | undefined): string | n
 export function inferP07ObservedRevisionFromMetadata(params: {
 	explicitRevisionFieldValues?: readonly string[];
 	responseMetadata?: readonly P07PiAssistantResponseMetadata[];
-}): { status: "known" | "unknown"; value: string | null; evidenceSource: string | null } {
+}): {
+	status: "known" | "unknown";
+	value: string | null;
+	evidenceSource: string | null;
+	certainty: "explicit_field" | "response_clue_only" | "unknown";
+} {
 	for (const v of params.explicitRevisionFieldValues ?? []) {
 		const t = v.trim();
-		if (t) return { status: "known", value: t, evidenceSource: "provider_explicit_revision_field" };
+		if (t) {
+			return {
+				status: "known",
+				value: t,
+				evidenceSource: "provider_explicit_revision_field",
+				certainty: "explicit_field",
+			};
+		}
 	}
 	for (const m of params.responseMetadata ?? []) {
 		const fromResponseModel = extractRevisionFromString(m.responseModel);
@@ -266,10 +282,11 @@ export function inferP07ObservedRevisionFromMetadata(params: {
 				status: "known",
 				value: fromResponseModel,
 				evidenceSource: `pi_responseModel:${m.responseModel}`,
+				certainty: "response_clue_only",
 			};
 		}
 	}
-	return { status: "unknown", value: null, evidenceSource: null };
+	return { status: "unknown", value: null, evidenceSource: null, certainty: "unknown" };
 }
 
 export interface P07ServiceIdentitySnapshot {
@@ -298,6 +315,14 @@ export interface P07ServiceIdentitySnapshot {
 			readonly status: "known" | "unknown";
 			readonly value: string | null;
 			readonly evidenceSource: string | null;
+			readonly certainty: "explicit_field" | "response_clue_only" | "unknown";
+		};
+		readonly evidenceClasses: {
+			readonly accountLabel: "operator_declared_not_independently_observed";
+			readonly subscriptionLabel: "operator_declared_not_independently_observed";
+			readonly catalogMetadata: "observed_via_non_generative_get";
+			readonly responseMetadata: "observed_from_pi_session_when_present";
+			readonly effectiveRevision: "unknown_or_clue_only_unless_explicit_provider_field";
 		};
 		readonly catalogEvidence: {
 			readonly sourceUrl: string;
@@ -406,6 +431,13 @@ export function buildP07ServiceIdentitySnapshot(params: {
 			proofOfEffectiveRevision: false as const,
 		},
 		observedRevision: observed,
+		evidenceClasses: {
+			accountLabel: "operator_declared_not_independently_observed" as const,
+			subscriptionLabel: "operator_declared_not_independently_observed" as const,
+			catalogMetadata: "observed_via_non_generative_get" as const,
+			responseMetadata: "observed_from_pi_session_when_present" as const,
+			effectiveRevision: "unknown_or_clue_only_unless_explicit_provider_field" as const,
+		},
 		catalogEvidence: {
 			sourceUrl: params.catalog.sourceUrl,
 			httpStatus: params.catalog.httpStatus,
@@ -478,6 +510,7 @@ export function projectP07ServiceIdentityForComparison(
 		baseConfigurationSha256: s.baseConfigurationSha256,
 		announcedRevision: s.announcedRevision,
 		observedRevision: s.observedRevision,
+		evidenceClasses: s.evidenceClasses,
 		catalog: {
 			sourceUrl: s.catalogEvidence.sourceUrl,
 			httpStatus: s.catalogEvidence.httpStatus,

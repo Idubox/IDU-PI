@@ -43,9 +43,9 @@ import {
 	P07_MODEL_REVISION_OBSERVATION,
 	P07_POLICY_VERSION,
 	P07_PROFILES,
+	P07_SERVICE_WINDOW_PROVENANCE,
 	P07_TASK_IDS,
 	P07_VERIFIER_ID,
-	addP07TaskRunUsage,
 	assertP07RunIsolation,
 	createEmptyP07BlockUsage,
 	evaluateP07BlockStart,
@@ -60,9 +60,50 @@ import {
 	type P07TaskRunUsage,
 } from "./p07-policy.js";
 import {
+	P07_APPROVED_CONTROL_ANCHORS,
+	evaluateP07AnchorBinding,
+	verifyP07ApprovedAnchorsMatchCurrent,
+	type P07AnchoredLiveAuthorization,
+	type P07ApprovedControlAnchors,
+} from "./p07-approved-controls.js";
+import {
+	captureP07FrozenControlIntegrity,
+	compareP07FrozenControlIntegrity,
+	computeP07BudgetSha256,
+	computeP07VerifierArtifactSha256,
+	evaluateP07PerTurnSkillArtifactIntegrity,
+} from "./p07-control-integrity.js";
+import {
+	captureP07LiveHostTurnFingerprint,
+	compareP07LiveHostTurnFingerprints,
+	observeP07LiveHostContext,
+	type P07LiveHostContext,
+} from "./p07-host-controls.js";
+import {
+	evaluateP07EffectiveIsolation,
+	type P07IsolationObservation,
+} from "./p07-isolation.js";
+import {
+	computePodaConservativeTurnLimits,
+	computePodaRemainingAllowance,
+	evaluatePodaBudgetStart,
+	initializePodaBudgetLedger,
+	loadPodaBudgetLedgerOrThrow,
+	quotaBaselineFromSnapshot,
+	readPodaQuotaWindows,
+	recordPodaBudgetUsageDelta,
+	reconcilePodaQuotaWindowTransition,
+	savePodaBudgetLedger,
+	addPodaBudgetIssue,
+	evaluatePodaBudgetCaps,
+	evaluatePodaBudgetIssues,
+	type PodaBudgetLedgerState,
+} from "./poda-budget-ledger.js";
+import {
 	P07A_POLICY_V2_PROPOSAL_VERSION,
 } from "./p07-policy-v2-proposal.js";
 import {
+	P07_ASSISTANCE_SKILL_SHA256,
 	P07_FROZEN_PROFILE_MANIFESTS,
 	buildP07CatalogForRun,
 	buildP07EffectiveInterventionManifest,
@@ -134,19 +175,15 @@ export interface P07LiveActivePolicy {
 	readonly serviceWindowRulesAccepted: true;
 	readonly acknowledgesUnobservableSilentUpdate: true;
 	readonly noPromotionFromServiceWindowExperiences: true;
+	readonly serviceWindowProvenance: typeof P07_SERVICE_WINDOW_PROVENANCE;
+	readonly descriptiveAnalysisOnly: true;
 	readonly mandatoryControls: readonly string[];
 	readonly taskOrders: typeof P07_A_POLICY.tasks.orders;
 	readonly turnsPerTaskRun: 2;
 	readonly budget: typeof P07_A_BUDGET;
 }
 
-export interface P07LiveAuthorization {
-	readonly authorizationReference: string;
-	readonly runId: string;
-	readonly operator: string;
-	readonly authorizedAt: string;
-	readonly policyVersion: string;
-}
+export type P07LiveAuthorization = P07AnchoredLiveAuthorization;
 
 export interface P07LiveProviderBinding {
 	readonly accountLabel: string;
@@ -156,6 +193,10 @@ export interface P07LiveProviderBinding {
 	readonly tariffVerifiedAt: string;
 }
 
+/**
+ * Operational LIVE entry options. Deliberately contains no collector, clock,
+ * transport or test-adapter injection points.
+ */
 export interface P07LiveRunOptions {
 	readonly rootDir: string;
 	readonly budgetActivated: boolean;
@@ -167,9 +208,6 @@ export interface P07LiveRunOptions {
 		readonly dir: string;
 		readonly account: string;
 	};
-	readonly commandCodeAuthHomeDir?: string;
-	readonly metadataCollector?: () => Promise<P07CommandCodeCatalogEvidence>;
-	readonly nowFn?: () => string;
 }
 
 export interface P07LiveActivationGateResult {
@@ -188,12 +226,19 @@ export function evaluateP07LiveActivationGate(input: {
 	activePolicy?: P07LiveActivePolicy | null;
 	observedRevision?: P07RevisionObservation | null;
 	budgetActivated?: boolean;
+	providerBinding?: P07LiveProviderBinding | null;
+	hostContext?: P07LiveHostContext | null;
+	/** Pure-gate fixture override only; operational runP07LiveBlock never accepts this from callers. */
+	approvedAnchors?: P07ApprovedControlAnchors;
+	hostIsolation?: P07IsolationObservation | null;
 }): P07LiveActivationGateResult {
 	const reasons: string[] = [];
 	const auth = input.authorization ?? null;
 	const policy = input.activePolicy ?? null;
 	const observed = input.observedRevision ?? null;
 	const budgetActivated = input.budgetActivated === true;
+	const host = input.hostContext ?? null;
+	const binding = input.providerBinding ?? null;
 
 	if (!auth) reasons.push("explicit operator authorization object is required");
 	if (!policy) reasons.push("explicit reviewed and activated live policy object is required");
@@ -234,6 +279,12 @@ export function evaluateP07LiveActivationGate(input: {
 		if (policy.noPromotionFromServiceWindowExperiences !== true) {
 			reasons.push("active policy must forbid promotion from service-window experiences");
 		}
+		if (policy.serviceWindowProvenance !== P07_SERVICE_WINDOW_PROVENANCE) {
+			reasons.push("active policy must record service_window_unpinned provenance");
+		}
+		if (policy.descriptiveAnalysisOnly !== true) {
+			reasons.push("active policy must restrict service-window analysis to descriptive-only");
+		}
 		if (JSON.stringify(policy.budget) !== JSON.stringify(P07_A_BUDGET)) {
 			reasons.push("active policy budget differs from frozen P07.1 budget");
 		}
@@ -250,6 +301,73 @@ export function evaluateP07LiveActivationGate(input: {
 		if (auth && policy.policyVersion !== auth.policyVersion) {
 			reasons.push("authorization policyVersion does not match active policy");
 		}
+	}
+	if (!host) {
+		reasons.push("observable host control context is required (no injected clock/collector)");
+	} else {
+		if (!host.observedHeadCommitSha) {
+			reasons.push(
+				`real git HEAD commit SHA not observed: ${host.headCommitObservationError ?? "unknown error"}`,
+			);
+		}
+		if (!host.piVersion.observed || host.piVersion.version !== P07_EXECUTOR.cliVersion) {
+			reasons.push(
+				`observed Pi package version must be ${P07_EXECUTOR.cliVersion}, got ${host.piVersion.version ?? "unobserved"} (read from package metadata without executing CLI)`,
+			);
+		}
+		if (!host.commandCodeCliVersion.observed || !host.commandCodeCliVersion.version) {
+			reasons.push("CommandCode CLI package version could not be observed read-only");
+		}
+		if (!host.commandCodeConfig.observed || !host.commandCodeConfig.sha256) {
+			reasons.push("CommandCode config fingerprint was not observed");
+		}
+		if (!host.commandCodeCredential.available) {
+			reasons.push("CommandCode credential was not observed available in memory");
+		}
+		if (host.commandCodeCredential.parentEnvHasCommandCodeApiKey) {
+			reasons.push(
+				"parent environment exposes COMMANDCODE_API_KEY; only ephemeral in-memory capsule injection is permitted",
+			);
+		}
+		if (!host.credentialEnvIsolation.isolated) {
+			reasons.push(
+				`development credential env isolation failed: ${host.credentialEnvIsolation.forbiddenKeysDetected.join(",")}`,
+			);
+		}
+	}
+	if (!binding) {
+		reasons.push("provider binding is required");
+	} else {
+		if (!binding.credentialEnvIsolationVerified) {
+			reasons.push("providerBinding.credentialEnvIsolationVerified is false");
+		}
+		if (!binding.accountLabel.trim() || !binding.subscriptionLabel.trim()) {
+			reasons.push("sanitized account/subscription labels required");
+		}
+		if (binding.harnessVersion !== P07_EXECUTOR.cliVersion) {
+			reasons.push(`providerBinding harnessVersion must be ${P07_EXECUTOR.cliVersion}`);
+		}
+		if (host && host.piVersion.observed && host.piVersion.version !== binding.harnessVersion) {
+			reasons.push("providerBinding harnessVersion differs from observed Pi package version");
+		}
+		if (!binding.tariffVerifiedAt.trim() || !Number.isFinite(Date.parse(binding.tariffVerifiedAt))) {
+			reasons.push("providerBinding tariffVerifiedAt must be an ISO timestamp");
+		}
+	}
+	const anchorBinding = evaluateP07AnchorBinding({
+		authorization: auth,
+		activePolicy: policy,
+		hostContext: host,
+		anchors: input.approvedAnchors ?? P07_APPROVED_CONTROL_ANCHORS,
+	});
+	if (!anchorBinding.allowed) reasons.push(...anchorBinding.reasons);
+
+	const isolationObservation = input.hostIsolation ?? host?.isolation ?? null;
+	const isolationCheck = evaluateP07EffectiveIsolation(isolationObservation);
+	if (!isolationCheck.effective) {
+		reasons.push(
+			`effective process isolation required for LIVE (capsule config isolation is insufficient): ${isolationCheck.reasons.join("; ")}`,
+		);
 	}
 	const unknownRevisionServiceWindow =
 		observed?.revisionStatus === "unknown" || observed?.effectiveRevision === null;
@@ -297,6 +415,10 @@ export function evaluateP07LiveActivationGate(input: {
 		),
 		frozen_order_preserved: Boolean(policy && JSON.stringify(policy.taskOrders) === JSON.stringify(P07_A_POLICY.tasks.orders)),
 		revision_observation_non_generative: observed ? observed.liveInferenceUsed === false : false,
+		host_controls_observed: Boolean(host && host.piVersion.observed && host.commandCodeConfig.observed),
+		anchored_authorization_binding: anchorBinding.allowed,
+		effective_process_isolation: isolationCheck.effective,
+		...anchorBinding.checks,
 	};
 	return {
 		allowed: reasons.length === 0,
@@ -345,6 +467,20 @@ export interface P07LiveBlockPlan {
 		readonly externalModificationPath: string;
 	}>;
 	readonly budget: typeof P07_A_BUDGET;
+	readonly cumulativeBudgetPolicy: {
+		readonly oneBaselineAndLedgerPerBlock: true;
+		readonly neverResetBetweenTaskRuns: true;
+		readonly remainingBudgetPerTurn: true;
+		readonly conservativeUpperBoundsWhenAmbiguous: true;
+		readonly stopOnAmbiguousMeasurementOrUnreconciledWindowReset: true;
+	};
+	readonly deadlinePolicy: {
+		readonly globalDeadlineMs: number;
+		readonly includesPreparationQueriesCoordinationExecutionVerification: true;
+		readonly networkTimeouts: true;
+		readonly remainingTimePerTurn: true;
+		readonly cancellationAndDescendantStopVerified: true;
+	};
 	readonly transportPolicy: {
 		readonly realPiRequired: true;
 		readonly simulatedTransportForbidden: true;
@@ -357,14 +493,24 @@ export interface P07LiveBlockPlan {
 	};
 	readonly metadataPolicy: {
 		readonly checkBeforeAndAfterEveryTaskRun: true;
+		readonly hostIdentityConfigCredentialObserved: true;
 		readonly stopOnIdentityConfigurationRevisionOrFallbackChange: true;
 		readonly silentUnobservableUpdateMayStillOccur: true;
 	};
 	readonly isolationPolicy: {
+		readonly preferredMode: "effective_process_isolation";
 		readonly capsuleConfigurationIsolation: "stock_with_residuals";
 		readonly osKernelSandboxActive: false;
+		readonly effectiveProcessIsolationRequired: true;
+		readonly dockerDesktopReuseOperatorAuthorizationRequired: true;
 		readonly oracleOutsideWorkspace: true;
 		readonly distinctWorkspaceStateHomeIduEngramPerRun: true;
+	};
+	readonly provenancePolicy: {
+		readonly provenanceClass: typeof P07_SERVICE_WINDOW_PROVENANCE;
+		readonly descriptiveAnalysisOnly: true;
+		readonly excludedFromPolicyPromotion: true;
+		readonly excludedFromRevisionSpecificLearning: true;
 	};
 	readonly pairContinuationRule:
 		"functional_failure_is_experimental_result_partner_may_complete_only_if_all_controls_clean";
@@ -393,6 +539,20 @@ export function planP07LiveBlock(): P07LiveBlockPlan {
 			externalModificationPath: P07_TASKS[r.taskId].externalModificationPath,
 		})),
 		budget: P07_A_BUDGET,
+		cumulativeBudgetPolicy: {
+			oneBaselineAndLedgerPerBlock: true,
+			neverResetBetweenTaskRuns: true,
+			remainingBudgetPerTurn: true,
+			conservativeUpperBoundsWhenAmbiguous: true,
+			stopOnAmbiguousMeasurementOrUnreconciledWindowReset: true,
+		},
+		deadlinePolicy: {
+			globalDeadlineMs: P07_A_BUDGET.block.maxWallClockMs,
+			includesPreparationQueriesCoordinationExecutionVerification: true,
+			networkTimeouts: true,
+			remainingTimePerTurn: true,
+			cancellationAndDescendantStopVerified: true,
+		},
 		transportPolicy: {
 			realPiRequired: true,
 			simulatedTransportForbidden: true,
@@ -405,14 +565,24 @@ export function planP07LiveBlock(): P07LiveBlockPlan {
 		},
 		metadataPolicy: {
 			checkBeforeAndAfterEveryTaskRun: true,
+			hostIdentityConfigCredentialObserved: true,
 			stopOnIdentityConfigurationRevisionOrFallbackChange: true,
 			silentUnobservableUpdateMayStillOccur: true,
 		},
 		isolationPolicy: {
+			preferredMode: "effective_process_isolation",
 			capsuleConfigurationIsolation: "stock_with_residuals",
 			osKernelSandboxActive: false,
+			effectiveProcessIsolationRequired: true,
+			dockerDesktopReuseOperatorAuthorizationRequired: true,
 			oracleOutsideWorkspace: true,
 			distinctWorkspaceStateHomeIduEngramPerRun: true,
+		},
+		provenancePolicy: {
+			provenanceClass: P07_SERVICE_WINDOW_PROVENANCE,
+			descriptiveAnalysisOnly: true,
+			excludedFromPolicyPromotion: true,
+			excludedFromRevisionSpecificLearning: true,
 		},
 		pairContinuationRule:
 			"functional_failure_is_experimental_result_partner_may_complete_only_if_all_controls_clean",
@@ -518,6 +688,7 @@ export interface P07LiveTurnResult {
 export interface P07LiveTaskRunResult {
 	readonly schemaVersion: 1;
 	readonly mode: "LIVE";
+	readonly provenance: typeof P07_SERVICE_WINDOW_PROVENANCE;
 	readonly taskId: P07TaskId;
 	readonly profileId: P07ProfileId;
 	readonly runId: string;
@@ -540,6 +711,8 @@ export interface P07LiveTaskRunResult {
 
 export interface P07LiveBlockResult {
 	readonly schemaVersion: 1;
+	readonly executionMode: "LIVE" | "OFFLINE_SIMULATION";
+	readonly provenance: typeof P07_SERVICE_WINDOW_PROVENANCE;
 	readonly runId: string | null;
 	readonly generatedAt: string;
 	readonly status: "blocked_before_execution" | "stopped_control_failure" | "completed";
@@ -563,11 +736,10 @@ export interface P07LiveBlockResult {
 	readonly changedMetadataStops: readonly P07ServiceIdentitySnapshot[];
 	readonly controlFailureStops: readonly string[];
 	readonly artifactsDir: string | null;
+	readonly budgetLedgerPath: string | null;
+	readonly budgetLedgerUsage: PodaBudgetLedgerState["usage"] | null;
+	readonly budgetLedgerIssues: PodaBudgetLedgerState["issues"] | null;
 	readonly note: string;
-}
-
-function nowIso(nowFn?: () => string): string {
-	return nowFn ? nowFn() : new Date().toISOString();
 }
 
 function writeJson(path: string, value: unknown): void {
@@ -576,32 +748,53 @@ function writeJson(path: string, value: unknown): void {
 }
 
 function verifierDigest(): string {
-	return sha256P07Text(`${P07_VERIFIER_ID}:p07-live-verifier-v1`);
+	return computeP07VerifierArtifactSha256().sha256 ?? "";
 }
 
 /**
  * Builds the real Pi LIVE executor config. It deliberately has no
  * testCommandOverride/simulated transport parameter and cannot construct one.
+ * Remaining block/task-run caps and reactive limits are production controls
+ * derived from the cumulative block ledger, never test injection hooks.
  */
 export function buildP07LiveExecutorConfig(params: {
 	workspacePath: string;
 	homeDir: string;
 	iduHome: string;
-	budgetLedgerPath: string;
+	budgetLedgerPath?: string;
 	providerBinding: P07LiveProviderBinding;
 	quotaReader: () => Promise<QuotaSnapshot>;
 	apiKeyEphemeral: string;
 	authorizationReference: string;
+	remainingCaps?: {
+		readonly maxProcessesTotal: number;
+		readonly maxCumulativeTokensTotal: number;
+		readonly maxCumulativeNewTokensTotal: number;
+		readonly maxCumulativeStreamStepEvents: number;
+		readonly maxCumulativeWallClockMs: number;
+		readonly providerMax5hPp: number;
+		readonly providerMaxWeeklyPp: number;
+		readonly reactive: {
+			readonly maxStreamStepEventsPerTurn: number;
+			readonly maxTotalTokensPerTurn: number;
+			readonly maxNewTokensPerTurn: number;
+			readonly maxWallClockMs: number;
+			readonly maxObservedMeteredUsd: number;
+		};
+	};
+	abortSignal?: AbortSignal;
 }): RealStockExecutorConfig {
+	const caps = params.remainingCaps;
 	const preventiveLimits = {
 		allowLiveExecution: true,
 		liveAuthorizationToken: EXPLICIT_LIVE_AUTH_TOKEN,
 		allowedDataClasses: ["D0"] as ["D0"],
-		maxProcessesTotal: P07_A_BUDGET.taskRun.maxGenerativeProcesses,
-		maxCumulativeTokensTotal: P07_A_BUDGET.taskRun.maxGrossTokens,
-		maxCumulativeNewTokensTotal: P07_A_BUDGET.taskRun.maxNewTokens,
-		maxCumulativeStreamStepEvents: P07_A_BUDGET.taskRun.maxNativeActivityEvents,
-		maxCumulativeWallClockMs: P07_A_BUDGET.taskRun.maxWallClockMs,
+		maxProcessesTotal: caps?.maxProcessesTotal ?? P07_A_BUDGET.taskRun.maxGenerativeProcesses,
+		maxCumulativeTokensTotal: caps?.maxCumulativeTokensTotal ?? P07_A_BUDGET.taskRun.maxGrossTokens,
+		maxCumulativeNewTokensTotal: caps?.maxCumulativeNewTokensTotal ?? P07_A_BUDGET.taskRun.maxNewTokens,
+		maxCumulativeStreamStepEvents:
+			caps?.maxCumulativeStreamStepEvents ?? P07_A_BUDGET.taskRun.maxNativeActivityEvents,
+		maxCumulativeWallClockMs: caps?.maxCumulativeWallClockMs ?? P07_A_BUDGET.taskRun.maxWallClockMs,
 		reactiveMaxMeteredUsd: 0,
 		providerBillingCapGuaranteed: false as const,
 		requirePureStockS0: false,
@@ -610,25 +803,28 @@ export function buildP07LiveExecutorConfig(params: {
 		quotaBudget: {
 			reserve5hPct: P07_A_BUDGET.reserve5hPct,
 			reserveWeeklyPct: P07_A_BUDGET.reserveWeeklyPct,
-			maxExperiment5hPp: P07_A_BUDGET.providerCapsPerBlock.commandcode.max5hPp,
-			maxExperimentWeeklyPp: P07_A_BUDGET.providerCapsPerBlock.commandcode.maxWeeklyPp,
+			maxExperiment5hPp:
+				caps?.providerMax5hPp ?? P07_A_BUDGET.providerCapsPerBlock.commandcode.max5hPp,
+			maxExperimentWeeklyPp:
+				caps?.providerMaxWeeklyPp ?? P07_A_BUDGET.providerCapsPerBlock.commandcode.maxWeeklyPp,
 			conservativeEstimated5hPpPerTurn: 1,
 			conservativeEstimatedWeeklyPpPerTurn: 0.5,
 		},
 	};
 	const reactiveLimits = {
-		maxStreamStepEventsPerTurn: P07_A_BUDGET.taskRun.maxNativeActivityEvents,
-		maxTotalTokensPerTurn: P07_A_BUDGET.taskRun.maxGrossTokens,
-		maxNewTokensPerTurn: P07_A_BUDGET.taskRun.maxNewTokens,
-		maxWallClockMs: P07_A_BUDGET.taskRun.maxWallClockMs,
-		maxObservedMeteredUsd: 0,
+		maxStreamStepEventsPerTurn:
+			caps?.reactive.maxStreamStepEventsPerTurn ?? P07_A_BUDGET.taskRun.maxNativeActivityEvents,
+		maxTotalTokensPerTurn: caps?.reactive.maxTotalTokensPerTurn ?? P07_A_BUDGET.taskRun.maxGrossTokens,
+		maxNewTokensPerTurn: caps?.reactive.maxNewTokensPerTurn ?? P07_A_BUDGET.taskRun.maxNewTokens,
+		maxWallClockMs: caps?.reactive.maxWallClockMs ?? P07_A_BUDGET.taskRun.maxWallClockMs,
+		maxObservedMeteredUsd: caps?.reactive.maxObservedMeteredUsd ?? 0,
 	};
 	return {
 		adapterId: "real-stock:pi:p07-live",
 		harness: "pi",
 		cliVersion: params.providerBinding.harnessVersion,
 		workspacePath: params.workspacePath,
-		budgetLedgerPath: params.budgetLedgerPath,
+		...(params.budgetLedgerPath ? { budgetLedgerPath: params.budgetLedgerPath } : {}),
 		homeDir: params.homeDir,
 		iduHome: params.iduHome,
 		dataClass: "D0",
@@ -640,6 +836,7 @@ export function buildP07LiveExecutorConfig(params: {
 		stripForeignProviderApiKeys: true,
 		quotaKnown: true,
 		quotaReader: params.quotaReader,
+		...(params.abortSignal ? { abortSignal: params.abortSignal } : {}),
 		modelAttestation: {
 			harness: "pi",
 			provider: P07_EXECUTOR.provider,
@@ -664,6 +861,56 @@ function serviceApiVersion(providerBinding: P07LiveProviderBinding): string {
 	return `pi-${providerBinding.harnessVersion}`;
 }
 
+type P07ExperienceTokens = NonNullable<
+	ReturnType<typeof readExperienceRecords>[number]["consumption"]["tokens"]
+>;
+
+function conservativeP07TokensFromExperienceTokens(
+	tokens: P07ExperienceTokens | null | undefined,
+): { ok: boolean; grossTokens: number; newTokens: number; reasons: string[] } {
+	if (!tokens) {
+		return { ok: false, grossTokens: 0, newTokens: 0, reasons: ["experience token record missing"] };
+	}
+	const uncertain = tokens.reasoningInclusionUncertain === true;
+	if (uncertain) {
+		const gross = tokens.grossTokensBounds?.conservativeUpperDisjoint;
+		const fresh = tokens.newTokensBounds?.conservativeUpperDisjoint;
+		if (
+			typeof gross === "number" &&
+			Number.isFinite(gross) &&
+			gross >= 0 &&
+			typeof fresh === "number" &&
+			Number.isFinite(fresh) &&
+			fresh >= 0
+		) {
+			return { ok: true, grossTokens: gross, newTokens: fresh, reasons: [] };
+		}
+		return {
+			ok: false,
+			grossTokens: 0,
+			newTokens: 0,
+			reasons: ["reasoning inclusion uncertain but conservative token upper bounds are missing"],
+		};
+	}
+	const gross = tokens.grossTokens;
+	const fresh = tokens.newTokens;
+	if (
+		typeof gross === "number" &&
+		Number.isFinite(gross) &&
+		gross >= 0 &&
+		typeof fresh === "number" &&
+		Number.isFinite(fresh) &&
+		fresh >= 0
+	) {
+		return { ok: true, grossTokens: gross, newTokens: fresh, reasons: [] };
+	}
+	return { ok: false, grossTokens: 0, newTokens: 0, reasons: ["experience token measurement incomplete"] };
+}
+
+function roundP07Pp(value: number): number {
+	return Math.round(value * 100) / 100;
+}
+
 async function runLiveTaskRun(params: {
 	layout: {
 		taskId: P07TaskId;
@@ -681,10 +928,17 @@ async function runLiveTaskRun(params: {
 	nowFn: () => string;
 	metadata: P07CommandCodeCatalogEvidence;
 	blockAlreadyCompletedKeys: readonly string[];
+	ledgerPath: string;
+	deadlineEpochMs: number;
+	blockStartedAtMs: number;
+	abortSignal: AbortSignal;
+	isolationEffective: boolean;
+	remainingPairPending: boolean;
 }): Promise<{
 	result: P07LiveTaskRunResult;
 	usageSnapshot: P07TaskRunUsage;
 	responseMetadata: P07PiAssistantResponseMetadata[];
+	ledgerSnapshot: PodaBudgetLedgerState;
 }> {
 	const { layout, options, apiKey } = params;
 	const taskId = layout.taskId;
@@ -725,6 +979,32 @@ async function runLiveTaskRun(params: {
 	if (!preliminaryPlanCheck.matches) {
 		controlFailures.push(`preliminary plan mismatch: ${preliminaryPlanCheck.reasons.join("; ")}`);
 	}
+	let ledger = loadPodaBudgetLedgerOrThrow(params.ledgerPath);
+	if (!ledger) {
+		throw new Error("block budget ledger missing before task-run");
+	}
+	const taskRunStartUsage: PodaBudgetLedgerState["usage"] = JSON.parse(
+		JSON.stringify(ledger.usage),
+	) as PodaBudgetLedgerState["usage"];
+	const initialRemaining = computePodaRemainingAllowance({
+		ledger,
+		budget: P07_A_BUDGET,
+		provider: "commandcode",
+		taskRunUsage: ledger.usage,
+		taskRunStartUsage,
+	});
+	if (!initialRemaining.allowed) controlFailures.push(...initialRemaining.reasons);
+	const deadlineRemaining = Math.max(1, Math.floor(params.deadlineEpochMs - Date.now()));
+	const initialReactive = computePodaConservativeTurnLimits({
+		ledger,
+		budget: P07_A_BUDGET,
+		provider: "commandcode",
+		taskRunStartUsage,
+		taskRunUsageSoFar: ledger.usage,
+		deadlineEpochMs: params.deadlineEpochMs,
+		nowMs: Date.now(),
+	});
+	if (!initialReactive.allowed) controlFailures.push(...initialReactive.reasons);
 	const quotaReader = createControlPlaneQuotaSnapshotReader({
 		dir: options.quotaControlPlane.dir,
 		experimentRunId: options.authorization.runId,
@@ -735,15 +1015,38 @@ async function runLiveTaskRun(params: {
 		timeoutMs: 15_000,
 		nowFn: () => Date.parse(params.nowFn()),
 	});
+	const remainingCaps = {
+		maxProcessesTotal: Math.max(1, initialRemaining.effectivePerTaskRunCaps.maxProcessesTotal),
+		maxCumulativeTokensTotal: Math.max(1, initialRemaining.effectivePerTaskRunCaps.maxCumulativeTokensTotal),
+		maxCumulativeNewTokensTotal: Math.max(1, initialRemaining.effectivePerTaskRunCaps.maxCumulativeNewTokensTotal),
+		maxCumulativeStreamStepEvents: Math.max(
+			1,
+			initialRemaining.effectivePerTaskRunCaps.maxCumulativeStreamStepEvents,
+		),
+		maxCumulativeWallClockMs: Math.max(
+			1,
+			Math.min(initialRemaining.effectivePerTaskRunCaps.maxCumulativeWallClockMs, deadlineRemaining),
+		),
+		providerMax5hPp: Math.max(0, initialRemaining.blockRemaining.providerPp?.shortPp ?? 0),
+		providerMaxWeeklyPp: Math.max(0, initialRemaining.blockRemaining.providerPp?.weeklyPp ?? 0),
+		reactive: {
+			maxStreamStepEventsPerTurn: Math.max(1, initialReactive.limits.maxStreamStepEventsPerTurn),
+			maxTotalTokensPerTurn: Math.max(1, initialReactive.limits.maxTotalTokensPerTurn),
+			maxNewTokensPerTurn: Math.max(1, initialReactive.limits.maxNewTokensPerTurn),
+			maxWallClockMs: Math.max(1, initialReactive.limits.maxWallClockMs),
+			maxObservedMeteredUsd: Math.max(0, initialReactive.limits.maxObservedMeteredUsd),
+		},
+	};
 	const adapterConfig = buildP07LiveExecutorConfig({
 		workspacePath: layout.workspaceDir,
 		homeDir: layout.homeDir,
 		iduHome: layout.iduHome,
-		budgetLedgerPath: join(runDir, "ledgers", "pi-budget.json"),
 		providerBinding: options.providerBinding,
 		quotaReader,
 		apiKeyEphemeral: apiKey,
 		authorizationReference: options.authorization.authorizationReference,
+		remainingCaps,
+		abortSignal: params.abortSignal,
 	});
 	const adapter = new RealStockExecutorAdapter(adapterConfig);
 	const transportCheck = evaluateP07LiveExecutorTransport(adapter);
@@ -773,7 +1076,7 @@ async function runLiveTaskRun(params: {
 		workspacePath: layout.workspaceDir,
 		stateRootDir: layout.stateRootDir,
 		experimentRunId: options.authorization.runId,
-		controllerCommitRef: options.authorization.authorizationReference,
+		controllerCommitRef: options.authorization.commitSha,
 		dryRun: false,
 		authority,
 		ecosystemCatalog: catalog,
@@ -795,10 +1098,9 @@ async function runLiveTaskRun(params: {
 					taskClass: "small_edit",
 					minSamplesPerArm: 3,
 				});
-				const observedValue =
-					options.observedRevision.revisionStatus === "known" && options.observedRevision.effectiveRevision
-						? options.observedRevision.effectiveRevision
-						: null;
+				// C8: service-window observations are provenance service_window_unpinned; never
+				// attach a revision-specific learning label or promotion evidence to them.
+				const observedValue = null;
 				const proposal = buildP07ShadowProposal({
 					taskId,
 					taskFamily: taskId,
@@ -814,7 +1116,10 @@ async function runLiveTaskRun(params: {
 				proposalHookCount += 1;
 			},
 		},
-		verifier: createP07IndependentVerifier({ workspacePath: layout.workspaceDir }),
+		verifier: createP07IndependentVerifier({
+			workspacePath: layout.workspaceDir,
+			deadlineEpochMs: params.deadlineEpochMs,
+		}),
 		executors: { pi: adapter },
 	});
 	const turnResults: PodaConversationTurn[] = [];
@@ -826,8 +1131,60 @@ async function runLiveTaskRun(params: {
 	const turnResponseMetadata: Array<P07PiAssistantResponseMetadata[]> = [];
 	const turnSkillLifecycles: P07SkillLifecycleRecord[] = [];
 	let externalModification = applyP07ExternalModificationPlaceholder(taskId);
-	const runStart = Date.now();
+	let metadataConsistent = true;
+	let quotaHealthy = true;
+	let previousAdapterCumulative = adapter.getCumulativeUsage();
+	const canRunTurns =
+		transportCheck.allowed &&
+		initialRemaining.allowed &&
+		initialReactive.allowed &&
+		params.abortSignal.aborted === false;
 	for (const turnNumber of [1, 2] as const) {
+		if (!canRunTurns) break;
+		const nowMs = Date.now();
+		if (nowMs >= params.deadlineEpochMs) {
+			controlFailures.push("global block deadline exceeded before next turn");
+			break;
+		}
+		const frozenBefore = captureP07FrozenControlIntegrity();
+		const frozenApprovedBefore = verifyP07ApprovedAnchorsMatchCurrent(
+			P07_APPROVED_CONTROL_ANCHORS,
+			frozenBefore,
+		);
+		if (!frozenApprovedBefore.valid) {
+			controlFailures.push(
+				`frozen control artifacts do not match approved anchors before turn ${turnNumber}: ${frozenApprovedBefore.reasons.join("; ")}`,
+			);
+			metadataConsistent = false;
+			break;
+		}
+		const hostBefore = captureP07LiveHostTurnFingerprint(params.nowFn());
+		const verifierBefore = computeP07VerifierArtifactSha256().sha256 ?? "";
+		ledger = loadPodaBudgetLedgerOrThrow(params.ledgerPath)!;
+		const ledgerForLimits: PodaBudgetLedgerState = {
+			...ledger,
+			usage: {
+				...ledger.usage,
+				wallClockMs: Math.max(ledger.usage.wallClockMs, nowMs - params.blockStartedAtMs),
+			},
+		};
+		const turnLimits = computePodaConservativeTurnLimits({
+			ledger: ledgerForLimits,
+			budget: P07_A_BUDGET,
+			provider: "commandcode",
+			taskRunStartUsage,
+			taskRunUsageSoFar: ledgerForLimits.usage,
+			deadlineEpochMs: params.deadlineEpochMs,
+			nowMs,
+		});
+		if (!turnLimits.allowed) {
+			controlFailures.push(...turnLimits.reasons);
+			break;
+		}
+		adapter.updateReactiveLimitsForNextTurn(turnLimits.limits);
+		ledger = recordPodaBudgetUsageDelta(ledgerForLimits, { turnsStarted: 1 });
+		savePodaBudgetLedger(params.ledgerPath, ledger, params.nowFn());
+
 		const turn = await controller.handleTurn({
 			taskId,
 			taskFamily: taskId,
@@ -841,8 +1198,18 @@ async function runLiveTaskRun(params: {
 			preferredModalities: P07_PROFILES[profileId].preferredModalities,
 		});
 		turnResults.push(turn);
-		const external = verifyP07TaskDetailed(taskId, layout.workspaceDir);
+		const external = verifyP07TaskDetailed(taskId, layout.workspaceDir, {
+			deadlineEpochMs: params.deadlineEpochMs,
+		});
 		turnExternals.push(external);
+		if (external.deadlineExceeded) {
+			controlFailures.push(`external verifier deadline exceeded on turn ${turnNumber}`);
+		}
+		const verifierAfter = computeP07VerifierArtifactSha256().sha256 ?? "";
+		const verifierTampered = !verifierBefore || verifierBefore !== verifierAfter;
+		if (verifierTampered) {
+			controlFailures.push(`verifier artifact hash changed during turn ${turnNumber}`);
+		}
 		const opState = controller.getOperationalState();
 		const activeSessionId = opState?.activeSessionId ?? null;
 		turnSessionIds.push(activeSessionId);
@@ -864,19 +1231,166 @@ async function runLiveTaskRun(params: {
 			sessionEntries: entries,
 		});
 		turnSkillLifecycles.push(skillLifecycle);
+		const skillArtifactIntegrity = evaluateP07PerTurnSkillArtifactIntegrity(
+			{
+				profileId,
+				expectedSkillSha256: profileId === "I1" ? P07_ASSISTANCE_SKILL_SHA256 : "none",
+				launchExposure: audit?.piSkillExposure ?? null,
+				postRunSkillIntegrity: audit?.materializedSkillIntegrity ?? null,
+			},
+			P07_ASSISTANCE_SKILL_SHA256,
+		);
+		if (!skillArtifactIntegrity.valid) {
+			controlFailures.push(...skillArtifactIntegrity.reasons);
+		}
+		const frozenAfter = captureP07FrozenControlIntegrity();
+		const frozenApprovedAfter = verifyP07ApprovedAnchorsMatchCurrent(
+			P07_APPROVED_CONTROL_ANCHORS,
+			frozenAfter,
+		);
+		if (!frozenApprovedAfter.valid) {
+			controlFailures.push(
+				`frozen control artifacts do not match approved anchors after turn ${turnNumber}: ${frozenApprovedAfter.reasons.join("; ")}`,
+			);
+			metadataConsistent = false;
+		}
+		const frozenComparison = compareP07FrozenControlIntegrity(frozenBefore, frozenAfter);
+		if (!frozenComparison.consistent) {
+			controlFailures.push(...frozenComparison.reasons);
+			metadataConsistent = false;
+		}
+		const hostAfter = captureP07LiveHostTurnFingerprint(params.nowFn());
+		const hostComparison = compareP07LiveHostTurnFingerprints(hostBefore, hostAfter);
+		if (!hostComparison.consistent) {
+			controlFailures.push(...hostComparison.reasons);
+			metadataConsistent = false;
+		}
+		const cumulative = adapter.getCumulativeUsage();
+		const cumulativeIssues: string[] = [];
+		if (cumulative.quotaBudgetUncertainReason) {
+			cumulativeIssues.push(cumulative.quotaBudgetUncertainReason);
+		}
+		const quotaAttribution = audit?.quotaAttribution ?? "unknown";
+		if (
+			quotaAttribution === "window_reset_unattributable" ||
+			quotaAttribution === "anomalous_timestamp_shift_unattributable" ||
+			quotaAttribution === "telemetry_insufficient"
+		) {
+			cumulativeIssues.push(`quota attribution ${quotaAttribution}`);
+		}
+		if (cumulativeIssues.length > 0) {
+			quotaHealthy = false;
+			metadataConsistent = false;
+			for (const issue of cumulativeIssues) {
+				ledger = addPodaBudgetIssue(
+					ledger,
+					issue.includes("window_reset") ? "unreconciledWindowResets" : "ambiguousMeasurements",
+					`turn ${turnNumber}: ${issue}`,
+				);
+			}
+			controlFailures.push(...cumulativeIssues);
+		}
+		if (audit?.reactiveAbort?.triggered) {
+			controlFailures.push(
+				`turn ${turnNumber} reactive abort: ${audit.reactiveAbort.reason ?? audit.reactiveAbort.limitKind ?? "unknown"}`,
+			);
+			quotaHealthy = false;
+			if (audit.childProcessCloseObserved !== true) {
+				controlFailures.push(
+					`turn ${turnNumber} descendant/process-tree termination was not verified by child close observation`,
+				);
+			}
+		}
+		const experiencesNow = readExperienceRecords(
+			join(layout.stateRootDir, "experimental", "p01-canary-real.jsonl"),
+		);
+		const exp = experiencesNow.find((e) => e.experienceId === turn.experienceId) ?? null;
+		const tokenEval = conservativeP07TokensFromExperienceTokens(exp?.consumption.tokens);
+		if (!tokenEval.ok) {
+			metadataConsistent = false;
+			for (const r of tokenEval.reasons) {
+				ledger = addPodaBudgetIssue(ledger, "incompleteRecords", `turn ${turnNumber}: ${r}`);
+				controlFailures.push(`turn ${turnNumber}: ${r}`);
+			}
+		}
+		const additionalUsdRaw = exp?.consumption.additionalMonetarySpendUsd;
+		if (typeof additionalUsdRaw !== "number" || !Number.isFinite(additionalUsdRaw) || additionalUsdRaw < 0) {
+			ledger = addPodaBudgetIssue(
+				ledger,
+				"incompleteRecords",
+				`turn ${turnNumber}: additional monetary spend measurement missing/invalid`,
+			);
+			controlFailures.push(`turn ${turnNumber}: additional monetary spend measurement missing/invalid`);
+			metadataConsistent = false;
+		}
+		const grossAdapterDelta = cumulative.totalTokensObserved - previousAdapterCumulative.totalTokensObserved;
+		const newAdapterDelta = cumulative.newTokensObserved - previousAdapterCumulative.newTokensObserved;
+		const processDelta = cumulative.processesStarted - previousAdapterCumulative.processesStarted;
+		const eventDelta =
+			cumulative.streamStepEventsObserved - previousAdapterCumulative.streamStepEventsObserved;
+		const shortDelta = roundP07Pp(
+			cumulative.observed5hPpUsed - previousAdapterCumulative.observed5hPpUsed,
+		);
+		const weeklyDelta = roundP07Pp(
+			cumulative.observedWeeklyPpUsed - previousAdapterCumulative.observedWeeklyPpUsed,
+		);
+		if (
+			grossAdapterDelta < 0 ||
+			newAdapterDelta < 0 ||
+			processDelta < 0 ||
+			eventDelta < 0 ||
+			shortDelta < 0 ||
+			weeklyDelta < 0 ||
+			!Number.isFinite(shortDelta) ||
+			!Number.isFinite(weeklyDelta)
+		) {
+			quotaHealthy = false;
+			metadataConsistent = false;
+			ledger = addPodaBudgetIssue(
+				ledger,
+				"ambiguousMeasurements",
+				`turn ${turnNumber}: negative/non-finite adapter usage delta`,
+			);
+			controlFailures.push(`turn ${turnNumber}: negative/non-finite adapter usage delta`);
+		}
+		const turnGrossTokens = Math.max(grossAdapterDelta, tokenEval.ok ? tokenEval.grossTokens : 0);
+		const turnNewTokens = Math.max(newAdapterDelta, tokenEval.ok ? tokenEval.newTokens : 0);
+		ledger = recordPodaBudgetUsageDelta(ledger, {
+			generativeProcesses: Math.max(0, processDelta),
+			grossTokens: Math.max(0, turnGrossTokens),
+			newTokens: Math.max(0, turnNewTokens),
+			nativeActivityEvents: Math.max(0, eventDelta),
+			additionalUsd: typeof additionalUsdRaw === "number" && Number.isFinite(additionalUsdRaw) ? additionalUsdRaw : 0,
+			providerUsagePpDelta: {
+				commandcode: {
+					shortPp: Number.isFinite(shortDelta) ? Math.max(0, shortDelta) : null,
+					weeklyPp: Number.isFinite(weeklyDelta) ? Math.max(0, weeklyDelta) : null,
+				},
+			},
+		});
+		ledger = {
+			...ledger,
+			usage: {
+				...ledger.usage,
+				wallClockMs: Math.max(ledger.usage.wallClockMs, Date.now() - params.blockStartedAtMs),
+			},
+		};
+		savePodaBudgetLedger(params.ledgerPath, ledger, params.nowFn());
+		previousAdapterCumulative = cumulative;
 		if (turn.experienceId) {
-			const digest = verifierDigest();
+			const digestBefore = verifierBefore || verifierDigest();
+			const digestAfter = verifierAfter || verifierDigest();
 			const reconciliation = createExternalVerificationReconciliationRecord({
 				availableAt: params.nowFn(),
 				linkedExperienceId: turn.experienceId,
 				experimentRunId: options.authorization.runId,
 				unitId: `${runId}:turn-${turnNumber}`,
-				commitRef: null,
+				commitRef: options.authorization.commitSha,
 				corpusId: "p07-a-live-service-window",
 				verifierId: P07_VERIFIER_ID,
-				verifierSha256Before: digest,
-				verifierSha256After: digest,
-				verifierTampered: false,
+				verifierSha256Before: digestBefore,
+				verifierSha256After: digestAfter,
+				verifierTampered,
 				provenance: "live_external_runner_verifier",
 				internalOutcome: {
 					verifiedPass: turn.verification.verifiedPass,
@@ -906,7 +1420,16 @@ async function runLiveTaskRun(params: {
 			externalModification = applyP07ExternalModification(taskId, layout.workspaceDir);
 		}
 	}
-	const elapsedMs = Date.now() - runStart;
+	ledger = loadPodaBudgetLedgerOrThrow(params.ledgerPath)!;
+	ledger = {
+		...ledger,
+		usage: {
+			...ledger.usage,
+			wallClockMs: Math.max(ledger.usage.wallClockMs, Date.now() - params.blockStartedAtMs),
+		},
+	};
+	savePodaBudgetLedger(params.ledgerPath, ledger, params.nowFn());
+	const elapsedMs = Math.max(0, ledger.usage.wallClockMs - taskRunStartUsage.wallClockMs);
 	const experiences = readExperienceRecords(
 		join(layout.stateRootDir, "experimental", "p01-canary-real.jsonl"),
 	);
@@ -970,28 +1493,46 @@ async function runLiveTaskRun(params: {
 	) {
 		controlFailures.push("frozen shadow proposal hook/accounting incomplete");
 	}
+	const providerShortDelta = roundP07Pp(
+		ledger.usage.providerUsagePp.commandcode?.shortPp === null ||
+			taskRunStartUsage.providerUsagePp.commandcode?.shortPp === null
+			? NaN
+			: (ledger.usage.providerUsagePp.commandcode?.shortPp ?? 0) -
+					(taskRunStartUsage.providerUsagePp.commandcode?.shortPp ?? 0),
+	);
+	const providerWeeklyDelta = roundP07Pp(
+		ledger.usage.providerUsagePp.commandcode?.weeklyPp === null ||
+			taskRunStartUsage.providerUsagePp.commandcode?.weeklyPp === null
+			? NaN
+			: (ledger.usage.providerUsagePp.commandcode?.weeklyPp ?? 0) -
+					(taskRunStartUsage.providerUsagePp.commandcode?.weeklyPp ?? 0),
+	);
 	const usage: P07TaskRunUsage = {
 		taskId,
 		profileId,
 		turns: turnResults.length,
-		generativeProcesses: turnResults.reduce(
-			(s, t) => s + (t.inferenceTelemetry.agentProcessesStarted ?? 0),
-			0,
-		),
-		grossTokens: instrumentation.totals.grossTokens,
-		newTokens: instrumentation.totals.newTokens,
+		generativeProcesses: ledger.usage.generativeProcesses - taskRunStartUsage.generativeProcesses,
+		grossTokens: ledger.usage.grossTokens - taskRunStartUsage.grossTokens,
+		newTokens: ledger.usage.newTokens - taskRunStartUsage.newTokens,
 		wallClockMs: elapsedMs,
-		nativeActivityEvents: turnResults.reduce(
-			(s, t) => s + (t.inferenceTelemetry.streamStepEventsObserved ?? 0),
-			0,
-		),
-		additionalUsd: experiences.reduce(
-			(s, e) => s + (e.consumption.additionalMonetarySpendUsd ?? 0),
-			0,
-		),
+		nativeActivityEvents:
+			ledger.usage.nativeActivityEvents - taskRunStartUsage.nativeActivityEvents,
+		additionalUsd: ledger.usage.additionalUsd - taskRunStartUsage.additionalUsd,
+		providerUsagePp: {
+			commandcode: {
+				shortPp: Number.isFinite(providerShortDelta) ? providerShortDelta : null,
+				weeklyPp: Number.isFinite(providerWeeklyDelta) ? providerWeeklyDelta : null,
+			},
+		},
 	};
 	const budgetViolations = evaluateP07TaskRunUsage(usage);
 	if (budgetViolations.length > 0) controlFailures.push(...budgetViolations);
+	const ledgerIssues = evaluatePodaBudgetIssues(ledger);
+	if (ledgerIssues.length > 0) {
+		controlFailures.push(...ledgerIssues);
+		if (ledger.issues.ambiguousMeasurements.length > 0) quotaHealthy = false;
+		if (ledger.issues.unreconciledWindowResets.length > 0) quotaHealthy = false;
+	}
 	const turnResultsOut: P07LiveTurnResult[] = turnResults.map((turn, idx) => {
 		const exp = experiences.find((e) => e.experienceId === turn.experienceId) ?? null;
 		const audit = adapter.auditLog[idx] ?? null;
@@ -1059,16 +1600,19 @@ async function runLiveTaskRun(params: {
 					Boolean(t.nativeSessionId) &&
 					Boolean(t.skillLifecycle),
 			) && experiences.length === 2,
-		metadataConsistent: true,
-		isolationEffective: turnResultsOut.every((t) => t.capsuleResiduals.every((r) => !/violation/i.test(r))),
-		budgetWithinCaps: budgetViolations.length === 0,
-		quotaHealthy: true,
-		remainingPairPending: true,
+		metadataConsistent,
+		isolationEffective:
+			params.isolationEffective &&
+			turnResultsOut.every((t) => t.capsuleResiduals.every((r) => !/violation/i.test(r))),
+		budgetWithinCaps: budgetViolations.length === 0 && ledgerIssues.length === 0,
+		quotaHealthy,
+		remainingPairPending: params.remainingPairPending,
 	});
 	return {
 		result: {
 			schemaVersion: 1,
 			mode: "LIVE",
+			provenance: P07_SERVICE_WINDOW_PROVENANCE,
 			taskId,
 			profileId,
 			runId,
@@ -1092,17 +1636,19 @@ async function runLiveTaskRun(params: {
 			shadowProposals: proposalsRead.records,
 			usage,
 			budgetViolations,
-			controlFailureReasons: controlFailures,
+			controlFailureReasons: [...new Set(controlFailures)],
 			outcome,
 			notes: [
-				"LIVE runner prepared only; this path is unreachable without a reviewed, active live policy and explicit authorization.",
-				"Capsule config isolation is not OS kernel sandboxing; residuals are reported honestly.",
+				"LIVE runner prepared only; this path is unreachable without a reviewed, active live policy, anchored authorization and effective process isolation.",
+				"Service-window experiences are provenance service_window_unpinned; descriptive only, never promotion/revision-specific learning evidence.",
+				"Capsule config isolation is not OS kernel sandboxing; effective process isolation is separately required and verified.",
 				`External modification applied between turns: ${externalModification.path} (sha256 ${externalModification.contentSha256}).`,
 				`Service API/harness metadata: ${serviceApiVersion(options.providerBinding)}; catalog fetched at ${params.metadata.fetchedAt}.`,
 			],
 		},
 		usageSnapshot: usage,
 		responseMetadata: turnResponseMetadata.flat(),
+		ledgerSnapshot: ledger,
 	};
 }
 
@@ -1125,47 +1671,159 @@ function turnResultsOutReconciliationComplete(
 	return ids.every((id) => Boolean(id && records.some((r) => r.reconciliationId === id)));
 }
 
+export interface P07LiveTaskRunExecution {
+	readonly result: P07LiveTaskRunResult;
+	readonly usageSnapshot: P07TaskRunUsage;
+	readonly responseMetadata: P07PiAssistantResponseMetadata[];
+	readonly ledgerSnapshot: PodaBudgetLedgerState;
+}
+
+export interface P07LiveBlockRuntime {
+	readonly mode: "LIVE" | "OFFLINE_SIMULATION";
+	nowIso(): string;
+	nowMs(): number;
+	collectCatalog(timeoutMs: number): Promise<P07CommandCodeCatalogEvidence>;
+	readQuota(params: {
+		readonly dir: string;
+		readonly account: string;
+		readonly experimentRunId: string;
+		readonly nowMs: number;
+	}): Promise<QuotaSnapshot>;
+	resolveApiKey(): string | null;
+	executeTaskRun(
+		params: Parameters<typeof runLiveTaskRun>[0],
+	): Promise<P07LiveTaskRunExecution>;
+}
+
+function createProductionP07LiveRuntime(): P07LiveBlockRuntime {
+	return {
+		mode: "LIVE",
+		nowIso: () => new Date().toISOString(),
+		nowMs: () => Date.now(),
+		collectCatalog: (timeoutMs) =>
+			collectP07CommandCodeCatalogEvidence({ timeoutMs }),
+		readQuota: async (p) => {
+			const reader = createControlPlaneQuotaSnapshotReader({
+				dir: p.dir,
+				experimentRunId: p.experimentRunId,
+				executorHarness: "pi",
+				quotaHarness: "commandcode",
+				account: p.account,
+				pollIntervalMs: 50,
+				timeoutMs: 15_000,
+				nowFn: () => p.nowMs,
+			});
+			return reader();
+		},
+		resolveApiKey: () => resolveLocalCommandCodeKeyForCapsule(homedir()),
+		executeTaskRun: (p) => runLiveTaskRun(p),
+	};
+}
+
+function p07BlockUsageFromLedger(ledger: PodaBudgetLedgerState): ReturnType<typeof createEmptyP07BlockUsage> {
+	return {
+		taskRunsStarted: ledger.usage.taskRunsStarted,
+		turnsStarted: ledger.usage.turnsStarted,
+		generativeProcesses: ledger.usage.generativeProcesses,
+		grossTokens: ledger.usage.grossTokens,
+		newTokens: ledger.usage.newTokens,
+		wallClockMs: ledger.usage.wallClockMs,
+		nativeActivityEvents: ledger.usage.nativeActivityEvents,
+		additionalUsd: ledger.usage.additionalUsd,
+		providerUsagePp: {
+			commandcode: ledger.usage.providerUsagePp.commandcode ?? { shortPp: 0, weeklyPp: 0 },
+		},
+	};
+}
+
+function blockedP07LiveBlockResult(params: {
+	readonly runtimeMode: "LIVE" | "OFFLINE_SIMULATION";
+	readonly generatedAt: string;
+	readonly reasons: readonly string[];
+	readonly runId: string | null;
+	readonly policyVersion: string | null;
+	readonly authorizationReference: string | null;
+	readonly artifactsDir?: string | null;
+	readonly experimentalWindow?: P07LiveBlockResult["experimentalWindow"];
+	readonly identitySnapshots?: readonly P07ServiceIdentitySnapshot[];
+	readonly responseIdentityStabilities?: P07LiveBlockResult["responseIdentityStabilities"];
+	readonly changedMetadataStops?: readonly P07ServiceIdentitySnapshot[];
+	readonly budgetLedgerPath?: string | null;
+	readonly budgetLedger?: PodaBudgetLedgerState | null;
+	readonly note: string;
+}): P07LiveBlockResult {
+	const reasons = [...new Set(params.reasons)];
+	return {
+		schemaVersion: 1,
+		executionMode: params.runtimeMode,
+		provenance: P07_SERVICE_WINDOW_PROVENANCE,
+		runId: params.runId,
+		generatedAt: params.generatedAt,
+		status: "blocked_before_execution",
+		liveExecutionPerformed: false,
+		reasons,
+		policyVersion: params.policyVersion,
+		authorizationReference: params.authorizationReference,
+		experimentalWindow: params.experimentalWindow ?? null,
+		identitySnapshots: params.identitySnapshots ?? [],
+		responseIdentityStabilities: params.responseIdentityStabilities ?? [],
+		runs: [],
+		changedMetadataStops: params.changedMetadataStops ?? [],
+		controlFailureStops: reasons,
+		artifactsDir: params.artifactsDir ?? null,
+		budgetLedgerPath: params.budgetLedgerPath ?? null,
+		budgetLedgerUsage: params.budgetLedger?.usage ?? null,
+		budgetLedgerIssues: params.budgetLedger?.issues ?? null,
+		note: params.note,
+	};
+}
+
 /**
- * Prepared LIVE block runner. With current v1 policy (blocked) or v2-proposal
- * (inactive) it returns before creating workspaces, reading credentials,
- * probing quota, or spawning anything.
+ * Internal runtime-parameterized engine used by the production wrapper and by
+ * the separate offline simulation module. The operational `runP07LiveBlock`
+ * entry never accepts runtime/collector/clock/transport arguments.
  */
-export async function runP07LiveBlock(
-	options: P07LiveRunOptions | null | undefined,
-): Promise<P07LiveBlockResult> {
-	const generatedAt = nowIso(options?.nowFn);
+export async function executeP07LiveBlockEngine(params: {
+	readonly options: P07LiveRunOptions;
+	readonly hostContext: P07LiveHostContext;
+	readonly runtime: P07LiveBlockRuntime;
+	/** Pure fixture anchors for offline simulation only; production omits it. */
+	readonly approvedAnchors?: P07ApprovedControlAnchors;
+}): Promise<P07LiveBlockResult> {
+	const { options, hostContext, runtime } = params;
+	const generatedAt = runtime.nowIso();
 	const gate = evaluateP07LiveActivationGate({
-		authorization: options?.authorization ?? null,
-		activePolicy: options?.activePolicy ?? null,
-		observedRevision: options?.observedRevision ?? null,
-		budgetActivated: options?.budgetActivated === true,
+		authorization: options.authorization,
+		activePolicy: options.activePolicy,
+		observedRevision: options.observedRevision,
+		budgetActivated: options.budgetActivated,
+		providerBinding: options.providerBinding,
+		hostContext,
+		approvedAnchors: params.approvedAnchors,
 	});
-	if (!options || !gate.allowed) {
-		const reasons = !options
-			? ["explicit authorization and activated live policy are required before any LIVE execution"]
-			: gate.reasons;
-		return {
-			schemaVersion: 1,
-			runId: options?.authorization?.runId ?? null,
+	if (!gate.allowed) {
+		return blockedP07LiveBlockResult({
+			runtimeMode: runtime.mode,
 			generatedAt,
-			status: "blocked_before_execution",
-			liveExecutionPerformed: false,
-			reasons,
-			policyVersion: options?.activePolicy?.policyVersion ?? null,
-			authorizationReference: options?.authorization?.authorizationReference ?? null,
-			experimentalWindow: null,
-			identitySnapshots: [],
-			responseIdentityStabilities: [],
-			runs: [],
-			changedMetadataStops: [],
-			controlFailureStops: reasons,
-			artifactsDir: null,
-			note: "No workspace, credential read, quota probe, worker or inference occurred; P07-A live gate is closed.",
-		};
+			reasons: gate.reasons,
+			runId: options.authorization?.runId ?? null,
+			policyVersion: options.activePolicy?.policyVersion ?? null,
+			authorizationReference: options.authorization?.authorizationReference ?? null,
+			note: "No workspace, artifact directory or worker was created; P07-A live gate is closed.",
+		});
 	}
-	const nowFn = options.nowFn ?? (() => new Date().toISOString());
-	const windowId = `p07-a-window-${options.authorization.runId}`;
-	const startedAt = nowFn();
+	const nowFn = () => runtime.nowIso();
+	const startedAtMs = runtime.nowMs();
+	const startedAt = runtime.nowIso();
+	const deadlineEpochMs = startedAtMs + P07_A_BUDGET.block.maxWallClockMs;
+	const abortController = new AbortController();
+	const deadlineTimer = setTimeout(
+		() => abortController.abort(),
+		Math.max(0, deadlineEpochMs - runtime.nowMs()),
+	);
+	deadlineTimer.unref?.();
+	const remainingNetworkTimeout = () =>
+		Math.max(1, Math.min(15_000, deadlineEpochMs - runtime.nowMs()));
 	const controlFailureStops: string[] = [];
 	const changedMetadataStops: P07ServiceIdentitySnapshot[] = [];
 	const identitySnapshots: P07ServiceIdentitySnapshot[] = [];
@@ -1175,9 +1833,9 @@ export async function runP07LiveBlock(
 	const rootDir = options.rootDir;
 	const artifactsDir = join(rootDir, "artifacts");
 	mkdirSync(artifactsDir, { recursive: true });
-	const metadataCollector =
-		options.metadataCollector ?? (() => collectP07CommandCodeCatalogEvidence());
-	const envIsolation = checkP06WorkerEnvCredentialIsolation(process.env);
+	mkdirSync(join(rootDir, "ledgers"), { recursive: true });
+	const ledgerPath = join(rootDir, "ledgers", "p07-live-block-budget.json");
+	const envIsolation = hostContext.credentialEnvIsolation;
 	if (!envIsolation.isolated) {
 		controlFailureStops.push(
 			`experimental worker env leaks development credentials: ${envIsolation.forbiddenKeysDetected.join(",")}`,
@@ -1192,30 +1850,49 @@ export async function runP07LiveBlock(
 	if (options.quotaControlPlane.account !== options.providerBinding.accountLabel) {
 		controlFailureStops.push("external quota control plane account does not match provider binding account label");
 	}
-	const apiKey = resolveLocalCommandCodeKeyForCapsule(options.commandCodeAuthHomeDir ?? homedir());
+	const effectiveIsolation = evaluateP07EffectiveIsolation(hostContext.isolation);
+	if (!effectiveIsolation.effective) {
+		controlFailureStops.push(...effectiveIsolation.reasons);
+	}
+	const apiKey = runtime.resolveApiKey();
 	if (!apiKey) controlFailureStops.push("CommandCode credential unavailable in memory");
 	if (controlFailureStops.length > 0) {
-		return {
-			schemaVersion: 1,
-			runId: options.authorization.runId,
+		clearTimeout(deadlineTimer);
+		return blockedP07LiveBlockResult({
+			runtimeMode: runtime.mode,
 			generatedAt,
-			status: "blocked_before_execution",
-			liveExecutionPerformed: false,
 			reasons: controlFailureStops,
+			runId: options.authorization.runId,
 			policyVersion: options.activePolicy.policyVersion,
 			authorizationReference: options.authorization.authorizationReference,
-			experimentalWindow: { windowId, startedAt, endedAt: null },
-			identitySnapshots,
-			responseIdentityStabilities,
-			runs: [],
-			changedMetadataStops,
-			controlFailureStops,
 			artifactsDir,
+			experimentalWindow: { windowId: `p07-a-window-${options.authorization.runId}`, startedAt, endedAt: null },
+			budgetLedgerPath: ledgerPath,
 			note: "Preflight/control gate refused before any LIVE worker launch.",
-		};
+		});
 	}
 	const liveApiKey = apiKey as string;
-	const baselineCatalog = await metadataCollector();
+	const windowId = `p07-a-window-${options.authorization.runId}`;
+	let baselineCatalog: P07CommandCodeCatalogEvidence;
+	try {
+		baselineCatalog = await runtime.collectCatalog(remainingNetworkTimeout());
+	} catch (err) {
+		clearTimeout(deadlineTimer);
+		return blockedP07LiveBlockResult({
+			runtimeMode: runtime.mode,
+			generatedAt,
+			reasons: [
+				`baseline catalog collection failed/timed out: ${err instanceof Error ? err.message : String(err)}`,
+			],
+			runId: options.authorization.runId,
+			policyVersion: options.activePolicy.policyVersion,
+			authorizationReference: options.authorization.authorizationReference,
+			artifactsDir,
+			experimentalWindow: { windowId, startedAt, endedAt: null },
+			budgetLedgerPath: ledgerPath,
+			note: "Preflight metadata collection failed before any LIVE worker launch.",
+		});
+	}
 	const baselineSnapshot = buildP07ServiceIdentitySnapshot({
 		capturedAt: nowFn(),
 		phase: "preflight",
@@ -1224,34 +1901,31 @@ export async function runP07LiveBlock(
 		credentialEnvIsolationVerified: options.providerBinding.credentialEnvIsolationVerified,
 		harnessVersion: options.providerBinding.harnessVersion,
 		catalog: baselineCatalog,
-		explicitRevisionFieldValues: options.observedRevision.revisionStatus === "known" ? [options.observedRevision.effectiveRevision ?? ""].filter(Boolean) : [],
+		explicitRevisionFieldValues:
+			options.observedRevision.revisionStatus === "known"
+				? [options.observedRevision.effectiveRevision ?? ""].filter(Boolean)
+				: [],
 		responseMetadata: [],
 		experimentalWindow: { windowId, startedAt },
 	});
 	const baselineValidation = validateP07ServiceIdentitySnapshot(baselineSnapshot);
-	if (!baselineValidation.valid) {
-		controlFailureStops.push(...baselineValidation.reasons);
-	}
+	if (!baselineValidation.valid) controlFailureStops.push(...baselineValidation.reasons);
 	identitySnapshots.push(baselineSnapshot);
 	if (controlFailureStops.length > 0) {
-		return {
-			schemaVersion: 1,
-			runId: options.authorization.runId,
+		clearTimeout(deadlineTimer);
+		return blockedP07LiveBlockResult({
+			runtimeMode: runtime.mode,
 			generatedAt,
-			status: "blocked_before_execution",
-			liveExecutionPerformed: false,
 			reasons: controlFailureStops,
+			runId: options.authorization.runId,
 			policyVersion: options.activePolicy.policyVersion,
 			authorizationReference: options.authorization.authorizationReference,
+			artifactsDir,
 			experimentalWindow: { windowId, startedAt, endedAt: null },
 			identitySnapshots,
-			responseIdentityStabilities,
-			runs: [],
-			changedMetadataStops,
-			controlFailureStops,
-			artifactsDir,
+			budgetLedgerPath: ledgerPath,
 			note: "Preflight metadata validation failed before any LIVE worker launch.",
-		};
+		});
 	}
 	const layouts = P07_A_RUN_ORDER.map((planned) => {
 		const base = join(rootDir, "runs", `${planned.taskId}-${planned.profileId}`);
@@ -1267,7 +1941,9 @@ export async function runP07LiveBlock(
 	});
 	const isolation = assertP07RunIsolation(layouts, rootDir);
 	if (!isolation.isolated) controlFailureStops.push(...isolation.reasons);
-	let blockUsage = createEmptyP07BlockUsage();
+	let ledger: PodaBudgetLedgerState | null = null;
+	let ledgerInitialized = false;
+	let previousQuotaSnapshot: QuotaSnapshot | null = null;
 	const completedRunKeys: string[] = [];
 	const runs: P07LiveTaskRunResult[] = [];
 	const allResponseMetadata: P07PiAssistantResponseMetadata[] = [];
@@ -1276,8 +1952,22 @@ export async function runP07LiveBlock(
 	let stopped = controlFailureStops.length > 0;
 	for (const planned of P07_A_RUN_ORDER) {
 		if (stopped) break;
+		if (runtime.nowMs() >= deadlineEpochMs) {
+			controlFailureStops.push("global block deadline exceeded before next task-run");
+			stopped = true;
+			break;
+		}
 		const layout = layouts.find((l) => l.taskId === planned.taskId && l.profileId === planned.profileId)!;
-		const beforeCatalog = await metadataCollector();
+		let beforeCatalog: P07CommandCodeCatalogEvidence;
+		try {
+			beforeCatalog = await runtime.collectCatalog(remainingNetworkTimeout());
+		} catch (err) {
+			controlFailureStops.push(
+				`before-run catalog collection failed/timed out: ${err instanceof Error ? err.message : String(err)}`,
+			);
+			stopped = true;
+			break;
+		}
 		const beforeSnapshot = buildP07ServiceIdentitySnapshot({
 			capturedAt: nowFn(),
 			phase: "before_task_run",
@@ -1301,27 +1991,19 @@ export async function runP07LiveBlock(
 		const beforeValidation = validateP07ServiceIdentitySnapshot(beforeSnapshot);
 		const beforeComparison = compareP07ServiceIdentitySnapshots(previousSnapshot, beforeSnapshot);
 		if (!beforeValidation.valid || !beforeComparison.consistent) {
-			controlFailureStops.push(
-				...beforeValidation.reasons,
-				...beforeComparison.reasons,
-			);
+			controlFailureStops.push(...beforeValidation.reasons, ...beforeComparison.reasons);
 			changedMetadataStops.push(beforeSnapshot);
 			stopped = true;
 			break;
 		}
-		const reader = createControlPlaneQuotaSnapshotReader({
-			dir: options.quotaControlPlane.dir,
-			experimentRunId: options.authorization.runId,
-			executorHarness: "pi",
-			quotaHarness: "commandcode",
-			account: options.quotaControlPlane.account,
-			pollIntervalMs: 50,
-			timeoutMs: 15_000,
-			nowFn: () => Date.parse(nowFn()),
-		});
 		let quotaSnapshot: QuotaSnapshot;
 		try {
-			quotaSnapshot = await reader();
+			quotaSnapshot = await runtime.readQuota({
+				dir: options.quotaControlPlane.dir,
+				account: options.quotaControlPlane.account,
+				experimentRunId: options.authorization.runId,
+				nowMs: runtime.nowMs(),
+			});
 		} catch (err) {
 			controlFailureStops.push(
 				`quota control plane failed before run ${p07RunKey(planned.taskId, planned.profileId)}: ${err instanceof Error ? err.message : String(err)}`,
@@ -1329,10 +2011,62 @@ export async function runP07LiveBlock(
 			stopped = true;
 			break;
 		}
+		if (previousQuotaSnapshot) {
+			const transition = reconcilePodaQuotaWindowTransition({
+				before: previousQuotaSnapshot,
+				after: quotaSnapshot,
+				expectedHarness: "commandcode",
+			});
+			if (transition.reasons.length > 0 || transition.unreconciledReset || transition.ambiguous) {
+				controlFailureStops.push(
+					...transition.reasons.map(
+						(r) =>
+							`quota transition before run ${p07RunKey(planned.taskId, planned.profileId)}: ${r}`,
+					),
+				);
+				stopped = true;
+				break;
+			}
+		}
+		previousQuotaSnapshot = quotaSnapshot;
+		if (!ledgerInitialized) {
+			const init = initializePodaBudgetLedger(ledgerPath, {
+				ledgerId: `p07-live-block:${options.authorization.runId}`,
+				label: `P07-A ${options.authorization.runId}`,
+				establishedAt: startedAt,
+				budgetSha256: computeP07BudgetSha256(),
+				quotaBaseline: quotaBaselineFromSnapshot(quotaSnapshot),
+				providers: ["commandcode"],
+			});
+			ledger = init.ledger;
+			ledgerInitialized = true;
+		} else {
+			ledger = loadPodaBudgetLedgerOrThrow(ledgerPath);
+		}
+		if (!ledger) {
+			controlFailureStops.push("cumulative block ledger unavailable");
+			stopped = true;
+			break;
+		}
+		ledger = {
+			...ledger,
+			usage: {
+				...ledger.usage,
+				wallClockMs: Math.max(ledger.usage.wallClockMs, runtime.nowMs() - startedAtMs),
+			},
+		};
+		savePodaBudgetLedger(ledgerPath, ledger, nowFn());
+		const budgetStart = evaluatePodaBudgetStart({
+			ledger,
+			budget: P07_A_BUDGET,
+			quota: quotaSnapshot,
+			quotaHarness: "commandcode",
+			provider: "commandcode",
+		});
 		const gateStart = evaluateP07BlockStart({
 			taskId: planned.taskId,
 			profileId: planned.profileId,
-			blockUsage,
+			blockUsage: p07BlockUsageFromLedger(ledger),
 			quota: quotaSnapshot,
 			completedRunKeys,
 			priorControlFailure: false,
@@ -1341,12 +2075,26 @@ export async function runP07LiveBlock(
 			priorRunId: null,
 			newRunId: options.authorization.runId,
 		});
-		if (!gateStart.allowed) {
-			controlFailureStops.push(...gateStart.reasons);
+		if (!budgetStart.allowed || !gateStart.allowed) {
+			controlFailureStops.push(
+				...new Set([
+					...budgetStart.reasons,
+					...gateStart.reasons,
+					...(quotaSnapshot.unknownReason ? [quotaSnapshot.unknownReason] : []),
+				]),
+			);
 			stopped = true;
 			break;
 		}
-		const taskRun = await runLiveTaskRun({
+		ledger = recordPodaBudgetUsageDelta(ledger, { taskRunsStarted: 1 });
+		savePodaBudgetLedger(ledgerPath, ledger, nowFn());
+		const pairPartner = P07_A_RUN_ORDER.find(
+			(r) => r.taskId === planned.taskId && r.profileId !== planned.profileId,
+		);
+		const remainingPairPending = pairPartner
+			? !completedRunKeys.includes(p07RunKey(pairPartner.taskId, pairPartner.profileId))
+			: false;
+		const taskRun = await runtime.executeTaskRun({
 			layout,
 			options,
 			apiKey: liveApiKey,
@@ -1355,8 +2103,25 @@ export async function runP07LiveBlock(
 			nowFn,
 			metadata: beforeCatalog,
 			blockAlreadyCompletedKeys: completedRunKeys,
+			ledgerPath,
+			deadlineEpochMs,
+			blockStartedAtMs: startedAtMs,
+			abortSignal: abortController.signal,
+			isolationEffective: effectiveIsolation.effective,
+			remainingPairPending,
 		});
-		const afterCatalog = await metadataCollector();
+		let afterCatalog: P07CommandCodeCatalogEvidence;
+		let catalogAfterError: string | null = null;
+		try {
+			afterCatalog = await runtime.collectCatalog(remainingNetworkTimeout());
+		} catch (err) {
+			catalogAfterError = `after-run catalog collection failed/timed out: ${err instanceof Error ? err.message : String(err)}`;
+			afterCatalog = {
+				...beforeCatalog,
+				fetchedAt: nowFn(),
+				error: catalogAfterError,
+			};
+		}
 		allResponseMetadata.push(...taskRun.responseMetadata);
 		const afterSnapshot = buildP07ServiceIdentitySnapshot({
 			capturedAt: nowFn(),
@@ -1396,19 +2161,40 @@ export async function runP07LiveBlock(
 			signatures,
 			reasons: responseStability.reasons,
 		});
+		ledger = loadPodaBudgetLedgerOrThrow(ledgerPath) ?? taskRun.ledgerSnapshot;
+		ledger = {
+			...ledger,
+			usage: {
+				...ledger.usage,
+				wallClockMs: Math.max(ledger.usage.wallClockMs, runtime.nowMs() - startedAtMs),
+			},
+		};
+		savePodaBudgetLedger(ledgerPath, ledger, nowFn());
+		const deadlineIssue =
+			runtime.nowMs() > deadlineEpochMs
+				? [`global block deadline exceeded after ${p07RunKey(planned.taskId, planned.profileId)}`]
+				: [];
+		const ledgerCapViolations = evaluatePodaBudgetCaps(ledger.usage, P07_A_BUDGET, "commandcode");
+		const ledgerIssueReasons = evaluatePodaBudgetIssues(ledger);
 		const metadataIssues = [
 			...afterValidation.reasons,
 			...afterComparison.reasons,
 			...responseStability.reasons,
+			...(catalogAfterError ? [catalogAfterError] : []),
+			...deadlineIssue,
 		];
 		if (
 			metadataIssues.length > 0 ||
+			ledgerCapViolations.length > 0 ||
+			ledgerIssueReasons.length > 0 ||
 			taskRun.result.controlFailureReasons.length > 0 ||
 			taskRun.result.outcome.classification === "control_failure"
 		) {
 			const allReasons = [
 				...new Set([
 					...metadataIssues,
+					...ledgerCapViolations,
+					...ledgerIssueReasons,
 					...taskRun.result.controlFailureReasons,
 					...(taskRun.result.outcome.classification === "control_failure"
 						? taskRun.result.outcome.reasons
@@ -1420,7 +2206,12 @@ export async function runP07LiveBlock(
 			runs.push({
 				...taskRun.result,
 				controlFailureReasons: [
-					...new Set([...taskRun.result.controlFailureReasons, ...metadataIssues]),
+					...new Set([
+						...taskRun.result.controlFailureReasons,
+						...metadataIssues,
+						...ledgerCapViolations,
+						...ledgerIssueReasons,
+					]),
 				],
 				outcome: {
 					classification: "control_failure",
@@ -1436,26 +2227,38 @@ export async function runP07LiveBlock(
 		}
 		runs.push(taskRun.result);
 		previousSnapshot = afterSnapshot;
-		blockUsage = addP07TaskRunUsage(blockUsage, taskRun.usageSnapshot);
 		completedRunKeys.push(p07RunKey(planned.taskId, planned.profileId));
-		if (taskRun.result.outcome.classification === "experimental_functional_fail") {
-			// Valid experimental result: continue frozen order to complete pair if controls are clean.
-		}
 	}
-	const blockBudgetViolations = evaluateP07BlockUsageCaps(blockUsage);
+	clearTimeout(deadlineTimer);
+	if (ledger) {
+		ledger = {
+			...ledger,
+			usage: {
+				...ledger.usage,
+				wallClockMs: Math.max(ledger.usage.wallClockMs, runtime.nowMs() - startedAtMs),
+			},
+		};
+		savePodaBudgetLedger(ledgerPath, ledger, nowFn());
+	}
+	const blockBudgetViolations = ledger
+		? [...evaluatePodaBudgetCaps(ledger.usage, P07_A_BUDGET, "commandcode"), ...evaluatePodaBudgetIssues(ledger)]
+		: [];
 	controlFailureStops.push(...blockBudgetViolations);
 	const endedAt = nowFn();
-	const status = stopped || controlFailureStops.length > 0
-		? runs.length === 0 && !identitySnapshots.some((s) => s.phase === "after_task_run")
-			? "blocked_before_execution"
-			: "stopped_control_failure"
-		: "completed";
+	const status =
+		stopped || controlFailureStops.length > 0
+			? runs.length === 0 && !identitySnapshots.some((s) => s.phase === "after_task_run")
+				? "blocked_before_execution"
+				: "stopped_control_failure"
+			: "completed";
 	const result: P07LiveBlockResult = {
 		schemaVersion: 1,
+		executionMode: runtime.mode,
+		provenance: P07_SERVICE_WINDOW_PROVENANCE,
 		runId: options.authorization.runId,
 		generatedAt,
 		status,
-		liveExecutionPerformed: runs.length > 0,
+		liveExecutionPerformed: runtime.mode === "LIVE" && runs.length > 0,
 		reasons: [...new Set(controlFailureStops)],
 		policyVersion: options.activePolicy.policyVersion,
 		authorizationReference: options.authorization.authorizationReference,
@@ -1466,10 +2269,15 @@ export async function runP07LiveBlock(
 		changedMetadataStops,
 		controlFailureStops: [...new Set(controlFailureStops)],
 		artifactsDir,
+		budgetLedgerPath: ledger ? ledgerPath : null,
+		budgetLedgerUsage: ledger?.usage ?? null,
+		budgetLedgerIssues: ledger?.issues ?? null,
 		note:
-			status === "completed"
-				? "LIVE service-window block completed. Experiences remain exploratory service-window observations, not evidence of a specific pinned revision, and cannot promote active policy."
-				: "Block stopped/control failure or incomplete; preserve results and require new explicit authorization before any subsequent generative execution.",
+			runtime.mode === "OFFLINE_SIMULATION"
+				? "Offline simulation only: liveExecutionPerformed=false; no real worker/model inference occurred."
+				: status === "completed"
+					? "LIVE service-window block completed. Experiences remain provenance service_window_unpinned, descriptive only; they are not evidence of a specific pinned revision and cannot promote active policy or train revision-specific behavior."
+					: "Block stopped/control failure or incomplete; preserve results and require new explicit authorization before any subsequent generative execution.",
 	};
 	writeJson(join(artifactsDir, "live-block-result.json"), result);
 	writeJson(join(artifactsDir, "service-identity-snapshots.json"), identitySnapshots);
@@ -1479,4 +2287,28 @@ export async function runP07LiveBlock(
 	return result;
 }
 
-
+/**
+ * Prepared operational LIVE block entry. Contains no clock/collector/transport
+ * injection: host observation and runtime are constructed internally. With
+ * current v1 policy / inactive v2-proposal and without effective process
+ * isolation + anchored active policy it returns before creating artifacts.
+ */
+export async function runP07LiveBlock(
+	options: P07LiveRunOptions | null | undefined,
+): Promise<P07LiveBlockResult> {
+	const generatedAt = new Date().toISOString();
+	if (!options) {
+		return blockedP07LiveBlockResult({
+			runtimeMode: "LIVE",
+			generatedAt,
+			reasons: ["explicit authorization and activated live policy are required before any LIVE execution"],
+			runId: null,
+			policyVersion: null,
+			authorizationReference: null,
+			note: "No workspace, artifact directory or worker was created; P07-A live gate is closed.",
+		});
+	}
+	const hostContext = observeP07LiveHostContext(generatedAt);
+	const runtime = createProductionP07LiveRuntime();
+	return executeP07LiveBlockEngine({ options, hostContext, runtime });
+}

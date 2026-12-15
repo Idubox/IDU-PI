@@ -17,6 +17,28 @@ export const P07_POLICY_VERSION = "p07a-policy/v1" as const;
 export const P07_BLOCK_ID = "P07-A" as const;
 export const P07_RUN_ID = "p07-a-live-01" as const;
 export const P07_VERIFIER_ID = "p07-independent-deterministic-verifier" as const;
+export const P07_SERVICE_WINDOW_PROVENANCE = "service_window_unpinned" as const;
+
+export type P07ExperienceProvenance =
+	| typeof P07_SERVICE_WINDOW_PROVENANCE
+	| "revision_pinned";
+
+/**
+ * C8 provenance boundary: service-window observations with an unpinned/unknown
+ * effective revision are descriptive only. They are never eligible for active
+ * policy promotion or revision-specific learning/predictor behavior.
+ */
+export function isP07ProvenanceEligibleForPolicyPromotion(
+	provenance: P07ExperienceProvenance,
+): boolean {
+	return provenance === "revision_pinned";
+}
+
+export function isP07ProvenanceEligibleForRevisionSpecificLearning(
+	provenance: P07ExperienceProvenance,
+): boolean {
+	return provenance === "revision_pinned";
+}
 
 export type P07TaskId = "p07-task-a" | "p07-task-b";
 export const P07_TASK_IDS: readonly P07TaskId[] = Object.freeze(["p07-task-a", "p07-task-b"]);
@@ -442,6 +464,10 @@ export interface P07TaskRunUsage {
 	wallClockMs: number;
 	nativeActivityEvents: number;
 	additionalUsd: number;
+	/** Observed provider quota delta for this task-run (cumulative across block, never copied unchanged). */
+	providerUsagePp?: {
+		commandcode: { shortPp: number | null; weeklyPp: number | null };
+	};
 }
 
 export interface P07BlockUsageState {
@@ -506,6 +532,15 @@ export function addP07TaskRunUsage(
 	block: P07BlockUsageState,
 	usage: P07TaskRunUsage,
 ): P07BlockUsageState {
+	const prev = block.providerUsagePp.commandcode;
+	const delta = usage.providerUsagePp?.commandcode;
+	const addPp = (
+		base: number | null,
+		inc: number | null | undefined,
+	): number | null => {
+		if (base === null || inc === null || inc === undefined) return inc === undefined ? base : null;
+		return Math.round((base + inc) * 100) / 100;
+	};
 	return {
 		...block,
 		taskRunsStarted: block.taskRunsStarted + 1,
@@ -518,14 +553,8 @@ export function addP07TaskRunUsage(
 		additionalUsd: block.additionalUsd + usage.additionalUsd,
 		providerUsagePp: {
 			commandcode: {
-				shortPp:
-					block.providerUsagePp.commandcode.shortPp === null
-						? null
-						: block.providerUsagePp.commandcode.shortPp,
-				weeklyPp:
-					block.providerUsagePp.commandcode.weeklyPp === null
-						? null
-						: block.providerUsagePp.commandcode.weeklyPp,
+				shortPp: addPp(prev.shortPp, delta?.shortPp),
+				weeklyPp: addPp(prev.weeklyPp, delta?.weeklyPp),
 			},
 		},
 	};

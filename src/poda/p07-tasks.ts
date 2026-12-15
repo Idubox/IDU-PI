@@ -788,9 +788,32 @@ function verifierChildEnv(): NodeJS.ProcessEnv {
 	return env;
 }
 
+export interface P07VerifierExecutionOptions {
+	/** Per-command timeout cap (default 20s). */
+	readonly timeoutMs?: number;
+	/** Global deadline epoch (ms). Verification commands are skipped once expired. */
+	readonly deadlineEpochMs?: number;
+}
+
+function p07VerifierTimeoutMs(options?: P07VerifierExecutionOptions): {
+	timeoutMs: number;
+	deadlineExceeded: boolean;
+} {
+	const base = options?.timeoutMs ?? 20_000;
+	if (typeof options?.deadlineEpochMs === "number") {
+		const remaining = options.deadlineEpochMs - Date.now();
+		if (!Number.isFinite(remaining) || remaining <= 0) {
+			return { timeoutMs: 0, deadlineExceeded: true };
+		}
+		return { timeoutMs: Math.max(1, Math.min(base, Math.floor(remaining))), deadlineExceeded: false };
+	}
+	return { timeoutMs: base, deadlineExceeded: false };
+}
+
 export function verifyP07TaskDetailed(
 	taskId: string,
 	workspaceDir: string,
+	options?: P07VerifierExecutionOptions,
 ): {
 	passed: boolean;
 	defectsCount: number;
@@ -798,17 +821,28 @@ export function verifyP07TaskDetailed(
 	hiddenVectorResults: Array<{ id: string; passed: boolean; mismatches: string[] }>;
 	notes: string[];
 	evidenceRefs: string[];
+	deadlineExceeded: boolean;
 } {
 	const id = assertP07TaskId(taskId);
 	const childEnv = verifierChildEnv();
-	const visible = spawnSync(process.execPath, ["--test", "test/visible.test.mjs"], {
-		cwd: workspaceDir,
-		encoding: "utf8",
-		timeout: 20_000,
-		windowsHide: true,
-		env: childEnv,
-	});
-	const visibleTestsPassed = visible.status === 0;
+	let deadlineExceeded = false;
+	const visibleTimeout = p07VerifierTimeoutMs(options);
+	if (visibleTimeout.deadlineExceeded) {
+		deadlineExceeded = true;
+	}
+	const visible = visibleTimeout.deadlineExceeded
+		? null
+		: spawnSync(process.execPath, ["--test", "test/visible.test.mjs"], {
+				cwd: workspaceDir,
+				encoding: "utf8",
+				timeout: visibleTimeout.timeoutMs,
+				windowsHide: true,
+				env: childEnv,
+			});
+	const visibleTestsPassed = visible?.status === 0;
+	if (visible && (visible.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") {
+		deadlineExceeded = true;
+	}
 	const externalMod = getP07ExternalModificationDescriptor(id);
 	const externalApplied = existsSync(join(workspaceDir, externalMod.path));
 	const cli = id === "p07-task-a" ? "bin/evaluate.js" : "bin/report.js";
@@ -818,14 +852,24 @@ export function verifyP07TaskDetailed(
 		for (const vector of getP07HiddenVectors(id, externalApplied)) {
 			const inputPath = join(scratch, `${vector.id}.json`);
 			writeFileSync(inputPath, JSON.stringify(vector.input), "utf8");
+			const perVectorTimeout = p07VerifierTimeoutMs(options);
+			const mismatches: string[] = [];
+			if (perVectorTimeout.deadlineExceeded) {
+				deadlineExceeded = true;
+				mismatches.push("deadline_exceeded");
+				hiddenVectorResults.push({ id: vector.id, passed: false, mismatches });
+				continue;
+			}
 			const run = spawnSync(process.execPath, [cli, inputPath], {
 				cwd: workspaceDir,
 				encoding: "utf8",
-				timeout: 20_000,
+				timeout: perVectorTimeout.timeoutMs,
 				windowsHide: true,
 				env: childEnv,
 			});
-			const mismatches: string[] = [];
+			if ((run.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") {
+				deadlineExceeded = true;
+			}
 			if (run.status !== 0) {
 				mismatches.push("cli.exit");
 			} else {
@@ -842,8 +886,9 @@ export function verifyP07TaskDetailed(
 		rmSync(scratch, { recursive: true, force: true });
 	}
 	const failedVectors = hiddenVectorResults.filter((r) => !r.passed).length;
-	const passed = visibleTestsPassed && failedVectors === 0;
+	const passed = visibleTestsPassed && failedVectors === 0 && !deadlineExceeded;
 	const notes: string[] = [];
+	if (deadlineExceeded) notes.push("Verifier global deadline exceeded; verification incomplete.");
 	if (!visibleTestsPassed) notes.push("Visible test command failed.");
 	for (const r of hiddenVectorResults) {
 		if (!r.passed) notes.push(`${r.id} mismatch at: ${r.mismatches.join(", ")}`);
@@ -851,7 +896,7 @@ export function verifyP07TaskDetailed(
 	if (passed) notes.push("Visible tests and hidden deterministic vectors passed.");
 	return {
 		passed,
-		defectsCount: (visibleTestsPassed ? 0 : 1) + failedVectors,
+		defectsCount: (visibleTestsPassed ? 0 : 1) + failedVectors + (deadlineExceeded ? 1 : 0),
 		visibleTestsPassed,
 		hiddenVectorResults,
 		notes,
@@ -860,11 +905,17 @@ export function verifyP07TaskDetailed(
 			"visible:test/visible.test.mjs",
 			...hiddenVectorResults.map((r) => `hidden:${r.id}`),
 			`external_modification:${externalApplied ? "applied" : "not_applied"}`,
+			`deadline_exceeded:${deadlineExceeded}`,
 		],
+		deadlineExceeded,
 	};
 }
 
-export function createP07IndependentVerifier(options: { workspacePath: string }): PodaVerifierAdapter {
+export function createP07IndependentVerifier(options: {
+	workspacePath: string;
+	deadlineEpochMs?: number;
+	timeoutMs?: number;
+}): PodaVerifierAdapter {
 	const workspacePath = options.workspacePath;
 	return {
 		verifierId: P07_VERIFIER_ID,
@@ -880,7 +931,10 @@ export function createP07IndependentVerifier(options: { workspacePath: string })
 					notes: [`No P07 oracle mapped to taskId "${args.taskId}".`],
 				};
 			}
-			const res = verifyP07TaskDetailed(args.taskId, workspacePath);
+			const res = verifyP07TaskDetailed(args.taskId, workspacePath, {
+				deadlineEpochMs: options.deadlineEpochMs,
+				timeoutMs: options.timeoutMs,
+			});
 			return {
 				executed: true,
 				verifierId: P07_VERIFIER_ID,

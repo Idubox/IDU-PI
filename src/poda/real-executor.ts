@@ -2067,6 +2067,13 @@ export interface PiSkillLaunchExposure {
 	note: string;
 }
 
+export interface PiSkillMaterializationIntegrity {
+	readonly before: Array<{ name: string; sha256: string }>;
+	readonly after: Array<{ name: string; sha256: string }>;
+	readonly unchanged: boolean;
+	readonly tampered: boolean;
+}
+
 /**
  * Appends explicit, compiled-backpack skill paths to Pi launch arguments while
  * keeping `--no-skills` active. Verified against Pi v1.10.0 source:
@@ -2193,6 +2200,8 @@ export interface RealExecutorAuditArtifact {
 	declaredPiTools?: string[] | null;
 	/** Effective Pi skill launch exposure when harness is Pi (materialization/args evidence, not proof of consultation). */
 	piSkillExposure?: PiSkillLaunchExposure | null;
+	/** Before/after materialized capsule skill hashes around actual execution (tamper detection). */
+	materializedSkillIntegrity?: PiSkillMaterializationIntegrity | null;
 	/** Non-secret list of unique tool names observed in the provider JSON stream (P03.1-Live). */
 	observedToolNames?: string[];
 	/** Corroborated nested MCP invocations inside OpenCode JS `execute` code-mode (P03.3). */
@@ -2207,6 +2216,8 @@ export interface RealExecutorAuditArtifact {
 	appliedUnknownQuotaException: boolean;
 	quotaAttribution: QuotaAttributionStatus;
 	reactiveAbort: ReactiveAbortInfo;
+	/** True when the awaited child/process-tree close event was observed (verified stop after abort/timeout). */
+	childProcessCloseObserved: boolean;
 	/** Honest note: reactive limits cannot undo remote spend already incurred before stream event arrival. */
 	reactiveLimitNote: string;
 	internalDataTiersNotContractualProof: true;
@@ -2277,6 +2288,25 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 	/** Explicit diagnostic for P07 live gate: test transport override must never be active in LIVE mode. */
 	public usesTestCommandOverride(): boolean {
 		return Boolean(this.config.testCommandOverride);
+	}
+
+	/**
+	 * Production control used by P07 live runner to tighten the next turn's
+	 * reactive limits to the remaining block/task-run/deadline allowance. It is
+	 * not a transport/collector/clock injection hook and cannot disable limits.
+	 */
+	public updateReactiveLimitsForNextTurn(limits: Partial<ReactiveLimits>): void {
+		const merged: ReactiveLimits = {
+			...this.config.reactiveLimits,
+			...limits,
+		};
+		for (const [key, value] of Object.entries(merged)) {
+			if (key === "maxNewTokensPerTurn" && value === undefined) continue;
+			if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+				throw new Error(`Reactive limit ${key} must be a positive finite number; got ${String(value)}`);
+			}
+		}
+		this.config.reactiveLimits = merged;
 	}
 
 	private persistCumulativeUsage(): void {
@@ -2739,6 +2769,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			toolSizeTracker.byTool.set(toolName, cur);
 		};
 		let child: ChildProcess | null = null;
+		let childProcessCloseObserved = false;
 		let reactiveAbort: ReactiveAbortInfo = {
 			triggered: false,
 			reason: null,
@@ -3037,6 +3068,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 					resolveExit(-1);
 				});
 				child!.on("close", (code) => {
+					childProcessCloseObserved = true;
 					if (lineBuffer.trim()) inspectJsonLine(lineBuffer);
 					resolveExit(code);
 				});
@@ -3169,11 +3201,18 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			}
 
 			// Persist incremental gross tokens, new/uncached tokens, stream events, wall-clock ms, and spend across restarts!
-			if (turnObservedGrossTokens !== null) {
-				this.cumulativeUsage.totalTokensObserved += turnObservedGrossTokens;
+			// When reasoning inclusion is ambiguous, persist the conservative upper bound (never the lower bound).
+			const ledgerGrossDelta = tokenBounds.reasoningInclusionUncertain
+				? tokenBounds.conservativeUpperBoundGrossTokens
+				: turnObservedGrossTokens;
+			const ledgerNewDelta = tokenBounds.reasoningInclusionUncertain
+				? tokenBounds.conservativeUpperBoundNewTokens
+				: turnObservedNewTokens;
+			if (ledgerGrossDelta !== null) {
+				this.cumulativeUsage.totalTokensObserved += ledgerGrossDelta;
 			}
-			if (turnObservedNewTokens !== null) {
-				this.cumulativeUsage.newTokensObserved += turnObservedNewTokens;
+			if (ledgerNewDelta !== null) {
+				this.cumulativeUsage.newTokensObserved += ledgerNewDelta;
 			}
 			this.cumulativeUsage.streamStepEventsObserved += streamStepEvents;
 			this.cumulativeUsage.cumulativeWallClockMs += latencyMs;
@@ -3336,6 +3375,24 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				timeToFirstObservableEventMs: firstObservableEventMs,
 			};
 		} finally {
+			// Capture post-run materialized skill hashes BEFORE capsule cleanup so any
+			// in-turn modification/deletion of the frozen skill is detected.
+			const compiledSkillFilesAfter = compiledBackpack?.materializedFiles.skillFiles ?? [];
+			const postRunSkillHashes = compiledSkillFilesAfter
+				.map((file) => {
+					const sha256 = hashMaterializedSkillFile(file);
+					return sha256 ? { name: basename(dirname(file)), sha256 } : null;
+				})
+				.filter((x): x is { name: string; sha256: string } => x !== null);
+			const beforeSkillHashes = piSkillExposure?.materializedSkillHashes ?? [];
+			const materializedSkillIntegrity: PiSkillMaterializationIntegrity = {
+				before: beforeSkillHashes,
+				after: postRunSkillHashes,
+				unchanged: JSON.stringify(beforeSkillHashes) === JSON.stringify(postRunSkillHashes),
+				tampered:
+					beforeSkillHashes.length !== postRunSkillHashes.length ||
+					JSON.stringify(beforeSkillHashes) !== JSON.stringify(postRunSkillHashes),
+			};
 			// Clean up ephemeral capsules immediately; preserve isolated CODEX_HOME capsules
 			// across turns when `preserveCapsuleForResume` is true so `exec resume <UUID>`
 			// can locate `sessions/` cleanly (cleaned via `cleanupSessionCapsule` at session close).
@@ -3376,6 +3433,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				deliveredBackpack,
 				declaredPiTools: this.harness === "pi" ? (this.config.piTools ?? null) : null,
 				piSkillExposure,
+				materializedSkillIntegrity,
 				observedToolNames: [...observedToolNamesSet].sort(),
 				observedNestedExecuteCalls,
 				materializedSurfaceStats,
@@ -3396,6 +3454,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 				appliedUnknownQuotaException: gate.appliedUnknownQuotaException,
 				quotaAttribution,
 				reactiveAbort,
+				childProcessCloseObserved,
 				reactiveLimitNote:
 					"Reactive limits terminate the local child process tree upon stream event arrival; tokens/spend already billed remotely prior to event emission cannot be undone by the controller.",
 				internalDataTiersNotContractualProof: true,

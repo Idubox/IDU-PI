@@ -19,7 +19,18 @@ import {
 	P07_OPTIONAL_SKILL_ID,
 	P07_OPTIONAL_SKILL_NAME,
 	P07_POLICY_VERSION,
+	P07_SERVICE_WINDOW_PROVENANCE,
 } from "../src/poda/p07-policy.js";
+import {
+	P07_APPROVED_CONTROL_ANCHORS,
+	type P07ApprovedControlAnchors,
+} from "../src/poda/p07-approved-controls.js";
+import {
+	captureP07FrozenControlIntegrity,
+	computeP07ActivePolicySha256,
+} from "../src/poda/p07-control-integrity.js";
+import type { P07LiveHostContext } from "../src/poda/p07-host-controls.js";
+import type { P07IsolationObservation } from "../src/poda/p07-isolation.js";
 import {
 	P07A_POLICY_V2_PROPOSAL,
 	P07A_POLICY_V2_PROPOSAL_VERSION,
@@ -477,6 +488,49 @@ test("P07.2 skill content and exposure audit: no task answers/verifier leak, mat
 });
 
 test("P07.2 LIVE runner gates closed, refuses simulated transport, exposes operational plan and pair continuation rule", async () => {
+	const effectiveIsolation: P07IsolationObservation = {
+		schemaVersion: 1,
+		observedAt: "2026-12-14T23:00:00.000Z",
+		preferredMode: "effective_process_isolation",
+		configCapsuleIsolation: "stock_with_residuals",
+		dockerDesktop: {
+			installed: true,
+			cliAvailable: true,
+			daemonAvailable: true,
+			serverVersion: "29.7.2",
+			osType: "linux",
+			architecture: "x86_64",
+			contextName: "desktop-linux",
+			existingImageCount: 5,
+			reusableForEffectiveIsolation: true,
+			inventoryNote: "fixture",
+		},
+		effectiveProcessIsolation: {
+			active: true,
+			runtime: "docker",
+			imageDigestPinned: true,
+			nonRootUser: true,
+			readOnlyRootFilesystem: true,
+			workspaceOnlyMount: true,
+			networkDisabled: true,
+			oraclePathNotMounted: true,
+			credentialsNotMounted: true,
+			noNewPrivileges: true,
+			capabilitiesDropped: true,
+			hostProcessNamespaceIsolated: true,
+			childTerminationVerified: true,
+			negativeProbePassed: true,
+			negativeProbe: {
+				fakeSecretNamesLeaked: [],
+				oracleReadable: false,
+				otherAccountArtifactReadable: false,
+				hostProcessTreeAccessible: false,
+				credentialsReadable: false,
+				probeMode: "container_runtime",
+			},
+			details: ["fixture"],
+		},
+	};
 	const activePolicy: P07LiveActivePolicy = {
 		policyVersion: "p07a-policy/v2",
 		status: "active",
@@ -485,23 +539,59 @@ test("P07.2 LIVE runner gates closed, refuses simulated transport, exposes opera
 		serviceWindowRulesAccepted: true,
 		acknowledgesUnobservableSilentUpdate: true,
 		noPromotionFromServiceWindowExperiences: true,
+		serviceWindowProvenance: P07_SERVICE_WINDOW_PROVENANCE,
+		descriptiveAnalysisOnly: true,
 		mandatoryControls: [...P07_MANDATORY_CONTROLS],
 		taskOrders: P07_A_POLICY.tasks.orders,
 		turnsPerTaskRun: 2,
 		budget: P07_A_BUDGET,
 	};
+	const fixtureHost: P07LiveHostContext = {
+		schemaVersion: 1,
+		observedAt: "2026-12-14T23:00:00.000Z",
+		observedHeadCommitSha: "a".repeat(40),
+		headCommitObservationError: null,
+		piVersion: { observed: true, version: "1.10.0", source: "fixture", error: null },
+		commandCodeCliVersion: { observed: true, version: "1.96.2", source: "fixture", error: null },
+		commandCodeConfig: { observed: true, sha256: "c".repeat(64), source: "fixture", error: null },
+		commandCodeCredential: { available: true, source: "fixture", parentEnvHasCommandCodeApiKey: false },
+		credentialEnvIsolation: { isolated: true, forbiddenKeysDetected: [] },
+		isolation: effectiveIsolation,
+	};
+	const fixtureAnchors: P07ApprovedControlAnchors = {
+		...P07_APPROVED_CONTROL_ANCHORS,
+		approvedActivePolicyHashes: [computeP07ActivePolicySha256(activePolicy)],
+	};
+	const snapshot = captureP07FrozenControlIntegrity();
 	const auth = {
 		authorizationReference: "future-explicit-test-auth",
 		runId: "p07-a-live-test",
 		operator: "test-operator",
 		authorizedAt: "2026-12-14T23:00:00.000Z",
 		policyVersion: "p07a-policy/v2",
+		commitSha: "a".repeat(40),
+		policySha256: computeP07ActivePolicySha256(activePolicy),
+		budgetSha256: snapshot.budgetSha256,
+		profileManifestFingerprints: snapshot.profileManifestFingerprints,
+		skillSha256: snapshot.skillSha256,
+		verifierSha256: snapshot.verifierSha256,
+		hostConfigSha256: "c".repeat(64),
+	};
+	const providerBinding = {
+		accountLabel: "cc-0123456789ab",
+		subscriptionLabel: "commandcode-experimental",
+		credentialEnvIsolationVerified: true,
+		harnessVersion: "1.10.0",
+		tariffVerifiedAt: "2026-12-14T23:00:00.000Z",
 	};
 	const allowed = evaluateP07LiveActivationGate({
 		authorization: auth,
 		activePolicy,
 		observedRevision: P07_MODEL_REVISION_OBSERVATION,
 		budgetActivated: true,
+		providerBinding,
+		hostContext: fixtureHost,
+		approvedAnchors: fixtureAnchors,
 	});
 	assert.equal(allowed.allowed, true, allowed.reasons.join("; "));
 	assert.equal(allowed.unknownRevisionServiceWindow, true);
@@ -513,6 +603,9 @@ test("P07.2 LIVE runner gates closed, refuses simulated transport, exposes opera
 		activePolicy: v1Policy,
 		observedRevision: P07_MODEL_REVISION_OBSERVATION,
 		budgetActivated: true,
+		providerBinding,
+		hostContext: fixtureHost,
+		approvedAnchors: fixtureAnchors,
 	});
 	assert.equal(v1Gate.allowed, false);
 	assert.ok(v1Gate.reasons.some((r) => r.includes("v1 remains blocked")));
@@ -522,6 +615,9 @@ test("P07.2 LIVE runner gates closed, refuses simulated transport, exposes opera
 		activePolicy: proposalPolicy,
 		observedRevision: P07_MODEL_REVISION_OBSERVATION,
 		budgetActivated: true,
+		providerBinding,
+		hostContext: fixtureHost,
+		approvedAnchors: fixtureAnchors,
 	});
 	assert.equal(proposalGate.allowed, false);
 	assert.ok(proposalGate.reasons.some((r) => r.includes("proposal is inactive")));
@@ -530,6 +626,9 @@ test("P07.2 LIVE runner gates closed, refuses simulated transport, exposes opera
 		activePolicy,
 		observedRevision: P07_MODEL_REVISION_OBSERVATION,
 		budgetActivated: false,
+		providerBinding,
+		hostContext: fixtureHost,
+		approvedAnchors: fixtureAnchors,
 	});
 	assert.equal(noBudget.allowed, false);
 	assert.ok(noBudget.reasons.some((r) => r.includes("budget is not activated")));
@@ -544,6 +643,9 @@ test("P07.2 LIVE runner gates closed, refuses simulated transport, exposes opera
 		},
 		observedRevision: P07_MODEL_REVISION_OBSERVATION,
 		budgetActivated: true,
+		providerBinding,
+		hostContext: fixtureHost,
+		approvedAnchors: fixtureAnchors,
 	});
 	assert.equal(changedBudget.allowed, false);
 	assert.ok(changedBudget.reasons.some((r) => r.includes("budget differs")));
@@ -584,13 +686,7 @@ test("P07.2 LIVE runner gates closed, refuses simulated transport, exposes opera
 		const refusedNull = await runP07LiveBlock(null);
 		assert.equal(refusedNull.status, "blocked_before_execution");
 		assert.equal(refusedNull.liveExecutionPerformed, false);
-		const binding = {
-			accountLabel: "cc-0123456789ab",
-			subscriptionLabel: "commandcode-experimental",
-			credentialEnvIsolationVerified: true,
-			harnessVersion: "1.10.0",
-			tariffVerifiedAt: "2026-12-14T23:00:00.000Z",
-		};
+		const binding = providerBinding;
 		const refusedV1 = await runP07LiveBlock({
 			rootDir: root,
 			budgetActivated: true,
@@ -599,7 +695,6 @@ test("P07.2 LIVE runner gates closed, refuses simulated transport, exposes opera
 			observedRevision: P07_MODEL_REVISION_OBSERVATION,
 			providerBinding: binding,
 			quotaControlPlane: { dir: join(root, "quota"), account: binding.accountLabel },
-			nowFn: () => "2026-12-14T23:00:00.000Z",
 		});
 		assert.equal(refusedV1.status, "blocked_before_execution");
 		assert.equal(refusedV1.liveExecutionPerformed, false);
@@ -614,7 +709,6 @@ test("P07.2 LIVE runner gates closed, refuses simulated transport, exposes opera
 			observedRevision: P07_MODEL_REVISION_OBSERVATION,
 			providerBinding: binding,
 			quotaControlPlane: { dir: join(root, "quota"), account: binding.accountLabel },
-			nowFn: () => "2026-12-14T23:00:00.000Z",
 		});
 		assert.equal(refusedProposal.status, "blocked_before_execution");
 		assert.ok(refusedProposal.reasons.some((r) => r.includes("proposal is inactive")));

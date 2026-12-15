@@ -13,8 +13,11 @@ import {
 	P07_MANDATORY_CONTROLS,
 	P07_POLICY_VERSION,
 	P07_PROFILES,
+	P07_SERVICE_WINDOW_PROVENANCE,
 	P07_TASK_IDS,
 } from "./p07-policy.js";
+import { P07_APPROVED_CONTROL_ANCHORS } from "./p07-approved-controls.js";
+import { computeP07BudgetSha256 } from "./p07-control-integrity.js";
 
 export const P07A_POLICY_V2_PROPOSAL_VERSION = "p07a-policy/v2-proposal" as const;
 
@@ -116,6 +119,10 @@ export const P07A_POLICY_V2_PROPOSAL = Object.freeze({
 		}),
 	}),
 	experimentalConduct: Object.freeze({
+		provenanceClass: P07_SERVICE_WINDOW_PROVENANCE,
+		descriptiveAnalysisOnly: true as const,
+		excludedFromPolicyPromotion: true as const,
+		excludedFromRevisionSpecificLearning: true as const,
 		silentUnobservableUpdateMayStillOccur: true as const,
 		experiencesAreNotEvidenceOfSpecificRevision: true as const,
 		noActivePolicyPromotionFromServiceWindowExperiences: true as const,
@@ -182,12 +189,24 @@ export function evaluateP07V2ProposalShape(): { valid: boolean; reasons: string[
 	) {
 		reasons.push("all four runs must be sequential and non-concurrent");
 	}
+	const budgetHash = computeP07BudgetSha256(p.preservedPolicy.budget);
 	const budgetMatches =
-		JSON.stringify(p.preservedPolicy.budget) === JSON.stringify(P07_A_BUDGET);
-	if (!budgetMatches) reasons.push("budget differs from frozen P07.1 budget");
+		JSON.stringify(p.preservedPolicy.budget) === JSON.stringify(P07_A_BUDGET) &&
+		budgetHash === P07_APPROVED_CONTROL_ANCHORS.budgetSha256;
+	if (!budgetMatches) reasons.push("budget differs from frozen P07.1/approved budget anchor");
 	const fields = new Set(p.serviceIdentityRequiredFields);
 	for (const field of P07_SERVICE_IDENTITY_REQUIRED_FIELDS) {
 		if (!fields.has(field)) reasons.push(`missing service identity field ${field}`);
+	}
+	if (p.experimentalConduct.provenanceClass !== P07_SERVICE_WINDOW_PROVENANCE) {
+		reasons.push("service-window provenance must be service_window_unpinned");
+	}
+	if (
+		p.experimentalConduct.excludedFromPolicyPromotion !== true ||
+		p.experimentalConduct.excludedFromRevisionSpecificLearning !== true ||
+		p.experimentalConduct.descriptiveAnalysisOnly !== true
+	) {
+		reasons.push("service-window experiences must be descriptive-only and excluded from promotion/learning");
 	}
 	return { valid: reasons.length === 0, reasons };
 }
