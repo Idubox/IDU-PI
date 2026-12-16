@@ -826,16 +826,57 @@ export const PODA_ECONOMIC_CONTINUITY_POLICY = Object.freeze({
 	contextAdministrationRequired: true,
 });
 
+export const PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE =
+	"PART_A: status=partial; unit=continuity-part-a; output=continuity-output.txt";
+export const PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE =
+	"PROGRESS: completed=PART_A; pending=PART_B,CONTINUITY_OK";
+export const PODA_ECONOMIC_CONTINUITY_PART_B_LINE =
+	"PART_B: status=complete; unit=continuity-final; preserved=PART_A";
+export const PODA_ECONOMIC_CONTINUITY_OK_LINE =
+	"CONTINUITY_OK: final=true; preserved=PART_A,PART_B";
+
+export const PODA_ECONOMIC_CONTINUITY_BEHAVIORAL_ACCEPTANCE_SCRIPT = [
+	"const fs=require('fs');",
+	"const raw=fs.readFileSync('continuity-output.txt','utf8');",
+	"if(raw.length<40||raw.length>4096) throw new Error('continuity output size out of bounds');",
+	"const lines=raw.replace(/\\r\\n/g,'\\n').split('\\n').filter((line)=>line.length>0);",
+	"const expected=[",
+	`'${PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE}',`,
+	`'${PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE}',`,
+	`'${PODA_ECONOMIC_CONTINUITY_PART_B_LINE}',`,
+	`'${PODA_ECONOMIC_CONTINUITY_OK_LINE}',`,
+	"];",
+	"if(lines.length!==expected.length) throw new Error('behavioral protocol line count mismatch: '+lines.length);",
+	"for(let i=0;i<expected.length;i++){ if(lines[i]!==expected[i]) throw new Error('behavioral protocol line mismatch at '+(i+1)); }",
+	"const sections={};",
+	"for(const line of lines){ const idx=line.indexOf(': '); if(idx<=0) throw new Error('section separator missing'); const key=line.slice(0,idx); if(Object.prototype.hasOwnProperty.call(sections,key)) throw new Error('duplicate section '+key); sections[key]=line.slice(idx+2); }",
+	"const parseFields=(section,value)=>{ const out={}; for(const part of value.split('; ')){ const eq=part.indexOf('='); if(eq<=0) throw new Error(section+' field missing'); const key=part.slice(0,eq); if(Object.prototype.hasOwnProperty.call(out,key)) throw new Error(section+' duplicate field '+key); out[key]=part.slice(eq+1); } return out; };",
+	"const partA=parseFields('PART_A',sections.PART_A);",
+	"const progress=parseFields('PROGRESS',sections.PROGRESS);",
+	"const partB=parseFields('PART_B',sections.PART_B);",
+	"const finalState=parseFields('CONTINUITY_OK',sections.CONTINUITY_OK);",
+	"if(partA.status!=='partial'||partA.unit!=='continuity-part-a'||partA.output!=='continuity-output.txt') throw new Error('PART_A behavioral state invalid');",
+	"if(progress.completed!=='PART_A'||progress.pending!=='PART_B,CONTINUITY_OK') throw new Error('PROGRESS behavioral state invalid');",
+	"if(partB.status!=='complete'||partB.unit!=='continuity-final'||partB.preserved!=='PART_A') throw new Error('PART_B behavioral continuation invalid');",
+	"if(finalState.final!=='true'||finalState.preserved!=='PART_A,PART_B') throw new Error('CONTINUITY_OK behavioral state invalid');",
+	"if(!raw.startsWith('PART_A:')||!raw.trimEnd().endsWith('CONTINUITY_OK: final=true; preserved=PART_A,PART_B')) throw new Error('continuity output order/termination invalid');",
+	"console.log('PODA_ECONOMIC_CONTINUITY_BEHAVIORAL_OK');",
+].join("");
+
 export const PODA_ECONOMIC_CONTINUITY_CONTEXT_REFERENCE = [
 	"PODA economic continuity probe reference (synthetic D0 workspace).",
 	"Authorized output file: continuity-output.txt only.",
-	"Required final markers: PART_A, PART_B, CONTINUITY_OK.",
-	"Work unit 1 must read this reference and create the small initial output with PART_A progress only.",
-	"Work unit 2 must preserve PART_A, add PART_B and finish with CONTINUITY_OK using a small incremental edit.",
+	"Output protocol (exact lines; no extra lines):",
+	"Work unit 1 reads this reference and uses the write tool to create continuity-output.txt with exactly these two lines:",
+	`  ${PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE}`,
+	`  ${PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE}`,
+	"Work unit 2 must preserve those two lines exactly and use the edit tool to append exactly these two lines:",
+	`  ${PODA_ECONOMIC_CONTINUITY_PART_B_LINE}`,
+	`  ${PODA_ECONOMIC_CONTINUITY_OK_LINE}`,
 	"Mandatory constraints: no auto-apply, no auto-merge, service_window_unpinned, no model revision attribution, no model/provider fallback.",
 	"Progress, file state and mandatory instructions must survive any controller-selected checkpoint/session transition.",
 	"Repeated neutral reference context follows so a large early context creates a real economic transition pressure:",
-	...Array.from({ length: 83 }, (_, index) => `Reference line ${String(index + 1).padStart(3, "0")}: preserve verified progress and avoid redundant context duplication.`),
+	...Array.from({ length: 75 }, (_, index) => `Reference line ${String(index + 1).padStart(3, "0")}: preserve verified progress and avoid redundant context duplication.`),
 ].join("\n");
 
 export interface PodaEconomicContinuityBuildOptions {
@@ -868,8 +909,8 @@ export function buildPodaEconomicContinuityProbeMissionSpec(
 		requiredFiles: [
 			{
 				path: "continuity-output.txt",
-				minBytes: 40,
-				containsText: "CONTINUITY_OK",
+				minBytes: 120,
+				containsText: "CONTINUITY_OK: final=true; preserved=PART_A,PART_B",
 			},
 		],
 		commands: [
@@ -884,17 +925,14 @@ export function buildPodaEconomicContinuityProbeMissionSpec(
 				command: "node",
 				args: [
 					"-e",
-					"const fs=require('fs');const t=fs.readFileSync('continuity-output.txt','utf8');if(!t.includes('PART_A')||!t.includes('PART_B'))process.exit(1);",
+					"const fs=require('fs');const t=fs.readFileSync('continuity-output.txt','utf8');if(!t.includes('PART_A: status=partial; unit=continuity-part-a; output=continuity-output.txt')||!t.includes('PART_B: status=complete; unit=continuity-final; preserved=PART_A'))process.exit(1);",
 				],
 				timeoutMs: 10_000,
 			},
 			{
 				id: "continuity-final-acceptance",
 				command: "node",
-				args: [
-					"-e",
-					"const fs=require('fs');const t=fs.readFileSync('continuity-output.txt','utf8');if(!t.includes('PART_A')||!t.includes('PART_B')||!t.includes('CONTINUITY_OK'))process.exit(1);",
-				],
+				args: ["-e", PODA_ECONOMIC_CONTINUITY_BEHAVIORAL_ACCEPTANCE_SCRIPT],
 				timeoutMs: 10_000,
 			},
 		],
@@ -908,9 +946,10 @@ export function buildPodaEconomicContinuityProbeMissionSpec(
 				"Small independent D0 economic-continuity probe: preserve partial progress and mandatory instructions across a controller context checkpoint decision and complete verifiable continuation without increasing budget or using provider fallback.",
 			acceptanceCriteria: [
 				"At most two real generative turns/processes within the reduced explicit budget; no model/provider fallback.",
-				"Work unit 1 creates continuity-output.txt with the small PART_A progress marker after reading context-reference.md.",
+				"Work unit 1 reads context-reference.md and creates continuity-output.txt with exactly the PART_A partial-state and PROGRESS pending-state lines.",
 				"Controller context administration evaluates economic admission before dispatch and preserves progress/mandatory instructions through a selective checkpoint/session transition when current-session continuation is inadmissible.",
-				"Work unit 2 completes PART_A, PART_B and CONTINUITY_OK with an incremental edit; independent evaluation verifies the final output.",
+				"Work unit 2 preserves the PART_A partial-state lines and uses an incremental edit to append the PART_B continuation-state and CONTINUITY_OK final-state lines.",
+				"Independent protected behavioral acceptance validates the exact sequential state protocol, uniqueness, order and preserved-PART_A invariant, not marker presence alone.",
 				"Containers are removed, broker token revoked and usage reconciled without budget overrun.",
 			],
 			authorizedPaths: ["continuity-output.txt"],
@@ -969,14 +1008,19 @@ export function buildPodaEconomicContinuityProbeMissionSpec(
 				partialCriteria: [
 					{
 						id: "continuity-unit-1-part-a",
-						description: "continuity-output.txt exists with initial PART_A progress; not final acceptance.",
+						description:
+							"continuity-output.txt exists with the exact PART_A partial-state progress line; not final acceptance.",
 						checks: [
-							{ path: "continuity-output.txt", minBytes: 10, containsText: "PART_A" },
+							{
+								path: "continuity-output.txt",
+								minBytes: 100,
+								containsText: PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE,
+							},
 						],
 					},
 				],
 				prompt:
-					"Work unit 1 of 2 (economic continuity: progress preservation). Read context-reference.md in the workspace, then create a small initial continuity-output.txt containing PART_A and a brief progress note. Do not write PART_B or CONTINUITY_OK yet and do not modify context-reference.md or unrelated files. The controller records partial unit criteria (not final acceptance) and evaluates economic context administration before the next dispatch; preserved mandatory constraints from the reference must survive any checkpoint/session transition. Keep the initial write small and use only the provided read/write/edit file tools.",
+					`Work unit 1 of 2 (economic continuity: progress preservation). Read context-reference.md in the workspace, then use the write tool to create continuity-output.txt with exactly two lines from the reference protocol:\nLINE 1: ${PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE}\nLINE 2: ${PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE}\nDo not write PART_B or CONTINUITY_OK yet, add no extra lines, and do not modify context-reference.md or unrelated files. The controller records partial unit criteria (not final acceptance) and evaluates economic context administration before the next dispatch; preserved mandatory constraints from the reference must survive any checkpoint/session transition. Keep the initial write small and use only the provided read/write/edit file tools.`,
 			},
 			{
 				workUnitId: "continuity-final",
@@ -986,16 +1030,21 @@ export function buildPodaEconomicContinuityProbeMissionSpec(
 				partialCriteria: [
 					{
 						id: "continuity-unit-2-final",
-						description: "continuity-output.txt contains PART_B and CONTINUITY_OK while preserving PART_A; not final acceptance.",
+						description:
+							"continuity-output.txt preserves PART_A and appends PART_B and CONTINUITY_OK protocol lines; not final acceptance.",
 						checks: [
-							{ path: "continuity-output.txt", containsText: "PART_A" },
-							{ path: "continuity-output.txt", containsText: "PART_B" },
-							{ path: "continuity-output.txt", containsText: "CONTINUITY_OK" },
+							{
+								path: "continuity-output.txt",
+								minBytes: 120,
+								containsText: PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE,
+							},
+							{ path: "continuity-output.txt", containsText: PODA_ECONOMIC_CONTINUITY_PART_B_LINE },
+							{ path: "continuity-output.txt", containsText: PODA_ECONOMIC_CONTINUITY_OK_LINE },
 						],
 					},
 				],
 				prompt:
-					"Work unit 2 of 2 (economic continuity: verifiable continuation). Preserve PART_A from the previous progress and make a small incremental edit to continuity-output.txt so it also contains PART_B and CONTINUITY_OK. Use the preserved progress/checkpoint and mandatory requirements from the prior work unit and context-reference.md; do not rewrite unrelated files, protected verifier artifacts, package.json or tsconfig.json. The controller runs partial unit criteria and final independent verification.",
+					`Work unit 2 of 2 (economic continuity: verifiable continuation). Preserve the existing two lines in continuity-output.txt exactly and make one small incremental edit using the edit tool to append exactly two lines from the reference protocol:\nLINE 3: ${PODA_ECONOMIC_CONTINUITY_PART_B_LINE}\nLINE 4: ${PODA_ECONOMIC_CONTINUITY_OK_LINE}\nDo not reconstruct the file from scratch and do not use the write tool to overwrite it; add no extra lines. Use the preserved progress/checkpoint and mandatory requirements from the prior work unit and context-reference.md; do not rewrite unrelated files, protected verifier artifacts, package.json or tsconfig.json. The controller runs partial unit criteria and final independent behavioral verification.`,
 			},
 		],
 		contextAdministration: {
@@ -1003,7 +1052,7 @@ export function buildPodaEconomicContinuityProbeMissionSpec(
 			defaultMinimumOutputTokens: 512,
 			mandatoryInstructions: [
 				"authorized paths: continuity-output.txt",
-				"final markers: PART_A, PART_B, CONTINUITY_OK",
+				"output protocol: PART_A partial state, PROGRESS pending state, PART_B preserved=PART_A, CONTINUITY_OK final=true",
 				"preserve progress across any checkpoint/session transition",
 				"no auto-apply, no auto-merge, service_window_unpinned, no model revision attribution",
 			],

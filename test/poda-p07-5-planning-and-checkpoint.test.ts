@@ -7,10 +7,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { evaluatePodaPartialCriteria } from "../src/poda/p07-5-mission-runtime.js";
 import {
+	PODA_ECONOMIC_CONTINUITY_BEHAVIORAL_ACCEPTANCE_SCRIPT,
 	PODA_ECONOMIC_CONTINUITY_BUDGET,
 	PODA_ECONOMIC_CONTINUITY_CONTEXT_REFERENCE,
 	PODA_ECONOMIC_CONTINUITY_MISSION_ID,
+	PODA_ECONOMIC_CONTINUITY_OK_LINE,
+	PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE,
+	PODA_ECONOMIC_CONTINUITY_PART_B_LINE,
 	PODA_ECONOMIC_CONTINUITY_POLICY,
+	PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE,
 } from "../src/poda/p07-5-first-mission.js";
 import {
 	PODA_R5_CANDIDATE_ORIGINAL_SHA256,
@@ -57,6 +62,57 @@ test("incremental planning partial criteria are evaluated separately from final 
 	assert.equal(results[1]?.note, "partial_unit_criterion_not_final_acceptance");
 	assert.equal(results[2]?.passed, false);
 	assert.equal(results[2]?.checks[0]?.exists, false);
+});
+
+test("economic continuity behavioral acceptance rejects marker-only output and validates exact sequential PART_A to PART_B protocol", () => {
+	const workspace = mkdtempSync(join(tmpdir(), "poda-continuity-behavior-"));
+	const runAcceptance = (content: string) => {
+		writeFileSync(join(workspace, "continuity-output.txt"), content, "utf8");
+		return spawnSync(process.execPath, ["-e", PODA_ECONOMIC_CONTINUITY_BEHAVIORAL_ACCEPTANCE_SCRIPT], {
+			cwd: workspace,
+			encoding: "utf8",
+			timeout: 30_000,
+		});
+	};
+	const markerOnly = runAcceptance("PART_A\nPART_B\nCONTINUITY_OK\n");
+	assert.notEqual(markerOnly.status, 0);
+	const exact = [
+		PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE,
+		PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE,
+		PODA_ECONOMIC_CONTINUITY_PART_B_LINE,
+		PODA_ECONOMIC_CONTINUITY_OK_LINE,
+	].join("\n");
+	const accepted = runAcceptance(`${exact}\n`);
+	assert.equal(accepted.status, 0, `${accepted.stdout}\n${accepted.stderr}`);
+	assert.match(accepted.stdout, /PODA_ECONOMIC_CONTINUITY_BEHAVIORAL_OK/);
+	const duplicate = runAcceptance(
+		[
+			PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE,
+			PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE,
+			PODA_ECONOMIC_CONTINUITY_PART_B_LINE,
+			PODA_ECONOMIC_CONTINUITY_PART_B_LINE,
+			PODA_ECONOMIC_CONTINUITY_OK_LINE,
+		].join("\n"),
+	);
+	assert.notEqual(duplicate.status, 0);
+	const wrongState = runAcceptance(
+		[
+			PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE.replace("status=partial", "status=complete"),
+			PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE,
+			PODA_ECONOMIC_CONTINUITY_PART_B_LINE,
+			PODA_ECONOMIC_CONTINUITY_OK_LINE,
+		].join("\n"),
+	);
+	assert.notEqual(wrongState.status, 0);
+	const reordered = runAcceptance(
+		[
+			PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE,
+			PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE,
+			PODA_ECONOMIC_CONTINUITY_OK_LINE,
+			PODA_ECONOMIC_CONTINUITY_PART_B_LINE,
+		].join("\n"),
+	);
+	assert.notEqual(reordered.status, 0);
 });
 
 test("untrusted candidate checkpoint preserves provenance/sha, validates sanitization and requires explicit future authorization to materialize", () => {
@@ -214,6 +270,12 @@ test("prepare-continuity-probe prepares one small inactive reduced-budget econom
 		workspace: { kind: string; initialFiles: Record<string, string> };
 		executor: { maxOutputTokensPerRequest: number; reasoning: { requested: { effort: string } } };
 		upstream: { mode: string; activation: unknown };
+		verification: {
+			criteria: {
+				commands: Array<{ id: string; args: string[] }>;
+				requiredFiles: Array<{ path: string; minBytes?: number; containsText?: string }>;
+			};
+		};
 	};
 	const activation = JSON.parse(readFileSync(activationPath, "utf8")) as { runId: string };
 	assert.equal(plan.status, "prepared_inactive_ready_for_activation");
@@ -245,7 +307,28 @@ test("prepare-continuity-probe prepares one small inactive reduced-budget econom
 		Buffer.byteLength(spec.workspace.initialFiles["context-reference.md"] ?? "", "utf8") > 6000,
 		true,
 	);
-	assert.equal(PODA_ECONOMIC_CONTINUITY_CONTEXT_REFERENCE.includes("CONTINUITY_OK"), true);
+	assert.equal(PODA_ECONOMIC_CONTINUITY_CONTEXT_REFERENCE.includes(PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE), true);
+	assert.equal(PODA_ECONOMIC_CONTINUITY_CONTEXT_REFERENCE.includes(PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE), true);
+	assert.equal(PODA_ECONOMIC_CONTINUITY_CONTEXT_REFERENCE.includes(PODA_ECONOMIC_CONTINUITY_PART_B_LINE), true);
+	assert.equal(PODA_ECONOMIC_CONTINUITY_CONTEXT_REFERENCE.includes(PODA_ECONOMIC_CONTINUITY_OK_LINE), true);
+	assert.equal(spec.turns[0]?.prompt.includes(PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE), true);
+	assert.equal(spec.turns[1]?.prompt.includes(PODA_ECONOMIC_CONTINUITY_PART_B_LINE), true);
+	assert.equal(spec.turns[1]?.prompt.includes(PODA_ECONOMIC_CONTINUITY_OK_LINE), true);
+	const acceptanceCommand = spec.verification.criteria.commands.find(
+		(command) => command.id === "continuity-final-acceptance",
+	);
+	assert.ok(acceptanceCommand);
+	assert.equal(acceptanceCommand.args.join(" ").includes("PODA_ECONOMIC_CONTINUITY_BEHAVIORAL_OK"), true);
+	assert.equal(acceptanceCommand.args.join(" ").includes("PART_B behavioral continuation invalid"), true);
+	assert.equal(
+		spec.verification.criteria.commands.some(
+			(command) =>
+				command.id === "continuity-progress-test" &&
+				command.args.join(" ").includes(PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE),
+		),
+		true,
+	);
+	assert.equal(spec.verification.criteria.requiredFiles[0]?.containsText, PODA_ECONOMIC_CONTINUITY_OK_LINE);
 	assert.equal(spec.executor.maxOutputTokensPerRequest, 2048);
 	assert.equal(spec.executor.reasoning.requested.effort, "off");
 	assert.equal(spec.upstream.mode, "real_provider");

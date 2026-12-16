@@ -118,11 +118,20 @@ One small independent inactive probe is prepared via
 
 - Mission ID `poda-economic-continuity-probe-d0`, two turns/processes, 50k gross / 15k new tokens,
   240s, 40 native events, $0 additional, 1pp/0.5pp caps, 20/25 reserves, reasoning `off`.
-- Covers a small initial `PART_A` write, a controller economic checkpoint/session transition that
-  preserves progress and mandatory instructions, and an incremental completion with `PART_B` and
-  `CONTINUITY_OK` under independent verification.
-- Prepared artifacts are inactive (`prepared_inactive_ready_for_activation` or pending operator),
-  `futureHumanAuthorizationRequired: true`, `approvalPhrase:
+- Covers a small initial `PART_A` partial-state write (`PART_A` + `PROGRESS` lines), a controller
+  economic checkpoint/session transition that preserves file hash and mandatory instructions, and
+  an incremental `edit` continuation appending the exact `PART_B` continuation-state and
+  `CONTINUITY_OK` final-state protocol lines.
+- Independent behavioral acceptance (`continuity-final-acceptance`) parses the sequential state
+  protocol, rejects marker-only/duplicate/reordered output and checks preserved-PART_A semantics;
+  it does not accept marker presence alone.
+- Pressure classification: the large neutral `context-reference.md` fixture **experimentally
+  induces** the economic transition pressure; it does not arise from natural discovery consumption.
+- Operational handoff: `scripts/poda-p07-5/bind-continuity-probe-authorization.ps1`,
+  `scripts/poda-p07-5/test-continuity-probe-preinference.ps1` and the external operator procedure
+  prepared under `poda-runs/p07-5/economic-continuity-probe/`.
+- Prepared artifacts are inactive (`prepared_pending_operator_authorization` or ready-for-activation
+  after manual binding), `futureHumanAuthorizationRequired: true`, `approvalPhrase:
   APPROVE-ECONOMIC-CONTINUITY-PROBE-BUDGET`, no real authorization created and not executed.
 
 ## 7. Offline verification (H)

@@ -21,6 +21,12 @@ import {
 } from "../../dist/src/poda/p07-5-build-identity.js";
 import { buildPodaLiveActivationTemplate } from "../../dist/src/poda/p07-5-live-readiness.js";
 import { buildPodaLiveAuthorization } from "../../dist/src/poda/p07-5-live-authorization.js";
+import {
+	PODA_ECONOMIC_CONTINUITY_OK_LINE,
+	PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE,
+	PODA_ECONOMIC_CONTINUITY_PART_B_LINE,
+	PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE,
+} from "../../dist/src/poda/p07-5-first-mission.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "..", "..");
@@ -92,7 +98,20 @@ const prepareChecks = {
 	prepare_fixture_context_reference:
 		preparedSpec.workspace?.kind === "fixture" &&
 		Buffer.byteLength(preparedSpec.workspace?.initialFiles?.["context-reference.md"] ?? "", "utf8") > 6000 &&
+		preparedSpec.workspace?.initialFiles?.["context-reference.md"]?.includes(PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE) &&
+		preparedSpec.workspace?.initialFiles?.["context-reference.md"]?.includes(PODA_ECONOMIC_CONTINUITY_OK_LINE) &&
 		preparedSpec.contextAdministration?.enabled === true,
+	prepare_behavioral_acceptance:
+		preparedSpec.verification?.criteria?.commands?.some(
+			(command) =>
+				command.id === "continuity-final-acceptance" &&
+				command.args?.some(
+					(arg) =>
+						arg.includes("PODA_ECONOMIC_CONTINUITY_BEHAVIORAL_OK") &&
+						arg.includes("PART_B behavioral continuation invalid") &&
+						arg.includes("CONTINUITY_OK behavioral state invalid"),
+				),
+		),
 	prepare_reasoning_off_profile:
 		preparedSpec.executor?.reasoning?.requested?.effort === "off" &&
 		preparedSpec.executor?.reasoning?.requested?.wireParameter?.value === "off" &&
@@ -163,7 +182,16 @@ spec.upstream = {
 		},
 		{
 			type: "tool_calls",
-			toolCalls: [{ id: "call_write_part_a", name: "write", arguments: { path: "continuity-output.txt", content: "PART_A initial progress\n" } }],
+			toolCalls: [
+				{
+					id: "call_write_part_a",
+					name: "write",
+					arguments: {
+						path: "continuity-output.txt",
+						content: `${PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE}\n${PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE}\n`,
+					},
+				},
+			],
 			usage: { input: 100, cached: 0, output: 20 },
 		},
 		{
@@ -175,7 +203,16 @@ spec.upstream = {
 		{ type: "message", text: "Attempt 1 preserved PART_A but ended with a truncated tool call.", usage: { input: 80, cached: 0, output: 10 } },
 		{
 			type: "tool_calls",
-			toolCalls: [{ id: "call_write_continuation", name: "write", arguments: { path: "continuity-output.txt", content: "PART_A initial progress\nPART_B continued\nCONTINUITY_OK\n" } }],
+			toolCalls: [
+				{
+					id: "call_write_continuation",
+					name: "write",
+					arguments: {
+						path: "continuity-output.txt",
+						content: `${PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE}\n${PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE}\n${PODA_ECONOMIC_CONTINUITY_PART_B_LINE}\n${PODA_ECONOMIC_CONTINUITY_OK_LINE}\n`,
+					},
+				},
+			],
 			usage: { input: 120, cached: 0, output: 24 },
 		},
 		{ type: "message", text: "Checkpoint continuation completed PART_B and CONTINUITY_OK.", usage: { input: 30, cached: 0, output: 8 } },
