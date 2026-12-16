@@ -60,6 +60,7 @@ let rejectedRequests = 0;
 let completedRequests = 0;
 let cancelledRequests = 0;
 let pausedRequests = 0;
+let statusPending = false;
 // Preventive pause: the policies are fixed in the read-only mission config. The
 // controller only selects one and releases the next epoch. A pause, or the
 // absence of a release, holds every later request until that happens.
@@ -125,9 +126,14 @@ function writeStatus() {
     },
     updatedAt: nowIso()
   };
-  const tmp = STATUS_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(status, null, 2));
-  fs.renameSync(tmp, STATUS_FILE);
+  // On Windows the rename fails while the controller reads the file. The control
+  // poll writes it again, so a busy file never drops a command or a request.
+  try {
+    const tmp = STATUS_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(status, null, 2));
+    fs.renameSync(tmp, STATUS_FILE);
+    statusPending = false;
+  } catch (_) { statusPending = true; }
 }
 
 function record(entry) {
@@ -211,12 +217,15 @@ function evaluatePreventivePause(input) {
 }
 
 function pollControl() {
+  if (statusPending) writeStatus();
   try {
     if (!fs.existsSync(CONTROL_FILE)) return;
     const text = fs.readFileSync(CONTROL_FILE, 'utf8');
-    if (text.length <= controlOffset) return;
-    const chunk = text.slice(controlOffset);
-    controlOffset = text.length;
+    // A command counts as read only once its whole line has arrived.
+    const end = text.lastIndexOf('\n') + 1;
+    if (end <= controlOffset) return;
+    const chunk = text.slice(controlOffset, end);
+    controlOffset = end;
     for (const line of chunk.split('\n')) {
       const trimmed = line.trim();
       if (!trimmed) continue;

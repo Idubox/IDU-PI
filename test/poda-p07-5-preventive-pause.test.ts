@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -117,6 +117,13 @@ async function startBroker(options: {
 	return {
 		readStatus,
 		command,
+		/** Makes every status write fail until the returned function runs. */
+		blockStatus(): () => void {
+			const blocker = join(state, "status.json.tmp");
+			mkdirSync(blocker);
+			return () => rmdirSync(blocker);
+		},
+		rawCommand: (text: string): void => appendFileSync(join(control, "commands.jsonl"), text),
 		async release(policyId: string, epoch: number) {
 			command({ cmd: "preventive_release", policyId, epoch });
 			return until(() => {
@@ -212,6 +219,28 @@ test("broker stays paused until the controller releases the next epoch", async (
 		assert.equal((await broker.send(10)).status, 422);
 		assert.equal(broker.readStatus()?.preventivePause?.epoch, 1);
 		await broker.release("big", 2);
+		assert.equal((await broker.send(10)).status, 200);
+	} finally {
+		await broker.stop();
+	}
+});
+
+test("broker loses no command when its status cannot be written or a command arrives in two parts", async () => {
+	const broker = await startBroker({
+		preventivePause: brokerConfig({ big: { bodyWatermarkBytes: 4096, minimumUsefulOutputTokens: null } }),
+	});
+	const wait = () => new Promise((resolve) => setTimeout(resolve, 250));
+	const release = (epoch: number) => `${JSON.stringify({ cmd: "preventive_release", policyId: "big", epoch })}\n`;
+	try {
+		const unblock = broker.blockStatus();
+		broker.rawCommand(release(1) + release(2));
+		await wait();
+		unblock();
+		await until(() => broker.readStatus()?.preventivePause?.epoch === 2, 3000);
+		broker.rawCommand(release(3).slice(0, 20));
+		await wait();
+		broker.rawCommand(release(3).slice(20));
+		await until(() => broker.readStatus()?.preventivePause?.epoch === 3, 3000);
 		assert.equal((await broker.send(10)).status, 200);
 	} finally {
 		await broker.stop();
