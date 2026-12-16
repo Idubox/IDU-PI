@@ -285,7 +285,7 @@ export function evaluatePodaProjectAdmission(params: {
 	if (summary.headSha256 !== link.expectedHeadSha256) {
 		reasons.push("project ledger changed after this mission was prepared; prepare and authorize it again");
 	}
-	if (entries.some((entry) => entry.kind !== "closed" && entry.authorizationReference === params.authorizationReference)) {
+	if (entries.some((entry) => entry.kind !== "closed" && entry.authorizationReference.trim() === params.authorizationReference.trim())) {
 		reasons.push(`authorization ${params.authorizationReference} was already used in this project`);
 	}
 	const raise = link.capsRaiseAuthorizationReference?.trim();

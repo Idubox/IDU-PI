@@ -61,6 +61,9 @@ let completedRequests = 0;
 let cancelledRequests = 0;
 let pausedRequests = 0;
 let statusPending = false;
+let statusWriteFailures = 0;
+// Last sync request of the controller: it proves that a status is not an old one.
+let syncId = 0;
 // Preventive pause: the policies are fixed in the read-only mission config. The
 // controller only selects one and releases the next epoch. A pause, or the
 // absence of a release, holds every later request until that happens.
@@ -124,6 +127,8 @@ function writeStatus() {
       remainingGross: Math.max(0, CONFIG.budget.maxGrossTokens - settled.gross - reserved.gross),
       remainingNewTokens: Math.max(0, CONFIG.budget.maxNewTokens - settled.newTokens - reserved.newTokens)
     },
+    syncId,
+    statusWriteFailures,
     updatedAt: nowIso()
   };
   // On Windows the rename fails while the controller reads the file. The control
@@ -133,7 +138,7 @@ function writeStatus() {
     fs.writeFileSync(tmp, JSON.stringify(status, null, 2));
     fs.renameSync(tmp, STATUS_FILE);
     statusPending = false;
-  } catch (_) { statusPending = true; }
+  } catch (_) { statusPending = true; statusWriteFailures += 1; }
 }
 
 function record(entry) {
@@ -231,7 +236,9 @@ function pollControl() {
       if (!trimmed) continue;
       let cmd;
       try { cmd = JSON.parse(trimmed); } catch (_) { continue; }
+      if (!cmd || typeof cmd !== 'object') continue;
       if (cmd.cmd === 'revoke') { revoked = true; }
+      else if (cmd.cmd === 'sync') { if (Number.isInteger(cmd.id)) syncId = cmd.id; }
       else if (cmd.cmd === 'preventive_release') { releasePreventive(cmd); }
       else if (cmd.cmd === 'cancel') {
         cancelled = true;
@@ -240,7 +247,7 @@ function pollControl() {
       } else if (cmd.cmd === 'close') {
         closeRequested = true;
         stopInFlight('broker_close');
-        setTimeout(() => process.exit(0), 120);
+        setTimeout(() => { if (statusPending) writeStatus(); process.exit(0); }, 120);
       }
       writeStatus();
     }
@@ -1483,6 +1490,9 @@ export interface PodaBrokerStatus {
 		remainingGross?: number;
 		remainingNewTokens?: number;
 	};
+	readonly closeRequested?: boolean;
+	readonly syncId?: number;
+	readonly statusWriteFailures?: number;
 	readonly updatedAt?: string;
 }
 
@@ -1553,6 +1563,8 @@ export interface PodaOperationalBroker {
 	requestClose(): void;
 	readAccounting(): PodaBrokerAccountingRecord[];
 	readStatus(): PodaBrokerStatus | null;
+	/** Final figures of the requests so far, or null when the broker did not confirm them in time. */
+	settle(timeoutMs?: number): Promise<PodaBrokerStatus | null>;
 	inspect(): Promise<Record<string, unknown> | null>;
 	stop(): Promise<PodaBrokerCleanupEvidence>;
 }
@@ -1563,6 +1575,28 @@ function sha256Hex(value: string): string {
 
 function appendCommand(controlDir: string, command: Record<string, unknown>): void {
 	appendFileSync(join(controlDir, "commands.jsonl"), `${JSON.stringify(command)}\n`, "utf8");
+}
+
+let lastSyncId = 0;
+
+/**
+ * Asks for a new status and waits for it. `status.json` alone may be old,
+ * because the broker cannot always replace a file that is being read.
+ */
+export async function settlePodaBroker(params: {
+	readonly send: (command: Record<string, unknown>) => void;
+	readonly readStatus: () => PodaBrokerStatus | null;
+	readonly timeoutMs: number;
+}): Promise<PodaBrokerStatus | null> {
+	const id = (lastSyncId += 1);
+	params.send({ cmd: "sync", id });
+	const deadline = Date.now() + params.timeoutMs;
+	while (Date.now() < deadline) {
+		const status = params.readStatus();
+		if (status?.syncId === id && status.active === 0) return status;
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+	return null;
 }
 
 function readJsonLines<T>(filePath: string): T[] {
@@ -1828,6 +1862,13 @@ export async function startPodaOperationalBroker(
 			} catch {
 				return null;
 			}
+		},
+		settle(timeoutMs = 2500) {
+			return settlePodaBroker({
+				send: (command) => appendCommand(controlDir, command),
+				readStatus: broker.readStatus,
+				timeoutMs,
+			});
 		},
 		async inspect() {
 			const res = await docker(["inspect", containerName]);

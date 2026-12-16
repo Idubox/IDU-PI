@@ -112,7 +112,7 @@ test("the project keeps adding failed missions, and one that never closed counts
 test("a used authorization, an outdated ledger head and an edited ledger are refused", () => {
 	const { path, link } = project();
 	const prepared = link();
-	for (const used of ["auth-r6"]) {
+	for (const used of ["auth-r6", " auth-r6 "]) {
 		assert.match(evaluatePodaProjectAdmission({ link: prepared, authorizationReference: used, budget }).join(), /already used/);
 	}
 	openPodaProjectMission({ link: prepared, missionId: "m1", authorizationReference: "auth-1", budget, at: AT });

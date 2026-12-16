@@ -1584,8 +1584,12 @@ export async function runPodaV01Mission(options: {
 			};
 		}
 	}
+	/** The broker never confirmed its final figures: what was read may be too low. */
+	let usageUnconfirmed = false;
 	const closeProject = (result: PodaV01MissionResult): void => {
 		if (!spec.project || !projectEntry) return;
+		// Left open, the mission counts in the project with its whole budget.
+		if (usageUnconfirmed) return;
 		const entry = closePodaProjectMission({
 			link: spec.project,
 			opened: projectEntry,
@@ -2642,7 +2646,7 @@ export async function runPodaV01Mission(options: {
 			});
 			verificationResults.push(result.verification ?? null);
 			const executorResponse = recordedResponses[index] ?? null;
-			if (broker) await waitForBrokerSettled(broker);
+			const settledStatus = broker ? await broker.settle() : null;
 			const turnAccounting = broker
 				? broker.readAccounting().slice(turnAccountingStartIndex)
 				: [];
@@ -2803,9 +2807,9 @@ export async function runPodaV01Mission(options: {
 						: {}),
 				});
 				savePodaBudgetLedger(ledgerPath, ledger, now());
-				const brokerStatusNow = broker.readStatus();
-				const settledGross = brokerStatusNow?.budget?.settledGross;
-				const settledNew = brokerStatusNow?.budget?.settledNewTokens;
+				// Only a confirmed status replaces the figures of the executor.
+				const settledGross = settledStatus?.budget?.settledGross;
+				const settledNew = settledStatus?.budget?.settledNewTokens;
 				if (typeof settledGross === "number") ledger.usage.grossTokens = settledGross;
 				if (typeof settledNew === "number") ledger.usage.newTokens = settledNew;
 				savePodaBudgetLedger(ledgerPath, ledger, now());
@@ -3064,7 +3068,7 @@ export async function runPodaV01Mission(options: {
 					else correctivePauses += 1;
 					pausesWithoutProgress = assessment.effectiveContentChange ? 0 : pausesWithoutProgress + 1;
 					// 1. Reconcile requests and tools. 2. Progress was verified above.
-					const brokerStatus = broker.readStatus();
+					const brokerStatus = settledStatus;
 					const toolCalls = mergedRequestTelemetry.reduce(
 						(sum, record) => ({
 							complete: sum.complete + (record.toolCalls.complete ?? 0),
@@ -3296,7 +3300,7 @@ export async function runPodaV01Mission(options: {
 				terminal: finalizedLedger.terminalConditions.at(-1) ?? null,
 			});
 		}
-		await waitForBrokerSettled(broker);
+		let statusSnapshot = await broker.settle();
 		let accounting = broker.readAccounting();
 		const brokerRejections = accounting.filter((record) => record.status === "rejected");
 		for (const rejection of brokerRejections) {
@@ -3319,20 +3323,12 @@ export async function runPodaV01Mission(options: {
 				reasons.push("real provider call was not observed");
 			}
 		}
-		let statusSnapshot = broker.readStatus();
 		if (cancelReason) {
 			broker.cancel(cancelReason);
 			broker.revoke(cancelReason);
 			emit("cancellation", { reason: cancelReason });
-			await waitForBrokerSettled(broker);
+			statusSnapshot = await broker.settle();
 			accounting = broker.readAccounting();
-			statusSnapshot = broker.readStatus();
-			const postCancelStatus = statusSnapshot;
-			const cancelledGross = postCancelStatus?.budget?.settledGross;
-			const cancelledNew = postCancelStatus?.budget?.settledNewTokens;
-			if (typeof cancelledGross === "number") ledger.usage.grossTokens = cancelledGross;
-			if (typeof cancelledNew === "number") ledger.usage.newTokens = cancelledNew;
-			savePodaBudgetLedger(ledgerPath, ledger, now());
 			const image = await docker(["image", "inspect", "--format", "{{.Id}}", spec.executor.imageTag ?? "node:24"]);
 			tokenRevocationEvidence = await runRevocationProbe({
 				docker,
@@ -3345,6 +3341,15 @@ export async function runPodaV01Mission(options: {
 		} else {
 			broker.revoke("mission_complete");
 			emit("capability_token_revoked", { reason: "mission_complete" });
+		}
+		if (statusSnapshot) {
+			ledger.usage.grossTokens = statusSnapshot.budget?.settledGross ?? ledger.usage.grossTokens;
+			ledger.usage.newTokens = statusSnapshot.budget?.settledNewTokens ?? ledger.usage.newTokens;
+			savePodaBudgetLedger(ledgerPath, ledger, now());
+		} else {
+			usageUnconfirmed = true;
+			reasons.push("broker did not confirm its final figures; the recorded usage may be too low");
+			statusSnapshot = broker.readStatus();
 		}
 		let billingEvidence: PodaLiveBillingCycleEvidence | null = liveContext?.billing.evidence() ?? null;
 		if (liveContext) {
@@ -3766,15 +3771,6 @@ export async function runPodaV01Mission(options: {
 		if (broker && !brokerCleanup) {
 			await broker.stop().catch(() => null);
 		}
-	}
-}
-
-async function waitForBrokerSettled(broker: PodaOperationalBroker, timeoutMs = 2500): Promise<void> {
-	const deadline = Date.now() + timeoutMs;
-	while (Date.now() < deadline) {
-		const status = broker.readStatus();
-		if ((status?.active ?? 0) === 0) return;
-		await new Promise((resolve) => setTimeout(resolve, 50));
 	}
 }
 

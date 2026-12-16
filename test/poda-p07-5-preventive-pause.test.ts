@@ -12,6 +12,7 @@ import {
 } from "../src/poda/p07-5-causal-recovery-ledger.js";
 import {
 	P07_5_BROKER_SCRIPT,
+	settlePodaBroker,
 	type PodaBrokerAccountingRecord,
 	type PodaBrokerScriptStep,
 	type PodaBrokerStatus,
@@ -100,6 +101,7 @@ async function startBroker(options: {
 		env: { ...process.env, PODA_BROKER_CONFIG: configPath, PODA_BROKER_STATE: state, PODA_BROKER_CONTROL: control },
 		stdio: ["ignore", "pipe", "inherit"],
 	});
+	const exited = new Promise((resolve) => child.once("close", resolve));
 	let log = "";
 	child.stdout.on("data", (chunk) => {
 		log += String(chunk);
@@ -115,6 +117,7 @@ async function startBroker(options: {
 	const command = (value: Record<string, unknown>): void =>
 		appendFileSync(join(control, "commands.jsonl"), `${JSON.stringify(value)}\n`);
 	return {
+		exited,
 		readStatus,
 		command,
 		/** Makes every status write fail until the returned function runs. */
@@ -152,7 +155,7 @@ async function startBroker(options: {
 		},
 		async stop() {
 			child.kill("SIGKILL");
-			await new Promise((resolve) => child.once("close", resolve));
+			await exited;
 		},
 	};
 }
@@ -242,6 +245,41 @@ test("broker loses no command when its status cannot be written or a command arr
 		broker.rawCommand(release(3).slice(20));
 		await until(() => broker.readStatus()?.preventivePause?.epoch === 3, 3000);
 		assert.equal((await broker.send(10)).status, 200);
+	} finally {
+		await broker.stop();
+	}
+});
+
+test("the controller accepts only a broker status written after it asked for one", async () => {
+	const broker = await startBroker({});
+	const settle = (timeoutMs: number) =>
+		settlePodaBroker({ send: broker.command, readStatus: broker.readStatus, timeoutMs });
+	try {
+		assert.equal((await settle(3000))?.budget?.settledGross, 0);
+		const unblock = broker.blockStatus();
+		assert.equal((await broker.send(100)).status, 200);
+		// The file still says that nothing was spent: that is not an answer.
+		assert.equal(broker.readStatus()?.budget?.settledGross, 0);
+		assert.equal(await settle(400), null);
+		unblock();
+		const settled = await settle(3000);
+		assert.equal(settled?.budget?.settledGross, 1010);
+		assert.ok((settled?.statusWriteFailures ?? 0) > 0);
+	} finally {
+		await broker.stop();
+	}
+});
+
+test("broker writes its last status before it exits and a malformed command does not drop the next one", async () => {
+	const broker = await startBroker({});
+	try {
+		broker.rawCommand(`null\n7\n${JSON.stringify({ cmd: "revoke" })}\n`);
+		await until(() => broker.readStatus()?.revoked === true, 3000);
+		const unblock = broker.blockStatus();
+		broker.command({ cmd: "close" });
+		setTimeout(unblock, 105);
+		await broker.exited;
+		assert.equal(broker.readStatus()?.closeRequested, true);
 	} finally {
 		await broker.stop();
 	}
