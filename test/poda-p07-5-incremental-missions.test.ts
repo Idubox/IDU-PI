@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -16,6 +17,8 @@ import {
 	type PodaProjectLink,
 	type PodaProjectUsage,
 } from "../src/poda/p07-5-incremental-missions.js";
+import { runDocker } from "../src/lab.js";
+import { OBSERVER_UNIT_FILES } from "./fixtures/poda-observer-units.js";
 
 const AT = "2026-12-16T00:00:00.000Z";
 const usage = (newTokens: number): PodaProjectUsage => ({
@@ -156,4 +159,60 @@ test("a checkpoint carries several files as untrusted work and refuses changed, 
 	save(join(root, "c3"));
 	writeFileSync(join(root, "c3/files", paths[0]!), "changed");
 	assert.throws(() => restore({ checkpointDir: join(root, "c3") }), /file hash does not match/);
+});
+
+test("the preparation script plans only the pending units, starts from the real spending and leaves the mission inactive", async (t) => {
+	if ((await runDocker(["version", "--format", "{{.Server.Version}}"])).code !== 0) return t.skip("Docker daemon unavailable");
+	const root = mkdtempSync(join(tmpdir(), "poda-prepare-step-"));
+	const script = (...args: string[]) =>
+		spawnSync(process.execPath, [join(process.cwd(), "scripts/poda-p07-5/prepare-observer-step.mjs"), ...args], { encoding: "utf8" });
+	const ledger = join(root, "ledger.jsonl");
+	const started = JSON.parse(script("init-ledger", "--ledger", ledger).stdout) as { spent: PodaProjectUsage; missions: number };
+	assert.deepEqual([started.missions, started.spent.grossTokens, started.spent.newTokens], [4, 304_040, 103_592]);
+
+	const missionDir = join(root, "mission");
+	const model = "src/poda/observer/observer-model.ts";
+	mkdirSync(join(missionDir, "workspace/src/poda/observer"), { recursive: true });
+	writeFileSync(join(missionDir, "workspace", model), OBSERVER_UNIT_FILES.helpers[model]!);
+	writeFileSync(
+		join(missionDir, "mission-result.json"),
+		JSON.stringify({ missionId: "m", status: "failed", authorization: { authorizationReference: "auth-m" } }),
+	);
+	const saved = JSON.parse(script("checkpoint", "--mission-dir", missionDir, "--output", join(root, "checkpoint")).stdout) as {
+		manifestSha256: string;
+	};
+	const revision = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+	const prepare = (output: string, capNew: string, authorize = "STEP-1") =>
+		script(
+			"prepare", "--approved-revision", revision, "--checkpoint", join(root, "checkpoint"),
+			"--checkpoint-sha256", saved.manifestSha256, "--ledger", ledger, "--cap-gross", "1000000", "--cap-new", capNew,
+			"--operator", "operator-test", "--authorize", authorize, "--output", join(root, output),
+			"--pi-package", "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+		);
+	const ledgerBefore = readFileSync(ledger, "utf8");
+	const ran = prepare("step-1", "300000");
+	assert.equal(ran.status, 0, ran.stderr);
+	const plan = JSON.parse(ran.stdout) as { status: string; alreadySatisfied: string[]; missions: { workUnitIds: string[] }[]; missionFile: string };
+	assert.equal(plan.status, "prepared_inactive_requires_operator_authorization");
+	assert.deepEqual(plan.alreadySatisfied, ["observer-helpers"]);
+	assert.deepEqual(plan.missions.map((mission) => mission.workUnitIds), [
+		["observer-build-view", "observer-apply-event"],
+		["observer-render", "observer-html"],
+		["observer-index", "observer-tests"],
+	]);
+	const spec = JSON.parse(readFileSync(plan.missionFile, "utf8")) as {
+		upstream: { activation: unknown };
+		missionContract: { acceptanceCriteria: string[] };
+		project: PodaProjectLink;
+	};
+	assert.equal(spec.upstream.activation, null);
+	assert.match(spec.missionContract.acceptanceCriteria[0]!, /^Partial step, not acceptance of the observer/);
+	assert.equal(spec.project.checkpointManifestSha256, saved.manifestSha256);
+	assert.equal(readFileSync(ledger, "utf8"), ledgerBefore);
+
+	const overCap = prepare("step-2", "150000");
+	assert.equal(overCap.status, 1);
+	assert.match(overCap.stderr, /project cap for new tokens exceeded: 103592 already counted \+ 60000/);
+	assert.match(prepare("step-3", "300000", "PODA-SELFDEV-OBSERVER-006").stderr, /already used/);
+	assert.equal(existsSync(join(root, "step-2/mission.json")), false);
 });

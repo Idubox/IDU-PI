@@ -255,10 +255,12 @@ writeFileSync(
 // verdict, so they run without the unit checks and the preventive pause. Both are covered
 // end to end by test/poda-p07-5-observer-missions.test.ts and poda-p07-5-adaptive-mission.test.ts.
 function withoutUnitChecks(turns) {
-	return JSON.parse(JSON.stringify(turns)).map((turn) => ({
+	const plain = turns.map((turn) => ({
 		...turn,
 		partialCriteria: turn.partialCriteria?.map(({ moduleChecks: _checks, ...criterion }) => criterion),
 	}));
+	// Drops undefined keys: the authorization hash is computed from the same value the file holds.
+	return JSON.parse(JSON.stringify(plain));
 }
 
 function buildScenarioSpec(name, options) {
