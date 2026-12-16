@@ -55,6 +55,14 @@ function check(root: string, checks: readonly PodaWorkUnitModuleCheck[]) {
 	return checks.map((entry) => evaluatePodaUnitProbe(entry, facts.checks.find((fact) => fact.id === entry.id)));
 }
 
+/** Containers of these runs only: other test files check units at the same time. */
+async function leftContainers(evidenceDirs: readonly string[]): Promise<string[]> {
+	const names = evidenceDirs.flatMap((dir) => readdirSync(dir)).map((entry) => entry.replace(/^probe-/, "poda-unit-check-"));
+	assert.ok(names.length >= evidenceDirs.length);
+	const existing = (await runDocker(["ps", "-a", "--format", "{{.Names}}"])).out.split(/\r?\n/);
+	return names.filter((name) => existing.includes(name));
+}
+
 const unit = (id: string): readonly PodaWorkUnitModuleCheck[] => PODA_OBSERVER_UNIT_CHECKS[id]!;
 const { helpers, buildView, applyEvent, render, html, index, tests } = OBSERVER_UNIT_FILES;
 
@@ -195,30 +203,30 @@ test("expected values never reach the container, and a check that could not run 
 test("cancelling the mission ends a check that does not finish and removes its container", async (t) => {
 	if ((await runDocker(["version", "--format", "{{.Server.Version}}"])).code !== 0) return t.skip("Docker daemon unavailable");
 	const started = Date.now();
+	const evidenceDir = mkdtempSync(join(tmpdir(), "poda-unit-evidence-"));
 	const [result] = await runPodaWorkUnitModuleChecks({
 		checks: unit("observer-helpers"),
 		workspacePath: workspace({ [MODEL]: `${helpers[MODEL]}\nwhile (known(0).value === 0) { /* never ends */ }\n` }),
 		dependencySourceDir: DEPENDENCIES,
-		evidenceDir: mkdtempSync(join(tmpdir(), "poda-unit-evidence-")),
+		evidenceDir,
 		signal: AbortSignal.timeout(6_000),
 	});
 	assert.deepEqual([result!.conclusive, result!.passed], [false, false]);
 	assert.match(result!.failures.join(), /cancelled/);
 	assert.ok(Date.now() - started < 20_000);
-	assert.equal((await runDocker(["ps", "-aq", "--filter", "name=poda-unit-check-"])).out.trim(), "");
+	assert.deepEqual(await leftContainers([evidenceDir]), []);
 });
 
 test("the container check runs the candidate without network or write access and leaves nothing behind", async (t) => {
 	if ((await runDocker(["version", "--format", "{{.Server.Version}}"])).code !== 0) return t.skip("Docker daemon unavailable");
 	const root = workspace(helpers);
 	const before = readdirSync(root, { recursive: true }).sort();
-	const run = (checks: readonly PodaWorkUnitModuleCheck[], dependencySourceDir = DEPENDENCIES) =>
-		runPodaWorkUnitModuleChecks({
-			checks,
-			workspacePath: root,
-			dependencySourceDir,
-			evidenceDir: mkdtempSync(join(tmpdir(), "poda-unit-evidence-")),
-		});
+	const evidenceDirs: string[] = [];
+	const run = (checks: readonly PodaWorkUnitModuleCheck[], dependencySourceDir = DEPENDENCIES) => {
+		const evidenceDir = mkdtempSync(join(tmpdir(), "poda-unit-evidence-"));
+		evidenceDirs.push(evidenceDir);
+		return runPodaWorkUnitModuleChecks({ checks, workspacePath: root, dependencySourceDir, evidenceDir });
+	};
 	const [passed] = await run(unit("observer-helpers"));
 	assert.deepEqual(passed!.failures, []);
 	assert.equal(passed!.casesPassed, passed!.casesTotal);
@@ -228,6 +236,5 @@ test("the container check runs the candidate without network or write access and
 	assert.deepEqual([broken!.conclusive, broken!.passed], [false, false]);
 	assert.deepEqual(readdirSync(root, { recursive: true }).sort(), before);
 	assert.equal(readFileSync(join(root, MODEL), "utf8"), helpers[MODEL]);
-	const left = await runDocker(["ps", "-aq", "--filter", "name=poda-unit-check-"]);
-	assert.equal(left.out.trim(), "");
+	assert.deepEqual(await leftContainers(evidenceDirs), []);
 });
