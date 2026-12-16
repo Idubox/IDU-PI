@@ -21,6 +21,7 @@ param(
 	[int]$CapNew = 283592,
 	[string]$FailedMissionDir = "",
 	[string]$Diagnosis = "",
+	[string]$PlanChange = "",
 	[string]$AccountLabel = "commandcode-experimental",
 	[ValidateRange(1, 60)][int]$AuthorizationValidMinutes = 10,
 	[switch]$Rehearse,
@@ -74,7 +75,7 @@ $prepareArgs = @(
 	"--operator", $OperatorId, "--authorize", $AuthorizationReference,
 	"--output", $Output
 )
-if ($FailedMissionDir) { $prepareArgs += @("--failed-mission-dir", $FailedMissionDir, "--diagnosis", $Diagnosis) }
+if ($FailedMissionDir) { $prepareArgs += @("--failed-mission-dir", $FailedMissionDir, "--diagnosis", $Diagnosis, "--plan-change", $PlanChange) }
 & node @prepareArgs
 if ($LASTEXITCODE -ne 0) { throw "The mission was not prepared." }
 $missionFile = Join-Path $Output "mission.json"
@@ -169,5 +170,5 @@ Write-Host "Status: $status. Review $(Join-Path $Output 'generated.diff'); nothi
 Write-Host "Keep the work as the next input:"
 Write-Host "  node scripts/poda-p07-5/prepare-observer-step.mjs checkpoint --mission-dir `"$missionDir`" --output <new folder>"
 if ($status -ne "completed") {
-	Write-Host "The next mission needs a new plan: add -FailedMissionDir `"$missionDir`" -Diagnosis `"<what will be different and why>`" and the new checkpoint."
+	Write-Host "The next mission needs a new plan: add -FailedMissionDir `"$missionDir`" -Diagnosis `"<cause>`" -PlanChange `"<what will be different>`" and the new checkpoint."
 }

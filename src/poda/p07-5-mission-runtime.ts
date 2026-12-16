@@ -1427,6 +1427,7 @@ export async function runPodaV01Mission(options: {
 		authorizationReasons.push(
 			...evaluatePodaProjectAdmission({
 				link: spec.project,
+				missionId: spec.missionContract.missionId,
 				authorizationReference: options.authorizationReference,
 				budget: spec.missionContract.budget,
 			}),

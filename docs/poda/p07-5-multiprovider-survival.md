@@ -154,8 +154,6 @@ the same way, except in 26 and 27, which test exactly that.
 - OpenCode Go has no quota reading. It is a last resort for the router, never a known quota.
 - The migration limit lives in the mission account. The controller must keep the account that each
   migration returns, as it does with the tokens.
-- A new plan after a failure names the hash of its evidence. The preparation script computes it from
-  the real file, and the admission checks only its form.
 - The shadow ledger has one writer, the controller, and no lock for several.
 - The service window is not pinned to a revision. Differences are correlations, never causes.
 
@@ -189,7 +187,7 @@ pwsh -File scripts/poda-p07-5/run-observer-step.ps1 -ApprovedRevision <sha40> -O
 
 **If a mission does not finish**, the next one is refused until the plan is made again. Save its work
 with `prepare-observer-step.mjs checkpoint --mission-dir <failed> --output <new folder>`, and add
-`-FailedMissionDir <failed> -Diagnosis "<what will be different and why>"` with the new checkpoint.
+`-FailedMissionDir <failed> -Diagnosis "<cause>" -PlanChange "<what will be different>"` with the new checkpoint.
 
 ## Next real tests (inactive)
 

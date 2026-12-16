@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,11 +10,13 @@ import {
 	createPodaProjectLedger,
 	evaluatePodaProjectAdmission,
 	openPodaProjectMission,
+	podaReplanFor,
 	planPodaIncrementalMissions,
 	readPodaProjectLedger,
 	restorePodaProjectCheckpoint,
 	savePodaProjectCheckpoint,
 	summarizePodaProjectLedger,
+	type PodaProjectLedgerEntry,
 	type PodaProjectLink,
 	type PodaProjectUsage,
 } from "../src/poda/p07-5-incremental-missions.js";
@@ -55,6 +58,43 @@ function project(): { path: string; link: (change?: Partial<PodaProjectLink>) =>
 	};
 }
 
+/** What a mission leaves on the disk: its result, or only its journal after a crash, and its checkpoint. */
+function evidenceOf(opened: PodaProjectLedgerEntry, status: string | null, spent = usage(1000), change: Record<string, unknown> = {}) {
+	assert.ok(opened.kind === "opened");
+	const root = mkdtempSync(join(tmpdir(), "poda-evidence-"));
+	const { missionId, authorizationReference } = opened;
+	const path = join(root, status ? "mission-result.json" : "journal.jsonl");
+	const event = (type: string, data: object) => JSON.stringify({ schemaVersion: 1, at: AT, missionId, type, data });
+	writeFileSync(
+		path,
+		status
+			? JSON.stringify({ missionId, status, reasons: ["unit x is not satisfied"], authorization: { authorizationReference }, ledger: { usage: spent }, ...change })
+			: `${event("mission_started", { authorizationReference, ...change })}\n${event("turn_started", { turn: 1 })}\n`,
+	);
+	mkdirSync(join(root, "workspace"));
+	writeFileSync(join(root, "workspace/a.ts"), "export const a = 1;\n");
+	const checkpoint = (source: object = {}) => {
+		const outputDir = mkdtempSync(join(tmpdir(), "poda-own-checkpoint-"));
+		const saved = savePodaProjectCheckpoint({
+			workspacePath: join(root, "workspace"),
+			paths: ["a.ts"],
+			outputDir,
+			checkpointId: "own",
+			createdAt: AT,
+			source: {
+				missionId,
+				authorizationReference,
+				evidence: `mission-result.json sha256 ${createHash("sha256").update(readFileSync(path)).digest("hex")}`,
+				note: "not approved",
+				...source,
+			},
+		});
+		return { checkpointPath: join(outputDir, "checkpoint.json"), checkpointManifestSha256: saved.manifestSha256 };
+	};
+	return { path, checkpoint };
+}
+const diagnosis = { cause: "the unit reads too many files", change: "one unit, with the files already listed" };
+
 test("the plan groups two pending units by default, leaves out finished ones and accepts another grouping", () => {
 	const units = ["a", "b", "c", "d", "e"].map((workUnitId) => ({ workUnitId, satisfied: workUnitId === "a" }));
 	const plan = planPodaIncrementalMissions({ units });
@@ -74,7 +114,7 @@ test("the project keeps adding failed missions, and one that never closed counts
 	const { path, link } = project();
 	let next: Partial<PodaProjectLink> = {};
 	const admission = (change: Partial<PodaProjectLink> = {}, authorizationReference = "auth-1") =>
-		evaluatePodaProjectAdmission({ link: link({ ...next, ...change }), authorizationReference, budget });
+		evaluatePodaProjectAdmission({ link: link({ ...next, ...change }), missionId: "m2", authorizationReference, budget });
 	assert.deepEqual(admission(), []);
 
 	const first = link();
@@ -92,15 +132,11 @@ test("the project keeps adding failed missions, and one that never closed counts
 
 	const roomy = { caps: { maxGrossTokens: 100_000, maxNewTokens: 31_000 }, capsRaiseAuthorizationReference: "raise-1" };
 	assert.match(admission(roomy, "auth-2").join(), /ended as failed: recalculate the plan.*prepare the next one from its own checkpoint/);
-	const replan = { afterMissionSha256: opened.sha256, diagnosis: "the unit needs fewer reads", evidenceSha256: "a".repeat(64) };
+	const evidence = evidenceOf(opened, "failed", usage(9_000));
+	const own = evidence.checkpoint();
+	const replan = podaReplanFor({ entries: readPodaProjectLedger(path, "observer"), evidencePath: evidence.path, ...own, missionId: "m2", budget, diagnosis });
 	assert.match(admission({ ...roomy, replan }, "auth-2").join(), /its own checkpoint/);
-	for (const wrong of [{ afterMissionSha256: "0".repeat(64) }, { diagnosis: " " }, { evidenceSha256: "" }]) {
-		assert.match(
-			admission({ ...roomy, checkpointManifestSha256: "b".repeat(64), replan: { ...replan, ...wrong } }, "auth-2").join(),
-			/recalculate the plan/,
-		);
-	}
-	next = { replan, checkpointManifestSha256: "b".repeat(64) };
+	next = { replan, checkpointManifestSha256: own.checkpointManifestSha256 };
 	assert.deepEqual(admission(roomy, "auth-2"), []);
 
 	// 21 000 spent + 10 000 planned does not fit in 30 000, however the mission ended.
@@ -127,7 +163,7 @@ test("a used authorization, an outdated ledger head and an edited ledger are ref
 	const { path, link } = project();
 	const prepared = link();
 	for (const used of ["auth-r6", " auth-r6 "]) {
-		assert.match(evaluatePodaProjectAdmission({ link: prepared, authorizationReference: used, budget }).join(), /already used/);
+		assert.match(evaluatePodaProjectAdmission({ link: prepared, missionId: "m1", authorizationReference: used, budget }).join(), /already used/);
 	}
 	openPodaProjectMission({ link: prepared, missionId: "m1", authorizationReference: "auth-1", budget, at: AT });
 	assert.throws(
@@ -138,7 +174,7 @@ test("a used authorization, an outdated ledger head and an edited ledger are ref
 	const text = readFileSync(path, "utf8");
 	writeFileSync(path, text.replace('"newTokens":7000', '"newTokens":70'));
 	assert.throws(() => readPodaProjectLedger(path, "observer"), /entry 2 does not continue the chain/);
-	assert.match(evaluatePodaProjectAdmission({ link: prepared, authorizationReference: "auth-3", budget }).join(), /does not continue/);
+	assert.match(evaluatePodaProjectAdmission({ link: prepared, missionId: "m1", authorizationReference: "auth-3", budget }).join(), /does not continue/);
 	writeFileSync(path, text.split("\n").slice(1).join("\n"));
 	assert.throws(() => readPodaProjectLedger(path, "observer"), /entry 1 does not continue/);
 	assert.throws(
@@ -240,6 +276,29 @@ test("the preparation script plans only the pending units, starts from the real 
 	assert.match(overCap.stderr, /project cap for new tokens exceeded: 103592 already counted \+ 60000/);
 	assert.match(prepare("step-3", "300000", "PODA-SELFDEV-OBSERVER-006").stderr, /already used/);
 	assert.equal(existsSync(join(root, "step-2/mission.json")), false);
+
+	// That mission runs and fails: the next one needs its folder, its checkpoint, a cause and a change.
+	const mission = JSON.parse(readFileSync(plan.missionFile, "utf8")) as { missionContract: { missionId: string; budget: typeof budget } };
+	const { missionId, budget: stepBudget } = mission.missionContract;
+	const opened = openPodaProjectMission({ link: spec.project, missionId, authorizationReference: "STEP-1", budget: stepBudget, at: AT });
+	closePodaProjectMission({ link: spec.project, opened, status: "failed", usage: usage(2_000), at: AT });
+	writeFileSync(
+		join(missionDir, "mission-result.json"),
+		JSON.stringify({ missionId, status: "failed", reasons: ["unit not satisfied"], authorization: { authorizationReference: "STEP-1" }, ledger: { usage: usage(2_000) } }),
+	);
+	const own = JSON.parse(script("checkpoint", "--mission-dir", missionDir, "--output", join(root, "own")).stdout) as { manifestSha256: string };
+	const again = (output: string, checkpoint: string, sha: string, ...extra: string[]) =>
+		script(
+			"prepare", "--approved-revision", revision, "--checkpoint", join(root, checkpoint), "--checkpoint-sha256", sha,
+			"--ledger", ledger, "--cap-gross", "1000000", "--cap-new", "300000", "--operator", "operator-test", "--authorize", "STEP-2",
+			"--output", join(root, output), "--failed-mission-dir", missionDir, ...extra,
+			"--pi-package", "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+		);
+	assert.match(again("step-4", "own", own.manifestSha256, "--diagnosis", "too many reads").stderr, /--plan-change/);
+	const reasons = ["--diagnosis", "too many reads", "--plan-change", "files listed first"];
+	assert.match(again("step-5", "checkpoint", saved.manifestSha256, ...reasons).stderr, /does not come from the evidence/);
+	const second = again("step-6", "own", own.manifestSha256, ...reasons);
+	assert.equal(second.status, 0, second.stderr);
 });
 
 test("after a completed mission the next one needs no new diagnosis, and after a crash it does", () => {
@@ -249,13 +308,111 @@ test("after a completed mission the next one needs no new diagnosis, and after a
 		const opened = openPodaProjectMission({ link: first, missionId: "m1", authorizationReference: "auth-1", budget: { maxGrossTokens: 3000, maxNewTokens: 1000 }, at: AT });
 		if (status) closePodaProjectMission({ link: first, opened, status, usage: usage(1000), at: AT });
 		const evaluate = (change: Partial<PodaProjectLink> = {}) =>
-			evaluatePodaProjectAdmission({ link: link(change), authorizationReference: "auth-2", budget });
-		return { evaluate, replan: { afterMissionSha256: opened.sha256, diagnosis: "x", evidenceSha256: "a".repeat(64) } };
+			evaluatePodaProjectAdmission({ link: link(change), missionId: "m2", authorizationReference: "auth-2", budget });
+		const replan = () =>
+			podaReplanFor({
+				entries: readPodaProjectLedger(first.ledgerPath, "observer"),
+				evidencePath: evidenceOf(opened, status).path,
+				checkpointPath: null,
+				checkpointManifestSha256: null,
+				missionId: "m2",
+				budget,
+				diagnosis,
+			});
+		return { evaluate, replan };
 	};
 	assert.deepEqual(run("completed").evaluate(), []);
 	const crashed = run(null);
 	assert.match(crashed.evaluate().join(), /ended as unclosed: recalculate/);
 	// It left no checkpoint of its own, so the previous one may be used again.
-	assert.deepEqual(crashed.evaluate({ replan: crashed.replan }), []);
+	assert.deepEqual(crashed.evaluate({ replan: crashed.replan() }), []);
 	assert.match(run("cancelled").evaluate().join(), /ended as cancelled/);
+});
+
+test("a new plan is admitted only with the real evidence, checkpoint, diagnosis and plan of the failed mission", () => {
+	const { path, link } = project();
+	const roomy = { caps: { maxGrossTokens: 200_000, maxNewTokens: 60_000 } };
+	const first = link(roomy);
+	const opened = openPodaProjectMission({ link: first, missionId: "m1", authorizationReference: "auth-1", budget, at: AT });
+	closePodaProjectMission({ link: first, opened, status: "failed", usage: usage(9_000), at: AT });
+	const evidence = evidenceOf(opened, "failed", usage(9_000));
+	const own = evidence.checkpoint();
+	const entries = readPodaProjectLedger(path, "observer");
+	const build = (change: Partial<Parameters<typeof podaReplanFor>[0]> = {}) =>
+		podaReplanFor({ entries, evidencePath: evidence.path, ...own, missionId: "m2", budget, diagnosis, ...change });
+	const admit = (change: Partial<PodaProjectLink> = {}, mission: object = {}) =>
+		evaluatePodaProjectAdmission({
+			link: link({ ...roomy, replan: build(), checkpointManifestSha256: own.checkpointManifestSha256, ...change }),
+			missionId: "m2",
+			authorizationReference: "auth-2",
+			budget,
+			...mission,
+		}).join("; ");
+	assert.equal(admit(), "");
+	const replan = build();
+	const withReplan = (change: object) => admit({ replan: { ...replan, ...change } });
+
+	// Hash: well formed is not enough.
+	assert.match(withReplan({ evidenceSha256: "a".repeat(64) }), /evidence .* does not have the hash/);
+	assert.match(withReplan({ evidencePath: join(tmpdir(), "poda-nothing-here", "mission-result.json") }), /evidence .* cannot be read/);
+	assert.match(withReplan({ afterMissionSha256: "0".repeat(64) }), /another mission of the ledger/);
+
+	// Evidence that exists and has its right hash, but is of something else.
+	for (const [change, reason] of [
+		[{ missionId: "other" }, /is of mission other/],
+		[{ status: "completed" }, /says completed and the ledger says failed/],
+		[{ authorization: { authorizationReference: "auth-9" } }, /another authorization/],
+		[{ ledger: { usage: usage(10) } }, /another consumption/],
+	] as const) {
+		const other = evidenceOf(opened, "failed", usage(9_000), change);
+		const otherSha = createHash("sha256").update(readFileSync(other.path)).digest("hex");
+		assert.match(withReplan({ evidencePath: other.path, evidenceSha256: otherSha }), reason);
+		assert.throws(() => build({ evidencePath: other.path }), reason);
+	}
+
+	// Checkpoint: the one of the link, saved from this mission and from this evidence.
+	for (const source of [{ missionId: "other" }, { evidence: "another result" }, { authorizationReference: "auth-9" }]) {
+		const foreign = evidence.checkpoint(source);
+		assert.match(
+			admit({ replan: { ...replan, checkpointPath: foreign.checkpointPath }, checkpointManifestSha256: foreign.checkpointManifestSha256 }),
+			/checkpoint .* does not come from the evidence/,
+		);
+	}
+	assert.match(admit({ checkpointManifestSha256: "b".repeat(64) }), /checkpoint .* is not the one of this mission/);
+	assert.match(withReplan({ checkpointPath: null }), /checkpoint/);
+
+	// Diagnosis: it repeats what the evidence says and adds a cause and a change.
+	assert.match(withReplan({ diagnosis: { ...replan.diagnosis, observed: ["everything was fine"] } }), /diagnosis does not match the reasons/);
+	assert.match(withReplan({ diagnosis: { ...replan.diagnosis, cause: " " } }), /diagnosis needs a cause and a change/);
+	assert.match(withReplan({ diagnosis: "x" }), /diagnosis/);
+
+	// Plan: the diagnosis was written for this mission and this budget.
+	assert.match(admit({}, { missionId: "m3" }), /plan .* is not the one of this mission/);
+	assert.match(admit({}, { budget: { ...budget, maxNewTokens: 9_000 } }), /plan .* is not the one of this mission/);
+	assert.match(withReplan({ diagnosis: { ...replan.diagnosis, cause: "something else" } }), /plan .* is not the one of this mission/);
+
+	// The evidence changes after the preparation: opening the mission reads it again.
+	const prepared = link({ ...roomy, replan, checkpointManifestSha256: own.checkpointManifestSha256 });
+	writeFileSync(evidence.path, readFileSync(evidence.path, "utf8").replace("not satisfied", "satisfied"));
+	assert.throws(
+		() => openPodaProjectMission({ link: prepared, missionId: "m2", authorizationReference: "auth-2", budget, at: AT }),
+		/does not have the hash/,
+	);
+});
+
+test("after a crash the journal must be the one of the mission that never closed", () => {
+	const { path, link } = project();
+	const opened = openPodaProjectMission({ link: link(), missionId: "m1", authorizationReference: "auth-1", budget: { maxGrossTokens: 3000, maxNewTokens: 1000 }, at: AT });
+	const entries = readPodaProjectLedger(path, "observer");
+	const build = (evidencePath: string) =>
+		podaReplanFor({ entries, evidencePath, checkpointPath: null, checkpointManifestSha256: null, missionId: "m2", budget, diagnosis });
+	assert.deepEqual(build(evidenceOf(opened, null).path).diagnosis.observed, ["last event: turn_started"]);
+	// The same mission id ran before with another authorization.
+	assert.throws(() => build(evidenceOf(opened, null, usage(1), { authorizationReference: "auth-0" }).path), /another authorization/);
+	const mixed = evidenceOf(opened, null).path;
+	writeFileSync(mixed, readFileSync(mixed, "utf8").replace(/"m1"(?=,"type":"turn_started")/, '"m9"'));
+	assert.throws(() => build(mixed), /is of mission m9/);
+	const finished = evidenceOf(opened, null).path;
+	writeFileSync(finished, `${readFileSync(finished, "utf8")}${JSON.stringify({ schemaVersion: 1, at: AT, missionId: "m1", type: "mission_finished", data: { status: "completed" } })}\n`);
+	assert.deepEqual(build(finished).diagnosis.observed, ["last event: mission_finished"]);
 });

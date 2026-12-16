@@ -101,9 +101,22 @@ export interface PodaProjectLink {
 export interface PodaProjectReplan {
 	/** Ledger entry that opened the unfinished mission. */
 	readonly afterMissionSha256: string;
-	readonly diagnosis: string;
-	/** Hash of the evidence that supports it, such as its mission-result.json. */
+	/** Its mission-result.json, or its journal.jsonl when it never closed. Admission reads it again. */
+	readonly evidencePath: string;
 	readonly evidenceSha256: string;
+	/** checkpoint.json saved from that mission. Null only when it never closed. */
+	readonly checkpointPath: string | null;
+	readonly diagnosis: PodaReplanDiagnosis;
+	/** Ties all of the above to the mission and the budget it was written for. */
+	readonly planSha256: string;
+}
+
+export interface PodaReplanDiagnosis {
+	/** What the evidence itself says. Admission compares it with the file. */
+	readonly observed: readonly string[];
+	/** Written by a person: no check here can tell whether it is right. */
+	readonly cause: string;
+	readonly change: string;
 }
 
 type PodaProjectEntryBody =
@@ -293,9 +306,148 @@ export function summarizePodaProjectLedger(entries: readonly PodaProjectLedgerEn
 	};
 }
 
+type OpenedEntry = Extract<PodaProjectLedgerEntry, { kind: "opened" }>;
+
+/** What the evidence of an unfinished mission says. Throws when it belongs to something else. */
+function readUnfinishedEvidence(path: string, entries: readonly PodaProjectLedgerEntry[], opened: OpenedEntry) {
+	let content: Buffer;
+	try {
+		content = readFileSync(path);
+	} catch {
+		throw new Error(`evidence ${path} cannot be read`);
+	}
+	const text = content.toString("utf8");
+	const belongs = (missionId: unknown, authorizationReference: unknown): void => {
+		if (missionId !== opened.missionId) throw new Error(`evidence ${path} is of mission ${String(missionId)} and not of ${opened.missionId}`);
+		if (authorizationReference !== opened.authorizationReference) throw new Error(`evidence ${path} is of another authorization`);
+	};
+	const closed = entries.find((entry) => entry.kind === "closed" && entry.openedSha256 === opened.sha256);
+	let observed: string[];
+	try {
+		if (closed?.kind === "closed") {
+			const result = JSON.parse(text);
+			belongs(result.missionId, result.authorization?.authorizationReference);
+			if (result.status !== closed.status) {
+				throw new Error(`evidence ${path} says ${String(result.status)} and the ledger says ${closed.status}`);
+			}
+			const usage = result.ledger?.usage;
+			if (usage?.grossTokens !== closed.usage.grossTokens || usage?.newTokens !== closed.usage.newTokens) {
+				throw new Error(`evidence ${path} has another consumption than the ledger`);
+			}
+			observed = [`status: ${closed.status}`, ...(result.reasons ?? []).map(String)];
+		} else {
+			// A crash can cut the last line. Any other damage is not accepted.
+			const lines = text.split("\n").filter((line) => line.trim());
+			const events = lines.flatMap((line, index) => {
+				try {
+					return [JSON.parse(line)];
+				} catch (err) {
+					if (index === lines.length - 1 && index > 0) return [];
+					throw err;
+				}
+			});
+			const started = events[0];
+			if (started?.type !== "mission_started") throw new Error(`evidence ${path} does not begin with mission_started`);
+			for (const event of events) belongs(event.missionId, started.data?.authorizationReference);
+			observed = [`last event: ${String(events.at(-1).type)}`];
+		}
+	} catch (err) {
+		if (err instanceof SyntaxError) throw new Error(`evidence ${path} is not valid JSON`);
+		throw err;
+	}
+	return { sha256: sha256(content), observed, closed: closed !== undefined };
+}
+
+/** The checkpoint must be the one of the mission to admit, and come from that same evidence. */
+function assertOwnCheckpoint(path: string | null, manifestSha256: string | null, evidenceSha256: string, opened: OpenedEntry): void {
+	let text: string;
+	try {
+		text = readFileSync(path ?? "", "utf8");
+	} catch {
+		throw new Error(`checkpoint ${path ?? "of the unfinished mission"} cannot be read`);
+	}
+	if (sha256(text) !== manifestSha256) throw new Error(`checkpoint ${path} is not the one of this mission`);
+	const { source } = JSON.parse(text) as PodaProjectCheckpoint;
+	if (
+		source?.missionId !== opened.missionId ||
+		source.authorizationReference !== opened.authorizationReference ||
+		source.evidence !== podaCheckpointEvidence(evidenceSha256)
+	) {
+		throw new Error(`checkpoint ${path} does not come from the evidence of ${opened.missionId}`);
+	}
+}
+
+/** How a checkpoint names the result it was saved from. */
+export const podaCheckpointEvidence = (resultSha256: string): string => `mission-result.json sha256 ${resultSha256}`;
+
+type MissionBudget = { readonly maxGrossTokens: number; readonly maxNewTokens: number };
+
+function planSha256Of(replan: Omit<PodaProjectReplan, "planSha256">, missionId: string, budget: MissionBudget, manifestSha256: string | null): string {
+	const { afterMissionSha256, evidenceSha256, diagnosis } = replan;
+	return sha256(
+		JSON.stringify([
+			missionId, budget.maxGrossTokens, budget.maxNewTokens, manifestSha256,
+			afterMissionSha256, evidenceSha256, diagnosis.observed, diagnosis.cause, diagnosis.change,
+		]),
+	);
+}
+
+const unfinishedMissionOf = (entries: readonly PodaProjectLedgerEntry[]): OpenedEntry | null =>
+	entries.flatMap((entry) => (entry.kind === "opened" ? [entry] : [])).at(-1) ?? null;
+
+/** Builds the new plan from the files of the unfinished mission. Throws when they are not its own. */
+export function podaReplanFor(params: {
+	readonly entries: readonly PodaProjectLedgerEntry[];
+	readonly evidencePath: string;
+	readonly checkpointPath: string | null;
+	readonly checkpointManifestSha256: string | null;
+	readonly missionId: string;
+	readonly budget: MissionBudget;
+	readonly diagnosis: { readonly cause: string; readonly change: string };
+}): PodaProjectReplan {
+	const opened = unfinishedMissionOf(params.entries);
+	if (!opened) throw new Error("no mission of the ledger needs a new plan");
+	const evidence = readUnfinishedEvidence(params.evidencePath, params.entries, opened);
+	const replan = {
+		afterMissionSha256: opened.sha256,
+		evidencePath: params.evidencePath,
+		evidenceSha256: evidence.sha256,
+		checkpointPath: evidence.closed ? params.checkpointPath : null,
+		diagnosis: { observed: evidence.observed, cause: params.diagnosis.cause, change: params.diagnosis.change },
+	};
+	return { ...replan, planSha256: planSha256Of(replan, params.missionId, params.budget, params.checkpointManifestSha256) };
+}
+
+/** Why the new plan does not correspond to the unfinished mission. Null means that it does. */
+function replanProblem(params: {
+	readonly replan: PodaProjectReplan;
+	readonly entries: readonly PodaProjectLedgerEntry[];
+	readonly checkpointManifestSha256: string | null;
+	readonly missionId: string;
+	readonly budget: MissionBudget;
+}): string | null {
+	const { replan, entries } = params;
+	const opened = unfinishedMissionOf(entries)!;
+	const { diagnosis } = replan;
+	if (replan.afterMissionSha256 !== opened.sha256) return "the new plan is for another mission of the ledger";
+	if (!diagnosis?.cause?.trim() || !diagnosis.change?.trim()) return "the diagnosis needs a cause and a change";
+	try {
+		const evidence = readUnfinishedEvidence(replan.evidencePath, entries, opened);
+		if (evidence.sha256 !== replan.evidenceSha256) return `evidence ${replan.evidencePath} does not have the hash of the new plan`;
+		if (JSON.stringify(diagnosis.observed) !== JSON.stringify(evidence.observed)) return "the diagnosis does not match the reasons of the evidence";
+		if (evidence.closed) assertOwnCheckpoint(replan.checkpointPath, params.checkpointManifestSha256, evidence.sha256, opened);
+	} catch (err) {
+		return err instanceof Error ? err.message : String(err);
+	}
+	return planSha256Of(replan, params.missionId, params.budget, params.checkpointManifestSha256) === replan.planSha256
+		? null
+		: "the plan that the diagnosis was written for is not the one of this mission";
+}
+
 /** Reasons why the project cannot pay for another mission. Empty means it can. */
 export function evaluatePodaProjectAdmission(params: {
 	readonly link: PodaProjectLink;
+	readonly missionId: string;
 	readonly authorizationReference: string;
 	readonly budget: { readonly maxGrossTokens: number; readonly maxNewTokens: number };
 }): string[] {
@@ -316,13 +468,12 @@ export function evaluatePodaProjectAdmission(params: {
 	}
 	const last = summary.lastMission;
 	if (last && last.status !== "completed") {
-		const { replan } = link;
-		if (
-			replan?.afterMissionSha256 !== last.openedSha256 ||
-			!replan.diagnosis?.trim() ||
-			!/^[0-9a-f]{64}$/.test(replan.evidenceSha256 ?? "")
-		) {
-			reasons.push(`mission ${last.missionId} ended as ${last.status}: recalculate the plan from its evidence before asking for another`);
+		const checkpointManifestSha256 = link.checkpointManifestSha256 ?? null;
+		const problem = link.replan
+			? replanProblem({ replan: link.replan, entries, checkpointManifestSha256, missionId: params.missionId, budget })
+			: "there is no new plan";
+		if (problem) {
+			reasons.push(`mission ${last.missionId} ended as ${last.status}: recalculate the plan from its evidence before asking for another (${problem})`);
 		}
 		// A mission that closed has its own work to keep. Starting again from the same input would repeat it.
 		if (last.status !== "unclosed" && (link.checkpointManifestSha256 ?? null) === last.checkpointManifestSha256) {

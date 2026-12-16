@@ -9,7 +9,7 @@
  *   prepare --approved-revision <sha40> --checkpoint <dir> --checkpoint-sha256 <sha>
  *           --ledger <file> --cap-gross <n> --cap-new <n> --operator <id> --authorize <ref> --output <dir>
  *           [--raise-cap-authorization <ref>]
- *           [--failed-mission-dir <dir> --diagnosis <text>]   required after a mission that did not finish
+ *           [--failed-mission-dir <dir> --diagnosis <cause> --plan-change <text>]   required after a mission that did not finish
  *           [--units-per-mission 2] [--max-turns 4] [--max-gross 200000] [--max-new 60000]
  *       Checks every unit of the checkpoint without inference, plans the pending
  *       ones and writes the next mission.
@@ -84,20 +84,16 @@ function initLedger() {
 	return { ledger: path, ...missions.summarizePodaProjectLedger(entries) };
 }
 
-/** Ties the new plan to the result of the mission that did not finish. */
-function replanAfter(last) {
+/** Ties the new plan to the files of the mission that did not finish. The admission reads them again. */
+function replanAfter(last, plan) {
 	if (!last || last.status === "completed") return null;
-	const evidenceFile = join(
-		resolve(required("--failed-mission-dir")),
-		last.status === "unclosed" ? "journal.jsonl" : "mission-result.json",
-	);
-	const evidence = readFileSync(evidenceFile);
-	const text = evidence.toString("utf8");
-	const { missionId } = last.status === "unclosed" ? { missionId: text.includes(JSON.stringify(last.missionId)) && last.missionId } : JSON.parse(text);
-	if (missionId !== last.missionId) {
-		throw new Error(`--failed-mission-dir is not the one of ${last.missionId}`);
-	}
-	return { afterMissionSha256: last.openedSha256, diagnosis: required("--diagnosis"), evidenceSha256: sha256(evidence) };
+	const unclosed = last.status === "unclosed";
+	return missions.podaReplanFor({
+		...plan,
+		evidencePath: join(resolve(required("--failed-mission-dir")), unclosed ? "journal.jsonl" : "mission-result.json"),
+		checkpointPath: unclosed ? null : join(resolve(required("--checkpoint")), "checkpoint.json"),
+		diagnosis: { cause: required("--diagnosis"), change: required("--plan-change") },
+	});
 }
 
 async function prepare() {
@@ -142,7 +138,9 @@ async function prepare() {
 	const next = plan.missions[0];
 	if (!next) return { status: "nothing_pending", ...plan };
 
-	const ledger = missions.summarizePodaProjectLedger(missions.readPodaProjectLedger(ledgerPath, PROJECT_ID));
+	const entries = missions.readPodaProjectLedger(ledgerPath, PROJECT_ID);
+	const ledger = missions.summarizePodaProjectLedger(entries);
+	const missionId = `poda-observer-through-${next.throughWorkUnitId.replace(/^observer-/, "")}`;
 	const maxTurns = number("--max-turns", 4);
 	const budget = {
 		maxTurns,
@@ -163,9 +161,9 @@ async function prepare() {
 		caps: { maxGrossTokens: number("--cap-gross"), maxNewTokens: number("--cap-new") },
 		capsRaiseAuthorizationReference: option("--raise-cap-authorization") ?? null,
 		checkpointManifestSha256,
-		replan: replanAfter(ledger.lastMission),
+		replan: replanAfter(ledger.lastMission, { entries, missionId, budget, checkpointManifestSha256 }),
 	};
-	const refused = missions.evaluatePodaProjectAdmission({ link: project, authorizationReference, budget });
+	const refused = missions.evaluatePodaProjectAdmission({ link: project, missionId, authorizationReference, budget });
 	if (refused.length > 0) throw new Error(refused.join("; "));
 
 	const verifier = (name) => `src/poda/verifier/${name}.cjs`;
@@ -184,7 +182,7 @@ async function prepare() {
 		operatorId,
 		authorizationReference,
 		activation: null,
-		missionId: `poda-observer-through-${next.throughWorkUnitId.replace(/^observer-/, "")}`,
+		missionId,
 		throughWorkUnitId: next.throughWorkUnitId,
 		budget,
 		project,
@@ -242,7 +240,7 @@ function saveCheckpoint() {
 		source: {
 			missionId: result.missionId,
 			authorizationReference: result.authorization.authorizationReference,
-			evidence: `mission-result.json sha256 ${sha256(readFileSync(join(missionDir, "mission-result.json")))}`,
+			evidence: missions.podaCheckpointEvidence(sha256(readFileSync(join(missionDir, "mission-result.json")))),
 			note: `Not approved. The mission ended as ${result.status}; reuse only as untrusted input.`,
 		},
 	});
