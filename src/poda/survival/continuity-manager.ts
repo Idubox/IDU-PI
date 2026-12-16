@@ -20,7 +20,7 @@ import {
 	type PodaRouterDecision,
 } from "./provider-router.js";
 import { podaProviderTargetKey } from "./provider-health.js";
-import { summarizePodaSurvivalLedger, type PodaSurvivalLedger } from "./survival-ledger.js";
+import { isPodaTime, summarizePodaSurvivalLedger, type PodaSurvivalLedger } from "./survival-ledger.js";
 
 export const PODA_MIGRATION_STEPS = Object.freeze([
 	"recover_control",
@@ -104,6 +104,7 @@ export async function runPodaMigration(params: {
 	});
 	const destination = contract.destinations.find((entry) => entry.id === decision.destinationId);
 	const problems = validatePodaMultiProviderContract(contract);
+	if (!isPodaTime(params.now)) problems.push("the time is not valid");
 	if (contract.missionId !== params.missionId) problems.push("the contract belongs to another mission");
 	if (podaMultiProviderContractSha256(contract) !== params.authorizedContractSha256) problems.push("the contract is not the authorized one");
 	if (decision.action !== "migrate" || !destination || !decision.target) problems.push("there is no migration to an authorized destination");

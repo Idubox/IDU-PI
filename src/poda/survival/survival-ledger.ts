@@ -40,6 +40,10 @@ export function createPodaSurvivalLedger(params: {
 	return { schemaVersion: 1, ...params, attempts: [], migrations: [] };
 }
 
+/** A date without its zone depends on the computer that reads it, so it is not accepted. */
+export const isPodaTime = (time: string): boolean =>
+	/^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(time) && Number.isFinite(Date.parse(time));
+
 /** Spent tokens are recorded even above a cap: hiding them would be worse. */
 export function recordPodaProviderAttempt(ledger: PodaSurvivalLedger, attempt: PodaProviderAttempt): PodaSurvivalLedger {
 	for (const value of [attempt.grossTokens, attempt.newTokens]) {

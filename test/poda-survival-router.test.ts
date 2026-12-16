@@ -260,7 +260,7 @@ test("an unknown data class or time never opens a destination", () => {
 	}
 	const open = contractOf(destination("a"), destination("b"));
 	assert.equal(decidePodaProviderRoute(input(open)).action, "migrate");
-	for (const now of ["not a date", "0", "Dec 19, 10:29 AM"]) assert.equal(decidePodaProviderRoute(input(open, { now })).action, "stop", now);
+	for (const now of ["not a date", "0", "Dec 19, 10:29 AM", "2026-12-16T10:00:00"]) assert.equal(decidePodaProviderRoute(input(open, { now })).action, "stop", now);
 	assert.equal(decidePodaProviderRoute(input(open, { needs: { ...needs, deadlineAt: "not a date" } })).action, "stop");
 });
 

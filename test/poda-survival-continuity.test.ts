@@ -281,6 +281,9 @@ test("no migration without the authorized contract, target and remaining budget"
 	const poor = migration(t);
 	assert.match((await poor.run({ nextUnitNewTokens: 46_000 })).reasons.join(), /remaining budget/);
 	assert.equal(poor.calls.includes("createSession"), false);
+	const undated = migration(t);
+	assert.match((await undated.run({ now: "0" })).reasons.join(), /time is not valid/);
+	assert.deepEqual(undated.calls, []);
 	// The ledger that a migration returns carries it, so the next one meets the limit.
 	for (const broken of [{}, { readBack: async () => ({ capsuleSha256: "x", nextUnitIds: [] }) }]) {
 		const { ledger } = await migration(t, broken).run();

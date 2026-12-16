@@ -17,6 +17,7 @@ import {
 	type PodaProviderTarget,
 } from "./provider-health.js";
 import type { PodaQuotaState } from "./quota-state.js";
+import { isPodaTime } from "./survival-ledger.js";
 
 export const PODA_DESTINATION_RELATIONS = Object.freeze([
 	"same_model_verified_revision",
@@ -273,7 +274,7 @@ export function decidePodaProviderRoute(input: PodaRouterInput): PodaRouterDecis
 	});
 
 	const times = [input.now, needs.deadlineAt, ...input.migrations.map((migration) => migration.at)];
-	if (times.some((time) => time !== null && !(/^\d{4}-\d\d-\d\dT/.test(time) && Number.isFinite(Date.parse(time))))) return decide("stop", ["a time of the request is not valid"]);
+	if (times.some((time) => time !== null && !isPodaTime(time))) return decide("stop", ["a time of the request is not valid"]);
 	// Another provider must never be a way around our own limits.
 	if (input.trigger === "internal_rejection") {
 		return decide("stop", ["the broker of PODA refused the request; a migration would avoid an authorized limit"]);
