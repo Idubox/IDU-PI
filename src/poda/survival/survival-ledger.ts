@@ -17,12 +17,19 @@ export interface PodaProviderAttempt {
 	readonly additionalUsd: number;
 }
 
+export interface PodaMigrationRecord {
+	readonly at: string;
+	readonly destinationId: string;
+}
+
 export interface PodaSurvivalLedger {
 	readonly schemaVersion: 1;
 	readonly missionId: string;
 	readonly maxGrossTokens: number;
 	readonly maxNewTokens: number;
 	readonly attempts: readonly PodaProviderAttempt[];
+	/** Every session opened at another destination, also one that was closed at once. */
+	readonly migrations: readonly PodaMigrationRecord[];
 }
 
 export function createPodaSurvivalLedger(params: {
@@ -30,7 +37,7 @@ export function createPodaSurvivalLedger(params: {
 	readonly maxGrossTokens: number;
 	readonly maxNewTokens: number;
 }): PodaSurvivalLedger {
-	return { schemaVersion: 1, ...params, attempts: [] };
+	return { schemaVersion: 1, ...params, attempts: [], migrations: [] };
 }
 
 /** Spent tokens are recorded even above a cap: hiding them would be worse. */

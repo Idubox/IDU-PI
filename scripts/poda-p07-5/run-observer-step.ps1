@@ -106,7 +106,7 @@ try {
 		$now = [DateTimeOffset]::UtcNow
 		$utc = { param($value) $value.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", [Globalization.CultureInfo]::InvariantCulture) }
 		$fixtureFile = Join-Path $Output "fictitious-quota.json"
-		@{
+		$fixture = @{
 			quotaSnapshots = @(@{
 				source = "cmdc"; harness = "commandcode"; billingModel = "plan"; plan = $null; stale = $false; unknownReason = $null
 				capturedAt = (& $utc $now)
@@ -116,7 +116,9 @@ try {
 				} } }
 			})
 			billingGates = @(@{ safe = $true; reason = $null })
-		} | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $fixtureFile -Encoding UTF8
+		}
+		# Windows PowerShell 5.1 adds a BOM with Set-Content, and JSON does not accept it.
+		[IO.File]::WriteAllText((Join-Path (Resolve-Path -LiteralPath $Output).Path "fictitious-quota.json"), ($fixture | ConvertTo-Json -Depth 12))
 		$createArgs += @("--offline-fixture", $fixtureFile)
 	} else {
 		Write-Host "== 3. Budget approval and credential =="

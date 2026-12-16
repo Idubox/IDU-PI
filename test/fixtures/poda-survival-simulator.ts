@@ -444,7 +444,7 @@ async function run(scenario: SimScenario, strategy: SimResult["strategy"], root:
 			},
 			spentGrossTokens: total.grossTokens,
 			spentNewTokens: total.newTokens,
-			migrations,
+			migrations: ledger.migrations,
 			policy: PODA_DEFAULT_ROUTER_POLICY,
 		});
 		if (decision.action !== "stay") decisions.push(decision);
@@ -459,7 +459,7 @@ async function run(scenario: SimScenario, strategy: SimResult["strategy"], root:
 			contract,
 			authorizedContractSha256: contractSha256,
 			missionId: contract.missionId,
-			migrations,
+			now: simIso(seconds),
 			rebuildNewTokens: capsuleContext,
 			nextUnitGrossTokens: need.gross,
 			nextUnitNewTokens: need.fresh,
@@ -480,6 +480,7 @@ async function run(scenario: SimScenario, strategy: SimResult["strategy"], root:
 				closeSession: async () => undefined,
 			},
 		});
+		ledger = result.ledger ?? ledger;
 		if (result.status !== "migrated") {
 			stop(...result.reasons);
 			return false;

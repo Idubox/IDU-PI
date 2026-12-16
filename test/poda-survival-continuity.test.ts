@@ -226,7 +226,7 @@ function migration(t: { after(fn: () => void): void }, overrides: Partial<PodaMi
 	const run = (extra: Partial<Parameters<typeof runPodaMigration>[0]> = {}) =>
 		runPodaMigration({
 			decision, contract, authorizedContractSha256: podaMultiProviderContractSha256(contract), missionId: "m1",
-			migrations: [], rebuildNewTokens: 5000, nextUnitGrossTokens: 20_000, nextUnitNewTokens: 8000, actions, ...extra,
+			now: NOW, rebuildNewTokens: 5000, nextUnitGrossTokens: 20_000, nextUnitNewTokens: 8000, actions, ...extra,
 		});
 	return { run, calls, handoffs, path, spend: (next: typeof spent) => (spent = next) };
 }
@@ -281,9 +281,14 @@ test("no migration without the authorized contract, target and remaining budget"
 	const poor = migration(t);
 	assert.match((await poor.run({ nextUnitNewTokens: 46_000 })).reasons.join(), /remaining budget/);
 	assert.equal(poor.calls.includes("createSession"), false);
-	const used = migration(t);
-	assert.match((await used.run({ migrations: [{ at: NOW }] })).reasons.join(), /1 authorized migrations were used/);
-	assert.deepEqual(used.calls, []);
+	// The ledger that a migration returns carries it, so the next one meets the limit.
+	for (const broken of [{}, { readBack: async () => ({ capsuleSha256: "x", nextUnitIds: [] }) }]) {
+		const { ledger } = await migration(t, broken).run();
+		assert.deepEqual(ledger!.migrations, [{ at: NOW, destinationId: "b" }]);
+		const used = migration(t, { reconcileLastRequest: async () => ledger });
+		assert.match((await used.run()).reasons.join(), /1 authorized migrations were used/);
+		assert.equal(used.calls.includes("createSession"), false);
+	}
 	const account = { missionId: "m1", maxGrossTokens: 200_000, maxNewTokens: 60_000 };
 	const paid = recordPodaProviderAttempt(createPodaSurvivalLedger(account), {
 		at: NOW, destinationId: "a", kind: "work", unitId: null, grossTokens: 1, newTokens: 1, source: "observed", additionalUsd: 0.01,
