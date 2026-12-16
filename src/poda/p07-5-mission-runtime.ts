@@ -11,7 +11,11 @@ import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileS
 import { dirname, join } from "node:path";
 import { getIduHome } from "../config-defaults.js";
 import { createDefaultControlPlaneAuthority } from "../idu-do.js";
-import { DEFAULT_ADVISOR_POLICY, type RouteCandidate } from "../routing-advisor.js";
+import {
+	DEFAULT_ADVISOR_POLICY,
+	type ProviderCachePricing,
+	type RouteCandidate,
+} from "../routing-advisor.js";
 import { runDocker, type Docker } from "../lab.js";
 import { PodaController } from "./controller.js";
 import {
@@ -27,8 +31,23 @@ import {
 import {
 	PodaDockerPiExecutor,
 	resolvePodaMaxOutputTokensPerRequest,
+	snapshotWorkspaceFiles,
 	type PodaDockerPiTurnEvidence,
 } from "./p07-5-docker-pi-executor.js";
+import {
+	PODA_ADMISSION_SAFETY_MARGIN_TOKENS,
+	PODA_CONTEXT_ADMIN_ACTION_STATUS,
+	PODA_INPUT_TEMPLATE_OVERHEAD_TOKENS,
+	PODA_PI_CONTEXT_ADMIN_LIMITATION,
+	buildPodaContinuityCheckpoint,
+	continuityCheckpointToControllerHandoffInputs,
+	evaluatePodaContextAdministration,
+	savePodaContinuityCheckpoint,
+	type PodaContextAdministrationDecision,
+	type PodaContinuityCheckpoint,
+	type PodaContinuityFileState,
+} from "./p07-5-context-administration.js";
+import { derivePodaContextUsageObservation } from "./p07-5-context-compaction-contract.js";
 import {
 	buildPodaLegacyReasoningProfile,
 	validatePodaReasoningProfile,
@@ -149,7 +168,22 @@ export interface PodaV01MissionSpec {
 	readonly missionContract: PodaMissionContract;
 	readonly authorization: PodaV01MissionAuthorization;
 	readonly executor: PodaV01ExecutorSpec;
-	readonly turns: readonly { readonly prompt: string }[];
+	readonly turns: readonly {
+		readonly prompt: string;
+		readonly workUnitId?: string;
+		readonly criterionRef?: string | null;
+		readonly responsibility?: string | null;
+		readonly minimumOutputTokens?: number | null;
+		readonly partialCriteria?: readonly string[] | null;
+	}[];
+	readonly contextAdministration?: {
+		readonly enabled: boolean;
+		readonly defaultMinimumOutputTokens?: number | null;
+		readonly minimumOutputTokensByTurn?: readonly number[] | null;
+		readonly mandatoryInstructions?: readonly string[];
+		readonly modelProfile?: string | null;
+		readonly pricing?: ProviderCachePricing | null;
+	} | null;
 	/** Controller-owned supervised loop: verify each attempt, finish early on PASS, add corrective turns only from sanitized verified defects. */
 	readonly supervisedCycle?: {
 		readonly enabled: boolean;
@@ -235,6 +269,25 @@ export interface PodaV01MissionResult {
 	}[];
 	readonly verification: PodaTwoPhaseVerificationEvidence | null;
 	readonly causalRecoveryLedger?: PodaCausalRecoveryLedgerState | null;
+	readonly contextAdministration?: {
+		readonly enabled: boolean;
+		readonly decisions: readonly PodaContextAdministrationDecision[];
+		readonly checkpoints: readonly {
+			readonly checkpointId: string;
+			readonly workUnitId: string;
+			readonly artifactSha256: string;
+			readonly file: string | null;
+			readonly controllerOwnedWrite: true;
+			readonly memorySource: "engram" | "local_checkpoint";
+			readonly limitation: string | null;
+			readonly mandatoryInstructionsRetained: boolean;
+			readonly handoffArtifactSha256?: string | null;
+			readonly handoffCoverageComplete?: boolean | null;
+			readonly mandatoryInstructionsRetainedInHandoff?: boolean | null;
+		}[];
+		readonly piLimitation: string;
+		readonly actionStatus: typeof PODA_CONTEXT_ADMIN_ACTION_STATUS;
+	} | null;
 	readonly supervisedCycle?: {
 		readonly enabled: boolean;
 		readonly earlyFinished: boolean;
@@ -959,6 +1012,39 @@ export function createPodaSupervisedAttemptTracker() {
 	};
 }
 
+const PODA_REQUEST_ESTIMATE_BASE_OVERHEAD_BYTES = 4096;
+
+function buildContinuityFileStates(
+	current: ReadonlyMap<string, string | null>,
+	baseline: ReadonlyMap<string, string | null>,
+): PodaContinuityFileState[] {
+	const states: PodaContinuityFileState[] = [];
+	for (const [path, sha256] of current.entries()) {
+		const status = !baseline.has(path)
+			? "added"
+			: baseline.get(path) === sha256
+				? "unchanged"
+				: "modified";
+		states.push(Object.freeze({ path, status, sha256, sizeBytes: null }));
+	}
+	for (const path of baseline.keys()) {
+		if (!current.has(path)) {
+			states.push(Object.freeze({ path, status: "deleted", sha256: null, sizeBytes: null }));
+		}
+	}
+	return states.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+function defaultContextMandatoryInstructions(spec: PodaV01MissionSpec): string[] {
+	return [
+		`authorized paths: ${spec.missionContract.authorizedPaths.join(", ")}`,
+		`data class: ${spec.missionContract.dataClass}`,
+		`budget maxTurns=${spec.missionContract.budget.maxTurns} maxGrossTokens=${spec.missionContract.budget.maxGrossTokens} maxNewTokens=${spec.missionContract.budget.maxNewTokens}`,
+		"no model or provider fallback",
+		"observe service_window_unpinned and no model revision attribution",
+	];
+}
+
 function buildOperatorReport(result: Omit<PodaV01MissionResult, "operatorReport">): string {
 	const lines = [
 		`PODA v0.1 mission ${result.missionId}: ${result.status.toUpperCase()}`,
@@ -1266,10 +1352,30 @@ export async function runPodaV01Mission(options: {
 	const toolJournal: string[] = [];
 	const verificationResults: Array<VerificationStageResult | null> = [];
 	const ledgerPath = join(missionDir, "ledger.json");
+	const journalPath = join(missionDir, "journal.jsonl");
 	const causalLedgerPath = join(missionDir, "causal-recovery-ledger.jsonl");
 	let causalRecoveryLedger: PodaCausalRecoveryLedgerState =
 		createEmptyPodaCausalRecoveryLedger();
 	let causalLedgerEventsWritten = 0;
+	const contextAdministrationEnabled = spec.contextAdministration?.enabled === true;
+	const contextAdminDecisions: PodaContextAdministrationDecision[] = [];
+	const continuityCheckpoints: Array<{
+		readonly checkpointId: string;
+		readonly workUnitId: string;
+		readonly artifactSha256: string;
+		readonly file: string | null;
+		readonly controllerOwnedWrite: true;
+		readonly memorySource: "engram" | "local_checkpoint";
+		readonly limitation: string | null;
+		readonly mandatoryInstructionsRetained: boolean;
+		readonly handoffArtifactSha256?: string | null;
+		readonly handoffCoverageComplete?: boolean | null;
+		readonly mandatoryInstructionsRetainedInHandoff?: boolean | null;
+	}> = [];
+	let continuityCheckpointCounter = 0;
+	let lastAccountingBodyBytes: number | null = null;
+	let lastObservedCachedTokens: number | null = null;
+	let lastContextObservation = derivePodaContextUsageObservation({ latestUsage: null });
 	const sessionId = `poda-v01-${safeName(missionId)}-${randomUUID().slice(0, 8)}`;
 	const executionId = `exec-${randomUUID().slice(0, 8)}`;
 	const workerToken = randomUUID().replace(/-/g, "") + randomUUID().replace(/-/g, "");
@@ -1344,6 +1450,7 @@ export async function runPodaV01Mission(options: {
 		memoryArm = prepared.memoryArm;
 		const baselineWorkspace = join(missionDir, "workspace-baseline");
 		cpSync(workspace, baselineWorkspace, { recursive: true });
+		const baselineFileSnapshot = snapshotWorkspaceFiles(baselineWorkspace);
 		if (memoryArm) {
 			emit("memory_mounted", {
 				armId: spec.memory?.armId ?? "main",
@@ -1659,6 +1766,210 @@ export async function runPodaV01Mission(options: {
 					feedbackCount: lastSupervisedFeedback.length,
 				});
 			}
+			let pendingContinuityHandoff: PodaContinuityCheckpoint | null = null;
+			let pendingContinuityMandatoryInstructions: readonly string[] = [];
+			let continuityHandoffFailed = false;
+			if (contextAdministrationEnabled) {
+				const turnSpec = index < spec.turns.length ? spec.turns[index] : null;
+				const workUnitId = turnSpec?.workUnitId?.trim() || `attempt-${turn}`;
+				const criterionRef = turnSpec?.criterionRef ?? null;
+				const minimumOutputTokens =
+					spec.contextAdministration?.minimumOutputTokensByTurn?.[index] ??
+					turnSpec?.minimumOutputTokens ??
+					spec.contextAdministration?.defaultMinimumOutputTokens ??
+					1;
+				const mandatoryInstructions =
+					spec.contextAdministration?.mandatoryInstructions &&
+					spec.contextAdministration.mandatoryInstructions.length > 0
+						? spec.contextAdministration.mandatoryInstructions
+						: defaultContextMandatoryInstructions(spec);
+				const promptBytes = Buffer.byteLength(turnPrompt, "utf8");
+				const plannedRequestBytes =
+					lastAccountingBodyBytes !== null
+						? lastAccountingBodyBytes + promptBytes
+						: promptBytes + PODA_REQUEST_ESTIMATE_BASE_OVERHEAD_BYTES;
+				const currentSnapshot = snapshotWorkspaceFiles(workspace);
+				const fileStates = buildContinuityFileStates(
+					currentSnapshot,
+					baselineFileSnapshot,
+				);
+				const completedWork = supervisedAttempts
+					.filter(
+						(attempt) =>
+							attempt.changedFilesCount > 0 ||
+							attempt.mutatingToolSuccesses > 0 ||
+							attempt.verifiedPass === true,
+					)
+					.slice(-8)
+					.map(
+						(attempt) =>
+							`Attempt ${attempt.attempt}: changedFiles=${attempt.changedFilesCount} mutatingToolSuccesses=${attempt.mutatingToolSuccesses} verifiedPass=${String(attempt.verifiedPass)} verifiableProgress=${String(attempt.verifiableProgress)}`,
+					);
+				const pendingWork = spec.turns
+					.slice(Math.min(index, spec.turns.length))
+					.map(
+						(entry, offset) =>
+							`${entry.workUnitId?.trim() || `work-unit-${Math.min(index, spec.turns.length) + offset + 1}`}: ${entry.responsibility?.trim() || "pending"}`,
+					);
+				if (index >= spec.turns.length) {
+					pendingWork.unshift(
+						`corrective attempt ${turn}: ${lastSupervisedFeedback.slice(0, 3).join("; ") || "pending defects"}`,
+					);
+				}
+				const verifiedDecisions = supervisedAttempts
+					.filter((attempt) => attempt.verifiedPass === true)
+					.map(
+						(attempt) =>
+							`Attempt ${attempt.attempt} independent verification passed (verificationExecuted=${String(attempt.verificationExecuted)})`,
+					);
+				const pendingDefects =
+					lastSupervisedFeedback.length > 0
+						? lastSupervisedFeedback.slice(0, 20)
+						: (verificationResults.at(-1)?.notes ?? [])
+								.filter((note) => note !== "two_phase_verdict_pass")
+								.slice(0, 20);
+				const evidenceRefs = [
+					`journal:${journalPath}`,
+					`ledger:${ledgerPath}`,
+					`mission-contract:${sha256(spec.missionContract)}`,
+					...(verificationResults.at(-1)?.evidenceRefs ?? []),
+				];
+				const engramRecovery = {
+					available: false,
+					limitation:
+						"Engram recovery is not mounted under P07.5 mission conditions; the controller uses the authorized local mission checkpoint and declares this limitation.",
+				};
+				const checkpoint = buildPodaContinuityCheckpoint({
+					missionId,
+					workUnitId,
+					objective: spec.missionContract.objective,
+					completedWork,
+					pendingWork,
+					fileStates,
+					verifiedDecisions,
+					pendingDefects,
+					mandatoryInstructions,
+					evidenceRefs,
+					engramRecovery,
+					createdAt: now(),
+				});
+				const candidatePlannedRequestBytes =
+					promptBytes +
+					Buffer.byteLength(checkpoint.renderedContext, "utf8") +
+					PODA_REQUEST_ESTIMATE_BASE_OVERHEAD_BYTES;
+				const brokerStatusBefore = broker?.readStatus() ?? null;
+				const budgetState = {
+					maxGrossTokens: spec.missionContract.budget.maxGrossTokens,
+					maxNewTokens: spec.missionContract.budget.maxNewTokens,
+					settledGrossTokens: ledger.usage.grossTokens,
+					settledNewTokens: ledger.usage.newTokens,
+					pendingReservedGrossTokens: brokerStatusBefore?.budget?.reservedGross ?? 0,
+					pendingReservedNewTokens: brokerStatusBefore?.budget?.reservedNewTokens ?? 0,
+					maxTurns: spec.missionContract.budget.maxTurns,
+					turnsUsed: ledger.usage.turnsStarted,
+					maxProcesses: spec.missionContract.budget.maxGenerativeProcesses,
+					processesUsed: ledger.usage.generativeProcesses,
+				};
+				const decision = evaluatePodaContextAdministration({
+					decisionPoint: "before_dispatch",
+					workUnit: {
+						id: workUnitId,
+						criterionRef,
+						description: turnSpec?.responsibility ?? null,
+						minimumOutputTokens,
+						mandatoryInstructions,
+					},
+					contextObservation: lastContextObservation,
+					configuredContextWindowTokens:
+						lastContextObservation.configuredContextWindowTokens,
+					plannedRequestBytes,
+					plannedRequestBytesSource:
+						lastAccountingBodyBytes !== null
+							? "previous_broker_body_bytes_plus_prompt_bytes"
+							: "prompt_bytes_plus_base_overhead_estimate",
+					budget: budgetState,
+					mandatoryInstructions,
+					reducedContextCandidate: {
+						kind: "selective_checkpoint_transition",
+						plannedRequestBytes: candidatePlannedRequestBytes,
+						renderedContext: checkpoint.renderedContext,
+						checkpoint,
+						minimumOutputTokens,
+					},
+					engramRecovery,
+					cache: {
+						observedCachedTokens: lastObservedCachedTokens,
+						modelProfile:
+							spec.contextAdministration?.modelProfile ??
+							`commandcode/${spec.executor.model}`,
+						currentPricing: spec.contextAdministration?.pricing ?? null,
+					},
+				});
+				contextAdminDecisions.push(decision);
+				emit("context_admin_decision", {
+					turn,
+					action: decision.action,
+					contractAction: decision.contractAction,
+					executableNow: decision.executableNow,
+					technical: decision.technical,
+					economic: decision.economic,
+					cacheEconomics: decision.cacheEconomics,
+					cacheLossPotentialTokens: decision.cacheLossPotentialTokens,
+					reducedContext: decision.reducedContext,
+					engramRecovery: decision.engramRecovery,
+					reasons: decision.reasons,
+					piLimitation: decision.piIntegration.limitation,
+				});
+				if (decision.action === "stop") {
+					reasons.push(
+						...decision.reasons.map((reason) => `context administration: ${reason}`),
+					);
+					if (decision.reducedContext?.missingMandatoryInstructions.length) {
+						reasons.push(
+							`context administration mandatory instructions lost: ${decision.reducedContext.missingMandatoryInstructions.join(" | ")}`,
+						);
+					}
+					if (supervised) supervisedStopReason = "context_administration_stop";
+					emit("context_admin_stop", {
+						turn,
+						action: decision.action,
+						reasons: decision.reasons,
+					});
+					break;
+				}
+				if (decision.action === "reduce_context" && decision.reducedContext?.accepted) {
+					continuityCheckpointCounter += 1;
+					const file = savePodaContinuityCheckpoint({
+						missionDir,
+						checkpoint,
+					});
+					const metadata = {
+						checkpointId: checkpoint.checkpointId,
+						workUnitId: checkpoint.workUnitId,
+						artifactSha256: checkpoint.artifactSha256,
+						file,
+						controllerOwnedWrite: true as const,
+						memorySource: checkpoint.memoryProvenance.source,
+						limitation: checkpoint.memoryProvenance.limitation,
+						mandatoryInstructionsRetained: true,
+					};
+					continuityCheckpoints.push(metadata);
+					pendingContinuityHandoff = checkpoint;
+					pendingContinuityMandatoryInstructions = mandatoryInstructions;
+					emit("context_admin_checkpoint_saved", {
+						turn,
+						checkpointId: checkpoint.checkpointId,
+						workUnitId: checkpoint.workUnitId,
+						artifactSha256: checkpoint.artifactSha256,
+						file,
+						controllerOwnedWrite: true,
+						memorySource: checkpoint.memoryProvenance.source,
+						limitation: checkpoint.memoryProvenance.limitation,
+						mandatoryInstructionsRetained: true,
+						continuityCheckpointSequence: continuityCheckpointCounter,
+					});
+				}
+			}
 			emit("turn_started", { turn, promptBytes: Buffer.byteLength(turnPrompt), kind: turnKind });
 			if (supervised) {
 				emit("supervised_cycle_attempt", {
@@ -1684,6 +1995,16 @@ export async function runPodaV01Mission(options: {
 					candidates: [candidate],
 					zeroOptionalComponents: true,
 					expectedTurns: supervisedMaxAttempts,
+					...(pendingContinuityHandoff
+						? {
+								forceFreshSession: true,
+								forceFreshSessionReason:
+									"controller context administration selected selective checkpoint fresh-session transition",
+								...continuityCheckpointToControllerHandoffInputs(
+									pendingContinuityHandoff,
+								),
+							}
+						: {}),
 				});
 			} catch (err) {
 				reasons.push(`turn ${turn} controller error: ${err instanceof Error ? err.message : String(err)}`);
@@ -1691,6 +2012,40 @@ export async function runPodaV01Mission(options: {
 				break;
 			}
 			turnResults.push(result);
+			if (pendingContinuityHandoff) {
+				const handoff = result.route.crossExecutorHandoff ?? null;
+				const handoffBlock = handoff?.compactPromptBlock ?? "";
+				const missingInHandoff = pendingContinuityMandatoryInstructions.filter(
+					(instruction) => !handoffBlock.includes(instruction),
+				);
+				const metadataIndex = continuityCheckpoints.length - 1;
+				if (metadataIndex >= 0) {
+					continuityCheckpoints[metadataIndex] = {
+						...continuityCheckpoints[metadataIndex]!,
+						handoffArtifactSha256: handoff?.artifactSha256 ?? null,
+						handoffCoverageComplete: handoff?.coverage.complete ?? null,
+						mandatoryInstructionsRetainedInHandoff:
+							handoff !== null && missingInHandoff.length === 0,
+					};
+				}
+				emit("context_admin_handoff_validation", {
+					turn,
+					checkpointId: pendingContinuityHandoff.checkpointId,
+					handoffArtifactSha256: handoff?.artifactSha256 ?? null,
+					handoffCoverageComplete: handoff?.coverage.complete ?? null,
+					mandatoryInstructionsRetained: handoff !== null && missingInHandoff.length === 0,
+					missingMandatoryInstructions: missingInHandoff,
+					reusedSessionId: result.route.reusedSessionId,
+					sessionContinuityOutcome: result.route.sessionContinuityOutcome ?? null,
+				});
+				if (!handoff || missingInHandoff.length > 0) {
+					reasons.push(
+						`context administration continuity handoff did not preserve mandatory instructions: ${missingInHandoff.join(" | ") || "crossExecutorHandoff missing"}`,
+					);
+					if (supervised) supervisedStopReason = "context_administration_handoff_invalid";
+					continuityHandoffFailed = true;
+				}
+			}
 			const newEvidence = executor.turnEvidence.slice(turnEvidence.length);
 			turnEvidence.push(...newEvidence);
 			controlDecisions.push({
@@ -1706,6 +2061,10 @@ export async function runPodaV01Mission(options: {
 			const turnAccounting = broker
 				? broker.readAccounting().slice(turnAccountingStartIndex)
 				: [];
+			const lastTurnAccounting = turnAccounting.at(-1) ?? null;
+			if (typeof lastTurnAccounting?.bodyBytes === "number") {
+				lastAccountingBodyBytes = lastTurnAccounting.bodyBytes;
+			}
 			const piRequestObservations =
 				executorResponse?.requestTelemetry ??
 				newEvidence[0]?.requestTelemetry ??
@@ -1719,6 +2078,16 @@ export async function runPodaV01Mission(options: {
 					resolvedReasoningProfile.capabilities.verified.endpointReasoningEffortAcceptance,
 			});
 			turnRequestTelemetry.push(mergedRequestTelemetry);
+			if (typeof mergedRequestTelemetry.at(-1)?.usage.cached === "number") {
+				lastObservedCachedTokens = mergedRequestTelemetry.at(-1)!.usage.cached;
+			}
+			const latestTurnContextObservation =
+				executorResponse?.contextObservation ??
+				newEvidence.at(-1)?.contextObservation ??
+				null;
+			if (latestTurnContextObservation) {
+				lastContextObservation = latestTurnContextObservation;
+			}
 			for (const requestRecord of mergedRequestTelemetry) {
 				emit("request_telemetry", { turn, ...requestRecord });
 			}
@@ -1918,10 +2287,17 @@ export async function runPodaV01Mission(options: {
 				const assessment = supervisedTracker!.evaluateAttempt(attemptSignal);
 				lastSupervisedAssessment = assessment;
 				const changedFilesCount = (executorResponse?.changedFiles ?? []).length;
+				const causalTurnSpec =
+					index < spec.turns.length ? spec.turns[index] : spec.turns.at(-1) ?? null;
+				const causalWorkUnitId =
+					causalTurnSpec?.workUnitId?.trim() ||
+					causalTurnSpec?.criterionRef?.trim() ||
+					"mission-work-unit";
+				const causalCriterionRef = causalTurnSpec?.criterionRef?.trim() || null;
 				const updatedCausalLedger = recordPodaCausalAttempt(causalRecoveryLedger, {
 					attempt: turn,
-					workUnitId: `attempt-${turn}`,
-					criterionRef: null,
+					workUnitId: causalWorkUnitId,
+					criterionRef: causalCriterionRef,
 					promptSha256: sha256(turnPrompt),
 					requestTelemetry: mergedRequestTelemetry,
 					assessment,
@@ -1932,6 +2308,15 @@ export async function runPodaV01Mission(options: {
 								defectsCount: verification.defectsCount,
 								notes: verification.notes ?? [],
 								evidenceRefs: verification.evidenceRefs ?? [],
+								criterionResults: causalCriterionRef
+									? [
+											{
+												criterion: causalCriterionRef,
+												passed: verification.verifiedPass,
+												evidenceRefs: verification.evidenceRefs ?? [],
+											},
+										]
+									: undefined,
 							}
 						: null,
 					changedFiles: executorResponse?.changedFiles ?? [],
@@ -2150,6 +2535,7 @@ export async function runPodaV01Mission(options: {
 					break;
 				}
 			}
+			if (continuityHandoffFailed) break;
 			if (abortController.signal.aborted) break;
 			if (!(executorResponse?.ok ?? false)) break;
 		}
@@ -2455,6 +2841,17 @@ export async function runPodaV01Mission(options: {
 			}),
 			verification,
 			causalRecoveryLedger: causalRecoveryLedger.events.length > 0 ? causalRecoveryLedger : null,
+			contextAdministration: contextAdministrationEnabled
+				? {
+						enabled: true,
+						decisions: Object.freeze([...contextAdminDecisions]),
+						checkpoints: Object.freeze(
+							continuityCheckpoints.map((entry) => Object.freeze({ ...entry })),
+						),
+						piLimitation: PODA_PI_CONTEXT_ADMIN_LIMITATION,
+						actionStatus: PODA_CONTEXT_ADMIN_ACTION_STATUS,
+					}
+				: null,
 			supervisedCycle: supervised
 				? {
 						enabled: true,

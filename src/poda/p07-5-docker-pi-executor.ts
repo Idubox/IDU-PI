@@ -267,7 +267,7 @@ async function inspectContainer(
 	docker: Docker,
 	name: string,
 ): Promise<Record<string, unknown> | null> {
-	const res = await docker(["inspect", name]);
+	const res = await docker(["inspect", name], { maxOut: 200_000 });
 	if (res.code !== 0) return null;
 	try {
 		const parsed = JSON.parse(res.out) as Array<Record<string, unknown>>;

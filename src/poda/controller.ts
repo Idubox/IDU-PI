@@ -1470,7 +1470,17 @@ export class PodaController {
 			});
 		}
 
-		if (continuityStatus === "refused_forbidden_capability_or_permission") {
+		if (input.forceFreshSession === true) {
+			// Controller-owned context administration explicitly closed the previous
+			// dispatch and selected a fresh session with a selective continuity
+			// checkpoint. Never silently reuse the old large-context session.
+			effectiveMatchingSession = null;
+			sessionContinuityOutcome = "forced_fresh_session_context_admin";
+			routeWarnings.push(
+				input.forceFreshSessionReason?.trim() ||
+					"Controller context administration selected a fresh session with a continuity checkpoint.",
+			);
+		} else if (continuityStatus === "refused_forbidden_capability_or_permission") {
 			// NEVER reuse a session carrying now-forbidden capabilities, higher dataClass, or revoked intent,
 			// even if `allowHotBackpackSwitch: true` was explicitly requested.
 			effectiveMatchingSession = null;

@@ -319,6 +319,7 @@ export type SessionContinuityOutcome =
 	| "authorized_hot_backpack_switch"
 	| "forced_fresh_session_mismatch"
 	| "forced_fresh_session_forbidden_prior"
+	| "forced_fresh_session_context_admin"
 	| "executor_switch"
 	| "new_session_no_prior";
 
@@ -794,6 +795,10 @@ export interface PodaTurnInput {
 		/** Optional test/simulation callback fired after R0 resolves, before R1 freshness check. */
 		beforeR1FreshnessCheck?: (artifact: StructuralImpactResult) => void;
 	};
+	/** Controller context administration: force a fresh session with an authorized continuity checkpoint. */
+	forceFreshSession?: boolean;
+	/** Optional human/controller reason recorded when forceFreshSession is used. */
+	forceFreshSessionReason?: string | null;
 	/** P05.0: Optional structured mission context + handoff controls when switching sessions/executors. */
 	acceptedDecisions?: string[];
 	taskRestrictions?: string[];
