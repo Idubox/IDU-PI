@@ -449,3 +449,10 @@ test("after a crash the journal must be the one of the mission that never closed
 	assert.doesNotMatch(admit(replan), /recalculate/);
 	assert.match(admit(podaReplanFor({ ...next, ...own, checkpointPath: null })), /checkpoint .* cannot be read/);
 });
+
+test("the operator scripts pass every option as one argument", () => {
+	// PowerShell splits --output=(...) in two, and the file is never written.
+	for (const name of ["run-observer-step.ps1", "compare-quota-panel.ps1"]) {
+		assert.doesNotMatch(readFileSync(join("scripts/poda-p07-5", name), "utf8"), /\s--[a-z-]+=\(/, name);
+	}
+});

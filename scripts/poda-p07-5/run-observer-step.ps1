@@ -164,9 +164,10 @@ if (-not $result) {
 	exit 1
 }
 $missionDir = $result.DirectoryName
-& git diff --no-index --no-color --output=(Join-Path $Output "generated.diff") -- (Join-Path $missionDir "workspace-baseline") (Join-Path $missionDir "workspace")
+$diffFile = Join-Path $Output "generated.diff"
+& git diff --no-index --no-color "--output=$diffFile" -- (Join-Path $missionDir "workspace-baseline") (Join-Path $missionDir "workspace")
 $status = (Get-Content -LiteralPath $result.FullName -Raw | ConvertFrom-Json).status
-Write-Host "Status: $status. Review $(Join-Path $Output 'generated.diff'); nothing was applied."
+Write-Host "Status: $status. Review $diffFile; nothing was applied."
 Write-Host "Keep the work as the next input:"
 Write-Host "  node scripts/poda-p07-5/prepare-observer-step.mjs checkpoint --mission-dir `"$missionDir`" --output <new folder>"
 if ($status -ne "completed") {
