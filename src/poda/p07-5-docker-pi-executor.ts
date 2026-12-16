@@ -67,6 +67,15 @@ export function resolvePodaMaxOutputTokensPerRequest(value?: number | null): num
 	return value;
 }
 
+/** One native tool call of Pi. Reads keep their range, so a repeated read can be told apart. */
+export interface PodaPiToolEvent {
+	readonly toolName: string;
+	readonly path: string | null;
+	readonly isError: boolean;
+	readonly offset?: number | null;
+	readonly limit?: number | null;
+}
+
 export interface PodaDockerPiExecutorOptions {
 	readonly missionId: string;
 	readonly workspacePath: string;
@@ -94,12 +103,7 @@ export interface PodaDockerPiExecutorOptions {
 	readonly abortSignal?: AbortSignal;
 	readonly docker?: Docker;
 	readonly nowFn?: () => string;
-	readonly onToolEvent?: (event: {
-		readonly turn: number;
-		readonly toolName: string;
-		readonly path: string | null;
-		readonly isError: boolean;
-	}) => void;
+	readonly onToolEvent?: (event: PodaPiToolEvent & { readonly turn: number }) => void;
 	readonly onSessionEvent?: (event: {
 		readonly turn: number;
 		readonly sessionId: string;
@@ -177,7 +181,7 @@ export interface PodaDockerPiTurnEvidence {
 	readonly containerRemoved: boolean;
 	readonly sessionFiles: readonly { readonly name: string; readonly sizeBytes: number }[];
 	readonly changedFiles: readonly string[];
-	readonly toolEvents: readonly { readonly toolName: string; readonly path: string | null; readonly isError: boolean }[];
+	readonly toolEvents: readonly PodaPiToolEvent[];
 	readonly modelResponsesSimulated: boolean;
 	readonly upstreamMode: "fake_script" | "real_provider";
 	readonly hostFallbackUsed: false;
@@ -641,8 +645,8 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 			plan.resumed && plan.nativeSessionId ? plan.nativeSessionId : randomUUID();
 		const containerName = `poda-p07-5-pi-${this.options.missionId.replace(/[^a-z0-9-]/gi, "-").slice(0, 28)}-t${turn}-${randomUUID().slice(0, 6)}`;
 		const workspaceBefore = snapshotWorkspaceFiles(this.options.workspacePath);
-		const toolEvents: Array<{ toolName: string; path: string | null; isError: boolean }> = [];
-		const toolEventsById = new Map<string, { toolName: string; path: string | null; isError: boolean }>();
+		const toolEvents: { -readonly [K in keyof PodaPiToolEvent]: PodaPiToolEvent[K] }[] = [];
+		const toolEventsById = new Map<string, (typeof toolEvents)[number]>();
 		const assistantTexts: string[] = [];
 		const usages: Array<{ input: number; output: number; cached: number; cacheWrite: number }> = [];
 		const seenAssistantEvents = new Set<string>();
@@ -948,7 +952,12 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 								: rawPath
 					: null;
 				const toolName = typeof event.toolName === "string" ? event.toolName : "unknown";
-				const entry = { toolName, path, isError: false };
+				const entry: (typeof toolEvents)[number] = { toolName, path, isError: false };
+				if (toolName === "read") {
+					// Without these the same file read in ranges could not be told from a repeated read.
+					entry.offset = typeof args?.offset === "number" ? args.offset : null;
+					entry.limit = typeof args?.limit === "number" ? args.limit : null;
+				}
 				toolEvents.push(entry);
 				const callId = typeof event.toolCallId === "string" ? event.toolCallId : "";
 				if (callId) toolEventsById.set(callId, entry);
@@ -985,7 +994,13 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 						]).size;
 					}
 				}
-				this.options.onToolEvent?.({ turn, toolName, path: entry?.path ?? null, isError });
+				this.options.onToolEvent?.({
+					turn,
+					toolName,
+					path: entry?.path ?? null,
+					isError,
+					...(entry && "offset" in entry ? { offset: entry.offset, limit: entry.limit } : {}),
+				});
 				if (toolEvents.length > 0) descendantProcessesObserved = true;
 			}
 		};

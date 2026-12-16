@@ -674,8 +674,8 @@ test("H09 observer prepare links operator/authorization, emits activation templa
 	assert.doesNotMatch(spec.turns[0].prompt, /Read src\/poda\/poda-observer-contract\.ts,/);
 	assert.match(spec.turns[0].prompt, /do not read whole files/);
 	assert.doesNotMatch(spec.turns[0].prompt, /fixture helper stubs/);
-	assert.match(spec.turns[1].prompt, /read offset 55, limit 158/);
-	assert.match(spec.turns[2].prompt, /read offset 214, limit 66/);
+	assert.match(spec.turns[1].prompt, /read offset 31, limit 213/);
+	assert.match(spec.turns[2].prompt, /read offset 31, limit 213/);
 	// Renderers are built in stages (skeleton write, then edits by responsibility), never in one large write.
 	for (const index of [3, 4]) {
 		assert.match(spec.turns[index].prompt, /in stages by responsibility/);

@@ -52,8 +52,8 @@ const write = (unit: "render" | "html" | "index" | "tests") => {
 };
 const done: PodaBrokerScriptStep = { type: "message", text: "done", usage: { input: 2000, cached: 1500, output: 20 } };
 
-test("three small missions finish the observer after wasteful reads, failed edits and pauses", async (t) => {
-	if ((await runDocker(["version", "--format", "{{.Server.Version}}"])).code !== 0) return t.skip("Docker daemon unavailable");
+/** A project that starts from unapproved helpers, with its ledger and one mission per call of `runStep`. */
+async function observerProject(modelBytes = 0) {
 	const root = mkdtempSync(join(tmpdir(), "poda-observer-missions-"));
 	const verifierRepo = join(root, "verifier");
 	for (const file of VERIFIERS) {
@@ -88,7 +88,8 @@ test("three small missions finish the observer after wasteful reads, failed edit
 	let files: string[] = [MODEL];
 	const seed = join(root, "seed");
 	mkdirSync(dirname(join(seed, MODEL)), { recursive: true });
-	writeFileSync(join(seed, MODEL), OBSERVER_UNIT_FILES.helpers[MODEL]!);
+	const helpers = OBSERVER_UNIT_FILES.helpers[MODEL]!;
+	writeFileSync(join(seed, MODEL), `${helpers}// ${"x".repeat(Math.max(0, modelBytes - Buffer.byteLength(helpers) - 4))}\n`);
 	let checkpointDir = join(root, "checkpoint-0");
 	let manifestSha256 = savePodaProjectCheckpoint({
 		workspacePath: seed,
@@ -174,9 +175,17 @@ test("three small missions finish the observer after wasteful reads, failed edit
 		}).manifestSha256;
 		return result;
 	};
-	const outcomes = (result: PodaV01MissionResult) => result.broker.requests.map(classifyPodaBrokerOutcome);
-	const units = (result: PodaV01MissionResult) =>
-		result.workUnits!.map((unit) => `${unit.workUnitId}:${unit.status}:${unit.dispatches}:${unit.pauses}`);
+	return { runStep, summary, checkpointDir: () => checkpointDir };
+}
+
+const dockerMissing = async () => (await runDocker(["version", "--format", "{{.Server.Version}}"])).code !== 0;
+const outcomes = (result: PodaV01MissionResult) => result.broker.requests.map(classifyPodaBrokerOutcome);
+const units = (result: PodaV01MissionResult) =>
+	result.workUnits!.map((unit) => `${unit.workUnitId}:${unit.status}:${unit.dispatches}:${unit.pauses}`);
+
+test("three small missions finish the observer after wasteful reads, failed edits and pauses", async (t) => {
+	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	const { runStep, summary, checkpointDir } = await observerProject();
 
 	const plan = planPodaIncrementalMissions({
 		units: ["observer-helpers", "observer-build-view", "observer-apply-event", "observer-render", "observer-html", "observer-index", "observer-tests"].map(
@@ -264,5 +273,72 @@ test("three small missions finish the observer after wasteful reads, failed edit
 	assert.ok(total.spent.contextReconstructionTokens > 0);
 	assert.deepEqual(total.unclosedMissions, []);
 	assert.equal(existsSync(join(process.cwd(), "src/poda/observer")), false);
-	assert.equal(readFileSync(join(checkpointDir, "files", INDEX), "utf8"), OBSERVER_UNIT_FILES.index[INDEX]);
+	assert.equal(readFileSync(join(checkpointDir(), "files", INDEX), "utf8"), OBSERVER_UNIT_FILES.index[INDEX]);
+});
+
+/** The reads that the real session made in observer step 01, in the same order. */
+const step01Reads = () => [
+	readRange(55, 158),
+	call("read", { path: MODEL }),
+	readRange(1, 60),
+	readRange(212, 199),
+];
+
+test("the reads of observer step 01 now reach the write, and the pause that follows finds the unit done", async (t) => {
+	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	// The size that the file had in that run.
+	const { runStep } = await observerProject(5_358);
+	const result = await runStep(1, "observer-apply-event", [
+		...step01Reads(),
+		edit(OBSERVER_MODEL_EDITS.buildView),
+		// Fresh session for the next unit, with its context in the prompt.
+		edit(OBSERVER_MODEL_EDITS.applyEvent),
+		done,
+	]);
+	assert.equal(result.status, "completed", result.reasons.join("; "));
+	// The request that was paused at 32768 bytes is the one that writes now.
+	const largest = Math.max(...result.broker.requests.filter((record) => classifyPodaBrokerOutcome(record) === "admitted_request").map((record) => record.bodyBytes ?? 0));
+	const { policies } = result.preventivePause!;
+	const policy = policies.find((entry) => entry.workUnitId === "observer-build-view")!;
+	assert.ok(largest > 32_768 && largest <= policy.bodyWatermarkBytes.value!, `largest admitted body ${largest}`);
+	assert.equal(policy.bodyWatermarkBytes.scope, "work_unit");
+	assert.deepEqual(units(result), ["observer-helpers:satisfied:0:0", "observer-build-view:satisfied:1:1", "observer-apply-event:satisfied:1:0"]);
+	assert.equal(result.preventivePause!.pauses[0]!.decision.action, "advance_work_unit");
+	assert.deepEqual(result.containers.map((turn) => turn.toolEvents.map((event) => event.toolName)), [["read", "read", "read", "read", "edit"], ["edit"]]);
+	assert.equal(result.verificationScopes!.workUnits.status, "passed");
+	assert.equal(result.verificationScopes!.fullAcceptance.status, "not_evaluated");
+});
+
+test("after a pause the next session receives the context, writes without reading again and keeps the evidence", async (t) => {
+	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	const { runStep } = await observerProject();
+	const result = await runStep(1, "observer-build-view", [
+		...step01Reads(),
+		readAll(),
+		// Fresh session: no read is needed.
+		edit(OBSERVER_MODEL_EDITS.buildView),
+		done,
+	]);
+	assert.equal(result.status, "completed", result.reasons.join("; "));
+	const [pause] = result.preventivePause!.pauses;
+	assert.ok(pause!.readProgress.newLines > 0 && pause!.readProgress.redundantLines > 400);
+	const [strategy] = result.preventivePause!.strategyEvaluations;
+	assert.deepEqual([strategy!.proceed, strategy!.usefulAction], [true, "reachable"]);
+	assert.ok(strategy!.actionBodyBytes! < pause!.request.bodyBytes!);
+	const [, fresh] = result.containers;
+	assert.deepEqual(fresh!.toolEvents.map((event) => event.toolName), ["edit"]);
+	const firstId = result.turns[1]!.requestTelemetry![0]!.brokerRequestId;
+	const first = result.broker.requests.find((record) => record.requestId === firstId)!;
+	assert.ok(Math.abs(first.bodyBytes! - strategy!.actionBodyBytes!) / first.bodyBytes! < 0.15, `${first.bodyBytes} B, expected ${strategy!.actionBodyBytes} B`);
+	const journal = readFileSync(result.journalPath!, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { type: string; data: Record<string, unknown> });
+	const recovered = journal.find((event) => event.type === "recovered_context")!.data as {
+		readBy: string;
+		excerpts: { path: string; fileSha256: string; alreadyReadInThisMission: boolean; text?: string }[];
+	};
+	assert.equal(recovered.readBy, "controller");
+	assert.deepEqual(recovered.excerpts.map((excerpt) => [excerpt.path, excerpt.alreadyReadInThisMission]), [[CONTRACT, true], [MODEL, true]]);
+	assert.ok(recovered.excerpts.every((excerpt) => /^[0-9a-f]{64}$/.test(excerpt.fileSha256) && excerpt.text === undefined));
+	// The handoff names only what this unit misses.
+	const prompt = readFileSync(result.contextAdministration!.checkpoints[0]!.file!, "utf8");
+	assert.doesNotMatch(prompt, /applyJournalEvent: /);
 });

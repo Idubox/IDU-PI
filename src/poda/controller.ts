@@ -108,6 +108,7 @@ import {
 	type PredictionRecord,
 	type RejectedAlternativeSummary,
 } from "./prediction-circuit.js";
+import { podaFunctionalPass, podaMissionCompletedPass } from "./p07-5-verification-scopes.js";
 import type { ReasoningEffort } from "../types.js";
 import type {
 	AbsenceCatchupBrief,
@@ -306,7 +307,7 @@ export function buildCrossExecutorHandoffArtifact(params: {
 		: ["None observed."];
 	const verificationsRun = priorForSession
 		.filter((t) => t.verification.executed)
-		.map((t) => `T${t.turnNumber} (${t.verification.verifierId ?? "verifier"}): pass=${String(t.verification.verifiedPass)} defects=${String(t.verification.defectsCount)}`);
+		.map((t) => `T${t.turnNumber} (${t.verification.verifierId ?? "verifier"}): pass=${String(t.verification.verifiedPass)} defects=${String(t.verification.defectsCount)}${t.verification.workUnit ? ` workUnit=${t.verification.workUnit.workUnitId}:${t.verification.workUnit.status}` : ""}`);
 	const pendingTasks = [
 		...(params.input.pendingTasks ?? []).map((p) => scrub(p, 180)),
 		...(params.input.taskId ? [`Current task: ${params.input.taskId}`] : []),
@@ -2291,7 +2292,8 @@ export class PodaController {
 							: "nonzero_exit"
 						: "not_applicable");
 		const resolvedInterruptionCause = params.experienceMeta?.interruptionCause ?? null;
-		const verifiedPass = params.verification.executed ? params.verification.verifiedPass : null;
+		// A verifier can pass a step whose work unit is not done; that is not a positive experience.
+		const verifiedPass = podaFunctionalPass(params.verification);
 		const functionalQualityStatus: FunctionalQualityStatus =
 			params.route.recommendedRoute === "R3_ABSTAIN"
 				? "not_applicable"
@@ -2310,7 +2312,7 @@ export class PodaController {
 					  resolvedProcessTermination === "nonzero_exit"
 					? false
 					: params.verification.executed
-						? verifiedPass
+						? podaMissionCompletedPass(params.verification)
 						: null;
 		const failureClass: string | null =
 			params.route.recommendedRoute === "R3_ABSTAIN"

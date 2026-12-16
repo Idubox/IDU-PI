@@ -356,6 +356,17 @@ export interface VerificationStageResult {
 	defectsCount: number | null;
 	evidenceRefs: string[];
 	notes: string[];
+	/**
+	 * Behaviour of the dispatched work unit, when the mission checks it. `verifiedPass`
+	 * stays the verdict of the verifier; success of the work needs both.
+	 */
+	workUnit?: {
+		workUnitId: string;
+		status: "satisfied" | "unsatisfied" | "unknown";
+		failures: string[];
+		/** Other planned units that are not done yet. */
+		pendingWorkUnits: number;
+	};
 }
 
 export type InferenceCountSemantics =

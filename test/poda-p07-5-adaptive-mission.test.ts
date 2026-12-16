@@ -424,3 +424,68 @@ test("after the provider fails, a new session finishes from the capsule without 
 	assert.equal(readFileSync(join(finished.missionDir!, "workspace", MODEL), "utf8"), OBSERVER_UNIT_FILES.applyEvent[MODEL]);
 	for (const instruction of mandatoryInstructions) assert.ok(plan.context.includes(instruction));
 });
+
+const experiences = (result: PodaV01MissionResult): Record<string, unknown>[] => {
+	const dir = join(result.missionDir!, "state", "experimental");
+	return readdirSync(dir)
+		.filter((file) => file.endsWith(".jsonl"))
+		.flatMap((file) => readFileSync(join(dir, file), "utf8").split("\n").filter(Boolean))
+		.map((line) => (JSON.parse(line) as { outcome: Record<string, unknown> }).outcome);
+};
+
+test("a unit that is not done is never a functional success or a positive experience, even when El Pellizco passes", async (t) => {
+	const value = await run(t, "scopes-unmet", {
+		files: helpers,
+		units: ["observer-build-view"],
+		script: [readContract(), readContract()],
+		change: (spec) => ({
+			...spec,
+			acceptanceScope: "partial_step",
+			verification: {
+				...spec.verification,
+				// The situation of observer step 01: the file exists and nothing else is asked of it.
+				criteria: { ...spec.verification.criteria, requiredFiles: [{ path: MODEL }] },
+			},
+		}),
+	});
+	if (!value) return;
+	const result = accepted(value);
+	assert.equal(result.status, "failed");
+	assert.equal(result.pellizco!.status, "independent_verdict_pass");
+	assert.ok(result.supervisedCycle!.attempts.every((attempt) => attempt.verifiedPass === true && !attempt.functionalSuccess));
+	assert.deepEqual(
+		[...new Set(experiences(result).map((record) => [record.verifiedPass, record.missionCompleted, record.functionalQualityStatus].join()))],
+		["false,false,verified_fail"],
+	);
+	assert.ok(result.causalRecoveryLedger!.events.every((event) => !JSON.stringify(event).includes('"verifiedPass":true')));
+	const scopes = result.verificationScopes!;
+	assert.deepEqual(
+		[scopes.process.status, scopes.isolation.status, scopes.technicalVerification.status, scopes.workUnits.status, scopes.mission.status, scopes.fullAcceptance.status],
+		["passed", "passed", "passed", "failed", "failed", "not_evaluated"],
+	);
+	assert.equal(scopes.technicalVerification.scope, "partial_step");
+	assert.deepEqual(scopes.workUnits.unmet, ["observer-build-view"]);
+	assert.match(result.operatorReport, /El Pellizco: independent_verdict_pass \(partial step: /);
+});
+
+test("a finished unit of an unfinished mission is a success of the unit and not of the mission", async (t) => {
+	const value = await run(t, "scopes-unit-done", {
+		files: helpers,
+		units: ["observer-build-view", "observer-apply-event"],
+		maxTurns: 1,
+		script: [addBuildView(), done],
+		change: (spec) => ({
+			...spec,
+			verification: { ...spec.verification, criteria: { ...spec.verification.criteria, requiredFiles: [{ path: MODEL }] } },
+		}),
+	});
+	if (!value) return;
+	const result = accepted(value);
+	assert.equal(result.status, "failed");
+	assert.equal(result.supervisedCycle!.attempts[0]!.functionalSuccess, true);
+	assert.deepEqual(
+		experiences(result).map((record) => [record.verifiedPass, record.missionCompleted]),
+		[[true, false]],
+	);
+	assert.deepEqual(result.verificationScopes!.workUnits.unmet, ["observer-apply-event"]);
+});

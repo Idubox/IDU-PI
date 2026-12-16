@@ -17,6 +17,12 @@ import { PODA_OBSERVER_SIDE_CARD_IDS } from "./poda-observer-contract.js";
 import { buildPodaCommandCodeReasoningProfile } from "./p07-5-reasoning-profile.js";
 import { PODA_OBSERVER_UNIT_CHECKS } from "./p07-5-observer-unit-checks.js";
 import type { PodaPreventivePauseSpec } from "./p07-5-preventive-pause.js";
+import {
+	derivePodaUnitWatermark,
+	podaAuthorizedMaxBodyBytes,
+	readPodaWorkingContext,
+	type PodaWorkingContextRange,
+} from "./p07-5-working-context.js";
 import type {
 	PodaLiveActivationEnvelope,
 } from "./p07-5-live-readiness.js";
@@ -56,7 +62,38 @@ export const PODA_OBSERVER_READ_RANGES = Object.freeze({
 	visualSpec: { file: "src/poda/poda-observer-contract.ts", offset: 281, limit: 85, startsWith: "export const PODA_OBSERVER_VISUAL_SPECIFICATION", endsWith: "});" },
 	futureContract: { file: "src/poda/poda-observer-contract.ts", offset: 367, limit: 44, startsWith: "export const PODA_FUTURE_OBSERVER_CONTRACT", endsWith: "});" },
 	journalEvent: { file: "src/poda/poda-event-journal.ts", offset: 44, limit: 7, startsWith: "export interface PodaJournalEvent", endsWith: "}" },
+	modelContract: { file: "src/poda/poda-observer-contract.ts", offset: 31, limit: 213, startsWith: "/** Collapsible panels", endsWith: "are rejected." },
+	renderRules: { file: "src/poda/poda-observer-contract.ts", offset: 244, limit: 24, startsWith: " * - Terminal and HTML renderers", endsWith: "*/" },
 } as const);
+
+const OBSERVER_MODEL_FILE = "src/poda/observer/observer-model.ts";
+
+/**
+ * What each unit reads, whatever earlier units did. Observer step 01 skipped the
+ * finished unit 1, so unit 2 started without the lines that unit 1 used to read;
+ * its prompt named neither them nor the file to edit, and the whole contract was
+ * read in blocks, twice.
+ */
+const OBSERVER_UNIT_READS: Readonly<Record<string, { readonly ranges: readonly (keyof typeof PODA_OBSERVER_READ_RANGES)[]; readonly model?: true }>> = {
+	"observer-helpers": { ranges: ["foundation"], model: true },
+	"observer-build-view": { ranges: ["modelContract"], model: true },
+	"observer-apply-event": { ranges: ["modelContract", "journalEvent"], model: true },
+	"observer-render": { ranges: ["foundation", "viewTypes", "renderRules", "visualSpec"] },
+	"observer-html": { ranges: ["foundation", "viewTypes", "renderRules", "visualSpec"] },
+	"observer-tests": { ranges: ["modelContract", "journalEvent", "futureContract"] },
+};
+
+function observerWorkingContext(workUnitId: string): PodaWorkingContextRange[] {
+	const reads = OBSERVER_UNIT_READS[workUnitId];
+	if (!reads) return [];
+	return [
+		...reads.ranges.map((name) => {
+			const { file, offset, limit } = PODA_OBSERVER_READ_RANGES[name];
+			return { path: file, offset, limit };
+		}),
+		...(reads.model ? [{ path: OBSERVER_MODEL_FILE }] : []),
+	];
+}
 
 type PodaObserverReadRange = (typeof PODA_OBSERVER_READ_RANGES)[keyof typeof PODA_OBSERVER_READ_RANGES];
 
@@ -64,8 +101,11 @@ function observerReadRange(range: PodaObserverReadRange): string {
 	return `${range.file} (read offset ${range.offset}, limit ${range.limit})`;
 }
 
-function observerReadDirective(ranges: string): string {
-	return `read only the listed line ranges you do not already hold in context (after a fresh-session checkpoint transition no prior read content is held, so read every listed range): ${ranges}`;
+function observerReadDirective(workUnitId: string): string {
+	const ranges = observerWorkingContext(workUnitId).map((range) =>
+		range.offset === undefined ? `${range.path} (whole file)` : `${range.path} (read offset ${range.offset}, limit ${range.limit})`,
+	);
+	return `read only the listed line ranges you do not already hold in context (after a fresh-session checkpoint transition no prior read content is held, so read every listed range that is not included below as recovered context): ${ranges.join(", ")}. They hold everything this unit needs; every other line of the contract belongs to other units, so do not read it`;
 }
 
 /**
@@ -95,6 +135,45 @@ export const PODA_OBSERVER_PREVENTIVE_PAUSE: PodaPreventivePauseSpec = Object.fr
 	limits: { maxPausesPerWorkUnit: 2, maxPausesPerMission: 4, maxFreshSessionsPerMission: 4 },
 });
 
+/**
+ * v2 of the profile. 32 KiB was measured on another trajectory, and the context
+ * of a unit plus its first write can be larger: step 01 was paused by 685 bytes
+ * with the budget still admissible. Each module unit gets a watermark from the
+ * files it reads, measured here, so the operator authorizes the exact figures.
+ * The budget sets the maximum, and short files keep the baseline.
+ */
+export function buildPodaObserverPreventivePause(params: {
+	readonly turns: PodaV01MissionSpec["turns"];
+	readonly workspaceSourceDir: string;
+	readonly maxNewTokens: number;
+}): PodaPreventivePauseSpec {
+	const { mission } = PODA_OBSERVER_PREVENTIVE_PAUSE;
+	const minimumUsefulOutputTokens = mission.minimumUsefulOutputTokens!;
+	const authorizedMaxBodyBytes = podaAuthorizedMaxBodyBytes(params.maxNewTokens, minimumUsefulOutputTokens);
+	const baselineBytes = Math.min(mission.bodyWatermarkBytes!, authorizedMaxBodyBytes);
+	return {
+		...PODA_OBSERVER_PREVENTIVE_PAUSE,
+		profileId: "poda-observer/v2",
+		mission: { ...mission, bodyWatermarkBytes: baselineBytes },
+		authorizedMaxBodyBytes,
+		byWorkUnit: Object.fromEntries(
+			params.turns
+				.filter((turn) => turn.taskProfile === "module")
+				.map((turn) => [
+					turn.workUnitId!,
+					derivePodaUnitWatermark({
+						workUnitId: turn.workUnitId!,
+						promptBytes: Buffer.byteLength(turn.prompt, "utf8"),
+						context: readPodaWorkingContext(params.workspaceSourceDir, turn.workingContext ?? []),
+						minimumUsefulOutputTokens,
+						baselineBytes,
+						authorizedMaxBodyBytes,
+					}),
+				]),
+		),
+	};
+}
+
 const OBSERVER_TASK_PROFILES: Readonly<Record<string, string>> = {
 	"observer-helpers": "small-file",
 	"observer-index": "small-file",
@@ -108,6 +187,7 @@ function withObserverUnitChecks(turns: PodaV01MissionSpec["turns"]): PodaV01Miss
 		return {
 			...turn,
 			taskProfile: OBSERVER_TASK_PROFILES[id] ?? "module",
+			workingContext: observerWorkingContext(id),
 			partialCriteria: [{ ...criterion!, moduleChecks: PODA_OBSERVER_UNIT_CHECKS[id]! }, ...rest],
 		};
 	});
@@ -446,7 +526,7 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 					},
 				],
 				prompt:
-					"Work unit 2 of 7 (responsibility fragment: buildObserverView). Before editing, " + observerReadDirective(observerReadRange(PODA_OBSERVER_READ_RANGES.viewTypes)) + ". Make an incremental edit to the existing src/poda/observer/observer-model.ts with small edit calls; do not rewrite the helper foundation. Add export function buildObserverView(input) and deterministic fixture construction matching src/poda/poda-observer-contract.ts: copy known values and unknown markers without fabricating, missing optional input becomes explicit unknown/empty structures, and expose required view fields (topBar, conversation, sessions, agents, backpacks, changes, evidence, engram, usage, cerebelo, pellizco, sideCards, appliedEventKeys, inferenceConsumedByObserver:false). Create one side card per PODA_OBSERVER_SIDE_CARD_IDS entry and record each distinct podaObserverEventKey(event) of input.events once in appliedEventKeys; import both from ../poda-observer-contract.js. Write strict TypeScript without @ts- directives and never mutate the input. Preserve the existing helpers and exports; keep the module passive and read-only with no I/O, inference, network, child processes or private reasoning. The controller runs partial unit checks (not final acceptance); final protected acceptance remains separate.",
+					"Work unit 2 of 7 (responsibility fragment: buildObserverView). Before editing, " + observerReadDirective("observer-build-view") + ". Make an incremental edit to the existing src/poda/observer/observer-model.ts with small edit calls; do not rewrite the helper foundation. Add export function buildObserverView(input) and deterministic fixture construction matching src/poda/poda-observer-contract.ts: copy known values and unknown markers without fabricating, missing optional input becomes explicit unknown/empty structures, and expose required view fields (topBar, conversation, sessions, agents, backpacks, changes, evidence, engram, usage, cerebelo, pellizco, sideCards, appliedEventKeys, inferenceConsumedByObserver:false). Create one side card per PODA_OBSERVER_SIDE_CARD_IDS entry and record each distinct podaObserverEventKey(event) of input.events once in appliedEventKeys; import both from ../poda-observer-contract.js, where the second is podaObserverEventKey(event: PodaJournalEvent): string. Write strict TypeScript without @ts- directives and never mutate the input. Preserve the existing helpers and exports; keep the module passive and read-only with no I/O, inference, network, child processes or private reasoning. The controller runs partial unit checks (not final acceptance); final protected acceptance remains separate.",
 			},
 			{
 				workUnitId: "observer-apply-event",
@@ -463,7 +543,7 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 					},
 				],
 				prompt:
-					"Work unit 3 of 7 (responsibility fragment: applyJournalEvent). Before editing, " + observerReadDirective(observerReadRange(PODA_OBSERVER_READ_RANGES.eventRules) + " and " + observerReadRange(PODA_OBSERVER_READ_RANGES.journalEvent)) + ". Make an incremental edit to src/poda/observer/observer-model.ts with small edit calls; preserve helpers and buildObserverView. Add export function applyJournalEvent(view,event): pure and idempotent using podaObserverEventKey, appending each canonical key once, applying supported tool_event/executor_response/controller_decision state changes without mutating input or duplicating existing state, and leaving other event types non-corrupting. A decision without a reason keeps reason unknown. Keep the module passive and read-only: no I/O, inference, network, child processes, timers or private reasoning. The controller runs partial unit checks (not final acceptance); final protected acceptance remains separate.",
+					"Work unit 3 of 7 (responsibility fragment: applyJournalEvent). Before editing, " + observerReadDirective("observer-apply-event") + ". Make an incremental edit to src/poda/observer/observer-model.ts with small edit calls; preserve helpers and buildObserverView. Add export function applyJournalEvent(view,event): pure and idempotent using podaObserverEventKey(event: PodaJournalEvent): string from ../poda-observer-contract.js, appending each canonical key once, applying supported tool_event/executor_response/controller_decision state changes without mutating input or duplicating existing state, and leaving other event types non-corrupting. A decision without a reason keeps reason unknown. Keep the module passive and read-only: no I/O, inference, network, child processes, timers or private reasoning. The controller runs partial unit checks (not final acceptance); final protected acceptance remains separate.",
 			},
 			{
 				workUnitId: "observer-render",
@@ -480,7 +560,7 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 					},
 				],
 				prompt:
-					"Work unit 4 of 7 (responsibility fragment: terminal renderer). Create src/poda/observer/observer-render.ts exporting renderObserverTerminal(view) for the approved PODA Cockpit operational panel in neon, inspired by Gentle Shell: a human work tool, not an audit or enterprise dashboard. Use a thin top bar with PODA Cockpit, active/configured sessions and executors, accumulated API-equivalent cost, context utilization when available and operational status; approximately 70% conversation/work area and 30% collapsible side panel; compact general and per-agent tabs; very dark navy background, thin violet borders, legible monospace typography and discreet status/error/warning colors; no giant metric cards, oversized numbers, excessive decoration or enterprise dashboard look. Show chronological conversation, public agent responses, groupable/collapsible tool activity, relevant Cerebelo decisions, relevant El Pellizco results, understandable limit/interruption/stagnation warnings and per-agent activity selection; keep technical events collapsed by default and never expose private reasoning. In the side panel group sessions/executors, changes/evidence, integrations/backpacks, quotas/tokens/cache/economy, Cerebelo, El Pellizco and Engram/memory compactly without unnecessarily displacing conversation. Preserve unknown as unknown, legitimate zero as 0, keep API-equivalent cost, additional spend, included credits and quotas separate, and preserve required contract surfaces and field-value associations. Before writing, " + observerReadDirective(observerReadRange(PODA_OBSERVER_READ_RANGES.foundation) + ", " + observerReadRange(PODA_OBSERVER_READ_RANGES.viewTypes) + " and " + observerReadRange(PODA_OBSERVER_READ_RANGES.visualSpec)) + ". Build the file in stages by responsibility, each stage a separate small tool call: (1) write a compact skeleton exporting renderObserverTerminal(view) with the top bar and the conversation area; (2) add the side-panel groups with edit calls, one responsibility at a time (sessions/executors, changes/evidence, integrations/backpacks, quotas/tokens/cache/economy, Cerebelo, El Pellizco, Engram/memory); (3) add tool-activity grouping and the limit/interruption/stagnation warnings with edit calls. Keep every tool call small; if a stage would be large, split it into more edit calls and never emit the whole renderer in one call. The controller runs partial unit checks (not final acceptance) and protected verification.",
+					"Work unit 4 of 7 (responsibility fragment: terminal renderer). Create src/poda/observer/observer-render.ts exporting renderObserverTerminal(view) for the approved PODA Cockpit operational panel in neon, inspired by Gentle Shell: a human work tool, not an audit or enterprise dashboard. Use a thin top bar with PODA Cockpit, active/configured sessions and executors, accumulated API-equivalent cost, context utilization when available and operational status; approximately 70% conversation/work area and 30% collapsible side panel; compact general and per-agent tabs; very dark navy background, thin violet borders, legible monospace typography and discreet status/error/warning colors; no giant metric cards, oversized numbers, excessive decoration or enterprise dashboard look. Show chronological conversation, public agent responses, groupable/collapsible tool activity, relevant Cerebelo decisions, relevant El Pellizco results, understandable limit/interruption/stagnation warnings and per-agent activity selection; keep technical events collapsed by default and never expose private reasoning. In the side panel group sessions/executors, changes/evidence, integrations/backpacks, quotas/tokens/cache/economy, Cerebelo, El Pellizco and Engram/memory compactly without unnecessarily displacing conversation. Preserve unknown as unknown, legitimate zero as 0, keep API-equivalent cost, additional spend, included credits and quotas separate, and preserve required contract surfaces and field-value associations. observer-model.ts already exports isKnown(entry) and sanitizeObserverTerminalText(value); import them without reading that file. Before writing, " + observerReadDirective("observer-render") + ". Build the file in stages by responsibility, each stage a separate small tool call: (1) write a compact skeleton exporting renderObserverTerminal(view) with the top bar and the conversation area; (2) add the side-panel groups with edit calls, one responsibility at a time (sessions/executors, changes/evidence, integrations/backpacks, quotas/tokens/cache/economy, Cerebelo, El Pellizco, Engram/memory); (3) add tool-activity grouping and the limit/interruption/stagnation warnings with edit calls. Keep every tool call small; if a stage would be large, split it into more edit calls and never emit the whole renderer in one call. The controller runs partial unit checks (not final acceptance) and protected verification.",
 			},
 			{
 				workUnitId: "observer-html",
@@ -497,7 +577,7 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 					},
 				],
 				prompt:
-					"Work unit 5 of 7 (responsibility fragment: HTML renderer). Create src/poda/observer/observer-html.ts exporting renderObserverHtml(view) for the same approved PODA Cockpit operational panel in neon inspired by Gentle Shell: very dark navy background, thin violet borders, legible monospace typography, discreet state colors, thin top bar with PODA Cockpit and operational indicators, approximately 70% main conversation/work area with 30% collapsible side panel, compact tabs, groupable/collapsible tool activity, understandable warnings and no giant metric cards/oversized numbers/excessive decoration/enterprise dashboard look. Use the dark theme marker data-theme=\"gentle-shell-dark\", details/summary collapsible panels, the same required data-card sections, escaped dynamic text and active-content-safe structural markup with safe CSS only. Keep technical events collapsed by default and never expose private reasoning. The existing cockpit owns the bottom input area; do not build a new cockpit or duplicate interaction mechanisms, and keep the observer passive and read-only. Keep renders deterministic from fixtures so later human visual review can capture them; functional El Pellizco approval is separate from operator usability approval. Before writing, " + observerReadDirective(observerReadRange(PODA_OBSERVER_READ_RANGES.foundation) + ", " + observerReadRange(PODA_OBSERVER_READ_RANGES.viewTypes) + " and " + observerReadRange(PODA_OBSERVER_READ_RANGES.visualSpec)) + ". Build the file in stages by responsibility, each stage a separate small tool call: (1) write a compact skeleton exporting renderObserverHtml(view) with the document shell (data-theme marker, safe CSS), the top bar and the conversation area; (2) add the side-panel details/summary sections with edit calls, one responsibility at a time; (3) add tool-activity grouping and the warnings with edit calls. Small edit calls to earlier files are allowed only when needed for compatibility. Keep every tool call small; if a stage would be large, split it into more edit calls and never emit the whole renderer in one call. The controller runs partial unit checks (not final acceptance) and protected verification.",
+					"Work unit 5 of 7 (responsibility fragment: HTML renderer). Create src/poda/observer/observer-html.ts exporting renderObserverHtml(view) for the same approved PODA Cockpit operational panel in neon inspired by Gentle Shell: very dark navy background, thin violet borders, legible monospace typography, discreet state colors, thin top bar with PODA Cockpit and operational indicators, approximately 70% main conversation/work area with 30% collapsible side panel, compact tabs, groupable/collapsible tool activity, understandable warnings and no giant metric cards/oversized numbers/excessive decoration/enterprise dashboard look. Use the dark theme marker data-theme=\"gentle-shell-dark\", details/summary collapsible panels, the same required data-card sections, escaped dynamic text and active-content-safe structural markup with safe CSS only. Keep technical events collapsed by default and never expose private reasoning. The existing cockpit owns the bottom input area; do not build a new cockpit or duplicate interaction mechanisms, and keep the observer passive and read-only. Keep renders deterministic from fixtures so later human visual review can capture them; functional El Pellizco approval is separate from operator usability approval. observer-model.ts already exports isKnown(entry) and escapeObserverHtml(value); import them without reading that file. Before writing, " + observerReadDirective("observer-html") + ". Build the file in stages by responsibility, each stage a separate small tool call: (1) write a compact skeleton exporting renderObserverHtml(view) with the document shell (data-theme marker, safe CSS), the top bar and the conversation area; (2) add the side-panel details/summary sections with edit calls, one responsibility at a time; (3) add tool-activity grouping and the warnings with edit calls. Small edit calls to earlier files are allowed only when needed for compatibility. Keep every tool call small; if a stage would be large, split it into more edit calls and never emit the whole renderer in one call. The controller runs partial unit checks (not final acceptance) and protected verification.",
 			},
 			{
 				workUnitId: "observer-index",
@@ -536,7 +616,7 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 					},
 				],
 				prompt:
-					"Work unit 7 of 7 (responsibility fragment: tests). " + observerReadDirective(observerReadRange(PODA_OBSERVER_READ_RANGES.eventRules) + " and " + observerReadRange(PODA_OBSERVER_READ_RANGES.futureContract)).replace(/^read/, "Read") + ". Create test/poda-observer.test.ts with focused deterministic unit tests for the observer view model, public responses, per-agent selection, collapsible tools, warnings for limits/interruptions/stagnation, unknown vs zero, duplicate-event idempotence, safe HTML/CSS structure and field-value associations. Write at least five node:test tests, import the observer only from ../src/poda/observer/index.js, and import nothing else except node:test, node:assert/strict and the contract and journal types; the tests must fail if the observer stops working. Use small edit calls on implementation files only if a failing test reveals a concrete defect; do not rewrite multiple large files. Review the approved PODA Cockpit operational panel in neon visual specification (thin top bar, 70/30 main/side-panel split, compact tabs, very dark navy, thin violet borders, monospace, no private reasoning, no new cockpit/input duplication, passive read-only observer) and ensure the tests pin the required behaviors. Do not modify protected dependencies, package.json, tsconfig or verifier artifacts. The controller runs final protected verification and ends the mission early when criteria pass; prepare deterministic renders for later operator visual usability review, which remains separate from the functional verdict.",
+					"Work unit 7 of 7 (responsibility fragment: tests). " + observerReadDirective("observer-tests").replace(/^read/, "Read") + ". Create test/poda-observer.test.ts with focused deterministic unit tests for the observer view model, public responses, per-agent selection, collapsible tools, warnings for limits/interruptions/stagnation, unknown vs zero, duplicate-event idempotence, safe HTML/CSS structure and field-value associations. Write at least five node:test tests, import the observer only from ../src/poda/observer/index.js, and import nothing else except node:test, node:assert/strict and the contract and journal types; the tests must fail if the observer stops working. Use small edit calls on implementation files only if a failing test reveals a concrete defect; do not rewrite multiple large files. Review the approved PODA Cockpit operational panel in neon visual specification (thin top bar, 70/30 main/side-panel split, compact tabs, very dark navy, thin violet borders, monospace, no private reasoning, no new cockpit/input duplication, passive read-only observer) and ensure the tests pin the required behaviors. Do not modify protected dependencies, package.json, tsconfig or verifier artifacts. The controller runs final protected verification and ends the mission early when criteria pass; prepare deterministic renders for later operator visual usability review, which remains separate from the functional verdict.",
 			},
 		]),
 		preventivePause: PODA_OBSERVER_PREVENTIVE_PAUSE,
@@ -649,6 +729,11 @@ export function buildPodaObserverIncrementalMissionSpec(
 					}),
 		},
 		turns,
+		preventivePause: buildPodaObserverPreventivePause({
+			turns,
+			workspaceSourceDir: options.workspaceSourceDir,
+			maxNewTokens: options.budget.maxNewTokens,
+		}),
 		supervisedCycle: { ...full.supervisedCycle!, maxAttempts: options.budget.maxTurns },
 		verification: {
 			...full.verification,

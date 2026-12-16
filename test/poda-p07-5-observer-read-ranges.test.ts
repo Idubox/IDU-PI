@@ -1,11 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import {
 	PODA_OBSERVER_READ_RANGES,
 	buildPodaObserverFirstMissionSpec,
 } from "../src/poda/p07-5-first-mission.js";
+import { readPodaWorkingContext } from "../src/poda/p07-5-working-context.js";
+import { OBSERVER_UNIT_FILES } from "./fixtures/poda-observer-units.js";
 
 test("observer work-unit read ranges stay anchored to the real contract files", () => {
 	for (const [name, range] of Object.entries(PODA_OBSERVER_READ_RANGES)) {
@@ -17,8 +20,11 @@ test("observer work-unit read ranges stay anchored to the real contract files", 
 	}
 });
 
-test("observer read-omission prompts remain valid in a fresh session after a checkpoint transition", () => {
-	const spec = buildPodaObserverFirstMissionSpec({
+const CONTRACT = "src/poda/poda-observer-contract.ts";
+const MODEL = "src/poda/observer/observer-model.ts";
+
+const observerSpec = () =>
+	buildPodaObserverFirstMissionSpec({
 		verifierRepoRoot: process.cwd(),
 		approvedRevisionRef: "test-approved",
 		approvedRevisionSha: "a".repeat(40),
@@ -34,7 +40,10 @@ test("observer read-omission prompts remain valid in a fresh session after a che
 		authorizationReference: "P07.5-FRESH-READ-TEST",
 		activation: null,
 	});
-	const freshSessionClause = /after a fresh-session checkpoint transition no prior read content is held, so read every listed range/i;
+
+test("observer read-omission prompts remain valid in a fresh session after a checkpoint transition", () => {
+	const spec = observerSpec();
+	const freshSessionClause = /after a fresh-session checkpoint transition no prior read content is held, so read every listed range that is not included below as recovered context/i;
 	for (const index of [1, 2, 3, 4, 6]) {
 		const prompt = spec.turns[index]?.prompt ?? "";
 		assert.match(prompt, freshSessionClause, `turn ${index + 1} must remain valid after checkpoint transition`);
@@ -42,9 +51,52 @@ test("observer read-omission prompts remain valid in a fresh session after a che
 	}
 });
 
+/** What each prompt asks for that only the contract or an earlier unit defines, and where it is. */
+const NEEDED: Readonly<Record<string, readonly (readonly [file: string, text: string])[]>> = {
+	"observer-build-view": [
+		[CONTRACT, "PODA_OBSERVER_SIDE_CARD_IDS = Object.freeze(["],
+		[CONTRACT, "export type PodaObserverKnown<T>"],
+		[CONTRACT, "export interface PodaObserverView "],
+		[CONTRACT, "`buildObserverView(input)` copies known values"],
+		[MODEL, "export function knownOrUnknown"],
+	],
+	"observer-apply-event": [
+		[CONTRACT, "export interface PodaObserverView "],
+		[CONTRACT, "`applyJournalEvent(view, event)` is pure"],
+		["src/poda/poda-event-journal.ts", "export interface PodaJournalEvent"],
+		[MODEL, "export function knownOrUnknown"],
+	],
+	"observer-render": [[CONTRACT, "export interface PodaObserverView "], [CONTRACT, "Terminal and HTML renderers expose"], [CONTRACT, "PODA_OBSERVER_VISUAL_SPECIFICATION ="]],
+	"observer-html": [[CONTRACT, "export interface PodaObserverView "], [CONTRACT, "HTML safety: every dynamic text value"], [CONTRACT, "PODA_OBSERVER_HTML_THEME_ATTRIBUTE ="]],
+	"observer-tests": [[CONTRACT, "export interface PodaObserverView "], [CONTRACT, "`applyJournalEvent(view, event)` is pure"], ["src/poda/poda-event-journal.ts", "export interface PodaJournalEvent"]],
+};
+
+test("every unit can start alone: its own list holds all that its prompt asks for, as in observer step 01", () => {
+	const workspace = mkdtempSync(join(tmpdir(), "poda-unit-context-"));
+	for (const path of [CONTRACT, "src/poda/poda-event-journal.ts"]) {
+		mkdirSync(dirname(join(workspace, path)), { recursive: true });
+		cpSync(join(process.cwd(), path), join(workspace, path));
+	}
+	mkdirSync(dirname(join(workspace, MODEL)), { recursive: true });
+	writeFileSync(join(workspace, MODEL), OBSERVER_UNIT_FILES.helpers[MODEL]!);
+	for (const [unit, needed] of Object.entries(NEEDED)) {
+		const turn = observerSpec().turns.find((entry) => entry.workUnitId === unit)!;
+		const context = readPodaWorkingContext(workspace, turn.workingContext!);
+		assert.deepEqual(context.unavailable, [], unit);
+		for (const [path, text] of needed) {
+			assert.ok(context.excerpts.some((excerpt) => excerpt.path === path && excerpt.text.includes(text)), `${unit} does not read: ${text}`);
+		}
+		for (const range of turn.workingContext!) {
+			assert.ok(turn.prompt.includes(range.offset ? `${range.path} (read offset ${range.offset}, limit ${range.limit})` : `${range.path} (whole file)`), `${unit} does not name ${range.path}`);
+		}
+	}
+});
+
 test("bounded observer reads are far smaller than the whole files read in R5", () => {
 	let rangeBytes = 0;
-	for (const range of Object.values(PODA_OBSERVER_READ_RANGES)) {
+	// The model units read one range that replaces the view types and the event rules.
+	const { modelContract: _model, renderRules: _render, ...disjoint } = PODA_OBSERVER_READ_RANGES;
+	for (const range of Object.values(disjoint)) {
 		const lines = readFileSync(join(process.cwd(), range.file), "utf8").replace(/\r\n/g, "\n").split("\n");
 		rangeBytes += Buffer.byteLength(lines.slice(range.offset - 1, range.offset - 1 + range.limit).join("\n"), "utf8");
 	}
