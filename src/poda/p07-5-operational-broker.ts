@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { LAB_LABEL, PROXY_SCRIPT, removeLab, runDocker, type Docker } from "../lab.js";
 import { buildP07HardenedDockerCreateArgs, resolveP07ImmutableLocalImage } from "./p07-docker-isolation.js";
 import type { PodaLiveActivationEnvelope } from "./p07-5-live-readiness.js";
+import type { PodaBrokerPreventivePauseConfig } from "./p07-5-preventive-pause.js";
 
 const PROVIDER_ROUTE = "/provider/v1/chat/completions";
 const BROKER_PORT = 8787;
@@ -58,6 +59,15 @@ let totalRequests = 0;
 let rejectedRequests = 0;
 let completedRequests = 0;
 let cancelledRequests = 0;
+let pausedRequests = 0;
+// Preventive pause: the policies are fixed in the read-only mission config. The
+// controller only selects one and releases the next epoch. A pause, or the
+// absence of a release, holds every later request until that happens.
+const PREVENTIVE = CONFIG.preventivePause && typeof CONFIG.preventivePause === 'object' ? CONFIG.preventivePause : null;
+let preventivePolicyId = null;
+let preventiveEpoch = 0;
+let preventiveHeld = PREVENTIVE !== null;
+let preventiveControlError = null;
 let realProviderCalls = 0;
 let providerAttempts = 0;
 let providerResponsesReceived = 0;
@@ -99,7 +109,10 @@ function writeStatus() {
     cancelReason,
     closeRequested,
     active,
-    requests: { total: totalRequests, completed: completedRequests, cancelled: cancelledRequests, rejected: rejectedRequests },
+    requests: { total: totalRequests, completed: completedRequests, cancelled: cancelledRequests, rejected: rejectedRequests, paused: pausedRequests },
+    preventivePause: PREVENTIVE
+      ? { profileId: PREVENTIVE.profileId || null, activePolicyId: preventivePolicyId, epoch: preventiveEpoch, held: preventiveHeld, lastControlError: preventiveControlError }
+      : null,
     budget: {
       maxGrossTokens: CONFIG.budget.maxGrossTokens,
       maxNewTokens: CONFIG.budget.maxNewTokens,
@@ -153,6 +166,50 @@ function stopInFlight(reason) {
   }
 }
 
+function releasePreventive(cmd) {
+  if (!PREVENTIVE) { preventiveControlError = 'not_configured'; return; }
+  if (typeof cmd.policyId !== 'string' || !Object.prototype.hasOwnProperty.call(PREVENTIVE.policies || {}, cmd.policyId)) {
+    preventiveControlError = 'unknown_policy';
+    return;
+  }
+  if (!Number.isInteger(cmd.epoch) || cmd.epoch <= preventiveEpoch) { preventiveControlError = 'stale_epoch'; return; }
+  if (active > 0) { preventiveControlError = 'request_active'; return; }
+  preventivePolicyId = cmd.policyId;
+  preventiveEpoch = cmd.epoch;
+  preventiveHeld = false;
+  preventiveControlError = null;
+}
+
+// Returns the pause evidence, or null when the request may go on to the budget
+// admission. It never admits anything: the budget checks still run afterwards.
+function evaluatePreventivePause(input) {
+  if (!PREVENTIVE) return null;
+  const policy = preventivePolicyId === null ? null : PREVENTIVE.policies[preventivePolicyId];
+  const watermark = policy && policy.bodyWatermarkBytes !== null ? Number(policy.bodyWatermarkBytes) : null;
+  const floor = policy && policy.minimumUsefulOutputTokens !== null ? Number(policy.minimumUsefulOutputTokens) : null;
+  const evidence = (triggers, budgetAdmissible) => ({
+    triggers,
+    policyId: preventivePolicyId,
+    epoch: preventiveEpoch,
+    bodyWatermarkBytes: watermark,
+    minimumUsefulOutputTokens: floor,
+    budgetAdmissible
+  });
+  const budgetAdmissible = input.allowedOutputTokens >= 1;
+  if (preventiveHeld || !policy) return evidence(['control_not_released'], budgetAdmissible);
+  const usefulOutput = Math.min(floor === null ? 1 : floor, input.requestedOutputTokens);
+  const triggers = [];
+  if (watermark !== null && input.bodyBytes > watermark) triggers.push('body_watermark');
+  if (floor !== null && input.allowedOutputTokens < usefulOutput) triggers.push('output_floor');
+  if (triggers.length === 0) return null;
+  if (!budgetAdmissible) {
+    // Over budget: it is a pause only if a smaller request would still fit.
+    const referenceBytes = watermark === null ? input.bodyBytes : Math.min(input.bodyBytes, watermark);
+    if (input.allowedOutputTokens + (input.bodyBytes - referenceBytes) < usefulOutput) return null;
+  }
+  return evidence(triggers, budgetAdmissible);
+}
+
 function pollControl() {
   try {
     if (!fs.existsSync(CONTROL_FILE)) return;
@@ -166,6 +223,7 @@ function pollControl() {
       let cmd;
       try { cmd = JSON.parse(trimmed); } catch (_) { continue; }
       if (cmd.cmd === 'revoke') { revoked = true; }
+      else if (cmd.cmd === 'preventive_release') { releasePreventive(cmd); }
       else if (cmd.cmd === 'cancel') {
         cancelled = true;
         cancelReason = typeof cmd.reason === 'string' ? cmd.reason : 'controller_cancel';
@@ -1064,7 +1122,7 @@ async function handle(req, res) {
   if (!tokenMatches(token)) { reject('invalid_capability_token', 'capability token rejected', 401); return; }
   if (cancelled) { reject('mission_cancelled', cancelReason || 'mission cancelled', 409); return; }
   if (Date.now() > CONFIG.deadlineEpochMs) { reject('deadline_exceeded', 'mission deadline exceeded', 408); return; }
-  if (totalRequests >= CONFIG.requestLimits.maxRequests) { reject('request_limit_exceeded', 'mission request limit reached', 429); return; }
+  if (totalRequests + pausedRequests >= CONFIG.requestLimits.maxRequests) { reject('request_limit_exceeded', 'mission request limit reached', 429); return; }
   if (active >= CONFIG.requestLimits.maxConcurrent) { reject('concurrency_limit', 'broker concurrency limit reached', 429); return; }
 
   const body = await takeBody(req, CONFIG.requestLimits.maxBytes);
@@ -1102,6 +1160,30 @@ async function handle(req, res) {
   const admissibleOutputGross = Math.floor(remainingGrossForOutput - ADMISSION_SAFETY_MARGIN_TOKENS);
   const admissibleOutputNew = Math.floor(remainingNewForOutput - ADMISSION_SAFETY_MARGIN_TOKENS);
   const allowedOutputTokens = Math.min(admissibleOutputGross, admissibleOutputNew);
+  const pause = evaluatePreventivePause({ bodyBytes: body.bytes, requestedOutputTokens, allowedOutputTokens });
+  if (pause) {
+    preventiveHeld = true;
+    pausedRequests += 1;
+    record({
+      ...base,
+      status: 'paused',
+      reason: 'preventive_pause',
+      httpStatus: 422,
+      chunksSent: 0,
+      preventivePause: pause,
+      inputAdmission,
+      maxTokens: { requested: requestedOutputTokens, effective: null, clamped: false, admitted: false },
+      remainingGrossForOutput,
+      remainingNewForOutput,
+      admissibleOutputGross,
+      admissibleOutputNew,
+      bodyBytes: body.bytes
+    });
+    // 422 is not retried by the client, and this text must not look like a
+    // context overflow: Pi would start its own compaction, which costs a call.
+    sendJson(res, 422, { error: 'poda_preventive_pause: control returned to the controller before sending' });
+    return;
+  }
   if (allowedOutputTokens < 1) {
     reject('budget_exceeded', 'insufficient admission margin after conservative input ceiling and safety reserve', 402, {
       inputAdmission,
@@ -1344,6 +1426,16 @@ export interface PodaBrokerAccountingRecord {
 	readonly transport?: PodaRealTransportEvidence | null;
 	readonly upstreamMode?: string;
 	readonly cacheSimulated?: boolean;
+	/** Present only on `status: "paused"` records: the request was never sent. */
+	readonly preventivePause?: {
+		readonly triggers: readonly ("body_watermark" | "output_floor" | "control_not_released")[];
+		readonly policyId: string | null;
+		readonly epoch: number;
+		readonly bodyWatermarkBytes: number | null;
+		readonly minimumUsefulOutputTokens: number | null;
+		/** False when the budget admission would have rejected this same request. */
+		readonly budgetAdmissible: boolean;
+	};
 	readonly bodyBytes?: number;
 	readonly [key: string]: unknown;
 }
@@ -1364,7 +1456,14 @@ export interface PodaBrokerStatus {
 	readonly cancelled?: boolean;
 	readonly cancelReason?: string | null;
 	readonly active?: number;
-	readonly requests?: { total?: number; completed?: number; cancelled?: number; rejected?: number };
+	readonly requests?: { total?: number; completed?: number; cancelled?: number; rejected?: number; paused?: number };
+	readonly preventivePause?: {
+		readonly profileId: string | null;
+		readonly activePolicyId: string | null;
+		readonly epoch: number;
+		readonly held: boolean;
+		readonly lastControlError: string | null;
+	} | null;
 	readonly budget?: {
 		maxGrossTokens?: number;
 		maxNewTokens?: number;
@@ -1398,6 +1497,8 @@ export interface PodaOperationalBrokerOptions {
 	readonly budget: { readonly maxGrossTokens: number; readonly maxNewTokens: number };
 	readonly requestLimits: { readonly maxBytes: number; readonly maxConcurrent: number; readonly maxRequests: number };
 	readonly script: readonly PodaBrokerScriptStep[];
+	/** Policies that may pause a request before it is sent; omitted keeps the broker without pauses. */
+	readonly preventivePause?: PodaBrokerPreventivePauseConfig | null;
 	readonly upstreamMode?: "fake_script" | "real_provider";
 	/** Required for real mode; bound activation artifact, never an env flag alone. */
 	readonly activation?: PodaLiveActivationEnvelope | null;
@@ -1435,6 +1536,11 @@ export interface PodaOperationalBroker {
 	start(): Promise<void>;
 	revoke(reason: string): void;
 	cancel(reason: string): void;
+	/**
+	 * Selects the policy for the next dispatch and waits until the broker confirms
+	 * it. Throws when the broker does not confirm, so nothing is dispatched.
+	 */
+	releasePreventivePolicy(policyId: string): Promise<number>;
 	requestClose(): void;
 	readAccounting(): PodaBrokerAccountingRecord[];
 	readStatus(): PodaBrokerStatus | null;
@@ -1522,6 +1628,7 @@ export async function startPodaOperationalBroker(
 			egress: upstreamMode === "real_provider" ? "allowlist_proxy_only" : "disabled_in_p07_5",
 		},
 		script: options.script,
+		preventivePause: options.preventivePause ?? null,
 		simulatedCache: true,
 		reasoning: options.reasoning
 			? {
@@ -1681,6 +1788,22 @@ export async function startPodaOperationalBroker(
 		},
 		cancel(reason: string) {
 			appendCommand(controlDir, { cmd: "cancel", reason, at: new Date().toISOString() });
+		},
+		async releasePreventivePolicy(policyId: string) {
+			const epoch = (broker.readStatus()?.preventivePause?.epoch ?? 0) + 1;
+			appendCommand(controlDir, {
+				cmd: "preventive_release",
+				policyId,
+				epoch,
+				at: new Date().toISOString(),
+			});
+			for (let attempt = 0; attempt < 200; attempt += 1) {
+				const pause = broker.readStatus()?.preventivePause;
+				if (pause?.epoch === epoch && pause.activePolicyId === policyId) return epoch;
+				await new Promise((resolve) => setTimeout(resolve, 25));
+			}
+			const error = broker.readStatus()?.preventivePause?.lastControlError ?? "no confirmation";
+			throw new Error(`broker did not confirm preventive policy ${policyId}: ${error}`);
 		},
 		requestClose() {
 			appendCommand(controlDir, { cmd: "close", at: new Date().toISOString() });

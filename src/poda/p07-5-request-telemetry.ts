@@ -9,6 +9,10 @@
  * prompt bodies.
  */
 import type { PodaBrokerAccountingRecord } from "./p07-5-operational-broker.js";
+import {
+	classifyPodaBrokerOutcome,
+	type PodaBrokerOutcomeClass,
+} from "./p07-5-preventive-pause.js";
 
 export type PodaRequestTermination =
 	| "completed_with_public_text"
@@ -16,6 +20,7 @@ export type PodaRequestTermination =
 	| "generation_limit_exhausted"
 	| "truncated_tool_call"
 	| "budget_admission_rejected"
+	| "preventive_pause"
 	| "provider_error"
 	| "cancelled"
 	| "unknown";
@@ -56,6 +61,9 @@ export interface PodaRequestTelemetry {
 	readonly brokerRequestId: string | null;
 	readonly brokerStatus: string | null;
 	readonly brokerReason: string | null;
+	/** Broker-side class of the request; `unknown` without a broker record. */
+	readonly outcomeClass: PodaBrokerOutcomeClass;
+	readonly preventivePause: PodaBrokerAccountingRecord["preventivePause"] | null;
 	readonly responseId: string | null;
 	readonly stopReason: string | null;
 	readonly rawStopReason: string | null;
@@ -153,7 +161,7 @@ export interface PodaRequestTelemetry {
 		readonly requestedOutputTokens: number | null;
 		readonly effectiveOutputTokens: number | null;
 		readonly clamped: boolean | null;
-		readonly decision: "admitted" | "rejected" | "unknown";
+		readonly decision: "admitted" | "paused" | "rejected" | "unknown";
 		readonly reason: string | null;
 	};
 	readonly outcome: {
@@ -164,6 +172,7 @@ export interface PodaRequestTelemetry {
 				| "provider_stream_end"
 				| "client_close"
 				| "budget_rejected"
+				| "preventive_pause"
 				| "provider_failure"
 				| "none"
 				| "unknown";
@@ -336,6 +345,8 @@ function buildAdmissionEvidence(
 		decision:
 			brokerStatus === "rejected"
 				? ("rejected" as const)
+				: brokerStatus === "paused"
+				? ("paused" as const)
 				: brokerStatus === "completed" || brokerStatus === "failed" || brokerStatus === "cancelled"
 					? ("admitted" as const)
 					: ("unknown" as const),
@@ -389,7 +400,7 @@ function buildMergedRequest(params: {
 	const maxEffective = broker ? numberOrNull(brokerMax?.effective) : null;
 	const maxClamped = typeof brokerMax?.clamped === "boolean" ? brokerMax.clamped : null;
 	const maxAdmitted = broker
-		? brokerStatus === "rejected"
+		? brokerStatus === "rejected" || brokerStatus === "paused"
 			? false
 			: brokerStatus === "completed" || brokerStatus === "failed" || brokerStatus === "cancelled"
 				? true
@@ -422,6 +433,7 @@ function buildMergedRequest(params: {
 	const unobservedFailureUsage =
 		!usePiUsage &&
 		!useBrokerObservedUsage &&
+		brokerStatus !== "paused" &&
 		(brokerStatus === "failed" ||
 			brokerStatus === "cancelled" ||
 			piFailed ||
@@ -569,6 +581,9 @@ function buildMergedRequest(params: {
 	} else if (brokerStatus === "rejected") {
 		transportCause = budgetAdmissionRejected ? "budget_rejected" : "unknown";
 		closedEarly = false;
+	} else if (brokerStatus === "paused") {
+		transportCause = "preventive_pause";
+		closedEarly = false;
 	} else if (brokerStatus === "failed") {
 		transportCause = "provider_failure";
 		closedEarly = false;
@@ -675,6 +690,8 @@ function buildMergedRequest(params: {
 			typeof broker?.requestId === "string" ? broker.requestId : null,
 		brokerStatus,
 		brokerReason,
+		outcomeClass: broker ? classifyPodaBrokerOutcome(broker) : "unknown",
+		preventivePause: broker?.preventivePause ?? null,
 		responseId:
 			pi?.responseId ??
 			(typeof broker?.observedIdentity?.responseId === "string"
@@ -755,6 +772,7 @@ export function classifyPodaRequestTermination(input: {
 				input.brokerReason === "admission_input_bound_unknown" ||
 				input.brokerReason === "input_admission_bound_unknown"));
 	if (budgetRejected) return "budget_admission_rejected";
+	if (input.brokerStatus === "paused") return "preventive_pause";
 	const lengthTerminated = [
 		input.stopReason,
 		input.rawStopReason,
@@ -838,6 +856,7 @@ export function mergePodaTurnRequestTelemetry(params: {
 					entry.responseId === null &&
 					(entry.stopReason === "error" ||
 						broker.status === "rejected" ||
+						broker.status === "paused" ||
 						broker.status === "failed"),
 			);
 		}
@@ -861,6 +880,8 @@ export interface PodaRequestTerminationSummary {
 	readonly generationLimitExhausted: boolean;
 	readonly truncatedToolCallDetected: boolean;
 	readonly budgetAdmissionRejected: boolean;
+	/** The last request was held by the broker before sending; it is not an error. */
+	readonly preventivelyPaused: boolean;
 	readonly orderedTerminations: readonly {
 		readonly requestOrdinal: number;
 		readonly brokerRequestId: string | null;
@@ -900,6 +921,7 @@ export function summarizePodaRequestTerminations(
 		generationLimitExhausted: terminationClasses.includes("generation_limit_exhausted"),
 		truncatedToolCallDetected: terminationClasses.includes("truncated_tool_call"),
 		budgetAdmissionRejected: terminationClasses.includes("budget_admission_rejected"),
+		preventivelyPaused: orderedTerminations.at(-1)?.termination === "preventive_pause",
 		orderedTerminations,
 		latestTermination: orderedTerminations.at(-1)?.termination ?? null,
 		latestErrorTermination: latestError?.termination ?? null,

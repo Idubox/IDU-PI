@@ -126,7 +126,12 @@ export interface PodaCausalTerminalCondition {
 export interface PodaCausalLedgerEvent {
 	readonly seq: number;
 	readonly at: string;
-	readonly type: "error_observed" | "error_status_changed" | "historical_defects_observed" | "terminal_classified";
+	readonly type:
+		| "error_observed"
+		| "error_status_changed"
+		| "preventive_pause_observed"
+		| "historical_defects_observed"
+		| "terminal_classified";
 	readonly payload: unknown;
 }
 
@@ -179,6 +184,7 @@ function hasLaterLinkedToolProgress(
 			record.termination !== "truncated_tool_call" &&
 			record.termination !== "generation_limit_exhausted" &&
 			record.termination !== "budget_admission_rejected" &&
+			record.termination !== "preventive_pause" &&
 			record.termination !== "provider_error" &&
 			((record.toolCalls.executed ?? 0) > 0 ||
 				(record.toolCalls.complete ?? 0) > 0),
@@ -220,6 +226,18 @@ export function recordPodaCausalAttempt(
 
 	// 1. Record every newly observed request-level error, preserving request order.
 	for (const record of input.requestTelemetry) {
+		if (record.termination === "preventive_pause") {
+			// A pause is history worth keeping, but it is not an error to recover from.
+			pushEvent("preventive_pause_observed", {
+				attempt: input.attempt,
+				requestOrdinal: record.requestOrdinal,
+				brokerRequestId: record.brokerRequestId,
+				workUnitId: input.workUnitId,
+				criterionRef: input.criterionRef,
+				preventivePause: record.preventivePause,
+			});
+			continue;
+		}
 		const kind = errorKindForTermination(record.termination);
 		if (!kind) continue;
 		const existing = errors.find(
