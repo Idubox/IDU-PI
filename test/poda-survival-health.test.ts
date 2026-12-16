@@ -54,6 +54,14 @@ test("one slow answer, a busy computer or a tiny answer do not degrade a provide
 	assert.equal(view(tiny, 110).status, "healthy");
 });
 
+test("a speed that goes up and down is not a sustained fall", () => {
+	let state = healthy();
+	for (let index = 0; index < 20; index += 1) {
+		state = feed([ok(100 + index * 10, Math.floor(index / 2) % 2 ? 60 : 223)], state);
+		assert.equal(view(state, 101 + index * 10).status, "healthy", String(index));
+	}
+});
+
 test("leaving the degraded state needs more than crossing the entry limit", () => {
 	const degraded = feed(Array.from({ length: 5 }, (_, index) => ok(100 + index * 10, 100)), healthy());
 	assert.equal(view(degraded, 150).status, "degraded");

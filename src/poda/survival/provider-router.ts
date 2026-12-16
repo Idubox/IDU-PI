@@ -277,9 +277,12 @@ export function decidePodaProviderRoute(input: PodaRouterInput): PodaRouterDecis
 	if (input.trigger === "cancelled") return decide("stop", ["the operator cancelled the work"]);
 	if (input.trigger === "local_problem") return decide("stay", ["the problem is on this computer, not at the provider"]);
 
-	const currentQuotaSpent =
-		input.currentQuota !== null &&
-		input.currentQuota.windows.some((window) => window.state === "exhausted" || window.state === "below_reserve");
+	const spentWindows = input.currentQuota?.windows.filter((window) => window.blocks && window.state !== "unknown") ?? [];
+	const currentQuotaSpent = spentWindows.length > 0;
+	// Reading the quota again is cheaper than moving, and sending without it would be a guess.
+	if (input.currentQuota && !input.currentQuota.admissible && !currentQuotaSpent) {
+		return decide("stop", ["the quota of the current account is not known: read it again before sending", ...input.currentQuota.reasons]);
+	}
 	const currentWorks =
 		input.currentHealth.admitsRequest && !currentQuotaSpent && input.trigger !== "parameter_incompatible";
 	const needsAlternative = !currentWorks || input.currentHealth.status === "degraded";
@@ -293,33 +296,25 @@ export function decidePodaProviderRoute(input: PodaRouterInput): PodaRouterDecis
 				? "the current provider refused the parameters of the request"
 				: "the current provider is degraded";
 
-	const fallback = (why: string): PodaRouterDecision => {
-		if (currentWorks) return decide("stay", [problem, why, "the current provider still answers"]);
-		const times = [
-			input.currentHealth.retryAt,
-			...(currentQuotaSpent
-				? input.currentQuota!.windows
-						.filter((window) => window.state === "exhausted" || window.state === "below_reserve")
-						.map((window) => window.resetsAt)
-				: []),
-		];
-		// Every closed door must open: the latest one decides. One without a date blocks the wait.
-		const blockers = input.currentHealth.admitsRequest ? times.slice(1) : times;
-		const until = blockers.some((time) => time === null) || blockers.length === 0
-			? Number.NaN
-			: Math.max(...blockers.map((time) => Date.parse(time!)));
-		const deadline = needs.deadlineAt ? Date.parse(needs.deadlineAt) : Number.POSITIVE_INFINITY;
-		if (
-			Number.isFinite(until) &&
-			until - now <= policy.maxWaitSeconds * 1000 &&
-			until + (staying ?? 0) * 1000 < deadline
-		) {
-			return decide("wait", [problem, why, "waiting costs less than losing the mission"], {
-				waitUntil: new Date(Math.max(until, now)).toISOString(),
-			});
-		}
-		return decide("stop", [problem, why, "no wait fits the limits of the mission: keep the work and stop"]);
-	};
+	// Every closed door must open: the latest one decides. One without a date blocks the wait.
+	const doors = [
+		...(input.currentHealth.admitsRequest ? [] : [input.currentHealth.retryAt]),
+		...spentWindows.map((window) => window.resetsAt),
+	];
+	const opensAt =
+		doors.length === 0 || doors.some((time) => time === null) ? Number.NaN : Math.max(...doors.map((time) => Date.parse(time!)));
+	const deadlineMs = needs.deadlineAt ? Date.parse(needs.deadlineAt) : Number.POSITIVE_INFINITY;
+	const waitAtMost = (seconds: number, why: string): PodaRouterDecision | null =>
+		Number.isFinite(opensAt) && opensAt - now <= seconds * 1000 && opensAt + (staying ?? 0) * 1000 < deadlineMs
+			? decide("wait", [problem, why], { waitUntil: new Date(Math.max(opensAt, now)).toISOString() })
+			: null;
+	const fallback = (why: string): PodaRouterDecision =>
+		currentWorks
+			? decide("stay", [problem, why, "the current provider still answers"])
+			: (waitAtMost(policy.maxWaitSeconds, why) ??
+				decide("stop", [problem, why, "no wait fits the limits of the mission: keep the work and stop"]));
+	const shortWait = currentWorks ? null : waitAtMost(policy.migrationSeconds, "it opens again before a migration would finish");
+	if (shortWait) return shortWait;
 
 	if (contract === null) return fallback("the mission has one authorized provider");
 	const contractProblems = validatePodaMultiProviderContract(contract);
@@ -394,8 +389,7 @@ export function decidePodaProviderRoute(input: PodaRouterInput): PodaRouterDecis
 			health.recentTokensPerSecond ?? health.referenceTokensPerSecond ?? status.expectedTokensPerSecond,
 		);
 		const seconds = writing === null ? null : policy.migrationSeconds + writing;
-		const deadline = needs.deadlineAt ? (Date.parse(needs.deadlineAt) - now) / 1000 : Number.POSITIVE_INFINITY;
-		if (seconds !== null && seconds > deadline) {
+		if (seconds !== null && now + seconds * 1000 > deadlineMs) {
 			rejected.push({ destinationId: destination.id, reasons: ["it cannot finish before the deadline"] });
 			return [];
 		}
@@ -404,8 +398,8 @@ export function decidePodaProviderRoute(input: PodaRouterInput): PodaRouterDecis
 
 	const HEALTH_RANK: Partial<Record<PodaProviderHealthView["status"], number>> = { healthy: 0, recovered: 1, unknown: 2, half_open: 3 };
 	const quotaRank = (quota: PodaQuotaState | null): number => (quota?.confidence === "known" ? 0 : 1);
-	const expiring = (quota: PodaQuotaState | null): number =>
-		Math.max(0, ...(quota?.windows.map((window) => window.expiringPct ?? 0) ?? []));
+	// Short windows always lose what is not used. Only the longest one says that quota is really wasted.
+	const expiring = (quota: PodaQuotaState | null): number => quota?.windows.at(-1)?.expiringPct ?? 0;
 	const unknownLast = (value: number | null): number => value ?? Number.POSITIVE_INFINITY;
 	const compare = (a: number, b: number): number => (a === b ? 0 : a < b ? -1 : 1);
 	candidates.sort(

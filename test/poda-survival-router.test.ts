@@ -227,10 +227,21 @@ test("the order of the contract decides between models, then known quota and hea
 	assert.equal(decidePodaProviderRoute(input(reversed, { statuses })).destinationId, "b");
 });
 
+test("a short Retry-After is cheaper than a migration, and an unknown quota is read again", () => {
+	const soon = { currentHealth: health("cooling_down", 200, { retryAt: "2026-12-16T10:00:20.000Z" }) };
+	assert.equal(decidePodaProviderRoute(input(contract, soon)).action, "wait");
+	const later = { currentHealth: health("cooling_down", 200, { retryAt: "2026-12-16T10:05:00.000Z" }) };
+	assert.equal(decidePodaProviderRoute(input(contract, later)).action, "migrate");
+	const unknown = { admissible: false, windows: [{ id: "5h", state: "unknown", blocks: true, resetsAt: null }], confidence: "unknown", reasons: [] } as unknown as PodaQuotaState;
+	const blind = decidePodaProviderRoute(input(contract, { currentHealth: health("healthy", 200), currentQuota: unknown }));
+	assert.equal(blind.action, "stop");
+	assert.match(blind.reasons.join(), /read it again/);
+});
+
 test("a spent account waits for its latest window, and only inside the deadline", () => {
 	const quota = {
 		admissible: false,
-		windows: [{ id: "5h", state: "exhausted", resetsAt: "2026-12-16T10:20:00.000Z" }],
+		windows: [{ id: "5h", state: "exhausted", blocks: true, resetsAt: "2026-12-16T10:20:00.000Z" }],
 		confidence: "known",
 		reasons: [],
 	} as unknown as PodaQuotaState;

@@ -90,9 +90,9 @@ export interface PodaProviderHealthProfile {
 	readonly minReferenceSamples: number;
 	readonly maxSamples: number;
 	readonly maxSampleAgeMs: number;
-	/** Fall of the median speed against the reference that counts as degraded. */
+	/** Fall against the reference that makes an answer slow. `minRecentSamples` slow ones degrade a target. */
 	readonly degradeDropPct: number;
-	/** A degraded target is healthy again only below this smaller fall. */
+	/** A degraded target is healthy again only when its median falls less than this. */
 	readonly recoverDropPct: number;
 	readonly maxStreamGapMs: number;
 	/** Share of recent requests that failed which counts as degraded. */
@@ -369,9 +369,11 @@ function withDegradation(
 	const failureRate = recent.filter((sample) => sample.outcome !== "completed").length / Math.max(1, recent.length);
 	const gaps = recent.filter((sample) => (sample.longestStreamGapMs ?? 0) > profile.maxStreamGapMs).length;
 	const failing = enough && (failureRate >= profile.degradeFailureRate || gaps / recent.length >= profile.degradeFailureRate);
-	const slowLimit = state.degraded ? profile.recoverDropPct : profile.degradeDropPct;
+	// A fall counts when almost every recent answer is slow, so a speed that goes up and down does not.
+	const slow = recentSpeeds.filter((speed) => dropPct(state.referenceTokensPerSecond, speed)! >= profile.degradeDropPct).length;
+	const slowing = state.degraded ? drop! >= profile.recoverDropPct : slow >= profile.minRecentSamples;
 	const degraded =
-		failing || (drop === null ? state.degraded && !(enough && state.referenceTokensPerSecond === null) : drop >= slowLimit);
+		failing || (drop === null ? state.degraded && !(enough && state.referenceTokensPerSecond === null) : slowing);
 	if (degraded) return { ...state, degraded };
 	// The reference looks at everything before the recent samples, so a slow start of
 	// a fall does not lower it.

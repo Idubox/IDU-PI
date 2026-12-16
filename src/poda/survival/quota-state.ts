@@ -28,6 +28,7 @@ export interface PodaQuotaProfile {
 	readonly id: string;
 	readonly provider: string;
 	readonly accountKey: string;
+	/** From the shortest to the longest. */
 	readonly windows: readonly PodaQuotaWindowProfile[];
 	/** An older reading is stale: its windows become unknown, except a low one before its reset. */
 	readonly maxAgeSeconds: number;
@@ -77,6 +78,8 @@ export interface PodaQuotaWindowState {
 	readonly reserveReachedAt: string | null;
 	/** Spendable points that would be lost at the reset at the current rate. */
 	readonly expiringPct: number | null;
+	/** This window refuses the next work: spent, not enough for it, or required and unknown. */
+	readonly blocks: boolean;
 	readonly reasons: readonly string[];
 }
 
@@ -260,6 +263,10 @@ export function evaluatePodaQuota(params: {
 				reserveReached !== null && (secondsToReset === null || reserveReached < resetAt)
 					? new Date(reserveReached).toISOString()
 					: null,
+			blocks:
+				remaining === null
+					? profile.requiredWindows.includes(window.id) && profile.unknownPolicy === "refuse"
+					: remaining <= window.reservePct || (params.demandPct?.[window.id] ?? 0) > spendable!,
 			expiringPct:
 				spendable !== null && untilReset !== null && window.kind !== "rolling" ? round(Math.max(0, spendable - untilReset)) : null,
 			reasons,
@@ -268,21 +275,14 @@ export function evaluatePodaQuota(params: {
 
 	const reasons = windows.flatMap((window) => window.reasons);
 	if (latest?.unknownReason) reasons.push(latest.unknownReason);
-	let admissible = true;
-	for (const window of windows) {
-		const demand = params.demandPct?.[window.id];
-		if (window.state === "unknown") {
-			if (profile.requiredWindows.includes(window.id) && profile.unknownPolicy === "refuse") {
-				admissible = false;
-				reasons.push(`${window.id}: required and unknown`);
-			}
-		} else if (window.state !== "ok") {
-			admissible = false;
-			reasons.push(`${window.id}: ${window.remainingPct}% left, reserve ${window.reservePct}%`);
-		} else if (demand !== undefined && demand > window.spendablePct!) {
-			admissible = false;
-			reasons.push(`${window.id}: the next work needs ${demand} points and ${window.spendablePct} are spendable`);
-		}
+	for (const window of windows.filter((entry) => entry.blocks)) {
+		reasons.push(
+			window.state === "unknown"
+				? `${window.id}: required and unknown`
+				: window.state === "ok"
+					? `${window.id}: the next work needs ${params.demandPct![window.id]} points and ${window.spendablePct} are spendable`
+					: `${window.id}: ${window.remainingPct}% left, reserve ${window.reservePct}%`,
+		);
 	}
 	const known = windows.filter((window) => window.spendablePct !== null);
 	return {
@@ -294,7 +294,7 @@ export function evaluatePodaQuota(params: {
 			known.length === 0
 				? null
 				: known.reduce((low, window) => (window.spendablePct! < low.spendablePct! ? window : low)).id,
-		admissible,
+		admissible: !windows.some((window) => window.blocks),
 		confidence: known.length === 0 ? "unknown" : known.length === windows.length ? "known" : "partial",
 		reasons,
 	};
