@@ -58,6 +58,8 @@ export interface PodaWorkUnitModuleCheck {
 	/** Exact module specifiers the file may import, value or type. */
 	readonly allowedImports: readonly string[];
 	readonly forbiddenGlobals?: readonly string[];
+	/** Files the mission cannot write. Any other local module it reaches follows the same rules. */
+	readonly approvedFiles?: readonly string[];
 	readonly cases: readonly PodaModuleBehaviourCase[];
 	/** For test files: they must pass, and fail once the module they cover stops working. */
 	readonly nodeTest?: {
@@ -80,6 +82,7 @@ export interface PodaWorkUnitModuleCheckResult {
 /** Globals a passive module has no reason to touch. */
 export const PODA_PASSIVE_MODULE_FORBIDDEN_GLOBALS = Object.freeze([
 	"process",
+	"console",
 	"globalThis",
 	"global",
 	"require",
@@ -101,6 +104,7 @@ export const PODA_UNIT_CHECK_SCRIPT = String.raw`'use strict';
 const fs = require('fs');
 const path = require('path');
 const cp = require('child_process');
+const { randomUUID } = require('crypto');
 const { pathToFileURL } = require('url');
 
 const MAX_VALUE_BYTES = 1024 * 1024;
@@ -119,8 +123,11 @@ function resolveArg(arg, values) {
 }
 
 async function child(modulePath) {
-  const cases = JSON.parse(fs.readFileSync(0, 'utf8'));
+  // Taken before the candidate loads: its code shares this process.
+  const { seal, cases } = JSON.parse(fs.readFileSync(0, 'utf8'));
   const write = fs.writeSync;
+  const exit = process.exit.bind(process);
+  const { stringify, parse } = JSON;
   const results = [];
   const values = new Map();
   let loaded = null;
@@ -131,19 +138,19 @@ async function child(modulePath) {
     if (!loaded) { results.push({ id: entry.id, ok: false, error: 'module did not load: ' + loadError }); continue; }
     try {
       const args = entry.args.map((arg) => resolveArg(arg, values));
-      const before = JSON.stringify(args);
+      const before = stringify(args);
       if (typeof loaded[entry.call] !== 'function') throw new Error(entry.call + ' is not a function');
       const value = await loaded[entry.call](...args);
-      const text = JSON.stringify(value);
+      const text = stringify(value);
       if (text !== undefined && text.length > MAX_VALUE_BYTES) throw new Error('result is too large');
       values.set(entry.id, value);
-      results.push({ id: entry.id, ok: true, defined: text !== undefined, value: text === undefined ? null : JSON.parse(text), argumentsUnchanged: JSON.stringify(args) === before });
+      results.push({ id: entry.id, ok: true, defined: text !== undefined, value: text === undefined ? null : parse(text), argumentsUnchanged: stringify(args) === before });
     } catch (err) {
       results.push({ id: entry.id, ok: false, error: String(err && err.message || err).slice(0, 300) });
     }
   }
-  write(1, '\nPODA_UNIT_CASES:' + JSON.stringify(results) + '\n');
-  process.exit(0);
+  write(1, '\n' + seal + stringify(results) + '\n');
+  exit(0);
 }
 
 function run(args, input) {
@@ -230,9 +237,16 @@ function probe(ts, check, index) {
     noEmitOnError: false
   });
   const file = program.getSourceFile(full);
-  const facts = { id: check.id, exists: true, ...staticFacts(ts, program, file, check), cases: null, nodeTest: null };
+  const inherited = program.getSourceFiles().flatMap((source) => {
+    const relative = path.relative(WORKSPACE, path.resolve(source.fileName)).split(path.sep).join('/');
+    if (source === file || source.isDeclarationFile || relative.startsWith('..') || path.isAbsolute(relative) || check.approvedFiles.includes(relative)) return [];
+    const found = staticFacts(ts, program, source, check);
+    const imports = found.imports.filter((name) => !/^\.\.?\//.test(name) && !check.allowedImports.includes(name));
+    return imports.length + found.globals.length > 0 ? [{ path: relative, imports, globals: found.globals }] : [];
+  });
+  const facts = { id: check.id, exists: true, ...staticFacts(ts, program, file, check), inherited, cases: null, nodeTest: null };
   // Code that reaches outside its declared responsibility is never executed.
-  if (facts.imports.some((name) => !check.allowedImports.includes(name)) || facts.globals.length > 0) return facts;
+  if (facts.imports.some((name) => !check.allowedImports.includes(name)) || facts.globals.length > 0 || inherited.length > 0) return facts;
   fs.mkdirSync(out, { recursive: true });
   fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
   program.emit(undefined, (name, text) => {
@@ -243,9 +257,10 @@ function probe(ts, check, index) {
   });
   const emitted = (source) => path.join(out, path.relative(WORKSPACE, path.resolve(WORKSPACE, source)).replace(/\.ts$/, '.js'));
   if (check.cases.length > 0) {
-    const ran = run([__filename, '--child', emitted(check.path)], JSON.stringify(check.cases));
-    const line = String(ran.stdout || '').split('\n').filter((entry) => entry.startsWith('PODA_UNIT_CASES:')).at(-1);
-    try { facts.cases = line ? JSON.parse(line.slice('PODA_UNIT_CASES:'.length)) : null; } catch { facts.cases = null; }
+    const seal = 'PODA_UNIT_CASES:' + randomUUID() + ':';
+    const ran = run([__filename, '--child', emitted(check.path)], JSON.stringify({ seal, cases: check.cases }));
+    const lines = String(ran.stdout || '').split('\n').filter((entry) => entry.startsWith(seal));
+    try { facts.cases = lines.length === 1 ? JSON.parse(lines[0].slice(seal.length)) : null; } catch { facts.cases = null; }
   }
   if (check.nodeTest) {
     const testFile = emitted(check.path);
@@ -299,6 +314,12 @@ export interface PodaUnitProbeFacts {
 	readonly suppressed?: boolean;
 	readonly imports?: readonly string[];
 	readonly globals?: readonly string[];
+	/** Local modules it reaches that break the rules of this unit. */
+	readonly inherited?: readonly {
+		readonly path: string;
+		readonly imports: readonly string[];
+		readonly globals: readonly string[];
+	}[];
 	readonly exports?: readonly { readonly name: string; readonly kind: string }[];
 	readonly diagnostics?: readonly string[];
 	readonly diagnosticsCount?: number;
@@ -314,6 +335,7 @@ export function buildPodaUnitProbeRequest(checks: readonly PodaWorkUnitModuleChe
 			path: check.path,
 			allowedImports: check.allowedImports,
 			forbiddenGlobals: check.forbiddenGlobals ?? PODA_PASSIVE_MODULE_FORBIDDEN_GLOBALS,
+			approvedFiles: check.approvedFiles ?? [],
 			cases: check.cases.map(({ id, call, args }) => ({ id, call, args })),
 			nodeTest: check.nodeTest ?? null,
 		})),
@@ -411,6 +433,10 @@ export function evaluatePodaUnitProbe(
 		if (!check.allowedImports.includes(name)) failures.push(`import ${name} is outside this unit`);
 	}
 	for (const name of facts.globals ?? []) failures.push(`uses the global ${name}`);
+	for (const module of facts.inherited ?? []) {
+		for (const name of module.imports) failures.push(`import ${name} is outside this unit in ${module.path}`);
+		for (const name of module.globals) failures.push(`uses the global ${name} in ${module.path}`);
+	}
 	const observed = new Map((facts.cases ?? []).map((entry) => [entry.id, entry]));
 	let casesPassed = 0;
 	for (const entry of check.cases) {
@@ -453,6 +479,8 @@ export interface PodaWorkUnitCheckOptions {
 	readonly evidenceDir: string;
 	readonly imageTag?: string;
 	readonly docker?: Docker;
+	/** Ends the check with the mission: a compilation that never finishes has no limit of its own. */
+	readonly signal?: AbortSignal;
 }
 
 export async function runPodaWorkUnitModuleChecks(
@@ -468,6 +496,11 @@ export async function runPodaWorkUnitModuleChecks(
 	let output: string | null = null;
 	let failure: string | null = null;
 	const token = randomBytes(16).toString("hex");
+	const { signal } = options;
+	const removeContainer = (): void => {
+		void docker(["rm", "-f", name]).catch(() => undefined);
+	};
+	signal?.addEventListener("abort", removeContainer, { once: true });
 	try {
 		mkdirSync(probeDir, { recursive: true });
 		writeFileSync(join(probeDir, "probe.cjs"), PODA_UNIT_CHECK_SCRIPT);
@@ -492,12 +525,15 @@ export async function runPodaWorkUnitModuleChecks(
 			}),
 		);
 		if (created.code !== 0) throw new Error(`container create failed: ${created.out.slice(-300)}`);
+		signal?.throwIfAborted();
 		output = (await docker(["start", "-a", "-i", name], { input: `${token}\n`, maxOut: 32_000_000 })).out;
 	} catch (err) {
 		failure = err instanceof Error ? err.message : String(err);
 	} finally {
+		signal?.removeEventListener("abort", removeContainer);
 		await docker(["rm", "-f", name]).catch(() => undefined);
 	}
+	if (signal?.aborted) return inconclusive("cancelled with the mission");
 	if (failure !== null || output === null) return inconclusive(failure ?? "no output");
 	const marker = `${RESULT_MARKER}:${token}:`;
 	const lines = output.split(/\r?\n/).filter((line) => line.startsWith(marker));

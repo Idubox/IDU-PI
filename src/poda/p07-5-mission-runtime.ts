@@ -258,6 +258,8 @@ export interface PodaV01MissionSpec {
 	}[];
 	/** Counts this mission in the cumulative ledger of a project built through several missions. */
 	readonly project?: PodaProjectLink | null;
+	/** `partial_step`: completing this mission does not accept the whole result of the project. */
+	readonly acceptanceScope?: "final" | "partial_step";
 	/** Lets the broker return control before it sends an uneconomical request. */
 	readonly preventivePause?: PodaPreventivePauseSpec | null;
 	/** Dispatches of one unit that end without meeting its criteria, pauses apart. Default 2. */
@@ -423,6 +425,9 @@ export interface PodaV01MissionResult {
 		}[];
 	} | null;
 	readonly workUnits?: readonly PodaWorkUnitOutcome[] | null;
+	/** Containers started to check work units. They use no inference. */
+	readonly workUnitCheckRuns?: number;
+	readonly acceptanceScope?: "final" | "partial_step";
 	readonly preventivePause?: {
 		readonly profileId: string;
 		readonly limits: PodaPreventivePauseSpec["limits"];
@@ -1225,7 +1230,8 @@ function projectUsageOf(result: PodaV01MissionResult): PodaProjectUsage {
 		preventivePauses: result.preventivePause?.pauses.length ?? 0,
 		verifications:
 			(result.supervisedCycle?.attempts.filter((attempt) => attempt.verificationExecuted).length ?? 0) +
-			(result.verification && result.turns.length === 0 ? 1 : 0),
+			(result.verification && result.turns.length === 0 ? 1 : 0) +
+			(result.workUnitCheckRuns ?? 0),
 		contextReconstructionTokens,
 	};
 }
@@ -1234,6 +1240,10 @@ function projectUsageOf(result: PodaV01MissionResult): PodaProjectUsage {
 function validateAdaptiveExecution(spec: PodaV01MissionSpec): string[] {
 	const reasons: string[] = [];
 	const checks = spec.turns.flatMap(moduleChecksOf);
+	const maxDispatches = spec.maxDispatchesPerUnmetWorkUnit;
+	if (maxDispatches !== undefined && (!Number.isSafeInteger(maxDispatches) || maxDispatches <= 0)) {
+		reasons.push("maxDispatchesPerUnmetWorkUnit must be a positive integer");
+	}
 	if (checks.length > 0) {
 		if (spec.supervisedCycle?.enabled !== true) {
 			reasons.push("work unit behaviour checks require the supervised cycle");
@@ -1328,6 +1338,9 @@ function defaultContextMandatoryInstructions(spec: PodaV01MissionSpec): string[]
 function buildOperatorReport(result: Omit<PodaV01MissionResult, "operatorReport">): string {
 	const lines = [
 		`PODA v0.1 mission ${result.missionId}: ${result.status.toUpperCase()}`,
+		...(result.acceptanceScope === "partial_step"
+			? ["  scope: PARTIAL STEP, not acceptance of the whole result; every verdict below covers this step only"]
+			: []),
 		`  mission dir: ${result.missionDir ?? "(rejected before creation)"}`,
 		`  authorization: ${result.authorization.accepted ? "accepted" : "rejected"} (${result.authorization.authorizationReference})`,
 		`  turns: ${result.turns.length} (${result.turns.map((turn) => `${turn.ok ? "ok" : "fail"}/t${turn.turnNumber}`).join(", ") || "none"})`,
@@ -1797,6 +1810,7 @@ export async function runPodaV01Mission(options: {
 	}));
 	let unitPointer = 0;
 	let completedWithoutInference = false;
+	let workUnitCheckRuns = 0;
 	const pauses: PodaPreventivePauseRecord[] = [];
 	let correctivePauses = 0;
 	let pausesWithoutProgress = 0;
@@ -1807,10 +1821,13 @@ export async function runPodaV01Mission(options: {
 	const verifyWorkUnits = async (
 		indexes: readonly number[],
 	): Promise<readonly (readonly PodaWorkUnitPartialCriterionResult[])[]> => {
+		const checks = indexes.flatMap((index) => moduleChecksOf(spec.turns[index]));
+		if (checks.length > 0) workUnitCheckRuns += 1;
 		const moduleResults = new Map(
 			(
 				await runPodaWorkUnitModuleChecks({
-					checks: indexes.flatMap((index) => moduleChecksOf(spec.turns[index])),
+					checks,
+					signal: abortController.signal,
 					workspacePath: workspace,
 					dependencySourceDir:
 						spec.executor.dependencySourceDir ?? spec.verification.dependencySourceDir ?? "",
@@ -2168,6 +2185,10 @@ export async function runPodaV01Mission(options: {
 					beforeDispatch: unit.dispatches === 0,
 					finalAcceptance: false,
 				});
+				if (abortController.signal.aborted) {
+					supervisedStopReason = "cancelled";
+					return false;
+				}
 				if (unit.status === "check_unavailable") {
 					supervisedStopReason = "work_unit_check_unavailable";
 					reasons.push(`work unit ${unit.workUnitId} could not be checked: ${unit.failures.join("; ")}`);
@@ -3088,6 +3109,12 @@ export async function runPodaV01Mission(options: {
 						remainingWorkUnits: unit ? plannedTurns - unitIndex - 1 : 0,
 						admittedRequestsInAttempt: admittedRequestsBeforePause,
 						attemptUsedFreshSession: result.route.reusedSessionId === null,
+						attemptErrorStop:
+							assessment.stopReason === "budget_admission_rejected" ||
+							assessment.stopReason === "truncated_tool_call" ||
+							assessment.stopReason === "generation_limit_exhausted"
+								? assessment.stopReason
+								: null,
 						nextDispatchBudgetReasons: [
 							...evaluatePodaPreTurnBudgetGuard(ledger.usage, spec.missionContract.budget),
 							...(turn >= supervisedMaxAttempts
@@ -3136,6 +3163,10 @@ export async function runPodaV01Mission(options: {
 						unmet.flatMap((entry) => entry.failures.map((failure) => `${entry.workUnitId}: ${failure}`)),
 						supervisedFeedbackChars,
 					);
+				}
+				if (abortController.signal.aborted) {
+					supervisedStopReason = "cancelled";
+					break;
 				}
 				if (unmet.some((entry) => entry.status === "check_unavailable")) {
 					supervisedStopReason = "work_unit_check_unavailable";
@@ -3570,6 +3601,8 @@ export async function runPodaV01Mission(options: {
 						finalAcceptance: false as const,
 					}))
 				: null,
+			workUnitCheckRuns,
+			acceptanceScope: spec.acceptanceScope ?? "final",
 			preventivePause: preventive
 				? {
 						profileId: preventive.profileId,
@@ -3665,6 +3698,8 @@ export async function runPodaV01Mission(options: {
 			missionContractValid: contractValidation.valid,
 			missionContractReasons: contractValidation.reasons,
 			turns: [],
+			workUnitCheckRuns,
+			acceptanceScope: spec.acceptanceScope ?? "final",
 			verification: verifierAdapter?.lastEvidence ?? null,
 			pellizco: null,
 			broker: {

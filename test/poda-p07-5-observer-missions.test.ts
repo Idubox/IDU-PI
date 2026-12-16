@@ -251,6 +251,15 @@ test("three small missions finish the observer after wasteful reads, failed edit
 	const spent = [first, second, third].reduce((sum, result) => sum + result.ledger.usage.newTokens, 28_339);
 	assert.equal(total.spent.newTokens, spent);
 	assert.equal(total.spent.preventivePauses, 2);
+	for (const result of [first, second]) {
+		assert.equal(result.acceptanceScope, "partial_step");
+		assert.match(result.operatorReport, /scope: PARTIAL STEP, not acceptance/);
+	}
+	assert.equal(third.acceptanceScope, "final");
+	assert.doesNotMatch(third.operatorReport, /PARTIAL STEP/);
+	// Every container that checked units counts as a verification of the project.
+	assert.ok([first, second, third].every((result) => result.workUnitCheckRuns! > 0));
+	assert.ok(total.spent.verifications >= [first, second, third].reduce((sum, result) => sum + result.workUnitCheckRuns!, 0));
 	assert.equal(total.missions, 4);
 	assert.ok(total.spent.contextReconstructionTokens > 0);
 	assert.deepEqual(total.unclosedMissions, []);

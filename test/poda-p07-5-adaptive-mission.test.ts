@@ -237,6 +237,7 @@ test("a pause stops the mission when no smaller request, pause, process or progr
 		["fresh-limit", "preventive_pause_limit_reached", { preventivePause: preventive({ limits: { maxFreshSessionsPerMission: 0 } }), script: [readContract()] }],
 		["process-limit", "preventive_pause_requires_new_authorization", { maxTurns: 1, script: [readContract()] }],
 		["no-progress", "preventive_pause_no_progress", { script: [readContract(), readContract()] }],
+		["earlier-error", "truncated_tool_call", { script: [{ ...readContract(), finishReason: "length" as const }, readContract()] }],
 	] as const;
 	for (const [name, stopReason, options] of cases) {
 		const value = await run(t, name, { files: helpers, units, ...options });
@@ -279,6 +280,7 @@ test("a mission with an incomplete pause or check configuration is rejected befo
 		script: [done],
 		change: (spec) => ({
 			...spec,
+			maxDispatchesPerUnmetWorkUnit: 0,
 			supervisedCycle: null,
 			preventivePause: { ...spec.preventivePause!, mission: { ...spec.preventivePause!.mission, justification: "" } },
 		}),
@@ -288,6 +290,7 @@ test("a mission with an incomplete pause or check configuration is rejected befo
 	assert.ok(value.reasons.some((reason) => reason.includes("justification is required")));
 	assert.ok(value.reasons.includes("preventive pause requires the supervised cycle and context administration"));
 	assert.ok(value.reasons.includes("work unit behaviour checks require the supervised cycle"));
+	assert.ok(value.reasons.includes("maxDispatchesPerUnmetWorkUnit must be a positive integer"));
 });
 
 test("Pi never loads extensions, settings or system prompts that the agent wrote", async (t) => {

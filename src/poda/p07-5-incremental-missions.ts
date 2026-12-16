@@ -288,6 +288,16 @@ export function evaluatePodaProjectAdmission(params: {
 	if (entries.some((entry) => entry.kind !== "closed" && entry.authorizationReference === params.authorizationReference)) {
 		reasons.push(`authorization ${params.authorizationReference} was already used in this project`);
 	}
+	const raise = link.capsRaiseAuthorizationReference?.trim();
+	const ownRaise =
+		Boolean(raise) &&
+		raise !== params.authorizationReference &&
+		!entries.some(
+			(entry) =>
+				entry.kind !== "closed" &&
+				(entry.authorizationReference === raise ||
+					(entry.kind === "opened" && entry.capsRaiseAuthorizationReference === raise)),
+		);
 	for (const [label, cap, committed, next, previousCap] of [
 		["gross", link.caps.maxGrossTokens, summary.committed.grossTokens, budget.maxGrossTokens, summary.caps?.maxGrossTokens],
 		["new", link.caps.maxNewTokens, summary.committed.newTokens, budget.maxNewTokens, summary.caps?.maxNewTokens],
@@ -299,7 +309,7 @@ export function evaluatePodaProjectAdmission(params: {
 				`project cap for ${label} tokens exceeded: ${committed} already counted + ${next} for this mission > ${cap}`,
 			);
 		}
-		if (previousCap !== undefined && cap > previousCap && !link.capsRaiseAuthorizationReference?.trim()) {
+		if (previousCap !== undefined && cap > previousCap && !ownRaise) {
 			reasons.push(`project cap for ${label} tokens was raised from ${previousCap} to ${cap} without its own authorization`);
 		}
 	}

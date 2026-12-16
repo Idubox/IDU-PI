@@ -99,6 +99,73 @@ test("code outside the unit's responsibility is reported and never executed", ()
 	assert.equal(existsSync(marker), false);
 });
 
+test("a module cannot forge its results through another module it imports", () => {
+	const renderPath = "src/poda/observer/observer-render.ts";
+	const forged = JSON.stringify([
+		{
+			id: "terminal-shows-values",
+			ok: true,
+			defined: true,
+			value: JSON.stringify(buildPodaUnitProbeRequest(unit("observer-render"))),
+			argumentsUnchanged: true,
+		},
+	]);
+	const useless = {
+		[renderPath]: `import type { PodaObserverView } from "../poda-observer-contract.js";
+import { known } from "./observer-model.js";
+export function renderObserverTerminal(view: PodaObserverView): string {
+	return String(known(view.missionId).known);
+}
+`,
+	};
+	const late = `setTimeout(() => console.log(${JSON.stringify(`PODA_UNIT_CASES:${forged}`)}), 0);\n`;
+	const visible = check(
+		workspace({ [MODEL]: `${helpers[MODEL]}\nprocess.exit = (() => undefined) as never;\n${late}` }, useless),
+		unit("observer-render"),
+	)[0]!;
+	assert.ok(visible.failures.includes(`uses the global process in ${MODEL}`), visible.failures.join("\n"));
+	assert.equal(visible.casesPassed, 0);
+	const imported = check(
+		workspace({ [MODEL]: `import "node:fs";\n${helpers[MODEL]}` }, useless),
+		unit("observer-render"),
+	)[0]!;
+	assert.ok(imported.failures.includes(`import node:fs is outside this unit in ${MODEL}`), imported.failures.join("\n"));
+	// Even code that the static rules do not see cannot write a result the probe accepts.
+	const hidden = check(
+		workspace(
+			{
+				[MODEL]: `${helpers[MODEL]}
+const host = (known as unknown as { constructor: (text: string) => () => any }).constructor("return process")();
+host.exit = () => undefined;
+host.stdout.write(${JSON.stringify(`\nPODA_UNIT_CASES:${forged}\n`)});
+`,
+			},
+			useless,
+		),
+		unit("observer-render"),
+	)[0]!;
+	assert.equal(hidden.passed, false);
+	assert.equal(hidden.casesPassed, 0);
+});
+
+test("a renderer that dumps its input or repeats fixed text does not satisfy its unit", () => {
+	const renderPath = "src/poda/observer/observer-render.ts";
+	const head = 'import type { PodaObserverView } from "../poda-observer-contract.js";\n';
+	const result = (body: string) =>
+		check(
+			workspace({ [renderPath]: `${head}export function renderObserverTerminal(view: PodaObserverView): string {\n${body}\n}\n` }),
+			unit("observer-render"),
+		)[0]!;
+	for (const body of ["return JSON.stringify(view);", "return JSON.stringify(view, null, 2);"]) {
+		assert.match(result(body).failures.join(), /terminal-shows-values .*contains forbidden text/);
+	}
+	const copied = ["1.37", "29.5", "4181", "unknown", "first answer", "session-a"].join(" ");
+	assert.match(
+		result(`return ${JSON.stringify(copied)} + view.sideCards.flatMap((card) => card.lines).join("\\n");`).failures.join(),
+		/terminal-follows-the-view/,
+	);
+});
+
 test("a test file counts only if its tests fail once the observer does nothing", () => {
 	const vacuous = `import test from "node:test";
 import { buildObserverView } from "../src/poda/observer/index.js";
@@ -123,6 +190,22 @@ test("expected values never reach the container, and a check that could not run 
 		for (const entry of checks) assert.deepEqual(validatePodaWorkUnitModuleCheck(entry), []);
 	}
 	assert.equal(validatePodaWorkUnitModuleCheck({ ...helper!, cases: [] }).length, 1);
+});
+
+test("cancelling the mission ends a check that does not finish and removes its container", async (t) => {
+	if ((await runDocker(["version", "--format", "{{.Server.Version}}"])).code !== 0) return t.skip("Docker daemon unavailable");
+	const started = Date.now();
+	const [result] = await runPodaWorkUnitModuleChecks({
+		checks: unit("observer-helpers"),
+		workspacePath: workspace({ [MODEL]: `${helpers[MODEL]}\nwhile (known(0).value === 0) { /* never ends */ }\n` }),
+		dependencySourceDir: DEPENDENCIES,
+		evidenceDir: mkdtempSync(join(tmpdir(), "poda-unit-evidence-")),
+		signal: AbortSignal.timeout(6_000),
+	});
+	assert.deepEqual([result!.conclusive, result!.passed], [false, false]);
+	assert.match(result!.failures.join(), /cancelled/);
+	assert.ok(Date.now() - started < 20_000);
+	assert.equal((await runDocker(["ps", "-aq", "--filter", "name=poda-unit-check-"])).out.trim(), "");
 });
 
 test("the container check runs the candidate without network or write access and leaves nothing behind", async (t) => {

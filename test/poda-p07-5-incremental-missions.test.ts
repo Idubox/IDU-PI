@@ -96,6 +96,13 @@ test("the project keeps adding failed missions, and one that never closed counts
 		admission({ caps: { maxGrossTokens: 100_000, maxNewTokens: 90_000 }, capsRaiseAuthorizationReference: "raise-1" }, "auth-2"),
 		[],
 	);
+	// The raise needs a reference of its own: not the one of this mission, nor one already used.
+	for (const reused of ["auth-2", "auth-1"]) {
+		assert.match(
+			admission({ caps: { maxGrossTokens: 100_000, maxNewTokens: 90_000 }, capsRaiseAuthorizationReference: reused }, "auth-2").join(),
+			/without its own authorization/,
+		);
+	}
 });
 
 test("a used authorization, an outdated ledger head and an edited ledger are refused", () => {

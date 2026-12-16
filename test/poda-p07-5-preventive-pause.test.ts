@@ -393,6 +393,10 @@ test("pause recovery never loops and only stops for a named reason", () => {
 		[{ admittedRequestsInAttempt: 0 }, "preventive_pause_no_viable_alternative"],
 		[{ consecutivePausesWithoutProgress: 2 }, "preventive_pause_no_progress"],
 		[{ nextDispatchBudgetReasons: ["block.maxTurns reached (8/8)"] }, "preventive_pause_requires_new_authorization"],
+		// An error that stops the mission on its own still stops it when a pause comes after.
+		[{ attemptErrorStop: "budget_admission_rejected", workUnitSatisfied: true }, "budget_admission_rejected"],
+		[{ attemptErrorStop: "truncated_tool_call" }, "truncated_tool_call"],
+		[{ attemptErrorStop: "generation_limit_exhausted" }, "generation_limit_exhausted"],
 	];
 	for (const [change, stopReason] of stops) {
 		const decision = decide(change);

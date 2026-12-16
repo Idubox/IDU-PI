@@ -669,6 +669,7 @@ export function buildPodaObserverIncrementalMissionSpec(
 					},
 			...(closing ? {} : { protectedArtifacts: [] }),
 		},
+		...(closing ? {} : { acceptanceScope: "partial_step" as const }),
 		project: options.project,
 	};
 }

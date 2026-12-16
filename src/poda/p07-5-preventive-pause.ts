@@ -305,9 +305,17 @@ export interface PodaPauseRecoveryInput {
 	readonly attemptUsedFreshSession: boolean;
 	/** Non-empty when another dispatch would exceed the authorized turns, processes, tokens or time. */
 	readonly nextDispatchBudgetReasons: readonly string[];
+	/** Earlier error of this attempt that stops a mission on its own; a later pause does not excuse it. */
+	readonly attemptErrorStop?: PodaAttemptErrorStop | null;
 }
 
+export type PodaAttemptErrorStop =
+	| "budget_admission_rejected"
+	| "truncated_tool_call"
+	| "generation_limit_exhausted";
+
 export type PodaPauseRecoveryStopReason =
+	| PodaAttemptErrorStop
 	| "preventive_pause_unreconciled"
 	| "preventive_pause_limit_reached"
 	| "preventive_pause_no_viable_alternative"
@@ -356,6 +364,13 @@ export function decidePodaPauseRecovery(input: PodaPauseRecoveryInput): PodaPaus
 				`requests or tools could not be reconciled: settled=${reconciliation.brokerSettled} active=${reconciliation.activeRequests} reservedGross=${reconciliation.reservedGrossTokens} reservedNew=${reconciliation.reservedNewTokens} unresolvedToolCalls=${reconciliation.unresolvedToolCalls}`,
 			],
 			"preventive_pause_unreconciled",
+		);
+	}
+	if (input.attemptErrorStop) {
+		return decide(
+			"stop",
+			[`the attempt already had ${input.attemptErrorStop} before the pause, and that error is not retried`],
+			input.attemptErrorStop,
 		);
 	}
 	const satisfied = input.workUnitSatisfied === true;

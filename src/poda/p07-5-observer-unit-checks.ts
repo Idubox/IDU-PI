@@ -19,6 +19,8 @@ const RENDER = "src/poda/observer/observer-render.ts";
 const HTML = "src/poda/observer/observer-html.ts";
 const INDEX = "src/poda/observer/index.ts";
 const TESTS = "test/poda-observer.test.ts";
+/** Contract files every unit may reach; the mission cannot write them. */
+const APPROVED_FILES = ["src/poda/poda-observer-contract.ts", "src/poda/poda-event-journal.ts"] as const;
 const CONTRACT_IMPORTS = ["../poda-observer-contract.js", "../poda-event-journal.js"] as const;
 
 const known = <T>(value: T): PodaObserverKnown<T> => ({ known: true, value });
@@ -109,6 +111,16 @@ const VIEW: PodaObserverView = {
 	appliedEventKeys: [],
 	inferenceConsumedByObserver: false,
 };
+
+/** Other values in the same places: fixed text cannot satisfy both views. */
+const OTHER_VIEW: PodaObserverView = {
+	...VIEW,
+	topBar: { ...VIEW.topBar, costs: { ...COSTS, accumulatedApiEquivalentUsd: known(2.71), includedCreditsUsd: known(13.25) } },
+	sessions: [{ ...VIEW.sessions[0]!, sessionId: "session-b" }],
+	agents: [{ ...VIEW.agents[0]!, sessionId: "session-b", publicResponses: ["other answer"] }, VIEW.agents[1]!],
+	usage: { ...USAGE, gross: known(5290) },
+};
+const FIRST_VIEW_ONLY = ["1.37", "4181", "first answer"] as const;
 
 const HELPER_EXPORTS = [
 	"known",
@@ -246,6 +258,7 @@ export const PODA_OBSERVER_UNIT_CHECKS: Readonly<Record<string, readonly PodaWor
 			{
 				id: "observer-helpers-behaviour",
 				path: MODEL,
+				approvedFiles: APPROVED_FILES,
 				exports: HELPER_EXPORTS.map(fn),
 				allowedImports: CONTRACT_IMPORTS,
 				cases: HELPER_CASES,
@@ -255,6 +268,7 @@ export const PODA_OBSERVER_UNIT_CHECKS: Readonly<Record<string, readonly PodaWor
 			{
 				id: "observer-build-view-behaviour",
 				path: MODEL,
+				approvedFiles: APPROVED_FILES,
 				exports: [...HELPER_EXPORTS.map(fn), fn("buildObserverView")],
 				allowedImports: CONTRACT_IMPORTS,
 				cases: [...HELPER_CASES, ...BUILD_CASES],
@@ -264,6 +278,7 @@ export const PODA_OBSERVER_UNIT_CHECKS: Readonly<Record<string, readonly PodaWor
 			{
 				id: "observer-apply-event-behaviour",
 				path: MODEL,
+				approvedFiles: APPROVED_FILES,
 				exports: [...HELPER_EXPORTS.map(fn), fn("buildObserverView"), fn("applyJournalEvent")],
 				allowedImports: CONTRACT_IMPORTS,
 				cases: [...HELPER_CASES, ...BUILD_CASES, ...EVENT_CASES],
@@ -273,6 +288,7 @@ export const PODA_OBSERVER_UNIT_CHECKS: Readonly<Record<string, readonly PodaWor
 			{
 				id: "observer-render-behaviour",
 				path: RENDER,
+				approvedFiles: APPROVED_FILES,
 				exports: [fn("renderObserverTerminal")],
 				allowedImports: [...CONTRACT_IMPORTS, "./observer-model.js"],
 				cases: [
@@ -290,8 +306,17 @@ export const PODA_OBSERVER_UNIT_CHECKS: Readonly<Record<string, readonly PodaWor
 								"session-a",
 								...PODA_OBSERVER_SIDE_CARD_IDS.flatMap(SIDE_CARD_LINES),
 							],
-							excludes: NOT_RENDERED,
+							excludes: [...NOT_RENDERED, '{"', '":'],
 							argumentsUnchanged: true,
+						},
+					},
+					{
+						id: "terminal-follows-the-view",
+						call: "renderObserverTerminal",
+						args: [OTHER_VIEW],
+						expect: {
+							contains: ["2.71", "13.25", "5290", "other answer", "session-b"],
+							excludes: [...FIRST_VIEW_ONLY, "29.5", "session-a"],
 						},
 					},
 				],
@@ -301,6 +326,7 @@ export const PODA_OBSERVER_UNIT_CHECKS: Readonly<Record<string, readonly PodaWor
 			{
 				id: "observer-html-behaviour",
 				path: HTML,
+				approvedFiles: APPROVED_FILES,
 				exports: [fn("renderObserverHtml")],
 				allowedImports: [...CONTRACT_IMPORTS, "./observer-model.js", "./observer-render.js"],
 				cases: [
@@ -323,6 +349,12 @@ export const PODA_OBSERVER_UNIT_CHECKS: Readonly<Record<string, readonly PodaWor
 							argumentsUnchanged: true,
 						},
 					},
+					{
+						id: "html-follows-the-view",
+						call: "renderObserverHtml",
+						args: [OTHER_VIEW],
+						expect: { contains: ["2.71", "5290", "other answer"], excludes: FIRST_VIEW_ONLY },
+					},
 				],
 			},
 		],
@@ -330,6 +362,7 @@ export const PODA_OBSERVER_UNIT_CHECKS: Readonly<Record<string, readonly PodaWor
 			{
 				id: "observer-index-behaviour",
 				path: INDEX,
+				approvedFiles: APPROVED_FILES,
 				exports: ["buildObserverView", "applyJournalEvent", "renderObserverTerminal", "renderObserverHtml"].map(fn),
 				allowedImports: [...CONTRACT_IMPORTS, "./observer-model.js", "./observer-render.js", "./observer-html.js"],
 				cases: [
@@ -354,6 +387,7 @@ export const PODA_OBSERVER_UNIT_CHECKS: Readonly<Record<string, readonly PodaWor
 			{
 				id: "observer-tests-behaviour",
 				path: TESTS,
+				approvedFiles: APPROVED_FILES,
 				exports: [],
 				allowedImports: [
 					"node:test",
