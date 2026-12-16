@@ -417,6 +417,12 @@ test("P07.5 real transport exercises CONNECT/TLS/HTTP/SSE successfully and isola
 			const status = broker.readStatus();
 			return status?.active === 1 ? status : null;
 		});
+		// An open request is not a stream yet: cancel once the upstream has answered.
+		for (let attempt = 0; !(await runDocker(["logs", upstreamName])).out.includes("REQUEST_MODE slow_stream"); attempt += 1) {
+			assert.ok(attempt < 100, "the upstream never got the request");
+			await new Promise((resolve) => setTimeout(resolve, 100));
+		}
+		await new Promise((resolve) => setTimeout(resolve, 500));
 		broker.cancel("offline_test_cancel");
 		await clientPromise;
 		const records6 = await waitFor(() => {
