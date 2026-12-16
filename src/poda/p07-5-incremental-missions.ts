@@ -93,6 +93,17 @@ export interface PodaProjectLink {
 	readonly capsRaiseAuthorizationReference?: string | null;
 	/** Manifest of the checkpoint the workspace was prepared from. */
 	readonly checkpointManifestSha256?: string | null;
+	/** Required after a mission that did not finish. */
+	readonly replan?: PodaProjectReplan | null;
+}
+
+/** Why the next mission is expected to go differently, written before asking for its authorization. */
+export interface PodaProjectReplan {
+	/** Ledger entry that opened the unfinished mission. */
+	readonly afterMissionSha256: string;
+	readonly diagnosis: string;
+	/** Hash of the evidence that supports it, such as its mission-result.json. */
+	readonly evidenceSha256: string;
 }
 
 type PodaProjectEntryBody =
@@ -114,6 +125,7 @@ type PodaProjectEntryBody =
 			readonly caps: PodaProjectCaps;
 			readonly capsRaiseAuthorizationReference: string | null;
 			readonly checkpointManifestSha256: string | null;
+			readonly replan: PodaProjectReplan | null;
 	  }
 	| {
 			readonly kind: "closed";
@@ -241,6 +253,19 @@ export function createPodaProjectLedger(params: {
 	});
 }
 
+/** The latest mission of the ledger. Imported ones ran before this rule existed. */
+function lastMissionOf(entries: readonly PodaProjectLedgerEntry[]) {
+	const opened = entries.flatMap((entry) => (entry.kind === "opened" ? [entry] : [])).at(-1);
+	if (!opened) return null;
+	const closed = entries.find((entry) => entry.kind === "closed" && entry.openedSha256 === opened.sha256);
+	return {
+		missionId: opened.missionId,
+		openedSha256: opened.sha256,
+		status: closed?.kind === "closed" ? closed.status : "unclosed",
+		checkpointManifestSha256: opened.checkpointManifestSha256,
+	};
+}
+
 export function summarizePodaProjectLedger(entries: readonly PodaProjectLedgerEntry[]) {
 	const closed = new Set(entries.flatMap((entry) => (entry.kind === "closed" ? [entry.openedSha256] : [])));
 	const unclosed = entries.flatMap((entry) =>
@@ -260,6 +285,7 @@ export function summarizePodaProjectLedger(entries: readonly PodaProjectLedgerEn
 			newTokens: unclosed.reduce((sum, entry) => sum + entry.budget.maxNewTokens, spent.newTokens),
 		},
 		unclosedMissions: unclosed.map((entry) => entry.missionId),
+		lastMission: lastMissionOf(entries),
 		caps: entries.reduce<PodaProjectCaps | null>(
 			(caps, entry) => (entry.kind === "opened" ? entry.caps : caps),
 			null,
@@ -287,6 +313,21 @@ export function evaluatePodaProjectAdmission(params: {
 	}
 	if (entries.some((entry) => entry.kind !== "closed" && entry.authorizationReference.trim() === params.authorizationReference.trim())) {
 		reasons.push(`authorization ${params.authorizationReference} was already used in this project`);
+	}
+	const last = summary.lastMission;
+	if (last && last.status !== "completed") {
+		const { replan } = link;
+		if (
+			replan?.afterMissionSha256 !== last.openedSha256 ||
+			!replan.diagnosis?.trim() ||
+			!/^[0-9a-f]{64}$/.test(replan.evidenceSha256 ?? "")
+		) {
+			reasons.push(`mission ${last.missionId} ended as ${last.status}: recalculate the plan from its evidence before asking for another`);
+		}
+		// A mission that closed has its own work to keep. Starting again from the same input would repeat it.
+		if (last.status !== "unclosed" && (link.checkpointManifestSha256 ?? null) === last.checkpointManifestSha256) {
+			reasons.push(`mission ${last.missionId} ended as ${last.status}: prepare the next one from its own checkpoint`);
+		}
 	}
 	const raise = link.capsRaiseAuthorizationReference?.trim();
 	const ownRaise =
@@ -339,6 +380,7 @@ export function openPodaProjectMission(params: {
 				caps: link.caps,
 				capsRaiseAuthorizationReference: link.capsRaiseAuthorizationReference ?? null,
 				checkpointManifestSha256: link.checkpointManifestSha256 ?? null,
+				replan: link.replan ?? null,
 			},
 			params.at,
 		);

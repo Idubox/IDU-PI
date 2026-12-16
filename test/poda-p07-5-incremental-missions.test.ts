@@ -72,8 +72,9 @@ test("the plan groups two pending units by default, leaves out finished ones and
 
 test("the project keeps adding failed missions, and one that never closed counts with its whole budget", () => {
 	const { path, link } = project();
+	let next: Partial<PodaProjectLink> = {};
 	const admission = (change: Partial<PodaProjectLink> = {}, authorizationReference = "auth-1") =>
-		evaluatePodaProjectAdmission({ link: link(change), authorizationReference, budget });
+		evaluatePodaProjectAdmission({ link: link({ ...next, ...change }), authorizationReference, budget });
 	assert.deepEqual(admission(), []);
 
 	const first = link();
@@ -88,6 +89,19 @@ test("the project keeps adding failed missions, and one that never closed counts
 	assert.deepEqual(closed.spent, { ...usage(21_000), turns: 3, generativeProcesses: 3, preventivePauses: 3, verifications: 3, contextReconstructionTokens: 300 });
 	assert.deepEqual(closed.unclosedMissions, []);
 	assert.equal(closed.missions, 3);
+
+	const roomy = { caps: { maxGrossTokens: 100_000, maxNewTokens: 31_000 }, capsRaiseAuthorizationReference: "raise-1" };
+	assert.match(admission(roomy, "auth-2").join(), /ended as failed: recalculate the plan.*prepare the next one from its own checkpoint/);
+	const replan = { afterMissionSha256: opened.sha256, diagnosis: "the unit needs fewer reads", evidenceSha256: "a".repeat(64) };
+	assert.match(admission({ ...roomy, replan }, "auth-2").join(), /its own checkpoint/);
+	for (const wrong of [{ afterMissionSha256: "0".repeat(64) }, { diagnosis: " " }, { evidenceSha256: "" }]) {
+		assert.match(
+			admission({ ...roomy, checkpointManifestSha256: "b".repeat(64), replan: { ...replan, ...wrong } }, "auth-2").join(),
+			/recalculate the plan/,
+		);
+	}
+	next = { replan, checkpointManifestSha256: "b".repeat(64) };
+	assert.deepEqual(admission(roomy, "auth-2"), []);
 
 	// 21 000 spent + 10 000 planned does not fit in 30 000, however the mission ended.
 	assert.match(admission({}, "auth-2").join(), /project cap for new tokens exceeded: 21000 already counted \+ 10000/);
@@ -226,4 +240,22 @@ test("the preparation script plans only the pending units, starts from the real 
 	assert.match(overCap.stderr, /project cap for new tokens exceeded: 103592 already counted \+ 60000/);
 	assert.match(prepare("step-3", "300000", "PODA-SELFDEV-OBSERVER-006").stderr, /already used/);
 	assert.equal(existsSync(join(root, "step-2/mission.json")), false);
+});
+
+test("after a completed mission the next one needs no new diagnosis, and after a crash it does", () => {
+	const run = (status: string | null) => {
+		const { link } = project();
+		const first = link();
+		const opened = openPodaProjectMission({ link: first, missionId: "m1", authorizationReference: "auth-1", budget: { maxGrossTokens: 3000, maxNewTokens: 1000 }, at: AT });
+		if (status) closePodaProjectMission({ link: first, opened, status, usage: usage(1000), at: AT });
+		const evaluate = (change: Partial<PodaProjectLink> = {}) =>
+			evaluatePodaProjectAdmission({ link: link(change), authorizationReference: "auth-2", budget });
+		return { evaluate, replan: { afterMissionSha256: opened.sha256, diagnosis: "x", evidenceSha256: "a".repeat(64) } };
+	};
+	assert.deepEqual(run("completed").evaluate(), []);
+	const crashed = run(null);
+	assert.match(crashed.evaluate().join(), /ended as unclosed: recalculate/);
+	// It left no checkpoint of its own, so the previous one may be used again.
+	assert.deepEqual(crashed.evaluate({ replan: crashed.replan }), []);
+	assert.match(run("cancelled").evaluate().join(), /ended as cancelled/);
 });

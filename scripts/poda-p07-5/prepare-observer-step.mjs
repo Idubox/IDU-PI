@@ -9,6 +9,7 @@
  *   prepare --approved-revision <sha40> --checkpoint <dir> --checkpoint-sha256 <sha>
  *           --ledger <file> --cap-gross <n> --cap-new <n> --operator <id> --authorize <ref> --output <dir>
  *           [--raise-cap-authorization <ref>]
+ *           [--failed-mission-dir <dir> --diagnosis <text>]   required after a mission that did not finish
  *           [--units-per-mission 2] [--max-turns 4] [--max-gross 200000] [--max-new 60000]
  *       Checks every unit of the checkpoint without inference, plans the pending
  *       ones and writes the next mission.
@@ -83,6 +84,20 @@ function initLedger() {
 	return { ledger: path, ...missions.summarizePodaProjectLedger(entries) };
 }
 
+/** Ties the new plan to the result of the mission that did not finish. */
+function replanAfter(last) {
+	if (!last || last.status === "completed") return null;
+	const evidenceFile = join(
+		resolve(required("--failed-mission-dir")),
+		last.status === "unclosed" ? "journal.jsonl" : "mission-result.json",
+	);
+	const evidence = readFileSync(evidenceFile);
+	if (last.status !== "unclosed" && JSON.parse(evidence.toString("utf8")).missionId !== last.missionId) {
+		throw new Error(`--failed-mission-dir is not the one of ${last.missionId}`);
+	}
+	return { afterMissionSha256: last.openedSha256, diagnosis: required("--diagnosis"), evidenceSha256: sha256(evidence) };
+}
+
 async function prepare() {
 	const outputDir = resolve(required("--output"));
 	if (existsSync(outputDir)) throw new Error(`output already exists: ${outputDir}`);
@@ -146,6 +161,7 @@ async function prepare() {
 		caps: { maxGrossTokens: number("--cap-gross"), maxNewTokens: number("--cap-new") },
 		capsRaiseAuthorizationReference: option("--raise-cap-authorization") ?? null,
 		checkpointManifestSha256,
+		replan: replanAfter(ledger.lastMission),
 	};
 	const refused = missions.evaluatePodaProjectAdmission({ link: project, authorizationReference, budget });
 	if (refused.length > 0) throw new Error(refused.join("; "));
