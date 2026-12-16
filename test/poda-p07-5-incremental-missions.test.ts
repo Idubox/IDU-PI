@@ -103,6 +103,10 @@ test("the project keeps adding failed missions, and one that never closed counts
 			/without its own authorization/,
 		);
 	}
+	assert.match(
+		admission({ caps: { maxGrossTokens: 100_000, maxNewTokens: 90_000 }, capsRaiseAuthorizationReference: "auth-2" }, " auth-2 ").join(),
+		/without its own authorization/,
+	);
 });
 
 test("a used authorization, an outdated ledger head and an edited ledger are refused", () => {

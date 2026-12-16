@@ -291,12 +291,12 @@ export function evaluatePodaProjectAdmission(params: {
 	const raise = link.capsRaiseAuthorizationReference?.trim();
 	const ownRaise =
 		Boolean(raise) &&
-		raise !== params.authorizationReference &&
+		raise !== params.authorizationReference.trim() &&
 		!entries.some(
 			(entry) =>
 				entry.kind !== "closed" &&
-				(entry.authorizationReference === raise ||
-					(entry.kind === "opened" && entry.capsRaiseAuthorizationReference === raise)),
+				(entry.authorizationReference.trim() === raise ||
+					(entry.kind === "opened" && entry.capsRaiseAuthorizationReference?.trim() === raise)),
 		);
 	for (const [label, cap, committed, next, previousCap] of [
 		["gross", link.caps.maxGrossTokens, summary.committed.grossTokens, budget.maxGrossTokens, summary.caps?.maxGrossTokens],
