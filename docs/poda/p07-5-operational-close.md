@@ -259,9 +259,15 @@ If it does not finish, the next one also needs `-FailedMissionDir`, `-Diagnosis`
 |---|---|
 | Independent audit of `8c4de5c` (`IDU-20261216170509-audit-5-fm1i`) | FAIL: 15 findings, 6 of them high |
 | Correction | One batch for the 15, with regressions. Focused tests: 120 of 120 |
-| Recheck of those findings by the auditor | **Pending** |
-| Full suite and the five gates on the corrected code | **Pending** |
-| Rehearsal of mission 1 in PowerShell 7 and 5.1 with es-CL, and 9 Docker tests | Passed on `8c4de5c`. **Pending** on the corrected code |
+| Recheck of those findings by the same auditor (`IDU-20261216180148-audit-5-2dhx`) | PASS: 15 closed, no new defect found |
+| Full suite on `3254a68` | 1,230 of 1,235 passed, 0 failed, 5 skipped. It was the second run: see below |
+| Five gates | Passed |
+| Docker tests of the mission, quota rehearsal in PowerShell 7 and 5.1 | 9 of 9, none skipped. Both rehearsals passed |
+
+The first run of the suite had two failures, in `poda-p07-3-controls` and `poda-p07-4-isolation`. Their files pass alone
+(19 of 19) and this work did not change them or their code. They depend on time: the first gives each Docker
+command 5 seconds, and the second reads the account of a cancelled request before the server may have closed it.
+They are not fixed here.
 
 Migrations are now counted on disk before the new session opens, so a restart cannot give one more.
 

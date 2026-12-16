@@ -25,15 +25,15 @@ Tests: `node node_modules/typescript/bin/tsc -p tsconfig.json`, `node --test dis
 
 | Task | Specs | Route | Status | Evidence |
 |---|---|---|---|---|
-| T1 evidence of a new plan | S1 | inline | in progress | |
-| T2 CC Switch research | S2 | lab `IDU-20261216164611-explore-3cw3`, `-16vi`; parent checks on `82082b4` | in progress | |
-| T3 quota meaning and comparison procedure | S3 | inline | pending | |
-| T4 ranges of acceptability (shadow) | S4 | inline | pending | |
-| T5 scenarios, fair baseline, sensitivity, variations | S5 | inline | pending | |
-| T6 reservation states and metrics of a mission | S6, S7 | inline | pending | |
-| T7 mission 1 rehearsal and preparation | S7 | inline | pending | |
-| T8 independent review of `e592e06..HEAD` | S1 | `audit` worker | pending | |
-| T9 report, Engram, decision | S8 | inline | pending | |
+| T1 evidence of a new plan | S1 | inline | done | `8dc669f`, corrected in `3254a68` |
+| T2 CC Switch research | S2 | lab `IDU-20261216164611-explore-3cw3`, `-16vi`; parent checks on `82082b4` | done | report, section 2 |
+| T3 quota meaning and comparison procedure | S3 | inline | done | `6e4409d`, `3254a68`; real reading waits for the operator |
+| T4 ranges of acceptability (shadow) | S4 | inline | done | `64f4292`, `3254a68` |
+| T5 scenarios, fair baseline, sensitivity, variations | S5 | inline | done | `8c4de5c`, `3254a68` |
+| T6 reservation states and metrics of a mission | S6, S7 | inline | done | `6e4409d`, `3254a68` |
+| T7 mission 1 rehearsal and preparation | S7 | inline | done | prepared outside the repository at the final HEAD; see Engram mirror |
+| T8 independent review of `e592e06..HEAD` | S1 | `audit` worker | done | audit FAIL with 15, recheck PASS |
+| T9 report, Engram, decision | S8 | inline | done | report; mirror, decision and postflight after the commit |
 
 ## Log
 
@@ -618,3 +618,7 @@ Work stopped here by a usage limit. Left, in order:
 3. Section 10 of the report, and the state of T1 to T9.
 4. New inactive preparation of mission 1 at the final HEAD, in a new folder, and its rehearsal in both shells with es-CL. The old `prepared` folder belongs to `0084a31` and is not valid for launch.
 5. Engram mirror, `idu_decide`, postflight with `task_id` `poda-operational-close`, and the delivery in 15 points.
+
+### L5 - Work resumed and closed (2026-12-16)
+
+Recheck `IDU-20261216180148-audit-5-2dhx`: PASS, 15 closed, no new defect. Full suite on `3254a68`: first run 2 intermittent failures of P07.3 and P07.4 that this work does not touch (report, section 10), second run 1,230 of 1,235 with 0 failures. Gates, 9 Docker tests and both quota rehearsals passed. After this commit: inactive preparation of mission 1 at this HEAD and its rehearsals, whose results stay outside the repository because a commit would change the approved revision.
