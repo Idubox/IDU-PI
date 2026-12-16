@@ -40,6 +40,7 @@ export interface PodaVerificationScopes {
 export function podaFunctionalPass(verification: VerificationStageResult | null | undefined): boolean | null {
 	if (!verification?.executed) return null;
 	if (verification.verifiedPass !== true || !verification.workUnit) return verification.verifiedPass;
+	if (verification.workUnit.status === "not_checked") return verification.verifiedPass;
 	if (verification.workUnit.status === "unsatisfied") return false;
 	return verification.workUnit.status === "satisfied" ? true : null;
 }
@@ -48,6 +49,33 @@ export function podaFunctionalPass(verification: VerificationStageResult | null 
 export function podaMissionCompletedPass(verification: VerificationStageResult | null | undefined): boolean | null {
 	const pass = podaFunctionalPass(verification);
 	return pass === true && (verification?.workUnit?.pendingWorkUnits ?? 0) > 0 ? false : pass;
+}
+
+/**
+ * State of the dispatched unit (`null` for a corrective turn) and how many others
+ * are not done. `undefined` only when no unit of the mission has a behaviour
+ * check: then the verifier is the only judge, as in any mission without units.
+ */
+export function podaDispatchedUnitState(
+	units: readonly { readonly workUnitId: string; readonly status: string; readonly failures: readonly string[] }[],
+	current: number | null,
+): VerificationStageResult["workUnit"] {
+	const checked = units.filter((unit) => unit.status !== "no_behaviour_criteria");
+	if (checked.length === 0) return undefined;
+	const own = current === null ? checked : [units[current]!];
+	const state = own.every((unit) => unit.status === "no_behaviour_criteria")
+		? "not_checked"
+		: own.every((unit) => unit.status === "satisfied")
+			? "satisfied"
+			: own.some((unit) => unit.status === "unsatisfied")
+				? "unsatisfied"
+				: "unknown";
+	return {
+		workUnitId: current === null ? "corrective" : own[0]!.workUnitId,
+		status: state,
+		failures: own.flatMap((unit) => unit.failures),
+		pendingWorkUnits: checked.filter((unit) => !own.includes(unit) && unit.status !== "satisfied").length,
+	};
 }
 
 export function buildPodaVerificationScopes(params: {

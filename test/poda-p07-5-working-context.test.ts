@@ -6,16 +6,22 @@ import { join } from "node:path";
 import { validatePodaPreventivePauseSpec } from "../src/poda/p07-5-preventive-pause.js";
 import { PODA_OBSERVER_PREVENTIVE_PAUSE } from "../src/poda/p07-5-first-mission.js";
 import {
+	PODA_READ_CALL_BYTES,
+	PODA_REQUEST_BASE_BYTES,
 	createPodaReadTracker,
 	derivePodaUnitWatermark,
+	estimatePodaContextBodyBytes,
 	evaluatePodaPauseStrategy,
 	fitPodaRecoveredContext,
 	podaAuthorizedMaxBodyBytes,
+	podaJsonBytes,
 	readPodaWorkingContext,
 	renderPodaRecoveredContext,
 	validatePodaWorkingContext,
 	type PodaPauseStrategyInput,
 } from "../src/poda/p07-5-working-context.js";
+import { podaDispatchedUnitState, podaFunctionalPass, podaMissionCompletedPass } from "../src/poda/p07-5-verification-scopes.js";
+import type { VerificationStageResult } from "../src/poda/types.js";
 import { PAUSE_BUDGET, PAUSE_POLICIES, runPauseScenario, STEP_01, STEP_01_OBSERVED_BODIES, STEP_01_OBSERVED_NEW_TOKENS, type PauseScenario } from "./fixtures/poda-pause-strategies.js";
 
 const workspace = (): string => {
@@ -83,7 +89,7 @@ test("reading the same lines again is not progress, and a changed file is new in
 	const tracker = createPodaReadTracker();
 	let sha256 = "one";
 	const file = () => ({ sha256, lines: 100 });
-	const record = (offset: number | null, limit: number | null, path = "a") => tracker.record([{ path, offset, limit, isError: false }], file);
+	const record = (offset: number | null, limit: number | null, path = "a") => tracker.record([{ toolName: "read", path, offset, limit, isError: false }], file);
 	assert.deepEqual(record(1, 40), { reads: 1, newLines: 40, redundantLines: 0 });
 	assert.deepEqual(record(21, 40), { reads: 1, newLines: 20, redundantLines: 20 });
 	assert.deepEqual(record(null, null), { reads: 1, newLines: 40, redundantLines: 60 });
@@ -91,7 +97,59 @@ test("reading the same lines again is not progress, and a changed file is new in
 	sha256 = "two";
 	assert.equal(tracker.covers({ path: "a", fileSha256: "two", firstLine: 1, lastLine: 1 }), false);
 	assert.deepEqual(record(1, 10), { reads: 1, newLines: 10, redundantLines: 0 });
-	assert.deepEqual(tracker.record([{ path: "a", isError: true }, { path: null, isError: false }], file), { reads: 0, newLines: 0, redundantLines: 0 });
+	assert.deepEqual(tracker.record([{ toolName: "read", path: "a", isError: true }, { toolName: "read", path: null, isError: false }], file), { reads: 0, newLines: 0, redundantLines: 0 });
+});
+
+test("a read before an edit of the same session counts for the version it saw", () => {
+	const tracker = createPodaReadTracker();
+	let sha256 = "one";
+	const file = () => ({ sha256, lines: 10 });
+	const read = { toolName: "read", path: "a", isError: false };
+	const change = { toolName: "edit", path: "a", isError: false };
+	tracker.record([read], file);
+	sha256 = "two";
+	// The first read repeats version one; the second one checks the edit and is new.
+	assert.deepEqual(tracker.record([read, change, read], file), { reads: 2, newLines: 10, redundantLines: 10 });
+	sha256 = "three";
+	// Nobody read version three: the session read the file and then changed it.
+	assert.deepEqual(tracker.record([read, change], file), { reads: 1, newLines: 0, redundantLines: 10 });
+	assert.equal(tracker.covers({ path: "a", fileSha256: "three", firstLine: 1, lastLine: 1 }), false);
+	// A failed edit changes nothing, and a file never seen before has no version to compare with.
+	assert.deepEqual(tracker.record([read, { ...change, isError: true }, read], file), { reads: 2, newLines: 10, redundantLines: 10 });
+	assert.deepEqual(tracker.record([{ ...read, path: "b" }, { ...change, path: "b" }], file), { reads: 1, newLines: 10, redundantLines: 0 });
+	assert.equal(tracker.covers({ path: "b", fileSha256: "three", firstLine: 1, lastLine: 1 }), false);
+});
+
+test("a range that starts after the end of the file is unavailable, never its last line", () => {
+	const context = readPodaWorkingContext(workspace(), [{ path: "src/a.ts", offset: 99, limit: 2 }, { path: "src/a.ts", offset: 20, limit: 5 }]);
+	assert.deepEqual(context.excerpts.map((excerpt) => [excerpt.text, excerpt.lastLine]), [["line 20", 20]]);
+	assert.match(context.unavailable[0]!.reason, /only 20 lines/);
+});
+
+test("sizes are the ones of the JSON body, where quotes and new lines take more", () => {
+	const text = 'a "quoted" line\n\tand a tab\n';
+	assert.equal(podaJsonBytes(text), Buffer.byteLength(text) + 5);
+	const excerpt = { path: "a", firstLine: 1, lastLine: 2, totalLines: 2, bytes: Buffer.byteLength(text), fileSha256: "", excerptSha256: "", text };
+	const size = podaJsonBytes(text) + PODA_READ_CALL_BYTES;
+	assert.equal(estimatePodaContextBodyBytes(10, { excerpts: [excerpt], unavailable: [] }), PODA_REQUEST_BASE_BYTES + 10 + size);
+	assert.equal(fitPodaRecoveredContext({ excerpts: [excerpt], unavailable: [] }, size - 1).omitted.length, 1);
+});
+
+test("a unit without a behaviour check never hides the units that are not done", () => {
+	const unit = (workUnitId: string, status: string) => ({ workUnitId, status, failures: status === "unsatisfied" ? ["missing"] : [] });
+	const verdict = (units: ReturnType<typeof unit>[], current: number | null) => {
+		const verification = { executed: true, verifiedPass: true, verifierId: "v", defectsCount: 0, notes: [], workUnit: podaDispatchedUnitState(units, current) } as unknown as VerificationStageResult;
+		return [verification.workUnit?.status, verification.workUnit?.pendingWorkUnits, podaFunctionalPass(verification), podaMissionCompletedPass(verification)];
+	};
+	const unchecked = unit("a", "no_behaviour_criteria");
+	assert.deepEqual(verdict([unchecked, unit("b", "unsatisfied")], 0), ["not_checked", 1, true, false]);
+	assert.deepEqual(verdict([unchecked, unit("b", "satisfied")], 0), ["not_checked", 0, true, true]);
+	assert.deepEqual(verdict([unchecked, unit("b", "unsatisfied")], 1), ["unsatisfied", 0, false, false]);
+	assert.deepEqual(verdict([unit("a", "satisfied"), unit("b", "not_checked")], 0), ["satisfied", 1, true, false]);
+	assert.deepEqual(verdict([unit("a", "check_unavailable"), unit("b", "satisfied")], 0), ["unknown", 0, null, null]);
+	assert.deepEqual(verdict([unchecked, unit("b", "unsatisfied")], null), ["unsatisfied", 0, false, false]);
+	// No unit has a check: the verifier is the only judge, as before.
+	assert.deepEqual(verdict([unchecked, unit("b", "no_behaviour_criteria")], 0), [undefined, undefined, true, true]);
 });
 
 test("excerpts that do not fit are named instead of silently dropped", () => {

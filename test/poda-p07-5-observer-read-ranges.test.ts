@@ -66,9 +66,9 @@ const NEEDED: Readonly<Record<string, readonly (readonly [file: string, text: st
 		["src/poda/poda-event-journal.ts", "export interface PodaJournalEvent"],
 		[MODEL, "export function knownOrUnknown"],
 	],
-	"observer-render": [[CONTRACT, "export interface PodaObserverView "], [CONTRACT, "Terminal and HTML renderers expose"], [CONTRACT, "PODA_OBSERVER_VISUAL_SPECIFICATION ="]],
-	"observer-html": [[CONTRACT, "export interface PodaObserverView "], [CONTRACT, "HTML safety: every dynamic text value"], [CONTRACT, "PODA_OBSERVER_HTML_THEME_ATTRIBUTE ="]],
-	"observer-tests": [[CONTRACT, "export interface PodaObserverView "], [CONTRACT, "`applyJournalEvent(view, event)` is pure"], ["src/poda/poda-event-journal.ts", "export interface PodaJournalEvent"]],
+	"observer-render": [[CONTRACT, "export interface PodaObserverView "], [CONTRACT, "Each required side card has a non-empty title"], [CONTRACT, "terminal output includes each side card's lines verbatim"], [CONTRACT, "Terminal and HTML renderers expose"], [CONTRACT, "PODA_OBSERVER_VISUAL_SPECIFICATION ="]],
+	"observer-html": [[CONTRACT, "export interface PodaObserverView "], [CONTRACT, "in unambiguous field-label/value"], [CONTRACT, "The observer is passive"], [CONTRACT, "HTML safety: every dynamic text value"], [CONTRACT, "PODA_OBSERVER_HTML_THEME_ATTRIBUTE ="]],
+	"observer-tests": [[CONTRACT, "export interface PodaObserverView "], [CONTRACT, "HTML safety: every dynamic text value"], [CONTRACT, "|${canonical(event.data)}`"], [CONTRACT, "`applyJournalEvent(view, event)` is pure"], ["src/poda/poda-event-journal.ts", "export interface PodaJournalEvent"]],
 };
 
 test("every unit can start alone: its own list holds all that its prompt asks for, as in observer step 01", () => {
@@ -95,7 +95,7 @@ test("every unit can start alone: its own list holds all that its prompt asks fo
 test("bounded observer reads are far smaller than the whole files read in R5", () => {
 	let rangeBytes = 0;
 	// The model units read one range that replaces the view types and the event rules.
-	const { modelContract: _model, renderRules: _render, ...disjoint } = PODA_OBSERVER_READ_RANGES;
+	const { modelContract: _model, testContract: _tests, renderRules: _render, ...disjoint } = PODA_OBSERVER_READ_RANGES;
 	for (const range of Object.values(disjoint)) {
 		const lines = readFileSync(join(process.cwd(), range.file), "utf8").replace(/\r\n/g, "\n").split("\n");
 		rangeBytes += Buffer.byteLength(lines.slice(range.offset - 1, range.offset - 1 + range.limit).join("\n"), "utf8");

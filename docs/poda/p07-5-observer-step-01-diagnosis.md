@@ -83,7 +83,7 @@ is larger by itself.
 | Budget, reserves, 262,144 bytes, 16 requests, 4 turns | Hard | Authorization and broker | Unchanged |
 | Authorized maximum of any watermark | Hard | The mission budget: a useful output must still fit after the same context was paid once | New. 41,784 B for 60,000 new tokens |
 | Output that the budget still admits | Adaptive, every request | Broker, 4,096 tokens | Unchanged |
-| Watermark of the unit | Adaptive, preventive | The files that the unit reads, measured when the mission is prepared, plus one useful write | New. Between 35,500 and 39,202 B |
+| Watermark of the unit | Adaptive, preventive | The files that the unit reads, measured when the mission is prepared, plus one useful write | New. Between 37,616 and 39,838 B for the five units that write a module. Helpers and index keep 32,768 B: their context is 13,794 and 5,276 B |
 
 The profile is now `poda-observer/v2`. The figures are inside the mission file, so a change of any of them changes its hash
 and needs a new authorization. A mission with a watermark over its maximum is rejected before Docker.
@@ -97,7 +97,7 @@ Alternatives of the request, and what was done with each:
 | Minimum size of the working context | It is now what sets the watermark |
 | Budget of the pending units | Estimated and reported before each new session. It does not stop a unit that can still finish |
 | Cost of rebuilding a session | Reduced by the recovery of section 4 |
-| Selective reduction of reads | Done. Each unit lists all that it needs and nothing else. Unit 2 goes from 24.8 to 13.7 KB |
+| Selective reduction of reads | Done. Each unit lists the lines that define its work, and may read a few more only if a name is missing. Unit 2 goes from 24.8 to 13.7 KB |
 | More fragmentation | Not needed: every unit fits. A unit that cannot fit is stopped with its sizes, and that is when to split it |
 
 ## 4. Learning inside the mission
@@ -169,8 +169,9 @@ How to read it:
 
 | What had to be shown | Where |
 |---|---|
-| Economic protection and hard limits | Every scenario checks budget, watermark, maximum and smallest output admitted |
-| The first pause changes the strategy, with no unneeded reads | Docker, second run. Repeated reads go from 26,198 to 0 bytes |
+| Economic protection | Every simulated scenario checks new tokens, watermark, its maximum, smallest output admitted and turns |
+| Hard limits | Not simulated. The broker did not change, and its own tests still cover body size, requests, gross budget and reserves |
+| The first pause changes the strategy, with no unneeded reads | Docker, second run: the fresh session makes one edit and no read. In the simulation, repeated reads go from 26,198 to 0 bytes |
 | A fresh session has an advantage | It writes in a smaller request than the one that was paused |
 | A real chance to write or edit | Docker, first and second runs |
 | No false success | Docker, third run |
@@ -201,9 +202,12 @@ These are maximums. If the next mission spends less, the rest comes back to the 
 
 ## 8. Limits of this work
 
+- Only the incremental missions use profile v2. The builder of the full mission keeps v1 and its limits; it is not the way the
+  observer is being built now.
+- A mission with no behaviour check in any unit is still judged by the verifier alone. Every observer unit has one.
 - The simulation and the Docker runs use a scripted agent. They prove what the controller allows, not what DeepSeek will do.
 - Two units in 60,000 new tokens is tight. If the model wastes reads or unit 2 needs several attempts, unit 3 can stay
   pending. Its place is kept: the checkpoint saves unit 2 and the next mission starts at unit 3.
 - The context of each unit is declared by hand. A test checks that it holds what the prompt asks for, not that a model will
   find it enough.
-- Sizes of the provider (bytes per token, cache) come from five requests of one run.
+- Sizes of the provider (bytes per token, cache) come from the four requests of one run.

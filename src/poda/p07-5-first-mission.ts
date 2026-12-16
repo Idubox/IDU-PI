@@ -20,6 +20,7 @@ import type { PodaPreventivePauseSpec } from "./p07-5-preventive-pause.js";
 import {
 	derivePodaUnitWatermark,
 	podaAuthorizedMaxBodyBytes,
+	podaJsonBytes,
 	readPodaWorkingContext,
 	type PodaWorkingContextRange,
 } from "./p07-5-working-context.js";
@@ -63,7 +64,8 @@ export const PODA_OBSERVER_READ_RANGES = Object.freeze({
 	futureContract: { file: "src/poda/poda-observer-contract.ts", offset: 367, limit: 44, startsWith: "export const PODA_FUTURE_OBSERVER_CONTRACT", endsWith: "});" },
 	journalEvent: { file: "src/poda/poda-event-journal.ts", offset: 44, limit: 7, startsWith: "export interface PodaJournalEvent", endsWith: "}" },
 	modelContract: { file: "src/poda/poda-observer-contract.ts", offset: 31, limit: 213, startsWith: "/** Collapsible panels", endsWith: "are rejected." },
-	renderRules: { file: "src/poda/poda-observer-contract.ts", offset: 244, limit: 24, startsWith: " * - Terminal and HTML renderers", endsWith: "*/" },
+	renderRules: { file: "src/poda/poda-observer-contract.ts", offset: 237, limit: 31, startsWith: " * - Each required side card", endsWith: "*/" },
+	testContract: { file: "src/poda/poda-observer-contract.ts", offset: 31, limit: 249, startsWith: "/** Collapsible panels", endsWith: "}" },
 } as const);
 
 const OBSERVER_MODEL_FILE = "src/poda/observer/observer-model.ts";
@@ -80,7 +82,7 @@ const OBSERVER_UNIT_READS: Readonly<Record<string, { readonly ranges: readonly (
 	"observer-apply-event": { ranges: ["modelContract", "journalEvent"], model: true },
 	"observer-render": { ranges: ["foundation", "viewTypes", "renderRules", "visualSpec"] },
 	"observer-html": { ranges: ["foundation", "viewTypes", "renderRules", "visualSpec"] },
-	"observer-tests": { ranges: ["modelContract", "journalEvent", "futureContract"] },
+	"observer-tests": { ranges: ["testContract", "journalEvent", "futureContract"] },
 };
 
 function observerWorkingContext(workUnitId: string): PodaWorkingContextRange[] {
@@ -105,7 +107,7 @@ function observerReadDirective(workUnitId: string): string {
 	const ranges = observerWorkingContext(workUnitId).map((range) =>
 		range.offset === undefined ? `${range.path} (whole file)` : `${range.path} (read offset ${range.offset}, limit ${range.limit})`,
 	);
-	return `read only the listed line ranges you do not already hold in context (after a fresh-session checkpoint transition no prior read content is held, so read every listed range that is not included below as recovered context): ${ranges.join(", ")}. They hold everything this unit needs; every other line of the contract belongs to other units, so do not read it`;
+	return `read only the listed line ranges you do not already hold in context (after a fresh-session checkpoint transition no prior read content is held, so read every listed range that is not included below as recovered context): ${ranges.join(", ")}. They hold the contract of this unit; the other lines belong to other units. If a name that you need is missing there, read only the few lines that define it, never a whole block or file`;
 }
 
 /**
@@ -163,7 +165,7 @@ export function buildPodaObserverPreventivePause(params: {
 					turn.workUnitId!,
 					derivePodaUnitWatermark({
 						workUnitId: turn.workUnitId!,
-						promptBytes: Buffer.byteLength(turn.prompt, "utf8"),
+						promptBytes: podaJsonBytes(turn.prompt),
 						context: readPodaWorkingContext(params.workspaceSourceDir, turn.workingContext ?? []),
 						minimumUsefulOutputTokens,
 						baselineBytes,

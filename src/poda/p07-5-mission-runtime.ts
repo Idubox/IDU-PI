@@ -95,6 +95,7 @@ import {
 import {
 	createPodaReadTracker,
 	estimatePodaContextBodyBytes,
+	podaJsonBytes,
 	evaluatePodaPauseStrategy,
 	fitPodaRecoveredContext,
 	PODA_READ_CALL_BYTES,
@@ -109,6 +110,7 @@ import {
 } from "./p07-5-working-context.js";
 import {
 	buildPodaVerificationScopes,
+	podaDispatchedUnitState,
 	podaFunctionalPass,
 	type PodaVerificationScopes,
 } from "./p07-5-verification-scopes.js";
@@ -2079,8 +2081,6 @@ export async function runPodaV01Mission(options: {
 			...(adaptive
 				? {
 						workUnitState: async (technicalPass: boolean) => {
-							const isDone = (unit: (typeof workUnits)[number]): boolean =>
-								unit.status === "satisfied" || unit.status === "no_behaviour_criteria";
 							const current = dispatchedUnitIndex < plannedTurns ? dispatchedUnitIndex : null;
 							// After a technical pass every unit counts, so they are checked in one container.
 							const wanted = technicalPass || current === null ? workUnits.map((_unit, index) => index) : [current];
@@ -2090,18 +2090,7 @@ export async function runPodaV01Mission(options: {
 									workUnits[index]!.checkedAtDispatch !== turnsDispatched,
 							);
 							if (stale.length > 0) await verifyWorkUnits(stale);
-							const own = current === null ? workUnits : [workUnits[current]!];
-							if (own.every((unit) => unit.status === "no_behaviour_criteria")) return undefined;
-							return {
-								workUnitId: current === null ? "corrective" : own[0]!.workUnitId,
-								status: own.every(isDone)
-									? ("satisfied" as const)
-									: own.some((unit) => unit.status === "unsatisfied")
-										? ("unsatisfied" as const)
-										: ("unknown" as const),
-								failures: own.flatMap((unit) => unit.failures),
-								pendingWorkUnits: workUnits.filter((unit) => !own.includes(unit) && !isDone(unit)).length,
-							};
+							return podaDispatchedUnitState(workUnits, current);
 						},
 					}
 				: {}),
@@ -2456,13 +2445,13 @@ export async function runPodaV01Mission(options: {
 				const contextRanges =
 					adaptive && unitIndex < plannedTurns ? spec.turns[unitIndex]!.workingContext : undefined;
 				const freshBaseBytes =
-					PODA_REQUEST_BASE_BYTES + promptBytes + Buffer.byteLength(checkpoint.renderedContext, "utf8");
+					PODA_REQUEST_BASE_BYTES + podaJsonBytes(turnPrompt) + podaJsonBytes(checkpoint.renderedContext);
 				const recovery = fitPodaRecoveredContext(
 					readPodaWorkingContext(workspace, contextRanges ?? []),
 					(policy?.bodyWatermarkBytes.value ?? Number.POSITIVE_INFINITY) - freshBaseBytes,
 				);
 				const recoveredContext = renderPodaRecoveredContext(recovery.included);
-				const recoveredContextBytes = Buffer.byteLength(JSON.stringify(recoveredContext), "utf8") - 2;
+				const recoveredContextBytes = podaJsonBytes(recoveredContext);
 				const candidatePlannedRequestBytes =
 					promptBytes +
 					Buffer.byteLength(checkpoint.renderedContext, "utf8") +
@@ -2579,7 +2568,7 @@ export async function runPodaV01Mission(options: {
 							remainingGrossTokens: budgetState.maxGrossTokens - budgetState.settledGrossTokens,
 							firstRequestBytes: freshBaseBytes + recoveredContextBytes,
 							pendingContextBytes: contextRanges
-								? recovery.omitted.reduce((sum, excerpt) => sum + excerpt.bytes + PODA_READ_CALL_BYTES, 0)
+								? recovery.omitted.reduce((sum, excerpt) => sum + podaJsonBytes(excerpt.text) + PODA_READ_CALL_BYTES, 0)
 								: null,
 							recoveredBytes: recovery.included.excerpts
 								.filter((excerpt) => !deliveredExcerpts.has(excerpt.excerptSha256))
@@ -2589,7 +2578,7 @@ export async function runPodaV01Mission(options: {
 									? []
 									: [
 											estimatePodaContextBodyBytes(
-												Buffer.byteLength(entry.prompt, "utf8"),
+												podaJsonBytes(entry.prompt),
 												readPodaWorkingContext(workspace, entry.workingContext),
 											),
 										],
@@ -3008,7 +2997,7 @@ export async function runPodaV01Mission(options: {
 					0,
 				);
 				const readProgress = readTracker.record(
-					newEvidence.flatMap((evidence) => evidence.toolEvents.filter((tool) => tool.toolName === "read")),
+					newEvidence.flatMap((evidence) => evidence.toolEvents),
 					(path) => {
 						const excerpt = readPodaWorkingContext(workspace, [{ path }]).excerpts[0];
 						return excerpt ? { sha256: excerpt.fileSha256, lines: excerpt.totalLines } : null;

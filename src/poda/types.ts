@@ -362,7 +362,8 @@ export interface VerificationStageResult {
 	 */
 	workUnit?: {
 		workUnitId: string;
-		status: "satisfied" | "unsatisfied" | "unknown";
+		/** `not_checked`: this unit has no behaviour check, so only the verifier speaks for it. */
+		status: "satisfied" | "unsatisfied" | "unknown" | "not_checked";
 		failures: string[];
 		/** Other planned units that are not done yet. */
 		pendingWorkUnits: number;

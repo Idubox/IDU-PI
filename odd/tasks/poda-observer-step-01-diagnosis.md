@@ -18,12 +18,12 @@ Preserved run: `observer-step-01-preserved` (manifest sha256 `0f14eadb…f4337`)
 ## Tasks
 
 - [x] T1 (S1) Preserve the run and create the official checkpoint. Inline.
-- [ ] T2 (S4, S5) Verification scopes, unit-aware functional success and Cerebelo experience. Inline.
-- [ ] T3 (S3, S4) Working context per unit, adaptive watermark with an authorized maximum. Inline.
-- [ ] T4 (S4) Selective recovery, strategy check before a fresh session, informative progress. Inline.
-- [ ] T5 (S6) Offline comparison A/B/C/D and independent scenarios. Inline.
-- [ ] T6 (S7) Capacity report with redistribution alternatives. Inline.
-- [ ] T7 (S2) Causal report. Inline.
+- [x] T2 (S4, S5) Verification scopes, unit-aware functional success and Cerebelo experience. Inline. Commits fa77040.
+- [x] T3 (S3, S4) Working context per unit, adaptive watermark with an authorized maximum. Inline. Commits d7b9911, fa77040.
+- [x] T4 (S4) Selective recovery, strategy check before a fresh session, informative progress. Inline. Commits d7b9911, fa77040.
+- [x] T5 (S6) Offline comparison A/B/C/D and independent scenarios. Inline. Commits d7b9911, fa77040.
+- [x] T6 (S7) Capacity report with redistribution alternatives. Inline. Commits 28349c1.
+- [x] T7 (S2) Causal report. Inline. Commits f2ea786.
 - [ ] T8 (S6) Full suite, Docker, five gates, independent review with `audit-5`. Review delegated (persisted contracts change, high-risk item 3).
 - [ ] T9 (S7) Inactive preparation and rehearsal at the final HEAD, outside the repository.
 
@@ -267,3 +267,24 @@ Registrar la experiencia en Engram e idu_decide.
 
 Sin LIVE, sin consultas externas de cuotas, sin credenciales,
 sin modificaciones globales, main, auto-apply ni merge.
+
+### L2 - Independent review, first round (2026-12-16)
+
+`audit-5` (run IDU-20261216204235-audit-5-gv6n) passed the capacity report and raised seven findings. Each one was checked in
+the code before acting:
+
+| # | Finding | Result |
+|---|---|---|
+| 1 | A unit without a behaviour check hid the pending ones | Fixed for mixed missions. No observer unit was affected. With no check at all the verifier stays the only judge |
+| 2 | Render, HTML and tests did not list all their rules, and the prompt forbade reading more | Fixed |
+| 3 | The size prediction used raw bytes | Fixed, it uses the size inside the JSON body |
+| 4 | The full mission keeps v1; helpers and index keep the baseline | Intended. Now stated in the report |
+| 5 | A range after the end of the file returned its last line | Fixed |
+| 6 | Reads before an edit counted for the later version | Fixed |
+| 7 | The report mixed simulation and Docker evidence | Fixed |
+
+### L3 - Checks of the first round
+
+Full suite: 1250 tests, 1244 pass, 5 skipped, 1 failed (`poda-p03-1-offline`, `Get-FileHash` missing because the shell inherits
+`PSModulePath` from PowerShell 7). The same file passes 10 of 10 without that variable. Five gates: exit 0.
+After the corrections: Docker missions 13 of 13, focused tests 49 of 49.

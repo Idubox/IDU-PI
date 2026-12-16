@@ -55,7 +55,7 @@ export interface PodaWorkingContext {
 
 const sha256 = (value: string | Buffer): string => createHash("sha256").update(value).digest("hex");
 /** Size of a text inside a JSON body. */
-const jsonBytes = (text: string): number => Buffer.byteLength(JSON.stringify(text), "utf8") - 2;
+export const podaJsonBytes = (text: string): number => Buffer.byteLength(JSON.stringify(text), "utf8") - 2;
 
 export function validatePodaWorkingContext(ranges: readonly PodaWorkingContextRange[]): string[] {
 	return ranges.flatMap((range) => {
@@ -94,7 +94,11 @@ export function readPodaWorkingContext(
 			}
 			const buffer = readFileSync(full);
 			const lines = buffer.toString("utf8").split("\n");
-			const first = Math.min(range.offset ?? 1, lines.length);
+			const first = range.offset ?? 1;
+			if (first > lines.length) {
+				unavailable.push({ path: range.path, reason: `the file has only ${lines.length} lines, the range starts at ${first}` });
+				continue;
+			}
 			const last = Math.min(lines.length, first + (range.limit ?? lines.length) - 1);
 			const text = lines.slice(first - 1, last).join("\n");
 			excerpts.push({
@@ -125,12 +129,12 @@ export function renderPodaRecoveredContext(context: PodaWorkingContext): string 
 	].join("\n");
 }
 
-/** Body of the request that holds the prompt and everything the unit reads. */
+/** Body of the request that holds the prompt and everything the unit reads. `promptBytes` is its size inside the JSON body. */
 export function estimatePodaContextBodyBytes(promptBytes: number, context: PodaWorkingContext): number {
 	return (
 		PODA_REQUEST_BASE_BYTES +
 		promptBytes +
-		context.excerpts.reduce((sum, excerpt) => sum + jsonBytes(excerpt.text) + PODA_READ_CALL_BYTES, 0)
+		context.excerpts.reduce((sum, excerpt) => sum + podaJsonBytes(excerpt.text) + PODA_READ_CALL_BYTES, 0)
 	);
 }
 
@@ -174,7 +178,9 @@ export function derivePodaUnitWatermark(params: {
 	});
 }
 
+/** A tool call in the order it ran. Writes and edits only tell which version of the file a read saw. */
 export interface PodaObservedRead {
+	readonly toolName: string;
 	readonly path: string | null;
 	readonly offset?: number | null;
 	readonly limit?: number | null;
@@ -194,6 +200,9 @@ export interface PodaReadProgress {
  */
 export function createPodaReadTracker() {
 	const seen = new Map<string, Set<number>>();
+	/** Version of each file when the last recorded session ended. */
+	const known = new Map<string, string>();
+	let unknownVersions = 0;
 	return {
 		/** True when an earlier session already received every line of the excerpt. */
 		covers(excerpt: Pick<PodaContextExcerpt, "path" | "fileSha256" | "firstLine" | "lastLine">): boolean {
@@ -202,19 +211,31 @@ export function createPodaReadTracker() {
 			for (let line = excerpt.firstLine; line <= excerpt.lastLine; line += 1) if (!lines.has(line)) return false;
 			return true;
 		},
-		/** `fileOf` returns the current hash and number of lines of a workspace file. */
+		/**
+		 * `fileOf` describes a workspace file after the session. A read before the last
+		 * change of its file saw an older version: the one known from the previous
+		 * session, or a version without a name that nothing can be compared with.
+		 */
 		record(
-			reads: readonly PodaObservedRead[],
+			events: readonly PodaObservedRead[],
 			fileOf: (path: string) => { readonly sha256: string; readonly lines: number } | null,
 		): PodaReadProgress {
 			let counted = 0;
 			let newLines = 0;
 			let redundantLines = 0;
-			for (const read of reads) {
-				const file = read.path && !read.isError ? fileOf(read.path) : null;
+			const changes = (event: PodaObservedRead): boolean =>
+				!event.isError && event.path !== null && (event.toolName === "write" || event.toolName === "edit");
+			const lastChange = new Map(events.flatMap((event, index) => (changes(event) ? [[event.path!, index] as const] : [])));
+			const version = new Map<string, string>();
+			for (const [index, read] of events.entries()) {
+				if (changes(read)) version.set(read.path!, `unknown-${(unknownVersions += 1)}`);
+				const file = read.toolName === "read" && read.path && !read.isError ? fileOf(read.path) : null;
 				if (!file) continue;
 				counted += 1;
-				const key = `${read.path}|${file.sha256}`;
+				const path = read.path!;
+				if (index > (lastChange.get(path) ?? -1)) version.set(path, file.sha256);
+				else if (!version.has(path)) version.set(path, known.get(path) ?? `unknown-${(unknownVersions += 1)}`);
+				const key = `${path}|${version.get(path)}`;
 				const lines = seen.get(key) ?? new Set<number>();
 				seen.set(key, lines);
 				const first = read.offset ?? 1;
@@ -224,6 +245,10 @@ export function createPodaReadTracker() {
 					else newLines += 1;
 					lines.add(line);
 				}
+			}
+			for (const path of new Set([...known.keys(), ...events.flatMap((event) => event.path ?? [])])) {
+				const file = fileOf(path);
+				if (file) known.set(path, file.sha256);
 			}
 			return { reads: counted, newLines, redundantLines };
 		},
@@ -325,7 +350,7 @@ export function fitPodaRecoveredContext(context: PodaWorkingContext, availableBy
 	const included: PodaContextExcerpt[] = [];
 	const omitted: PodaContextExcerpt[] = [];
 	for (const excerpt of context.excerpts) {
-		const size = jsonBytes(excerpt.text) + PODA_READ_CALL_BYTES;
+		const size = podaJsonBytes(excerpt.text) + PODA_READ_CALL_BYTES;
 		if (used + size <= availableBytes) {
 			used += size;
 			included.push(excerpt);
