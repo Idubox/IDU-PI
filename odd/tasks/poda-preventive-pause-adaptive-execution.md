@@ -18,14 +18,14 @@ Test runner: `corepack pnpm test` (tsc + scripts/run-tests-isolated.mjs); focuse
 
 ## Tasks
 
-- T1 — R6 evidence kept, R6 vs R5 difference verified, reusable candidate with provenance (S1). Route: inline. Status: pending.
-- T2 — Broker preventive pause, outcome classes, threshold resolution with provenance, telemetry and causal ledger (S2). Route: inline. Status: done (RED: tsc and tests failed without the gate; GREEN: 40/40 broker, telemetry and ledger tests).
-- T3 — Controller recovery: unit pointer, reconciliation, bounded continuation, stop without viable alternative (S3). Route: inline. Status: pending.
-- T4 — Deterministic pre-dispatch unit check in an isolated container, stronger observer criteria, skip without inference (S4). Route: inline. Status: pending.
-- T5 — Pi extension isolation with negative test on real Pi in Docker, bound executor identity (S5). Route: inline. Status: pending.
-- T6 — Incremental mission planner and cumulative project ledger, preparation only (S6). Route: inline. Status: pending.
-- T7 — R6 trajectory replay, full offline scenarios, integral rehearsal, full suite, five gates (S7). Route: inline. Status: pending.
-- T8 — Independent verification (high risk: guards, sandbox, contracts), report, Engram, idu_decide, postflight (S8, S9). Route: idu-pi audit worker. Status: pending.
+- T1 — R6 evidence kept, R6 vs R5 difference verified, reusable candidate with provenance (S1). Route: inline. Status: done. R6 intact (106/106 files match the manifest); two differences from R5; candidate kept outside the repository, unapproved (`r6-candidate-checkpoint`, manifest `537a1e07`).
+- T2 — Broker preventive pause, outcome classes, threshold resolution with provenance, telemetry and causal ledger (S2). Route: inline. Status: done, 5d40955 and 7ac4c42 (RED: tsc and tests failed without the gate; GREEN: 40/40 broker, telemetry and ledger tests).
+- T3 — Controller recovery: unit pointer, reconciliation, bounded continuation, stop without viable alternative (S3). Route: inline. Status: done, 022063b and 8c9e6b2.
+- T4 — Deterministic pre-dispatch unit check in an isolated container, stronger observer criteria, skip without inference (S4). Route: inline. Status: done, eaaa0d3 and 8c9e6b2.
+- T5 — Pi extension isolation with negative test on real Pi in Docker, bound executor identity (S5). Route: inline. Status: done, 6735481.
+- T6 — Incremental mission planner and cumulative project ledger, preparation only (S6). Route: inline. Status: done, 1264fca, f739c97 and 92047ad.
+- T7 — R6 trajectory replay, full offline scenarios, integral rehearsal, full suite, five gates (S7). Route: inline. Status: done, 2945bf6 and 7ac4c42 (suite 1112 pass, 0 fail, 5 skipped; five gates pass).
+- T8 — Independent verification (high risk: guards, sandbox, contracts), report, Engram, idu_decide, postflight (S8, S9). Route: idu-pi audit worker. Status: done. Report in docs/poda/p07-5-preventive-pause-and-adaptive-execution.md.
 
 ## Log
 
@@ -186,3 +186,9 @@ Test runner: `corepack pnpm test` (tsc + scripts/run-tests-isolated.mjs); focuse
   - A pause latches: until the controller releases the next epoch, nothing else is sent to the provider.
   - The unit pointer is separated from the attempt index, so a paused unit can be dispatched again.
   - Candidate behaviour checks run in a hardened container without network; expected values stay on the host and are never given to the candidate.
+- L3 (2026-12-16, verification):
+  - Independent audit by audit-4 (HY4): ten findings. Eight corrected test-first in 8c9e6b2 and 92047ad. B4 (byte-to-token sum) was withdrawn by the auditor; B6 (a crashed mission counts with its whole budget) is kept on purpose.
+  - The complete suite exposed a race that existed before: a busy status file made the broker drop the rest of its commands. Reproduced with a test and fixed in 7ac4c42.
+  - Both observer candidates, R5 and R6, pass the helpers check 11/11, so R6 spent its tokens on a finished unit.
+  - Risk: items 2, 3 and 4 (sandbox and guards, executor identity contract, broker control ordering). Covered by the independent audit. 7ac4c42 came after its second pass and is covered by its own test and the complete suite.
+  - Not done on purpose: no R7, probe, inference, authorization, push or merge.
