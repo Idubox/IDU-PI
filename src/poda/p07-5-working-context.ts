@@ -194,6 +194,11 @@ export interface PodaReadProgress {
 	readonly redundantLines: number;
 }
 
+interface PodaFileVersion {
+	readonly sha256: string;
+	readonly lines: number | null;
+}
+
 /**
  * Informative progress of the mission. It never counts as functional progress:
  * it only says whether a session learned something or paid for the same lines.
@@ -201,8 +206,10 @@ export interface PodaReadProgress {
 export function createPodaReadTracker() {
 	const seen = new Map<string, Set<number>>();
 	/** Version of each file when the last recorded session ended. */
-	const known = new Map<string, string>();
+	const known = new Map<string, PodaFileVersion>();
 	let unknownVersions = 0;
+	/** A version that was never described: its length is unknown, and nothing can be compared with it. */
+	const unnamed = (): PodaFileVersion => ({ sha256: `unknown-${(unknownVersions += 1)}`, lines: null });
 	return {
 		/** True when an earlier session already received every line of the excerpt. */
 		covers(excerpt: Pick<PodaContextExcerpt, "path" | "fileSha256" | "firstLine" | "lastLine">): boolean {
@@ -226,20 +233,22 @@ export function createPodaReadTracker() {
 			const changes = (event: PodaObservedRead): boolean =>
 				!event.isError && event.path !== null && (event.toolName === "write" || event.toolName === "edit");
 			const lastChange = new Map(events.flatMap((event, index) => (changes(event) ? [[event.path!, index] as const] : [])));
-			const version = new Map<string, string>();
+			const version = new Map<string, PodaFileVersion>();
 			for (const [index, read] of events.entries()) {
-				if (changes(read)) version.set(read.path!, `unknown-${(unknownVersions += 1)}`);
+				if (changes(read)) version.set(read.path!, unnamed());
 				const file = read.toolName === "read" && read.path && !read.isError ? fileOf(read.path) : null;
 				if (!file) continue;
 				counted += 1;
 				const path = read.path!;
-				if (index > (lastChange.get(path) ?? -1)) version.set(path, file.sha256);
-				else if (!version.has(path)) version.set(path, known.get(path) ?? `unknown-${(unknownVersions += 1)}`);
-				const key = `${path}|${version.get(path)}`;
+				if (index > (lastChange.get(path) ?? -1)) version.set(path, file);
+				else if (!version.has(path)) version.set(path, known.get(path) ?? unnamed());
+				const seenVersion = version.get(path)!;
+				const key = `${path}|${seenVersion.sha256}`;
 				const lines = seen.get(key) ?? new Set<number>();
 				seen.set(key, lines);
 				const first = read.offset ?? 1;
-				const last = Math.min(file.lines, first + (read.limit ?? file.lines) - 1);
+				// A whole read of a version of unknown length returns lines that cannot be counted.
+				const last = Math.min(seenVersion.lines ?? Number.POSITIVE_INFINITY, first + (read.limit ?? seenVersion.lines ?? 0) - 1);
 				for (let line = first; line <= last; line += 1) {
 					if (lines.has(line)) redundantLines += 1;
 					else newLines += 1;
@@ -248,7 +257,7 @@ export function createPodaReadTracker() {
 			}
 			for (const path of new Set([...known.keys(), ...events.flatMap((event) => event.path ?? [])])) {
 				const file = fileOf(path);
-				if (file) known.set(path, file.sha256);
+				if (file) known.set(path, file);
 			}
 			return { reads: counted, newLines, redundantLines };
 		},

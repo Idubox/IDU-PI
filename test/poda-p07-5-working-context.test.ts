@@ -114,10 +114,27 @@ test("a read before an edit of the same session counts for the version it saw", 
 	// Nobody read version three: the session read the file and then changed it.
 	assert.deepEqual(tracker.record([read, change], file), { reads: 1, newLines: 0, redundantLines: 10 });
 	assert.equal(tracker.covers({ path: "a", fileSha256: "three", firstLine: 1, lastLine: 1 }), false);
-	// A failed edit changes nothing, and a file never seen before has no version to compare with.
+	// A failed edit changes nothing, and a version that nobody described has no length to count.
 	assert.deepEqual(tracker.record([read, { ...change, isError: true }, read], file), { reads: 2, newLines: 10, redundantLines: 10 });
-	assert.deepEqual(tracker.record([{ ...read, path: "b" }, { ...change, path: "b" }], file), { reads: 1, newLines: 10, redundantLines: 0 });
+	assert.deepEqual(tracker.record([{ ...read, path: "b" }, { ...change, path: "b" }], file), { reads: 1, newLines: 0, redundantLines: 0 });
 	assert.equal(tracker.covers({ path: "b", fileSha256: "three", firstLine: 1, lastLine: 1 }), false);
+});
+
+test("a read before an edit that changes the length counts the lines that the file had", () => {
+	const tracker = createPodaReadTracker();
+	let state = { sha256: "one", lines: 10 };
+	const read = { toolName: "read", path: "a", isError: false };
+	const change = { toolName: "edit", path: "a", isError: false };
+	tracker.record([read], () => state);
+	state = { sha256: "two", lines: 100 };
+	assert.deepEqual(tracker.record([read, change], () => state), { reads: 1, newLines: 0, redundantLines: 10 });
+	assert.equal(tracker.covers({ path: "a", fileSha256: "one", firstLine: 1, lastLine: 100 }), false);
+	assert.deepEqual(tracker.record([read], () => state), { reads: 1, newLines: 100, redundantLines: 0 });
+	state = { sha256: "three", lines: 5 };
+	// The file is shorter now, but the session read the hundred lines of version two.
+	assert.deepEqual(tracker.record([read, change], () => state), { reads: 1, newLines: 0, redundantLines: 100 });
+	// A version nobody described: only a bounded read says how many lines it returned.
+	assert.deepEqual(tracker.record([{ ...read, path: "b" }, { ...read, path: "b", limit: 7 }, { ...change, path: "b" }], () => state), { reads: 2, newLines: 7, redundantLines: 0 });
 });
 
 test("a range that starts after the end of the file is unavailable, never its last line", () => {

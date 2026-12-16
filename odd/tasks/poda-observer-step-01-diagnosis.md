@@ -24,7 +24,7 @@ Preserved run: `observer-step-01-preserved` (manifest sha256 `0f14eadb…f4337`)
 - [x] T5 (S6) Offline comparison A/B/C/D and independent scenarios. Inline. Commits d7b9911, fa77040.
 - [x] T6 (S7) Capacity report with redistribution alternatives. Inline. Commits 28349c1.
 - [x] T7 (S2) Causal report. Inline. Commits f2ea786.
-- [ ] T8 (S6) Full suite, Docker, five gates, independent review with `audit-5`. Review delegated (persisted contracts change, high-risk item 3).
+- [x] T8 (S6) Full suite, Docker, five gates, independent review with `audit-5`. Review delegated (persisted contracts change, high-risk item 3).
 - [ ] T9 (S7) Inactive preparation and rehearsal at the final HEAD, outside the repository.
 
 ## Log
@@ -288,3 +288,15 @@ the code before acting:
 Full suite: 1250 tests, 1244 pass, 5 skipped, 1 failed (`poda-p03-1-offline`, `Get-FileHash` missing because the shell inherits
 `PSModulePath` from PowerShell 7). The same file passes 10 of 10 without that variable. Five gates: exit 0.
 After the corrections: Docker missions 13 of 13, focused tests 49 of 49.
+
+### L4 - Recheck (2026-12-16)
+
+`audit-5` (run IDU-20261216210226-audit-5-cu68, limited to the seven findings): five fixed, finding 4 acceptable as documented,
+and finding 6 only in part. A read before an edit that changes the length of the file was counted with the final length. It was
+reproduced with a failing test (90 invented lines) and fixed; the figure is informative and never decides anything.
+Full suite at 02f8579, without the inherited `PSModulePath`: 1254 tests, 1249 pass, 5 skipped, 0 fail.
+
+### L5 - Where T9 leaves its evidence
+
+The preparation must use the final commit, so its files stay outside the repository, in
+`poda-runs/p07-5/selfdev-observer/observer-step-02-handoff`.
