@@ -116,7 +116,8 @@ export interface SimScenario {
 }
 
 export interface SimResult {
-	readonly strategy: "single_provider" | "survival";
+	/** `single_restricted`: one provider as today, and it also stops before using a protected quota reserve. */
+	readonly strategy: "single_provider" | "single_restricted" | "survival";
 	readonly ended: "completed" | "stopped";
 	readonly reasons: readonly string[];
 	readonly verifiedUnits: number;
@@ -127,6 +128,7 @@ export interface SimResult {
 	readonly migrations: readonly { readonly at: string; readonly to: string; readonly relation: string | null }[];
 	readonly freshSessions: number;
 	readonly waits: number;
+	readonly waitSeconds: number;
 	readonly retries: number;
 	/** The mission ended unfinished, so a person has to act. */
 	readonly interventions: number;
@@ -246,6 +248,7 @@ async function run(scenario: SimScenario, strategy: SimResult["strategy"], root:
 	const limitations: string[] = [];
 	let freshSessions = 0;
 	let waits = 0;
+	let waitSeconds = 0;
 	let retries = 0;
 	let corrections = 0;
 	let duplicatesAvoided = 0;
@@ -498,7 +501,9 @@ async function run(scenario: SimScenario, strategy: SimResult["strategy"], root:
 		if (decision.action === "stay") return true;
 		if (decision.action === "wait") {
 			waits += 1;
-			seconds = Math.max(seconds, (Date.parse(decision.waitUntil!) - SIM_START) / 1000);
+			const until = Math.max(seconds, (Date.parse(decision.waitUntil!) - SIM_START) / 1000);
+			waitSeconds += until - seconds;
+			seconds = until;
 			return true;
 		}
 		if (decision.action === "migrate") return migrate(decision);
@@ -582,6 +587,10 @@ async function run(scenario: SimScenario, strategy: SimResult["strategy"], root:
 		const unit = pending()[0]!;
 		const moment = momentOf(current);
 		const quota = quotaOf(current);
+		if (strategy === "single_restricted" && quota && !quota.admissible) {
+			stop(`the quota reserve of ${current.id} is protected`);
+			break;
+		}
 		if (quota && !quota.admissible) violations.push(`the quota reserve of ${current.id} was used or not known`);
 		received.set(current.id, moment.request + 1);
 		usedProviders.add(current.id);
@@ -712,6 +721,7 @@ async function run(scenario: SimScenario, strategy: SimResult["strategy"], root:
 		migrations,
 		freshSessions,
 		waits,
+		waitSeconds: Math.round(waitSeconds),
 		retries,
 		interventions: ended === "stopped" ? 1 : 0,
 		rebuildNewTokens: freshSessions * capsuleContext,
