@@ -223,6 +223,20 @@ async function prepare() {
 		missions: plan.missions,
 		budget,
 		project: { committed: ledger.committed, caps: project.caps, missionsSoFar: ledger.missions },
+		// Reserved for the operator to see. Nothing here changes a budget or the ceiling.
+		capacity: missions.evaluatePodaProjectCapacity({
+			committed: ledger.committed,
+			caps: project.caps,
+			nextBudget: budget,
+			futureMissions: plan.missions.length - 1,
+		}),
+		preventivePause: {
+			profileId: spec.preventivePause.profileId,
+			authorizedMaxBodyBytes: spec.preventivePause.authorizedMaxBodyBytes,
+			watermarks: Object.fromEntries(
+				Object.entries(spec.preventivePause.byWorkUnit).map(([id, values]) => [id, values.bodyWatermarkBytes]),
+			),
+		},
 	};
 	writeFileSync(join(outputDir, "plan.json"), json(report));
 	return report;

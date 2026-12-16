@@ -8,6 +8,7 @@ import { join } from "node:path";
 import {
 	closePodaProjectMission,
 	createPodaProjectLedger,
+	evaluatePodaProjectCapacity,
 	evaluatePodaProjectAdmission,
 	openPodaProjectMission,
 	podaReplanFor,
@@ -261,7 +262,18 @@ test("the preparation script plans only the pending units, starts from the real 
 	const ledgerBefore = readFileSync(ledger, "utf8");
 	const ran = prepare("step-1", "300000");
 	assert.equal(ran.status, 0, ran.stderr);
-	const plan = JSON.parse(ran.stdout) as { status: string; alreadySatisfied: string[]; missions: { workUnitIds: string[] }[]; missionFile: string };
+	const plan = JSON.parse(ran.stdout) as {
+		status: string;
+		alreadySatisfied: string[];
+		missions: { workUnitIds: string[] }[];
+		missionFile: string;
+		capacity: { coversPlan: boolean; remaining: { newTokens: number } };
+		preventivePause: { profileId: string; authorizedMaxBodyBytes: number; watermarks: Record<string, number> };
+	};
+	assert.deepEqual([plan.capacity.coversPlan, plan.capacity.remaining.newTokens], [true, 300_000 - 103_592]);
+	assert.equal(plan.preventivePause.profileId, "poda-observer/v2");
+	assert.deepEqual(Object.keys(plan.preventivePause.watermarks), ["observer-build-view", "observer-apply-event"]);
+	assert.ok(Object.values(plan.preventivePause.watermarks).every((bytes) => bytes >= 32_768 && bytes <= plan.preventivePause.authorizedMaxBodyBytes));
 	assert.equal(plan.status, "prepared_inactive_requires_operator_authorization");
 	assert.deepEqual(plan.alreadySatisfied, ["observer-helpers"]);
 	assert.deepEqual(plan.missions.map((mission) => mission.workUnitIds), [
@@ -455,4 +467,30 @@ test("the operator scripts pass every option as one argument", () => {
 	for (const name of ["run-observer-step.ps1", "compare-quota-panel.ps1"]) {
 		assert.doesNotMatch(readFileSync(join("scripts/poda-p07-5", name), "utf8"), /\s--[a-z-]+=\(/, name);
 	}
+});
+
+test("the capacity after a failed mission is reserved explicitly and no ceiling is raised by itself", () => {
+	// The figures of the observer project after step 01.
+	const caps = { maxGrossTokens: 904_040, maxNewTokens: 283_592 };
+	const nextBudget = { maxGrossTokens: 200_000, maxNewTokens: 60_000 };
+	const after = evaluatePodaProjectCapacity({ committed: { grossTokens: 319_553, newTokens: 116_289 }, caps, nextBudget, futureMissions: 2 });
+	assert.deepEqual(after.remaining, { grossTokens: 584_487, newTokens: 167_303 });
+	assert.deepEqual(after.remainingAfterNext, { grossTokens: 384_487, newTokens: 107_303 });
+	assert.deepEqual([after.coversPlan, after.shortfall], [false, { grossTokens: 15_513, newTokens: 12_697 }]);
+	assert.deepEqual(
+		after.alternatives.map((entry) => [entry.id, entry.nextMission.newTokens, entry.perFutureMission.newTokens, entry.perFutureMission.grossTokens, entry.futureMissions, entry.needsNewCeilingAuthorization]),
+		[
+			["smaller_future_missions", 60_000, 53_651, 192_243, 2, false],
+			["same_for_all", 55_767, 55_767, 194_829, 2, false],
+			["one_future_mission_less", 60_000, 60_000, 200_000, 1, false],
+			["raise_the_ceiling", 60_000, 60_000, 200_000, 2, true],
+		],
+	);
+	// Every alternative without a new authorization fits under the ceiling of today.
+	for (const entry of after.alternatives.filter((candidate) => !candidate.needsNewCeilingAuthorization)) {
+		assert.ok(entry.nextMission.newTokens + entry.perFutureMission.newTokens * entry.futureMissions <= after.remaining.newTokens, entry.id);
+		assert.ok(entry.nextMission.grossTokens + entry.perFutureMission.grossTokens * entry.futureMissions <= after.remaining.grossTokens, entry.id);
+	}
+	const before = evaluatePodaProjectCapacity({ committed: { grossTokens: 304_040, newTokens: 103_592 }, caps, nextBudget, futureMissions: 2 });
+	assert.deepEqual([before.coversPlan, before.alternatives], [true, []]);
 });

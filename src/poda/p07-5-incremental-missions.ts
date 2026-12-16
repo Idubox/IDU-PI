@@ -308,6 +308,74 @@ export function summarizePodaProjectLedger(entries: readonly PodaProjectLedgerEn
 }
 
 /** What this mission adds to its project, whatever its result was. */
+export interface PodaProjectCapacity {
+	readonly remaining: PodaProjectAmount;
+	/** What stays after the next mission spends its whole budget. */
+	readonly remainingAfterNext: PodaProjectAmount;
+	/** Future missions at the same budget as the next one. */
+	readonly neededByFuture: PodaProjectAmount;
+	readonly shortfall: PodaProjectAmount;
+	readonly coversPlan: boolean;
+	/** Ways to fit the plan. None is applied: the operator chooses one when a mission is prepared. */
+	readonly alternatives: readonly {
+		readonly id: "same_for_all" | "smaller_future_missions" | "one_future_mission_less" | "raise_the_ceiling";
+		readonly perFutureMission: PodaProjectAmount;
+		readonly nextMission: PodaProjectAmount;
+		readonly futureMissions: number;
+		readonly needsNewCeilingAuthorization: boolean;
+	}[];
+}
+
+interface PodaProjectAmount {
+	readonly grossTokens: number;
+	readonly newTokens: number;
+}
+
+/**
+ * Reserves the planned work explicitly. The admission only looks at the next
+ * mission, so a failed attempt can leave the last ones without budget unnoticed.
+ */
+export function evaluatePodaProjectCapacity(params: {
+	readonly committed: PodaProjectAmount;
+	readonly caps: PodaProjectCaps;
+	readonly nextBudget: { readonly maxGrossTokens: number; readonly maxNewTokens: number };
+	readonly futureMissions: number;
+}): PodaProjectCapacity {
+	const { futureMissions: future } = params;
+	const amount = (of: (key: keyof PodaProjectAmount) => number): PodaProjectAmount => ({
+		grossTokens: of("grossTokens"),
+		newTokens: of("newTokens"),
+	});
+	const next = { grossTokens: params.nextBudget.maxGrossTokens, newTokens: params.nextBudget.maxNewTokens };
+	const caps = { grossTokens: params.caps.maxGrossTokens, newTokens: params.caps.maxNewTokens };
+	const remaining = amount((key) => caps[key] - params.committed[key]);
+	const remainingAfterNext = amount((key) => remaining[key] - next[key]);
+	const neededByFuture = amount((key) => next[key] * future);
+	const shortfall = amount((key) => Math.max(0, neededByFuture[key] - remainingAfterNext[key]));
+	const coversPlan = shortfall.grossTokens === 0 && shortfall.newTokens === 0;
+	const share = (total: PodaProjectAmount, missions: number): PodaProjectAmount =>
+		amount((key) => Math.max(0, Math.min(next[key], Math.floor(total[key] / missions))));
+	const each = share(remaining, future + 1);
+	return {
+		remaining,
+		remainingAfterNext,
+		neededByFuture,
+		shortfall,
+		coversPlan,
+		alternatives:
+			coversPlan || future === 0
+				? []
+				: [
+						{ id: "smaller_future_missions", nextMission: next, perFutureMission: share(remainingAfterNext, future), futureMissions: future, needsNewCeilingAuthorization: false },
+						{ id: "same_for_all", nextMission: each, perFutureMission: each, futureMissions: future, needsNewCeilingAuthorization: false },
+						...(future > 1
+							? [{ id: "one_future_mission_less" as const, nextMission: next, perFutureMission: share(remainingAfterNext, future - 1), futureMissions: future - 1, needsNewCeilingAuthorization: false }]
+							: []),
+						{ id: "raise_the_ceiling", nextMission: next, perFutureMission: next, futureMissions: future, needsNewCeilingAuthorization: true },
+					],
+	};
+}
+
 export function podaProjectUsageOf(result: PodaV01MissionResult): PodaProjectUsage {
 	const { usage } = result.ledger;
 	let previousSession = result.turns[0]?.nativeSessionId ?? null;
