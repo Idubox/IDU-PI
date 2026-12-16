@@ -15,6 +15,10 @@ import {
 import type { PodaBrokerScriptStep } from "../src/poda/p07-5-operational-broker.js";
 import { PODA_OBSERVER_UNIT_CHECKS } from "../src/poda/p07-5-observer-unit-checks.js";
 import { classifyPodaBrokerOutcome, type PodaPreventivePauseSpec } from "../src/poda/p07-5-preventive-pause.js";
+import { podaProviderSamplesFromBrokerRecords } from "../src/poda/survival/broker-samples.js";
+import { planPodaContinuation, readPodaContinuityCapsule, savePodaContinuityCapsule } from "../src/poda/survival/continuity-capsule.js";
+import { buildPodaCapsuleFromMission } from "../src/poda/survival/mission-capsule.js";
+import { classifyPodaProviderFailure } from "../src/poda/survival/provider-health.js";
 import { OBSERVER_MODEL_EDITS, OBSERVER_UNIT_FILES } from "./fixtures/poda-observer-units.js";
 
 const PI_PACKAGE_DIR = "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent";
@@ -352,4 +356,71 @@ test("Pi never loads extensions, settings or system prompts that the agent wrote
 	assert.deepEqual(trusted!.loaded, ["loaded-project", "loaded-settings"]);
 	// Both second requests carry the same session; only the trusted one adds the system prompt.
 	assert.ok(trusted!.secondTurnBytes - isolated.secondTurnBytes > systemPrompt.length * 0.9);
+});
+
+test("after the provider fails, a new session finishes from the capsule without repeating finished units", async (t) => {
+	const units = ["observer-helpers", "observer-build-view", "observer-apply-event"];
+	const down: PodaBrokerScriptStep = { type: "error", statusCode: 503 };
+	let spec: PodaV01MissionSpec | null = null;
+	const first = await run(t, "provider-down", {
+		files: helpers,
+		units,
+		script: [addBuildView(), done, down, down, down, down],
+		change: (value) => (spec = value),
+	});
+	if (!first) return;
+	const failed = accepted(first);
+	assert.equal(failed.status, "failed");
+	const samples = podaProviderSamplesFromBrokerRecords(failed.broker.requests);
+	assert.deepEqual(samples.map((sample) => classifyPodaProviderFailure(sample)).slice(0, 3), ["none", "none", "transient"]);
+	assert.deepEqual(failed.workUnits!.map((unit) => unit.status).slice(0, 2), ["satisfied", "satisfied"]);
+
+	const target = (account: string) => ({
+		provider: "poda-fake-upstream", account, endpoint: "fake://broker", model: "poda-fake-chat", effort: null, harness: "pi",
+	});
+	const workspacePath = join(failed.missionDir!, "workspace");
+	const mandatoryInstructions = spec!.contextAdministration!.mandatoryInstructions!;
+	const path = join(failed.missionDir!, "capsule.json");
+	const saved = savePodaContinuityCapsule({
+		path,
+		mandatoryInstructions,
+		body: buildPodaCapsuleFromMission({
+			result: failed,
+			spec: spec!,
+			workspacePath,
+			target: target("first"),
+			trigger: "provider_change",
+			mandatoryInstructions,
+			decisions: [{ decision: "Keep the model pure.", rationale: "The renderers share it.", evidenceRef: null }],
+			budget: { maxGrossTokens: 400_000, maxNewTokens: 80_000, usedGrossTokens: failed.ledger.usage.grossTokens, usedNewTokens: failed.ledger.usage.newTokens },
+			now: new Date().toISOString(),
+		}),
+	});
+	const plan = planPodaContinuation({
+		capsule: readPodaContinuityCapsule({ path, expectedSha256: saved.sha256, mandatoryInstructions }),
+		workspacePath,
+		now: new Date().toISOString(),
+		engramNotes: null,
+	});
+	assert.equal(plan.canContinue, true, plan.reasons.join("; "));
+	assert.deepEqual(plan.doNotRepeat, units.slice(0, 2));
+	assert.deepEqual(plan.nextUnits.map((unit) => unit.id), units.slice(2));
+
+	const second = await run(t, "continued", {
+		files: { [MODEL]: readFileSync(join(workspacePath, MODEL), "utf8") },
+		units,
+		script: [call("edit", { path: MODEL, edits: [OBSERVER_MODEL_EDITS.applyEvent] }), done],
+		change: (value) => ({
+			...value,
+			turns: value.turns.map((turn) =>
+				turn.workUnitId === plan.nextUnits[0]!.id ? { ...turn, prompt: `${plan.context}\n\n${turn.prompt}` } : turn,
+			),
+		}),
+	});
+	const finished = accepted(second!);
+	assert.equal(finished.status, "completed", finished.reasons.join("; "));
+	assert.deepEqual(finished.workUnits!.map((unit) => [unit.status, unit.dispatches]), [["satisfied", 0], ["satisfied", 0], ["satisfied", 1]]);
+	assert.notEqual(finished.turns[0]!.nativeSessionId, failed.turns[0]!.nativeSessionId);
+	assert.equal(readFileSync(join(finished.missionDir!, "workspace", MODEL), "utf8"), OBSERVER_UNIT_FILES.applyEvent[MODEL]);
+	for (const instruction of mandatoryInstructions) assert.ok(plan.context.includes(instruction));
 });
