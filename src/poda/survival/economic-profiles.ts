@@ -22,7 +22,7 @@ export const PODA_ECONOMIC_PROFILES: readonly PodaEconomicProfile[] = Object.fre
 	}),
 	/** Does not lose work or stop for a person. */
 	example("continuity", {
-		tolerances: { completionProbability: { absolute: 0 }, newTokens: { relativePct: 150 }, totalMinutes: { relativePct: 150 }, interventions: { absolute: 0 } },
+		tolerances: { completionProbability: { absolute: 0 }, progressLossRisk: { absolute: 0 }, newTokens: { relativePct: 150 }, totalMinutes: { relativePct: 150 }, interventions: { absolute: 0 } },
 		trades: [],
 	}),
 	example("balanced", {

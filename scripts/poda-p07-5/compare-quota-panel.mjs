@@ -7,9 +7,9 @@
  * only figures are printed or written. Use compare-quota-panel.ps1. Build first.
  *
  *   ... --rehearse                                fictitious account, no network
- *   ... --read-account --panel 5h=45,week=21,month=57 --observed-at <ISO> [--monthly-pool <credits>] --output <new file>
+ *   ... --read-account --panel 5h=45,week=21,month=57 --observed-at <ISO> [--plan-monthly-credits <credits>] --output <new file>
  */
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 
 const ENDPOINT = "https://api.commandcode.ai/alpha/billing/credits";
 const MAX_SECONDS_APART = 120;
@@ -26,7 +26,12 @@ async function readAccount(key) {
 	});
 	// The body of an error is not shown: it could repeat something private.
 	if (!response.ok) throw new Error(`the account answered HTTP ${response.status}; nothing was compared`);
-	return response.json();
+	const body = await response.text();
+	try {
+		return JSON.parse(body);
+	} catch {
+		throw new Error("the account did not answer JSON; nothing was compared");
+	}
 }
 
 try {
@@ -35,17 +40,22 @@ try {
 	const { comparePodaPanelWithReading, podaRawReadingFromCommandCode } = await import(
 		new URL("../../dist/src/poda/survival/quota-panel-comparison.js", import.meta.url).href
 	);
+	const { isPodaTime } = await import(new URL("../../dist/src/poda/survival/survival-ledger.js", import.meta.url).href);
 	const windows = (option("--panel") ?? (rehearse ? "5h=45,week=21,month=57" : "")).split(",").map((part) => {
 		const [id, pct] = part.split("=");
 		if (!["5h", "week", "month"].includes(id) || !/^\d+(\.\d+)?$/.test(pct ?? "")) throw new Error("--panel must be like 5h=45,week=21,month=57");
 		return { id, pct: Number(pct) };
 	});
-	const pool = option("--monthly-pool");
-	if (pool !== undefined && !(Number(pool) > 0)) throw new Error("--monthly-pool must be the credits of a whole cycle");
+	const pool = option("--plan-monthly-credits");
+	if (pool !== undefined && !(Number(pool) > 0)) throw new Error("--plan-monthly-credits must be the credits that the plan includes each month");
 	const output = option("--output");
 	if (!rehearse && !output) throw new Error("--output is required");
 	const observedAt = option("--observed-at") ?? (rehearse ? new Date().toISOString() : undefined);
 	if (!observedAt) throw new Error("--observed-at is required");
+	// Everything is checked before the account is read.
+	if (!isPodaTime(observedAt)) throw new Error("--observed-at needs a complete date with its zone");
+	if (windows.some(({ pct }) => pct > 100)) throw new Error("--panel has a figure above 100");
+	if (output && existsSync(output)) throw new Error(`--output must be a new file: ${output}`);
 	if (Math.abs(Date.now() - Date.parse(observedAt)) / 1000 > MAX_SECONDS_APART) throw new Error("the panel figures are too old: refresh it and start again");
 
 	let payload;
@@ -66,7 +76,7 @@ try {
 			reading: podaRawReadingFromCommandCode(payload, new Date().toISOString()),
 			panel: { observedAt, windows },
 			maxSecondsApart: MAX_SECONDS_APART,
-			monthlyPool: pool === undefined ? null : Number(pool),
+			planMonthlyCredits: pool === undefined ? null : Number(pool),
 		}),
 	};
 	const text = `${JSON.stringify(result, null, 2)}\n`;

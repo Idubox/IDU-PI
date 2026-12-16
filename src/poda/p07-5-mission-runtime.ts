@@ -95,6 +95,7 @@ import {
 import {
 	closePodaProjectMission,
 	evaluatePodaProjectAdmission,
+	podaProjectUsageOf,
 	openPodaProjectMission,
 	type PodaProjectLedgerEntry,
 	type PodaProjectLink,
@@ -1210,32 +1211,6 @@ function isAdaptive(spec: PodaV01MissionSpec): boolean {
 	return spec.preventivePause?.enabled === true || spec.turns.some((turn) => moduleChecksOf(turn).length > 0);
 }
 
-/** What this mission adds to its project, whatever its result was. */
-function projectUsageOf(result: PodaV01MissionResult): PodaProjectUsage {
-	const { usage } = result.ledger;
-	let previousSession = result.turns[0]?.nativeSessionId ?? null;
-	let contextReconstructionTokens = 0;
-	for (const turn of result.turns.slice(1)) {
-		if (turn.nativeSessionId !== previousSession) {
-			const first = turn.requestTelemetry?.find((record) => record.usage.input !== null);
-			contextReconstructionTokens += (first?.usage.input ?? 0) + (first?.usage.cacheWrite ?? 0);
-		}
-		previousSession = turn.nativeSessionId;
-	}
-	return {
-		grossTokens: usage.grossTokens,
-		newTokens: usage.newTokens,
-		turns: usage.turnsStarted,
-		generativeProcesses: usage.generativeProcesses,
-		preventivePauses: result.preventivePause?.pauses.length ?? 0,
-		verifications:
-			(result.supervisedCycle?.attempts.filter((attempt) => attempt.verificationExecuted).length ?? 0) +
-			(result.verification && result.turns.length === 0 ? 1 : 0) +
-			(result.workUnitCheckRuns ?? 0),
-		contextReconstructionTokens,
-	};
-}
-
 /** A misconfigured mission is rejected before Docker or the provider are used. */
 function validateAdaptiveExecution(spec: PodaV01MissionSpec): string[] {
 	const reasons: string[] = [];
@@ -1595,7 +1570,7 @@ export async function runPodaV01Mission(options: {
 			link: spec.project,
 			opened: projectEntry,
 			status: result.status,
-			usage: projectUsageOf(result),
+			usage: podaProjectUsageOf(result),
 			at: now(),
 		});
 		emit("project_ledger_updated", { projectId: spec.project.projectId, headSha256: entry.sha256, usage: entry.kind === "closed" ? entry.usage : null });

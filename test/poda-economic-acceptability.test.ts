@@ -98,8 +98,8 @@ test("7 and 8. it stops when nothing is admissible, and asks only for what can b
 test("no saving and no tolerance gets past a hard restriction", () => {
 	for (const restriction of PODA_HARD_RESTRICTIONS) {
 		for (const using of [...PODA_ECONOMIC_PROFILES, profile({ newTokens: { relativePct: 1e9 } }, [{ pay: "newTokens", gain: "totalMinutes", maxPerUnit: 1e9 }])]) {
-			const good = { newTokens: 90_000, totalMinutes: 900, completionProbability: 0.5, interventions: 5 };
-			const perfect = { newTokens: 0, totalMinutes: 0, completionProbability: 1, interventions: 0 };
+			const good = { newTokens: 90_000, totalMinutes: 900, completionProbability: 0.5, interventions: 5, progressLossRisk: 1 };
+			const perfect = { newTokens: 0, totalMinutes: 0, completionProbability: 1, interventions: 0, progressLossRisk: 0 };
 			const broken = classes([option("perfect", perfect, { [restriction]: false }), option("good", good)], using);
 			assert.deepEqual([broken.by.perfect, broken.optionId], ["inadmissible", "good"], restriction);
 			// Its figures are not a reference either: the admissible option is not called worse because of it.
@@ -107,8 +107,22 @@ test("no saving and no tolerance gets past a hard restriction", () => {
 			assert.equal(classes([option("perfect", perfect, { [restriction]: null }), option("good", good)], using).by.perfect, "unknown");
 		}
 	}
+	// A restriction that is written badly was not checked.
+	for (const bad of [undefined, null, {}, { evidence: "not checked" }, { holds: undefined }, { holds: "yes" }, { holds: 1 }]) {
+		const cheap = option("bad", { newTokens: 1 });
+		const broken = { ...cheap, restrictions: { ...cheap.restrictions, authorization: bad } } as unknown as PodaEconomicOption;
+		const result = classes([broken, option("good", { newTokens: 2 })], profile({ newTokens: {} }));
+		assert.deepEqual([result.by.bad, result.optionId], ["unknown", "good"], JSON.stringify(bad));
+	}
 	const unchecked = { ...option("x", { newTokens: 1 }), restrictions: {} };
 	assert.equal(classes([unchecked], profile({ newTokens: {} })).action, "get_evidence");
+});
+
+test("the continuity profile does not save tokens by risking the work", () => {
+	const same = { completionProbability: 1, totalMinutes: 100, interventions: 0 };
+	const options = [option("safe", { ...same, newTokens: 100, progressLossRisk: 0 }), option("lossy", { ...same, newTokens: 90, progressLossRisk: 1 })];
+	const result = classes(options, PODA_ECONOMIC_PROFILES.find((entry) => entry.id === "continuity")!);
+	assert.deepEqual([result.optionId, result.by.lossy], ["safe", "conditional"]);
 });
 
 test("an unknown figure is neither zero nor a reason to refuse", () => {

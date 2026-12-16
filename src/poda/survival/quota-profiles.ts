@@ -40,7 +40,11 @@ export const PODA_COMMANDCODE_PANEL_QUOTA_PROFILE: PodaQuotaProfile = Object.fre
 	requiredWindows: ["5h", "week", "month"],
 });
 
-/** OpenCode has no quota reading: its limits are learned from the first refusal. */
+/**
+ * IDU-PI does not read the quota of OpenCode Go. The provider does answer percentages at
+ * an undocumented address that CC Switch uses, so a reader is possible with authorization.
+ * Until then its limits are learned from the first refusal.
+ */
 export const PODA_OPENCODE_GO_QUOTA_PROFILE: PodaQuotaProfile = Object.freeze<PodaQuotaProfile>({
 	schemaVersion: 1,
 	id: "opencode-go/no-reading",

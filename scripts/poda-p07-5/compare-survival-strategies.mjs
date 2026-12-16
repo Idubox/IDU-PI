@@ -37,7 +37,8 @@ const summarize = (results) => ({
 					seconds,
 					waitSeconds: total("waitSeconds"),
 					interventions: total("interventions"),
-					missionsThatUsedAReserve: own.filter((result) => result.violations.length > 0).length,
+					missionsThatUsedAReserve: own.filter((result) => result.violations.some((entry) => /was used/.test(entry))).length,
+					missionsWithUnknownQuota: own.filter((result) => result.violations.some((entry) => /not known/.test(entry))).length,
 				},
 			];
 		}),

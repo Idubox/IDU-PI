@@ -54,6 +54,8 @@ export interface PodaMigrationActions {
 	planContinuation(capsule: PodaContinuityCapsule): Promise<PodaContinuationPlan>;
 	/** Asks the destination again at the last moment. Empty means it can take the work. */
 	recheckDestination(destination: PodaAuthorizedDestination): Promise<readonly string[]>;
+	/** Writes the account where a restart reads it. The migration must fail if it cannot. */
+	saveLedger(ledger: PodaSurvivalLedger): Promise<void>;
 	createSession(handoff: PodaSessionHandoff): Promise<{ readonly sessionId: string }>;
 	/** What the new session says that it has to do. */
 	readBack(sessionId: string): Promise<{ readonly capsuleSha256: string; readonly nextUnitIds: readonly string[] }>;
@@ -68,7 +70,7 @@ export interface PodaMigrationResult {
 	readonly sessionId: string | null;
 	readonly capsuleSha256: string | null;
 	readonly unresolvedOperations: readonly string[];
-	/** The account with this migration in it. The controller keeps this one. Null before it was reconciled. */
+	/** The account with this migration in it, as it was saved. Null before it was reconciled. */
 	readonly ledger: PodaSurvivalLedger | null;
 	readonly reasons: readonly string[];
 }
@@ -148,6 +150,9 @@ export async function runPodaMigration(params: {
 
 		current = "create_session";
 		const nextUnitIds = plan.nextUnits.map((unit) => unit.id);
+		// Counted on disk before it exists: a crash here can use up a migration, never give one more.
+		ledger = { ...ledger, migrations: [...ledger.migrations, { at: params.now, destinationId: destination.id }] };
+		await actions.saveLedger(ledger);
 		({ sessionId } = await actions.createSession({
 			missionId: params.missionId,
 			destinationId: destination.id,
@@ -158,8 +163,6 @@ export async function runPodaMigration(params: {
 			maxGrossTokens,
 			maxNewTokens,
 		}));
-		// Counted as soon as it exists, so a session that fails its check uses the limit too.
-		ledger = { ...ledger, migrations: [...ledger.migrations, { at: params.now, destinationId: destination.id }] };
 		completedSteps.push(current);
 
 		current = "verify_continuity";

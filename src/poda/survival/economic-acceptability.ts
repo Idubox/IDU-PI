@@ -197,7 +197,12 @@ export function evaluatePodaAcceptability(params: {
 
 	const blocked = new Map(
 		options.map((option) => {
-			const entries = PODA_HARD_RESTRICTIONS.map((id) => ({ id, ...(option.restrictions[id] ?? { holds: null, evidence: "nobody checked it" }) }));
+			const entries = PODA_HARD_RESTRICTIONS.map((id) => {
+				const checked = option.restrictions[id] as { holds?: unknown; evidence?: unknown } | null | undefined;
+				// Only an explicit true is met, and only an explicit false is broken.
+				const holds = checked?.holds === true ? true : checked?.holds === false ? false : null;
+				return { id, holds, evidence: String(checked?.evidence ?? "nobody checked it") };
+			});
 			return [
 				option.id,
 				{ failed: entries.filter((entry) => entry.holds === false), unknown: entries.filter((entry) => entry.holds === null) },

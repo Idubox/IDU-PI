@@ -87,11 +87,13 @@ function initLedger() {
 /** Ties the new plan to the files of the mission that did not finish. The admission reads them again. */
 function replanAfter(last, plan) {
 	if (!last || last.status === "completed") return null;
-	const unclosed = last.status === "unclosed";
+	const failedDir = resolve(required("--failed-mission-dir"));
+	// A mission can stay open in the ledger and still have its result.
+	const crashed = last.status === "unclosed" && !existsSync(join(failedDir, "mission-result.json"));
 	return missions.podaReplanFor({
 		...plan,
-		evidencePath: join(resolve(required("--failed-mission-dir")), unclosed ? "journal.jsonl" : "mission-result.json"),
-		checkpointPath: unclosed ? null : join(resolve(required("--checkpoint")), "checkpoint.json"),
+		evidencePath: join(failedDir, crashed ? "journal.jsonl" : "mission-result.json"),
+		checkpointPath: crashed ? null : join(resolve(required("--checkpoint")), "checkpoint.json"),
 		diagnosis: { cause: required("--diagnosis"), change: required("--plan-change") },
 	});
 }

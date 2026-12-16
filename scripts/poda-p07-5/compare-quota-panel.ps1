@@ -7,7 +7,7 @@
 [CmdletBinding()]
 param(
 	[string]$Output = "",
-	[string]$MonthlyPool = "",
+	[string]$PlanMonthlyCredits = "",
 	[switch]$Rehearse,
 	[switch]$Read
 )
@@ -40,7 +40,7 @@ try {
 		"$window=$value"
 	}
 	$arguments = @("scripts/poda-p07-5/compare-quota-panel.mjs", "--read-account", "--panel", ($figures -join ","), "--observed-at", $observedAt, "--output", $Output)
-	if ($MonthlyPool) { $arguments += @("--monthly-pool", $MonthlyPool.Replace(",", ".")) }
+	if ($PlanMonthlyCredits) { $arguments += @("--plan-monthly-credits", $PlanMonthlyCredits.Replace(",", ".")) }
 	$credential | & node @arguments
 	if ($LASTEXITCODE -ne 0) { throw "Nothing was compared." }
 } finally {

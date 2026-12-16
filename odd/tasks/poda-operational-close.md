@@ -602,3 +602,19 @@ Al terminar queda a la espera de mi ejecución personal.
 ### L2 - Deviation: quota readings that were not allowed (2026-12-16)
 
 At 16:45 UTC the orchestrator called `idu_project capabilities` with `only_quota`. The tool read the live quotas of CommandCode, Codex, Claude and Antigravity; the last two may cost one model call each. L1 forbids real quota readings in this stage. The operator was told at once. The figures are not used as evidence in S3, and the call is not repeated.
+
+### L3 - Second deviation: CommandCode quota read by a delegation (2026-12-16)
+
+At 17:05:08 UTC the delegation with role `audit` made idu-pi read the CommandCode quota live by itself (`slot-availability.ts`, a GET that generates nothing). No figure was used. Later delegations name the slot `audit-5`, whose account has no quota reader.
+
+### L4 - Audit, correction and what is left (2026-12-16)
+
+Audit `IDU-20261216170509-audit-5-fm1i` (session `fe449a26-8c3f-444a-9b75-da919b260c83`, moved from audit-1 because Antigravity had 2% of its week) read `8c4de5c`: FAIL on the six points, 15 findings. All were corrected in one batch with regressions; focused tests 120/120. The figures of the comparison were computed again: totals equal, groups changed (report, section 5). `--monthly-pool` became `--plan-monthly-credits`, with the formula of the official CLI.
+
+Work stopped here by a usage limit. Left, in order:
+
+1. One recheck limited to the 15 findings, with `audit-5` and that session.
+2. Full suite alone, the five gates, the Docker tests and `compare-quota-panel.ps1 -Rehearse` in both shells.
+3. Section 10 of the report, and the state of T1 to T9.
+4. New inactive preparation of mission 1 at the final HEAD, in a new folder, and its rehearsal in both shells with es-CL. The old `prepared` folder belongs to `0084a31` and is not valid for launch.
+5. Engram mirror, `idu_decide`, postflight with `task_id` `poda-operational-close`, and the delivery in 15 points.

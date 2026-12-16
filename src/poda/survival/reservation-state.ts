@@ -54,9 +54,9 @@ export function viewPodaReservation(record: PodaBrokerAccountingRecord): PodaRes
 	const state = ((): PodaReservationState => {
 		if (!record.status) return "pending";
 		if (record.status === "rejected" || record.status === "paused") return charged > 0 ? "ambiguous" : "not_sent";
-		if (observed && !conservative) return "confirmed";
 		if (record.settlement === "reservation_released_before_send") return sent ? "ambiguous" : "not_sent";
 		if (record.reason === "scripted_transient_error") return "sent_provider_error";
+		if (observed && !conservative) return "confirmed";
 		if (!sent) return "ambiguous";
 		if (typeof status === "number" && status >= 400) return "sent_provider_error";
 		return seen("first_byte_received") ? "partial_generation" : "sent_no_answer";
@@ -72,7 +72,10 @@ export function viewPodaReservation(record: PodaBrokerAccountingRecord): PodaRes
 }
 
 export function summarizePodaReservations(records: readonly PodaBrokerAccountingRecord[]) {
-	const requests = records.filter((record) => record.requestId !== undefined || record.status !== undefined).map(viewPodaReservation);
+	// A record with any charge counts, also when it does not say of which request it is.
+	const requests = records
+		.filter((record) => [record.requestId, record.status, record.usage, record.reservation].some((field) => field !== undefined))
+		.map(viewPodaReservation);
 	const total = (key: "chargedNewTokens" | "unconfirmedNewTokens"): number => requests.reduce((sum, view) => sum + view[key], 0);
 	const byState: Partial<Record<PodaReservationState, number>> = {};
 	for (const { state } of requests) byState[state] = (byState[state] ?? 0) + 1;

@@ -151,7 +151,8 @@ the same way, except in 26 and 27, which test exactly that.
   before it trusts it.
 - Context advice needs the size of a compaction summary. It was never observed, so for Pi that option
   is not costed.
-- OpenCode Go has no quota reading. It is a last resort for the router, never a known quota.
+- IDU-PI does not read the quota of OpenCode Go, so it is a last resort for the router. The provider has
+  an undocumented address for it: see `p07-5-operational-close.md`.
 - The migration limit lives in the mission account. The controller must keep the account that each
   migration returns, as it does with the tokens.
 - The shadow ledger has one writer, the controller, and no lock for several.

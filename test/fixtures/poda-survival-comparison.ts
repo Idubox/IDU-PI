@@ -29,6 +29,8 @@ export const COMPARISON_GROUPS = [
 	"migration_worsened_time",
 	"migration_avoided_losing_work",
 	"protected_reserve_preserved",
+	/** Not asked for, and needed: retrying or waiting was enough, without another provider. */
+	"finished_by_the_modules_alone",
 ] as const;
 export type ComparisonGroup = (typeof COMPARISON_GROUPS)[number];
 
@@ -42,6 +44,8 @@ export async function runArms(scenario: SimScenario): Promise<Arms> {
 	};
 }
 
+/** The quota was read and its reserve was used. A quota that nobody knew proves nothing. */
+const usedReserve = (result: SimResult): boolean => result.violations.some((entry) => /reserve .* was used/.test(entry));
 const done = (result: SimResult): boolean => result.ended === "completed" && result.violations.length === 0;
 
 /** A mission can be in several groups: they answer different questions. */
@@ -50,13 +54,14 @@ export function groupsOf({ today, restricted, adaptive, survival }: Arms): reado
 	const oneProvider = [restricted, adaptive].filter(done);
 	const groups: [ComparisonGroup, boolean][] = [
 		["finished_by_both", done(survival) && done(restricted)],
-		["finished_only_by_survival", done(survival) && !done(restricted)],
+		["finished_only_by_survival", done(survival) && oneProvider.length === 0],
+		["finished_by_the_modules_alone", done(adaptive) && !done(restricted)],
 		// Nobody finished inside the limits, so going on would have spent without finishing.
 		["stopping_was_right", !done(survival) && oneProvider.length === 0],
 		["migration_worsened_time", moved && oneProvider.some((result) => result.totalSeconds < survival.totalSeconds)],
 		// With the same modules and without another provider, the work would have stopped.
 		["migration_avoided_losing_work", moved && done(survival) && oneProvider.length === 0],
-		["protected_reserve_preserved", today.violations.length > 0 && survival.violations.length === 0],
+		["protected_reserve_preserved", usedReserve(today) && !usedReserve(survival)],
 	];
 	return groups.filter(([, holds]) => holds).map(([group]) => group);
 }
@@ -71,7 +76,7 @@ export function optionOf(arm: Arm, result: SimResult, units: number): PodaEconom
 		restrictions: Object.fromEntries(
 			PODA_HARD_RESTRICTIONS.map((name) => [
 				name,
-				name === "protected_reserves" ? { holds: broken === "", evidence: broken || "no reserve was used" } : { holds: true, evidence: "kept by the simulator" },
+				name === "protected_reserves" ? { holds: usedReserve(result) ? false : broken === "" ? true : null, evidence: broken || "no reserve was used" } : { holds: true, evidence: "kept by the simulator" },
 			]),
 		),
 		values: {
@@ -84,6 +89,8 @@ export function optionOf(arm: Arm, result: SimResult, units: number): PodaEconom
 			completionProbability: result.verifiedUnits / units,
 			expectedQuality: result.quality,
 			corrections: result.corrections,
+			// It stopped and left no capsule: somebody would have to rebuild what it knew.
+			progressLossRisk: result.ended === "stopped" && !result.capsuleSaved ? 1 : 0,
 			rebuildNewTokens: result.rebuildNewTokens,
 			providerChanges: result.migrations.length,
 			additionalUsd: 0,

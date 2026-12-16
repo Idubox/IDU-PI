@@ -40,8 +40,14 @@ test("each request says what is confirmed, what was never sent and what is only 
 		assert.deepEqual([view.state, view.unconfirmedNewTokens], [state, unconfirmed]);
 		assert.equal(view.evidenceNeeded === null, state === "confirmed" || state === "not_sent");
 	}
+	// The record that the simulated provider leaves after an error.
+	const scripted = recordOf({ status: "failed", reason: "scripted_transient_error", usage: { newTokens: 0, simulated: true }, settlement: "failed_no_usage" });
+	assert.equal(viewPodaReservation(scripted).state, "sent_provider_error");
 	const summary = summarizePodaReservations(cases.map(([, record]) => record));
 	assert.deepEqual([summary.chargedNewTokens, summary.unconfirmedNewTokens, summary.releasedNewTokens], [152_000, 150_000, 0]);
+	// A charge without its request is still a charge.
+	const orphan = { usage: { observed: false, newTokens: 12_345 }, settlement: "conservative_reservation_charge" } as unknown as PodaBrokerAccountingRecord;
+	assert.equal(summarizePodaReservations([orphan]).unconfirmedNewTokens, 12_345);
 });
 
 test("the figures of a mission separate the provider, the controller and what was not recorded", () => {
@@ -69,6 +75,8 @@ test("the figures of a mission separate the provider, the controller and what wa
 				ok(5_000, 3_000, 1_800),
 				recordOf({ status: "paused", preventivePause: { triggers: ["body_watermark"] } }),
 				conservative([...sentPhases, { phase: "provider_headers_received", atMs: 20, statusCode: 503 }]),
+				// A cut answer of the simulated provider: charged, and nobody observed its use.
+				conservative(sentPhases, { usage: { input: 0, cached: 0, output: 0, gross: 30_000, newTokens: 30_000, simulated: true } }),
 			],
 		},
 		ledger: { usage: { grossTokens: 35_800, newTokens: 34_000, turnsStarted: 2, generativeProcesses: 2 }, capViolations: [] },
@@ -81,12 +89,13 @@ test("the figures of a mission separate the provider, the controller and what wa
 	assert.equal(metrics.evidence, "real_provider");
 	assert.deepEqual([metrics.work.satisfiedUnits, metrics.work.newTokensPerSatisfiedUnit, metrics.work.stopReason], [1, 34_000, null]);
 	assert.deepEqual([metrics.budget.unconfirmedNewTokens, metrics.budget.requestsByReservationState], [
-		30_000,
-		{ confirmed: 2, not_sent: 1, sent_provider_error: 1 },
+		60_000,
+		{ confirmed: 2, not_sent: 1, sent_provider_error: 1, sent_no_answer: 1 },
 	]);
 	assert.deepEqual([metrics.provider.medianTimeToFirstTokenMs, metrics.provider.medianTokensPerSecond, metrics.provider.longestStreamGapMs], [1000, 200, 150]);
 	assert.equal(metrics.provider.quotaSpentPp, null);
 	assert.equal(metrics.context.medianBytesPerInputToken, 4);
+	assert.deepEqual(metrics.context.inputTokensByRequest, [2_000, 3_000]);
 	assert.deepEqual(metrics.controller.pausesByTrigger, { body_watermark: 1 });
 	assert.equal(metrics.provenance, "service_window_unpinned");
 });
@@ -114,8 +123,12 @@ test("a panel percentage gets a meaning only against a reading of the same momen
 	assert.deepEqual(used.windows.map((window) => window.meaning), ["used", "used", "unknown"]);
 	assert.deepEqual(used.windows[2]!.impliedPool, { ifUsed: 69.77, ifRemaining: 52.63 });
 	assert.deepEqual(used.windows[2]!.denominator, { value: null, source: "unknown" });
-	assert.deepEqual(compare([55, 79, 43], { monthlyPool: 70 }).windows.map((window) => window.meaning), ["remaining", "remaining", "remaining"]);
-	assert.equal(compare([45, 21, 57], { monthlyPool: 70 }).windows[2]!.denominator.source, "stated_by_operator");
+	assert.deepEqual(compare([55, 79, 43], { planMonthlyCredits: 70 }).windows.map((window) => window.meaning), ["remaining", "remaining", "remaining"]);
+	assert.equal(compare([45, 21, 57], { planMonthlyCredits: 70 }).windows[2]!.denominator.source, "stated_by_operator");
+	// Purchased credits are part of the pool and of what is left.
+	const bought = { ...payload(6.3, 7.4, 30), credits: { monthlyCredits: 30, purchasedCredits: 10, freeCredits: 0 } };
+	const extra = compare([45, 21, 50], { planMonthlyCredits: 70, reading: podaRawReadingFromCommandCode(bought, AT) }).windows[2]!;
+	assert.deepEqual([extra.denominator.value, extra.readingUsedPct], [80, 50]);
 	assert.match(compare([10, 10, 10]).windows[0]!.reasons.join(), /neither meaning fits/);
 
 	const late = compare([45, 21, 57], {}, "2026-12-16T12:10:00.000Z");
@@ -151,6 +164,9 @@ test("the comparison script reads no account without its flags, its figures and 
 		[["--read-account", ...panel, "--observed-at", now], /--output/],
 		[["--read-account", ...panel, "--output", "x.json"], /--observed-at/],
 		[["--read-account", ...panel, "--output", "x.json", "--observed-at", AT], /too old/],
+		[["--read-account", ...panel, "--output", "x.json", "--observed-at", "not-a-date"], /complete date/],
+		[["--read-account", "--panel", "5h=145", "--output", "x.json", "--observed-at", now], /above 100/],
+		[["--read-account", ...panel, "--output", "package.json", "--observed-at", now], /new file/],
 		[["--read-account", ...panel, "--output", "x.json", "--observed-at", now], /credential was not supplied/],
 	] as const) {
 		const refused = run(...args);

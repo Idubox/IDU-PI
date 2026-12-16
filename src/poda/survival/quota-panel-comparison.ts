@@ -76,8 +76,8 @@ export function comparePodaPanelWithReading(params: {
 	readonly panel: PodaPanelObservation;
 	/** Use between both moments moves the figures, so they must be close. */
 	readonly maxSecondsApart: number;
-	/** Credits of a whole billing cycle, when the operator knows them from the plan. */
-	readonly monthlyPool?: number | null;
+	/** Credits that the plan includes each cycle, when the operator knows them. */
+	readonly planMonthlyCredits?: number | null;
 }): PodaPanelComparison {
 	const { reading, panel } = params;
 	if (!isPodaTime(reading.capturedAt) || !isPodaTime(panel.observedAt)) throw new Error("both moments need a complete date with its zone");
@@ -98,7 +98,10 @@ export function comparePodaPanelWithReading(params: {
 			const window = reading.windows.find((entry) => entry.id === seen.id);
 			const { monthly, purchased, free } = reading.creditsLeft;
 			const left = seen.id === "month" && monthly !== null && purchased !== null && free !== null ? monthly + purchased + free : null;
-			const pool = seen.id === "month" ? amount(params.monthlyPool) || null : (window?.cap ?? null);
+			const plan = amount(params.planMonthlyCredits) || null;
+			// Same pool as the /usage screen of command-code 1.96.3: the plan, plus purchased and free credits.
+			const monthPool = left !== null && plan !== null ? Math.max(plan, monthly!) + purchased! + free! : null;
+			const pool = seen.id === "month" ? monthPool : (window?.cap ?? null);
 			const used = seen.id === "month" ? (pool !== null && left !== null ? pool - left : null) : (window?.used ?? null);
 			const usedPct = used !== null && pool !== null && used >= 0 ? (used / pool) * 100 : null;
 			// The panel shows whole points and may round either way.

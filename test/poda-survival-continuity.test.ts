@@ -19,7 +19,7 @@ import {
 } from "../src/poda/survival/continuity-capsule.js";
 import { PODA_MIGRATION_STEPS, runPodaMigration, type PodaMigrationActions, type PodaSessionHandoff } from "../src/poda/survival/continuity-manager.js";
 import { podaMultiProviderContractSha256, type PodaMultiProviderContract, type PodaRouterDecision } from "../src/poda/survival/provider-router.js";
-import { createPodaSurvivalLedger, recordPodaProviderAttempt, summarizePodaSurvivalLedger } from "../src/poda/survival/survival-ledger.js";
+import { createPodaSurvivalLedger, isPodaTime, readPodaSurvivalLedger, recordPodaProviderAttempt, savePodaSurvivalLedger, summarizePodaSurvivalLedger } from "../src/poda/survival/survival-ledger.js";
 
 const NOW = "2026-12-16T10:00:00.000Z";
 const MANDATORY = ["Never write outside /workspace.", "Do not change the public API."];
@@ -197,6 +197,7 @@ test("one ledger keeps failed attempts and migrations, and records even above th
 
 function migration(t: { after(fn: () => void): void }, overrides: Partial<PodaMigrationActions> = {}, change: Partial<PodaRouterDecision> = {}) {
 	const { workspace, path } = setup(t);
+	const account = `${path}.account`;
 	const contract: PodaMultiProviderContract = {
 		schemaVersion: 1, mode: "multi_provider", contractId: "c1", missionId: "m1", authorizationReference: "auth-1",
 		destinations: ["a", "b"].map((id) => ({ id, target: target(id), maxGrossTokens: 100_000, maxNewTokens: 50_000, maxAdditionalUsd: 0, maxDataClass: "D1" as const })),
@@ -214,6 +215,7 @@ function migration(t: { after(fn: () => void): void }, overrides: Partial<PodaMi
 		saveCheckpoint: async () => savePodaContinuityCapsule({ path, body: bodyOf(), mandatoryInstructions: MANDATORY }),
 		planContinuation: async (capsule) => planPodaContinuation({ capsule, workspacePath: workspace, now: NOW, engramNotes: null }),
 		recheckDestination: async () => [],
+		saveLedger: async (next) => savePodaSurvivalLedger(account, next),
 		createSession: async (handoff) => (handoffs.push(handoff), { sessionId: "new-1" }),
 		readBack: async () => ({ capsuleSha256: handoffs[0]!.capsuleSha256, nextUnitIds: handoffs[0]!.nextUnitIds }),
 		closeSession: async () => undefined,
@@ -228,7 +230,7 @@ function migration(t: { after(fn: () => void): void }, overrides: Partial<PodaMi
 			decision, contract, authorizedContractSha256: podaMultiProviderContractSha256(contract), missionId: "m1",
 			now: NOW, rebuildNewTokens: 5000, nextUnitGrossTokens: 20_000, nextUnitNewTokens: 8000, actions, ...extra,
 		});
-	return { run, calls, handoffs, path, spend: (next: typeof spent) => (spent = next) };
+	return { run, calls, handoffs, path, account, spend: (next: typeof spent) => (spent = next) };
 }
 
 test("a migration follows its order and hands over only the checkpoint", async (t) => {
@@ -236,7 +238,7 @@ test("a migration follows its order and hands over only the checkpoint", async (
 	const result = await run();
 	assert.equal(result.status, "migrated", result.reasons.join());
 	assert.deepEqual(result.completedSteps, PODA_MIGRATION_STEPS);
-	assert.deepEqual(calls, ["recoverControl", "reconcileLastRequest", "saveCheckpoint", "planContinuation", "recheckDestination", "createSession", "readBack"]);
+	assert.deepEqual(calls, ["recoverControl", "reconcileLastRequest", "saveCheckpoint", "planContinuation", "recheckDestination", "saveLedger", "createSession", "readBack"]);
 	assert.deepEqual(Object.keys(handoffs[0]!).sort(), ["capsuleSha256", "context", "destinationId", "maxGrossTokens", "maxNewTokens", "missionId", "nextUnitIds", "requiredTools"]);
 	// The new session gets what is left of the same ledger, not a new budget.
 	assert.equal(handoffs[0]!.maxNewTokens, 50_000);
@@ -249,6 +251,7 @@ test("every failed step stops there, and the work is saved before any check of t
 		[{ reconcileLastRequest: async () => null }, "reconcile_last_request", false],
 		[{ saveCheckpoint: async () => { throw new Error("disk full"); } }, "save_checkpoint", false],
 		[{ recheckDestination: async () => ["it is cooling_down"] }, "validate_destination", true],
+		[{ saveLedger: async () => { throw new Error("disk full"); } }, "create_session", true],
 		[{ createSession: async () => { throw new Error("refused"); } }, "create_session", true],
 	];
 	for (const [overrides, step, saved] of cases) {
@@ -304,6 +307,31 @@ test("no migration without the authorized contract, target and remaining budget"
 		assert.match((await refused.run()).reasons.join(), reason);
 		assert.equal(existsSync(refused.path), true);
 		assert.equal(refused.calls.includes("createSession"), false);
+	}
+});
+
+test("a restart reads the migrations back, and the account on disk never loses anything", async (t) => {
+	// The process dies while the session opens: the migration is already on disk.
+	const first = migration(t, { createSession: async () => { throw new Error("power cut"); } });
+	assert.equal((await first.run()).stoppedAt, "create_session");
+	const restarted = migration(t, { reconcileLastRequest: async () => readPodaSurvivalLedger(first.account, "m1") });
+	assert.match((await restarted.run()).reasons.join(), /1 authorized migrations were used/);
+	assert.equal(restarted.calls.includes("createSession"), false);
+
+	const empty = createPodaSurvivalLedger({ missionId: "m1", maxGrossTokens: 200_000, maxNewTokens: 60_000 });
+	assert.throws(() => savePodaSurvivalLedger(first.account, empty), /attempts that this one lost/);
+	const saved = readPodaSurvivalLedger(first.account, "m1");
+	assert.throws(() => savePodaSurvivalLedger(first.account, { ...saved, migrations: [] }), /migrations that this one lost/);
+	assert.throws(() => readPodaSurvivalLedger(first.account, "m2"), /another mission/);
+	assert.throws(() => readPodaSurvivalLedger(`${first.account}.none`, "m1"), /ENOENT/);
+	writeFileSync(first.account, readFileSync(first.account, "utf8").replace(/"migrations":\[.*?\]/, '"migrations":[]'));
+	assert.throws(() => readPodaSurvivalLedger(first.account, "m1"), /damaged/);
+});
+
+test("a date needs its zone and a day that exists", () => {
+	for (const time of ["2026-12-16T10:00:00Z", "2028-02-29T00:00:00.000Z", "2026-12-31T23:30:00-03:00"]) assert.equal(isPodaTime(time), true, time);
+	for (const time of ["2026-02-29T00:00:00Z", "2026-02-30T00:00:00Z", "2026-04-31T00:00:00+02:00", "2026-12-16T10:00:00", "2026-12-16", "0", 5, null]) {
+		assert.equal(isPodaTime(time), false, String(time));
 	}
 });
 

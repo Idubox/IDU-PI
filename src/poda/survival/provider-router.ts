@@ -273,7 +273,13 @@ export function decidePodaProviderRoute(input: PodaRouterInput): PodaRouterDecis
 		...rest,
 	});
 
-	const times = [input.now, needs.deadlineAt, ...input.migrations.map((migration) => migration.at)];
+	const times = [
+		input.now,
+		needs.deadlineAt,
+		...input.migrations.map((migration) => migration.at),
+		input.currentHealth.retryAt,
+		...(input.currentQuota?.windows.map((window) => window.resetsAt) ?? []),
+	];
 	if (times.some((time) => time !== null && !isPodaTime(time))) return decide("stop", ["a time of the request is not valid"]);
 	// Another provider must never be a way around our own limits.
 	if (input.trigger === "internal_rejection") {

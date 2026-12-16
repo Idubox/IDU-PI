@@ -15,7 +15,7 @@ import {
 	viewPodaProviderHealth,
 	type PodaProviderTarget,
 } from "./provider-health.js";
-import { summarizePodaReservations } from "./reservation-state.js";
+import { summarizePodaReservations, viewPodaReservation } from "./reservation-state.js";
 
 const known = (values: readonly (number | null | undefined)[]): number[] =>
 	values.filter((value): value is number => typeof value === "number" && Number.isFinite(value));
@@ -29,7 +29,7 @@ const count = (values: readonly string[]): Record<string, number> => {
 export function buildPodaMissionMetrics(result: PodaV01MissionResult, target: PodaProviderTarget) {
 	const records = result.broker.requests;
 	const samples = podaProviderSamplesFromBrokerRecords(records as Parameters<typeof podaProviderSamplesFromBrokerRecords>[0]);
-	const observed = records.filter((record) => record.usage?.observed === true || record.usage?.simulated === true);
+	const observed = records.filter((record) => viewPodaReservation(record).state === "confirmed");
 	let health = createPodaProviderHealth(target);
 	const healthTimeline = samples.map((sample) => {
 		health = recordPodaProviderSample(health, sample, PODA_DEFAULT_HEALTH_PROFILE);

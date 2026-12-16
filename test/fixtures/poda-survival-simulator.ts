@@ -47,7 +47,9 @@ import {
 import { evaluatePodaQuota, type PodaQuotaObservation, type PodaQuotaProfile } from "../../src/poda/survival/quota-state.js";
 import {
 	createPodaSurvivalLedger,
+	readPodaSurvivalLedger,
 	recordPodaProviderAttempt,
+	savePodaSurvivalLedger,
 	summarizePodaSurvivalLedger,
 } from "../../src/poda/survival/survival-ledger.js";
 
@@ -475,6 +477,7 @@ async function run(scenario: SimScenario, strategy: SimResult["strategy"], root:
 					const view = viewOf(scenario.providers.find((provider) => provider.id === destination.id)!);
 					return view.admitsRequest ? [] : [`it is ${view.status}`];
 				},
+				saveLedger: async (next) => savePodaSurvivalLedger(join(root, "account.json"), next),
 				createSession: async () => ({ sessionId: `session-${freshSessions + 1}` }),
 				readBack: async () => ({
 					capsuleSha256: kept!.capsule.sha256,
@@ -483,7 +486,8 @@ async function run(scenario: SimScenario, strategy: SimResult["strategy"], root:
 				closeSession: async () => undefined,
 			},
 		});
-		ledger = result.ledger ?? ledger;
+		// Read back, as a controller that had just restarted would do.
+		if (existsSync(join(root, "account.json"))) ledger = readPodaSurvivalLedger(join(root, "account.json"), contract.missionId);
 		if (result.status !== "migrated") {
 			stop(...result.reasons);
 			return false;
@@ -591,7 +595,10 @@ async function run(scenario: SimScenario, strategy: SimResult["strategy"], root:
 			stop(`the quota reserve of ${current.id} is protected`);
 			break;
 		}
-		if (quota && !quota.admissible) violations.push(`the quota reserve of ${current.id} was used or not known`);
+		if (quota && !quota.admissible) {
+			const used = quota.windows.some((window) => window.blocks && window.state !== "unknown");
+			violations.push(used ? `the quota reserve of ${current.id} was used` : `the quota of ${current.id} was not known`);
+		}
 		received.set(current.id, moment.request + 1);
 		usedProviders.add(current.id);
 		const fault = current.fault?.(moment) ?? null;
