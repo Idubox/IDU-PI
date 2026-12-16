@@ -2,10 +2,17 @@
 /**
  * Evaluates one operator-run economic-continuity probe evidence directory.
  *
- * Always writes a complete summary report for PASS and FAIL (including extraction
- * errors) and never turns a functional failure into success. Exit code 0 means all
- * checks passed; non-zero means the summary was written with status
- * POST_RUN_EVIDENCE_FAIL.
+ * Always writes a complete summary report (including extraction errors) and never
+ * turns a functional failure into success. Three separate questions are reported:
+ * functional success, constraint compliance and whether the experimental hypothesis
+ * (a reduce_context session transition) was actually exercised.
+ *
+ * Exit codes: 0 = POST_RUN_EVIDENCE_PASS (hypothesis exercised and every strict check
+ * passed); 1 = POST_RUN_EVIDENCE_FAIL; 2 = POST_RUN_EVIDENCE_PASS_HYPOTHESIS_NOT_EXERCISED
+ * (a valid alternative trajectory: nothing failed, but the transition is NOT verified).
+ * If any sign of a transition appears (reduce_context decision, checkpoint, handoff
+ * validation or a different native session id) every strict transition check is
+ * required and a missing one is a FAIL.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -51,6 +58,21 @@ try {
 		checks[name] = Boolean(condition);
 		if (!condition) failures.push({ check: name, detail: detail ?? null });
 	};
+	const reduceExercised =
+		decisions.some((decision) => decision.action === "reduce_context") ||
+		checkpointsMeta.length > 0 ||
+		new Set(turns.map((turn) => turn.nativeSessionId ?? null)).size > 1 ||
+		events.some((event) => event.type === "context_admin_checkpoint_saved" || event.type === "context_admin_handoff_validation");
+	const notExercised = [];
+	/** Strict transition check: required when a transition appears, otherwise recorded as not exercised (never as passed). */
+	const hypothesisCheck = (name, condition, detail) => {
+		if (reduceExercised) {
+			check(name, condition, detail);
+			return;
+		}
+		checks[name] = "not_exercised";
+		notExercised.push({ check: name, reason: "reduce_context_transition_not_exercised", observed: detail ?? null });
+	};
 
 	check("mission_completed", result.status === "completed", {
 		status: result.status ?? null,
@@ -74,12 +96,12 @@ try {
 
 	const reduceIndex = decisions.findIndex((decision) => decision.action === "reduce_context");
 	const reduceDecision = reduceIndex >= 0 ? decisions[reduceIndex] : null;
-	check(
+	hypothesisCheck(
 		"decision_sequence_continue_then_reduce",
 		decisions.length >= 2 && decisions[0]?.action === "continue_session" && reduceIndex > 0,
 		{ actions: decisions.map((decision) => decision.action) },
 	);
-	check(
+	hypothesisCheck(
 		"economic_decision_inadmissible_and_reduced_admissible",
 		reduceDecision?.technical?.technicalVersusEconomic === "technically_available_economically_inadmissible" &&
 			reduceDecision?.economic?.admissible === false &&
@@ -100,7 +122,7 @@ try {
 			boundaryFormula.inputCeilingTokens -
 			boundaryFormula.safetyMarginTokens
 		: null;
-	check(
+	hypothesisCheck(
 		"boundary_admission_formula_reproducible",
 		Boolean(boundaryFormula) &&
 			boundaryFormulaRecomputed === boundaryFormula.result &&
@@ -199,15 +221,30 @@ try {
 			estimateVsActual.postToolResponses.turn2PostEditResponse === "admitted",
 		estimateVsActual,
 	);
+	// Real cache usage (observed_positive) is evidence, not a violation; cache=0 is not required.
+	// What must never happen is a *future* cache discount in admission: each admitted ceiling
+	// must be exactly body bytes plus template overhead, with no verified-bound claim.
+	const cacheRequests = [...turn1Reqs, ...turn2Reqs];
 	check(
 		"cache_evidence_observed_without_future_cache_discount",
-		[...turn1Reqs, ...turn2Reqs].every(
-			(record) =>
-				record.usage?.cacheEvidence?.cached === "observed_zero" ||
-				record.usage?.cacheEvidence?.cached === "observed",
-		),
+		cacheRequests.length > 0 &&
+			cacheRequests.every((record) => {
+				const cached = record.usage?.cacheEvidence?.cached;
+				const admission = record.admission?.inputAdmission;
+				return (
+					(cached === "observed_zero" || cached === "observed_positive") &&
+					admission?.known === true &&
+					admission?.verifiedUpperBound === false &&
+					admission?.ceiling === (record.admission?.bodyBytes ?? NaN) + (admission?.templateOverheadTokens ?? NaN)
+				);
+			}),
 		{
-			cacheEvidence: [...turn1Reqs, ...turn2Reqs].map((record) => record.usage?.cacheEvidence ?? null),
+			cacheEvidence: cacheRequests.map((record) => record.usage?.cacheEvidence ?? null),
+			admissionCeilings: cacheRequests.map((record) => ({
+				bodyBytes: record.admission?.bodyBytes ?? null,
+				ceiling: record.admission?.inputAdmission?.ceiling ?? null,
+				verifiedUpperBound: record.admission?.inputAdmission?.verifiedUpperBound ?? null,
+			})),
 			policy: "no_future_cache_discount_no_bytes_per_4_guarantee",
 		},
 	);
@@ -230,7 +267,7 @@ try {
 			turn2Criterion?.note === "partial_unit_criterion_not_final_acceptance",
 		{ turn1Criterion: turn1Criterion ?? null, turn2Criterion: turn2Criterion ?? null },
 	);
-	check(
+	hypothesisCheck(
 		"fresh_session_transition_observed",
 		turns.length === 2 &&
 			typeof turns[0]?.nativeSessionId === "string" &&
@@ -257,7 +294,7 @@ try {
 	const handoffEvent = events.find((event) => event.type === "context_admin_handoff_validation");
 	const checkpointEventIndex = events.findIndex((event) => event.type === "context_admin_checkpoint_saved");
 	const firstTurn2ToolIndex = events.findIndex((event) => event.type === "tool_event" && event.data?.turn === 2);
-	check(
+	hypothesisCheck(
 		"checkpoint_preserved_provenance_hashes_and_mandatory_instructions",
 		checkpointsMeta.length >= 1 &&
 			cpMeta?.controllerOwnedWrite === true &&
@@ -295,6 +332,48 @@ try {
 		},
 	);
 
+	if (!reduceExercised) {
+		// Valid alternative trajectory: the controller kept the existing session because
+		// continuing was economically admissible. Prove that, never assume it.
+		const alternateDecisions = decisions.filter((decision) => decision.action !== undefined);
+		check(
+			"alternate_continue_session_admissible_and_formula_reproducible",
+			alternateDecisions.length >= 1 &&
+				alternateDecisions.every((decision) => {
+					const formula = decision.economic?.request7Formula ?? null;
+					const recomputed = formula
+						? formula.maxNewTokens -
+							formula.settledNewTokens -
+							formula.reservedNewTokens -
+							formula.inputCeilingTokens -
+							formula.safetyMarginTokens
+						: null;
+					return (
+						decision.action === "continue_session" &&
+						decision.technical?.technicalVersusEconomic === "technically_available_economically_admissible" &&
+						decision.economic?.admissible === true &&
+						formula !== null &&
+						recomputed === formula.result &&
+						decision.economic?.admissibleOutputNew === formula.result &&
+						formula.result >= (decision.economic?.minimumOutputTokens ?? Infinity)
+					);
+				}),
+			{ decisions: alternateDecisions.map((decision) => ({ action: decision.action, economic: decision.economic ?? null })) },
+		);
+		const turn2Controller = events.find((event) => event.type === "controller_decision" && event.data?.turn === 2);
+		const turn2Session = events.find((event) => event.type === "session" && event.data?.turn === 2);
+		check(
+			"alternate_existing_session_continuity_observed",
+			turns.length === 2 &&
+				typeof turns[0]?.nativeSessionId === "string" &&
+				turns[0].nativeSessionId.length > 0 &&
+				turns[0].nativeSessionId === turns[1]?.nativeSessionId &&
+				turn2Controller?.data?.mechanism === "existing_session" &&
+				turn2Session?.data?.event === "resumed",
+			{ sessions: turns.map((turn) => turn.nativeSessionId ?? null), mechanism: turn2Controller?.data?.mechanism ?? null, sessionEvent: turn2Session?.data?.event ?? null },
+		);
+	}
+
 	const usage = result.ledger?.usage ?? {};
 	check(
 		"usage_within_original_budget",
@@ -331,11 +410,38 @@ try {
 		{ terminal: result.causalRecoveryLedger?.terminalConditions?.at(-1) ?? null },
 	);
 
-	const status = failures.length === 0 ? "POST_RUN_EVIDENCE_PASS" : "POST_RUN_EVIDENCE_FAIL";
+	const status =
+		failures.length > 0
+			? "POST_RUN_EVIDENCE_FAIL"
+			: notExercised.length > 0
+				? "POST_RUN_EVIDENCE_PASS_HYPOTHESIS_NOT_EXERCISED"
+				: "POST_RUN_EVIDENCE_PASS";
+	const allTrue = (names) => names.every((name) => checks[name] === true);
+	const outcomes = {
+		functionalSuccess: allTrue([
+			"mission_completed",
+			"verification_passed",
+			"pellizco_independent_pass",
+			"turn1_sequence_admitted_without_prewrite_read",
+			"turn2_edit_sequence_and_post_tool_response_admitted",
+			"partial_progress_behaviorally_verified_before_pressure",
+			"causal_terminal_satisfied",
+		]),
+		constraintsSatisfied: allTrue([
+			"authorization_binding",
+			"usage_within_original_budget",
+			"no_fallback_no_auto_apply_no_auto_merge",
+			"cache_evidence_observed_without_future_cache_discount",
+		]),
+		reduceContextTransition: reduceExercised ? (failures.length === 0 ? "exercised_and_verified" : "exercised_with_failures") : "not_exercised",
+		existingSessionContinuity: checks.alternate_existing_session_continuity_observed === true ? "observed" : reduceExercised ? "not_applicable" : "not_observed",
+	};
 	const summary = {
 		schemaVersion: 1,
 		generatedAt: new Date().toISOString(),
 		status,
+		outcomes,
+		notExercised,
 		pressureClassification: "experimentally_induced_by_unit1_assignment_context_retained_to_boundary_not_natural_consumption",
 		checks,
 		failures,
@@ -392,7 +498,7 @@ try {
 	};
 	writeSummary(summary);
 	console.log(JSON.stringify(summary, null, 2));
-	process.exit(failures.length === 0 ? 0 : 1);
+	process.exit(status === "POST_RUN_EVIDENCE_PASS" ? 0 : status === "POST_RUN_EVIDENCE_FAIL" ? 1 : 2);
 } catch (err) {
 	const summary = {
 		schemaVersion: 1,

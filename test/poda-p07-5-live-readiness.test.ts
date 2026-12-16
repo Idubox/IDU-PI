@@ -669,6 +669,22 @@ test("H09 observer prepare links operator/authorization, emits activation templa
 	assert.match(spec.turns[5].prompt, /index\.ts/);
 	assert.match(spec.turns[6].prompt, /Work unit 7 of 7/);
 	assert.match(spec.turns[6].prompt, /poda-observer\.test\.ts/);
+	// Bounded reads: unit 1 reads a line range, never whole files or the mission-contract doc.
+	assert.match(spec.turns[0].prompt, /read offset 1, limit 53/);
+	assert.doesNotMatch(spec.turns[0].prompt, /Read src\/poda\/poda-observer-contract\.ts,/);
+	assert.match(spec.turns[0].prompt, /do not read whole files/);
+	assert.doesNotMatch(spec.turns[0].prompt, /fixture helper stubs/);
+	assert.match(spec.turns[1].prompt, /read offset 55, limit 158/);
+	assert.match(spec.turns[2].prompt, /read offset 214, limit 66/);
+	// Renderers are built in stages (skeleton write, then edits by responsibility), never in one large write.
+	for (const index of [3, 4]) {
+		assert.match(spec.turns[index].prompt, /in stages by responsibility/);
+		assert.match(spec.turns[index].prompt, /never emit the whole renderer in one call/);
+		assert.doesNotMatch(spec.turns[index].prompt, /Use write for this single file/);
+		assert.match(spec.turns[index].prompt, /read offset 281, limit 85/);
+	}
+	assert.match(plan.workUnitPlan.strategy, /line ranges/i);
+	assert.match(plan.workUnitPlan.strategy, /in stages/i);
 	assert.equal(spec.contextAdministration?.enabled, true);
 	assert.equal(spec.contextAdministration?.defaultMinimumOutputTokens, 512);
 	assert.match(plan.workUnitPlan.strategy, /avoid multiple large files|monolithic writes/i);

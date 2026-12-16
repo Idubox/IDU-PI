@@ -488,7 +488,7 @@ function prepareFirstMission(args: string[]): number {
 			: null,
 		workUnitPlan: {
 			strategy:
-				"small verifiable responsibility fragments within 8 authorized attempts (7 planned fragments and 1 attempt reserved for corrective work); small initial write followed by incremental edit; one file deliverable per fragment; avoid multiple large files or monolithic writes",
+				"small verifiable responsibility fragments within 8 authorized attempts (7 planned fragments and 1 attempt reserved for corrective work); small initial write followed by incremental edit; one file deliverable per fragment; contract reads limited to line ranges (offset/limit) because broker admission counts every body byte as a token; large renderers built in stages (small skeleton write, then edits by responsibility); avoid multiple large files or monolithic writes",
 			plannedTurns: specForPlan?.turns.length ?? null,
 			maxAttempts: 8,
 			turns: (specForPlan?.turns ?? []).map((turn, index) => ({

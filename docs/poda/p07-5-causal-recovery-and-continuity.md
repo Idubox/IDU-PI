@@ -173,3 +173,53 @@ The corrected inactive probe is prepared via `idu-pi poda mission prepare-contin
 Constraints preserved: no R6, no experimental inference, no real authorization, no budget increase,
 no main/global configuration change, no auto-apply/merge, no Astra/Claude,
 `service_window_unpinned` and no 1214 attribution.
+
+## 7. Probe 002 closure and evaluator outcomes
+
+Probe 002 (RunId `poda-economic-continuity-probe-20261216-02`) completed functionally (COMPLETED,
+`independent_verdict_pass`, 2 turns, 4 requests, 8942 gross / 2798 new / 6144 cached / 380 output,
+0 violations). Its original experimental evaluation was `POST_RUN_EVIDENCE_FAIL`; that historical
+file is preserved unchanged. The controller chose `continue_session` at both boundaries because
+`15000 - 2195 - 9998 - 128 = 2679 >= 512` was admissible, so `reduce_context` and the economic
+checkpoint were **not exercised** and nothing about them is verified with a real provider.
+
+The evaluator now reports three separate questions (`outcomes`): functional success, constraint
+compliance, and whether the transition hypothesis was exercised.
+
+- Cache: real cache use (`observed_positive`) is evidence, not a violation; `cache=0` is not
+  required. The old check accepted only `observed_zero`/`observed`, a vocabulary the telemetry never
+  emits (`observed_positive`). The corrected check also requires that every admitted ceiling equals
+  body bytes plus template overhead with `verifiedUpperBound: false`, i.e. no future cache discount.
+- Transition checks (`decision_sequence_continue_then_reduce`, economic/reduced admissibility,
+  boundary formula, fresh session, checkpoint provenance) stay strict. They are required whenever
+  any transition signal exists (a `reduce_context` decision, checkpoint, handoff validation or a
+  different native session id). Without any signal they are recorded as `not_exercised`, never as
+  passed, and the alternative trajectory must itself be proven (admissible `continue_session` with a
+  reproducible formula and the same resumed native session).
+- Status/exit codes: `POST_RUN_EVIDENCE_PASS` 0, `POST_RUN_EVIDENCE_FAIL` 1,
+  `POST_RUN_EVIDENCE_PASS_HYPOTHESIS_NOT_EXERCISED` 2.
+- Estimate vs. serialized body: the turn-2 decision estimated an input ceiling of 9998 while the
+  first turn-2 request carried 10202 (+204, about 2%); the estimate is not a bound and only the
+  512 minimum and the 2679 margin absorbed it.
+
+## 8. Observer plan: bounded reads and staged renderers
+
+Broker admission counts every body byte as a token with no cache credit, so what a session reads
+stays in every later request ceiling. In R5 unit 1 read whole files (about 38 KB) and the context
+reached 43 KB before the first write. The observer plan now:
+
+- reads contract and journal types only through line ranges (`PODA_OBSERVER_READ_RANGES`, read tool
+  offset/limit) and skips ranges already in context; a test pins each range's first and last line to
+  the real files so they cannot drift silently. Unit 1 reads 53 lines (about 1.4 KB) and no longer
+  reads `docs/poda/poda-mission-contract.md`, `package.json` or `tsconfig.json`; deterministic
+  fixtures belong to unit 2.
+- builds `observer-render.ts` and `observer-html.ts` in stages by responsibility (compact skeleton
+  `write`, then `edit` calls per responsibility) instead of one large write, within the same 7 planned
+  turns and 8-attempt cap. No universal size rule is imposed.
+
+Planning model (assumptions: written sizes of 3.6k-9k characters per unit, body growth 1.22x the
+written characters, cache hits at turn boundaries; only unit-1 values are observed): with the bounded
+reads the unit-1 context drops from about 43 KB to about 11 KB, but written content accumulates in the
+resumed session, so `continue_session` alone is still expected to become inadmissible around units 4-5
+under the unchanged 80000 new-token cap. A controller-owned `reduce_context` (checkpoint + fresh session)
+is therefore likely to be needed organically in the real mission; it remains verified offline only.
