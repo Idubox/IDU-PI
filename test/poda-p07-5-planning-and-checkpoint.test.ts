@@ -355,3 +355,126 @@ test("prepare-continuity-probe prepares one small inactive reduced-budget econom
 	assert.equal(existsSync(join(output, "missions")), false);
 	assert.equal(typeof PODA_R5_CANDIDATE_ORIGINAL_SHA256, "string");
 });
+
+test("observer prepare accepts --r5-checkpoint, materializes the untrusted candidate and records mission authorization metadata", () => {
+	const root = mkdtempSync(join(tmpdir(), "poda-observer-r6-prepare-"));
+	const source = join(root, "observer-model.ts");
+	const sourceContent = [
+		"/** Passive pure helper foundation. */",
+		'import type { PodaObserverKnown } from "../poda-observer-contract.js";',
+		"export function known<T>(value: T): PodaObserverKnown<T> { return { known: true, value }; }",
+		"export function unknown<T>(): PodaObserverKnown<T> { return { known: false, value: null }; }",
+		"",
+	].join("\n");
+	writeFileSync(source, sourceContent, "utf8");
+	const checkpointDir = join(root, "checkpoint");
+	const checkpoint = createPodaUntrustedCandidateCheckpoint({
+		sourceFile: source,
+		relativePath: "src/poda/observer/observer-model.ts",
+		outputDir: checkpointDir,
+		runId: "poda-first-selfdev-observer-20261216-06",
+		authorizationReference: "PODA-SELFDEV-OBSERVER-006",
+		sourceMissionDir: "synthetic-preserved-r5",
+		preservedEvidenceManifestSha256: "f".repeat(64),
+		checkpointId: "r6-prepare-test-checkpoint",
+		createdAt: "2026-12-16T00:00:00.000Z",
+	});
+	const output = join(root, "prepared");
+	const run = spawnSync(
+		process.execPath,
+		[
+			join(process.cwd(), "dist", "src", "cli.js"),
+			"poda",
+			"mission",
+			"prepare",
+			"--approved-revision",
+			"b".repeat(40),
+			"--source",
+			process.cwd(),
+			"--dependencies",
+			join(process.cwd(), "node_modules"),
+			"--pi-package",
+			"C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+			"--operator",
+			"operator-r6-test",
+			"--authorize",
+			"PODA-SELFDEV-OBSERVER-006",
+			"--r5-checkpoint",
+			checkpointDir,
+			"--output",
+			output,
+			"--json",
+		],
+		{ encoding: "utf8", timeout: 60_000 },
+	);
+	assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+	const plan = JSON.parse(
+		readFileSync(join(output, "poda-first-selfdev-readonly-observer.plan.json"), "utf8"),
+	) as {
+		untrustedCandidateCheckpoint: {
+			checkpointId: string;
+			sourceSha256: string;
+			artifactSha256: string;
+			relativePath: string;
+			authorizedForMission: boolean;
+			untrusted: boolean;
+		} | null;
+		sanitizedWorkspace: { valid: boolean; derivedDataClass: string };
+	};
+	const spec = JSON.parse(
+		readFileSync(join(output, "poda-first-selfdev-readonly-observer.mission.json"), "utf8"),
+	) as {
+		untrustedCandidateCheckpoint?: {
+			sourceSha256: string;
+			artifactSha256: string;
+			relativePath: string;
+			authorizedForMission: boolean;
+			untrusted: boolean;
+		};
+		turns: Array<{ prompt: string }>;
+	};
+	assert.equal(plan.sanitizedWorkspace.valid, true);
+	assert.equal(plan.sanitizedWorkspace.derivedDataClass, "D0");
+	assert.equal(plan.untrustedCandidateCheckpoint?.checkpointId, checkpoint.checkpointId);
+	assert.equal(plan.untrustedCandidateCheckpoint?.sourceSha256, checkpoint.provenance.sourceSha256);
+	assert.equal(plan.untrustedCandidateCheckpoint?.artifactSha256, checkpoint.artifactSha256);
+	assert.equal(plan.untrustedCandidateCheckpoint?.relativePath, "src/poda/observer/observer-model.ts");
+	assert.equal(plan.untrustedCandidateCheckpoint?.authorizedForMission, true);
+	assert.equal(plan.untrustedCandidateCheckpoint?.untrusted, true);
+	assert.equal(spec.untrustedCandidateCheckpoint?.sourceSha256, checkpoint.provenance.sourceSha256);
+	assert.equal(spec.untrustedCandidateCheckpoint?.artifactSha256, checkpoint.artifactSha256);
+	assert.equal(spec.untrustedCandidateCheckpoint?.authorizedForMission, true);
+	assert.equal(spec.untrustedCandidateCheckpoint?.untrusted, true);
+	assert.match(spec.turns[0].prompt, /mission-authorized untrusted partial checkpoint/);
+	assert.equal(
+		readFileSync(join(output, "workspace", "src", "poda", "observer", "observer-model.ts"), "utf8"),
+		sourceContent,
+	);
+	const badCheckpointDir = join(root, "bad-checkpoint");
+	mkdirSync(badCheckpointDir, { recursive: true });
+	const badOutput = join(root, "prepared-bad");
+	const badRun = spawnSync(
+		process.execPath,
+		[
+			join(process.cwd(), "dist", "src", "cli.js"),
+			"poda",
+			"mission",
+			"prepare",
+			"--approved-revision",
+			"b".repeat(40),
+			"--source",
+			process.cwd(),
+			"--dependencies",
+			join(process.cwd(), "node_modules"),
+			"--pi-package",
+			"C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+			"--r5-checkpoint",
+			badCheckpointDir,
+			"--output",
+			badOutput,
+			"--json",
+		],
+		{ encoding: "utf8", timeout: 60_000 },
+	);
+	assert.notEqual(badRun.status, 0);
+});

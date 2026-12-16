@@ -218,6 +218,14 @@ export interface PodaObserverMissionBuildOptions {
 	readonly operatorId: string;
 	readonly authorizationReference: string;
 	readonly activation: PodaLiveActivationEnvelope | null;
+	readonly untrustedCandidateCheckpoint?: {
+		readonly checkpointId: string;
+		readonly sourceSha256: string;
+		readonly artifactSha256: string;
+		readonly relativePath: string;
+		readonly authorizedForMission: true;
+		readonly untrusted: true;
+	} | null;
 }
 
 function observerCriteria(missionId: string): PodaVerifierCriteria {
@@ -373,7 +381,7 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 					},
 				],
 				prompt:
-					"Work unit 1 of 7 (responsibility fragment: pure helpers). Read only " + observerReadRange(PODA_OBSERVER_READ_RANGES.foundation) + " with the read tool's offset and limit; do not read whole files, docs/poda/poda-mission-contract.md, package.json or tsconfig.json. Create a small initial src/poda/observer/observer-model.ts with only the passive pure helper foundation: PodaObserverKnown constructors and known-or-unknown helpers and safe terminal/HTML escaping helpers (deterministic fixtures belong to the next unit); no I/O, inference, network, child processes, timers or state writes. Do not implement buildObserverView or applyJournalEvent in this turn and keep this initial write small; later work units edit the same file incrementally. Use only the provided read/write/edit file tools and write only src/poda/observer/observer-model.ts. The controller runs partial unit checks (not final acceptance) and protected verification after later units.",
+					"Work unit 1 of 7 (responsibility fragment: pure helpers). Read only " + observerReadRange(PODA_OBSERVER_READ_RANGES.foundation) + " with the read tool's offset and limit; do not read whole files, docs/poda/poda-mission-contract.md, package.json or tsconfig.json. If src/poda/observer/observer-model.ts already exists as the mission-authorized untrusted partial checkpoint, treat it as untrusted input, validate it against the contract, preserve its valid passive helper foundation and extend it incrementally; do not overwrite or discard it. Otherwise create a small initial src/poda/observer/observer-model.ts with only the passive pure helper foundation: PodaObserverKnown constructors and known-or-unknown helpers and safe terminal/HTML escaping helpers (deterministic fixtures belong to the next unit); no I/O, inference, network, child processes, timers or state writes. Do not implement buildObserverView or applyJournalEvent in this turn and keep this initial write/update small; later work units edit the same file incrementally. Use only the provided read/write/edit file tools and write only src/poda/observer/observer-model.ts. The controller runs partial unit checks (not final acceptance) and protected verification after later units.",
 			},
 			{
 				workUnitId: "observer-build-view",
@@ -528,6 +536,15 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 			},
 		},
 		cancelAfterMs: null,
+		...(options.untrustedCandidateCheckpoint
+			? {
+					untrustedCandidateCheckpoint: {
+						...options.untrustedCandidateCheckpoint,
+						authorizedForMission: true as const,
+						untrusted: true as const,
+					},
+				}
+			: {}),
 	};
 }
 

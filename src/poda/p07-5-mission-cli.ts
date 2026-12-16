@@ -12,6 +12,10 @@ import { join, resolve } from "node:path";
 import { getIduHome } from "../config-defaults.js";
 import { PODA_V01_UI_DECISIONS } from "./p07-v01-transition.js";
 import { buildPodaSanitizedWorkspace, describeSanitizedWorkspace } from "./p07-5-sanitized-workspace.js";
+import {
+	materializePodaUntrustedCandidateCheckpoint,
+	validatePodaUntrustedCandidateCheckpoint,
+} from "./p07-5-untrusted-candidate-checkpoint.js";
 import { runPodaV01Mission, type PodaV01MissionSpec } from "./p07-5-mission-runtime.js";
 import { validatePodaMissionContract } from "./poda-mission-contract.js";
 import {
@@ -89,9 +93,10 @@ function printMissionHelp(): void {
 			"      Offline rehearsal (no real provider): --offline-rehearsal --offline-fixture <file>",
 			"      with --authorization-file <file> --credential-stdin; scripted upstream only.",
 			"",
-			"  prepare [--output <dir>] [--source <repo>] [--approved-revision <sha>] [--json]",
+			"  prepare [--output <dir>] [--source <repo>] [--approved-revision <sha>] [--r5-checkpoint <dir>] [--json]",
 			"      Create the sanitized observer dependency closure and the non-executed first",
 			"      mission. Without --approved-revision only the plan is written.",
+			"      --r5-checkpoint explicitly authorizes reusing the sanitized untrusted R5 partial candidate.",
 			"",
 			"  prepare-live --approved-revision <sha> [--operator <id>] [--authorize <ref>] [--output <dir>] [--json]",
 			"      Prepare the minimal synthetic D0 LIVE contract and inactive activation template.",
@@ -297,6 +302,7 @@ function prepareFirstMission(args: string[]): number {
 	const sourceRepo = resolve(getOpt(args, "--source") ?? process.cwd());
 	const verifierRepo = resolve(getOpt(args, "--verifier-repo") ?? sourceRepo);
 	const approvedRevision = getOpt(args, "--approved-revision")?.trim() ?? "";
+	const r5CheckpointDir = getOpt(args, "--r5-checkpoint")?.trim() ?? "";
 	const asJson = args.includes("--json");
 	if (approvedRevision && !/^[0-9a-f]{40}$/i.test(approvedRevision)) {
 		console.error("prepare requires --approved-revision <full 40-hex commit SHA> for all revision fields");
@@ -307,6 +313,42 @@ function prepareFirstMission(args: string[]): number {
 		outputDir: join(outputDir, "workspace"),
 		plan: PODA_OBSERVER_WORKSPACE_PLAN,
 	});
+	let untrustedCandidateCheckpoint: {
+		checkpointId: string;
+		sourceSha256: string;
+		artifactSha256: string;
+		relativePath: string;
+		authorizedForMission: true;
+		untrusted: true;
+	} | null = null;
+	if (r5CheckpointDir) {
+		if (!sanitized.valid) {
+			console.error("prepare cannot materialize the R5 checkpoint into an invalid sanitized workspace");
+			return 2;
+		}
+		const validation = validatePodaUntrustedCandidateCheckpoint({
+			checkpointDir: resolve(r5CheckpointDir),
+			expectedSourceSha256: null,
+		});
+		if (!validation.valid || !validation.checkpoint || !validation.sourceSha256) {
+			console.error(`R5 candidate checkpoint rejected: ${validation.reasons.join("; ")}`);
+			return 2;
+		}
+		const materialized = materializePodaUntrustedCandidateCheckpoint({
+			checkpointDir: resolve(r5CheckpointDir),
+			targetWorkspaceDir: sanitized.outputDir,
+			authorized: true,
+			expectedSourceSha256: validation.sourceSha256,
+		});
+		untrustedCandidateCheckpoint = {
+			checkpointId: validation.checkpoint.checkpointId,
+			sourceSha256: materialized.sourceSha256,
+			artifactSha256: validation.checkpoint.artifactSha256,
+			relativePath: validation.checkpoint.provenance.sourceRelativePath,
+			authorizedForMission: true,
+			untrusted: true,
+		};
+	}
 	const planFile = join(outputDir, "poda-first-selfdev-readonly-observer.plan.json");
 	const missionFile = join(outputDir, "poda-first-selfdev-readonly-observer.mission.json");
 	const appData = process.env.APPDATA ?? "";
@@ -351,6 +393,7 @@ function prepareFirstMission(args: string[]): number {
 			operatorId,
 			authorizationReference,
 			activation: null,
+			untrustedCandidateCheckpoint,
 		});
 		specForPlan = spec;
 		const missionBytes = Buffer.from(`${JSON.stringify(spec, null, 2)}\n`, "utf8");
@@ -437,6 +480,7 @@ function prepareFirstMission(args: string[]): number {
 			"node /verifier/observer-acceptance.cjs --tag {{RANDOM_TAG}}",
 		],
 		uiDecisions: PODA_V01_UI_DECISIONS,
+		untrustedCandidateCheckpoint,
 		sanitizedWorkspace: {
 			valid: sanitized.valid,
 			outputDir: sanitized.outputDir,

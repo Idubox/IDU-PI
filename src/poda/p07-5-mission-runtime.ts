@@ -235,6 +235,14 @@ export interface PodaV01MissionSpec {
 		readonly files: Readonly<Record<string, string>>;
 	};
 	readonly cancelAfterMs?: number | null;
+	readonly untrustedCandidateCheckpoint?: {
+		readonly checkpointId: string;
+		readonly sourceSha256: string;
+		readonly artifactSha256: string;
+		readonly relativePath: string;
+		readonly authorizedForMission: true;
+		readonly untrusted: true;
+	};
 	readonly cancelWhen?:
 		| { readonly when: "broker_active" }
 		| { readonly when: "after_first_request"; readonly delayMs?: number }

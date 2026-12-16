@@ -688,7 +688,14 @@ test("H09 observer prepare links operator/authorization, emits activation templa
 	assert.equal(spec.contextAdministration?.enabled, true);
 	assert.equal(spec.contextAdministration?.defaultMinimumOutputTokens, 512);
 	assert.match(plan.workUnitPlan.strategy, /avoid multiple large files|monolithic writes/i);
-	assert.equal(spec.turns.every((turn) => /incremental edit|small edit/i.test(turn.prompt) || /Create (a small initial|src\/poda\/observer|test\/poda-observer)/.test(turn.prompt)), true);
+	assert.equal(
+		spec.turns.every(
+			(turn) =>
+				/incremental edit|small edit/i.test(turn.prompt) ||
+				/create (a small initial|src\/poda\/observer|test\/poda-observer)/i.test(turn.prompt),
+		),
+		true,
+	);
 	const visual = plan.uiDecisions.visualSpecification;
 	assert.match(visual.concept, /PODA Cockpit operational panel in neon.*Gentle Shell/);
 	assert.equal(visual.layout.mainAreaWidthApproxPct, 70);
