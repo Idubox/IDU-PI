@@ -385,11 +385,18 @@ function buildMergedRequest(params: {
 		: useBrokerObservedUsage
 			? "provider_prompt_tokens_inclusive_cache"
 			: "mixed_or_unknown";
+	const resolvedEndpointAcceptance =
+		sanitizeShortText(brokerReasoning?.endpointAcceptance, 64) ??
+		params.endpointAcceptance;
 	const reasoningProvenance: PodaRequestTelemetry["reasoning"]["provenance"] = {
 		requested: "mission_reasoning_profile",
 		parameterSent: broker ? "broker_request_body_capture" : null,
 		endpointAcceptance:
-			broker && brokerReasoning ? "mission_profile_metadata_not_endpoint_verified" : null,
+			broker && brokerReasoning
+				? resolvedEndpointAcceptance === "supported"
+					? "probe_002_preserved_evidence_manifest_http_200_acceptance_off_only"
+					: "mission_profile_metadata_not_endpoint_verified"
+				: null,
 		effectiveEffort:
 			piEffectiveValue !== null ? "pi_assistant_message_providerThinkingLevel" : null,
 		profileSource: provenanceProfileSource,
@@ -423,9 +430,7 @@ function buildMergedRequest(params: {
 			requestedEffort,
 			parameterSent,
 			effectiveEffort,
-			endpointAcceptance:
-				sanitizeShortText(brokerReasoning?.endpointAcceptance, 64) ??
-				params.endpointAcceptance,
+			endpointAcceptance: resolvedEndpointAcceptance,
 			provenance: reasoningProvenance,
 		},
 		usage: {

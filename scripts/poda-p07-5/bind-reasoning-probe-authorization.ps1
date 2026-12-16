@@ -100,18 +100,51 @@ if ($spec.executor.maxOutputTokensPerRequest -ne 8192 -or
 	$plan.outputLimit.scope -ne "per_request_policy_ceiling_not_a_verified_model_capability") {
 	throw "Probe output ceiling must remain the explicit mission-scoped 8192 policy ceiling."
 }
+$expectedEndpointAcceptance = if ($Effort -eq "off") { "supported" } else { "unknown" }
+$expectedWireStatus = if ($Effort -eq "off") { "verified_supported" } else { "candidate_experimental_unverified" }
 if ($spec.executor.reasoning.requested.effort -ne $Effort -or
 	$plan.reasoningProfile.requestedEffort -ne $Effort -or
-	$spec.executor.reasoning.capabilities.verified.endpointReasoningEffortAcceptance -ne "unknown") {
-	throw "Probe reasoning profile mismatch or endpoint capability must remain unknown until real verification."
+	$spec.executor.reasoning.capabilities.verified.endpointReasoningEffortAcceptance -ne $expectedEndpointAcceptance -or
+	$spec.executor.reasoning.capabilities.verified.effectiveEffortObservability -ne "unknown") {
+	throw "Probe reasoning profile mismatch or endpoint acceptance/effective effort evidence changed."
 }
 if ($spec.executor.reasoning.requested.wireParameter.field -ne "reasoning_effort") {
 	throw "Probe reasoning wire parameter field mismatch."
 }
 $expectedWireValue = if ($Effort -eq "off") { "off" } else { "low" }
 if ($spec.executor.reasoning.requested.wireParameter.value -ne $expectedWireValue -or
-	$spec.executor.reasoning.requested.wireParameter.status -ne "candidate_experimental_unverified") {
+	$spec.executor.reasoning.requested.wireParameter.status -ne $expectedWireStatus) {
 	throw "Probe reasoning wire parameter value/status mismatch."
+}
+$expectedManifestSha = "08d82b9943e2aeaabc6a24492f1efcb792be0b3bed6550260f5781fa4172496c"
+$observedEvidence = $spec.executor.reasoning.capabilities.verified.endpointObservationEvidence
+if ($Effort -eq "off") {
+	if ($null -eq $observedEvidence -or
+		$observedEvidence.probeRunId -ne "poda-reasoning-write-probe-20261215-02" -or
+		$observedEvidence.provider -ne "commandcode" -or
+		$observedEvidence.harness -ne "pi" -or
+		$observedEvidence.model -ne "deepseek/deepseek-v4.1-flash" -or
+		$observedEvidence.harnessVersion -ne "1.10.0" -or
+		$observedEvidence.endpoint -ne "https://api.commandcode.ai/provider/v1/chat/completions" -or
+		$observedEvidence.wireParameter.field -ne "reasoning_effort" -or
+		$observedEvidence.wireParameter.value -ne "off" -or
+		$observedEvidence.wireParameter.acceptedHttp -ne $true -or
+		@($observedEvidence.httpStatuses).Count -ne 2 -or
+		@($observedEvidence.httpStatuses)[0] -ne 200 -or
+		@($observedEvidence.httpStatuses)[1] -ne 200 -or
+		@($observedEvidence.reportedReasoningTokens).Count -ne 2 -or
+		@($observedEvidence.reportedReasoningTokens)[0] -ne 0 -or
+		@($observedEvidence.reportedReasoningTokens)[1] -ne 0 -or
+		$observedEvidence.observedBehavior -ne "compatible_with_reasoning_disabled_reported_tokens_zero" -or
+		$observedEvidence.effectiveInternalEffort -ne "unknown" -or
+		$observedEvidence.generalModelReasoningCapabilityDemonstrated -ne $false -or
+		$observedEvidence.otherEffortValuesTested -ne $false -or
+		$observedEvidence.otherProvidersTested -ne $false -or
+		$observedEvidence.preservedEvidenceManifestSha256 -ne $expectedManifestSha) {
+		throw "Probe 002 off endpoint evidence is missing or changed; cannot bind off probe."
+	}
+} elseif ($null -ne $observedEvidence) {
+	throw "Low reasoning effort must not inherit Probe 002 off endpoint evidence."
 }
 if (($spec.missionContract.authorizedPaths -join ",") -ne "temperature.mjs") {
 	throw "Probe authorized paths changed."
@@ -133,6 +166,7 @@ if ($plan.offlineRehearsalNote -notmatch "real_provider") {
 	throw "Plan must not present an offline rehearsal command as executable for real_provider."
 }
 
+$endpointEvidenceManifestSha = if ($Effort -eq "off") { $expectedManifestSha } else { $null }
 $bindingValidation = [ordered]@{
 	schemaVersion = 1
 	validatedAt = (Get-Date).ToUniversalTime().ToString("o")
@@ -148,7 +182,9 @@ $bindingValidation = [ordered]@{
 	policySha256 = $plan.policySha256
 	reasoningProfileId = $plan.reasoningProfile.profileId
 	requestedEffort = $Effort
-	endpointReasoningEffortAcceptance = "unknown"
+	endpointReasoningEffortAcceptance = $expectedEndpointAcceptance
+	effectiveEffortObservability = "unknown"
+	endpointObservationEvidenceManifestSha256 = $endpointEvidenceManifestSha
 	submitCommand = $plan.submitCommand
 	offlineRehearsalScript = $plan.offlineRehearsalScript
 	offlineRehearsalNote = $plan.offlineRehearsalNote
@@ -162,6 +198,10 @@ Write-Output "  revision: $ApprovedRevision"
 Write-Output "  missionSpecSha256: $missionSha"
 Write-Output "  activationTemplateSha256: $activationSha"
 Write-Output "  reasoning profile: $($plan.reasoningProfile.profileId) ($Effort)"
-Write-Output "  endpoint reasoning_effort acceptance: unknown (must be verified by the real probe)"
+if ($Effort -eq "off") {
+	Write-Output "  endpoint reasoning_effort acceptance: supported for off by Probe 002 HTTP 200 evidence (manifest sha256 $expectedManifestSha); effective internal effort remains unknown and other efforts/providers are not extrapolated"
+} else {
+	Write-Output "  endpoint reasoning_effort acceptance: unknown for low (Probe 002 off evidence is not extrapolated)"
+}
 Write-Output "  offline rehearsal (fictitious fixtures): $($plan.offlineRehearsalScript)"
 Write-Output "No real authorization was created and the mission was not run."

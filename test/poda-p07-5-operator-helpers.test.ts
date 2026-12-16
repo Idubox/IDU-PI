@@ -49,15 +49,24 @@ test("operator registry helper validates dynamic historical anchors without stal
 		PODA_REQUIRED_HISTORICAL_RUN_IDS,
 		validatePodaHistoricalAuthorizationRegistry,
 	} = await loadRegistryHelper();
+	assert.ok(
+		PODA_REQUIRED_HISTORICAL_RUN_IDS.includes("poda-reasoning-write-probe-20261215-02"),
+	);
 	const file = writeRegistry(PODA_REQUIRED_HISTORICAL_RUN_IDS.map(registryEntry));
+	const newRunId = "poda-first-selfdev-observer-20261215-05";
+	const newAuthorizationReference = "PODA-SELFDEV-OBSERVER-005";
 	const result = validatePodaHistoricalAuthorizationRegistry({
 		registryPath: file,
-		runId: "poda-reasoning-write-probe-20261215-02",
-		authorizationReference: "PODA-REASONING-WRITE-PROBE-002",
+		runId: newRunId,
+		authorizationReference: newAuthorizationReference,
 	});
-	assert.equal(result.usedCount, 7);
+	assert.equal(result.usedCount, 8);
 	assert.equal(result.validatedDynamicIntegrity, true);
-	assert.equal(result.requiredHistoricalRunIds.length, 7);
+	assert.equal(result.requiredHistoricalRunIds.length, 8);
+	assert.equal(
+		result.requiredHistoricalRunIds.includes("poda-reasoning-write-probe-20261215-02"),
+		true,
+	);
 	assert.match(result.registrySha256, /^[0-9a-f]{64}$/);
 	assert.deepEqual(result.usedRunIds, [...PODA_REQUIRED_HISTORICAL_RUN_IDS]);
 
@@ -68,34 +77,36 @@ test("operator registry helper validates dynamic historical anchors without stal
 	]);
 	const extraResult = validatePodaHistoricalAuthorizationRegistry({
 		registryPath: extraFile,
-		runId: "poda-reasoning-write-probe-20261215-02",
-		authorizationReference: "PODA-REASONING-WRITE-PROBE-002",
+		runId: newRunId,
+		authorizationReference: newAuthorizationReference,
 	});
-	assert.equal(extraResult.usedCount, 8);
+	assert.equal(extraResult.usedCount, 9);
 
 	const missingAnchor = writeRegistry(
-		PODA_REQUIRED_HISTORICAL_RUN_IDS.slice(1).map(registryEntry),
+		PODA_REQUIRED_HISTORICAL_RUN_IDS.filter(
+			(runId) => runId !== "poda-reasoning-write-probe-20261215-02",
+		).map(registryEntry),
 	);
 	assert.throws(
 		() =>
 			validatePodaHistoricalAuthorizationRegistry({
 				registryPath: missingAnchor,
-				runId: "poda-reasoning-write-probe-20261215-02",
-				authorizationReference: "PODA-REASONING-WRITE-PROBE-002",
+				runId: newRunId,
+				authorizationReference: newAuthorizationReference,
 			}),
-		/historical registry anchor missing/,
+		/historical registry anchor missing: poda-reasoning-write-probe-20261215-02/,
 	);
 
 	const reusedRun = writeRegistry([
 		...PODA_REQUIRED_HISTORICAL_RUN_IDS.map(registryEntry),
-		registryEntry("poda-reasoning-write-probe-20261215-02"),
+		registryEntry("poda-first-selfdev-observer-20261215-05"),
 	]);
 	assert.throws(
 		() =>
 			validatePodaHistoricalAuthorizationRegistry({
 				registryPath: reusedRun,
-				runId: "poda-reasoning-write-probe-20261215-02",
-				authorizationReference: "PODA-REASONING-WRITE-PROBE-002",
+				runId: newRunId,
+				authorizationReference: newAuthorizationReference,
 			}),
 		/new RunId already present/,
 	);
@@ -108,8 +119,8 @@ test("operator registry helper validates dynamic historical anchors without stal
 		() =>
 			validatePodaHistoricalAuthorizationRegistry({
 				registryPath: duplicate,
-				runId: "poda-reasoning-write-probe-20261215-02",
-				authorizationReference: "PODA-REASONING-WRITE-PROBE-002",
+				runId: newRunId,
+				authorizationReference: newAuthorizationReference,
 			}),
 		/duplicate authorizationId|duplicate runId/,
 	);

@@ -6,8 +6,11 @@
  * This module keeps announced capabilities, verified capabilities, requested
  * configuration, effective generated configuration and unknown values
  * separate so that "no parameter sent" is never confused with "reasoning
- * disabled". It does not claim CommandCode accepts `reasoning_effort` until a
- * real authorized probe observes that endpoint's behavior.
+ * disabled". Probe 002 (2026-12-15) observed CommandCode HTTP 200 acceptance
+ * of `reasoning_effort: "off"` and reported reasoning tokens 0 on both requests;
+ * that bounded evidence is recorded for `off` only. Effective internal effort
+ * remains unknown, general model reasoning capability is not demonstrated, and
+ * other effort values or providers are not extrapolated.
  */
 export const PODA_REASONING_EFFORTS = Object.freeze([
 	"off",
@@ -29,12 +32,40 @@ export interface PodaReasoningCapabilityClaim {
 	readonly source: string | null;
 }
 
+export interface PodaReasoningEndpointObservationEvidence {
+	readonly probeRunId: string;
+	readonly authorizationReference: string;
+	readonly model: string;
+	readonly provider: "commandcode";
+	readonly harness: "pi";
+	readonly harnessVersion: string;
+	readonly endpoint: "https://api.commandcode.ai/provider/v1/chat/completions";
+	readonly observedDate: string;
+	readonly approvedRevision: string;
+	readonly requestsObserved: number;
+	readonly httpStatuses: readonly number[];
+	readonly wireParameter: {
+		readonly field: "reasoning_effort";
+		readonly value: "off";
+		readonly acceptedHttp: true;
+	};
+	readonly reportedReasoningTokens: readonly number[];
+	readonly observedBehavior: "compatible_with_reasoning_disabled_reported_tokens_zero";
+	readonly effectiveInternalEffort: "unknown";
+	readonly generalModelReasoningCapabilityDemonstrated: false;
+	readonly otherEffortValuesTested: false;
+	readonly otherProvidersTested: false;
+	readonly source: "probe_002_preserved_evidence_manifest";
+	readonly preservedEvidenceManifestSha256: string;
+}
+
 export interface PodaReasoningVerifiedCapabilities extends PodaReasoningCapabilityClaim {
 	readonly piHarnessReasoningControls: PodaCapabilityStatus;
 	readonly piOpenAiReasoningEffortEmission: PodaCapabilityStatus;
 	readonly endpointReasoningEffortAcceptance: PodaCapabilityStatus;
 	readonly effectiveEffortObservability: "observable" | "unknown";
 	readonly acceptanceSource: string | null;
+	readonly endpointObservationEvidence?: PodaReasoningEndpointObservationEvidence | null;
 }
 
 export interface PodaReasoningWireParameterExpectation {
@@ -118,11 +149,13 @@ export const PODA_WRITING_THINKING_LEVEL_MAP: Readonly<
 });
 
 /**
- * CommandCode-specific mapping. CommandCode's OpenAI-compatible provider route
- * rejects reasoning_effort:"none" (HTTP 400) and accepts its own top-level
- * reasoning_effort:"off"; this mapping is scoped only to this profile and does
- * not alter the generic/other-provider mapping above. Endpoint acceptance and
- * effective effort remain unknown until observed for our account in Probe 002.
+ * CommandCode-specific mapping. External precedent reports CommandCode's
+ * OpenAI-compatible provider route rejects reasoning_effort:"none" (HTTP 400)
+ * and accepts its own top-level reasoning_effort:"off"; Probe 002 (2026-12-15)
+ * observed HTTP 200 acceptance of "off" on our account path with reported
+ * reasoning tokens 0. This mapping is scoped only to this profile and does not
+ * alter the generic/other-provider mapping above. Acceptance of low and the
+ * effective internal effort remain unknown.
  */
 export const PODA_COMMANDCODE_THINKING_LEVEL_MAP: Readonly<
 	Record<PodaReasoningEffort, string | null>
@@ -136,14 +169,56 @@ export const PODA_COMMANDCODE_THINKING_LEVEL_MAP: Readonly<
 	max: null,
 });
 
+/**
+ * Bounded observation from Probe 002 (2026-12-15): CommandCode accepted
+ * reasoning_effort:"off" with HTTP 200 on both requests and reported
+ * reasoning tokens 0 on both. This establishes HTTP acceptance for this exact
+ * value under these observed conditions and observed behavior compatible with
+ * reasoning disabled. It does NOT prove the internal effective effort, does
+ * not demonstrate general model reasoning capability, and does not establish
+ * acceptance of low/high/max or any other provider.
+ */
+export const PODA_COMMANDCODE_PROBE_002_OFF_EVIDENCE: PodaReasoningEndpointObservationEvidence =
+	Object.freeze({
+		probeRunId: "poda-reasoning-write-probe-20261215-02",
+		authorizationReference: "PODA-REASONING-WRITE-PROBE-002",
+		model: "deepseek/deepseek-v4.1-flash",
+		provider: "commandcode" as const,
+		harness: "pi" as const,
+		harnessVersion: "1.10.0",
+		endpoint: "https://api.commandcode.ai/provider/v1/chat/completions" as const,
+		observedDate: "2026-12-15",
+		approvedRevision: "ff0eaf3f3df5da8b3cd4fb33a7fd327b366d0add",
+		requestsObserved: 2,
+		httpStatuses: Object.freeze([200, 200]),
+		wireParameter: Object.freeze({
+			field: "reasoning_effort" as const,
+			value: "off",
+			acceptedHttp: true as const,
+		}),
+		reportedReasoningTokens: Object.freeze([0, 0]),
+		observedBehavior: "compatible_with_reasoning_disabled_reported_tokens_zero" as const,
+		effectiveInternalEffort: "unknown" as const,
+		generalModelReasoningCapabilityDemonstrated: false as const,
+		otherEffortValuesTested: false as const,
+		otherProvidersTested: false as const,
+		source: "probe_002_preserved_evidence_manifest" as const,
+		preservedEvidenceManifestSha256:
+			"08d82b9943e2aeaabc6a24492f1efcb792be0b3bed6550260f5781fa4172496c",
+	});
+
 export interface CreatePodaReasoningProfileInput {
 	readonly profileId: string;
 	readonly model: string;
 	readonly harnessVersion?: string;
 	readonly endpointIdentity: string;
 	readonly announced: PodaReasoningCapabilityClaim;
-	readonly verified: Omit<PodaReasoningVerifiedCapabilities, "reasoningEffortParameter"> & {
+	readonly verified: Omit<
+		PodaReasoningVerifiedCapabilities,
+		"reasoningEffortParameter" | "endpointObservationEvidence"
+	> & {
 		readonly reasoningEffortParameter?: PodaCapabilityStatus;
+		readonly endpointObservationEvidence?: PodaReasoningEndpointObservationEvidence | null;
 	};
 	readonly effort: PodaReasoningEffort;
 	readonly modelReasoningFlag: boolean;
@@ -216,7 +291,10 @@ export function createPodaReasoningProfile(
 	if (!unknown.includes("effective_provider_effort")) {
 		unknown.push("effective_provider_effort");
 	}
-	if (verifiedReasoningEffortParameter !== "supported" && !unknown.includes("endpoint_reasoning_effort_acceptance")) {
+	if (
+		input.verified.endpointReasoningEffortAcceptance !== "supported" &&
+		!unknown.includes("endpoint_reasoning_effort_acceptance")
+	) {
 		unknown.push("endpoint_reasoning_effort_acceptance");
 	}
 	return Object.freeze({
@@ -251,6 +329,20 @@ export function createPodaReasoningProfile(
 				endpointReasoningEffortAcceptance: input.verified.endpointReasoningEffortAcceptance,
 				effectiveEffortObservability: input.verified.effectiveEffortObservability,
 				acceptanceSource: input.verified.acceptanceSource,
+				endpointObservationEvidence: input.verified.endpointObservationEvidence
+					? Object.freeze({
+							...input.verified.endpointObservationEvidence,
+							httpStatuses: Object.freeze([
+								...input.verified.endpointObservationEvidence.httpStatuses,
+							]),
+							reportedReasoningTokens: Object.freeze([
+								...input.verified.endpointObservationEvidence.reportedReasoningTokens,
+							]),
+							wireParameter: Object.freeze({
+								...input.verified.endpointObservationEvidence.wireParameter,
+							}),
+						})
+					: null,
 			}),
 			unknown: Object.freeze(unknown),
 		}),
@@ -276,10 +368,18 @@ export function buildPodaCommandCodeReasoningProfile(params: {
 	readonly harnessVersion?: string;
 }): PodaReasoningProfile {
 	const effort = params.effort;
+	const model = params.model ?? "deepseek/deepseek-v4.1-flash";
+	const harnessVersion = params.harnessVersion ?? "1.10.0";
+	// Probe 002 evidence is bounded to this exact model, harness version, provider
+	// and endpoint; never extrapolate it to another model or harness version.
+	const offObservedInProbe002 =
+		effort === "off" &&
+		model === "deepseek/deepseek-v4.1-flash" &&
+		harnessVersion === "1.10.0";
 	return createPodaReasoningProfile({
 		profileId: `commandcode-openai-compatible/${params.effort}`,
-		model: params.model ?? "deepseek/deepseek-v4.1-flash",
-		harnessVersion: params.harnessVersion ?? "1.10.0",
+		model,
+		harnessVersion,
 		endpointIdentity: "commandcode_provider_v1",
 		announced: {
 			// Pi's bundled provider catalog announces reasoning support for the
@@ -293,29 +393,45 @@ export function buildPodaCommandCodeReasoningProfile(params: {
 		},
 		verified: {
 			modelReasoning: "unknown",
-			reasoningEffortParameter: "unknown",
+			reasoningEffortParameter: offObservedInProbe002 ? "supported" : "unknown",
 			supportedEfforts: null,
-			source: "commandcode_endpoint_not_probed_without_real_authorization",
+			source: offObservedInProbe002
+				? "probe_002_commandcode_http_200_reasoning_tokens_zero_observed_2026-12-15_rev_ff0eaf3"
+				: "commandcode_endpoint_not_probed_without_real_authorization_for_this_effort",
 			piHarnessReasoningControls: "supported",
 			piOpenAiReasoningEffortEmission: "supported",
-			endpointReasoningEffortAcceptance: "unknown",
+			endpointReasoningEffortAcceptance: offObservedInProbe002 ? "supported" : "unknown",
 			effectiveEffortObservability: "unknown",
-			acceptanceSource:
-				"pi_1.10.0_openai_completions_inspection_and_offline_simulated_provider_real_pi_capture_only",
+			acceptanceSource: offObservedInProbe002
+				? "probe_002_preserved_evidence_manifest_sha256_08d82b9943e2aeaabc6a24492f1efcb792be0b3bed6550260f5781fa4172496c"
+				: "pi_1.10.0_openai_completions_inspection_and_offline_simulated_provider_real_pi_capture_only",
+			endpointObservationEvidence: offObservedInProbe002
+				? PODA_COMMANDCODE_PROBE_002_OFF_EVIDENCE
+				: null,
 		},
 		effort,
 		modelReasoningFlag: true,
 		thinkingLevelMap: PODA_COMMANDCODE_THINKING_LEVEL_MAP,
 		compatSupportsReasoningEffort: true,
 		wireParameterMode: "explicit",
-		unknown: [
-			"commandcode_endpoint_reasoning_effort_acceptance",
-			"commandcode_model_reasoning_capability",
-			"commandcode_supported_effort_values",
-			"commandcode_effective_effort_observability",
-		],
+		unknown: offObservedInProbe002
+			? [
+					"commandcode_effective_effort_observability",
+					"commandcode_general_model_reasoning_capability_not_demonstrated",
+					"commandcode_supported_effort_values",
+					"commandcode_other_effort_value_acceptance",
+					"commandcode_other_provider_capability",
+				]
+			: [
+					"commandcode_endpoint_reasoning_effort_acceptance",
+					"commandcode_model_reasoning_capability",
+					"commandcode_supported_effort_values",
+					"commandcode_effective_effort_observability",
+				],
 		notes: [
-			"CommandCode-specific profile maps logical off -> reasoning_effort:\"off\" and low -> reasoning_effort:\"low\"; the generic Pi/other-provider off mapping remains unchanged. External precedent (Hermes issue 150566) is not verification of our account; endpoint acceptance and effective effort remain unknown until a real authorized probe observes them.",
+			offObservedInProbe002
+				? "CommandCode-specific profile maps logical off -> reasoning_effort:\"off\" and low -> reasoning_effort:\"low\"; the generic Pi/other-provider off mapping remains unchanged. Probe 002 (2026-12-15, revision ff0eaf3) verified HTTP 200 acceptance of reasoning_effort:\"off\" on both requests and reported reasoning tokens 0 on both, which is compatible with reasoning disabled under these observed conditions; internal effective effort remains unknown, general model reasoning capability is not demonstrated, and low/high/max/other providers are not extrapolated."
+				: "CommandCode-specific profile maps logical off -> reasoning_effort:\"off\" and low -> reasoning_effort:\"low\"; the generic Pi/other-provider off mapping remains unchanged. Probe 002 established HTTP acceptance for off only; acceptance and effective behavior for low remain unknown and are not extrapolated.",
 			"Pi harness reasoning controls and OpenAI-compatible reasoning_effort emission are verified offline with a simulated provider; effective provider effort remains unknown unless the provider supplies observable evidence.",
 			"Writing-task profiles intentionally expose only off and low; this is mission-scoped and not a universal preference.",
 		],

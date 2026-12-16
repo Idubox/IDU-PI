@@ -82,6 +82,111 @@ if ($activation.approvedRevisionSha -ne $ApprovedRevision) {
 	throw "Activation template approvedRevisionSha mismatch."
 }
 if ($activation.policySha256 -ne $plan.policySha256) { throw "Activation template policy hash mismatch." }
+if ($spec.missionContract.missionId -ne "poda-first-selfdev-readonly-observer") { throw "Observer missionId mismatch." }
+if ($plan.policy.policyVersion -ne "poda-observer-readonly/v1" -or
+	$plan.policy.observerIsReadOnly -ne $true -or
+	$plan.policy.observerConsumesInference -ne $false -or
+	$plan.policy.controllerRunsProtectedCommands -ne $true -or
+	$spec.upstream.policy.policyVersion -ne "poda-observer-readonly/v1" -or
+	$spec.upstream.policy.observerIsReadOnly -ne $true) {
+	throw "Observer policy identity/read-only controls changed."
+}
+if ($plan.budget.maxTurns -ne 8 -or $plan.budget.maxGenerativeProcesses -ne 8 -or
+	$plan.budget.maxGrossTokens -ne 400000 -or $plan.budget.maxNewTokens -ne 80000 -or
+	$plan.budget.maxWallClockMs -ne 900000 -or $plan.budget.maxNativeActivityEvents -ne 120 -or
+	$plan.budget.maxAdditionalUsd -ne 0 -or
+	$plan.budget.providerCaps.commandcode.max5hPp -ne 5 -or
+	$plan.budget.providerCaps.commandcode.maxWeeklyPp -ne 2 -or
+	$plan.budget.reserve5hPct -ne 20 -or $plan.budget.reserveWeeklyPct -ne 25) {
+	throw "Observer budget differs from the preserved exact budget."
+}
+if ($spec.executor.maxOutputTokensPerRequest -ne 8192 -or
+	$plan.outputLimit.maxOutputTokensPerRequest -ne 8192 -or
+	$plan.outputLimit.scope -ne "per_request_policy_ceiling_not_a_verified_model_capability") {
+	throw "Observer output ceiling must remain the mission-scoped 8192 policy ceiling."
+}
+if ((@($spec.executor.tools) -join ",") -ne "read,write,edit") { throw "Observer tool set changed." }
+$reasoning = $spec.executor.reasoning
+$verifiedReasoning = $reasoning.capabilities.verified
+$observedEvidence = $verifiedReasoning.endpointObservationEvidence
+if ($reasoning.requested.effort -ne "off" -or
+	$reasoning.requested.wireParameter.field -ne "reasoning_effort" -or
+	$reasoning.requested.wireParameter.value -ne "off" -or
+	$reasoning.requested.wireParameter.status -ne "verified_supported" -or
+	$verifiedReasoning.endpointReasoningEffortAcceptance -ne "supported" -or
+	$verifiedReasoning.effectiveEffortObservability -ne "unknown" -or
+	$verifiedReasoning.modelReasoning -ne "unknown" -or
+	$verifiedReasoning.reasoningEffortParameter -ne "supported" -or
+	$null -ne $verifiedReasoning.supportedEfforts -or
+	$plan.reasoningProfile.profileId -ne "commandcode-openai-compatible/off" -or
+	$plan.reasoningProfile.requestedEffort -ne "off" -or
+	$plan.reasoningProfile.requested.wireParameter.status -ne "verified_supported") {
+	throw "Observer reasoning profile must use the Probe 002 validated off profile with bounded unknowns."
+}
+$expectedManifestSha = "08d82b9943e2aeaabc6a24492f1efcb792be0b3bed6550260f5781fa4172496c"
+if ($null -eq $observedEvidence -or
+	$observedEvidence.probeRunId -ne "poda-reasoning-write-probe-20261215-02" -or
+	$observedEvidence.authorizationReference -ne "PODA-REASONING-WRITE-PROBE-002" -or
+	$observedEvidence.model -ne "deepseek/deepseek-v4.1-flash" -or
+	$observedEvidence.provider -ne "commandcode" -or
+	$observedEvidence.harness -ne "pi" -or
+	$observedEvidence.harnessVersion -ne "1.10.0" -or
+	$observedEvidence.endpoint -ne "https://api.commandcode.ai/provider/v1/chat/completions" -or
+	$observedEvidence.observedDate -ne "2026-12-15" -or
+	$observedEvidence.approvedRevision -ne "ff0eaf3f3df5da8b3cd4fb33a7fd327b366d0add" -or
+	$observedEvidence.requestsObserved -ne 2 -or
+	@($observedEvidence.httpStatuses).Count -ne 2 -or
+	@($observedEvidence.httpStatuses)[0] -ne 200 -or
+	@($observedEvidence.httpStatuses)[1] -ne 200 -or
+	$observedEvidence.wireParameter.field -ne "reasoning_effort" -or
+	$observedEvidence.wireParameter.value -ne "off" -or
+	$observedEvidence.wireParameter.acceptedHttp -ne $true -or
+	@($observedEvidence.reportedReasoningTokens).Count -ne 2 -or
+	@($observedEvidence.reportedReasoningTokens)[0] -ne 0 -or
+	@($observedEvidence.reportedReasoningTokens)[1] -ne 0 -or
+	$observedEvidence.observedBehavior -ne "compatible_with_reasoning_disabled_reported_tokens_zero" -or
+	$observedEvidence.effectiveInternalEffort -ne "unknown" -or
+	$observedEvidence.generalModelReasoningCapabilityDemonstrated -ne $false -or
+	$observedEvidence.otherEffortValuesTested -ne $false -or
+	$observedEvidence.otherProvidersTested -ne $false -or
+	$observedEvidence.source -ne "probe_002_preserved_evidence_manifest" -or
+	$observedEvidence.preservedEvidenceManifestSha256 -ne $expectedManifestSha) {
+	throw "Observer off reasoning evidence is missing or changed; cannot bind R5."
+}
+$unknownReasoning = @($reasoning.capabilities.unknown)
+foreach ($requiredUnknown in @("commandcode_effective_effort_observability", "commandcode_supported_effort_values", "commandcode_other_effort_value_acceptance", "commandcode_other_provider_capability", "effective_provider_effort")) {
+	if ($unknownReasoning -notcontains $requiredUnknown) { throw "Observer reasoning unknown boundary missing: $requiredUnknown" }
+}
+if ($unknownReasoning -contains "commandcode_endpoint_reasoning_effort_acceptance") {
+	throw "Observer off profile must not keep the resolved endpoint acceptance unknown."
+}
+if ($spec.supervisedCycle.enabled -ne $true -or $spec.supervisedCycle.maxAttempts -ne 8 -or
+	@($spec.turns).Count -ne 5 -or
+	$plan.supervisedCycle.maxAttempts -ne 8 -or
+	$plan.workUnitPlan.plannedTurns -ne 5 -or
+	$plan.workUnitPlan.maxAttempts -ne 8 -or
+	@($plan.workUnitPlan.turns).Count -ne 5) {
+	throw "Observer work-unit/supervised-cycle planning changed."
+}
+if ($plan.workUnitPlan.strategy -notmatch "small verifiable work units" -or
+	$plan.workUnitPlan.strategy -notmatch "one-file-per-turn" -or
+	$plan.workUnitPlan.strategy -notmatch "incremental edit" -or
+	$plan.workUnitPlan.strategy -notmatch "3 turns reserved for corrective work" -or
+	$plan.workUnitPlan.strategy -notmatch "avoid multiple large files") {
+	throw "Observer incremental work-unit strategy changed."
+}
+if ($plan.uiDecisions.visualSpecification.concept -notmatch "PODA Cockpit operational panel in neon.*Gentle Shell" -or
+	$plan.uiDecisions.visualSpecification.layout.mainAreaWidthApproxPct -ne 70 -or
+	$plan.uiDecisions.visualSpecification.layout.sidePanelWidthApproxPct -ne 30 -or
+	$plan.uiDecisions.visualSpecification.visualReview.humanUsabilityApprovalRequired -ne $true -or
+	$plan.uiDecisions.visualSpecification.visualReview.separateFromFunctionalVerdict -ne $true) {
+	throw "Observer approved PODA Cockpit visual specification was not preserved."
+}
+if ($plan.sanitizedWorkspace.valid -ne $true -or
+	$plan.sanitizedWorkspace.derivedDataClass -ne "D0" -or
+	@($plan.sanitizedWorkspace.scanFindings).Count -ne 0) {
+	throw "Bound observer sanitized workspace is not valid D0."
+}
 if ($plan.submitCommand -match "(?<![A-Za-z0-9_-])idu-pi(?![A-Za-z0-9_-])" -or
 	$plan.submitCommand -notmatch "node `".*dist.src.cli\.js`" poda mission run") {
 	throw "submitCommand must use local node dist/src/cli.js from the explicit worktree, not the idu-pi shim."
@@ -108,6 +213,15 @@ $bindingValidation = [ordered]@{
 	missionSpecSha256 = $missionSha
 	activationTemplateSha256 = $activationSha
 	policySha256 = $plan.policySha256
+	reasoningProfileId = $plan.reasoningProfile.profileId
+	requestedEffort = "off"
+	endpointReasoningEffortAcceptance = "supported"
+	effectiveEffortObservability = "unknown"
+	endpointObservationEvidenceManifestSha256 = $expectedManifestSha
+	budgetMaxTurns = 8
+	budgetMaxGrossTokens = 400000
+	budgetMaxNewTokens = 80000
+	workUnitPlan = $plan.workUnitPlan
 	submitCommand = $plan.submitCommand
 	offlineRehearsalScript = $plan.offlineRehearsalScript
 	offlineRehearsalNote = $plan.offlineRehearsalNote
@@ -121,6 +235,8 @@ Write-Output "  revision: $ApprovedRevision"
 Write-Output "  missionSpecSha256: $missionSha"
 Write-Output "  activationTemplateSha256: $activationSha"
 Write-Output "  policySha256: $($plan.policySha256)"
+Write-Output "  reasoning profile: $($plan.reasoningProfile.profileId) (HTTP acceptance supported for off only by Probe 002 manifest $expectedManifestSha; effective internal effort unknown; other efforts/providers not extrapolated)"
+Write-Output "  work units: 5 planned within 8 attempts (3 corrective turns reserved)"
 Write-Output "  submitCommand: $($plan.submitCommand)"
 Write-Output "  offline rehearsal (fictitious fixtures): $($plan.offlineRehearsalScript)"
 Write-Output "No real authorization was created and the mission was not run."

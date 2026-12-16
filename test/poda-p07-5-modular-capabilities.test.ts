@@ -138,19 +138,79 @@ test("Phase A modular reasoning profiles separate announced, verified, requested
 	assert.equal(off.requested.effort, "off");
 	assert.equal(off.requested.wireParameter?.field, "reasoning_effort");
 	assert.equal(off.requested.wireParameter?.value, "off");
-	assert.equal(off.requested.wireParameter?.status, "candidate_experimental_unverified");
+	assert.equal(off.requested.wireParameter?.status, "verified_supported");
 	assert.equal(low.requested.effort, "low");
 	assert.equal(low.requested.wireParameter?.value, "low");
+	assert.equal(low.requested.wireParameter?.status, "candidate_experimental_unverified");
 	assert.equal(PODA_WRITING_THINKING_LEVEL_MAP.off, "none");
 	assert.equal(PODA_COMMANDCODE_THINKING_LEVEL_MAP.off, "off");
 	assert.equal(PODA_COMMANDCODE_THINKING_LEVEL_MAP.low, "low");
 	assert.equal(off.pi.thinkingLevelMap.off, "off");
 	assert.equal(off.pi.thinkingLevelMap.low, "low");
-	assert.equal(off.capabilities.verified.endpointReasoningEffortAcceptance, "unknown");
+	assert.equal(off.capabilities.verified.endpointReasoningEffortAcceptance, "supported");
+	assert.equal(off.capabilities.verified.reasoningEffortParameter, "supported");
+	assert.equal(off.capabilities.verified.modelReasoning, "unknown");
+	assert.equal(off.capabilities.verified.effectiveEffortObservability, "unknown");
 	assert.equal(off.capabilities.verified.piOpenAiReasoningEffortEmission, "supported");
 	assert.match(String(off.capabilities.announced.source), /not_commandcode_endpoint/);
-	assert.ok(off.capabilities.unknown.includes("commandcode_endpoint_reasoning_effort_acceptance"));
+	assert.equal(off.capabilities.unknown.includes("commandcode_endpoint_reasoning_effort_acceptance"), false);
+	assert.ok(off.capabilities.unknown.includes("commandcode_effective_effort_observability"));
+	assert.ok(off.capabilities.unknown.includes("commandcode_supported_effort_values"));
+	assert.ok(off.capabilities.unknown.includes("commandcode_other_effort_value_acceptance"));
 	assert.ok(off.capabilities.unknown.includes("effective_provider_effort"));
+	assert.ok(off.notes.some((note) => /Probe 002/.test(note)));
+	assert.equal(low.capabilities.verified.endpointReasoningEffortAcceptance, "unknown");
+	assert.equal(low.capabilities.verified.reasoningEffortParameter, "unknown");
+	assert.equal(low.capabilities.verified.endpointObservationEvidence, null);
+	assert.ok(low.capabilities.unknown.includes("commandcode_endpoint_reasoning_effort_acceptance"));
+	assert.ok(low.capabilities.unknown.includes("effective_provider_effort"));
+	const evidence = off.capabilities.verified.endpointObservationEvidence;
+	assert.ok(evidence);
+	assert.equal(evidence.probeRunId, "poda-reasoning-write-probe-20261215-02");
+	assert.equal(evidence.authorizationReference, "PODA-REASONING-WRITE-PROBE-002");
+	assert.equal(evidence.model, "deepseek/deepseek-v4.1-flash");
+	assert.equal(evidence.provider, "commandcode");
+	assert.equal(evidence.harness, "pi");
+	assert.equal(evidence.harnessVersion, "1.10.0");
+	assert.equal(evidence.endpoint, "https://api.commandcode.ai/provider/v1/chat/completions");
+	assert.equal(evidence.observedDate, "2026-12-15");
+	assert.equal(evidence.approvedRevision, "ff0eaf3f3df5da8b3cd4fb33a7fd327b366d0add");
+	assert.equal(evidence.requestsObserved, 2);
+	assert.deepEqual([...evidence.httpStatuses], [200, 200]);
+	assert.equal(evidence.wireParameter.field, "reasoning_effort");
+	assert.equal(evidence.wireParameter.value, "off");
+	assert.equal(evidence.wireParameter.acceptedHttp, true);
+	assert.deepEqual([...evidence.reportedReasoningTokens], [0, 0]);
+	assert.equal(evidence.observedBehavior, "compatible_with_reasoning_disabled_reported_tokens_zero");
+	assert.equal(evidence.effectiveInternalEffort, "unknown");
+	assert.equal(evidence.generalModelReasoningCapabilityDemonstrated, false);
+	assert.equal(evidence.otherEffortValuesTested, false);
+	assert.equal(evidence.otherProvidersTested, false);
+	assert.equal(evidence.source, "probe_002_preserved_evidence_manifest");
+	assert.equal(
+		evidence.preservedEvidenceManifestSha256,
+		"08d82b9943e2aeaabc6a24492f1efcb792be0b3bed6550260f5781fa4172496c",
+	);
+	const otherModel = buildPodaCommandCodeReasoningProfile({
+		effort: "off",
+		model: "other/model",
+	});
+	assert.equal(otherModel.capabilities.verified.endpointReasoningEffortAcceptance, "unknown");
+	assert.equal(otherModel.capabilities.verified.endpointObservationEvidence, null);
+	assert.equal(otherModel.requested.wireParameter?.status, "candidate_experimental_unverified");
+	const otherHarnessVersion = buildPodaCommandCodeReasoningProfile({
+		effort: "off",
+		harnessVersion: "1.9.0",
+	});
+	assert.equal(
+		otherHarnessVersion.capabilities.verified.endpointReasoningEffortAcceptance,
+		"unknown",
+	);
+	assert.equal(otherHarnessVersion.capabilities.verified.endpointObservationEvidence, null);
+	assert.equal(
+		otherHarnessVersion.requested.wireParameter?.status,
+		"candidate_experimental_unverified",
+	);
 	assert.equal(off.pi.modelReasoningFlag, true);
 	assert.equal(off.pi.thinkingLevelMap.minimal, null);
 	assert.equal(off.pi.compat.supportsReasoningEffort, true);
@@ -192,6 +252,39 @@ test("Phase A modular reasoning profiles separate announced, verified, requested
 	});
 	assert.equal(observedValue.observed.effectiveEffort.status, "observed");
 	assert.equal(observedValue.observed.effectiveEffort.value, "low");
+});
+
+test("Phase A Probe 002 off acceptance provenance stays bounded and effective effort remains unknown", () => {
+	const merged = mergePodaTurnRequestTelemetry({
+		piObservations: [piObservation({ observedProviderThinkingLevel: null })],
+		brokerRecords: [
+			brokerRecord({
+				reasoning: {
+					requestedEffort: "off",
+					parameterSent: {
+						present: true,
+						field: "reasoning_effort",
+						value: "off",
+						fields: [{ field: "reasoning_effort", value: "off" }],
+					},
+					effectiveEffort: { status: "unknown", value: null, source: null },
+					endpointAcceptance: "supported",
+				},
+			}),
+		],
+		requestedEffort: "off",
+		configuredMaxOutputTokensPerRequest: 8192,
+		endpointAcceptance: "supported",
+	});
+	assert.equal(merged.length, 1);
+	const record = merged[0]!;
+	assert.equal(record.reasoning.endpointAcceptance, "supported");
+	assert.equal(
+		record.reasoning.provenance.endpointAcceptance,
+		"probe_002_preserved_evidence_manifest_http_200_acceptance_off_only",
+	);
+	assert.equal(record.reasoning.parameterSent?.value, "off");
+	assert.equal(record.reasoning.effectiveEffort.status, "unknown");
 });
 
 test("Phase F R3 fixture: length after successful reads is generation_limit_exhausted per request and not masked by earlier tool activity", () => {

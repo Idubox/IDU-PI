@@ -162,7 +162,10 @@ try {
 	if (Test-Path -LiteralPath (Join-Path $outputRoot "bound\poda-reasoning-write-probe-d0.mission.json")) {
 		$spec = Get-Content -LiteralPath (Join-Path $outputRoot "bound\poda-reasoning-write-probe-d0.mission.json") -Raw | ConvertFrom-Json
 		if ($spec.executor.reasoning.requested.effort -ne "off" -or $spec.executor.reasoning.requested.wireParameter.value -ne "off") { throw "Probe 002 CommandCode off mapping mismatch." }
-		if ($spec.executor.reasoning.capabilities.verified.endpointReasoningEffortAcceptance -ne "unknown") { throw "Endpoint acceptance must remain unknown." }
+		if ($spec.executor.reasoning.capabilities.verified.endpointReasoningEffortAcceptance -ne "supported") { throw "Off endpoint acceptance evidence mismatch." }
+		if ($spec.executor.reasoning.requested.wireParameter.status -ne "verified_supported") { throw "Off wire parameter status mismatch." }
+		$evidence = $spec.executor.reasoning.capabilities.verified.endpointObservationEvidence
+		if ($null -eq $evidence -or $evidence.effectiveInternalEffort -ne "unknown" -or $evidence.generalModelReasoningCapabilityDemonstrated -ne $false -or $evidence.otherEffortValuesTested -ne $false -or $evidence.preservedEvidenceManifestSha256 -ne "08d82b9943e2aeaabc6a24492f1efcb792be0b3bed6550260f5781fa4172496c") { throw "Off endpoint evidence boundary mismatch." }
 	}
 	$registryShaAfter = if (Test-Path -LiteralPath $registryPath) {
 		(Get-FileHash -LiteralPath $registryPath -Algorithm SHA256).Hash.ToLowerInvariant()

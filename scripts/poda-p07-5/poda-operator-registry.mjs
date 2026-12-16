@@ -15,6 +15,7 @@ export const PODA_REQUIRED_HISTORICAL_RUN_IDS = Object.freeze([
 	"poda-first-selfdev-observer-20261215-03",
 	"poda-first-selfdev-observer-20261215-04",
 	"poda-reasoning-write-probe-20261215-01",
+	"poda-reasoning-write-probe-20261215-02",
 ]);
 
 export function validatePodaHistoricalAuthorizationRegistry(params) {

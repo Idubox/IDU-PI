@@ -481,12 +481,18 @@ const prepareChecks = {
 		preparedSpec.executor?.maxOutputTokensPerRequest === 8192 &&
 		preparePlan?.outputLimit?.maxOutputTokensPerRequest === 8192 &&
 		preparePlan?.outputLimit?.scope === "per_request_policy_ceiling_not_a_verified_model_capability",
-	prepare_reasoning_profile_off_unknown_endpoint:
+	prepare_reasoning_profile_off_probe002_evidence:
 		preparedSpec.executor?.reasoning?.requested?.effort === "off" &&
 		preparedSpec.executor?.reasoning?.requested?.wireParameter?.field === "reasoning_effort" &&
 		preparedSpec.executor?.reasoning?.requested?.wireParameter?.value === "off" &&
-		preparedSpec.executor?.reasoning?.requested?.wireParameter?.status === "candidate_experimental_unverified" &&
-		preparedSpec.executor?.reasoning?.capabilities?.verified?.endpointReasoningEffortAcceptance === "unknown" &&
+		preparedSpec.executor?.reasoning?.requested?.wireParameter?.status === "verified_supported" &&
+		preparedSpec.executor?.reasoning?.capabilities?.verified?.endpointReasoningEffortAcceptance === "supported" &&
+		preparedSpec.executor?.reasoning?.capabilities?.verified?.effectiveEffortObservability === "unknown" &&
+		preparedSpec.executor?.reasoning?.capabilities?.verified?.endpointObservationEvidence?.effectiveInternalEffort === "unknown" &&
+		preparedSpec.executor?.reasoning?.capabilities?.verified?.endpointObservationEvidence?.generalModelReasoningCapabilityDemonstrated === false &&
+		preparedSpec.executor?.reasoning?.capabilities?.verified?.endpointObservationEvidence?.otherEffortValuesTested === false &&
+		preparedSpec.executor?.reasoning?.capabilities?.verified?.endpointObservationEvidence?.preservedEvidenceManifestSha256 ===
+			"08d82b9943e2aeaabc6a24492f1efcb792be0b3bed6550260f5781fa4172496c" &&
 		preparePlan?.reasoningProfile?.requestedEffort === "off",
 	prepare_independent_programming_task:
 		JSON.stringify(preparedSpec.missionContract.authorizedPaths) === JSON.stringify(["temperature.mjs"]) &&

@@ -94,6 +94,34 @@ const preparedPlanPath = join(preparedDir, "poda-first-selfdev-readonly-observer
 const preparedMissionPath = join(preparedDir, "poda-first-selfdev-readonly-observer.mission.json");
 const preparedActivationPath = join(preparedDir, "poda-first-selfdev-readonly-observer.activation-template.json");
 const preparedSpec = JSON.parse(readFileSync(preparedMissionPath, "utf8"));
+function observerReasoningProfileHasProbe002OffEvidence() {
+	const profile = preparedSpec.executor?.reasoning;
+	const verified = profile?.capabilities?.verified;
+	const observed = verified?.endpointObservationEvidence;
+	return (
+		profile?.requested?.effort === "off" &&
+		profile?.requested?.wireParameter?.field === "reasoning_effort" &&
+		profile?.requested?.wireParameter?.value === "off" &&
+		profile?.requested?.wireParameter?.status === "verified_supported" &&
+		verified?.endpointReasoningEffortAcceptance === "supported" &&
+		verified?.effectiveEffortObservability === "unknown" &&
+		verified?.modelReasoning === "unknown" &&
+		verified?.reasoningEffortParameter === "supported" &&
+		verified?.supportedEfforts === null &&
+		observed?.probeRunId === "poda-reasoning-write-probe-20261215-02" &&
+		observed?.provider === "commandcode" &&
+		observed?.harness === "pi" &&
+		observed?.wireParameter?.field === "reasoning_effort" &&
+		observed?.wireParameter?.value === "off" &&
+		observed?.wireParameter?.acceptedHttp === true &&
+		observed?.effectiveInternalEffort === "unknown" &&
+		observed?.generalModelReasoningCapabilityDemonstrated === false &&
+		observed?.otherEffortValuesTested === false &&
+		observed?.otherProvidersTested === false &&
+		observed?.preservedEvidenceManifestSha256 ===
+			"08d82b9943e2aeaabc6a24492f1efcb792be0b3bed6550260f5781fa4172496c"
+	);
+}
 
 // 2) Extract the controlled valid observer fixture from the acceptance test
 // (same fixture used by the protected acceptance test; no repo implementation).
@@ -369,8 +397,7 @@ const scenarios = {};
 					(request) => request.maxTokens?.requested === 8192 && request.maxTokens?.effective <= 8192,
 				),
 			reasoning_profile_and_wire_capture:
-				preparedSpec.executor?.reasoning?.requested?.effort === "off" &&
-				preparedSpec.executor?.reasoning?.capabilities?.verified?.endpointReasoningEffortAcceptance === "unknown" &&
+				observerReasoningProfileHasProbe002OffEvidence() &&
 				(result?.broker?.requests ?? []).length > 0 &&
 				(result?.broker?.requests ?? [])
 					.filter((request) => request.status === "completed")
@@ -532,9 +559,7 @@ const prepareChecks = {
 		preparePlan?.outputLimit?.maxOutputTokensPerRequest === 8192 &&
 		preparePlan?.outputLimit?.scope === "per_request_policy_ceiling_not_a_verified_model_capability",
 	prepare_reasoning_profile_work_units:
-		preparedSpec.executor?.reasoning?.requested?.effort === "off" &&
-		preparedSpec.executor?.reasoning?.requested?.wireParameter?.value === "off" &&
-		preparedSpec.executor?.reasoning?.capabilities?.verified?.endpointReasoningEffortAcceptance === "unknown" &&
+		observerReasoningProfileHasProbe002OffEvidence() &&
 		preparedSpec.turns?.length === 5 &&
 		preparePlan?.workUnitPlan?.plannedTurns === 5 &&
 		preparePlan?.workUnitPlan?.maxAttempts === 8,

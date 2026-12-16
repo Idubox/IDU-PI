@@ -514,7 +514,19 @@ test("H09 observer prepare links operator/authorization, emits activation templa
 			profileId: string;
 			requestedEffort: string;
 			requested: { effort: string; wireParameter: { field: string; value: string; status: string } | null };
-			capabilities: { unknown: string[]; verified: { endpointReasoningEffortAcceptance: string } };
+			capabilities: {
+				unknown: string[];
+				verified: {
+					endpointReasoningEffortAcceptance: string;
+					effectiveEffortObservability: string;
+					endpointObservationEvidence?: {
+						effectiveInternalEffort?: string;
+						generalModelReasoningCapabilityDemonstrated?: boolean;
+						otherEffortValuesTested?: boolean;
+						preservedEvidenceManifestSha256?: string;
+					} | null;
+				};
+			};
 		};
 		workUnitPlan: {
 			plannedTurns: number;
@@ -545,7 +557,19 @@ test("H09 observer prepare links operator/authorization, emits activation templa
 			reasoning: {
 				profileId: string;
 				requested: { effort: string; wireParameter: { field: string; value: string; status: string } | null };
-				capabilities: { verified: { endpointReasoningEffortAcceptance: string }; unknown: string[] };
+				capabilities: {
+					verified: {
+						endpointReasoningEffortAcceptance: string;
+						effectiveEffortObservability: string;
+						endpointObservationEvidence?: {
+							effectiveInternalEffort?: string;
+							generalModelReasoningCapabilityDemonstrated?: boolean;
+							otherEffortValuesTested?: boolean;
+							preservedEvidenceManifestSha256?: string;
+						} | null;
+					};
+					unknown: string[];
+				};
 				pi: { modelReasoningFlag: boolean; compat: { supportsReasoningEffort: boolean; thinkingFormat: string } };
 			};
 		};
@@ -584,9 +608,19 @@ test("H09 observer prepare links operator/authorization, emits activation templa
 	assert.equal(spec.executor.reasoning.requested.effort, "off");
 	assert.equal(spec.executor.reasoning.requested.wireParameter?.field, "reasoning_effort");
 	assert.equal(spec.executor.reasoning.requested.wireParameter?.value, "off");
-	assert.equal(spec.executor.reasoning.requested.wireParameter?.status, "candidate_experimental_unverified");
-	assert.equal(spec.executor.reasoning.capabilities.verified.endpointReasoningEffortAcceptance, "unknown");
-	assert.ok(spec.executor.reasoning.capabilities.unknown.includes("commandcode_endpoint_reasoning_effort_acceptance"));
+	assert.equal(spec.executor.reasoning.requested.wireParameter?.status, "verified_supported");
+	assert.equal(spec.executor.reasoning.capabilities.verified.endpointReasoningEffortAcceptance, "supported");
+	assert.equal(spec.executor.reasoning.capabilities.verified.effectiveEffortObservability, "unknown");
+	assert.equal(spec.executor.reasoning.capabilities.verified.endpointObservationEvidence?.effectiveInternalEffort, "unknown");
+	assert.equal(spec.executor.reasoning.capabilities.verified.endpointObservationEvidence?.generalModelReasoningCapabilityDemonstrated, false);
+	assert.equal(spec.executor.reasoning.capabilities.verified.endpointObservationEvidence?.otherEffortValuesTested, false);
+	assert.equal(
+		spec.executor.reasoning.capabilities.verified.endpointObservationEvidence?.preservedEvidenceManifestSha256,
+		"08d82b9943e2aeaabc6a24492f1efcb792be0b3bed6550260f5781fa4172496c",
+	);
+	assert.equal(spec.executor.reasoning.capabilities.unknown.includes("commandcode_endpoint_reasoning_effort_acceptance"), false);
+	assert.ok(spec.executor.reasoning.capabilities.unknown.includes("commandcode_effective_effort_observability"));
+	assert.ok(spec.executor.reasoning.capabilities.unknown.includes("commandcode_other_effort_value_acceptance"));
 	assert.equal(spec.executor.reasoning.pi.modelReasoningFlag, true);
 	assert.equal(spec.executor.reasoning.pi.compat.supportsReasoningEffort, true);
 	assert.equal(spec.executor.reasoning.pi.compat.thinkingFormat, "openai");

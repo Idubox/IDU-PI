@@ -1,7 +1,9 @@
-# PODA P07.5 — Probe 001 diagnosis and Probe 002 preparation
+# PODA P07.5 - Probe 001 diagnosis, Probe 002 result and R5 preparation
 
-Status: Probe 001 FAILED and preserved; CommandCode adapter mapping corrected; Probe 002 prepared
-inactive and NOT executed. No R5, no real Probe 002 authorization, no main/global config changes.
+Status: Probe 001 FAILED and preserved; CommandCode adapter mapping corrected; Probe 002
+COMPLETED with `independent_verdict_pass` and bounded `reasoning_effort:"off"` evidence;
+R5 Observer prepared inactive and NOT executed. No R5 execution, no real R5 authorization, no
+main/global config changes.
 
 ## 1. External precedent (not verification of our account)
 
@@ -63,8 +65,9 @@ Original Probe 001/attempt directories remain in place; copies are additive.
 - Generic Pi/other-provider mapping (`PODA_WRITING_THINKING_LEVEL_MAP`) remains `"none"`/`"low"`;
   no universal Pi mapping change.
 - Capability/telemetry separation remains: requested intention, parameter sent, endpoint
-  acceptance (still `unknown`), observed effective effort (`unknown` unless provider evidence),
-  evidence provenance; output ceiling 8192, budget and precautionary admission unchanged.
+  acceptance (Probe 002 later established bounded HTTP 200 acceptance for `off` only), observed
+  effective effort (`unknown` unless provider evidence), evidence provenance; output ceiling 8192,
+  budget and precautionary admission unchanged.
 - Per-request telemetry records upstream provider HTTP status / ignored error-body size, preserves
   `provider_error` classification, marks failed response usage as unobserved (null observed usage,
   separate conservative reservation charge) and does not produce a false observed active context
@@ -87,7 +90,54 @@ CommandCode mapping. New exclusive identifiers:
 - Procedure path: `C:\Users\elmas\poda-runs\p07-5\reasoning-probe\first-real-reasoning-probe-002.ps1`
 - Approval phrase: `APPROVE-REASONING-WRITE-PROBE-002-BUDGET`
 
-Inactive baseline artifacts are prepared under
-`C:\Users\elmas\poda-runs\p07-5\reasoning-probe\prepared-probe-002-<shortHead>` and the procedure
-is not executed; endpoint acceptance/effective effort remain unknown until Probe 002's real
-authorization and observation.
+Inactive baseline artifacts were prepared under
+`C:\Users\elmas\poda-runs\p07-5\reasoning-probe\prepared-probe-002-ff0eaf3` before execution.
+
+## 6. Probe 002 observed result (COMPLETED)
+
+RunId `poda-reasoning-write-probe-20261215-02`, authorization reference
+`PODA-REASONING-WRITE-PROBE-002`, approved revision
+`ff0eaf3f3df5da8b3cd4fb33a7fd327b366d0add`:
+
+- Mission status `completed`, independent verifier passed (`independent_verdict_pass`), reasons
+  none, zero cap violations; 1 turn, 1 process, 3 native events.
+- 2 completed provider requests, both HTTP 200; broker request-body capture confirms
+  `reasoning_effort: "off"` was sent in both; reported reasoning tokens were `0` in both (Pi and
+  broker usage agree). Broker/Pi/ledger reconciled to `2998` gross, `1718` new, `1280` cached,
+  `168` output; ledger wall clock `8009 ms`, mission duration `14457 ms`.
+- Independent behavioral acceptance passed; generated diff creates `temperature.mjs` with
+  `celsiusToFahrenheit` and `fahrenheitToCelsius` rounded via `round1`. No auto-apply.
+- Authorization consumed; canonical registry updated (8 entries); `pi-agent/auth.json` is `{}`;
+  cleanup effective, leftovers false; `service_window_unpinned` and no 1214 attribution.
+- Preserved copy/manifest `preserved-probe-002-20261215-02` (53 files, 467930 bytes, manifest
+  SHA-256 `08d82b9943e2aeaabc6a24492f1efcb792be0b3bed6550260f5781fa4172496c`, all copies match).
+  Historical attempt1, attempt2 and Probe 001 manifests still verify.
+
+Interpretation limits: this verifies HTTP acceptance of `reasoning_effort:"off"` under these
+observed conditions and behavior compatible with reasoning disabled (reported reasoning tokens
+0). Effective internal effort remains unknown, general model reasoning capability is not
+demonstrated, and acceptance is not extrapolated to `low`/`high`/`max`, other values/providers or
+a universal preference.
+
+## 7. R5 Observer preparation (inactive, NOT executed)
+
+Prepared identifiers (reserved, unused at time of writing):
+
+- RunId: `poda-first-selfdev-observer-20261215-05`
+- Authorization reference: `PODA-SELFDEV-OBSERVER-005`
+- Procedure path:
+  `C:\Users\elmas\poda-runs\p07-5\selfdev-observer\first-real-observer-r5-procedure.ps1`
+- Prepared baseline: `prepared-r5-<approved-short-sha>` under `poda-runs\p07-5\selfdev-observer`
+- Output root: `first-real-mission-r5-<approved-short-sha>` under `poda-runs\p07-5\selfdev-observer`
+- Budget approval phrase: `APPROVE-FIRST-SELFDEV-OBSERVER-R5-BUDGET`
+
+R5 keeps the Pi + CommandCode experimental + DeepSeek V4.1 Flash stack and the validated
+mission-scoped CommandCode `off` profile, preserving the original observer budget (8 turns,
+400000 gross, 80000 new, 900000 ms, 120 native events, `$0`, existing caps/reserves), 8192
+per-request policy ceiling, precautionary admission, stagnation stop, per-request telemetry and
+independent verification. Planning remains 5 main one-file work units + 3 corrective attempts
+within 8 attempts, requiring incremental edits and avoiding giant writes/redundant context; the
+observer remains passive/read-only and is built by PODA during an authorized mission, not by this
+preparation. The approved PODA Cockpit neon visual specification is preserved, with human visual
+usability review separate from the functional verdict; local preview/review instructions are in
+the procedure and final handoff, with no auto-apply.

@@ -1,7 +1,8 @@
-# PODA P07.5 — Independent minimal D0 reasoning/write probe (prepared, not executed)
+# PODA P07.5 - Independent minimal D0 reasoning/write probe
 
-Status: prepared inactive; **not executed**; no real authorization created; no experimental
-inference or R5 run.
+Status: Probe 002 COMPLETED (`independent_verdict_pass`) with bounded `reasoning_effort:"off"`
+evidence; Probe 001 failed and is preserved; the probe procedure is historical. No R5 execution
+and no real R5 authorization.
 
 ## 1. Purpose and scope
 
@@ -56,11 +57,16 @@ Primary probe profile: `commandcode-openai-compatible/off` built by
   `thinkingLevelMap.off: "off"` (CommandCode-specific mapping; generic mapping unchanged),
   `compat.supportsReasoningEffort: true`, expected `reasoning_effort: "off"` (candidate
   experimental parameter emission).
-- Capabilities: model-family announcement recorded separately; CommandCode endpoint acceptance,
-  model reasoning capability, supported effort values and effective effort observability remain
-  explicitly `unknown`.
+- Capabilities: model-family announcement recorded separately. Probe 002 (2026-12-15) observed
+  CommandCode HTTP 200 acceptance of `reasoning_effort:"off"` on both requests with reported
+  reasoning tokens 0, recorded as manifest-bound `endpointObservationEvidence`; effective internal
+  effort remains `unknown`, general model reasoning capability is not demonstrated, and `low`,
+  other effort values and other providers are not extrapolated. The old
+  `commandcode_endpoint_reasoning_effort_acceptance` unknown remains for unprobed efforts such as
+  `low`.
 - `low` evaluates as `reasoning_effort: "low"` with the same profile structure and is available
-  via `prepare-reasoning-probe --effort low`; it is not a universal default.
+  via `prepare-reasoning-probe --effort low`; it remains `candidate_experimental_unverified` and
+  is not a universal default.
 - Profile is bound into mission raw-spec hash and `executorIdentitySha256`; no change to budgets.
 
 ## 5. Preparation and operator procedure
@@ -80,15 +86,16 @@ Operator procedure (prepared outside the repo under `poda-runs`, not executed he
    `scripts/poda-p07-5/poda-operator-registry.mjs`): reads
    `~/.idu/poda/live-authorization-registry.json`, validates schema `1`, non-empty unique
    `authorizationId`/`runId` pairs, 64-hex `specSha256` and parseable `usedAt`; verifies the
-   seven historical anchors - LIVE 001-004 (`poda-live-run-20261215-070149`,
+   eight historical anchors - LIVE 001-004 (`poda-live-run-20261215-070149`,
    `...-live002`, `...-live003`, `...-live004`), R3 observer
    (`poda-first-selfdev-observer-20261215-03`), R4 observer
-   (`poda-first-selfdev-observer-20261215-04`) and Probe 001
-   (`poda-reasoning-write-probe-20261215-01`) - are present; refuses reuse of the new probe RunId
-   or authorization reference. The helper reports the actual consumed count and registry SHA-256
-   dynamically instead of hardcoding a stale count/hash. Probe 002 procedure reuses the verified
-   `scripts/poda-p07-5/poda-operator-helpers.ps1` for dates, canonical provider-account hash and
-   authorization validation.
+   (`poda-first-selfdev-observer-20261215-04`), Probe 001
+   (`poda-reasoning-write-probe-20261215-01`) and Probe 002
+   (`poda-reasoning-write-probe-20261215-02`) - are present; refuses reuse of a new RunId or
+   authorization reference. The helper reports the actual consumed count and registry SHA-256
+   dynamically instead of hardcoding a stale count/hash. Probe 002 and R5 operator procedures
+   reuse the verified `scripts/poda-p07-5/poda-operator-helpers.ps1` for dates, canonical
+   provider-account hash and authorization validation.
 3. Operator binding: regenerates/links the probe mission with the supplied operator id and
    authorization reference through the local worktree CLI and verifies definitive hashes/policy/
    budget/profile.
@@ -99,10 +106,13 @@ Operator procedure (prepared outside the repo under `poda-runs`, not executed he
 6. Mission execution with `--follow` and manual diff review only; no auto-apply/auto-merge.
 
 Probe 001 used exclusive `poda-reasoning-write-probe-20261215-01` /
-`PODA-REASONING-WRITE-PROBE-001` and is preserved; Probe 002 uses new exclusive
+`PODA-REASONING-WRITE-PROBE-001` and is preserved; Probe 002 used exclusive
 `poda-reasoning-write-probe-20261215-02` / `PODA-REASONING-WRITE-PROBE-002` and never reuses
 R1-R4/Probe 001 authorizations. Probe 001 failed after broker admission with CommandCode HTTP
-400; see `docs/poda/p07-5-probe-001-diagnosis-and-probe-002.md`.
+400; Probe 002 completed with `independent_verdict_pass`, two HTTP 200 responses, reported
+reasoning 0 in both and bounded `off` acceptance evidence. R5 reserves
+`poda-first-selfdev-observer-20261215-05` / `PODA-SELFDEV-OBSERVER-005` and reuses the validated
+mission-scoped `off` profile. See `docs/poda/p07-5-probe-001-diagnosis-and-probe-002.md`.
 
 ## 6. Offline rehearsal
 

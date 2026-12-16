@@ -26,7 +26,7 @@ const VALID_TEMPERATURE_MODULE = [
 	"",
 ].join("\n");
 
-test("Phase G independent D0 probe mission has programming acceptance, reduced explicit budget and unverified CommandCode reasoning capability", () => {
+test("Phase G independent D0 probe mission has programming acceptance, reduced explicit budget and bounded Probe 002 CommandCode off evidence", () => {
 	const workspace = mkdtempSync(join(tmpdir(), "poda-probe-workspace-"));
 	writeFileSync(join(workspace, "README.md"), "D0 probe workspace\n", "utf8");
 	const spec = buildPodaReasoningWriteProbeMissionSpec({
@@ -54,9 +54,19 @@ test("Phase G independent D0 probe mission has programming acceptance, reduced e
 	assert.equal(spec.executor.reasoning?.requested.effort, "off");
 	assert.equal(spec.executor.reasoning?.requested.wireParameter?.field, "reasoning_effort");
 	assert.equal(spec.executor.reasoning?.requested.wireParameter?.value, "off");
-	assert.equal(spec.executor.reasoning?.requested.wireParameter?.status, "candidate_experimental_unverified");
-	assert.equal(spec.executor.reasoning?.capabilities.verified.endpointReasoningEffortAcceptance, "unknown");
-	assert.ok(spec.executor.reasoning?.capabilities.unknown.includes("commandcode_endpoint_reasoning_effort_acceptance"));
+	assert.equal(spec.executor.reasoning?.requested.wireParameter?.status, "verified_supported");
+	assert.equal(spec.executor.reasoning?.capabilities.verified.endpointReasoningEffortAcceptance, "supported");
+	assert.equal(spec.executor.reasoning?.capabilities.verified.effectiveEffortObservability, "unknown");
+	assert.equal(spec.executor.reasoning?.capabilities.verified.endpointObservationEvidence?.effectiveInternalEffort, "unknown");
+	assert.equal(spec.executor.reasoning?.capabilities.verified.endpointObservationEvidence?.generalModelReasoningCapabilityDemonstrated, false);
+	assert.equal(spec.executor.reasoning?.capabilities.verified.endpointObservationEvidence?.otherEffortValuesTested, false);
+	assert.equal(
+		spec.executor.reasoning?.capabilities.verified.endpointObservationEvidence?.preservedEvidenceManifestSha256,
+		"08d82b9943e2aeaabc6a24492f1efcb792be0b3bed6550260f5781fa4172496c",
+	);
+	assert.equal(spec.executor.reasoning?.capabilities.unknown.includes("commandcode_endpoint_reasoning_effort_acceptance"), false);
+	assert.ok(spec.executor.reasoning?.capabilities.unknown.includes("commandcode_effective_effort_observability"));
+	assert.ok(spec.executor.reasoning?.capabilities.unknown.includes("commandcode_other_effort_value_acceptance"));
 	assert.equal(spec.turns.length, 1);
 	assert.match(spec.turns[0]!.prompt, /temperature\.mjs/);
 	assert.match(spec.turns[0]!.prompt, /celsiusToFahrenheit/);
@@ -101,6 +111,35 @@ test("Phase G independent D0 probe mission has programming acceptance, reduced e
 	assert.notEqual(bad.status, 0);
 });
 
+test("Phase G low reasoning effort probe keeps endpoint acceptance unknown without extrapolation from Probe 002 off evidence", () => {
+	const workspace = mkdtempSync(join(tmpdir(), "poda-probe-low-workspace-"));
+	writeFileSync(join(workspace, "README.md"), "D0 probe workspace\n", "utf8");
+	const spec = buildPodaReasoningWriteProbeMissionSpec({
+		verifierRepoRoot: process.cwd(),
+		approvedRevisionRef: "b".repeat(40),
+		approvedRevisionSha: "b".repeat(40),
+		candidateExecutorArtifactPath: "src/poda/verifier/p07-5-candidate-executor.cjs",
+		evaluatorArtifactPath: "src/poda/verifier/p07-5-protected-evaluator.cjs",
+		piPackageDir: "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+		workspaceSourceDir: workspace,
+		operatorId: "operator-probe-low",
+		authorizationReference: "P07.5-REASONING-PROBE-LOW",
+		activation: null,
+		reasoningEffort: "low",
+	});
+	assert.equal(spec.executor.reasoning?.requested.effort, "low");
+	assert.equal(spec.executor.reasoning?.requested.wireParameter?.value, "low");
+	assert.equal(spec.executor.reasoning?.requested.wireParameter?.status, "candidate_experimental_unverified");
+	assert.equal(spec.executor.reasoning?.capabilities.verified.endpointReasoningEffortAcceptance, "unknown");
+	assert.equal(spec.executor.reasoning?.capabilities.verified.reasoningEffortParameter, "unknown");
+	assert.equal(spec.executor.reasoning?.capabilities.verified.endpointObservationEvidence, null);
+	assert.ok(spec.executor.reasoning?.capabilities.unknown.includes("commandcode_endpoint_reasoning_effort_acceptance"));
+	assert.ok(spec.executor.reasoning?.capabilities.unknown.includes("effective_provider_effort"));
+	const notes = spec.executor.reasoning?.notes.join(" ") ?? "";
+	assert.match(notes, /off only/i);
+	assert.match(notes, /low remain unknown/i);
+});
+
 test("Phase G prepare-reasoning-probe writes inactive operator-linked mission, activation template and definitive hashes", () => {
 	const output = mkdtempSync(join(tmpdir(), "poda-reasoning-probe-prepare-"));
 	const run = spawnSync(
@@ -142,7 +181,18 @@ test("Phase G prepare-reasoning-probe writes inactive operator-linked mission, a
 			profileId: string;
 			requestedEffort: string;
 			requested: { wireParameter: { field: string; value: string; status: string } };
-			capabilities: { verified: { endpointReasoningEffortAcceptance: string } };
+			capabilities: {
+				verified: {
+					endpointReasoningEffortAcceptance: string;
+					effectiveEffortObservability: string;
+					endpointObservationEvidence?: {
+						effectiveInternalEffort?: string;
+						generalModelReasoningCapabilityDemonstrated?: boolean;
+						otherEffortValuesTested?: boolean;
+						preservedEvidenceManifestSha256?: string;
+					} | null;
+				};
+			};
 		};
 		task: { authorizedPaths: string[]; notNonceOnly: boolean; behavioralAcceptanceCommandId: string };
 		missionSpecSha256: string;
@@ -194,8 +244,10 @@ test("Phase G prepare-reasoning-probe writes inactive operator-linked mission, a
 	assert.equal(plan.reasoningProfile.requestedEffort, "off");
 	assert.equal(plan.reasoningProfile.requested.wireParameter.field, "reasoning_effort");
 	assert.equal(plan.reasoningProfile.requested.wireParameter.value, "off");
-	assert.equal(plan.reasoningProfile.requested.wireParameter.status, "candidate_experimental_unverified");
-	assert.equal(plan.reasoningProfile.capabilities.verified.endpointReasoningEffortAcceptance, "unknown");
+	assert.equal(plan.reasoningProfile.requested.wireParameter.status, "verified_supported");
+	assert.equal(plan.reasoningProfile.capabilities.verified.endpointReasoningEffortAcceptance, "supported");
+	assert.equal(plan.reasoningProfile.capabilities.verified.endpointObservationEvidence?.effectiveInternalEffort, "unknown");
+	assert.equal(plan.reasoningProfile.capabilities.verified.endpointObservationEvidence?.generalModelReasoningCapabilityDemonstrated, false);
 	assert.deepEqual(plan.task.authorizedPaths, ["temperature.mjs"]);
 	assert.equal(plan.task.notNonceOnly, true);
 	assert.equal(plan.task.behavioralAcceptanceCommandId, "reasoning-write-probe-behavior");
