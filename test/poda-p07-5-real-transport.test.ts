@@ -444,6 +444,8 @@ test("P07.5 real transport exercises CONNECT/TLS/HTTP/SSE successfully and isola
 		};
 		assert.equal(cancelledTransport.firstByteReceived, true);
 		assert.equal(cancelledTransport.streamingObserved, true);
+		// The upstream writes every 120 ms.
+		assert.ok((cancelled.transport?.longestStreamGapMs ?? 0) >= 100);
 		const cancelledPhases = cancelledTransport.phases.map((phase) => phase.phase);
 		assert.ok(cancelledPhases.includes("cancel_requested"));
 		assert.ok(cancelledPhases.includes("cancelled"));
