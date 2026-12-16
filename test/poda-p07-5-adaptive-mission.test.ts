@@ -1,0 +1,289 @@
+import test, { type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runDocker } from "../src/lab.js";
+import { buildPodaV01DemoMission } from "../src/poda/p07-5-mission-fixtures.js";
+import {
+	runPodaV01Mission,
+	type PodaV01MissionRejection,
+	type PodaV01MissionResult,
+	type PodaV01MissionSpec,
+} from "../src/poda/p07-5-mission-runtime.js";
+import type { PodaBrokerScriptStep } from "../src/poda/p07-5-operational-broker.js";
+import { PODA_OBSERVER_UNIT_CHECKS } from "../src/poda/p07-5-observer-unit-checks.js";
+import { classifyPodaBrokerOutcome, type PodaPreventivePauseSpec } from "../src/poda/p07-5-preventive-pause.js";
+import { OBSERVER_MODEL_EDITS, OBSERVER_UNIT_FILES } from "./fixtures/poda-observer-units.js";
+
+const PI_PACKAGE_DIR = "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent";
+const MODEL = "src/poda/observer/observer-model.ts";
+const CONTRACT = "src/poda/poda-observer-contract.ts";
+const { helpers, buildView } = OBSERVER_UNIT_FILES;
+
+const usage = { input: 400, cached: 0, output: 40 };
+let calls = 0;
+const call = (name: string, args: Record<string, unknown>): PodaBrokerScriptStep => ({
+	type: "tool_calls",
+	toolCalls: [{ id: `call_${(calls += 1)}`, name, arguments: args }],
+	usage,
+});
+const readContract = () => call("read", { path: CONTRACT });
+const addBuildView = () => call("edit", { path: MODEL, edits: [OBSERVER_MODEL_EDITS.buildView] });
+const done: PodaBrokerScriptStep = { type: "message", text: "done", usage };
+
+function preventive(change: {
+	bytes?: number;
+	limits?: Partial<PodaPreventivePauseSpec["limits"]>;
+}): PodaPreventivePauseSpec {
+	return {
+		enabled: true,
+		profileId: "adaptive-test",
+		mission: {
+			bodyWatermarkBytes: change.bytes ?? 24_000,
+			minimumUsefulOutputTokens: 512,
+			provenance: "test",
+			justification: "below the size of a session that read the whole contract",
+		},
+		limits: {
+			maxPausesPerWorkUnit: 2,
+			maxPausesPerMission: 3,
+			maxFreshSessionsPerMission: 2,
+			...change.limits,
+		},
+	};
+}
+
+function unitTurn(id: string): PodaV01MissionSpec["turns"][number] {
+	return {
+		prompt: `Complete the work unit ${id} in ${MODEL}.`,
+		workUnitId: id,
+		criterionRef: id,
+		responsibility: id,
+		minimumOutputTokens: 256,
+		partialCriteria: [
+			{ id: `${id}-criterion`, checks: [{ path: MODEL }], moduleChecks: PODA_OBSERVER_UNIT_CHECKS[id]! },
+		],
+	};
+}
+
+async function run(
+	t: TestContext,
+	name: string,
+	options: {
+		files: Readonly<Record<string, string>>;
+		script: readonly PodaBrokerScriptStep[];
+		units?: readonly string[];
+		preventivePause?: PodaPreventivePauseSpec | null;
+		maxTurns?: number;
+		change?: (spec: PodaV01MissionSpec) => PodaV01MissionSpec;
+	},
+): Promise<PodaV01MissionResult | PodaV01MissionRejection | null> {
+	if ((await runDocker(["version", "--format", "{{.Server.Version}}"])).code !== 0) {
+		t.skip("Docker daemon unavailable");
+		return null;
+	}
+	const root = mkdtempSync(join(tmpdir(), `poda-adaptive-${name}-`));
+	const repo = join(root, "verifier-repo");
+	mkdirSync(join(repo, "verifier"), { recursive: true });
+	for (const file of ["p07-5-candidate-executor.cjs", "p07-5-protected-evaluator.cjs"]) {
+		cpSync(join(process.cwd(), "src/poda/verifier", file), join(repo, "verifier", file));
+	}
+	const quiet = { cwd: repo, stdio: "ignore" } as const;
+	execFileSync("git", ["init", "-q"], quiet);
+	execFileSync("git", ["add", "."], quiet);
+	execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "v"], quiet);
+	const base = buildPodaV01DemoMission({
+		missionId: `poda-adaptive-${name}`,
+		verifierRepoRoot: repo,
+		approvedRevisionRef: "test-approved",
+		approvedRevisionSha: execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim(),
+		candidateExecutorArtifactPath: "verifier/p07-5-candidate-executor.cjs",
+		evaluatorArtifactPath: "verifier/p07-5-protected-evaluator.cjs",
+		piPackageDir: PI_PACKAGE_DIR,
+		operatorId: "operator-test",
+		authorizationReference: "ADAPTIVE-TEST",
+		scriptOverride: options.script,
+		budgetOverride: {
+			maxTurns: options.maxTurns ?? 5,
+			maxGenerativeProcesses: options.maxTurns ?? 5,
+			maxGrossTokens: 400_000,
+			maxNewTokens: 80_000,
+			maxWallClockMs: 600_000,
+			maxNativeActivityEvents: 120,
+		},
+	});
+	const source = (path: string): string => readFileSync(join(process.cwd(), path), "utf8");
+	const spec: PodaV01MissionSpec = {
+		...base,
+		missionContract: {
+			...base.missionContract,
+			authorizedPaths: ["src/poda/observer/**"],
+			rollback: { ...base.missionContract.rollback, restorePaths: ["src/poda/observer/**"] },
+		},
+		executor: {
+			...base.executor,
+			maxOutputTokensPerRequest: 1024,
+			dependencySourceDir: join(process.cwd(), "node_modules"),
+		},
+		turns: (options.units ?? ["observer-helpers", "observer-build-view"]).map(unitTurn),
+		contextAdministration: {
+			enabled: true,
+			mandatoryInstructions: ["authorized paths: src/poda/observer/**", "no auto-apply or auto-merge"],
+		},
+		supervisedCycle: { enabled: true },
+		preventivePause: options.preventivePause === undefined ? preventive({}) : options.preventivePause,
+		workspace: {
+			kind: "fixture",
+			initialFiles: {
+				[CONTRACT]: source(CONTRACT),
+				"src/poda/poda-event-journal.ts": source("src/poda/poda-event-journal.ts"),
+				...options.files,
+			},
+		},
+		verification: {
+			...base.verification,
+			criteria: {
+				schemaVersion: 1,
+				missionId: base.missionContract.missionId,
+				authorizedPaths: ["src/poda/observer/**"],
+				forbiddenPaths: [CONTRACT],
+				requiredFiles: [{ path: MODEL, containsText: "export function buildObserverView" }],
+				commands: [{ id: "node-runtime", command: "node", args: ["--version"], timeoutMs: 10_000 }],
+			},
+		},
+	};
+	return runPodaV01Mission({
+		spec: options.change ? options.change(spec) : spec,
+		operatorId: "operator-test",
+		authorizationReference: "ADAPTIVE-TEST",
+		missionRootDir: join(root, "missions"),
+	});
+}
+
+function accepted(value: PodaV01MissionResult | PodaV01MissionRejection): PodaV01MissionResult {
+	assert.notEqual(value.status, "rejected", JSON.stringify(value.reasons));
+	return value as PodaV01MissionResult;
+}
+
+const classes = (result: PodaV01MissionResult) => result.broker.requests.map(classifyPodaBrokerOutcome);
+
+test("a satisfied unit is skipped, an oversized request is paused and a fresh session finishes the next unit", async (t) => {
+	const value = await run(t, "resume", { files: helpers, script: [readContract(), addBuildView(), done] });
+	if (!value) return;
+	const result = accepted(value);
+	assert.equal(result.status, "completed", result.reasons.join("; "));
+	assert.deepEqual(
+		result.workUnits!.map(({ workUnitId, status, skippedWithoutInference, dispatches, pauses, finalAcceptance }) => [
+			workUnitId, status, skippedWithoutInference, dispatches, pauses, finalAcceptance,
+		]),
+		[
+			["observer-helpers", "satisfied", true, 0, 0, false],
+			["observer-build-view", "satisfied", false, 2, 1, false],
+		],
+	);
+	assert.deepEqual(classes(result), ["admitted_request", "preventive_pause", "admitted_request", "admitted_request"]);
+	const [pause] = result.preventivePause!.pauses;
+	assert.deepEqual(pause!.request.triggers, ["body_watermark"]);
+	assert.ok(pause!.request.bodyBytes! > 24_000);
+	assert.deepEqual([pause!.decision.action, pause!.decision.functionalFailure], ["retry_work_unit", false]);
+	assert.deepEqual(pause!.toolCalls, { complete: 1, executed: 1, rejected: 0 });
+	assert.equal(result.preventivePause!.freshSessionsAfterPause, 1);
+	assert.notEqual(result.turns[0]!.nativeSessionId, result.turns[1]!.nativeSessionId);
+	// Only the three answered requests cost tokens; both processes are counted.
+	assert.equal(result.ledger.usage.newTokens, 3 * 440);
+	assert.equal(result.ledger.usage.turnsStarted, 2);
+	assert.equal(result.ledger.usage.generativeProcesses, 2);
+	assert.equal(result.causalRecoveryLedger!.errors.length, 0);
+	assert.equal(result.pellizco!.status, "independent_verdict_pass");
+	assert.equal(result.memory.mountedReadOnly, true);
+	assert.equal(result.isolation.leftoversFound, false);
+});
+
+test("work done before the pause is kept and the mission ends without another inference", async (t) => {
+	const value = await run(t, "progress", { files: helpers, script: [addBuildView(), readContract(), done] });
+	if (!value) return;
+	const result = accepted(value);
+	assert.equal(result.status, "completed", result.reasons.join("; "));
+	const [pause] = result.preventivePause!.pauses;
+	assert.equal(pause!.decision.action, "advance_work_unit");
+	assert.deepEqual(pause!.changedFiles, [MODEL]);
+	assert.equal(readFileSync(join(pause!.checkpoint.filesDir, MODEL), "utf8"), buildView[MODEL]);
+	assert.ok(existsSync(pause!.checkpoint.file));
+	assert.equal(result.ledger.usage.turnsStarted, 1);
+	assert.deepEqual(classes(result), ["admitted_request", "admitted_request", "preventive_pause"]);
+});
+
+test("a mission whose units are already done is verified without any inference", async (t) => {
+	const value = await run(t, "nothing-to-do", { files: buildView, script: [done] });
+	if (!value) return;
+	const result = accepted(value);
+	assert.equal(result.status, "completed", result.reasons.join("; "));
+	assert.equal(result.broker.requests.length, 0);
+	assert.equal(result.ledger.usage.generativeProcesses, 0);
+	assert.ok(result.workUnits!.every((unit) => unit.skippedWithoutInference && !unit.finalAcceptance));
+	assert.equal(result.verification!.passed, true);
+	assert.equal(result.pellizco!.status, "independent_verdict_pass");
+});
+
+test("a pause stops the mission when no smaller request, pause, process or progress is available", async (t) => {
+	const units = ["observer-build-view"];
+	const cases = [
+		["no-alternative", "preventive_pause_no_viable_alternative", { preventivePause: preventive({ bytes: 4600 }), script: [done] }],
+		["pause-limit", "preventive_pause_limit_reached", { preventivePause: preventive({ limits: { maxPausesPerWorkUnit: 0 } }), script: [readContract()] }],
+		["fresh-limit", "preventive_pause_limit_reached", { preventivePause: preventive({ limits: { maxFreshSessionsPerMission: 0 } }), script: [readContract()] }],
+		["process-limit", "preventive_pause_requires_new_authorization", { maxTurns: 1, script: [readContract()] }],
+		["no-progress", "preventive_pause_no_progress", { script: [readContract(), readContract()] }],
+	] as const;
+	for (const [name, stopReason, options] of cases) {
+		const value = await run(t, name, { files: helpers, units, ...options });
+		if (!value) return;
+		const result = accepted(value);
+		assert.equal(result.status, "failed", name);
+		assert.equal(result.supervisedCycle!.stopReason, stopReason, `${name}: ${result.reasons.join("; ")}`);
+		assert.ok(result.preventivePause!.pauses.length >= 1, name);
+		assert.equal(classes(result).at(-1), "preventive_pause", name);
+		assert.equal(result.broker.requests.some((record) => record.status === "rejected"), false, name);
+		assert.equal(result.isolation.leftoversFound, false, name);
+	}
+});
+
+test("a unit that never behaves as required stops the mission even when the final commands pass", async (t) => {
+	const value = await run(t, "unmet", {
+		files: helpers,
+		units: ["observer-build-view"],
+		script: [
+			call("edit", {
+				path: MODEL,
+				edits: [{ oldText: "// next unit goes here\n", newText: "export function buildObserverView(input: PodaObserverInput): PodaObserverInput {\n\treturn input;\n}\n" }],
+			}),
+			done,
+			done,
+		],
+	});
+	if (!value) return;
+	const result = accepted(value);
+	assert.equal(result.verification!.passed, true);
+	assert.equal(result.status, "failed");
+	assert.equal(result.supervisedCycle!.stopReason, "work_unit_criteria_unmet");
+	assert.equal(result.workUnits![0]!.status, "unsatisfied");
+	assert.equal(result.ledger.usage.turnsStarted, 2);
+});
+
+test("a mission with an incomplete pause or check configuration is rejected before Docker is used", async (t) => {
+	const value = await run(t, "rejected", {
+		files: helpers,
+		script: [done],
+		change: (spec) => ({
+			...spec,
+			supervisedCycle: null,
+			preventivePause: { ...spec.preventivePause!, mission: { ...spec.preventivePause!.mission, justification: "" } },
+		}),
+	});
+	if (!value) return;
+	assert.equal(value.status, "rejected");
+	assert.ok(value.reasons.some((reason) => reason.includes("justification is required")));
+	assert.ok(value.reasons.includes("preventive pause requires the supervised cycle and context administration"));
+	assert.ok(value.reasons.includes("work unit behaviour checks require the supervised cycle"));
+});

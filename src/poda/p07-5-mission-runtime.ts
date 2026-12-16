@@ -82,6 +82,23 @@ import {
 	type PodaVerifierProtectedArtifact,
 } from "./p07-5-two-phase-verifier.js";
 import {
+	buildPodaPreventivePolicies,
+	decidePodaPauseRecovery,
+	podaWorkUnitPolicyId,
+	PODA_CORRECTIVE_POLICY_ID,
+	toPodaBrokerPreventiveConfig,
+	validatePodaPreventivePauseSpec,
+	type PodaPauseRecoveryDecision,
+	type PodaPreventivePauseSpec,
+	type PodaResolvedPreventivePolicy,
+} from "./p07-5-preventive-pause.js";
+import {
+	runPodaWorkUnitModuleChecks,
+	validatePodaWorkUnitModuleCheck,
+	type PodaWorkUnitModuleCheck,
+	type PodaWorkUnitModuleCheckResult,
+} from "./p07-5-work-unit-check.js";
+import {
 	PodaEventJournal,
 } from "./poda-event-journal.js";
 import {
@@ -171,6 +188,11 @@ export interface PodaWorkUnitPartialCriterion {
 		readonly minBytes?: number;
 		readonly containsText?: string;
 	}[];
+	/**
+	 * Behaviour checks. Only a criterion that has them can show that a unit is
+	 * already done; file size and text alone never save a dispatch.
+	 */
+	readonly moduleChecks?: readonly PodaWorkUnitModuleCheck[];
 }
 
 export interface PodaWorkUnitPartialCriterionResult {
@@ -183,6 +205,32 @@ export interface PodaWorkUnitPartialCriterionResult {
 		readonly bytes: number | null;
 		readonly containsText: boolean | null;
 	}[];
+	readonly moduleChecks?: readonly PodaWorkUnitModuleCheckResult[];
+}
+
+/** Partial state of one planned unit. Final acceptance is El Pellizco's alone. */
+export interface PodaWorkUnitOutcome {
+	readonly workUnitId: string;
+	readonly status: "satisfied" | "unsatisfied" | "check_unavailable" | "no_behaviour_criteria" | "not_checked";
+	readonly skippedWithoutInference: boolean;
+	readonly dispatches: number;
+	readonly pauses: number;
+	readonly failures: readonly string[];
+	readonly finalAcceptance: false;
+}
+
+export interface PodaPreventivePauseRecord {
+	readonly attempt: number;
+	readonly workUnitId: string;
+	readonly request: NonNullable<PodaBrokerAccountingRecord["preventivePause"]> & {
+		readonly brokerRequestId: string | null;
+		readonly bodyBytes: number | null;
+	};
+	readonly admittedRequestsBeforePause: number;
+	readonly toolCalls: { readonly complete: number; readonly executed: number; readonly rejected: number };
+	readonly changedFiles: readonly string[];
+	readonly checkpoint: { readonly checkpointId: string; readonly file: string; readonly filesDir: string };
+	readonly decision: PodaPauseRecoveryDecision;
 }
 
 export interface PodaV01MissionSpec {
@@ -196,8 +244,14 @@ export interface PodaV01MissionSpec {
 		readonly criterionRef?: string | null;
 		readonly responsibility?: string | null;
 		readonly minimumOutputTokens?: number | null;
+		/** Selects `preventivePause.byTask` thresholds. */
+		readonly taskProfile?: string | null;
 		readonly partialCriteria?: readonly PodaWorkUnitPartialCriterion[] | null;
 	}[];
+	/** Lets the broker return control before it sends an uneconomical request. */
+	readonly preventivePause?: PodaPreventivePauseSpec | null;
+	/** Dispatches of one unit that end without meeting its criteria, pauses apart. Default 2. */
+	readonly maxDispatchesPerUnmetWorkUnit?: number;
 	readonly contextAdministration?: {
 		readonly enabled: boolean;
 		readonly defaultMinimumOutputTokens?: number | null;
@@ -357,6 +411,14 @@ export interface PodaV01MissionResult {
 			readonly toolCallEventsObserved: number | null;
 			readonly workspaceStateSha256: string | null;
 		}[];
+	} | null;
+	readonly workUnits?: readonly PodaWorkUnitOutcome[] | null;
+	readonly preventivePause?: {
+		readonly profileId: string;
+		readonly limits: PodaPreventivePauseSpec["limits"];
+		readonly policies: readonly PodaResolvedPreventivePolicy[];
+		readonly pauses: readonly PodaPreventivePauseRecord[];
+		readonly freshSessionsAfterPause: number;
 	} | null;
 	readonly pellizco: {
 		readonly status: "independent_verdict_pass" | "rejected" | "not_evaluated";
@@ -1049,6 +1111,8 @@ const PODA_REQUEST_ESTIMATE_BASE_OVERHEAD_BYTES = 4096;
 export function evaluatePodaPartialCriteria(params: {
 	readonly criteria: readonly PodaWorkUnitPartialCriterion[] | null | undefined;
 	readonly workspacePath: string;
+	/** Results of the module checks, by check id. A missing result counts as not passed. */
+	readonly moduleResults?: ReadonlyMap<string, PodaWorkUnitModuleCheckResult>;
 }): PodaWorkUnitPartialCriterionResult[] {
 	if (!params.criteria || params.criteria.length === 0) return [];
 	const root = resolve(params.workspacePath);
@@ -1101,13 +1165,72 @@ export function evaluatePodaPartialCriteria(params: {
 			}
 			if (result.containsText === false) passed = false;
 		}
+		const moduleResults = (criterion.moduleChecks ?? []).map((check) =>
+			params.moduleResults?.get(check.id),
+		);
+		if (moduleResults.some((result) => result?.passed !== true)) passed = false;
 		return Object.freeze({
 			criterionId: criterion.id,
 			passed,
 			note: "partial_unit_criterion_not_final_acceptance" as const,
 			checks: Object.freeze(checkResults),
+			...(moduleResults.length > 0
+				? {
+						moduleChecks: Object.freeze(
+							moduleResults.filter((result) => result !== undefined),
+						),
+					}
+				: {}),
 		});
 	});
+}
+
+function moduleChecksOf(
+	turn: PodaV01MissionSpec["turns"][number] | null | undefined,
+): readonly PodaWorkUnitModuleCheck[] {
+	return (turn?.partialCriteria ?? []).flatMap((criterion) => criterion.moduleChecks ?? []);
+}
+
+/** A misconfigured mission is rejected before Docker or the provider are used. */
+function validateAdaptiveExecution(spec: PodaV01MissionSpec): string[] {
+	const reasons: string[] = [];
+	const checks = spec.turns.flatMap(moduleChecksOf);
+	if (checks.length > 0) {
+		if (spec.supervisedCycle?.enabled !== true) {
+			reasons.push("work unit behaviour checks require the supervised cycle");
+		}
+		if (!(spec.executor.dependencySourceDir ?? spec.verification.dependencySourceDir)) {
+			reasons.push("work unit behaviour checks require a dependency tree with TypeScript");
+		}
+		if (new Set(checks.map((check) => check.id)).size !== checks.length) {
+			reasons.push("work unit behaviour checks need unique ids");
+		}
+		reasons.push(...checks.flatMap(validatePodaWorkUnitModuleCheck));
+	}
+	if (spec.preventivePause?.enabled === true) {
+		reasons.push(...validatePodaPreventivePauseSpec(spec.preventivePause));
+		if (spec.supervisedCycle?.enabled !== true || spec.contextAdministration?.enabled !== true) {
+			reasons.push("preventive pause requires the supervised cycle and context administration");
+		}
+	}
+	return reasons;
+}
+
+/** Keeps a copy of the work done so far, outside the workspace Pi can write. */
+function savePausedWork(params: {
+	readonly checkpointFile: string;
+	readonly checkpoint: PodaContinuityCheckpoint;
+	readonly workspacePath: string;
+}): string {
+	const filesDir = params.checkpointFile.replace(/\.json$/, "-files");
+	mkdirSync(filesDir, { recursive: true });
+	for (const file of params.checkpoint.fileStates) {
+		if (file.status !== "added" && file.status !== "modified") continue;
+		const target = join(filesDir, file.path);
+		mkdirSync(dirname(target), { recursive: true });
+		cpSync(join(params.workspacePath, file.path), target);
+	}
+	return filesDir;
 }
 
 function buildContinuityFileStates(
@@ -1129,6 +1252,28 @@ function buildContinuityFileStates(
 		}
 	}
 	return states.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+const MISSION_ENGRAM_RECOVERY = Object.freeze({
+	available: false,
+	limitation:
+		"Engram recovery is not mounted under P07.5 mission conditions; the controller uses the authorized local mission checkpoint and declares this limitation.",
+});
+
+function buildWorkUnitContinuationNote(params: {
+	readonly failures: readonly string[];
+	readonly paused: boolean;
+	readonly maxChars: number;
+}): string {
+	const lines = [
+		"Controller note: this is the same work unit again. Files already written are kept; continue from them and do not start over.",
+		...(params.paused
+			? ["The previous run was stopped before a request that had grown too large. Read only the ranges you need and make small edits."]
+			: []),
+	];
+	const failures = sanitizePodaDefectFeedback(params.failures, params.maxChars);
+	if (failures.length > 0) lines.push("Unit criteria not met yet:", ...failures);
+	return `\n\n${lines.join("\n")}`;
 }
 
 function defaultContextMandatoryInstructions(spec: PodaV01MissionSpec): string[] {
@@ -1225,6 +1370,7 @@ export async function runPodaV01Mission(options: {
 			`reasoning profile model ${spec.executor.reasoning.model} differs from executor model ${spec.executor.model}`,
 		);
 	}
+	authorizationReasons.push(...validateAdaptiveExecution(spec));
 	if (options.offlineRehearsal === true && spec.upstream.mode !== "fake_script") {
 		authorizationReasons.push(
 			"offline rehearsal requires a fake_script upstream; real_provider cannot run in rehearsal mode",
@@ -1541,6 +1687,80 @@ export async function runPodaV01Mission(options: {
 	let supervisedCorrections = 0;
 	let supervisedEarlyFinished = false;
 	let lastSupervisedFeedback: string[] = [];
+	const plannedTurns = spec.turns.length;
+	const preventive = spec.preventivePause?.enabled === true ? spec.preventivePause : null;
+	const preventivePolicies = preventive
+		? buildPodaPreventivePolicies({
+				spec: preventive,
+				model: spec.executor.model,
+				units: spec.turns,
+			})
+		: null;
+	// Adaptive missions advance by work unit, not by attempt: a unit can be
+	// skipped when it is already done or dispatched again after a pause.
+	const adaptive = preventive !== null || spec.turns.some((turn) => moduleChecksOf(turn).length > 0);
+	const maxDispatchesPerUnmetWorkUnit = spec.maxDispatchesPerUnmetWorkUnit ?? 2;
+	const workUnits = spec.turns.map((turn, index) => ({
+		workUnitId: turn.workUnitId?.trim() || `work-unit-${index + 1}`,
+		status: (moduleChecksOf(turn).length > 0
+			? "not_checked"
+			: "no_behaviour_criteria") as PodaWorkUnitOutcome["status"],
+		checkedAtDispatch: -1,
+		skippedWithoutInference: false,
+		dispatches: 0,
+		pauses: 0,
+		failures: [] as readonly string[],
+	}));
+	let unitPointer = 0;
+	let completedWithoutInference = false;
+	const pauses: PodaPreventivePauseRecord[] = [];
+	let correctivePauses = 0;
+	let pausesWithoutProgress = 0;
+	let freshSessionsAfterPause = 0;
+	let recoveringFromPause: PodaPauseRecoveryDecision | null = null;
+
+	/** Checks several units in one container and records their state. */
+	const verifyWorkUnits = async (
+		indexes: readonly number[],
+	): Promise<readonly (readonly PodaWorkUnitPartialCriterionResult[])[]> => {
+		const moduleResults = new Map(
+			(
+				await runPodaWorkUnitModuleChecks({
+					checks: indexes.flatMap((index) => moduleChecksOf(spec.turns[index])),
+					workspacePath: workspace,
+					dependencySourceDir:
+						spec.executor.dependencySourceDir ?? spec.verification.dependencySourceDir ?? "",
+					evidenceDir: join(missionDir, "work-unit-checks"),
+					imageTag: spec.executor.imageTag,
+					docker,
+				})
+			).map((result) => [result.checkId, result]),
+		);
+		return indexes.map((index) => {
+			const results = evaluatePodaPartialCriteria({
+				criteria: spec.turns[index]?.partialCriteria,
+				workspacePath: workspace,
+				moduleResults,
+			});
+			const unit = workUnits[index]!;
+			const modules = results.flatMap((result) => result.moduleChecks ?? []);
+			if (moduleChecksOf(spec.turns[index]).length > 0) {
+				unit.status = modules.some((result) => !result.conclusive)
+					? "check_unavailable"
+					: results.every((result) => result.passed)
+						? "satisfied"
+						: "unsatisfied";
+				unit.checkedAtDispatch = turnsDispatched;
+				unit.failures = [
+					...modules.flatMap((result) => result.failures),
+					...results
+						.filter((result) => !result.passed && (result.moduleChecks ?? []).every((entry) => entry.passed))
+						.map((result) => `${result.criterionId}: file or size requirement is not met`),
+				];
+			}
+			return results;
+		});
+	};
 
 	try {
 		const prepared = prepareWorkspace(spec, missionDir);
@@ -1604,6 +1824,10 @@ export async function runPodaV01Mission(options: {
 				maxRequests: Math.max(4, spec.missionContract.budget.maxTurns * 4),
 			},
 			script: spec.upstream.mode === "fake_script" ? spec.upstream.script : [],
+			preventivePause:
+				preventive && preventivePolicies
+					? toPodaBrokerPreventiveConfig(preventive, preventivePolicies)
+					: null,
 			upstreamMode,
 			activation:
 				upstreamMode === "real_provider" ? liveContext?.activation ?? null : null,
@@ -1762,11 +1986,159 @@ export async function runPodaV01Mission(options: {
 			},
 		});
 
+		const buildMissionCheckpoint = (params: {
+			readonly turn: number;
+			readonly unitIndex: number;
+			readonly workUnitId: string;
+			readonly mandatoryInstructions: readonly string[];
+		}): PodaContinuityCheckpoint => {
+			const { turn, unitIndex, workUnitId, mandatoryInstructions } = params;
+			const currentSnapshot = snapshotWorkspaceFiles(workspace);
+			const fileStates = buildContinuityFileStates(
+				currentSnapshot,
+				baselineFileSnapshot,
+			);
+			const completedWork = supervisedAttempts
+				.filter(
+					(attempt) =>
+						attempt.changedFilesCount > 0 ||
+						attempt.mutatingToolSuccesses > 0 ||
+						attempt.verifiedPass === true,
+				)
+				.slice(-8)
+				.map(
+					(attempt) =>
+						`Attempt ${attempt.attempt}: changedFiles=${attempt.changedFilesCount} mutatingToolSuccesses=${attempt.mutatingToolSuccesses} verifiedPass=${String(attempt.verifiedPass)} verifiableProgress=${String(attempt.verifiableProgress)}`,
+				);
+			const pendingWork = spec.turns
+				.slice(Math.min(unitIndex, spec.turns.length))
+				.map(
+					(entry, offset) =>
+						`${entry.workUnitId?.trim() || `work-unit-${Math.min(unitIndex, spec.turns.length) + offset + 1}`}: ${entry.responsibility?.trim() || "pending"}`,
+				);
+			if (unitIndex >= spec.turns.length) {
+				pendingWork.unshift(
+					`corrective attempt ${turn}: ${lastSupervisedFeedback.slice(0, 3).join("; ") || "pending defects"}`,
+				);
+			}
+			const verifiedDecisions = supervisedAttempts
+				.filter((attempt) => attempt.verifiedPass === true)
+				.map(
+					(attempt) =>
+						`Attempt ${attempt.attempt} independent verification passed (verificationExecuted=${String(attempt.verificationExecuted)})`,
+				);
+			const pendingDefects =
+				lastSupervisedFeedback.length > 0
+					? lastSupervisedFeedback.slice(0, 20)
+					: (verificationResults.at(-1)?.notes ?? [])
+							.filter((note) => note !== "two_phase_verdict_pass")
+							.slice(0, 20);
+			const evidenceRefs = [
+				"journal:journal.jsonl",
+				"ledger:ledger.json",
+				`mission-contract:${sha256(spec.missionContract)}`,
+				...(verificationResults.at(-1)?.evidenceRefs ?? []),
+			];
+			return buildPodaContinuityCheckpoint({
+				missionId,
+				workUnitId,
+				objective: spec.missionContract.objective,
+				completedWork,
+				pendingWork,
+				fileStates,
+				verifiedDecisions,
+				pendingDefects,
+				mandatoryInstructions,
+				evidenceRefs,
+				engramRecovery: MISSION_ENGRAM_RECOVERY,
+				createdAt: now(),
+			});
+		};
+		const mandatoryInstructions =
+			spec.contextAdministration?.mandatoryInstructions &&
+			spec.contextAdministration.mandatoryInstructions.length > 0
+				? spec.contextAdministration.mandatoryInstructions
+				: defaultContextMandatoryInstructions(spec);
+		/** Units whose behaviour criteria are not met right now. */
+		const unmetWorkUnits = async (): Promise<typeof workUnits> => {
+			const stale = workUnits.flatMap((unit, index) =>
+				unit.status !== "no_behaviour_criteria" && unit.checkedAtDispatch !== turnsDispatched
+					? [index]
+					: [],
+			);
+			if (stale.length > 0) await verifyWorkUnits(stale);
+			return workUnits.filter(
+				(unit) => unit.status === "unsatisfied" || unit.status === "check_unavailable",
+			);
+		};
+		/** Moves past units that are already done. Returns false when the mission must stop. */
+		const skipSatisfiedWorkUnits = async (): Promise<boolean> => {
+			while (unitPointer < plannedTurns) {
+				const unit = workUnits[unitPointer]!;
+				if (unit.status === "no_behaviour_criteria") return true;
+				if (unit.checkedAtDispatch !== turnsDispatched) await verifyWorkUnits([unitPointer]);
+				emit("work_unit_checked", {
+					workUnitId: unit.workUnitId,
+					status: unit.status,
+					failures: unit.failures,
+					beforeDispatch: unit.dispatches === 0,
+					finalAcceptance: false,
+				});
+				if (unit.status === "check_unavailable") {
+					supervisedStopReason = "work_unit_check_unavailable";
+					reasons.push(`work unit ${unit.workUnitId} could not be checked: ${unit.failures.join("; ")}`);
+					return false;
+				}
+				if (unit.status !== "satisfied") return true;
+				if (unit.dispatches === 0) {
+					unit.skippedWithoutInference = true;
+					emit("work_unit_skipped", {
+						workUnitId: unit.workUnitId,
+						reason: "already_satisfied_before_dispatch",
+						inferenceUsed: false,
+						finalAcceptance: false,
+					});
+				}
+				unitPointer += 1;
+			}
+			return true;
+		};
+
 		for (let index = 0; index < supervisedMaxAttempts; index += 1) {
 			if (abortController.signal.aborted) {
 				if (supervised) supervisedStopReason = "cancelled";
 				break;
 			}
+			if (adaptive) {
+				if (!(await skipSatisfiedWorkUnits())) break;
+				if (unitPointer >= plannedTurns && turnsDispatched === 0) {
+					// Every unit was already done: only the independent verdict is missing.
+					const verification = await verifierAdapter.verify({
+						taskId: missionId,
+						routeClass: "R0_NO_INFERENCE",
+						changedFiles: [],
+						summary: "",
+						dryRun: false,
+					});
+					emit("verification_without_inference", {
+						verifiedPass: verification.verifiedPass,
+						defectsCount: verification.defectsCount,
+						notes: verification.notes,
+					});
+					if (verification.verifiedPass === true) {
+						completedWithoutInference = true;
+						supervisedEarlyFinished = true;
+						supervisedStopReason = "criteria_satisfied";
+						break;
+					}
+					lastSupervisedFeedback = sanitizePodaDefectFeedback(
+						verification.notes ?? [],
+						supervisedFeedbackChars,
+					);
+				}
+			}
+			// Index of the planned unit; at or past the end the turn is corrective.
+			const unitIndex = adaptive ? unitPointer : index;
 			const preTurnBudgetReasons = evaluatePodaPreTurnBudgetGuard(
 				ledger.usage,
 				spec.missionContract.budget,
@@ -1811,13 +2183,20 @@ export async function runPodaV01Mission(options: {
 			}
 			const turn = index + 1;
 			const activeTurnSpec =
-				index < spec.turns.length ? spec.turns[index] : spec.turns.at(-1) ?? null;
-			const turnKind: "planned" | "corrective" = index < spec.turns.length ? "planned" : "corrective";
+				unitIndex < spec.turns.length ? spec.turns[unitIndex] : spec.turns.at(-1) ?? null;
+			const turnKind: "planned" | "corrective" = unitIndex < spec.turns.length ? "planned" : "corrective";
 			let turnPrompt: string;
 			if (!supervised) {
 				turnPrompt = spec.turns[Math.min(index, spec.turns.length - 1)].prompt;
-			} else if (index < spec.turns.length) {
-				turnPrompt = spec.turns[index].prompt;
+			} else if (unitIndex < spec.turns.length) {
+				turnPrompt = spec.turns[unitIndex].prompt;
+				if (adaptive && workUnits[unitIndex]!.dispatches > 0) {
+					turnPrompt += buildWorkUnitContinuationNote({
+						failures: workUnits[unitIndex]!.failures,
+						paused: recoveringFromPause !== null,
+						maxChars: supervisedFeedbackChars,
+					});
+				}
 				if (lastSupervisedFeedback.length > 0) {
 					turnPrompt += `\n\nSanitized controller verification feedback:\n${lastSupervisedFeedback.join("\n")}`;
 				}
@@ -1869,89 +2248,29 @@ export async function runPodaV01Mission(options: {
 			let pendingContinuityHandoff: PodaContinuityCheckpoint | null = null;
 			let pendingContinuityMandatoryInstructions: readonly string[] = [];
 			let continuityHandoffFailed = false;
+			const policy =
+				preventivePolicies?.get(
+					unitIndex < plannedTurns ? podaWorkUnitPolicyId(unitIndex) : PODA_CORRECTIVE_POLICY_ID,
+				) ?? null;
 			if (contextAdministrationEnabled) {
 				const turnSpec = activeTurnSpec;
 				const workUnitId = turnSpec?.workUnitId?.trim() || `attempt-${turn}`;
 				const criterionRef = turnSpec?.criterionRef ?? null;
 				const minimumOutputTokens =
-					spec.contextAdministration?.minimumOutputTokensByTurn?.[index] ??
+					spec.contextAdministration?.minimumOutputTokensByTurn?.[unitIndex] ??
 					turnSpec?.minimumOutputTokens ??
 					spec.contextAdministration?.defaultMinimumOutputTokens ??
 					1;
-				const mandatoryInstructions =
-					spec.contextAdministration?.mandatoryInstructions &&
-					spec.contextAdministration.mandatoryInstructions.length > 0
-						? spec.contextAdministration.mandatoryInstructions
-						: defaultContextMandatoryInstructions(spec);
 				const promptBytes = Buffer.byteLength(turnPrompt, "utf8");
 				const plannedRequestBytes =
 					lastAccountingBodyBytes !== null
 						? lastAccountingBodyBytes + promptBytes
 						: promptBytes + PODA_REQUEST_ESTIMATE_BASE_OVERHEAD_BYTES;
-				const currentSnapshot = snapshotWorkspaceFiles(workspace);
-				const fileStates = buildContinuityFileStates(
-					currentSnapshot,
-					baselineFileSnapshot,
-				);
-				const completedWork = supervisedAttempts
-					.filter(
-						(attempt) =>
-							attempt.changedFilesCount > 0 ||
-							attempt.mutatingToolSuccesses > 0 ||
-							attempt.verifiedPass === true,
-					)
-					.slice(-8)
-					.map(
-						(attempt) =>
-							`Attempt ${attempt.attempt}: changedFiles=${attempt.changedFilesCount} mutatingToolSuccesses=${attempt.mutatingToolSuccesses} verifiedPass=${String(attempt.verifiedPass)} verifiableProgress=${String(attempt.verifiableProgress)}`,
-					);
-				const pendingWork = spec.turns
-					.slice(Math.min(index, spec.turns.length))
-					.map(
-						(entry, offset) =>
-							`${entry.workUnitId?.trim() || `work-unit-${Math.min(index, spec.turns.length) + offset + 1}`}: ${entry.responsibility?.trim() || "pending"}`,
-					);
-				if (index >= spec.turns.length) {
-					pendingWork.unshift(
-						`corrective attempt ${turn}: ${lastSupervisedFeedback.slice(0, 3).join("; ") || "pending defects"}`,
-					);
-				}
-				const verifiedDecisions = supervisedAttempts
-					.filter((attempt) => attempt.verifiedPass === true)
-					.map(
-						(attempt) =>
-							`Attempt ${attempt.attempt} independent verification passed (verificationExecuted=${String(attempt.verificationExecuted)})`,
-					);
-				const pendingDefects =
-					lastSupervisedFeedback.length > 0
-						? lastSupervisedFeedback.slice(0, 20)
-						: (verificationResults.at(-1)?.notes ?? [])
-								.filter((note) => note !== "two_phase_verdict_pass")
-								.slice(0, 20);
-				const evidenceRefs = [
-					"journal:journal.jsonl",
-					"ledger:ledger.json",
-					`mission-contract:${sha256(spec.missionContract)}`,
-					...(verificationResults.at(-1)?.evidenceRefs ?? []),
-				];
-				const engramRecovery = {
-					available: false,
-					limitation:
-						"Engram recovery is not mounted under P07.5 mission conditions; the controller uses the authorized local mission checkpoint and declares this limitation.",
-				};
-				const checkpoint = buildPodaContinuityCheckpoint({
-					missionId,
+				const checkpoint = buildMissionCheckpoint({
+					turn,
+					unitIndex,
 					workUnitId,
-					objective: spec.missionContract.objective,
-					completedWork,
-					pendingWork,
-					fileStates,
-					verifiedDecisions,
-					pendingDefects,
 					mandatoryInstructions,
-					evidenceRefs,
-					engramRecovery,
-					createdAt: now(),
 				});
 				const candidatePlannedRequestBytes =
 					promptBytes +
@@ -1996,7 +2315,21 @@ export async function runPodaV01Mission(options: {
 						checkpoint,
 						minimumOutputTokens,
 					},
-					engramRecovery,
+					engramRecovery: MISSION_ENGRAM_RECOVERY,
+					preventive: policy
+						? {
+								bodyWatermarkBytes: policy.bodyWatermarkBytes.value,
+								// The broker compares with what Pi asks for, which is never more than this.
+								minimumUsefulOutputTokens:
+									policy.minimumUsefulOutputTokens.value === null
+										? null
+										: Math.min(
+												policy.minimumUsefulOutputTokens.value,
+												resolvedMaxOutputTokensPerRequest,
+											),
+								requireFreshSession: recoveringFromPause?.forceFreshSession === true,
+							}
+						: null,
 					cache: {
 						observedCachedTokens: lastObservedCachedTokens,
 						modelProfile:
@@ -2029,7 +2362,11 @@ export async function runPodaV01Mission(options: {
 							`context administration mandatory instructions lost: ${decision.reducedContext.missingMandatoryInstructions.join(" | ")}`,
 						);
 					}
-					if (supervised) supervisedStopReason = "context_administration_stop";
+					if (supervised) {
+						supervisedStopReason = recoveringFromPause
+							? "preventive_pause_no_viable_alternative"
+							: "context_administration_stop";
+					}
 					emit("context_admin_stop", {
 						turn,
 						action: decision.action,
@@ -2038,6 +2375,16 @@ export async function runPodaV01Mission(options: {
 					break;
 				}
 				if (decision.action === "reduce_context" && decision.reducedContext?.accepted) {
+					if (recoveringFromPause && preventive) {
+						if (freshSessionsAfterPause >= preventive.limits.maxFreshSessionsPerMission) {
+							supervisedStopReason = "preventive_pause_limit_reached";
+							reasons.push(
+								`preventive pause: fresh sessions after a pause reached the limit ${preventive.limits.maxFreshSessionsPerMission}`,
+							);
+							break;
+						}
+						freshSessionsAfterPause += 1;
+					}
 					continuityCheckpointCounter += 1;
 					const file = savePodaContinuityCheckpoint({
 						missionDir,
@@ -2070,7 +2417,23 @@ export async function runPodaV01Mission(options: {
 					});
 				}
 			}
-			emit("turn_started", { turn, promptBytes: Buffer.byteLength(turnPrompt), kind: turnKind });
+			if (policy) {
+				try {
+					const epoch = await broker.releasePreventivePolicy(policy.policyId);
+					emit("preventive_policy_released", { turn, epoch, policy });
+				} catch (err) {
+					supervisedStopReason = "preventive_policy_unconfirmed";
+					reasons.push(err instanceof Error ? err.message : String(err));
+					break;
+				}
+			}
+			recoveringFromPause = null;
+			emit("turn_started", {
+				turn,
+				promptBytes: Buffer.byteLength(turnPrompt),
+				kind: turnKind,
+				workUnitId: activeTurnSpec?.workUnitId ?? null,
+			});
 			if (supervised) {
 				emit("supervised_cycle_attempt", {
 					attempt: turn,
@@ -2081,6 +2444,7 @@ export async function runPodaV01Mission(options: {
 			}
 			const turnAccountingStartIndex = broker?.readAccounting().length ?? 0;
 			turnsDispatched += 1;
+			if (adaptive && unitIndex < plannedTurns) workUnits[unitIndex]!.dispatches += 1;
 			const candidate = buildCandidate(spec);
 			let result: PodaConversationTurn;
 			try {
@@ -2112,10 +2476,12 @@ export async function runPodaV01Mission(options: {
 				break;
 			}
 			turnResults.push(result);
-			const partialCriteriaResults = evaluatePodaPartialCriteria({
-				criteria: activeTurnSpec?.partialCriteria ?? null,
-				workspacePath: workspace,
-			});
+			const partialCriteriaResults = adaptive
+				? [...(await verifyWorkUnits([Math.min(unitIndex, plannedTurns - 1)]))[0]!]
+				: evaluatePodaPartialCriteria({
+						criteria: activeTurnSpec?.partialCriteria ?? null,
+						workspacePath: workspace,
+					});
 			turnPartialCriteria.push(partialCriteriaResults);
 			if (partialCriteriaResults.length > 0) {
 				emit("partial_criteria_verified", {
@@ -2402,7 +2768,7 @@ export async function runPodaV01Mission(options: {
 				lastSupervisedAssessment = assessment;
 				const changedFilesCount = (executorResponse?.changedFiles ?? []).length;
 				const causalTurnSpec =
-					index < spec.turns.length ? spec.turns[index] : spec.turns.at(-1) ?? null;
+					unitIndex < spec.turns.length ? spec.turns[unitIndex] : spec.turns.at(-1) ?? null;
 				const causalWorkUnitId =
 					causalTurnSpec?.workUnitId?.trim() ||
 					causalTurnSpec?.criterionRef?.trim() ||
@@ -2583,7 +2949,116 @@ export async function runPodaV01Mission(options: {
 					supervisedStopReason = "verification_unavailable";
 					break;
 				}
-				if (verification.verifiedPass === true) {
+				const paused =
+					preventive !== null &&
+					summarizePodaRequestTerminations(mergedRequestTelemetry).preventivelyPaused;
+				const unit = unitIndex < plannedTurns ? workUnits[unitIndex]! : null;
+				if (paused) {
+					const pausedRequest = mergedRequestTelemetry.at(-1)!;
+					if (unit) unit.pauses += 1;
+					else correctivePauses += 1;
+					pausesWithoutProgress = assessment.effectiveContentChange ? 0 : pausesWithoutProgress + 1;
+					// 1. Reconcile requests and tools. 2. Progress was verified above.
+					const brokerStatus = broker.readStatus();
+					const toolCalls = mergedRequestTelemetry.reduce(
+						(sum, record) => ({
+							complete: sum.complete + (record.toolCalls.complete ?? 0),
+							executed: sum.executed + (record.toolCalls.executed ?? 0),
+							rejected: sum.rejected + (record.toolCalls.rejected ?? 0),
+						}),
+						{ complete: 0, executed: 0, rejected: 0 },
+					);
+					// 3. Keep the files and a checkpoint before deciding anything.
+					const checkpoint = buildMissionCheckpoint({
+						turn,
+						unitIndex,
+						workUnitId: causalWorkUnitId,
+						mandatoryInstructions,
+					});
+					const checkpointFile = savePodaContinuityCheckpoint({ missionDir, checkpoint });
+					const filesDir = savePausedWork({ checkpointFile, checkpoint, workspacePath: workspace });
+					// 4 and 5. Is the unit done, and is another dispatch authorized?
+					const admittedRequestsBeforePause = mergedRequestTelemetry.filter(
+						(record) =>
+							record.outcomeClass === "admitted_request" || record.outcomeClass === "provider_error",
+					).length;
+					const decision = decidePodaPauseRecovery({
+						limits: preventive.limits,
+						pausesForWorkUnit: unit ? unit.pauses : correctivePauses,
+						pausesForMission: pauses.length + 1,
+						consecutivePausesWithoutProgress: pausesWithoutProgress,
+						reconciliation: {
+							brokerSettled: brokerStatus !== null,
+							activeRequests: brokerStatus?.active ?? 0,
+							reservedGrossTokens: brokerStatus?.budget?.reservedGross ?? 0,
+							reservedNewTokens: brokerStatus?.budget?.reservedNewTokens ?? 0,
+							unresolvedToolCalls: Math.max(
+								0,
+								toolCalls.complete - toolCalls.executed - toolCalls.rejected,
+							),
+						},
+						workUnitSatisfied:
+							unit === null || unit.status === "no_behaviour_criteria"
+								? null
+								: unit.status === "satisfied",
+						remainingWorkUnits: unit ? plannedTurns - unitIndex - 1 : 0,
+						admittedRequestsInAttempt: admittedRequestsBeforePause,
+						attemptUsedFreshSession: result.route.reusedSessionId === null,
+						nextDispatchBudgetReasons: [
+							...evaluatePodaPreTurnBudgetGuard(ledger.usage, spec.missionContract.budget),
+							...(turn >= supervisedMaxAttempts
+								? [`supervised attempts reached (${turn}/${supervisedMaxAttempts})`]
+								: []),
+						],
+					});
+					const pauseRecord: PodaPreventivePauseRecord = {
+						attempt: turn,
+						workUnitId: unit?.workUnitId ?? "corrective",
+						request: {
+							...pausedRequest.preventivePause!,
+							brokerRequestId: pausedRequest.brokerRequestId,
+							bodyBytes: lastTurnAccounting?.bodyBytes ?? null,
+						},
+						admittedRequestsBeforePause,
+						toolCalls,
+						changedFiles: executorResponse?.changedFiles ?? [],
+						checkpoint: { checkpointId: checkpoint.checkpointId, file: checkpointFile, filesDir },
+						decision,
+					};
+					pauses.push(pauseRecord);
+					emit("preventive_pause_recovered", { ...pauseRecord });
+					if (decision.action === "stop") {
+						supervisedStopReason = decision.stopReason ?? "preventive_pause_limit_reached";
+						reasons.push(...decision.reasons.map((reason) => `preventive pause: ${reason}`));
+						emit("supervised_cycle_stop", {
+							attempt: turn,
+							reason: supervisedStopReason,
+							earlyFinished: false,
+						});
+						break;
+					}
+					recoveringFromPause = decision;
+				} else {
+					pausesWithoutProgress = 0;
+				}
+				const unmet = adaptive && verification.verifiedPass === true ? await unmetWorkUnits() : [];
+				if (unmet.length > 0) {
+					// The final commands pass but a unit does not behave yet: that is not done.
+					emit("verification_passed_with_unmet_work_units", {
+						attempt: turn,
+						workUnits: unmet.map((entry) => ({ workUnitId: entry.workUnitId, failures: entry.failures })),
+					});
+					lastSupervisedFeedback = sanitizePodaDefectFeedback(
+						unmet.flatMap((entry) => entry.failures.map((failure) => `${entry.workUnitId}: ${failure}`)),
+						supervisedFeedbackChars,
+					);
+				}
+				if (unmet.some((entry) => entry.status === "check_unavailable")) {
+					supervisedStopReason = "work_unit_check_unavailable";
+					reasons.push("one or more work units could not be checked after the final commands passed");
+					break;
+				}
+				if (verification.verifiedPass === true && unmet.length === 0) {
 					supervisedEarlyFinished = true;
 					supervisedStopReason = "criteria_satisfied";
 					emit("supervised_cycle_stop", {
@@ -2592,6 +3067,11 @@ export async function runPodaV01Mission(options: {
 						earlyFinished: true,
 					});
 					break;
+				}
+				if (paused) {
+					// The pause has its own limits; the mission is not stagnant or failed because of it.
+					if (continuityHandoffFailed || abortController.signal.aborted) break;
+					continue;
 				}
 				if (assessment.stopReason === "generation_limit_exhausted") {
 					supervisedStopReason = "generation_limit_exhausted";
@@ -2646,7 +3126,26 @@ export async function runPodaV01Mission(options: {
 					supervisedStopReason = "max_attempts_reached";
 					break;
 				}
-				if (turn >= spec.turns.length && feedback.length === 0) {
+				if (adaptive && unit) {
+					if (unit.status === "no_behaviour_criteria") {
+						unitPointer += 1;
+					} else if (
+						unit.status === "unsatisfied" &&
+						unit.dispatches - unit.pauses >= maxDispatchesPerUnmetWorkUnit
+					) {
+						supervisedStopReason = "work_unit_criteria_unmet";
+						reasons.push(
+							`work unit ${unit.workUnitId} still does not meet its criteria after ${unit.dispatches} dispatches: ${unit.failures.slice(0, 5).join("; ")}`,
+						);
+						emit("supervised_cycle_stop", {
+							attempt: turn,
+							reason: supervisedStopReason,
+							earlyFinished: false,
+						});
+						break;
+					}
+				}
+				if (!adaptive && turn >= spec.turns.length && feedback.length === 0) {
 					supervisedStopReason = "no_actionable_defects";
 					break;
 				}
@@ -2758,12 +3257,15 @@ export async function runPodaV01Mission(options: {
 		const capViolations = evaluatePodaBudgetCaps(ledger.usage, budgetShape);
 		const changedFiles = turnEvidence.flatMap((turn) => turn.changedFiles);
 		const turnOk = supervised
-			? turnResults.length > 0 &&
+			? (turnResults.length > 0 || completedWithoutInference) &&
 				turnResults.every((_turn, index) => Boolean(recordedResponses[index]?.ok)) &&
 				verification?.passed === true
 			: turnResults.length === spec.turns.length &&
 				turnResults.every((_turn, index) => Boolean(recordedResponses[index]?.ok));
 		if (!turnOk && !cancelReason) reasons.push("one or more mission turns did not complete successfully");
+		if (adaptive && supervisedStopReason !== "criteria_satisfied" && !cancelReason) {
+			reasons.push(`mission stopped before its criteria were met: ${supervisedStopReason}`);
+		}
 		if (verification && !verification.passed) reasons.push(...verification.reasons);
 		if (!verification && !cancelReason) reasons.push("independent verification did not execute");
 		if (supervised && supervisedStopReason === "generation_limit_exhausted") {
@@ -2976,6 +3478,21 @@ export async function runPodaV01Mission(options: {
 						correctionsGenerated: supervisedCorrections,
 						stopReason: supervisedStopReason,
 						attempts: supervisedAttempts,
+					}
+				: null,
+			workUnits: adaptive
+				? workUnits.map(({ checkedAtDispatch: _checked, ...unit }) => ({
+						...unit,
+						finalAcceptance: false as const,
+					}))
+				: null,
+			preventivePause: preventive
+				? {
+						profileId: preventive.profileId,
+						limits: preventive.limits,
+						policies: [...preventivePolicies!.values()],
+						pauses,
+						freshSessionsAfterPause,
 					}
 				: null,
 			pellizco,

@@ -369,6 +369,13 @@ export interface PodaContextAdministrationInput {
 		readonly limitation?: string | null;
 		readonly notes?: readonly { readonly id?: string; readonly summary: string }[];
 	} | null;
+	/** Mission thresholds of the preventive broker pause; they only make admission stricter. */
+	readonly preventive?: {
+		readonly bodyWatermarkBytes: number | null;
+		readonly minimumUsefulOutputTokens: number | null;
+		/** The retained session was paused before sending anything: do not resume it. */
+		readonly requireFreshSession?: boolean;
+	} | null;
 	readonly cache?: {
 		readonly observedCachedTokens?: number | null;
 		readonly modelProfile?: string | null;
@@ -408,6 +415,7 @@ function evaluateEconomicAdmission(params: {
 	readonly plannedRequestBytes: number;
 	readonly minimumOutputTokens: number;
 	readonly budget: PodaContextAdminBudgetState;
+	readonly bodyWatermarkBytes?: number | null;
 	readonly includeRequest7Formula?: boolean;
 }): PodaContextAdmissionEvaluation {
 	const inputCeilingTokens = params.plannedRequestBytes + PODA_INPUT_TEMPLATE_OVERHEAD_TOKENS;
@@ -425,10 +433,15 @@ function evaluateEconomicAdmission(params: {
 		remainingNewTokens - inputCeilingTokens - PODA_ADMISSION_SAFETY_MARGIN_TOKENS,
 	);
 	const admissibleOutputTokens = Math.min(admissibleOutputGross, admissibleOutputNew);
-	const admissible = admissibleOutputTokens >= minimumOutputTokens;
+	const overWatermark =
+		typeof params.bodyWatermarkBytes === "number" &&
+		params.plannedRequestBytes > params.bodyWatermarkBytes;
+	const admissible = admissibleOutputTokens >= minimumOutputTokens && !overWatermark;
 	const reason = admissible
 		? "admissible"
-		: admissibleOutputTokens < 1
+		: overWatermark && admissibleOutputTokens >= minimumOutputTokens
+			? "planned_request_above_preventive_body_watermark"
+			: admissibleOutputTokens < 1
 			? "insufficient_admission_margin_after_precautionary_input_ceiling_and_safety_reserve"
 			: "admissible_output_below_minimum_needed_for_next_work_unit";
 	return Object.freeze({
@@ -515,9 +528,14 @@ export function evaluatePodaContextAdministration(
 		input.mandatoryInstructions && input.mandatoryInstructions.length > 0
 			? input.mandatoryInstructions
 			: input.workUnit.mandatoryInstructions;
+	const bodyWatermarkBytes = input.preventive?.bodyWatermarkBytes ?? null;
+	const withUsefulMinimum = (minimumOutputTokens: number): number =>
+		Math.max(minimumOutputTokens, input.preventive?.minimumUsefulOutputTokens ?? 0);
+	const freshSessionRequired = input.preventive?.requireFreshSession === true;
 	const currentEconomic = evaluateEconomicAdmission({
 		plannedRequestBytes: input.plannedRequestBytes,
-		minimumOutputTokens: input.workUnit.minimumOutputTokens,
+		minimumOutputTokens: withUsefulMinimum(input.workUnit.minimumOutputTokens),
+		bodyWatermarkBytes,
 		budget: input.budget,
 		includeRequest7Formula: true,
 	});
@@ -615,7 +633,7 @@ export function evaluatePodaContextAdministration(
 			reasons: Object.freeze([...reasons]),
 		});
 
-	if (technicallyAvailable && currentEconomic.admissible) {
+	if (technicallyAvailable && currentEconomic.admissible && !freshSessionRequired) {
 		const reasons = [
 			"precautionary admission margin is sufficient for the next work unit",
 		];
@@ -630,6 +648,12 @@ export function evaluatePodaContextAdministration(
 	const combinedReasons: string[] = [];
 	if (!technicallyAvailable) {
 		combinedReasons.push("configured/observed context window cannot fit the estimated request");
+	} else if (currentEconomic.admissible) {
+		combinedReasons.push("the retained session was paused before sending any request; it is not resumed");
+	} else if (currentEconomic.reason === "planned_request_above_preventive_body_watermark") {
+		combinedReasons.push(
+			`the next request of the retained session (${input.plannedRequestBytes} bytes) would exceed the preventive body watermark (${bodyWatermarkBytes} bytes)`,
+		);
 	} else {
 		combinedReasons.push(
 			"context may be technically available but the next request is economically inadmissible under precautionary admission",
@@ -662,8 +686,10 @@ export function evaluatePodaContextAdministration(
 		}
 		const candidateAdmission = evaluateEconomicAdmission({
 			plannedRequestBytes: candidate.plannedRequestBytes,
-			minimumOutputTokens:
+			minimumOutputTokens: withUsefulMinimum(
 				candidate.minimumOutputTokens ?? input.workUnit.minimumOutputTokens,
+			),
+			bodyWatermarkBytes,
 			budget: input.budget,
 		});
 		const candidateTechnicallyAvailable =
