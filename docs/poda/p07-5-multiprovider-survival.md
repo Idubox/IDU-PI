@@ -52,7 +52,10 @@ Numbers live in profiles, not in the rules. To change one, edit `PODA_DEFAULT_HE
 - **The new session receives the checkpoint and nothing else.** No credential, conversation, provider
   session or memory of other agents.
 - **One account of tokens.** Failed attempts and rebuilt context are in the same total.
-- **Unknown is not zero.** A percentage without a verified meaning admits nothing.
+- **Unknown is not zero.** A percentage without a verified meaning admits nothing. An unknown data
+  class or an invalid time stops the decision.
+- **A failure belongs to who caused it.** Our proxy and credential are local. Between our proxy and a
+  request that left, the cause is unknown. Only after that does it count against the provider.
 
 ## Decisions worth knowing
 
@@ -71,6 +74,9 @@ Numbers live in profiles, not in the rules. To change one, edit `PODA_DEFAULT_HE
 - **Broker reservation.** The broker reserves one token per byte. In the 31 completed requests of R3
   to R6 each input token took between 3.66 and 4.15 bytes, so a request needs about four times its
   real context free in the budget. The context profile uses 4.15.
+- **Price of an error.** When a request left and failed, the broker charges its whole reservation, also
+  for a 503 that wrote nothing. With 7,000 tokens of context that is about 30,000 new tokens, half of
+  the 60,000 proposed for one observer mission.
 - **Speed.** The same target wrote between 76 and 295 tokens per second in R3 to R6. Short answers look
   faster, so answers under 32 tokens do not count. A fall needs its own reference, not a fixed figure.
 - **CommandCode windows.** The payload has a five-hour and a weekly window, and no monthly one.
@@ -89,7 +95,7 @@ Numbers live in profiles, not in the rules. To change one, edit `PODA_DEFAULT_HE
 | 3. Checkpoints | Same test: files and hashes of each pause | Verified offline |
 | 4. Finished units are recognised | Skipped with zero dispatches | Verified offline |
 | 5. `--no-extensions`, `--no-approve` | Pi ignores extensions written by the agent | Verified offline |
-| 6. Executor identity | Bound session and execution ids in each broker record | Verified with a real provider (R3 to R6) |
+| 6. Executor identity | The authorization covers model, harness, tools and launch flags | Verified offline. R3 to R6 ran with the earlier flags |
 | 7. Broker orders are not lost | `cancel`, `revoke` and malformed lines | Verified offline |
 | 8. Ledger across missions | Hash chain, caps and used authorizations | Verified offline |
 | 9. R3 to R6 untouched | Read only; checkpoint manifest `537a1e07…` still matches | Verified |
@@ -123,15 +129,17 @@ the same way, except in 26 and 27, which test exactly that.
 |---|---|---|
 | Missions finished | 9 | 21 |
 | Verified units | 64 | 91 |
-| New tokens | 958,200 | 1,168,560 |
+| New tokens | 1,401,129 | 2,467,116 |
+| New tokens per verified unit | 21,893 | 27,111 |
 | Missions that wait for a person | 19 | 7 |
 | Corrections | 1 | 0 |
 | Reserves or limits crossed | 4 | 0 |
 
 - The seven that stop are correct stops: no provider left, no authorization, unknown quota, damaged
   capsule, unknown external result, and budget or time spent.
-- **It is not free.** In 15, 16 and 18 the migration takes 30 seconds more than carrying on. It is
-  worth it because the single provider used its protected reserve.
+- **It is not free.** It finishes more work and pays more for each unit, because every failed attempt
+  costs its reservation. In 15, 16 and 18 the migration also takes 30 seconds more than carrying on,
+  in exchange for not touching the protected reserve.
 - The totals depend on the scenarios chosen. Compare each row, not the sum.
 
 ## Known limits
@@ -144,6 +152,10 @@ the same way, except in 26 and 27, which test exactly that.
 - Context advice needs the size of a compaction summary. It was never observed, so for Pi that option
   is not costed.
 - OpenCode Go has no quota reading. It is a last resort for the router, never a known quota.
+- The migration limit lives in the mission account. The controller must keep the account that each
+  migration returns, as it does with the tokens.
+- A new plan after a failure names the hash of its evidence. The preparation script computes it from
+  the real file, and the admission checks only its form.
 - The shadow ledger has one writer, the controller, and no lock for several.
 - The service window is not pinned to a revision. Differences are correlations, never causes.
 
@@ -158,31 +170,44 @@ the same way, except in 26 and 27, which test exactly that.
 R3 to R6 spent 304,040 gross and 103,592 new tokens. The candidate ceiling is 904,040 and 283,592.
 These are planning figures, not an approval.
 
-```text
-node scripts/poda-p07-5/prepare-observer-step.mjs init-ledger --ledger <ledger.jsonl>
-node scripts/poda-p07-5/prepare-observer-step.mjs prepare --approved-revision <sha40> \
-  --checkpoint <r6-candidate-checkpoint> --checkpoint-sha256 <manifest sha256> \
-  --ledger <ledger.jsonl> --cap-gross 904040 --cap-new 283592 \
-  --operator <id> --authorize <new reference> --output <new folder>
+A copy of mission 1 without activation, for reading, is in
+`C:\Users\elmas\poda-runs\p07-5\selfdev-observer\observer-step-01\prepared`. The operator runs one script,
+which prepares it again and checks everything. Without a switch it only prepares and shows the budget:
+
+```powershell
+node scripts/poda-p07-5/prepare-observer-step.mjs init-ledger --ledger <ledger.jsonl>   # only once
+pwsh -File scripts/poda-p07-5/run-observer-step.ps1 -ApprovedRevision <sha40> -OperatorId <id> `
+  -AuthorizationReference <new reference> -RunId <new id> -Ledger <ledger.jsonl> -Output <new folder> `
+  -Checkpoint <r6-candidate-checkpoint> -CheckpointSha256 <manifest sha256>
 ```
 
-The second command checks the R6 files and every unit in Docker, without inference, and writes
-`mission.json` with no activation. It cannot run until the operator authorizes that exact file.
+| Switch | What it does |
+|---|---|
+| none | Checks the repository, Docker, the used authorizations, the R6 files and every unit, then writes `mission.json` without activation |
+| `-Rehearse` | Also builds and checks the authorization with a fictitious credential and quota, then removes it |
+| `-Launch` | **Real.** Asks for the typed budget approval and the credential, and runs once |
 
-**If a mission does not finish**, the next one is refused until the plan is made again:
-
-```text
-node scripts/poda-p07-5/prepare-observer-step.mjs checkpoint --mission-dir <failed> --output <new checkpoint>
-node scripts/poda-p07-5/prepare-observer-step.mjs prepare ... --checkpoint <new checkpoint> \
-  --failed-mission-dir <failed> --diagnosis "<what will be different and why>"
-```
+**If a mission does not finish**, the next one is refused until the plan is made again. Save its work
+with `prepare-observer-step.mjs checkpoint --mission-dir <failed> --output <new folder>`, and add
+`-FailedMissionDir <failed> -Diagnosis "<what will be different and why>"` with the new checkpoint.
 
 ## Next real tests (inactive)
 
-1. **Observer mission 1**, with the file above.
+1. **Observer mission 1**, with the script above and `-Launch`.
 2. **Quota reading**: one authorized reading of the CommandCode account next to its own screen, to
    verify what each percentage means. It uses no model.
 3. **Passive health**: turn the records of mission 1 into samples and compare them with R3 to R6. It
    costs nothing more.
 4. **A second provider**: only after the broker accepts another endpoint, with a signed contract of
    two destinations and one small unit.
+
+## Verification
+
+On commit `cfde3cd`, the last one that changes code:
+
+| Check | Result |
+|---|---|
+| Complete suite | 1,213 tests: 1,208 pass, 0 fail, 5 skipped (they need another platform or file link rights) |
+| Five gates | all pass |
+| Operator procedure with `-Rehearse` | pass in PowerShell 7 and 5.1; the registry of authorizations did not change |
+| Independent audit (`audit-4`, HY4, read-only) | Seventeen of its eighteen findings were corrected or explained and accepted. The other one is in the known limits: the evidence of a new plan |

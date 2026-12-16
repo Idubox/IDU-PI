@@ -51,7 +51,7 @@ Tests: `node node_modules/typescript/bin/tsc -p tsconfig.json`, `node --test dis
 | T0 | S0 | inline: this document and its mirror | done | mirror `odd/poda-multiprovider-survival/tasks` |
 | T1 | S3–S7 | delegated, read-only: three maps of what already exists | done | runs `IDU-20261216141039-explore-1-gscs`, `IDU-20261216141034-explore-2-x9dt`, `IDU-20261216141035-explore-1-h11i` |
 | T2 | S1 | delegated review (`audit-4`) and inline matrix | done | run `IDU-20261216141034-audit-4-93au`; `e0a1ae4`, `6c09060`; matrix in the report |
-| T3 | S2 | inline: inactive first mission and operator procedure | in progress | `16322e5`; `run-observer-step.ps1` |
+| T3 | S2 | inline: inactive first mission and operator procedure | done, inactive | `16322e5`; `run-observer-step.ps1`; `observer-step-01` |
 | T4 | S6 | inline: quota windows and profiles | done | `7b387cf` |
 | T5 | S3 | inline: context assessment, profiles and recommendations | done | `1ce0933` |
 | T6 | S4 | inline: continuity checkpoint v2 and recovery | done | `40a8d4b`, `0f519ff` (real Pi and Docker) |
@@ -61,7 +61,7 @@ Tests: `node node_modules/typescript/bin/tsc -p tsconfig.json`, `node --test dis
 | T10 | S7 | inline: shadow experience ledger | done | `8f20ee0` |
 | T11 | S8 | inline: cockpit contract extension | done | `8f20ee0` |
 | T12 | S9 | inline: 28 scenarios and comparison | done | `5986878` |
-| T13 | S10 | delegated audit, inline corrections, final report | in progress | run `IDU-20261216145013-audit-4-8i3o`; corrections `e592e06` |
+| T13 | S10 | delegated audit, inline corrections, final report | done | run `IDU-20261216145013-audit-4-8i3o`; rechecks `IDU-20261216151345-audit-4-h3tu`, `IDU-20261216152615-audit-4-27sh`; corrections `e592e06`, `4779276`, `cfde3cd`; suite 1208/1213, 0 fail |
 
 High-risk items: T8 and T9 (guards and authorisation: item 2), T6 and T9 (persisted formats: item 1). They get the independent audit of T13.
 
