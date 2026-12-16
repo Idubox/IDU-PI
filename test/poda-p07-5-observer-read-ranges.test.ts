@@ -2,7 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { PODA_OBSERVER_READ_RANGES } from "../src/poda/p07-5-first-mission.js";
+import {
+	PODA_OBSERVER_READ_RANGES,
+	buildPodaObserverFirstMissionSpec,
+} from "../src/poda/p07-5-first-mission.js";
 
 test("observer work-unit read ranges stay anchored to the real contract files", () => {
 	for (const [name, range] of Object.entries(PODA_OBSERVER_READ_RANGES)) {
@@ -11,6 +14,31 @@ test("observer work-unit read ranges stay anchored to the real contract files", 
 		const last = lines[range.offset + range.limit - 2] ?? "";
 		assert.ok(first.startsWith(range.startsWith), `${name}: first line ${range.offset} is "${first}"`);
 		assert.ok(last.trimEnd().endsWith(range.endsWith), `${name}: last line ${range.offset + range.limit - 1} is "${last}"`);
+	}
+});
+
+test("observer read-omission prompts remain valid in a fresh session after a checkpoint transition", () => {
+	const spec = buildPodaObserverFirstMissionSpec({
+		verifierRepoRoot: process.cwd(),
+		approvedRevisionRef: "test-approved",
+		approvedRevisionSha: "a".repeat(40),
+		candidateExecutorArtifactPath: "src/poda/verifier/p07-5-candidate-executor.cjs",
+		evaluatorArtifactPath: "src/poda/verifier/p07-5-protected-evaluator.cjs",
+		observerAcceptanceArtifactPath: "src/poda/verifier/p07-5-observer-acceptance.cjs",
+		observerWorkerArtifactPath: "src/poda/verifier/p07-5-observer-candidate-worker.cjs",
+		observerObservationArtifactPath: "src/poda/verifier/p07-5-observer-observation.cjs",
+		piPackageDir: "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+		dependencySourceDir: join(process.cwd(), "node_modules"),
+		workspaceSourceDir: process.cwd(),
+		operatorId: "operator-test",
+		authorizationReference: "P07.5-FRESH-READ-TEST",
+		activation: null,
+	});
+	const freshSessionClause = /after a fresh-session checkpoint transition no prior read content is held, so read every listed range/i;
+	for (const index of [1, 2, 3, 4, 6]) {
+		const prompt = spec.turns[index]?.prompt ?? "";
+		assert.match(prompt, freshSessionClause, `turn ${index + 1} must remain valid after checkpoint transition`);
+		assert.match(prompt, /read offset \d+, limit \d+/, `turn ${index + 1} must still name its bounded read ranges`);
 	}
 });
 
