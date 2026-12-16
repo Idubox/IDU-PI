@@ -43,6 +43,11 @@ export interface PodaPreventivePauseSpec {
 	readonly byTask?: Readonly<Record<string, PodaPreventiveThresholdValues>>;
 	readonly byWorkUnit?: Readonly<Record<string, PodaPreventiveThresholdValues>>;
 	readonly limits: PodaPreventivePauseLimits;
+	/**
+	 * Hard limit of every watermark, derived from the authorized budget. The
+	 * watermarks are the preventive recommendation and may adapt below it.
+	 */
+	readonly authorizedMaxBodyBytes?: number;
 }
 
 export interface PodaResolvedThreshold {
@@ -106,6 +111,16 @@ export function validatePodaPreventivePauseSpec(spec: PodaPreventivePauseSpec): 
 	for (const scope of ["byModel", "byTask", "byWorkUnit"] as const) {
 		for (const [key, values] of Object.entries(spec[scope] ?? {})) {
 			reasons.push(...validateThresholds(`preventivePause.${scope}[${key}]`, values));
+		}
+	}
+	const maximum = spec.authorizedMaxBodyBytes;
+	if (maximum !== undefined) {
+		if (!Number.isSafeInteger(maximum) || maximum <= 0) {
+			reasons.push("preventivePause.authorizedMaxBodyBytes must be a positive integer");
+		}
+		const scopes = [spec.mission, ...[spec.byModel, spec.byTask, spec.byWorkUnit].flatMap((map) => Object.values(map ?? {}))];
+		if (scopes.some((values) => (values.bodyWatermarkBytes ?? 0) > maximum || values.bodyWatermarkBytes === null)) {
+			reasons.push(`preventivePause has a watermark over the authorized maximum of ${maximum} bytes`);
 		}
 	}
 	for (const field of [
@@ -320,6 +335,7 @@ export type PodaPauseRecoveryStopReason =
 	| "preventive_pause_limit_reached"
 	| "preventive_pause_no_viable_alternative"
 	| "preventive_pause_no_progress"
+	| "preventive_pause_same_strategy"
 	| "preventive_pause_requires_new_authorization";
 
 export interface PodaPauseRecoveryDecision {
