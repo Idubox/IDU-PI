@@ -1,0 +1,514 @@
+/**
+ * PODA P07.5 - deterministic work unit check, run before an executor is called
+ * and after every attempt.
+ *
+ * A text search such as "contains known" cannot tell whether a unit is done. A
+ * module check typechecks the file, requires its exports and their kind, limits
+ * its imports and globals, and calls its functions with controller-owned cases.
+ *
+ * Candidate code is untrusted, so it runs in a hardened container without
+ * network, credentials or write access to the workspace. The container receives
+ * the calls only; the expected results stay on the host, which compares them.
+ *
+ * Passing is PARTIAL acceptance: it can save an inference, never approve a
+ * mission. Final acceptance stays with El Pellizco.
+ */
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { runDocker, type Docker } from "../lab.js";
+import {
+	buildP07HardenedDockerCreateArgs,
+	resolveP07ImmutableLocalImage,
+} from "./p07-docker-isolation.js";
+
+export type PodaModuleExportKind = "function" | "string" | "number" | "boolean" | "object";
+
+export interface PodaModuleBehaviourCase {
+	readonly id: string;
+	/** Name of the exported function to call. */
+	readonly call: string;
+	/**
+	 * JSON arguments. `{"$ref": "<case id>"}` passes the value an earlier case
+	 * returned and `{"$undefined": true}` passes `undefined`.
+	 */
+	readonly args: readonly unknown[];
+	readonly expect: {
+		readonly equals?: unknown;
+		/**
+		 * Every listed field must match; extra fields are allowed. Arrays must have
+		 * equal length, unless the pattern is `{"$includes": [...]}`, which only
+		 * requires one matching element per entry.
+		 */
+		readonly matches?: unknown;
+		readonly contains?: readonly string[];
+		readonly excludes?: readonly string[];
+		/** The value must equal what another case returned. */
+		readonly sameAs?: string;
+		/** The call must not modify its arguments. */
+		readonly argumentsUnchanged?: boolean;
+	};
+}
+
+export interface PodaWorkUnitModuleCheck {
+	readonly id: string;
+	readonly path: string;
+	readonly exports: readonly { readonly name: string; readonly kind: PodaModuleExportKind }[];
+	/** Exact module specifiers the file may import, value or type. */
+	readonly allowedImports: readonly string[];
+	readonly forbiddenGlobals?: readonly string[];
+	readonly cases: readonly PodaModuleBehaviourCase[];
+	/** For test files: they must pass, and fail once the module they cover stops working. */
+	readonly nodeTest?: {
+		readonly minimumTests: number;
+		readonly mustFailWithout: string;
+	} | null;
+}
+
+export interface PodaWorkUnitModuleCheckResult {
+	readonly checkId: string;
+	readonly path: string;
+	/** False when the check could not run; it then proves nothing either way. */
+	readonly conclusive: boolean;
+	readonly passed: boolean;
+	readonly failures: readonly string[];
+	readonly casesPassed: number;
+	readonly casesTotal: number;
+}
+
+/** Globals a passive module has no reason to touch. */
+export const PODA_PASSIVE_MODULE_FORBIDDEN_GLOBALS = Object.freeze([
+	"process",
+	"globalThis",
+	"global",
+	"require",
+	"module",
+	"eval",
+	"Function",
+	"fetch",
+	"WebSocket",
+	"XMLHttpRequest",
+	"setTimeout",
+	"setInterval",
+	"setImmediate",
+]);
+
+const RESULT_MARKER = "PODA_UNIT_CHECK_RESULT";
+
+/** Controller-owned probe. It reports what it observed and never what was expected. */
+export const PODA_UNIT_CHECK_SCRIPT = String.raw`'use strict';
+const fs = require('fs');
+const path = require('path');
+const cp = require('child_process');
+const { pathToFileURL } = require('url');
+
+const MAX_VALUE_BYTES = 1024 * 1024;
+
+function resolveArg(arg, values) {
+  if (arg === null || typeof arg !== 'object') return arg;
+  if (Array.isArray(arg)) return arg.map((entry) => resolveArg(entry, values));
+  if (arg.$undefined === true) return undefined;
+  if (typeof arg.$ref === 'string') {
+    if (!values.has(arg.$ref)) throw new Error('case ' + arg.$ref + ' returned no value');
+    return values.get(arg.$ref);
+  }
+  const out = {};
+  for (const key of Object.keys(arg)) out[key] = resolveArg(arg[key], values);
+  return out;
+}
+
+async function child(modulePath) {
+  const cases = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const write = fs.writeSync;
+  const results = [];
+  const values = new Map();
+  let loaded = null;
+  let loadError = null;
+  try { loaded = await import(pathToFileURL(modulePath).href); }
+  catch (err) { loadError = String(err && err.message || err).slice(0, 300); }
+  for (const entry of cases) {
+    if (!loaded) { results.push({ id: entry.id, ok: false, error: 'module did not load: ' + loadError }); continue; }
+    try {
+      const args = entry.args.map((arg) => resolveArg(arg, values));
+      const before = JSON.stringify(args);
+      if (typeof loaded[entry.call] !== 'function') throw new Error(entry.call + ' is not a function');
+      const value = await loaded[entry.call](...args);
+      const text = JSON.stringify(value);
+      if (text !== undefined && text.length > MAX_VALUE_BYTES) throw new Error('result is too large');
+      values.set(entry.id, value);
+      results.push({ id: entry.id, ok: true, defined: text !== undefined, value: text === undefined ? null : JSON.parse(text), argumentsUnchanged: JSON.stringify(args) === before });
+    } catch (err) {
+      results.push({ id: entry.id, ok: false, error: String(err && err.message || err).slice(0, 300) });
+    }
+  }
+  write(1, '\nPODA_UNIT_CASES:' + JSON.stringify(results) + '\n');
+  process.exit(0);
+}
+
+function run(args, input) {
+  return cp.spawnSync(process.execPath, args, {
+    input,
+    encoding: 'utf8',
+    timeout: 30000,
+    killSignal: 'SIGKILL',
+    maxBuffer: 16 * 1024 * 1024,
+    cwd: path.dirname(args.find((arg) => path.isAbsolute(arg)) || __filename),
+    env: { PATH: process.env.PATH || '', HOME: TMP, TEMP: TMP, TMP: TMP, SystemRoot: process.env.SystemRoot || '' }
+  });
+}
+
+const WORKSPACE = path.resolve(process.env.PODA_UNIT_WORKSPACE || '/workspace');
+const DEPS = path.resolve(process.env.PODA_UNIT_DEPS || '/deps/node_modules');
+const TMP = path.resolve(process.env.PODA_UNIT_TMP || '/tmp');
+const REQUEST = process.env.PODA_UNIT_REQUEST || '/probe/request.json';
+
+function staticFacts(ts, program, file, check) {
+  const checker = program.getTypeChecker();
+  const imports = [];
+  const globals = [];
+  const forbidden = new Set(check.forbiddenGlobals);
+  const visit = (node) => {
+    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) imports.push(node.moduleSpecifier.text);
+    else if (ts.isExternalModuleReference(node)) imports.push(node.expression && node.expression.text || '(computed)');
+    else if (ts.isImportTypeNode(node)) imports.push(ts.isLiteralTypeNode(node.argument) ? node.argument.literal.text : '(computed)');
+    else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+      imports.push(node.arguments[0] && ts.isStringLiteralLike(node.arguments[0]) ? node.arguments[0].text : '(computed)');
+    } else if (ts.isIdentifier(node) && forbidden.has(node.text)) {
+      // A local name or a property may reuse the word; only the global counts.
+      const parent = node.parent;
+      const isName = (ts.isPropertyAccessExpression(parent) && parent.name === node) || (ts.isPropertyAssignment(parent) && parent.name === node) || ts.isPropertySignature(parent) || ts.isQualifiedName(parent);
+      const symbol = isName ? null : checker.getSymbolAtLocation(node);
+      const local = symbol && (symbol.declarations || []).some((declaration) => declaration.getSourceFile() === file);
+      if (!isName && !local) globals.push(node.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  const moduleSymbol = checker.getSymbolAtLocation(file);
+  const exported = [];
+  for (const symbol of moduleSymbol ? checker.getExportsOfModule(moduleSymbol) : []) {
+    const target = symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+    if (!(target.flags & ts.SymbolFlags.Value)) continue;
+    const type = checker.getTypeOfSymbolAtLocation(target, file);
+    const kind = type.getCallSignatures().length > 0 ? 'function'
+      : type.flags & ts.TypeFlags.StringLike ? 'string'
+      : type.flags & ts.TypeFlags.NumberLike ? 'number'
+      : type.flags & ts.TypeFlags.BooleanLike ? 'boolean'
+      : type.flags & ts.TypeFlags.Any ? 'any' : 'object';
+    exported.push({ name: symbol.name, kind });
+  }
+  const diagnostics = [...program.getSyntacticDiagnostics(file), ...program.getSemanticDiagnostics(file)].map((entry) => {
+    const line = entry.start === undefined ? 0 : file.getLineAndCharacterOfPosition(entry.start).line + 1;
+    return 'TS' + entry.code + ' line ' + line + ': ' + ts.flattenDiagnosticMessageText(entry.messageText, ' ').slice(0, 200);
+  });
+  const suppressed = /@ts-(nocheck|ignore|expect-error)\b/.test(file.text);
+  return { suppressed, imports: [...new Set(imports)], globals: [...new Set(globals)], exports: exported, diagnostics: diagnostics.slice(0, 10), diagnosticsCount: diagnostics.length };
+}
+
+function nodeTest(file) {
+  const ran = run(['--test', '--test-reporter=tap', file], '');
+  const count = (name) => { const match = new RegExp('^# ' + name + ' (\\d+)$', 'm').exec(ran.stdout || ''); return match ? Number(match[1]) : null; };
+  return { exitCode: ran.status, tests: count('tests'), passed: count('pass'), failed: count('fail') };
+}
+
+function probe(ts, check, index) {
+  const full = path.resolve(WORKSPACE, check.path);
+  if (!full.startsWith(WORKSPACE + path.sep)) return { id: check.id, exists: false };
+  if (!fs.existsSync(full) || !fs.lstatSync(full).isFile()) return { id: check.id, exists: false };
+  const out = path.join(TMP, 'poda-unit-' + process.pid + '-' + index);
+  const program = ts.createProgram([full], {
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.ESNext,
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
+    strict: true,
+    skipLibCheck: true,
+    types: ['node'],
+    typeRoots: [path.join(DEPS, '@types')],
+    rootDir: WORKSPACE,
+    outDir: out,
+    noEmitOnError: false
+  });
+  const file = program.getSourceFile(full);
+  const facts = { id: check.id, exists: true, ...staticFacts(ts, program, file, check), cases: null, nodeTest: null };
+  // Code that reaches outside its declared responsibility is never executed.
+  if (facts.imports.some((name) => !check.allowedImports.includes(name)) || facts.globals.length > 0) return facts;
+  fs.mkdirSync(out, { recursive: true });
+  fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+  program.emit(undefined, (name, text) => {
+    const target = path.resolve(name);
+    if (!target.startsWith(out + path.sep)) return;
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, text);
+  });
+  const emitted = (source) => path.join(out, path.relative(WORKSPACE, path.resolve(WORKSPACE, source)).replace(/\.ts$/, '.js'));
+  if (check.cases.length > 0) {
+    const ran = run([__filename, '--child', emitted(check.path)], JSON.stringify(check.cases));
+    const line = String(ran.stdout || '').split('\n').filter((entry) => entry.startsWith('PODA_UNIT_CASES:')).at(-1);
+    try { facts.cases = line ? JSON.parse(line.slice('PODA_UNIT_CASES:'.length)) : null; } catch { facts.cases = null; }
+  }
+  if (check.nodeTest) {
+    const testFile = emitted(check.path);
+    facts.nodeTest = { real: nodeTest(testFile), withoutModule: null };
+    const covered = emitted(check.nodeTest.mustFailWithout);
+    const source = program.getSourceFile(path.resolve(WORKSPACE, check.nodeTest.mustFailWithout));
+    if (source && fs.existsSync(covered)) {
+      const names = staticFacts(ts, program, source, { forbiddenGlobals: [] }).exports.map((entry) => entry.name).filter((name) => /^[A-Za-z_$][\w$]*$/.test(name));
+      fs.writeFileSync(covered, names.map((name) => name === 'default' ? 'export default function () {}' : 'export function ' + name + '() {}').join('\n'));
+      facts.nodeTest.withoutModule = nodeTest(testFile);
+    }
+  }
+  fs.rmSync(out, { recursive: true, force: true });
+  return facts;
+}
+
+if (process.argv[2] === '--child') {
+  child(process.argv[3]);
+} else {
+  const token = fs.readFileSync(0, 'utf8').split('\n')[0].trim();
+  const ts = require(path.join(DEPS, 'typescript'));
+  const request = JSON.parse(fs.readFileSync(REQUEST, 'utf8'));
+  const checks = request.checks.map((check, index) => {
+    try { return probe(ts, check, index); }
+    catch (err) { return { id: check.id, probeError: String(err && err.message || err).slice(0, 300) }; }
+  });
+  fs.writeSync(1, '\n${RESULT_MARKER}:' + token + ':' + JSON.stringify({ checks }) + '\n');
+}
+`;
+
+interface ProbeCase {
+	readonly id: string;
+	readonly ok: boolean;
+	readonly defined?: boolean;
+	readonly value?: unknown;
+	readonly error?: string;
+	readonly argumentsUnchanged?: boolean;
+}
+
+interface ProbeTestRun {
+	readonly exitCode: number | null;
+	readonly tests: number | null;
+	readonly passed: number | null;
+	readonly failed: number | null;
+}
+
+export interface PodaUnitProbeFacts {
+	readonly id: string;
+	readonly probeError?: string;
+	readonly exists?: boolean;
+	readonly suppressed?: boolean;
+	readonly imports?: readonly string[];
+	readonly globals?: readonly string[];
+	readonly exports?: readonly { readonly name: string; readonly kind: string }[];
+	readonly diagnostics?: readonly string[];
+	readonly diagnosticsCount?: number;
+	readonly cases?: readonly ProbeCase[] | null;
+	readonly nodeTest?: { readonly real: ProbeTestRun; readonly withoutModule: ProbeTestRun | null } | null;
+}
+
+/** What the container receives: the calls without any expected result. */
+export function buildPodaUnitProbeRequest(checks: readonly PodaWorkUnitModuleCheck[]): unknown {
+	return {
+		checks: checks.map((check) => ({
+			id: check.id,
+			path: check.path,
+			allowedImports: check.allowedImports,
+			forbiddenGlobals: check.forbiddenGlobals ?? PODA_PASSIVE_MODULE_FORBIDDEN_GLOBALS,
+			cases: check.cases.map(({ id, call, args }) => ({ id, call, args })),
+			nodeTest: check.nodeTest ?? null,
+		})),
+	};
+}
+
+function matches(actual: unknown, expected: unknown): boolean {
+	if (expected === null || typeof expected !== "object") return isDeepStrictEqual(actual, expected);
+	if (Array.isArray(expected)) {
+		return (
+			Array.isArray(actual) &&
+			actual.length === expected.length &&
+			expected.every((entry, index) => matches(actual[index], entry))
+		);
+	}
+	const { $includes: includes } = expected as { readonly $includes?: unknown };
+	if (Array.isArray(includes)) {
+		return (
+			Array.isArray(actual) &&
+			includes.every((pattern) => actual.some((entry) => matches(entry, pattern)))
+		);
+	}
+	if (actual === null || typeof actual !== "object" || Array.isArray(actual)) return false;
+	return Object.entries(expected).every(
+		([key, value]) => Object.hasOwn(actual, key) && matches((actual as Record<string, unknown>)[key], value),
+	);
+}
+
+function caseFailure(
+	entry: PodaModuleBehaviourCase,
+	observed: ProbeCase | undefined,
+	all: ReadonlyMap<string, ProbeCase>,
+): string | null {
+	const label = `behaviour ${entry.id} (${entry.call})`;
+	if (!observed) return `${label}: not observed`;
+	if (!observed.ok) return `${label}: ${observed.error ?? "failed"}`;
+	const { expect } = entry;
+	if ("equals" in expect && !isDeepStrictEqual(observed.value, expect.equals)) {
+		return `${label}: unexpected value`;
+	}
+	if ("matches" in expect && !matches(observed.value, expect.matches)) {
+		return `${label}: unexpected value`;
+	}
+	if (expect.contains || expect.excludes) {
+		if (typeof observed.value !== "string") return `${label}: expected text`;
+		const text = observed.value;
+		if (expect.contains?.some((part) => !text.includes(part))) return `${label}: required text is missing`;
+		if (expect.excludes?.some((part) => text.includes(part))) return `${label}: contains forbidden text`;
+	}
+	if (expect.sameAs !== undefined) {
+		const other = all.get(expect.sameAs);
+		if (!other?.ok || !isDeepStrictEqual(observed.value, other.value)) {
+			return `${label}: differs from ${expect.sameAs}`;
+		}
+	}
+	if (expect.argumentsUnchanged === true && observed.argumentsUnchanged !== true) {
+		return `${label}: modified its arguments`;
+	}
+	return null;
+}
+
+/** Host-side verdict over the facts the container reported. */
+export function evaluatePodaUnitProbe(
+	check: PodaWorkUnitModuleCheck,
+	facts: PodaUnitProbeFacts | null | undefined,
+): PodaWorkUnitModuleCheckResult {
+	const result = (
+		conclusive: boolean,
+		failures: readonly string[],
+		casesPassed = 0,
+	): PodaWorkUnitModuleCheckResult =>
+		Object.freeze({
+			checkId: check.id,
+			path: check.path,
+			conclusive,
+			passed: conclusive && failures.length === 0,
+			failures: Object.freeze([...failures]),
+			casesPassed,
+			casesTotal: check.cases.length,
+		});
+	if (!facts || facts.probeError) {
+		return result(false, [`check could not run: ${facts?.probeError ?? "no result"}`]);
+	}
+	if (facts.exists !== true) return result(true, [`${check.path} does not exist`]);
+	const failures: string[] = [];
+	if (facts.suppressed !== false) failures.push("typecheck is switched off by a comment");
+	for (const diagnostic of facts.diagnostics ?? ["no typecheck result"]) failures.push(`typecheck ${diagnostic}`);
+	const exported = new Map((facts.exports ?? []).map((entry) => [entry.name, entry.kind]));
+	for (const required of check.exports) {
+		const kind = exported.get(required.name);
+		if (kind === undefined) failures.push(`missing export ${required.name}`);
+		else if (kind !== required.kind) failures.push(`export ${required.name} is ${kind}, not ${required.kind}`);
+	}
+	for (const name of facts.imports ?? []) {
+		if (!check.allowedImports.includes(name)) failures.push(`import ${name} is outside this unit`);
+	}
+	for (const name of facts.globals ?? []) failures.push(`uses the global ${name}`);
+	const observed = new Map((facts.cases ?? []).map((entry) => [entry.id, entry]));
+	let casesPassed = 0;
+	for (const entry of check.cases) {
+		const failure = caseFailure(entry, observed.get(entry.id), observed);
+		if (failure) failures.push(failure);
+		else casesPassed += 1;
+	}
+	if (check.nodeTest) {
+		const { real, withoutModule } = facts.nodeTest ?? { real: null, withoutModule: null };
+		if (!real || real.exitCode !== 0 || (real.failed ?? 1) > 0) failures.push("its tests do not pass");
+		else if ((real.passed ?? 0) < check.nodeTest.minimumTests) {
+			failures.push(`only ${real.passed ?? 0} of at least ${check.nodeTest.minimumTests} tests`);
+		}
+		if (!withoutModule || withoutModule.exitCode === 0) {
+			failures.push(`its tests still pass when ${check.nodeTest.mustFailWithout} does nothing`);
+		}
+	}
+	return result(true, failures, casesPassed);
+}
+
+export function validatePodaWorkUnitModuleCheck(check: PodaWorkUnitModuleCheck): string[] {
+	const reasons: string[] = [];
+	const ids = new Set<string>();
+	for (const entry of check.cases) {
+		if (ids.has(entry.id)) reasons.push(`${check.id}: duplicate case ${entry.id}`);
+		ids.add(entry.id);
+		if (Object.keys(entry.expect).length === 0) reasons.push(`${check.id}: case ${entry.id} expects nothing`);
+	}
+	if (check.cases.length === 0 && !check.nodeTest) reasons.push(`${check.id}: verifies no behaviour`);
+	if (check.exports.length === 0 && !check.nodeTest) reasons.push(`${check.id}: requires no export`);
+	return reasons;
+}
+
+export interface PodaWorkUnitCheckOptions {
+	readonly checks: readonly PodaWorkUnitModuleCheck[];
+	readonly workspacePath: string;
+	/** Read-only dependency tree that holds TypeScript and the Node.js types. */
+	readonly dependencySourceDir: string;
+	/** Controller-owned directory for the probe and its request. */
+	readonly evidenceDir: string;
+	readonly imageTag?: string;
+	readonly docker?: Docker;
+}
+
+export async function runPodaWorkUnitModuleChecks(
+	options: PodaWorkUnitCheckOptions,
+): Promise<PodaWorkUnitModuleCheckResult[]> {
+	if (options.checks.length === 0) return [];
+	const docker = options.docker ?? runDocker;
+	const suffix = randomUUID().slice(0, 8);
+	const name = `poda-unit-check-${suffix}`;
+	const probeDir = join(options.evidenceDir, `probe-${suffix}`);
+	const inconclusive = (reason: string): PodaWorkUnitModuleCheckResult[] =>
+		options.checks.map((check) => evaluatePodaUnitProbe(check, { id: check.id, probeError: reason }));
+	let output: string | null = null;
+	let failure: string | null = null;
+	const token = randomBytes(16).toString("hex");
+	try {
+		mkdirSync(probeDir, { recursive: true });
+		writeFileSync(join(probeDir, "probe.cjs"), PODA_UNIT_CHECK_SCRIPT);
+		writeFileSync(join(probeDir, "request.json"), JSON.stringify(buildPodaUnitProbeRequest(options.checks)));
+		const image = await resolveP07ImmutableLocalImage(options.imageTag ?? "node:24", docker);
+		const created = await docker(
+			buildP07HardenedDockerCreateArgs({
+				name,
+				runId: name,
+				imageRef: image.immutableRef,
+				mounts: [
+					{ source: options.workspacePath, target: "/workspace", readOnly: true },
+					{ source: options.dependencySourceDir, target: "/deps/node_modules", readOnly: true },
+					{ source: probeDir, target: "/probe", readOnly: true },
+				],
+				command: ["node", "/probe/probe.cjs"],
+				tmpfsSizeMb: 64,
+				pidsLimit: 128,
+				memoryMb: 1024,
+				cpus: 2,
+				openStdin: true,
+			}),
+		);
+		if (created.code !== 0) throw new Error(`container create failed: ${created.out.slice(-300)}`);
+		output = (await docker(["start", "-a", "-i", name], { input: `${token}\n`, maxOut: 32_000_000 })).out;
+	} catch (err) {
+		failure = err instanceof Error ? err.message : String(err);
+	} finally {
+		await docker(["rm", "-f", name]).catch(() => undefined);
+	}
+	if (failure !== null || output === null) return inconclusive(failure ?? "no output");
+	const marker = `${RESULT_MARKER}:${token}:`;
+	const lines = output.split(/\r?\n/).filter((line) => line.startsWith(marker));
+	if (lines.length !== 1) return inconclusive(`expected one sealed result, found ${lines.length}`);
+	let facts: readonly PodaUnitProbeFacts[];
+	try {
+		facts = (JSON.parse(lines[0]!.slice(marker.length)) as { checks: readonly PodaUnitProbeFacts[] }).checks;
+	} catch {
+		return inconclusive("the sealed result is not valid JSON");
+	}
+	return options.checks.map((check) =>
+		evaluatePodaUnitProbe(check, facts.find((entry) => entry.id === check.id)),
+	);
+}
