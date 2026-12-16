@@ -100,6 +100,14 @@ export function appendPodaExperience(path: string, entry: PodaExperienceOpen | P
 		if (!entry.uncertainty.trim()) throw new Error("an experience needs its uncertainty");
 	} else {
 		if (own.length !== 1) throw new Error(`experience ${entry.experienceId} is not open`);
+		const figures = [entry.verifiedUnits, entry.corrections, ...(entry.cost === null ? [] : [entry.cost])];
+		if (
+			!Number.isFinite(Date.parse(entry.at)) ||
+			figures.some((value) => !(Number.isFinite(value) && value >= 0)) ||
+			!["passed", "failed", "not_checked"].includes(entry.independentVerdict)
+		) {
+			throw new Error("an outcome needs a valid time, figures and verdict");
+		}
 		if (Date.parse(entry.at) < Date.parse(own[0]!.at)) throw new Error("an outcome cannot come before its decision");
 		if (entry.independentVerdict !== "not_checked" && !entry.evidenceRef?.trim()) throw new Error("a verdict needs its evidence");
 	}

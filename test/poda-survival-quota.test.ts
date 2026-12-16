@@ -130,3 +130,14 @@ test("use by others is separated, and a renewal in between makes it unknown", ()
 		{ windowId: "week", observedPp: null, missionPp: 1, unattributedPp: null },
 	]);
 });
+
+test("an invalid time is refused and figures without data stay unknown", () => {
+	const observations = [reading("09:00", 50, 50), reading("10:00", 60, 60)];
+	assert.throws(() => evaluatePodaQuota({ profile: PODA_OPENCODE_GO_QUOTA_PROFILE, observations: [], now: "not a date" }), /valid time/);
+	assert.throws(() => parsePodaQuotaPanel({ text: PANEL, accountKey: "a", capturedAt: "not a date" }), /valid time/);
+	const rising = evaluatePodaQuota({ profile: PODA_COMMANDCODE_QUOTA_PROFILE, observations, now: at("10:01") });
+	assert.ok(rising.windows.every((window) => window.historicalRatePpPerHour === null));
+	const slow = [reading("09:00", 50 + 1e-12, 50, null as never), reading("10:00", 50, 50, null as never)];
+	const state = evaluatePodaQuota({ profile: PODA_COMMANDCODE_QUOTA_PROFILE, observations: slow, now: at("10:01") });
+	assert.equal(state.windows[0]!.reserveReachedAt, null);
+});

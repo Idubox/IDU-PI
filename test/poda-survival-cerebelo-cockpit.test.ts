@@ -102,6 +102,10 @@ test("the ledger is append-only, closes once and refuses secrets", (t) => {
 	const { path, add } = ledger(t);
 	add("migrate", 2, 50);
 	assert.throws(() => appendPodaExperience(path, close("migrate-0", 1)), /is not open/);
+	appendPodaExperience(path, open("odd", "wait"));
+	for (const extra of [{ at: "not a date" }, { cost: -1 }, { cost: NaN }, { verifiedUnits: -1 }, { independentVerdict: "great" as never }]) {
+		assert.throws(() => appendPodaExperience(path, close("odd", 1, extra)), /valid/);
+	}
 	assert.throws(() => appendPodaExperience(path, open("migrate-0", "x")), /already exists/);
 	assert.throws(() => appendPodaExperience(path, open("x", "y", { uncertainty: "" })), /uncertainty/);
 	assert.throws(() => appendPodaExperience(path, open("x", ["sk", "ant", "api03", "A".repeat(95)].join("-"))), /secrets/);

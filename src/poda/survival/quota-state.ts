@@ -148,6 +148,8 @@ export function parsePodaQuotaPanel(params: {
 	readonly accountKey: string;
 	readonly capturedAt: string;
 }): PodaQuotaObservation {
+	const capturedAt = Date.parse(params.capturedAt);
+	if (!Number.isFinite(capturedAt)) throw new Error("a quota reading needs a valid time");
 	const windows: PodaQuotaWindowReading[] = [];
 	const pattern = /([A-Za-z0-9-]+ Limit):\s*(\d+(?:\.\d+)?)%(?:\s*(Resets in\s+((?:\d+\s*[dhm]\s*)+)|Renews[^\n]*))?/g;
 	for (const match of params.text.matchAll(pattern)) {
@@ -162,7 +164,7 @@ export function parsePodaQuotaPanel(params: {
 		windows.push({
 			id,
 			reportedPct: Number(match[2]),
-			resetsAt: seconds === null ? null : new Date(Date.parse(params.capturedAt) + seconds * 1000).toISOString(),
+			resetsAt: seconds === null ? null : new Date(capturedAt + seconds * 1000).toISOString(),
 		});
 	}
 	return {
@@ -181,6 +183,8 @@ function remainingOf(window: PodaQuotaWindowProfile, reading: PodaQuotaWindowRea
 	if (window.percentMeaning === "unknown") return null;
 	return window.percentMeaning === "used" ? 100 - value : value;
 }
+
+const MAX_DATE_MS = 8.64e15;
 
 /** Points spent per hour between readings; a rise means that the window was renewed. */
 function rateOf(points: readonly { readonly at: number; readonly remaining: number }[]): number | null {
@@ -205,6 +209,7 @@ export function evaluatePodaQuota(params: {
 }): PodaQuotaState {
 	const { profile } = params;
 	const now = Date.parse(params.now);
+	if (!Number.isFinite(now)) throw new Error("a quota evaluation needs a valid time");
 	const observations = params.observations
 		.filter((entry) => entry.accountKey === profile.accountKey && Date.parse(entry.capturedAt) <= now)
 		.sort((a, b) => Date.parse(a.capturedAt) - Date.parse(b.capturedAt));
@@ -236,6 +241,7 @@ export function evaluatePodaQuota(params: {
 			return value === null ? [] : [{ at: Date.parse(entry.capturedAt), remaining: value }];
 		});
 		const current = rateOf(points.slice(-3));
+		const historical = rateOf(points);
 		const spendable = remaining === null ? null : Math.max(0, remaining - window.reservePct);
 		const secondsToReset = Number.isFinite(resetAt) && !renewed ? (resetAt - now) / 1000 : null;
 		const reserveReached =
@@ -258,9 +264,9 @@ export function evaluatePodaQuota(params: {
 			resetsAt: renewed ? null : (reading?.resetsAt ?? null),
 			secondsToReset,
 			currentRatePpPerHour: current === null ? null : round(current),
-			historicalRatePpPerHour: points.length > 1 ? round(rateOf(points) ?? 0) : null,
+			historicalRatePpPerHour: historical === null ? null : round(historical),
 			reserveReachedAt:
-				reserveReached !== null && (secondsToReset === null || reserveReached < resetAt)
+				reserveReached !== null && reserveReached < (secondsToReset === null ? MAX_DATE_MS : resetAt)
 					? new Date(reserveReached).toISOString()
 					: null,
 			blocks:

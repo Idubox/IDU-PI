@@ -250,3 +250,24 @@ test("a spent account waits for its latest window, and only inside the deadline"
 	const needs = { ...input(null).needs, deadlineAt: "2026-12-16T10:21:00.000Z" };
 	assert.equal(decidePodaProviderRoute(input(null, { ...base, needs })).action, "stop");
 });
+
+test("an unknown data class or time never opens a destination", () => {
+	const contract = contractOf(destination("a"), destination("b", { maxDataClass: "D0" }));
+	const { needs } = input(contract);
+	for (const dataClass of [null, undefined, "D4"]) {
+		const decision = decidePodaProviderRoute(input(contract, { needs: { ...needs, dataClass: dataClass as never } }));
+		assert.equal(decision.action, "stop", String(dataClass));
+	}
+	const open = contractOf(destination("a"), destination("b"));
+	assert.equal(decidePodaProviderRoute(input(open)).action, "migrate");
+	assert.equal(decidePodaProviderRoute(input(open, { now: "not a date" })).action, "stop");
+	assert.equal(decidePodaProviderRoute(input(open, { needs: { ...needs, deadlineAt: "not a date" } })).action, "stop");
+});
+
+test("a revision observed for another model does not verify this one", () => {
+	const from = { provider: "a", model: "lab/m1", revision: "r1" };
+	const relate = (model: string) =>
+		relatePodaModels({ from, toModel: "m1", toObserved: { provider: "b", model, revision: "r1" }, equivalentTo: [] });
+	assert.equal(relate("other/m1"), "same_model_verified_revision");
+	assert.equal(relate("other/m9"), "same_model_unverified_revision");
+});

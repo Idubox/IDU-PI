@@ -76,6 +76,8 @@ export async function runPodaMigration(params: {
 	readonly contract: PodaMultiProviderContract;
 	readonly authorizedContractSha256: string;
 	readonly missionId: string;
+	/** Migrations that this mission already made. */
+	readonly migrations: readonly { readonly at: string }[];
 	readonly rebuildNewTokens: number;
 	readonly nextUnitGrossTokens: number;
 	readonly nextUnitNewTokens: number;
@@ -103,6 +105,7 @@ export async function runPodaMigration(params: {
 	if (podaMultiProviderContractSha256(contract) !== params.authorizedContractSha256) problems.push("the contract is not the authorized one");
 	if (decision.action !== "migrate" || !destination || !decision.target) problems.push("there is no migration to an authorized destination");
 	else if (podaProviderTargetKey(destination.target) !== podaProviderTargetKey(decision.target)) problems.push("the target is not the authorized one");
+	if (params.migrations.length >= contract.maxMigrations) problems.push(`the ${contract.maxMigrations} authorized migrations were used`);
 	if (problems.length > 0 || !destination) return stop(...problems);
 
 	try {
@@ -133,6 +136,8 @@ export async function runPodaMigration(params: {
 		const maxGrossTokens = Math.min(contract.maxGrossTokens - total.grossTokens, destination.maxGrossTokens - there.grossTokens);
 		const maxNewTokens = Math.min(contract.maxNewTokens - total.newTokens, destination.maxNewTokens - there.newTokens);
 		const refused = [...(await actions.recheckDestination(destination))];
+		if (ledger.missionId !== params.missionId) refused.push("the ledger belongs to another mission");
+		if (total.additionalUsd > contract.maxAdditionalUsd) refused.push("additional money was spent");
 		if (gross > maxGrossTokens || fresh > maxNewTokens) refused.push("the remaining budget does not pay the new context and one unit");
 		if (refused.length > 0) return stop(...refused);
 		completedSteps.push(current);

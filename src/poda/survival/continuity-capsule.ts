@@ -13,7 +13,7 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { scanFileContent } from "../../security-scan.js";
-import type { PodaContinuityCheckpoint } from "../p07-5-context-administration.js";
+import { buildPodaContinuityCheckpoint, type PodaContinuityCheckpoint } from "../p07-5-context-administration.js";
 import { P07_SERVICE_WINDOW_PROVENANCE, type P07ExperienceProvenance } from "../p07-policy.js";
 import type { PodaProviderTarget } from "./provider-health.js";
 import type { PodaModelIdentity } from "./provider-router.js";
@@ -103,6 +103,12 @@ const MAX_TEXT = 2_000;
 const sha256 = (value: string | Buffer): string => createHash("sha256").update(value).digest("hex");
 const isSha = (value: unknown): boolean => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 
+/** The new session reads the rendered text, so it must hold what the fields say and nothing more. */
+function renderedFromFields(checkpoint: PodaContinuityCheckpoint): boolean {
+	const { memoryProvenance, renderedContext, ...fields } = checkpoint;
+	return buildPodaContinuityCheckpoint({ ...fields, engramRecovery: memoryProvenance }).renderedContext === renderedContext;
+}
+
 function checkpointIsIntact(checkpoint: PodaContinuityCheckpoint): boolean {
 	const { artifactSha256, ...payload } = checkpoint;
 	return artifactSha256 === sha256(JSON.stringify(payload));
@@ -115,6 +121,7 @@ export function validatePodaContinuityCapsule(
 	const reasons: string[] = [];
 	if (body.schemaVersion !== 2 || body.writtenBy !== "controller") reasons.push("unknown version or author");
 	if (!checkpointIsIntact(body.checkpoint)) reasons.push("the checkpoint was changed after it was made");
+	if (!renderedFromFields(body.checkpoint)) reasons.push("the text of the checkpoint does not come from its fields");
 	if (!body.checkpoint.objective.trim()) reasons.push("the objective is missing");
 	for (const instruction of mandatoryInstructions) {
 		if (!body.checkpoint.mandatoryInstructions.includes(instruction)) {
@@ -150,6 +157,8 @@ export function validatePodaContinuityCapsule(
 		...body.checkpoint.pendingWork,
 		...body.checkpoint.verifiedDecisions,
 		...body.checkpoint.pendingDefects,
+		...body.checkpoint.mandatoryInstructions,
+		...body.checkpoint.evidenceRefs,
 		...body.decisions.flatMap((entry) => [entry.decision, entry.rationale]),
 		...body.pendingUnits.map((unit) => unit.description),
 		...body.knowledge.map((item) => item.summary),

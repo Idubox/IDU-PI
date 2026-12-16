@@ -163,6 +163,10 @@ function project(params: {
 
 export function assessPodaContext(input: PodaContextAssessmentInput): PodaContextAssessment {
 	const { profile, nextUnit, budget } = input;
+	const numbers = { ...nextUnit, ...budget, activeContextTokens: input.activeContextTokens, freshContextTokens: input.freshSession.contextTokens, cacheReuseRatio: input.cacheReuseRatio };
+	for (const [name, value] of [...Object.entries(numbers), ...input.parts.map((part) => [part.id, part.tokens] as const)]) {
+		if (typeof value === "number" && !(Number.isFinite(value) && value >= 0)) throw new Error(`${name} must be a number of zero or more`);
+	}
 	const sum = (use: PodaContextPart["use"]): number =>
 		input.parts.filter((part) => part.use === use).reduce((total, part) => total + part.tokens, 0);
 	const active = input.activeContextTokens;
@@ -213,7 +217,7 @@ export function assessPodaContext(input: PodaContextAssessmentInput): PodaContex
 		options.push(judge("continue_session", run(active, Math.floor(active * reuse))));
 		if (redundant > 0 && input.freshSession.contextTokens !== null) {
 			// Without its redundant part the prefix changes, so the cache starts again.
-			options.push(judge("reduce_context", run(active - redundant, 0), lost));
+			options.push(judge("reduce_context", run(Math.max(needed, active - redundant), 0), lost));
 		}
 		const { compaction } = profile;
 		const summary = compaction.summaryOutputTokens;

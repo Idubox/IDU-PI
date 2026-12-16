@@ -226,7 +226,7 @@ function migration(t: { after(fn: () => void): void }, overrides: Partial<PodaMi
 	const run = (extra: Partial<Parameters<typeof runPodaMigration>[0]> = {}) =>
 		runPodaMigration({
 			decision, contract, authorizedContractSha256: podaMultiProviderContractSha256(contract), missionId: "m1",
-			rebuildNewTokens: 5000, nextUnitGrossTokens: 20_000, nextUnitNewTokens: 8000, actions, ...extra,
+			migrations: [], rebuildNewTokens: 5000, nextUnitGrossTokens: 20_000, nextUnitNewTokens: 8000, actions, ...extra,
 		});
 	return { run, calls, handoffs, path, spend: (next: typeof spent) => (spent = next) };
 }
@@ -281,4 +281,33 @@ test("no migration without the authorized contract, target and remaining budget"
 	const poor = migration(t);
 	assert.match((await poor.run({ nextUnitNewTokens: 46_000 })).reasons.join(), /remaining budget/);
 	assert.equal(poor.calls.includes("createSession"), false);
+	const used = migration(t);
+	assert.match((await used.run({ migrations: [{ at: NOW }] })).reasons.join(), /1 authorized migrations were used/);
+	assert.deepEqual(used.calls, []);
+	const account = { missionId: "m1", maxGrossTokens: 200_000, maxNewTokens: 60_000 };
+	const paid = recordPodaProviderAttempt(createPodaSurvivalLedger(account), {
+		at: NOW, destinationId: "a", kind: "work", unitId: null, grossTokens: 1, newTokens: 1, source: "observed", additionalUsd: 0.01,
+	});
+	for (const [ledger, reason] of [
+		[paid, /additional money/],
+		[createPodaSurvivalLedger({ ...account, missionId: "m2" }), /ledger belongs to another mission/],
+	] as const) {
+		const refused = migration(t, { reconcileLastRequest: async () => ledger });
+		assert.match((await refused.run()).reasons.join(), reason);
+		assert.equal(existsSync(refused.path), true);
+		assert.equal(refused.calls.includes("createSession"), false);
+	}
+});
+
+test("a capsule refuses long texts in any field and a rendered text that its fields do not explain", () => {
+	const long = "x".repeat(2001);
+	const checkpoint = (extra: object) =>
+		buildPodaContinuityCheckpoint({ missionId: "m1", workUnitId: "u2", objective: "o", mandatoryInstructions: MANDATORY, createdAt: NOW, checkpointId: "cp", ...extra });
+	for (const extra of [{ mandatoryInstructions: [...MANDATORY, long] }, { evidenceRefs: [long] }]) {
+		assert.match(validatePodaContinuityCapsule(bodyOf({ checkpoint: checkpoint(extra) }), MANDATORY).join(), /longer than/);
+	}
+	const { artifactSha256: _hash, ...payload } = checkpoint({});
+	const changed = { ...payload, renderedContext: `${payload.renderedContext}\nprivate conversation` };
+	const forged = { ...changed, artifactSha256: sha(JSON.stringify(changed)) };
+	assert.match(validatePodaContinuityCapsule(bodyOf({ checkpoint: forged }), MANDATORY).join(), /does not come from its fields/);
 });

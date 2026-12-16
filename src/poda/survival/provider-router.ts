@@ -55,6 +55,7 @@ export interface PodaMultiProviderContract {
 	readonly maxNewTokens: number;
 	readonly maxAdditionalUsd: number;
 	readonly maxMigrations: number;
+	/** Applies while the current destination still answers. `maxMigrations` is the limit in every case. */
 	readonly minSecondsBetweenMigrations: number;
 	readonly relationOrder: readonly PodaDestinationRelation[];
 	/** True only when the mission cannot accept another reasoning effort. */
@@ -217,7 +218,7 @@ export interface PodaRouterDecision {
 	readonly rejected: readonly { readonly destinationId: string; readonly reasons: readonly string[] }[];
 }
 
-/** A revision counts only when both sides were observed. */
+/** A revision counts only when both sides were observed for the same model. */
 export function relatePodaModels(params: {
 	readonly from: PodaModelIdentity;
 	readonly toModel: string;
@@ -226,7 +227,8 @@ export function relatePodaModels(params: {
 }): PodaDestinationRelation {
 	const base = (model: string): string => model.slice(model.lastIndexOf("/") + 1).toLowerCase();
 	if (base(params.from.model) === base(params.toModel)) {
-		return params.from.revision !== null && params.toObserved?.revision === params.from.revision
+		const { from, toObserved } = params;
+		return from.revision !== null && toObserved?.revision === from.revision && base(toObserved.model) === base(from.model)
 			? "same_model_verified_revision"
 			: "same_model_unverified_revision";
 	}
@@ -270,6 +272,8 @@ export function decidePodaProviderRoute(input: PodaRouterInput): PodaRouterDecis
 		...rest,
 	});
 
+	const times = [input.now, needs.deadlineAt, ...input.migrations.map((migration) => migration.at)];
+	if (times.some((time) => time !== null && !Number.isFinite(Date.parse(time)))) return decide("stop", ["a time of the request is not valid"]);
 	// Another provider must never be a way around our own limits.
 	if (input.trigger === "internal_rejection") {
 		return decide("stop", ["the broker of PODA refused the request; a migration would avoid an authorized limit"]);
@@ -345,7 +349,8 @@ export function decidePodaProviderRoute(input: PodaRouterInput): PodaRouterDecis
 			equivalentTo: capabilities.equivalentTo,
 		});
 		if (!contract.relationOrder.includes(relation)) reasons.push(`the contract does not accept ${relation}`);
-		if (DATA_RANK[needs.dataClass] > DATA_RANK[destination.maxDataClass]) {
+		// Written as a negation so an unknown class is refused too.
+		if (!(DATA_RANK[needs.dataClass] <= DATA_RANK[destination.maxDataClass])) {
 			reasons.push(`it may see ${destination.maxDataClass} and the mission has ${needs.dataClass}`);
 		}
 		if (!status.credentialReady) reasons.push("its own credential is not ready");

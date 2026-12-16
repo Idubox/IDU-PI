@@ -187,7 +187,8 @@ export function podaSampleTokensPerSecond(sample: PodaProviderSample): number | 
 	if (sample.outcome !== "completed" || sample.localCongestion) return null;
 	const { generationMs, outputTokens } = sample;
 	if (!generationMs || generationMs <= 0 || !outputTokens || outputTokens < PODA_MIN_TOKENS_FOR_SPEED) return null;
-	return (outputTokens * 1000) / generationMs;
+	const speed = (outputTokens * 1000) / generationMs;
+	return Number.isFinite(speed) && speed > 0 ? speed : null;
 }
 
 /** Shorter answers take a few network packets: their speed is mostly noise. */
@@ -411,7 +412,7 @@ export function decidePodaRetry(params: {
 		return { action: "stop", waitMs: 0, reason: `${params.attempt} attempts of ${params.maxAttempts} used` };
 	}
 	const waitMs = Math.max(params.baseDelayMs * 2 ** (params.attempt - 1), params.retryAfterMs ?? 0);
-	if (waitMs > params.maxWaitMs) {
+	if (!(waitMs <= params.maxWaitMs)) {
 		return { action: "stop", waitMs, reason: `the provider asks for ${waitMs} ms and at most ${params.maxWaitMs} ms are allowed` };
 	}
 	return { action: "retry", waitMs, reason: `attempt ${params.attempt + 1} of ${params.maxAttempts}` };

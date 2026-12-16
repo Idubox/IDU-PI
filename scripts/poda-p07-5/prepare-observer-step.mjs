@@ -92,7 +92,9 @@ function replanAfter(last) {
 		last.status === "unclosed" ? "journal.jsonl" : "mission-result.json",
 	);
 	const evidence = readFileSync(evidenceFile);
-	if (last.status !== "unclosed" && JSON.parse(evidence.toString("utf8")).missionId !== last.missionId) {
+	const text = evidence.toString("utf8");
+	const { missionId } = last.status === "unclosed" ? { missionId: text.includes(JSON.stringify(last.missionId)) && last.missionId } : JSON.parse(text);
+	if (missionId !== last.missionId) {
 		throw new Error(`--failed-mission-dir is not the one of ${last.missionId}`);
 	}
 	return { afterMissionSha256: last.openedSha256, diagnosis: required("--diagnosis"), evidenceSha256: sha256(evidence) };

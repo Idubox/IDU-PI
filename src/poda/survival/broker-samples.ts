@@ -8,8 +8,8 @@
 import type { PodaBrokerAccountingRecord } from "../p07-5-operational-broker.js";
 import type { PodaProviderSample } from "./provider-health.js";
 
-/** Phases that happen before the request reaches the provider: our proxy and our credential. */
-const OWN_PHASES = new Set(["proxy_config", "credential", "proxy_tcp_connecting", "proxy_tcp_connected", "proxy_connect_sent"]);
+/** Phases that only involve our own proxy and credential. */
+const OWN_PHASES = new Set(["proxy_config", "credential", "proxy_tcp_connecting", "proxy_tcp_connect", "proxy_tcp_connected", "proxy_connect_sent"]);
 
 /** Null for a record that is not about a request. */
 export function podaProviderSampleFromBrokerRecord(
@@ -59,7 +59,8 @@ export function podaProviderSampleFromBrokerRecord(
 	return {
 		...base,
 		outcome: String(record.reason ?? "").startsWith("transport_timeout") ? "timeout" : "disconnected",
-		origin: failed === null ? "unknown" : OWN_PHASES.has(failed) ? "local" : "provider",
+		// Between our proxy and a request that left, the network or the provider may have failed.
+		origin: failed !== null && OWN_PHASES.has(failed) ? "local" : sent === null ? "unknown" : "provider",
 		httpStatus,
 	};
 }

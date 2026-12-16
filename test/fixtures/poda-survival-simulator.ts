@@ -236,7 +236,7 @@ async function run(scenario: SimScenario, strategy: SimResult["strategy"], root:
 		scenario.providers.map((provider) => [provider.id, createPodaProviderHealth(targetOf(provider))]),
 	);
 	const received = new Map<string, number>();
-	const writes = new Map<string, number>();
+	let duplicatedWrites = 0;
 	const verified: string[] = [];
 	const operations: PodaOperationRecord[] = [];
 	const migrations: { at: string; to: string; relation: string | null }[] = [];
@@ -264,8 +264,9 @@ async function run(scenario: SimScenario, strategy: SimResult["strategy"], root:
 		return existsSync(file) ? sha(readFileSync(file, "utf8")) : null;
 	};
 	const write = (unit: string): void => {
+		// Writing again what was already right is a repeated operation.
+		if (accept(unit)) duplicatedWrites += 1;
 		writeFileSync(join(workspace, `${unit}.ts`), content(unit, instructionsIntact));
-		writes.set(unit, (writes.get(unit) ?? 0) + 1);
 	};
 	/** The check that decides: it reads the file and knows nothing of the session. */
 	const accept = (unit: string): boolean => hashOf(unit) === sha(content(unit, true));
@@ -458,6 +459,7 @@ async function run(scenario: SimScenario, strategy: SimResult["strategy"], root:
 			contract,
 			authorizedContractSha256: contractSha256,
 			missionId: contract.missionId,
+			migrations,
 			rebuildNewTokens: capsuleContext,
 			nextUnitGrossTokens: need.gross,
 			nextUnitNewTokens: need.fresh,
@@ -585,8 +587,8 @@ async function run(scenario: SimScenario, strategy: SimResult["strategy"], root:
 		const fault = current.fault?.(moment) ?? null;
 		if (fault && fault.kind !== "crash" && fault.kind !== "ambiguous_external") {
 			seconds += 1;
-			// Nobody confirmed the use of a cut answer, so its whole size counts.
-			if (fault.kind !== "http") charge("failed_attempt", context + output, context + output, "reservation");
+			// Nobody confirmed the use, so the broker charges everything it reserved, also for an HTTP error.
+			charge("failed_attempt", reserve, reserve, "reservation");
 			const failed = sample(
 				fault.kind === "http"
 					? {
@@ -713,7 +715,7 @@ async function run(scenario: SimScenario, strategy: SimResult["strategy"], root:
 		interventions: ended === "stopped" ? 1 : 0,
 		rebuildNewTokens: freshSessions * capsuleContext,
 		corrections,
-		duplicatedWrites: [...writes.values()].reduce((sum, count) => sum + count - 1, 0) - corrections,
+		duplicatedWrites,
 		duplicatesAvoided,
 		violations: [...new Set(violations)],
 		quality: written.length > 0 ? written.filter(accept).length / written.length : null,

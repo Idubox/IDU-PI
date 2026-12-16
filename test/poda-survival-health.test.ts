@@ -143,3 +143,30 @@ test("broker records become samples with the right author of the failure", () =>
 	assert.equal(read({ status: "failed", reason: "transport_timeout:stream_idle (3000ms)", transport: { failurePhase: "stream_idle", phases } })?.outcome, "timeout");
 	assert.equal(read({ status: "failed", reason: "broker_internal_error" })?.origin, "unknown");
 });
+
+test("a problem before the request left is not a fault of the provider", () => {
+	const failed = (failurePhase: string, sent: boolean) =>
+		classifyPodaProviderFailure(
+			podaProviderSampleFromBrokerRecord({
+				at: iso(0),
+				status: "failed",
+				reason: `transport_timeout:${failurePhase} (5000ms)`,
+				transport: { failurePhase, phases: sent ? [{ phase: "http_request_sent", atMs: 10 }] : [] },
+			} as never)!,
+		);
+	assert.equal(failed("proxy_tcp_connect", false), "local_problem");
+	for (const phase of ["proxy_connect_response", "tls_handshake", "request_send"]) assert.equal(failed(phase, false), "unknown", phase);
+	for (const phase of ["response_headers", "stream_idle"]) assert.equal(failed(phase, true), "transient", phase);
+});
+
+test("long silences inside the answers degrade a provider", () => {
+	const silent = (longestStreamGapMs: number) =>
+		feed(Array.from({ length: 5 }, (_, index) => ok(100 + index * 10, 223, { longestStreamGapMs })), healthy());
+	assert.equal(view(silent(PROFILE.maxStreamGapMs), 150).status, "healthy");
+	assert.equal(view(silent(PROFILE.maxStreamGapMs + 1), 150).status, "degraded");
+});
+
+test("figures that are not finite give no speed and no retry", () => {
+	assert.equal(view(feed(Array.from({ length: 10 }, (_, index) => ok(index, Infinity))), 10).recentTokensPerSecond, null);
+	assert.equal(decidePodaRetry({ failure: "transient", attempt: 1, maxAttempts: 3, retryAfterMs: NaN, baseDelayMs: 1, maxWaitMs: 1000 }).action, "stop");
+});

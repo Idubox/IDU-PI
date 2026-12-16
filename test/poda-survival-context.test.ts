@@ -136,3 +136,14 @@ test("profiles are found by harness, provider and model together", () => {
 	assert.equal(findPodaContextProfile({ harness: "pi", provider: "commandcode", model: "deepseek/deepseek-v4.1-flash" })?.id, pi.id);
 	assert.equal(findPodaContextProfile({ harness: "opencode", provider: "commandcode", model: "deepseek/deepseek-v4.1-flash" }), null);
 });
+
+test("figures that are not valid are refused, and what is needed is never removed", () => {
+	assert.throws(() => assessPodaContext(base({ nextUnit: { ...base().nextUnit, growthPerRequest: NaN } })), /growthPerRequest/);
+	assert.throws(() => assessPodaContext(base({ budget: budget({ spentNewTokens: Infinity }) })), /spentNewTokens/);
+	assert.throws(() => assessPodaContext(base({ activeContextTokens: -1 })), /activeContextTokens/);
+	const result = assessPodaContext(
+		base({ activeContextTokens: 1000, parts: [{ id: "old", tokens: 5000, use: "redundant" }, { id: "needed", tokens: 800, use: "needed" }] }),
+	);
+	const reduced = result.options.find((option) => option.option === "reduce_context")!;
+	assert.ok(reduced.grossTokens >= 4 * 800);
+});
