@@ -560,9 +560,10 @@ const prepareChecks = {
 		preparePlan?.outputLimit?.scope === "per_request_policy_ceiling_not_a_verified_model_capability",
 	prepare_reasoning_profile_work_units:
 		observerReasoningProfileHasProbe002OffEvidence() &&
-		preparedSpec.turns?.length === 5 &&
-		preparePlan?.workUnitPlan?.plannedTurns === 5 &&
-		preparePlan?.workUnitPlan?.maxAttempts === 8,
+		preparedSpec.turns?.length === 7 &&
+		preparePlan?.workUnitPlan?.plannedTurns === 7 &&
+		preparePlan?.workUnitPlan?.maxAttempts === 8 &&
+		preparedSpec.contextAdministration?.enabled === true,
 	prepare_definitive_hashes:
 		preparePlan?.missionSpecSha256 === sha256(readFileSync(preparedMissionPath)) &&
 		preparePlan?.activationTemplateSha256 === sha256(readFileSync(preparedActivationPath)) &&

@@ -7,8 +7,8 @@
  * sessions, verification and accounting are real.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve, sep } from "node:path";
 import { getIduHome } from "../config-defaults.js";
 import { createDefaultControlPlaneAuthority } from "../idu-do.js";
 import {
@@ -163,6 +163,28 @@ export interface PodaV01MissionVerificationSpec {
 	readonly dependencySourceDir?: string | null;
 }
 
+export interface PodaWorkUnitPartialCriterion {
+	readonly id: string;
+	readonly description?: string | null;
+	readonly checks: readonly {
+		readonly path: string;
+		readonly minBytes?: number;
+		readonly containsText?: string;
+	}[];
+}
+
+export interface PodaWorkUnitPartialCriterionResult {
+	readonly criterionId: string;
+	readonly passed: boolean;
+	readonly note: "partial_unit_criterion_not_final_acceptance";
+	readonly checks: readonly {
+		readonly path: string;
+		readonly exists: boolean;
+		readonly bytes: number | null;
+		readonly containsText: boolean | null;
+	}[];
+}
+
 export interface PodaV01MissionSpec {
 	readonly schemaVersion: 1;
 	readonly missionContract: PodaMissionContract;
@@ -174,7 +196,7 @@ export interface PodaV01MissionSpec {
 		readonly criterionRef?: string | null;
 		readonly responsibility?: string | null;
 		readonly minimumOutputTokens?: number | null;
-		readonly partialCriteria?: readonly string[] | null;
+		readonly partialCriteria?: readonly PodaWorkUnitPartialCriterion[] | null;
 	}[];
 	readonly contextAdministration?: {
 		readonly enabled: boolean;
@@ -265,6 +287,7 @@ export interface PodaV01MissionResult {
 		readonly toolCallEventsObserved?: number | null;
 		readonly reasoningProfile?: PodaReasoningProfileEvidence | null;
 		readonly requestTelemetry?: readonly PodaRequestTelemetry[];
+		readonly partialCriteria?: readonly PodaWorkUnitPartialCriterionResult[] | null;
 		readonly verification: VerificationStageResult | null;
 	}[];
 	readonly verification: PodaTwoPhaseVerificationEvidence | null;
@@ -315,6 +338,7 @@ export interface PodaV01MissionResult {
 			readonly budgetAdmissionRejected?: boolean;
 			readonly terminationClasses?: readonly string[];
 			readonly requestTelemetry?: readonly PodaRequestTelemetry[];
+			readonly partialCriteria?: readonly PodaWorkUnitPartialCriterionResult[] | null;
 			readonly maxOutputTokensPerRequest: number;
 			readonly lastAssistantStopReason: string | null;
 			readonly lastAssistantRawStopReason: string | null;
@@ -1014,6 +1038,70 @@ export function createPodaSupervisedAttemptTracker() {
 
 const PODA_REQUEST_ESTIMATE_BASE_OVERHEAD_BYTES = 4096;
 
+export function evaluatePodaPartialCriteria(params: {
+	readonly criteria: readonly PodaWorkUnitPartialCriterion[] | null | undefined;
+	readonly workspacePath: string;
+}): PodaWorkUnitPartialCriterionResult[] {
+	if (!params.criteria || params.criteria.length === 0) return [];
+	const root = resolve(params.workspacePath);
+	return params.criteria.map((criterion) => {
+		const checkResults: Array<{
+			readonly path: string;
+			readonly exists: boolean;
+			readonly bytes: number | null;
+			readonly containsText: boolean | null;
+		}> = [];
+		let passed = true;
+		for (const check of criterion.checks) {
+			const full = resolve(root, check.path);
+			const contained = full === root || full.startsWith(`${root}${sep}`);
+			let result: {
+				readonly path: string;
+				readonly exists: boolean;
+				readonly bytes: number | null;
+				readonly containsText: boolean | null;
+			} = Object.freeze({
+				path: check.path,
+				exists: false,
+				bytes: null,
+				containsText: check.containsText ? false : null,
+			});
+			if (contained && existsSync(full)) {
+				try {
+					const stat = statSync(full);
+					if (stat.isFile()) {
+						const buffer = readFileSync(full);
+						const text = check.containsText ? buffer.toString("utf8") : null;
+						const containsText = check.containsText
+							? (text ?? "").includes(check.containsText)
+							: null;
+						result = Object.freeze({
+							path: check.path,
+							exists: true,
+							bytes: buffer.length,
+							containsText,
+						});
+					}
+				} catch {
+					// Keep the failing default result.
+				}
+			}
+			checkResults.push(result);
+			if (!result.exists) passed = false;
+			if (typeof check.minBytes === "number" && (result.bytes ?? 0) < check.minBytes) {
+				passed = false;
+			}
+			if (result.containsText === false) passed = false;
+		}
+		return Object.freeze({
+			criterionId: criterion.id,
+			passed,
+			note: "partial_unit_criterion_not_final_acceptance" as const,
+			checks: Object.freeze(checkResults),
+		});
+	});
+}
+
 function buildContinuityFileStates(
 	current: ReadonlyMap<string, string | null>,
 	baseline: ReadonlyMap<string, string | null>,
@@ -1347,6 +1435,7 @@ export async function runPodaV01Mission(options: {
 	const turnResults: PodaConversationTurn[] = [];
 	const turnEvidence: PodaDockerPiTurnEvidence[] = [];
 	const turnRequestTelemetry: PodaRequestTelemetry[][] = [];
+	const turnPartialCriteria: PodaWorkUnitPartialCriterionResult[][] = [];
 	const recordedResponses: PodaExecutorResponse[] = [];
 	const controlDecisions: Array<Record<string, unknown>> = [];
 	const toolJournal: string[] = [];
@@ -1429,6 +1518,7 @@ export async function runPodaV01Mission(options: {
 		readonly budgetAdmissionRejected: boolean;
 		readonly terminationClasses: readonly string[];
 		readonly requestTelemetry: readonly PodaRequestTelemetry[];
+		readonly partialCriteria?: readonly PodaWorkUnitPartialCriterionResult[] | null;
 		readonly maxOutputTokensPerRequest: number;
 		readonly lastAssistantStopReason: string | null;
 		readonly lastAssistantRawStopReason: string | null;
@@ -1712,6 +1802,8 @@ export async function runPodaV01Mission(options: {
 				}
 			}
 			const turn = index + 1;
+			const activeTurnSpec =
+				index < spec.turns.length ? spec.turns[index] : spec.turns.at(-1) ?? null;
 			const turnKind: "planned" | "corrective" = index < spec.turns.length ? "planned" : "corrective";
 			let turnPrompt: string;
 			if (!supervised) {
@@ -1770,7 +1862,7 @@ export async function runPodaV01Mission(options: {
 			let pendingContinuityMandatoryInstructions: readonly string[] = [];
 			let continuityHandoffFailed = false;
 			if (contextAdministrationEnabled) {
-				const turnSpec = index < spec.turns.length ? spec.turns[index] : null;
+				const turnSpec = activeTurnSpec;
 				const workUnitId = turnSpec?.workUnitId?.trim() || `attempt-${turn}`;
 				const criterionRef = turnSpec?.criterionRef ?? null;
 				const minimumOutputTokens =
@@ -2012,6 +2104,20 @@ export async function runPodaV01Mission(options: {
 				break;
 			}
 			turnResults.push(result);
+			const partialCriteriaResults = evaluatePodaPartialCriteria({
+				criteria: activeTurnSpec?.partialCriteria ?? null,
+				workspacePath: workspace,
+			});
+			turnPartialCriteria.push(partialCriteriaResults);
+			if (partialCriteriaResults.length > 0) {
+				emit("partial_criteria_verified", {
+					turn,
+					workUnitId: activeTurnSpec?.workUnitId ?? null,
+					criterionRef: activeTurnSpec?.criterionRef ?? null,
+					results: partialCriteriaResults,
+					finalAcceptance: false,
+				});
+			}
 			if (pendingContinuityHandoff) {
 				const handoff = result.route.crossExecutorHandoff ?? null;
 				const handoffBlock = handoff?.compactPromptBlock ?? "";
@@ -2366,6 +2472,7 @@ export async function runPodaV01Mission(options: {
 					budgetAdmissionRejected: assessment.budgetAdmissionRejected,
 					terminationClasses: assessment.terminationClasses,
 					requestTelemetry: mergedRequestTelemetry,
+					partialCriteria: partialCriteriaResults,
 					maxOutputTokensPerRequest: resolvedMaxOutputTokensPerRequest,
 					lastAssistantStopReason: attemptSignal.lastAssistantStopReason,
 					lastAssistantRawStopReason: attemptSignal.lastAssistantRawStopReason,
@@ -2396,6 +2503,7 @@ export async function runPodaV01Mission(options: {
 					budgetAdmissionRejected: assessment.budgetAdmissionRejected,
 					terminationClasses: assessment.terminationClasses,
 					requestTelemetry: mergedRequestTelemetry,
+					partialCriteria: partialCriteriaResults,
 					maxOutputTokensPerRequest: resolvedMaxOutputTokensPerRequest,
 					lastAssistantStopReason: attemptSignal.lastAssistantStopReason,
 					lastAssistantRawStopReason: attemptSignal.lastAssistantRawStopReason,
@@ -2836,6 +2944,7 @@ export async function runPodaV01Mission(options: {
 					reasoningProfile:
 						executorResponse?.reasoningProfile ?? turnEvidence[index]?.reasoningProfile ?? null,
 					requestTelemetry: turnRequestTelemetry[index] ?? [],
+					partialCriteria: turnPartialCriteria[index] ?? null,
 					verification: verificationResults[index] ?? null,
 				};
 			}),

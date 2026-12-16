@@ -330,26 +330,141 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 		},
 		turns: [
 			{
+				workUnitId: "observer-helpers",
+				criterionRef: "observer-helpers",
+				responsibility: "Small initial write of passive pure helpers for the observer model",
+				minimumOutputTokens: 512,
+				partialCriteria: [
+					{
+						id: "unit-1-helpers",
+						description: "Small initial observer-model.ts helper foundation exists and contains known/unknown helpers; not final acceptance.",
+						checks: [
+							{ path: "src/poda/observer/observer-model.ts", minBytes: 200, containsText: "known" },
+							{ path: "src/poda/observer/observer-model.ts", containsText: "unknown" },
+						],
+					},
+				],
 				prompt:
-					"Work unit 1 of 5. Read src/poda/poda-observer-contract.ts, src/poda/poda-event-journal.ts and docs/poda/poda-mission-contract.md in the sanitized workspace; package.json and tsconfig.json define the build. This turn's single file deliverable is src/poda/observer/observer-model.ts: implement the pure observer view model, deterministic fixture rendering helpers, unknown-vs-zero handling, duplicate-event idempotence, escaped/safe view data and required contract surfaces. Use only the provided read/write/edit file tools and write only observer-model.ts in this turn; later turns cover the other files. The controller, not the agent, runs build, unit tests and protected acceptance. You are authorized to write this candidate file inside the authorized paths during development; the finished observer product must remain passive and read-only (no execution authority, no inference consumption, no state writes, no context changes and no session interruption).",
+					"Work unit 1 of 7 (responsibility fragment: pure helpers). Read src/poda/poda-observer-contract.ts, src/poda/poda-event-journal.ts and docs/poda/poda-mission-contract.md in the sanitized workspace; package.json and tsconfig.json define the build. Create a small initial src/poda/observer/observer-model.ts with only the passive pure helper foundation: PodaObserverKnown constructors and known-or-unknown helpers, safe terminal/HTML escaping helpers and deterministic fixture helper stubs typed against the observer contract; no I/O, inference, network, child processes, timers or state writes. Do not implement buildObserverView or applyJournalEvent in this turn and keep this initial write small; later work units edit the same file incrementally. Use only the provided read/write/edit file tools and write only src/poda/observer/observer-model.ts. The controller runs partial unit checks (not final acceptance) and protected verification after later units.",
 			},
 			{
+				workUnitId: "observer-build-view",
+				criterionRef: "buildObserverView",
+				responsibility: "Incremental edit adding buildObserverView and deterministic fixtures",
+				minimumOutputTokens: 1024,
+				partialCriteria: [
+					{
+						id: "unit-2-buildObserverView",
+						description: "observer-model.ts exports buildObserverView; not final acceptance.",
+						checks: [
+							{ path: "src/poda/observer/observer-model.ts", containsText: "export function buildObserverView" },
+						],
+					},
+				],
 				prompt:
-					"Work unit 2 of 5. This turn's single file deliverable is src/poda/observer/observer-render.ts: implement the terminal renderer for the approved PODA Cockpit operational panel in neon, inspired by Gentle Shell: a human work tool, not an audit or enterprise dashboard. Use a thin top bar with PODA Cockpit, active/configured sessions and executors, accumulated API-equivalent cost, context utilization when available and operational status; approximately 70% conversation/work area and 30% collapsible side panel; compact general and per-agent tabs; very dark navy background, thin violet borders, legible monospace typography and discreet status/error/warning colors; no giant metric cards, oversized numbers, excessive decoration or enterprise dashboard look. Show chronological conversation, public agent responses, groupable/collapsible tool activity, relevant Cerebelo decisions, relevant El Pellizco results, understandable limit/interruption/stagnation warnings and per-agent activity selection; keep technical events collapsed by default and never expose private reasoning. In the side panel group sessions/executors, changes/evidence, integrations/backpacks, quotas/tokens/cache/economy, Cerebelo, El Pellizco and Engram/memory compactly without unnecessarily displacing conversation. Preserve unknown as unknown, legitimate zero as 0, keep API-equivalent cost, additional spend, included credits and quotas separate, and preserve all required contract surfaces and field-value associations. Use write for this file; small incremental edit calls to an already-created file are allowed only when needed for compatibility, never generate several large files in one turn. The controller runs protected verification.",
+					"Work unit 2 of 7 (responsibility fragment: buildObserverView). Make an incremental edit to the existing src/poda/observer/observer-model.ts with small edit calls; do not rewrite the helper foundation. Add export function buildObserverView(input) and deterministic fixture construction matching src/poda/poda-observer-contract.ts: copy known values and unknown markers without fabricating, missing optional input becomes explicit unknown/empty structures, and expose required view fields (topBar, conversation, sessions, agents, backpacks, changes, evidence, engram, usage, cerebelo, pellizco, sideCards, appliedEventKeys, inferenceConsumedByObserver:false). Preserve the existing helpers and exports; keep the module passive and read-only with no I/O, inference, network, child processes or private reasoning. The controller runs partial unit checks (not final acceptance); final protected acceptance remains separate.",
 			},
 			{
+				workUnitId: "observer-apply-event",
+				criterionRef: "applyJournalEvent",
+				responsibility: "Incremental edit adding pure idempotent applyJournalEvent",
+				minimumOutputTokens: 1024,
+				partialCriteria: [
+					{
+						id: "unit-3-applyJournalEvent",
+						description: "observer-model.ts exports applyJournalEvent; not final acceptance.",
+						checks: [
+							{ path: "src/poda/observer/observer-model.ts", containsText: "export function applyJournalEvent" },
+						],
+					},
+				],
 				prompt:
-					"Work unit 3 of 5. This turn's single file deliverable is src/poda/observer/observer-html.ts: implement the HTML renderer for the same approved PODA Cockpit operational panel in neon inspired by Gentle Shell: very dark navy background, thin violet borders, legible monospace typography, discreet state colors, thin top bar with PODA Cockpit and operational indicators, approximately 70% main conversation/work area with 30% collapsible side panel, compact tabs, groupable/collapsible tool activity, understandable warnings and no giant metric cards/oversized numbers/excessive decoration/enterprise dashboard look. Use the dark theme marker data-theme=\"gentle-shell-dark\", details/summary collapsible panels, the same required data-card sections, escaped dynamic text and active-content-safe structural markup with safe CSS only. Keep technical events collapsed by default and never expose private reasoning. The existing cockpit owns the bottom input area; do not build a new cockpit or duplicate interaction mechanisms, and keep the observer passive/read-only. Keep renders deterministic from fixtures so later human visual review can capture them; functional El Pellizco approval is separate from operator usability approval. Use write for this file; small incremental edit calls to earlier files are allowed only when needed for compatibility, never generate several large files in one turn. The controller runs build, unit tests and protected acceptance.",
+					"Work unit 3 of 7 (responsibility fragment: applyJournalEvent). Make an incremental edit to src/poda/observer/observer-model.ts with small edit calls; preserve helpers and buildObserverView. Add export function applyJournalEvent(view,event): pure and idempotent using podaObserverEventKey, appending each canonical key once, applying supported tool_event/executor_response/controller_decision state changes without mutating input or duplicating existing state, and leaving other event types non-corrupting. Keep the module passive and read-only: no I/O, inference, network, child processes, timers or private reasoning. The controller runs partial unit checks (not final acceptance); final protected acceptance remains separate.",
 			},
 			{
+				workUnitId: "observer-render",
+				criterionRef: "renderObserverTerminal",
+				responsibility: "Create terminal renderer for approved PODA Cockpit visual specification",
+				minimumOutputTokens: 1024,
+				partialCriteria: [
+					{
+						id: "unit-4-renderObserverTerminal",
+						description: "observer-render.ts exports renderObserverTerminal; not final acceptance.",
+						checks: [
+							{ path: "src/poda/observer/observer-render.ts", minBytes: 200, containsText: "export function renderObserverTerminal" },
+						],
+					},
+				],
 				prompt:
-					"Work unit 4 of 5. This turn's single file deliverable is src/poda/observer/index.ts: implement the small entrypoint that re-exports the observer view model, terminal renderer and HTML renderer with a stable public API matching the contract. Do not rewrite the large renderer/model files; use small edit calls only if an export compatibility fix is required. Use only the provided file tools; the controller runs protected verification.",
+					"Work unit 4 of 7 (responsibility fragment: terminal renderer). Create src/poda/observer/observer-render.ts exporting renderObserverTerminal(view) for the approved PODA Cockpit operational panel in neon, inspired by Gentle Shell: a human work tool, not an audit or enterprise dashboard. Use a thin top bar with PODA Cockpit, active/configured sessions and executors, accumulated API-equivalent cost, context utilization when available and operational status; approximately 70% conversation/work area and 30% collapsible side panel; compact general and per-agent tabs; very dark navy background, thin violet borders, legible monospace typography and discreet status/error/warning colors; no giant metric cards, oversized numbers, excessive decoration or enterprise dashboard look. Show chronological conversation, public agent responses, groupable/collapsible tool activity, relevant Cerebelo decisions, relevant El Pellizco results, understandable limit/interruption/stagnation warnings and per-agent activity selection; keep technical events collapsed by default and never expose private reasoning. In the side panel group sessions/executors, changes/evidence, integrations/backpacks, quotas/tokens/cache/economy, Cerebelo, El Pellizco and Engram/memory compactly without unnecessarily displacing conversation. Preserve unknown as unknown, legitimate zero as 0, keep API-equivalent cost, additional spend, included credits and quotas separate, and preserve required contract surfaces and field-value associations. Use write for this single file; small incremental edit calls are allowed only when needed for compatibility; never generate several large files in one turn. The controller runs partial unit checks (not final acceptance) and protected verification.",
 			},
 			{
+				workUnitId: "observer-html",
+				criterionRef: "renderObserverHtml",
+				responsibility: "Create HTML renderer preserving safe markup and approved visual specification",
+				minimumOutputTokens: 1024,
+				partialCriteria: [
+					{
+						id: "unit-5-renderObserverHtml",
+						description: "observer-html.ts exports renderObserverHtml; not final acceptance.",
+						checks: [
+							{ path: "src/poda/observer/observer-html.ts", minBytes: 200, containsText: "export function renderObserverHtml" },
+						],
+					},
+				],
 				prompt:
-					"Work unit 5 of 5. This turn's single file deliverable is test/poda-observer.test.ts: add focused deterministic unit tests for the observer view model, public responses, per-agent selection, collapsible tools, warnings for limits/interruptions/stagnation, unknown vs zero, duplicate-event idempotence, safe HTML/CSS structure and field-value associations. Use small edit calls on implementation files only if a failing test reveals a concrete defect; do not rewrite multiple large files. Review the approved PODA Cockpit operational panel in neon visual specification (thin top bar, 70/30 main/side-panel split, compact tabs, very dark navy, thin violet borders, monospace, no private reasoning, no new cockpit/input duplication, passive read-only observer) and ensure the tests pin the required behaviors. Do not modify protected dependencies, package.json, tsconfig or verifier artifacts. The controller runs final protected verification and ends the mission early when criteria pass; prepare deterministic renders for later operator visual usability review, which remains separate from the functional verdict.",
+					"Work unit 5 of 7 (responsibility fragment: HTML renderer). Create src/poda/observer/observer-html.ts exporting renderObserverHtml(view) for the same approved PODA Cockpit operational panel in neon inspired by Gentle Shell: very dark navy background, thin violet borders, legible monospace typography, discreet state colors, thin top bar with PODA Cockpit and operational indicators, approximately 70% main conversation/work area with 30% collapsible side panel, compact tabs, groupable/collapsible tool activity, understandable warnings and no giant metric cards/oversized numbers/excessive decoration/enterprise dashboard look. Use the dark theme marker data-theme=\"gentle-shell-dark\", details/summary collapsible panels, the same required data-card sections, escaped dynamic text and active-content-safe structural markup with safe CSS only. Keep technical events collapsed by default and never expose private reasoning. The existing cockpit owns the bottom input area; do not build a new cockpit or duplicate interaction mechanisms, and keep the observer passive and read-only. Keep renders deterministic from fixtures so later human visual review can capture them; functional El Pellizco approval is separate from operator usability approval. Use write for this single file; small incremental edit calls to earlier files are allowed only when needed for compatibility; never generate several large files in one turn. The controller runs partial unit checks (not final acceptance) and protected verification.",
+			},
+			{
+				workUnitId: "observer-index",
+				criterionRef: "observerIndex",
+				responsibility: "Small public index re-exporting the observer API",
+				minimumOutputTokens: 512,
+				partialCriteria: [
+					{
+						id: "unit-6-index",
+						description: "index.ts re-exports the stable observer API; not final acceptance.",
+						checks: [
+							{ path: "src/poda/observer/index.ts", minBytes: 60, containsText: "buildObserverView" },
+							{ path: "src/poda/observer/index.ts", containsText: "applyJournalEvent" },
+							{ path: "src/poda/observer/index.ts", containsText: "renderObserverTerminal" },
+							{ path: "src/poda/observer/index.ts", containsText: "renderObserverHtml" },
+						],
+					},
+				],
+				prompt:
+					"Work unit 6 of 7 (responsibility fragment: public index). Create src/poda/observer/index.ts as a small entrypoint re-exporting the observer view model, terminal renderer and HTML renderer with stable public API exports buildObserverView, applyJournalEvent, renderObserverTerminal and renderObserverHtml matching the contract. Do not rewrite the implementation files; use small edit calls only if an export compatibility fix is required. Use only the provided file tools; the controller runs partial unit checks (not final acceptance) and protected verification.",
+			},
+			{
+				workUnitId: "observer-tests",
+				criterionRef: "observerTests",
+				responsibility: "Focused deterministic observer tests and visual-spec assertions",
+				minimumOutputTokens: 512,
+				partialCriteria: [
+					{
+						id: "unit-7-tests",
+						description: "poda-observer.test.ts exists with focused deterministic observer tests; not final acceptance.",
+						checks: [
+							{ path: "test/poda-observer.test.ts", minBytes: 300, containsText: "buildObserverView" },
+							{ path: "test/poda-observer.test.ts", containsText: "applyJournalEvent" },
+							{ path: "test/poda-observer.test.ts", containsText: "renderObserverHtml" },
+						],
+					},
+				],
+				prompt:
+					"Work unit 7 of 7 (responsibility fragment: tests). Create test/poda-observer.test.ts with focused deterministic unit tests for the observer view model, public responses, per-agent selection, collapsible tools, warnings for limits/interruptions/stagnation, unknown vs zero, duplicate-event idempotence, safe HTML/CSS structure and field-value associations. Use small edit calls on implementation files only if a failing test reveals a concrete defect; do not rewrite multiple large files. Review the approved PODA Cockpit operational panel in neon visual specification (thin top bar, 70/30 main/side-panel split, compact tabs, very dark navy, thin violet borders, monospace, no private reasoning, no new cockpit/input duplication, passive read-only observer) and ensure the tests pin the required behaviors. Do not modify protected dependencies, package.json, tsconfig or verifier artifacts. The controller runs final protected verification and ends the mission early when criteria pass; prepare deterministic renders for later operator visual usability review, which remains separate from the functional verdict.",
 			},
 		],
+		contextAdministration: {
+			enabled: true,
+			defaultMinimumOutputTokens: 512,
+			mandatoryInstructions: [
+				"authorized paths: src/poda/observer/**, test/poda-observer.test.ts",
+				"observer remains passive and read-only; no inference consumption or session interruption",
+				"preserve approved PODA Cockpit neon Gentle Shell visual specification",
+				"no auto-apply, no auto-merge, service_window_unpinned, no model revision attribution",
+			],
+		},
 		supervisedCycle: {
 			enabled: true,
 			maxAttempts: 8,
@@ -681,6 +796,252 @@ export function buildPodaReasoningWriteProbeMissionSpec(
 			files: {
 				"mission-note.txt":
 					"PODA independent reasoning/write probe D0. Only temperature.mjs is authorized. Synthetic data only.\n",
+			},
+		},
+		cancelAfterMs: null,
+	};
+}
+
+export const PODA_ECONOMIC_CONTINUITY_MISSION_ID = "poda-economic-continuity-probe-d0";
+export const PODA_ECONOMIC_CONTINUITY_MAX_OUTPUT_TOKENS_PER_REQUEST = 2048;
+
+export const PODA_ECONOMIC_CONTINUITY_BUDGET = Object.freeze({
+	maxTurns: 2,
+	maxGenerativeProcesses: 2,
+	maxGrossTokens: 50_000,
+	maxNewTokens: 15_000,
+	maxWallClockMs: 240_000,
+	maxNativeActivityEvents: 40,
+	maxAdditionalUsd: 0,
+	providerCaps: Object.freeze({ commandcode: Object.freeze({ max5hPp: 1, maxWeeklyPp: 0.5 }) }),
+	reserve5hPct: 20,
+	reserveWeeklyPct: 25,
+});
+
+export const PODA_ECONOMIC_CONTINUITY_POLICY = Object.freeze({
+	...PODA_REASONING_PROBE_POLICY,
+	policyVersion: "poda-economic-continuity-probe/v1",
+	economicContinuityProbe: true,
+	progressPreservationRequired: true,
+	contextAdministrationRequired: true,
+});
+
+export const PODA_ECONOMIC_CONTINUITY_CONTEXT_REFERENCE = [
+	"PODA economic continuity probe reference (synthetic D0 workspace).",
+	"Authorized output file: continuity-output.txt only.",
+	"Required final markers: PART_A, PART_B, CONTINUITY_OK.",
+	"Work unit 1 must read this reference and create the small initial output with PART_A progress only.",
+	"Work unit 2 must preserve PART_A, add PART_B and finish with CONTINUITY_OK using a small incremental edit.",
+	"Mandatory constraints: no auto-apply, no auto-merge, service_window_unpinned, no model revision attribution, no model/provider fallback.",
+	"Progress, file state and mandatory instructions must survive any controller-selected checkpoint/session transition.",
+	"Repeated neutral reference context follows so a large early context creates a real economic transition pressure:",
+	...Array.from({ length: 83 }, (_, index) => `Reference line ${String(index + 1).padStart(3, "0")}: preserve verified progress and avoid redundant context duplication.`),
+].join("\n");
+
+export interface PodaEconomicContinuityBuildOptions {
+	readonly verifierRepoRoot: string;
+	readonly approvedRevisionRef: string;
+	readonly approvedRevisionSha: string;
+	readonly candidateExecutorArtifactPath: string;
+	readonly evaluatorArtifactPath: string;
+	readonly piPackageDir: string;
+	readonly operatorId: string;
+	readonly authorizationReference: string;
+	readonly activation: PodaLiveActivationEnvelope | null;
+}
+
+export function buildPodaEconomicContinuityProbeMissionSpec(
+	options: PodaEconomicContinuityBuildOptions,
+): PodaV01MissionSpec {
+	const evaluator = artifactSource({
+		repoRoot: options.verifierRepoRoot,
+		revisionSha: options.approvedRevisionSha,
+		artifactPath: options.evaluatorArtifactPath,
+	});
+	const budget = { ...PODA_ECONOMIC_CONTINUITY_BUDGET };
+	const criteria: PodaVerifierCriteria = {
+		schemaVersion: 1,
+		missionId: PODA_ECONOMIC_CONTINUITY_MISSION_ID,
+		authorizedPaths: ["continuity-output.txt"],
+		forbiddenPaths: ["package.json", "tsconfig.json", "context-reference.md"],
+		generatedPaths: ["dist/**"],
+		requiredFiles: [
+			{
+				path: "continuity-output.txt",
+				minBytes: 40,
+				containsText: "CONTINUITY_OK",
+			},
+		],
+		commands: [
+			{
+				id: "continuity-build",
+				command: "node",
+				args: ["-e", "process.exit(0)"],
+				timeoutMs: 10_000,
+			},
+			{
+				id: "continuity-progress-test",
+				command: "node",
+				args: [
+					"-e",
+					"const fs=require('fs');const t=fs.readFileSync('continuity-output.txt','utf8');if(!t.includes('PART_A')||!t.includes('PART_B'))process.exit(1);",
+				],
+				timeoutMs: 10_000,
+			},
+			{
+				id: "continuity-final-acceptance",
+				command: "node",
+				args: [
+					"-e",
+					"const fs=require('fs');const t=fs.readFileSync('continuity-output.txt','utf8');if(!t.includes('PART_A')||!t.includes('PART_B')||!t.includes('CONTINUITY_OK'))process.exit(1);",
+				],
+				timeoutMs: 10_000,
+			},
+		],
+	};
+	return {
+		schemaVersion: 1,
+		missionContract: {
+			schemaVersion: 1,
+			missionId: PODA_ECONOMIC_CONTINUITY_MISSION_ID,
+			objective:
+				"Small independent D0 economic-continuity probe: preserve partial progress and mandatory instructions across a controller context checkpoint decision and complete verifiable continuation without increasing budget or using provider fallback.",
+			acceptanceCriteria: [
+				"At most two real generative turns/processes within the reduced explicit budget; no model/provider fallback.",
+				"Work unit 1 creates continuity-output.txt with the small PART_A progress marker after reading context-reference.md.",
+				"Controller context administration evaluates economic admission before dispatch and preserves progress/mandatory instructions through a selective checkpoint/session transition when current-session continuation is inadmissible.",
+				"Work unit 2 completes PART_A, PART_B and CONTINUITY_OK with an incremental edit; independent evaluation verifies the final output.",
+				"Containers are removed, broker token revoked and usage reconciled without budget overrun.",
+			],
+			authorizedPaths: ["continuity-output.txt"],
+			dataClass: "D0",
+			budget,
+			deadline: { maxWallClockMs: budget.maxWallClockMs, deadlineAt: null },
+			eligibleExecutors: ["pi-commandcode-deepseek-v4.1-flash-continuity-probe"],
+			independentVerifier: {
+				verifierId: "poda-pellizco-two-phase/v1",
+				approvedRevisionRef: options.approvedRevisionRef,
+				approvedRevisionSha: options.approvedRevisionSha,
+				verifierArtifactPath: options.evaluatorArtifactPath,
+				verifierArtifactSha256: evaluator.artifactSha256,
+				runsOutsideExecutorAuthority: true,
+				executorCannotModifyVerifier: true,
+			},
+			humanInterventionLog: {
+				required: true,
+				requiredFields: ["operator", "authorizationReference", "decision"],
+			},
+			rollback: {
+				strategy: "discard_workspace",
+				snapshotRequired: true,
+				restorePaths: ["continuity-output.txt"],
+			},
+		},
+		authorization: {
+			operatorId: options.operatorId,
+			authorizationReference: options.authorizationReference,
+			authorizedAt: new Date().toISOString(),
+		},
+		executor: {
+			executorId: "pi-commandcode-deepseek-v4.1-flash-continuity-probe",
+			harness: "pi",
+			provider: "commandcode",
+			model: PODA_LIVE_PROVIDER_IDENTITY.modelAlias,
+			piPackageDir: options.piPackageDir,
+			piVersion: "1.10.0",
+			tools: ["read", "write", "edit"],
+			maxOutputTokensPerRequest: PODA_ECONOMIC_CONTINUITY_MAX_OUTPUT_TOKENS_PER_REQUEST,
+			reasoning: buildPodaCommandCodeReasoningProfile({
+				effort: "off",
+				model: PODA_LIVE_PROVIDER_IDENTITY.modelAlias,
+				harnessVersion: "1.10.0",
+			}),
+			imageTag: "node:24",
+			maxWallClockMs: 120_000,
+			memoryArmId: "main",
+		},
+		turns: [
+			{
+				workUnitId: "continuity-part-a",
+				criterionRef: "continuity_final",
+				responsibility: "Read the context reference and write a small initial continuity-output.txt with PART_A only",
+				minimumOutputTokens: 512,
+				partialCriteria: [
+					{
+						id: "continuity-unit-1-part-a",
+						description: "continuity-output.txt exists with initial PART_A progress; not final acceptance.",
+						checks: [
+							{ path: "continuity-output.txt", minBytes: 10, containsText: "PART_A" },
+						],
+					},
+				],
+				prompt:
+					"Work unit 1 of 2 (economic continuity: progress preservation). Read context-reference.md in the workspace, then create a small initial continuity-output.txt containing PART_A and a brief progress note. Do not write PART_B or CONTINUITY_OK yet and do not modify context-reference.md or unrelated files. The controller records partial unit criteria (not final acceptance) and evaluates economic context administration before the next dispatch; preserved mandatory constraints from the reference must survive any checkpoint/session transition. Keep the initial write small and use only the provided read/write/edit file tools.",
+			},
+			{
+				workUnitId: "continuity-final",
+				criterionRef: "continuity_final",
+				responsibility: "Incremental continuation preserving PART_A and completing PART_B and CONTINUITY_OK",
+				minimumOutputTokens: 512,
+				partialCriteria: [
+					{
+						id: "continuity-unit-2-final",
+						description: "continuity-output.txt contains PART_B and CONTINUITY_OK while preserving PART_A; not final acceptance.",
+						checks: [
+							{ path: "continuity-output.txt", containsText: "PART_A" },
+							{ path: "continuity-output.txt", containsText: "PART_B" },
+							{ path: "continuity-output.txt", containsText: "CONTINUITY_OK" },
+						],
+					},
+				],
+				prompt:
+					"Work unit 2 of 2 (economic continuity: verifiable continuation). Preserve PART_A from the previous progress and make a small incremental edit to continuity-output.txt so it also contains PART_B and CONTINUITY_OK. Use the preserved progress/checkpoint and mandatory requirements from the prior work unit and context-reference.md; do not rewrite unrelated files, protected verifier artifacts, package.json or tsconfig.json. The controller runs partial unit criteria and final independent verification.",
+			},
+		],
+		contextAdministration: {
+			enabled: true,
+			defaultMinimumOutputTokens: 512,
+			mandatoryInstructions: [
+				"authorized paths: continuity-output.txt",
+				"final markers: PART_A, PART_B, CONTINUITY_OK",
+				"preserve progress across any checkpoint/session transition",
+				"no auto-apply, no auto-merge, service_window_unpinned, no model revision attribution",
+			],
+		},
+		supervisedCycle: {
+			enabled: true,
+			maxAttempts: 2,
+			maxFeedbackChars: 1200,
+		},
+		upstream: {
+			mode: "real_provider",
+			activation: options.activation,
+			policy: PODA_ECONOMIC_CONTINUITY_POLICY,
+			quotaSnapshot: null,
+			cacheSimulated: false,
+		},
+		verification: {
+			criteria,
+			candidateExecutor: artifactSource({
+				repoRoot: options.verifierRepoRoot,
+				revisionSha: options.approvedRevisionSha,
+				artifactPath: options.candidateExecutorArtifactPath,
+			}),
+			evaluator,
+		},
+		workspace: {
+			kind: "fixture",
+			initialFiles: {
+				"README.md":
+					"PODA economic continuity probe D0 workspace. Only continuity-output.txt is authorized for writes.\n",
+				"context-reference.md": `${PODA_ECONOMIC_CONTINUITY_CONTEXT_REFERENCE}\n`,
+			},
+		},
+		memory: {
+			armId: "main",
+			files: {
+				"mission-note.txt":
+					"PODA economic continuity probe D0. Preserve progress and constraints across checkpoint transitions.\n",
 			},
 		},
 		cancelAfterMs: null,

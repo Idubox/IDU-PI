@@ -61,17 +61,26 @@ adaptive-compaction development line, not as a new PODA compactor.
   permission and read-only boundary evidence; workspace changes and user secrets remain outside
   memory writes.
 
-## 4. Future Cerebelo context decision contract
+## 4. Cerebelo context decision contract and operational administrator v1
 
-`PODA_CEREBELO_CONTEXT_DECISION_CONTRACT` is **contract-only, not implemented** and lists six
-actions with required evidence and guardrails:
+`PODA_CEREBELO_CONTEXT_DECISION_CONTRACT` lists six actions with required evidence and guardrails.
+The operational v1 administrator (`src/poda/p07-5-context-administration.ts`) now evaluates them
+at the controller dispatch boundary before each request/dispatch, without universal percentages,
+without bytes/4 guarantees, without unguaranteed future-cache discounts and without increasing
+budgets:
 
-1. `continue_session`
-2. `compact`
-3. `reduce_context`
-4. `recover_from_engram`
-5. `adjust_effort_or_output`
-6. `stop`
+1. `continue_session` - implemented at controller dispatch.
+2. `compact` - proposed only; Pi native automatic compaction remains untouched and only observed.
+3. `reduce_context` - implemented as selective controller-owned checkpoint + fresh native session
+   (not in-process Pi mutation).
+4. `recover_from_engram` - proposed only; when Engram recovery is unavailable under mission
+   conditions the controller uses the authorized local mission checkpoint and declares the
+   limitation.
+5. `adjust_effort_or_output` - proposed only; no silent configuration or identity change.
+6. `stop` - implemented controlled stop with checkpoint.
 
-No automatic decision is wired into the controller or executor. Future adaptive compaction remains
-an independent development line requiring its own authorization and evidence.
+Pi 1.10.0 exposes in-process extension hooks, but the authorized P07.5 Docker executor runs Pi
+with a fixed mission-bound identity and no adaptive extension registered; enabling one requires
+new explicit authorization. Details, continuity checkpoint fields, admission math reproducing R5
+request 7 and offline evidence: `docs/poda/p07-5-causal-recovery-and-continuity.md`.
+

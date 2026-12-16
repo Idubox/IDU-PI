@@ -548,7 +548,13 @@ test("H09 observer prepare links operator/authorization, emits activation templa
 		missionContract: {
 			independentVerifier: { approvedRevisionRef: string; approvedRevisionSha: string };
 		};
-		turns: Array<{ prompt: string }>;
+		turns: Array<{
+			prompt: string;
+			workUnitId?: string;
+			criterionRef?: string | null;
+			partialCriteria?: readonly { id: string }[];
+		}>;
+		contextAdministration?: { enabled: boolean; defaultMinimumOutputTokens?: number | null } | null;
 		supervisedCycle: { enabled: boolean; maxAttempts: number };
 		upstream: { policy: { policyVersion: string; observerIsReadOnly: boolean } };
 		executor: {
@@ -626,19 +632,47 @@ test("H09 observer prepare links operator/authorization, emits activation templa
 	assert.equal(spec.executor.reasoning.pi.compat.thinkingFormat, "openai");
 	assert.equal(plan.reasoningProfile.profileId, spec.executor.reasoning.profileId);
 	assert.equal(plan.reasoningProfile.requestedEffort, "off");
-	assert.equal(spec.turns.length, 5);
+	assert.equal(spec.turns.length, 7);
 	assert.equal(spec.turns.length <= spec.supervisedCycle.maxAttempts, true);
-	assert.equal(plan.workUnitPlan.plannedTurns, 5);
+	assert.equal(plan.workUnitPlan.plannedTurns, 7);
 	assert.equal(plan.workUnitPlan.maxAttempts, 8);
-	assert.match(plan.workUnitPlan.strategy, /small verifiable work units.*one-file-per-turn.*incremental edit/i);
-	assert.equal(plan.workUnitPlan.turns.length, 5);
-	assert.match(spec.turns[0].prompt, /Work unit 1 of 5/);
-	assert.match(spec.turns[0].prompt, /single file deliverable is src\/poda\/observer\/observer-model\.ts/);
-	assert.match(spec.turns[1].prompt, /single file deliverable is src\/poda\/observer\/observer-render\.ts/);
-	assert.match(spec.turns[2].prompt, /single file deliverable is src\/poda\/observer\/observer-html\.ts/);
-	assert.match(spec.turns[3].prompt, /single file deliverable is src\/poda\/observer\/index\.ts/);
-	assert.match(spec.turns[4].prompt, /single file deliverable is test\/poda-observer\.test\.ts/);
-	assert.equal(spec.turns.every((turn) => /incremental edit|small edit/i.test(turn.prompt) || /single file deliverable/.test(turn.prompt)), true);
+	assert.match(plan.workUnitPlan.strategy, /responsibility fragments/i);
+	assert.match(plan.workUnitPlan.strategy, /incremental edit/i);
+	assert.match(plan.workUnitPlan.strategy, /1 attempt reserved for corrective work/i);
+	assert.equal(plan.workUnitPlan.turns.length, 7);
+	assert.deepEqual(
+		spec.turns.map((turn) => turn.workUnitId),
+		[
+			"observer-helpers",
+			"observer-build-view",
+			"observer-apply-event",
+			"observer-render",
+			"observer-html",
+			"observer-index",
+			"observer-tests",
+		],
+	);
+	assert.equal(spec.turns.every((turn) => Array.isArray(turn.partialCriteria) && turn.partialCriteria.length > 0), true);
+	assert.match(spec.turns[0].prompt, /Work unit 1 of 7/);
+	assert.match(spec.turns[0].prompt, /small initial src\/poda\/observer\/observer-model\.ts/);
+	assert.match(spec.turns[0].prompt, /pure helpers/i);
+	assert.match(spec.turns[1].prompt, /Work unit 2 of 7/);
+	assert.match(spec.turns[1].prompt, /buildObserverView/);
+	assert.match(spec.turns[1].prompt, /incremental edit/i);
+	assert.match(spec.turns[2].prompt, /Work unit 3 of 7/);
+	assert.match(spec.turns[2].prompt, /applyJournalEvent/);
+	assert.match(spec.turns[3].prompt, /Work unit 4 of 7/);
+	assert.match(spec.turns[3].prompt, /observer-render\.ts/);
+	assert.match(spec.turns[4].prompt, /Work unit 5 of 7/);
+	assert.match(spec.turns[4].prompt, /observer-html\.ts/);
+	assert.match(spec.turns[5].prompt, /Work unit 6 of 7/);
+	assert.match(spec.turns[5].prompt, /index\.ts/);
+	assert.match(spec.turns[6].prompt, /Work unit 7 of 7/);
+	assert.match(spec.turns[6].prompt, /poda-observer\.test\.ts/);
+	assert.equal(spec.contextAdministration?.enabled, true);
+	assert.equal(spec.contextAdministration?.defaultMinimumOutputTokens, 512);
+	assert.match(plan.workUnitPlan.strategy, /avoid multiple large files|monolithic writes/i);
+	assert.equal(spec.turns.every((turn) => /incremental edit|small edit/i.test(turn.prompt) || /Create (a small initial|src\/poda\/observer|test\/poda-observer)/.test(turn.prompt)), true);
 	const visual = plan.uiDecisions.visualSpecification;
 	assert.match(visual.concept, /PODA Cockpit operational panel in neon.*Gentle Shell/);
 	assert.equal(visual.layout.mainAreaWidthApproxPct, 70);

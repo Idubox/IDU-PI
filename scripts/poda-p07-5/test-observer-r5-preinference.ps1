@@ -201,7 +201,7 @@ try {
 		if ($unknown -notcontains $requiredUnknown) { throw "Observer reasoning unknown boundary missing: $requiredUnknown" }
 	}
 	if ($unknown -contains "commandcode_endpoint_reasoning_effort_acceptance") { throw "Observer off profile must not retain resolved endpoint acceptance unknown." }
-	if ($spec.supervisedCycle.enabled -ne $true -or $spec.supervisedCycle.maxAttempts -ne 8 -or @($spec.turns).Count -ne 5 -or $plan.workUnitPlan.plannedTurns -ne 5 -or $plan.workUnitPlan.maxAttempts -ne 8 -or @($plan.workUnitPlan.turns).Count -ne 5) { throw "Observer work unit planning mismatch." }
+	if ($spec.supervisedCycle.enabled -ne $true -or $spec.supervisedCycle.maxAttempts -ne 8 -or @($spec.turns).Count -ne 7 -or $plan.workUnitPlan.plannedTurns -ne 7 -or $plan.workUnitPlan.maxAttempts -ne 8 -or @($plan.workUnitPlan.turns).Count -ne 7 -or $spec.contextAdministration.enabled -ne $true) { throw "Observer work unit planning mismatch." }
 	if ($spec.executor.tools -notcontains "read" -or $spec.executor.tools -notcontains "write" -or $spec.executor.tools -notcontains "edit") { throw "Observer tool set mismatch." }
 	if ($plan.uiDecisions.visualSpecification.layout.mainAreaWidthApproxPct -ne 70 -or $plan.uiDecisions.visualSpecification.layout.sidePanelWidthApproxPct -ne 30 -or $plan.uiDecisions.visualSpecification.visualReview.humanUsabilityApprovalRequired -ne $true -or $plan.uiDecisions.visualSpecification.visualReview.separateFromFunctionalVerdict -ne $true) { throw "Approved visual specification mismatch." }
 

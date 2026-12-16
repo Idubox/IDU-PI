@@ -161,19 +161,27 @@ if ($unknownReasoning -contains "commandcode_endpoint_reasoning_effort_acceptanc
 	throw "Observer off profile must not keep the resolved endpoint acceptance unknown."
 }
 if ($spec.supervisedCycle.enabled -ne $true -or $spec.supervisedCycle.maxAttempts -ne 8 -or
-	@($spec.turns).Count -ne 5 -or
+	@($spec.turns).Count -ne 7 -or
 	$plan.supervisedCycle.maxAttempts -ne 8 -or
-	$plan.workUnitPlan.plannedTurns -ne 5 -or
+	$plan.workUnitPlan.plannedTurns -ne 7 -or
 	$plan.workUnitPlan.maxAttempts -ne 8 -or
-	@($plan.workUnitPlan.turns).Count -ne 5) {
-	throw "Observer work-unit/supervised-cycle planning changed."
+	@($plan.workUnitPlan.turns).Count -ne 7 -or
+	$spec.contextAdministration.enabled -ne $true) {
+	throw "Observer responsibility-fragment/supervised-cycle planning changed."
 }
-if ($plan.workUnitPlan.strategy -notmatch "small verifiable work units" -or
-	$plan.workUnitPlan.strategy -notmatch "one-file-per-turn" -or
+if ($plan.workUnitPlan.strategy -notmatch "responsibility fragments" -or
 	$plan.workUnitPlan.strategy -notmatch "incremental edit" -or
-	$plan.workUnitPlan.strategy -notmatch "3 turns reserved for corrective work" -or
+	$plan.workUnitPlan.strategy -notmatch "1 attempt reserved for corrective work" -or
 	$plan.workUnitPlan.strategy -notmatch "avoid multiple large files") {
 	throw "Observer incremental work-unit strategy changed."
+}
+$requiredFragments = @("observer-helpers", "observer-build-view", "observer-apply-event", "observer-render", "observer-html", "observer-index", "observer-tests")
+$actualFragments = @($spec.turns | ForEach-Object { $_.workUnitId })
+if (($actualFragments -join ",") -ne ($requiredFragments -join ",")) {
+	throw "Observer responsibility fragments must separate helpers, buildObserverView, applyJournalEvent, render, HTML, index and tests."
+}
+foreach ($turn in @($spec.turns)) {
+	if (@($turn.partialCriteria).Count -lt 1) { throw "Observer work unit missing partial criteria: $($turn.workUnitId)" }
 }
 if ($plan.uiDecisions.visualSpecification.concept -notmatch "PODA Cockpit operational panel in neon.*Gentle Shell" -or
 	$plan.uiDecisions.visualSpecification.layout.mainAreaWidthApproxPct -ne 70 -or
@@ -236,7 +244,7 @@ Write-Output "  missionSpecSha256: $missionSha"
 Write-Output "  activationTemplateSha256: $activationSha"
 Write-Output "  policySha256: $($plan.policySha256)"
 Write-Output "  reasoning profile: $($plan.reasoningProfile.profileId) (HTTP acceptance supported for off only by Probe 002 manifest $expectedManifestSha; effective internal effort unknown; other efforts/providers not extrapolated)"
-Write-Output "  work units: 5 planned within 8 attempts (3 corrective turns reserved)"
+Write-Output "  work units: 7 responsibility fragments planned within 8 attempts (1 corrective attempt reserved)"
 Write-Output "  submitCommand: $($plan.submitCommand)"
 Write-Output "  offline rehearsal (fictitious fixtures): $($plan.offlineRehearsalScript)"
 Write-Output "No real authorization was created and the mission was not run."

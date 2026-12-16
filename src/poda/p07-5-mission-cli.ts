@@ -15,9 +15,14 @@ import { buildPodaSanitizedWorkspace, describeSanitizedWorkspace } from "./p07-5
 import { runPodaV01Mission, type PodaV01MissionSpec } from "./p07-5-mission-runtime.js";
 import { validatePodaMissionContract } from "./poda-mission-contract.js";
 import {
+	buildPodaEconomicContinuityProbeMissionSpec,
 	buildPodaMinimalLiveMissionSpec,
 	buildPodaObserverFirstMissionSpec,
 	buildPodaReasoningWriteProbeMissionSpec,
+	PODA_ECONOMIC_CONTINUITY_BUDGET,
+	PODA_ECONOMIC_CONTINUITY_MAX_OUTPUT_TOKENS_PER_REQUEST,
+	PODA_ECONOMIC_CONTINUITY_MISSION_ID,
+	PODA_ECONOMIC_CONTINUITY_POLICY,
 	PODA_OBSERVER_POLICY,
 	PODA_OBSERVER_REQUIRED_FILES,
 	PODA_OBSERVER_WORKSPACE_PLAN,
@@ -71,7 +76,7 @@ function sha256Bytes(value: Buffer | string): string {
 function printMissionHelp(): void {
 	console.log(
 		[
-			"Usage: idu-pi poda mission <run|prepare|prepare-live|prepare-reasoning-probe|preflight|watch|status> [options]",
+			"Usage: idu-pi poda mission <run|prepare|prepare-live|prepare-reasoning-probe|prepare-continuity-probe|preflight|watch|status> [options]",
 			"",
 			"  run --mission <file> --authorize <ref> --operator <id> [options]",
 			"      Execute one authorized mission through PodaController, the isolated Docker Pi",
@@ -90,7 +95,8 @@ function printMissionHelp(): void {
 			"      Prepare the minimal synthetic D0 LIVE contract and inactive activation template.",
 			"      Nothing is launched; the external authorization artifact is still required.",
 			"",
-			"  prepare-reasoning-probe --approved-revision <sha> [--operator <id>] [--authorize <ref>] [--output <dir>] [--json]",
+			"  prepare-reasoning-probe --approved-revision <sha> [--operator <id>] [--authorize <ref>] [--output <dir>] [--json prefix]",
+			"  prepare-continuity-probe --approved-revision <sha> [--operator <id>] [--authorize <ref>] [--output <dir>] [--json]",
 			"      Prepare the independent minimal D0 reasoning/write probe contract (small programming file,",
 			"      reduced explicit budget, modular reasoning_effort profile off/low) and inactive activation template.",
 			"      Nothing is launched; no real authorization or experimental inference occurs.",
@@ -480,11 +486,15 @@ function prepareFirstMission(args: string[]): number {
 			: null,
 		workUnitPlan: {
 			strategy:
-				"small verifiable work units; one-file-per-turn initial planning within 8 authorized attempts with 3 turns reserved for corrective work; incremental edit allowed when suitable; avoid multiple large files in one write",
+				"small verifiable responsibility fragments within 8 authorized attempts (7 planned fragments and 1 attempt reserved for corrective work); small initial write followed by incremental edit; one file deliverable per fragment; avoid multiple large files or monolithic writes",
 			plannedTurns: specForPlan?.turns.length ?? null,
 			maxAttempts: 8,
 			turns: (specForPlan?.turns ?? []).map((turn, index) => ({
 				workUnit: index + 1,
+				workUnitId: turn.workUnitId ?? null,
+				criterionRef: turn.criterionRef ?? null,
+				responsibility: turn.responsibility ?? null,
+				partialCriteriaIds: (turn.partialCriteria ?? []).map((criterion) => criterion.id),
 				promptBytes: Buffer.byteLength(turn.prompt, "utf8"),
 			})),
 		},
@@ -768,6 +778,174 @@ function prepareReasoningProbeMission(args: string[]): number {
 	return 0;
 }
 
+function prepareContinuityProbeMission(args: string[]): number {
+	const outputDir = resolve(
+		getOpt(args, "--output") ?? join(process.cwd(), "poda-economic-continuity-probe"),
+	);
+	const sourceRepo = resolve(getOpt(args, "--source") ?? process.cwd());
+	const verifierRepo = resolve(getOpt(args, "--verifier-repo") ?? sourceRepo);
+	const approvedRevision = getOpt(args, "--approved-revision")?.trim() ?? "";
+	const operatorId = getOpt(args, "--operator")?.trim() || "PENDING_OPERATOR";
+	const authorizationReference =
+		getOpt(args, "--authorize")?.trim() || "PENDING_AUTHORIZATION";
+	const asJson = args.includes("--json");
+	if (!approvedRevision || !/^[0-9a-f]{40}$/i.test(approvedRevision)) {
+		console.error(
+			"prepare-continuity-probe requires --approved-revision <full 40-hex commit SHA>",
+		);
+		return 2;
+	}
+	const operatorLinked =
+		operatorId !== "PENDING_OPERATOR" &&
+		authorizationReference !== "PENDING_AUTHORIZATION";
+	const appData = process.env.APPDATA ?? "";
+	const detectedPiPackage = appData
+		? join(appData, "npm", "node_modules", "@earendil-works", "pi-coding-agent")
+		: "";
+	const piPackageDir =
+		getOpt(args, "--pi-package") ??
+		(detectedPiPackage && existsSync(detectedPiPackage)
+			? detectedPiPackage
+			: "<PI_PACKAGE_DIR>");
+	const spec = buildPodaEconomicContinuityProbeMissionSpec({
+		verifierRepoRoot: verifierRepo,
+		approvedRevisionRef: approvedRevision,
+		approvedRevisionSha: approvedRevision,
+		candidateExecutorArtifactPath: "src/poda/verifier/p07-5-candidate-executor.cjs",
+		evaluatorArtifactPath: "src/poda/verifier/p07-5-protected-evaluator.cjs",
+		piPackageDir,
+		operatorId,
+		authorizationReference,
+		activation: null,
+	});
+	mkdirSync(outputDir, { recursive: true });
+	const missionFile = join(outputDir, `${PODA_ECONOMIC_CONTINUITY_MISSION_ID}.mission.json`);
+	const activationFile = join(
+		outputDir,
+		`${PODA_ECONOMIC_CONTINUITY_MISSION_ID}.activation-template.json`,
+	);
+	const missionBytes = Buffer.from(`${JSON.stringify(spec, null, 2)}\n`, "utf8");
+	writeFileSync(missionFile, missionBytes, "utf8");
+	const missionSpecSha256 = sha256Bytes(missionBytes);
+	const activationTemplate = buildPodaLiveActivationTemplate({
+		missionContract: spec.missionContract,
+		policy: PODA_ECONOMIC_CONTINUITY_POLICY,
+		runId: "PENDING_RUN_ID",
+		operatorId,
+		authorizationReference,
+		approvedRevisionRef: spec.missionContract.independentVerifier.approvedRevisionRef,
+		approvedRevisionSha: approvedRevision,
+		verifierArtifactSha256: spec.missionContract.independentVerifier.verifierArtifactSha256,
+		accountLabel: "PENDING_COMMANDCODE_ACCOUNT",
+		credentialFingerprintSha256: "0".repeat(64),
+		build: buildIdentityAsExpected(collectPodaBuildIdentity({ repoRoot: sourceRepo })),
+		quotaSnapshot: null,
+	});
+	const activationBytes = Buffer.from(`${JSON.stringify(activationTemplate, null, 2)}\n`, "utf8");
+	writeFileSync(activationFile, activationBytes, "utf8");
+	const activationTemplateSha256 = sha256Bytes(activationBytes);
+	const policySha256 = sha256Value(PODA_ECONOMIC_CONTINUITY_POLICY);
+	const operatorArg = operatorLinked ? operatorId : "<OPERATOR_ID>";
+	const authorizeArg = operatorLinked ? authorizationReference : "<AUTHORIZATION_REF>";
+	const status = operatorLinked
+		? "prepared_inactive_ready_for_activation"
+		: "prepared_pending_operator_authorization";
+	const plan = {
+		schemaVersion: 1,
+		missionId: PODA_ECONOMIC_CONTINUITY_MISSION_ID,
+		status,
+		objective: spec.missionContract.objective,
+		operatorId,
+		authorizationReference,
+		operatorLinked,
+		policy: PODA_ECONOMIC_CONTINUITY_POLICY,
+		policySha256,
+		budget: spec.missionContract.budget,
+		budgetJustification:
+			"Small independent two-turn/two-process continuity probe with a large context-reference to create genuine economic transition pressure; reduced 50k gross / 15k new budget, 240s, 40 native events, $0, 1pp/0.5pp caps and 20/25 reserves stay below the observer mission budget while fitting one initial progress turn and a fresh checkpoint continuation.",
+		approvalPhrase: "APPROVE-ECONOMIC-CONTINUITY-PROBE-BUDGET",
+		futureHumanAuthorizationRequired: true,
+		outputLimit: {
+			maxOutputTokensPerRequest: PODA_ECONOMIC_CONTINUITY_MAX_OUTPUT_TOKENS_PER_REQUEST,
+			scope: "per_request_policy_ceiling_not_a_verified_model_capability",
+		},
+		reasoningProfile: {
+			profileId: spec.executor.reasoning?.profileId ?? null,
+			requestedEffort: spec.executor.reasoning?.requested.effort ?? null,
+			requested: spec.executor.reasoning?.requested ?? null,
+			capabilities: spec.executor.reasoning?.capabilities ?? null,
+			pi: spec.executor.reasoning?.pi ?? null,
+		},
+		contextAdministration: spec.contextAdministration,
+		workUnitPlan: {
+			plannedTurns: spec.turns.length,
+			maxAttempts: spec.supervisedCycle?.maxAttempts ?? spec.turns.length,
+			strategy:
+				"two planned responsibility fragments within reduced two-attempt budget; small initial write then incremental continuation; partial unit criteria separated from final acceptance; checkpoint continuity when current-session continuation is economically inadmissible",
+			turns: spec.turns.map((turn, index) => ({
+				workUnit: index + 1,
+				workUnitId: turn.workUnitId ?? null,
+				criterionRef: turn.criterionRef ?? null,
+				responsibility: turn.responsibility ?? null,
+				partialCriteriaIds: (turn.partialCriteria ?? []).map((criterion) => criterion.id),
+				promptBytes: Buffer.byteLength(turn.prompt, "utf8"),
+			})),
+		},
+		progressPreservation: {
+			required: true,
+			checkpointMechanism: "controller-owned selective continuity checkpoint + fresh-session CrossExecutorHandoffArtifact",
+			engramBoundary: "no live Engram mounted in P07.5 worker; controller uses authorized local mission checkpoint and declares limitation",
+		},
+		acceptanceCriteria: spec.missionContract.acceptanceCriteria,
+		task: {
+			authorizedPaths: spec.missionContract.authorizedPaths,
+			requiredFiles:
+				spec.verification.criteria.requiredFiles?.map((file) => ({
+					path: file.path,
+					minBytes: file.minBytes ?? null,
+					containsText: file.containsText ?? null,
+				})) ?? [],
+			workspaceFixtureFiles: Object.keys(
+				spec.workspace.kind === "fixture" ? spec.workspace.initialFiles : {},
+			),
+			partialCriteriaByUnit: spec.turns.map((turn) => ({
+				workUnitId: turn.workUnitId ?? null,
+				criteria: turn.partialCriteria ?? [],
+			})),
+		},
+		activationTemplateFile: activationFile,
+		activationTemplateSha256,
+		missionSpecSha256,
+		definitiveHashes: {
+			missionSpecSha256,
+			activationTemplateSha256,
+			policySha256,
+			contractSha256: sha256Value(spec.missionContract),
+			budgetSha256: sha256Value(spec.missionContract.budget),
+			verifierArtifactSha256:
+				spec.missionContract.independentVerifier.verifierArtifactSha256,
+		},
+		supervisedCycle: spec.supervisedCycle ?? null,
+		offlineRehearsalNote:
+			"The prepared economic-continuity probe uses real_provider and cannot run in offline mode; offline scenario coverage uses real Pi + Docker + simulated provider in focused/offline tests.",
+		submitCommand: `node "${join(sourceRepo, "dist", "src", "cli.js")}" poda mission run --mission "${missionFile}" --authorize "${authorizeArg}" --operator "${operatorArg}" --authorization-file <AUTHORIZATION_FILE> --credential-stdin --follow`,
+		specFile: missionFile,
+		notExecuted: true,
+	};
+	const planFile = join(outputDir, `${PODA_ECONOMIC_CONTINUITY_MISSION_ID}.plan.json`);
+	writeJson(planFile, plan);
+	if (asJson) console.log(JSON.stringify(plan, null, 2));
+	else {
+		console.log(`Economic continuity probe contract prepared (NOT executed): ${planFile}`);
+		console.log(`  mission: ${missionFile}`);
+		console.log(`  status: ${status}`);
+		console.log(`  budget: ${JSON.stringify(PODA_ECONOMIC_CONTINUITY_BUDGET)}`);
+		console.log(`  approval phrase required later: ${plan.approvalPhrase}`);
+		console.log(`  submit when authorized: ${plan.submitCommand}`);
+	}
+	return 0;
+}
+
 async function preflightCommand(args: string[]): Promise<number> {
 	const workspaceDir = getOpt(args, "--workspace");
 	const dependencySourceDir = getOpt(args, "--dependencies");
@@ -860,6 +1038,7 @@ export async function runPodaMissionCli(args: string[]): Promise<number> {
 	if (command === "prepare") return prepareFirstMission(args.slice(1));
 	if (command === "prepare-live") return prepareMinimalLiveMission(args.slice(1));
 	if (command === "prepare-reasoning-probe") return prepareReasoningProbeMission(args.slice(1));
+	if (command === "prepare-continuity-probe") return prepareContinuityProbeMission(args.slice(1));
 	if (command === "preflight") return preflightCommand(args.slice(1));
 	if (command === "watch") return watchMission(args.slice(1));
 	if (command === "status") return statusCommand(args.slice(1));
