@@ -32,6 +32,8 @@ import {
 	summarizePodaRequestTerminations,
 } from "../src/poda/p07-5-request-telemetry.js";
 
+import { PODA_OBSERVER_PREVENTIVE_PAUSE } from "../src/poda/p07-5-first-mission.js";
+
 const TOKEN = "test-capability-token-0123456789";
 
 async function freePort(): Promise<number> {
@@ -492,4 +494,57 @@ test("the causal ledger keeps the earlier error and records the pause without tu
 		ledger.events.filter((event) => event.type === "preventive_pause_observed").map((event) => (event.payload as { requestOrdinal: number }).requestOrdinal),
 		[2],
 	);
+});
+
+// [body bytes, input, cached, output] of every request R6 made, from its preserved accounting.
+const R6_REQUESTS = [
+	[5875, 1517, 0, 78], [7804, 2023, 1408, 77], [13709, 3422, 1920, 77], [14135, 3533, 3328, 78],
+	[18798, 4670, 3456, 95], [20823, 5193, 4608, 78], [27897, 6961, 5120, 378], [29452, 7368, 6912, 321],
+	[30942, 7730, 7296, 77], [32608, 8163, 7680, 427], [34179, 8619, 8064, 77], [39930, 9982, 8576, 78],
+	[48101, 11811, 9856, 125], [48740, 11965, 11776, 179], [49564, 12173, 0, 76], [52349, 12784, 11904, 108],
+	[52737, 0, 0, 0],
+] as const;
+
+test("the recorded R6 requests end in a clamp and a rejection, and the observer thresholds return control before both", async () => {
+	const script = R6_REQUESTS.map(([, input, cached, output]): PodaBrokerScriptStep => ({
+		type: "message",
+		text: "r6",
+		usage: { input, cached, output },
+	}));
+	const replay = async (preventivePause: PodaBrokerPreventivePauseConfig | null) => {
+		const broker = await startBroker({ script, maxRequests: 32, preventivePause });
+		const wrapper = Buffer.byteLength(
+			JSON.stringify({ model: "poda-fake-chat", stream: true, max_completion_tokens: 8192, messages: [{ role: "user", content: "" }] }),
+		);
+		try {
+			if (preventivePause) await broker.release("unit-1", 1);
+			for (const [bytes] of R6_REQUESTS) {
+				if ((await broker.send(bytes - wrapper)).status !== 200) break;
+			}
+			return { records: broker.records(), status: broker.readStatus()! };
+		} finally {
+			await broker.stop();
+		}
+	};
+
+	const before = await replay(null);
+	assert.deepEqual(before.records.map((record) => record.bodyBytes), R6_REQUESTS.map(([bytes]) => bytes));
+	assert.equal(before.records[15]!.maxTokens?.effective, 108);
+	assert.equal(classifyPodaBrokerOutcome(before.records[16]!), "budget_rejection");
+	assert.deepEqual([before.status.budget?.settledGross, before.status.budget?.settledNewTokens], [120_243, 28_339]);
+
+	const spec = PODA_OBSERVER_PREVENTIVE_PAUSE;
+	const policies = buildPodaPreventivePolicies({
+		spec,
+		model: "deepseek/deepseek-v4.1-flash",
+		units: [{ workUnitId: "observer-helpers", taskProfile: "small-file" }],
+	});
+	const after = await replay(toPodaBrokerPreventiveConfig(spec, policies));
+	assert.equal(after.records.length, 11);
+	const pause = after.records.at(-1)!;
+	assert.equal(classifyPodaBrokerOutcome(pause), "preventive_pause");
+	assert.deepEqual(pause.preventivePause?.triggers, ["body_watermark"]);
+	assert.equal(pause.preventivePause?.budgetAdmissible, true);
+	assert.ok(after.records.slice(0, 10).every((record) => record.maxTokens?.effective === 8192));
+	assert.equal(after.status.budget?.settledNewTokens, 10_538);
 });

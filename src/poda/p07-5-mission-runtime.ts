@@ -93,6 +93,14 @@ import {
 	type PodaResolvedPreventivePolicy,
 } from "./p07-5-preventive-pause.js";
 import {
+	closePodaProjectMission,
+	evaluatePodaProjectAdmission,
+	openPodaProjectMission,
+	type PodaProjectLedgerEntry,
+	type PodaProjectLink,
+	type PodaProjectUsage,
+} from "./p07-5-incremental-missions.js";
+import {
 	runPodaWorkUnitModuleChecks,
 	validatePodaWorkUnitModuleCheck,
 	type PodaWorkUnitModuleCheck,
@@ -248,6 +256,8 @@ export interface PodaV01MissionSpec {
 		readonly taskProfile?: string | null;
 		readonly partialCriteria?: readonly PodaWorkUnitPartialCriterion[] | null;
 	}[];
+	/** Counts this mission in the cumulative ledger of a project built through several missions. */
+	readonly project?: PodaProjectLink | null;
 	/** Lets the broker return control before it sends an uneconomical request. */
 	readonly preventivePause?: PodaPreventivePauseSpec | null;
 	/** Dispatches of one unit that end without meeting its criteria, pauses apart. Default 2. */
@@ -1191,6 +1201,35 @@ function moduleChecksOf(
 	return (turn?.partialCriteria ?? []).flatMap((criterion) => criterion.moduleChecks ?? []);
 }
 
+function isAdaptive(spec: PodaV01MissionSpec): boolean {
+	return spec.preventivePause?.enabled === true || spec.turns.some((turn) => moduleChecksOf(turn).length > 0);
+}
+
+/** What this mission adds to its project, whatever its result was. */
+function projectUsageOf(result: PodaV01MissionResult): PodaProjectUsage {
+	const { usage } = result.ledger;
+	let previousSession = result.turns[0]?.nativeSessionId ?? null;
+	let contextReconstructionTokens = 0;
+	for (const turn of result.turns.slice(1)) {
+		if (turn.nativeSessionId !== previousSession) {
+			const first = turn.requestTelemetry?.find((record) => record.usage.input !== null);
+			contextReconstructionTokens += (first?.usage.input ?? 0) + (first?.usage.cacheWrite ?? 0);
+		}
+		previousSession = turn.nativeSessionId;
+	}
+	return {
+		grossTokens: usage.grossTokens,
+		newTokens: usage.newTokens,
+		turns: usage.turnsStarted,
+		generativeProcesses: usage.generativeProcesses,
+		preventivePauses: result.preventivePause?.pauses.length ?? 0,
+		verifications:
+			(result.supervisedCycle?.attempts.filter((attempt) => attempt.verificationExecuted).length ?? 0) +
+			(result.verification && result.turns.length === 0 ? 1 : 0),
+		contextReconstructionTokens,
+	};
+}
+
 /** A misconfigured mission is rejected before Docker or the provider are used. */
 function validateAdaptiveExecution(spec: PodaV01MissionSpec): string[] {
 	const reasons: string[] = [];
@@ -1371,6 +1410,15 @@ export async function runPodaV01Mission(options: {
 		);
 	}
 	authorizationReasons.push(...validateAdaptiveExecution(spec));
+	if (spec.project) {
+		authorizationReasons.push(
+			...evaluatePodaProjectAdmission({
+				link: spec.project,
+				authorizationReference: options.authorizationReference,
+				budget: spec.missionContract.budget,
+			}),
+		);
+	}
 	if (options.offlineRehearsal === true && spec.upstream.mode !== "fake_script") {
 		authorizationReasons.push(
 			"offline rehearsal requires a fake_script upstream; real_provider cannot run in rehearsal mode",
@@ -1502,6 +1550,38 @@ export async function runPodaV01Mission(options: {
 			executorLaunched: false,
 		};
 	}
+	let projectEntry: PodaProjectLedgerEntry | null = null;
+	if (spec.project) {
+		try {
+			projectEntry = openPodaProjectMission({
+				link: spec.project,
+				missionId,
+				authorizationReference: options.authorizationReference,
+				budget: spec.missionContract.budget,
+				at: now(),
+			});
+		} catch (err) {
+			return {
+				schemaVersion: 1,
+				status: "rejected",
+				missionId,
+				reasons: [err instanceof Error ? err.message : String(err)],
+				dockerUsed: false,
+				executorLaunched: false,
+			};
+		}
+	}
+	const closeProject = (result: PodaV01MissionResult): void => {
+		if (!spec.project || !projectEntry) return;
+		const entry = closePodaProjectMission({
+			link: spec.project,
+			opened: projectEntry,
+			status: result.status,
+			usage: projectUsageOf(result),
+			at: now(),
+		});
+		emit("project_ledger_updated", { projectId: spec.project.projectId, headSha256: entry.sha256, usage: entry.kind === "closed" ? entry.usage : null });
+	};
 	const missionRoot =
 		options.missionRootDir ?? join(getIduHome(), "poda", "missions");
 	const missionDir = join(missionRoot, `${safeName(missionId)}-${Date.now()}-${randomUUID().slice(0, 6)}`);
@@ -1516,7 +1596,11 @@ export async function runPodaV01Mission(options: {
 		const maxMs = Math.min(
 			spec.missionContract.deadline.maxWallClockMs,
 			spec.missionContract.budget.maxWallClockMs,
-			spec.executor.maxWallClockMs * spec.turns.length,
+			// An adaptive mission can dispatch one unit more than once within its attempts.
+			spec.executor.maxWallClockMs *
+				(isAdaptive(spec)
+					? Math.max(spec.turns.length, spec.missionContract.budget.maxTurns)
+					: spec.turns.length),
 		);
 		if (spec.missionContract.deadline.deadlineAt) {
 			const at = Date.parse(spec.missionContract.deadline.deadlineAt);
@@ -1698,7 +1782,7 @@ export async function runPodaV01Mission(options: {
 		: null;
 	// Adaptive missions advance by work unit, not by attempt: a unit can be
 	// skipped when it is already done or dispatched again after a pause.
-	const adaptive = preventive !== null || spec.turns.some((turn) => moduleChecksOf(turn).length > 0);
+	const adaptive = isAdaptive(spec);
 	const maxDispatchesPerUnmetWorkUnit = spec.maxDispatchesPerUnmetWorkUnit ?? 2;
 	const workUnits = spec.turns.map((turn, index) => ({
 		workUnitId: turn.workUnitId?.trim() || `work-unit-${index + 1}`,
@@ -3547,6 +3631,7 @@ export async function runPodaV01Mission(options: {
 			operatorReport: buildOperatorReport(resultWithoutReport),
 		};
 		writeJson(join(missionDir, "mission-result.json"), finalResult);
+		closeProject(finalResult);
 		writeFileSync(join(missionDir, "operator-report.txt"), `${finalResult.operatorReport}\n`, "utf8");
 		emit("mission_finished", {
 			status: finalResult.status,
@@ -3635,6 +3720,7 @@ export async function runPodaV01Mission(options: {
 			operatorReport: buildOperatorReport(resultWithoutReport),
 		};
 		writeJson(join(missionDir, "mission-result.json"), finalResult);
+		// The project entry stays open: after a runtime error the mission counts with its whole budget.
 		emit("mission_finished", { status: finalResult.status, reasons: finalResult.reasons });
 		return finalResult;
 	} finally {

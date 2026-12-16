@@ -15,6 +15,8 @@ import type { PodaVerifierArtifactSource, PodaVerifierCriteria } from "./p07-5-t
 import type { PodaSanitizedSelfDevWorkspacePlan } from "./poda-mission-contract.js";
 import { PODA_OBSERVER_SIDE_CARD_IDS } from "./poda-observer-contract.js";
 import { buildPodaCommandCodeReasoningProfile } from "./p07-5-reasoning-profile.js";
+import { PODA_OBSERVER_UNIT_CHECKS } from "./p07-5-observer-unit-checks.js";
+import type { PodaPreventivePauseSpec } from "./p07-5-preventive-pause.js";
 import type {
 	PodaLiveActivationEnvelope,
 } from "./p07-5-live-readiness.js";
@@ -65,6 +67,52 @@ function observerReadRange(range: PodaObserverReadRange): string {
 function observerReadDirective(ranges: string): string {
 	return `read only the listed line ranges you do not already hold in context (after a fresh-session checkpoint transition no prior read content is held, so read every listed range): ${ranges}`;
 }
+
+/**
+ * Starting values for this mission, not a general preference. Replaying the
+ * request sizes of R6, a 32 KiB watermark pauses before request 11 with 10 538
+ * new tokens settled, while R6 went on to 28 339 and ended in a truncated call.
+ * 4 096 output tokens is half of the per-request ceiling: enough for a staged
+ * renderer edit. Units that write one small file need less.
+ */
+export const PODA_OBSERVER_PREVENTIVE_PAUSE: PodaPreventivePauseSpec = Object.freeze({
+	enabled: true,
+	profileId: "poda-observer/v1",
+	mission: {
+		bodyWatermarkBytes: 32_768,
+		minimumUsefulOutputTokens: 4_096,
+		provenance: "r6_request_sizes_replayed_offline",
+		justification:
+			"Pauses the R6 trajectory before request 11 with 10538 new tokens settled; keeps room for a staged renderer edit.",
+	},
+	byTask: {
+		"small-file": {
+			minimumUsefulOutputTokens: 1_024,
+			provenance: "observer_unit_sizes",
+			justification: "Helpers and the public index are short files; 1024 tokens write either of them.",
+		},
+	},
+	limits: { maxPausesPerWorkUnit: 2, maxPausesPerMission: 4, maxFreshSessionsPerMission: 4 },
+});
+
+const OBSERVER_TASK_PROFILES: Readonly<Record<string, string>> = {
+	"observer-helpers": "small-file",
+	"observer-index": "small-file",
+};
+
+/** Text alone ("contains known") proved nothing in R6; behaviour decides if a unit is done. */
+function withObserverUnitChecks(turns: PodaV01MissionSpec["turns"]): PodaV01MissionSpec["turns"] {
+	return turns.map((turn) => {
+		const id = turn.workUnitId!;
+		const [criterion, ...rest] = turn.partialCriteria!;
+		return {
+			...turn,
+			taskProfile: OBSERVER_TASK_PROFILES[id] ?? "module",
+			partialCriteria: [{ ...criterion!, moduleChecks: PODA_OBSERVER_UNIT_CHECKS[id]! }, ...rest],
+		};
+	});
+}
+
 /** Legacy minimal one-turn mission retains its explicit small output ceiling. */
 export const PODA_MINIMAL_MAX_OUTPUT_TOKENS_PER_REQUEST = 512;
 
@@ -364,7 +412,7 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 			memoryArmId: "main",
 			dependencySourceDir: options.dependencySourceDir,
 		},
-		turns: [
+		turns: withObserverUnitChecks([
 			{
 				workUnitId: "observer-helpers",
 				criterionRef: "observer-helpers",
@@ -381,7 +429,7 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 					},
 				],
 				prompt:
-					"Work unit 1 of 7 (responsibility fragment: pure helpers). Read only " + observerReadRange(PODA_OBSERVER_READ_RANGES.foundation) + " with the read tool's offset and limit; do not read whole files, docs/poda/poda-mission-contract.md, package.json or tsconfig.json. If src/poda/observer/observer-model.ts already exists as the mission-authorized untrusted partial checkpoint, treat it as untrusted input, validate it against the contract, preserve its valid passive helper foundation and extend it incrementally; do not overwrite or discard it. Otherwise create a small initial src/poda/observer/observer-model.ts with only the passive pure helper foundation: PodaObserverKnown constructors and known-or-unknown helpers and safe terminal/HTML escaping helpers (deterministic fixtures belong to the next unit); no I/O, inference, network, child processes, timers or state writes. Do not implement buildObserverView or applyJournalEvent in this turn and keep this initial write/update small; later work units edit the same file incrementally. Use only the provided read/write/edit file tools and write only src/poda/observer/observer-model.ts. The controller runs partial unit checks (not final acceptance) and protected verification after later units.",
+					"Work unit 1 of 7 (responsibility fragment: pure helpers). Read only " + observerReadRange(PODA_OBSERVER_READ_RANGES.foundation) + " with the read tool's offset and limit; do not read whole files, docs/poda/poda-mission-contract.md, package.json or tsconfig.json. If src/poda/observer/observer-model.ts already exists as the mission-authorized untrusted partial checkpoint, treat it as untrusted input, validate it against the contract, preserve its valid passive helper foundation and extend it incrementally; do not overwrite or discard it. Otherwise create a small initial src/poda/observer/observer-model.ts with only the passive pure helper foundation: PodaObserverKnown constructors and known-or-unknown helpers and safe terminal/HTML escaping helpers (deterministic fixtures belong to the next unit). Export exactly these names: known(value), unknownKnown(), knownOrUnknown(value), isKnown(entry), escapeObserverHtml(value) and sanitizeObserverTerminalText(value); null and undefined are unknown, while 0, false and the empty string are known. Write strict TypeScript without @ts- directives; no I/O, inference, network, child processes, timers or state writes. Do not implement buildObserverView or applyJournalEvent in this turn and keep this initial write/update small; later work units edit the same file incrementally. Use only the provided read/write/edit file tools and write only src/poda/observer/observer-model.ts. The controller runs partial unit checks (not final acceptance) and protected verification after later units.",
 			},
 			{
 				workUnitId: "observer-build-view",
@@ -398,7 +446,7 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 					},
 				],
 				prompt:
-					"Work unit 2 of 7 (responsibility fragment: buildObserverView). Before editing, " + observerReadDirective(observerReadRange(PODA_OBSERVER_READ_RANGES.viewTypes)) + ". Make an incremental edit to the existing src/poda/observer/observer-model.ts with small edit calls; do not rewrite the helper foundation. Add export function buildObserverView(input) and deterministic fixture construction matching src/poda/poda-observer-contract.ts: copy known values and unknown markers without fabricating, missing optional input becomes explicit unknown/empty structures, and expose required view fields (topBar, conversation, sessions, agents, backpacks, changes, evidence, engram, usage, cerebelo, pellizco, sideCards, appliedEventKeys, inferenceConsumedByObserver:false). Preserve the existing helpers and exports; keep the module passive and read-only with no I/O, inference, network, child processes or private reasoning. The controller runs partial unit checks (not final acceptance); final protected acceptance remains separate.",
+					"Work unit 2 of 7 (responsibility fragment: buildObserverView). Before editing, " + observerReadDirective(observerReadRange(PODA_OBSERVER_READ_RANGES.viewTypes)) + ". Make an incremental edit to the existing src/poda/observer/observer-model.ts with small edit calls; do not rewrite the helper foundation. Add export function buildObserverView(input) and deterministic fixture construction matching src/poda/poda-observer-contract.ts: copy known values and unknown markers without fabricating, missing optional input becomes explicit unknown/empty structures, and expose required view fields (topBar, conversation, sessions, agents, backpacks, changes, evidence, engram, usage, cerebelo, pellizco, sideCards, appliedEventKeys, inferenceConsumedByObserver:false). Create one side card per PODA_OBSERVER_SIDE_CARD_IDS entry and record each distinct podaObserverEventKey(event) of input.events once in appliedEventKeys; import both from ../poda-observer-contract.js. Write strict TypeScript without @ts- directives and never mutate the input. Preserve the existing helpers and exports; keep the module passive and read-only with no I/O, inference, network, child processes or private reasoning. The controller runs partial unit checks (not final acceptance); final protected acceptance remains separate.",
 			},
 			{
 				workUnitId: "observer-apply-event",
@@ -415,7 +463,7 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 					},
 				],
 				prompt:
-					"Work unit 3 of 7 (responsibility fragment: applyJournalEvent). Before editing, " + observerReadDirective(observerReadRange(PODA_OBSERVER_READ_RANGES.eventRules) + " and " + observerReadRange(PODA_OBSERVER_READ_RANGES.journalEvent)) + ". Make an incremental edit to src/poda/observer/observer-model.ts with small edit calls; preserve helpers and buildObserverView. Add export function applyJournalEvent(view,event): pure and idempotent using podaObserverEventKey, appending each canonical key once, applying supported tool_event/executor_response/controller_decision state changes without mutating input or duplicating existing state, and leaving other event types non-corrupting. Keep the module passive and read-only: no I/O, inference, network, child processes, timers or private reasoning. The controller runs partial unit checks (not final acceptance); final protected acceptance remains separate.",
+					"Work unit 3 of 7 (responsibility fragment: applyJournalEvent). Before editing, " + observerReadDirective(observerReadRange(PODA_OBSERVER_READ_RANGES.eventRules) + " and " + observerReadRange(PODA_OBSERVER_READ_RANGES.journalEvent)) + ". Make an incremental edit to src/poda/observer/observer-model.ts with small edit calls; preserve helpers and buildObserverView. Add export function applyJournalEvent(view,event): pure and idempotent using podaObserverEventKey, appending each canonical key once, applying supported tool_event/executor_response/controller_decision state changes without mutating input or duplicating existing state, and leaving other event types non-corrupting. A decision without a reason keeps reason unknown. Keep the module passive and read-only: no I/O, inference, network, child processes, timers or private reasoning. The controller runs partial unit checks (not final acceptance); final protected acceptance remains separate.",
 			},
 			{
 				workUnitId: "observer-render",
@@ -469,7 +517,7 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 					},
 				],
 				prompt:
-					"Work unit 6 of 7 (responsibility fragment: public index). Create src/poda/observer/index.ts as a small entrypoint re-exporting the observer view model, terminal renderer and HTML renderer with stable public API exports buildObserverView, applyJournalEvent, renderObserverTerminal and renderObserverHtml matching the contract. Do not rewrite the implementation files; use small edit calls only if an export compatibility fix is required. Use only the provided file tools; the controller runs partial unit checks (not final acceptance) and protected verification.",
+					"Work unit 6 of 7 (responsibility fragment: public index). Create src/poda/observer/index.ts as a small entrypoint re-exporting the observer view model, terminal renderer and HTML renderer with stable public API exports buildObserverView, applyJournalEvent, renderObserverTerminal and renderObserverHtml matching the contract. Import only from ./observer-model.js, ./observer-render.js and ./observer-html.js. Do not rewrite the implementation files; use small edit calls only if an export compatibility fix is required. Use only the provided file tools; the controller runs partial unit checks (not final acceptance) and protected verification.",
 			},
 			{
 				workUnitId: "observer-tests",
@@ -488,9 +536,10 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 					},
 				],
 				prompt:
-					"Work unit 7 of 7 (responsibility fragment: tests). " + observerReadDirective(observerReadRange(PODA_OBSERVER_READ_RANGES.eventRules) + " and " + observerReadRange(PODA_OBSERVER_READ_RANGES.futureContract)).replace(/^read/, "Read") + ". Create test/poda-observer.test.ts with focused deterministic unit tests for the observer view model, public responses, per-agent selection, collapsible tools, warnings for limits/interruptions/stagnation, unknown vs zero, duplicate-event idempotence, safe HTML/CSS structure and field-value associations. Use small edit calls on implementation files only if a failing test reveals a concrete defect; do not rewrite multiple large files. Review the approved PODA Cockpit operational panel in neon visual specification (thin top bar, 70/30 main/side-panel split, compact tabs, very dark navy, thin violet borders, monospace, no private reasoning, no new cockpit/input duplication, passive read-only observer) and ensure the tests pin the required behaviors. Do not modify protected dependencies, package.json, tsconfig or verifier artifacts. The controller runs final protected verification and ends the mission early when criteria pass; prepare deterministic renders for later operator visual usability review, which remains separate from the functional verdict.",
+					"Work unit 7 of 7 (responsibility fragment: tests). " + observerReadDirective(observerReadRange(PODA_OBSERVER_READ_RANGES.eventRules) + " and " + observerReadRange(PODA_OBSERVER_READ_RANGES.futureContract)).replace(/^read/, "Read") + ". Create test/poda-observer.test.ts with focused deterministic unit tests for the observer view model, public responses, per-agent selection, collapsible tools, warnings for limits/interruptions/stagnation, unknown vs zero, duplicate-event idempotence, safe HTML/CSS structure and field-value associations. Write at least five node:test tests, import the observer only from ../src/poda/observer/index.js, and import nothing else except node:test, node:assert/strict and the contract and journal types; the tests must fail if the observer stops working. Use small edit calls on implementation files only if a failing test reveals a concrete defect; do not rewrite multiple large files. Review the approved PODA Cockpit operational panel in neon visual specification (thin top bar, 70/30 main/side-panel split, compact tabs, very dark navy, thin violet borders, monospace, no private reasoning, no new cockpit/input duplication, passive read-only observer) and ensure the tests pin the required behaviors. Do not modify protected dependencies, package.json, tsconfig or verifier artifacts. The controller runs final protected verification and ends the mission early when criteria pass; prepare deterministic renders for later operator visual usability review, which remains separate from the functional verdict.",
 			},
-		],
+		]),
+		preventivePause: PODA_OBSERVER_PREVENTIVE_PAUSE,
 		contextAdministration: {
 			enabled: true,
 			defaultMinimumOutputTokens: 512,
@@ -545,6 +594,82 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 					},
 				}
 			: {}),
+	};
+}
+
+const OBSERVER_UNIT_FILE: Readonly<Record<string, string>> = {
+	"observer-helpers": "src/poda/observer/observer-model.ts",
+	"observer-build-view": "src/poda/observer/observer-model.ts",
+	"observer-apply-event": "src/poda/observer/observer-model.ts",
+	"observer-render": "src/poda/observer/observer-render.ts",
+	"observer-html": "src/poda/observer/observer-html.ts",
+	"observer-index": "src/poda/observer/index.ts",
+	"observer-tests": "test/poda-observer.test.ts",
+};
+
+export interface PodaObserverIncrementalOptions extends PodaObserverMissionBuildOptions {
+	/** Last unit of this mission. Earlier units stay in it as checks: done ones are skipped without inference. */
+	readonly throughWorkUnitId: string;
+	readonly missionId: string;
+	readonly budget: PodaV01MissionSpec["missionContract"]["budget"];
+	readonly project: NonNullable<PodaV01MissionSpec["project"]>;
+}
+
+/**
+ * One small mission of the observer plan. Only the mission that contains the
+ * last unit runs the protected acceptance; the others are verified on types,
+ * files and unit behaviour, and say so in their contract.
+ */
+export function buildPodaObserverIncrementalMissionSpec(
+	options: PodaObserverIncrementalOptions,
+): PodaV01MissionSpec {
+	const full = buildPodaObserverFirstMissionSpec(options);
+	const last = full.turns.findIndex((turn) => turn.workUnitId === options.throughWorkUnitId);
+	if (last < 0) throw new Error(`unknown observer work unit: ${options.throughWorkUnitId}`);
+	const turns = full.turns.slice(0, last + 1);
+	const closing = turns.length === full.turns.length;
+	const files = new Set(turns.map((turn) => OBSERVER_UNIT_FILE[turn.workUnitId!]));
+	const { observerAcceptance: _acceptance, ...criteria } = full.verification.criteria;
+	return {
+		...full,
+		missionContract: {
+			...full.missionContract,
+			missionId: options.missionId,
+			budget: options.budget,
+			deadline: { maxWallClockMs: options.budget.maxWallClockMs, deadlineAt: null },
+			...(closing
+				? {}
+				: {
+						objective: `Partial step of the PODA observer, up to ${options.throughWorkUnitId}. ${full.missionContract.objective}`,
+						acceptanceCriteria: [
+							`Partial step, not acceptance of the observer: work units up to ${options.throughWorkUnitId} behave as their unit checks require.`,
+							"The sanitized workspace type-checks and only authorized files changed.",
+							"The protected randomized acceptance of the whole observer stays pending for the closing mission.",
+						],
+					}),
+		},
+		turns,
+		supervisedCycle: { ...full.supervisedCycle!, maxAttempts: options.budget.maxTurns },
+		verification: {
+			...full.verification,
+			criteria: closing
+				? { ...full.verification.criteria, missionId: options.missionId }
+				: {
+						...criteria,
+						missionId: options.missionId,
+						requiredFiles: criteria.requiredFiles.filter((file) => files.has(file.path)),
+						commands: [
+							{
+								id: "typescript-check",
+								command: "node",
+								args: ["node_modules/typescript/bin/tsc", "-p", "tsconfig.json", "--noEmit"],
+								timeoutMs: 120_000,
+							},
+						],
+					},
+			...(closing ? {} : { protectedArtifacts: [] }),
+		},
+		project: options.project,
 	};
 }
 
