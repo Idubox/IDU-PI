@@ -251,6 +251,16 @@ writeFileSync(
 	"utf8",
 );
 
+// These scenarios use partial or untyped fixtures to reach one economic boundary or one
+// verdict, so they run without the unit checks and the preventive pause. Both are covered
+// end to end by test/poda-p07-5-observer-missions.test.ts and poda-p07-5-adaptive-mission.test.ts.
+function withoutUnitChecks(turns) {
+	return JSON.parse(JSON.stringify(turns)).map((turn) => ({
+		...turn,
+		partialCriteria: turn.partialCriteria?.map(({ moduleChecks: _checks, ...criterion }) => criterion),
+	}));
+}
+
 function buildScenarioSpec(name, options) {
 	const missionId = `poda-observer-offline-${name}`;
 	const spec = JSON.parse(JSON.stringify(preparedSpec));
@@ -269,7 +279,8 @@ function buildScenarioSpec(name, options) {
 		maxWallClockMs: spec.missionContract.budget.maxWallClockMs,
 		deadlineAt: null,
 	};
-	spec.turns = options.turns;
+	spec.turns = withoutUnitChecks(options.turns);
+	spec.preventivePause = null;
 	spec.supervisedCycle = options.supervisedCycle ?? { enabled: true, maxAttempts: 4, maxFeedbackChars: 2000 };
 	spec.upstream = {
 		mode: "fake_script",
@@ -806,6 +817,9 @@ const prepareChecks = {
 		preparedSpec.turns?.length === 7 &&
 		preparePlan?.workUnitPlan?.plannedTurns === 7 &&
 		preparePlan?.workUnitPlan?.maxAttempts === 8 &&
+		preparedSpec.turns.every((turn) => turn.partialCriteria?.[0]?.moduleChecks?.length > 0) &&
+		preparedSpec.preventivePause?.enabled === true &&
+		preparedSpec.preventivePause?.mission?.bodyWatermarkBytes === 32768 &&
 		preparedSpec.contextAdministration?.enabled === true,
 	prepare_definitive_hashes:
 		preparePlan?.missionSpecSha256 === sha256(readFileSync(preparedMissionPath)) &&
