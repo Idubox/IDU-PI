@@ -113,6 +113,80 @@ export interface PodaRequestTelemetry {
 			readonly newTokens: number;
 		} | null;
 		readonly note: string | null;
+		readonly cacheEvidence: {
+			readonly cached:
+				| "observed_zero"
+				| "observed_positive"
+				| "field_absent_unknown"
+				| "unknown";
+			readonly cacheWrite:
+				| "observed_zero"
+				| "observed_positive"
+				| "field_absent_unknown"
+				| "unknown";
+			readonly providerFieldPresence: {
+				readonly cached: boolean | null;
+				readonly cacheWrite: boolean | null;
+			};
+			readonly note: string | null;
+		};
+	};
+	readonly admission: {
+		readonly bodyBytes: number | null;
+		readonly inputAdmission: {
+			readonly known: boolean | null;
+			readonly bytes: number | null;
+			readonly ceiling: number | null;
+			readonly templateOverheadTokens: number | null;
+			readonly safetyMarginTokens: number | null;
+			readonly verifiedUpperBound: boolean | null;
+			readonly policy: string | null;
+		} | null;
+		readonly reservation: {
+			readonly gross: number;
+			readonly newTokens: number;
+		} | null;
+		readonly remainingGrossForOutput: number | null;
+		readonly remainingNewForOutput: number | null;
+		readonly admissibleOutputGross: number | null;
+		readonly admissibleOutputNew: number | null;
+		readonly requestedOutputTokens: number | null;
+		readonly effectiveOutputTokens: number | null;
+		readonly clamped: boolean | null;
+		readonly decision: "admitted" | "rejected" | "unknown";
+		readonly reason: string | null;
+	};
+	readonly outcome: {
+		readonly transportClose: {
+			readonly brokerStatus: string | null;
+			readonly closedEarly: boolean | null;
+			readonly cause:
+				| "provider_stream_end"
+				| "client_close"
+				| "budget_rejected"
+				| "provider_failure"
+				| "none"
+				| "unknown";
+			readonly reason: string | null;
+			readonly usageObserved: boolean | null;
+		};
+		readonly generation: {
+			readonly stopReason: string | null;
+			readonly rawStopReason: string | null;
+			readonly finishReason: string | null;
+			readonly lengthTerminated: boolean | null;
+			readonly completed: boolean | null;
+		};
+		readonly toolResult: {
+			readonly emitted: number | null;
+			readonly complete: number | null;
+			readonly truncated: number | null;
+			readonly executed: number | null;
+			readonly rejected: number | null;
+			readonly completeToolObserved: boolean;
+			readonly executedToolObserved: boolean;
+			readonly clientClosedAfterCompleteTool: boolean;
+		};
 	};
 	readonly publicTextPresent: boolean | null;
 	readonly publicTextBytes: number | null;
@@ -179,6 +253,96 @@ function extractWireParameter(record: PodaBrokerAccountingRecord | null): PodaRe
 		value,
 		allFields,
 	};
+}
+
+function brokerUsageFieldPresence(broker: PodaBrokerAccountingRecord | null): {
+	readonly cached: boolean | null;
+	readonly cacheWrite: boolean | null;
+} {
+	const raw = (broker as Record<string, unknown> | null)?.usageFieldPresence as
+		| Record<string, unknown>
+		| undefined;
+	return {
+		cached: typeof raw?.cachedTokens === "boolean" ? raw.cachedTokens : null,
+		cacheWrite: typeof raw?.cacheWriteTokens === "boolean" ? raw.cacheWriteTokens : null,
+	};
+}
+
+function classifyCacheEvidence(
+	value: number | null,
+	fieldPresent: boolean | null,
+): "observed_zero" | "observed_positive" | "field_absent_unknown" | "unknown" {
+	if (value !== null && value > 0) return "observed_positive";
+	if (fieldPresent === false) return "field_absent_unknown";
+	if (value === 0 && fieldPresent === true) return "observed_zero";
+	return "unknown";
+}
+
+function buildAdmissionEvidence(
+	broker: PodaBrokerAccountingRecord | null,
+	brokerStatus: string | null,
+	budgetAdmissionRejected: boolean,
+	brokerReason: string | null,
+): PodaRequestTelemetry["admission"] {
+	if (!broker) {
+		return Object.freeze({
+			bodyBytes: null,
+			inputAdmission: null,
+			reservation: null,
+			remainingGrossForOutput: null,
+			remainingNewForOutput: null,
+			admissibleOutputGross: null,
+			admissibleOutputNew: null,
+			requestedOutputTokens: null,
+			effectiveOutputTokens: null,
+			clamped: null,
+			decision: "unknown" as const,
+			reason: null,
+		});
+	}
+	const raw = broker as Record<string, unknown>;
+	const rawAdmission = raw.inputAdmission as Record<string, unknown> | undefined;
+	const rawReservation = raw.reservation as Record<string, unknown> | undefined;
+	const reservationGross = numberOrNull(rawReservation?.gross);
+	const reservationNew = numberOrNull(rawReservation?.newTokens);
+	const maxTokens = raw.maxTokens as Record<string, unknown> | undefined;
+	return Object.freeze({
+		bodyBytes: numberOrNull(raw.bodyBytes) ?? numberOrNull(rawAdmission?.bytes),
+		inputAdmission: rawAdmission
+			? Object.freeze({
+					known: typeof rawAdmission.known === "boolean" ? rawAdmission.known : null,
+					bytes: numberOrNull(rawAdmission.bytes),
+					ceiling: numberOrNull(rawAdmission.ceiling),
+					templateOverheadTokens: numberOrNull(rawAdmission.templateOverheadTokens),
+					safetyMarginTokens: numberOrNull(rawAdmission.safetyMarginTokens),
+					verifiedUpperBound:
+						typeof rawAdmission.verifiedUpperBound === "boolean"
+							? rawAdmission.verifiedUpperBound
+							: null,
+					policy: sanitizeShortText(rawAdmission.policy, 160),
+				})
+			: null,
+		reservation:
+			reservationGross !== null && reservationNew !== null
+				? Object.freeze({ gross: reservationGross, newTokens: reservationNew })
+				: null,
+		remainingGrossForOutput: numberOrNull(raw.remainingGrossForOutput),
+		remainingNewForOutput: numberOrNull(raw.remainingNewForOutput),
+		admissibleOutputGross: numberOrNull(raw.admissibleOutputGross),
+		admissibleOutputNew: numberOrNull(raw.admissibleOutputNew),
+		requestedOutputTokens: numberOrNull(maxTokens?.requested),
+		effectiveOutputTokens: numberOrNull(maxTokens?.effective),
+		clamped: typeof maxTokens?.clamped === "boolean" ? maxTokens.clamped : null,
+		decision:
+			brokerStatus === "rejected"
+				? ("rejected" as const)
+				: brokerStatus === "completed" || brokerStatus === "failed" || brokerStatus === "cancelled"
+					? ("admitted" as const)
+					: ("unknown" as const),
+		reason: budgetAdmissionRejected
+			? sanitizeShortText(brokerReason, 120) ?? "budget_admission_rejected"
+			: sanitizeShortText(brokerReason, 120),
+	});
 }
 
 function buildMergedRequest(params: {
@@ -374,7 +538,110 @@ function buildMergedRequest(params: {
 		publicTextBytes,
 		toolCalls,
 		errorPresent,
+		observedUsage: observedProviderUsage === true,
 	});
+	const fieldPresence = brokerUsageFieldPresence(broker);
+	const cacheEvidence: PodaRequestTelemetry["usage"]["cacheEvidence"] = Object.freeze({
+		cached: classifyCacheEvidence(cached, fieldPresence.cached),
+		cacheWrite: classifyCacheEvidence(cacheWrite, fieldPresence.cacheWrite),
+		providerFieldPresence: Object.freeze({
+			cached: fieldPresence.cached,
+			cacheWrite: fieldPresence.cacheWrite,
+		}),
+		note:
+			classifyCacheEvidence(cached, fieldPresence.cached) === "field_absent_unknown" ||
+			classifyCacheEvidence(cached, fieldPresence.cached) === "unknown"
+				? "cached=0 is not treated as observed zero unless provider field-presence evidence confirms the cached-token field was present"
+				: null,
+	});
+	const transportPhaseNames = transportPhases.map((phase) =>
+		typeof phase.phase === "string" ? phase.phase : "",
+	);
+	const cancelledPhase = transportPhases.find((phase) => phase.phase === "cancelled");
+	const interruptionReason =
+		typeof broker?.interruptionReason === "string" ? broker.interruptionReason : null;
+	const providerStreamEndObserved = transportPhaseNames.includes("provider_stream_end");
+	let transportCause: PodaRequestTelemetry["outcome"]["transportClose"]["cause"] = "unknown";
+	let closedEarly: boolean | null = null;
+	if (!broker) {
+		transportCause = "none";
+		closedEarly = null;
+	} else if (brokerStatus === "rejected") {
+		transportCause = budgetAdmissionRejected ? "budget_rejected" : "unknown";
+		closedEarly = false;
+	} else if (brokerStatus === "failed") {
+		transportCause = "provider_failure";
+		closedEarly = false;
+	} else if (brokerStatus === "cancelled") {
+		const cancelReason =
+			interruptionReason ??
+			(typeof cancelledPhase?.reason === "string" ? cancelledPhase.reason : null);
+		transportCause = cancelReason === "client_close" ? "client_close" : "unknown";
+		closedEarly = true;
+	} else if (brokerStatus === "completed") {
+		transportCause = providerStreamEndObserved ? "provider_stream_end" : "unknown";
+		closedEarly = false;
+	}
+	const lengthTerminated =
+		stopReason !== null || rawStopReason !== null || finishReason !== null
+			? [stopReason, rawStopReason, finishReason].some((value) => value === "length")
+			: null;
+	const generationCompleted =
+		stopReason === null && rawStopReason === null && finishReason === null
+			? null
+			: lengthTerminated === true ||
+					stopReason === "error" ||
+					stopReason === "aborted" ||
+					finishReason === "length"
+				? false
+				: ["toolUse", "tool_calls", "stop", "end_turn"].includes(stopReason ?? "") ||
+						["stop", "tool_calls", "end_turn"].includes(finishReason ?? "")
+					? true
+					: null;
+	const completeToolObserved = (toolCalls.complete ?? 0) > 0;
+	const executedToolObserved = (toolCalls.executed ?? 0) > 0;
+	const outcome: PodaRequestTelemetry["outcome"] = Object.freeze({
+		transportClose: Object.freeze({
+			brokerStatus,
+			closedEarly,
+			cause: transportCause,
+			reason: sanitizeShortText(
+				interruptionReason ??
+					(typeof cancelledPhase?.reason === "string" ? cancelledPhase.reason : null) ??
+					brokerReason,
+				120,
+			),
+			usageObserved: observedProviderUsage,
+		}),
+		generation: Object.freeze({
+			stopReason,
+			rawStopReason,
+			finishReason,
+			lengthTerminated,
+			completed: generationCompleted,
+		}),
+		toolResult: Object.freeze({
+			emitted: toolCalls.emitted,
+			complete: toolCalls.complete,
+			truncated: toolCalls.truncated,
+			executed: toolCalls.executed,
+			rejected: toolCalls.rejected,
+			completeToolObserved,
+			executedToolObserved,
+			clientClosedAfterCompleteTool:
+				transportCause === "client_close" &&
+				observedProviderUsage === true &&
+				completeToolObserved &&
+				executedToolObserved &&
+				(toolCalls.truncated ?? 0) === 0,
+		}),
+	});
+	const admission = buildAdmissionEvidence(
+		broker,
+		brokerStatus,
+		budgetAdmissionRejected,
+		brokerReason,
+	);
 	const usageSource: PodaRequestTelemetry["usage"]["source"] = usePiUsage
 		? "pi_message_usage"
 		: useBrokerObservedUsage
@@ -446,7 +713,10 @@ function buildMergedRequest(params: {
 			observedProviderUsage,
 			conservativeReservationCharge,
 			note: usageNote,
+			cacheEvidence,
 		},
+		admission,
+		outcome,
 		publicTextPresent,
 		publicTextBytes,
 		thinkingBlockPresent: pi ? pi.thinkingBlockPresent : null,
@@ -476,6 +746,7 @@ export function classifyPodaRequestTermination(input: {
 		readonly rejected: number | null;
 	} | null;
 	readonly errorPresent?: boolean;
+	readonly observedUsage?: boolean;
 }): PodaRequestTermination {
 	const budgetRejected =
 		input.budgetAdmissionRejected === true ||
@@ -507,6 +778,22 @@ export function classifyPodaRequestTermination(input: {
 		return "provider_error";
 	}
 	if (input.brokerStatus === "cancelled" || input.stopReason === "aborted") {
+		const completeToolObserved = (input.toolCalls?.complete ?? 0) > 0;
+		const executedToolObserved = (input.toolCalls?.executed ?? 0) > 0;
+		if (
+			input.brokerStatus === "cancelled" &&
+			input.stopReason === "toolUse" &&
+			input.observedUsage === true &&
+			completeToolObserved &&
+			executedToolObserved &&
+			truncated === 0
+		) {
+			// The transport closed after the provider stream already delivered usage
+			// and Pi received and executed a complete tool call. Preserve the broker
+			// accounting status, but classify the request outcome by its completed
+			// tool action instead of reporting a generic cancellation.
+			return "completed_with_tool_action";
+		}
 		return "cancelled";
 	}
 	if (hasVisibleText) return "completed_with_public_text";
@@ -569,22 +856,54 @@ export function mergePodaTurnRequestTelemetry(params: {
 	return result;
 }
 
-export function summarizePodaRequestTerminations(
-	records: readonly PodaRequestTelemetry[],
-): {
+export interface PodaRequestTerminationSummary {
 	readonly terminationClasses: readonly PodaRequestTermination[];
 	readonly generationLimitExhausted: boolean;
 	readonly truncatedToolCallDetected: boolean;
 	readonly budgetAdmissionRejected: boolean;
-} {
+	readonly orderedTerminations: readonly {
+		readonly requestOrdinal: number;
+		readonly brokerRequestId: string | null;
+		readonly termination: PodaRequestTermination;
+		readonly reason: string | null;
+	}[];
+	readonly latestTermination: PodaRequestTermination | null;
+	readonly latestErrorTermination: PodaRequestTermination | null;
+	readonly latestErrorRequestOrdinal: number | null;
+}
+
+const PODA_REQUEST_ERROR_TERMINATIONS: readonly PodaRequestTermination[] = [
+	"generation_limit_exhausted",
+	"truncated_tool_call",
+	"budget_admission_rejected",
+	"provider_error",
+];
+
+export function summarizePodaRequestTerminations(
+	records: readonly PodaRequestTelemetry[],
+): PodaRequestTerminationSummary {
 	const terminationClasses = [
 		...new Set(records.map((record) => record.termination)),
 	];
+	const orderedTerminations = records.map((record) => ({
+		requestOrdinal: record.requestOrdinal,
+		brokerRequestId: record.brokerRequestId,
+		termination: record.termination,
+		reason: record.budgetRejectionReason ?? record.brokerReason,
+	}));
+	const errors = orderedTerminations.filter((entry) =>
+		PODA_REQUEST_ERROR_TERMINATIONS.includes(entry.termination),
+	);
+	const latestError = errors.at(-1) ?? null;
 	return {
 		terminationClasses,
 		generationLimitExhausted: terminationClasses.includes("generation_limit_exhausted"),
 		truncatedToolCallDetected: terminationClasses.includes("truncated_tool_call"),
 		budgetAdmissionRejected: terminationClasses.includes("budget_admission_rejected"),
+		orderedTerminations,
+		latestTermination: orderedTerminations.at(-1)?.termination ?? null,
+		latestErrorTermination: latestError?.termination ?? null,
+		latestErrorRequestOrdinal: latestError?.requestOrdinal ?? null,
 	};
 }
 

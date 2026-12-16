@@ -41,6 +41,13 @@ import {
 	type PodaRequestTelemetry,
 } from "./p07-5-request-telemetry.js";
 import {
+	causalLedgerEventLine,
+	createEmptyPodaCausalRecoveryLedger,
+	finalizePodaCausalRecoveryLedger,
+	recordPodaCausalAttempt,
+	type PodaCausalRecoveryLedgerState,
+} from "./p07-5-causal-recovery-ledger.js";
+import {
 	startPodaOperationalBroker,
 	type PodaBrokerAccountingRecord,
 	type PodaBrokerCleanupEvidence,
@@ -227,6 +234,7 @@ export interface PodaV01MissionResult {
 		readonly verification: VerificationStageResult | null;
 	}[];
 	readonly verification: PodaTwoPhaseVerificationEvidence | null;
+	readonly causalRecoveryLedger?: PodaCausalRecoveryLedgerState | null;
 	readonly supervisedCycle?: {
 		readonly enabled: boolean;
 		readonly earlyFinished: boolean;
@@ -891,14 +899,29 @@ export function createPodaSupervisedAttemptTracker() {
 			lastDefectSignature = defectSignatureSha256;
 			lastWorkspaceStateSha256 = signal.workspaceStateSha256;
 			let stopReason: PodaSupervisedAttemptAssessment["stopReason"] = null;
+			const latestErrorTermination = requestSummary?.latestErrorTermination ?? null;
 			if (functionalSuccess) {
 				stopReason = "criteria_satisfied";
-			} else if (generationLimitExhausted) {
+			} else if (latestErrorTermination === "budget_admission_rejected") {
+				// The latest causal request was a precautionary budget rejection; earlier
+				// truncated/generation errors remain historical antecedents, not the immediate cause.
+				stopReason = "budget_admission_rejected";
+			} else if (
+				latestErrorTermination === "truncated_tool_call" &&
+				!verifiableProgress
+			) {
+				stopReason = "truncated_tool_call";
+			} else if (
+				latestErrorTermination === "generation_limit_exhausted" &&
+				!verifiableProgress
+			) {
 				// No automatic retry/config change inside an authorized mission; stop and report.
 				stopReason = "generation_limit_exhausted";
-			} else if (truncatedToolCallDetected) {
+			} else if (!requestSummary && generationLimitExhausted) {
+				stopReason = "generation_limit_exhausted";
+			} else if (!requestSummary && truncatedToolCallDetected) {
 				stopReason = "truncated_tool_call";
-			} else if (budgetAdmissionRejected) {
+			} else if (!requestSummary && budgetAdmissionRejected) {
 				stopReason = "budget_admission_rejected";
 			} else if (noProgressStreak >= 2) {
 				stopReason = "no_verifiable_progress";
@@ -948,6 +971,7 @@ function buildOperatorReport(result: Omit<PodaV01MissionResult, "operatorReport"
 		`  ledger: gross=${result.ledger.usage.grossTokens} new=${result.ledger.usage.newTokens} turns=${result.ledger.usage.turnsStarted} violations=${result.ledger.capViolations.length}`,
 		`  isolation: inspected=${result.isolation.dockerInspectedPerTurn} hostFallback=${result.isolation.hostFallbackUsed} realCredentialsInWorker=${result.isolation.realCredentialsInWorker}`,
 		`  memory: arm=${result.memory.armId} ro=${result.memory.mountedReadOnly} controllerWrites=${result.memory.controllerOwnedWrites} proposals=${result.memory.workerProposalCount} secondTurnSession=${result.memory.secondTurnSessionRecovered}`,
+		`  causal: errors=${result.causalRecoveryLedger?.errors.length ?? 0} partial=${result.causalRecoveryLedger?.errors.filter((entry) => entry.status === "recovery_partial").length ?? 0} verified=${result.causalRecoveryLedger?.errors.filter((entry) => entry.status === "recovery_verified").length ?? 0} terminal=${result.causalRecoveryLedger?.terminalConditions.at(-1)?.immediateCause.kind ?? "none"}`,
 		`  reasons: ${result.reasons.length === 0 ? "none" : result.reasons.join("; ")}`,
 	];
 	return lines.join("\n");
@@ -1242,6 +1266,10 @@ export async function runPodaV01Mission(options: {
 	const toolJournal: string[] = [];
 	const verificationResults: Array<VerificationStageResult | null> = [];
 	const ledgerPath = join(missionDir, "ledger.json");
+	const causalLedgerPath = join(missionDir, "causal-recovery-ledger.jsonl");
+	let causalRecoveryLedger: PodaCausalRecoveryLedgerState =
+		createEmptyPodaCausalRecoveryLedger();
+	let causalLedgerEventsWritten = 0;
 	const sessionId = `poda-v01-${safeName(missionId)}-${randomUUID().slice(0, 8)}`;
 	const executionId = `exec-${randomUUID().slice(0, 8)}`;
 	const workerToken = randomUUID().replace(/-/g, "") + randomUUID().replace(/-/g, "");
@@ -1890,6 +1918,47 @@ export async function runPodaV01Mission(options: {
 				const assessment = supervisedTracker!.evaluateAttempt(attemptSignal);
 				lastSupervisedAssessment = assessment;
 				const changedFilesCount = (executorResponse?.changedFiles ?? []).length;
+				const updatedCausalLedger = recordPodaCausalAttempt(causalRecoveryLedger, {
+					attempt: turn,
+					workUnitId: `attempt-${turn}`,
+					criterionRef: null,
+					promptSha256: sha256(turnPrompt),
+					requestTelemetry: mergedRequestTelemetry,
+					assessment,
+					verification: verification
+						? {
+								executed: verification.executed,
+								verifiedPass: verification.verifiedPass,
+								defectsCount: verification.defectsCount,
+								notes: verification.notes ?? [],
+								evidenceRefs: verification.evidenceRefs ?? [],
+							}
+						: null,
+					changedFiles: executorResponse?.changedFiles ?? [],
+					mutatingToolSuccesses,
+					workspaceStateSha256,
+					at: now(),
+				});
+				const newCausalEvents = updatedCausalLedger.events.slice(causalLedgerEventsWritten);
+				if (newCausalEvents.length > 0) {
+					appendFileSync(
+						causalLedgerPath,
+						newCausalEvents.map(causalLedgerEventLine).join(""),
+						"utf8",
+					);
+					causalLedgerEventsWritten = updatedCausalLedger.events.length;
+				}
+				causalRecoveryLedger = updatedCausalLedger;
+				emit("causal_recovery_update", {
+					attempt: turn,
+					eventCount: causalRecoveryLedger.events.length,
+					errorCount: causalRecoveryLedger.errors.length,
+					statuses: causalRecoveryLedger.errors.map((entry) => ({
+						errorId: entry.errorId,
+						kind: entry.kind,
+						status: entry.status,
+					})),
+				});
 				supervisedAttempts.push({
 					attempt: turn,
 					kind: turnKind,
@@ -2086,6 +2155,30 @@ export async function runPodaV01Mission(options: {
 		}
 		if (supervised && supervisedStopReason === "not_started") {
 			supervisedStopReason = turnResults.length >= supervisedMaxAttempts ? "max_attempts_reached" : "stopped";
+		}
+		if (supervised && (turnsDispatched > 0 || causalRecoveryLedger.events.length > 0)) {
+			const finalizedLedger = finalizePodaCausalRecoveryLedger(causalRecoveryLedger, {
+				attempt: turnsDispatched,
+				stopReason: supervisedStopReason,
+				at: now(),
+				reason:
+					supervisedStopReason === "budget_admission_rejected"
+						? "latest causal request was rejected by precautionary budget admission"
+						: null,
+			});
+			const newCausalEvents = finalizedLedger.events.slice(causalLedgerEventsWritten);
+			if (newCausalEvents.length > 0) {
+				appendFileSync(
+					causalLedgerPath,
+					newCausalEvents.map(causalLedgerEventLine).join(""),
+					"utf8",
+				);
+				causalLedgerEventsWritten = finalizedLedger.events.length;
+			}
+			causalRecoveryLedger = finalizedLedger;
+			emit("causal_terminal_classified", {
+				terminal: finalizedLedger.terminalConditions.at(-1) ?? null,
+			});
 		}
 		await waitForBrokerSettled(broker);
 		let accounting = broker.readAccounting();
@@ -2361,6 +2454,7 @@ export async function runPodaV01Mission(options: {
 				};
 			}),
 			verification,
+			causalRecoveryLedger: causalRecoveryLedger.events.length > 0 ? causalRecoveryLedger : null,
 			supervisedCycle: supervised
 				? {
 						enabled: true,

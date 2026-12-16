@@ -465,6 +465,8 @@ test("Phase F R4 fixture: truncated tool call, later budget rejection, historica
 	assert.equal(summary.truncatedToolCallDetected, true);
 	assert.equal(summary.budgetAdmissionRejected, true);
 	assert.equal(summary.generationLimitExhausted, false);
+	assert.equal(summary.latestErrorTermination, "budget_admission_rejected");
+	assert.equal(summary.orderedTerminations.length, 2);
 
 	const tracker = createPodaSupervisedAttemptTracker();
 	const assessment = tracker.evaluateAttempt(
@@ -477,7 +479,7 @@ test("Phase F R4 fixture: truncated tool call, later budget rejection, historica
 	);
 	assert.equal(assessment.truncatedToolCallDetected, true);
 	assert.equal(assessment.budgetAdmissionRejected, true);
-	assert.equal(assessment.stopReason, "truncated_tool_call");
+	assert.equal(assessment.stopReason, "budget_admission_rejected");
 
 	const budgetOnly = merged.filter((record) => record.termination === "budget_admission_rejected");
 	const budgetTracker = createPodaSupervisedAttemptTracker();

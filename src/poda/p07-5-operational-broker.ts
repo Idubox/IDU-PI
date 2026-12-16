@@ -328,6 +328,13 @@ async function streamStep(res, step, reservation, accountingBase, inputAdmission
         responseId: id
       },
       usage: { input: usage.input, cached: usage.cached, output: usage.output, reasoning: usage.reasoning, gross, newTokens: fresh, simulated: true },
+      usageFieldPresence: {
+        promptTokens: true,
+        completionTokens: true,
+        cachedTokens: true,
+        cacheWriteTokens: false,
+        reasoningTokens: usage.reasoning !== null
+      },
       cacheSimulated: true,
       reservation,
       settlement: 'observed_simulated_usage',
@@ -346,6 +353,13 @@ async function streamStep(res, step, reservation, accountingBase, inputAdmission
       httpStatus: 0,
       chunksSent,
       usage: { input: 0, cached: 0, output: 0, gross: reservation.gross, newTokens: reservation.newTokens, simulated: true },
+      usageFieldPresence: {
+        promptTokens: false,
+        completionTokens: false,
+        cachedTokens: false,
+        cacheWriteTokens: false,
+        reasoningTokens: false
+      },
       cacheSimulated: true,
       reservation,
       settlement: 'conservative_reservation_charge',
@@ -480,6 +494,7 @@ function openProxyTunnel(callback) {
 function extractUsageFromSse(raw) {
   let input = null, cached = null, cacheWrite = null, output = null, total = null, reasoning = null;
   let model = null, provider = null, responseId = null;
+  let promptTokensPresent = false, completionTokensPresent = false, cachedTokensPresent = false, cacheWriteTokensPresent = false, reasoningTokensPresent = false;
   for (const line of String(raw).split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed.startsWith('data:')) continue;
@@ -492,17 +507,26 @@ function extractUsageFromSse(raw) {
     if (typeof event.provider === 'string') provider = event.provider;
     const usage = event.usage;
     if (!usage || typeof usage !== 'object') continue;
-    if (typeof usage.prompt_tokens === 'number') input = usage.prompt_tokens;
-    if (typeof usage.completion_tokens === 'number') output = usage.completion_tokens;
+    if (typeof usage.prompt_tokens === 'number') { input = usage.prompt_tokens; promptTokensPresent = true; }
+    if (typeof usage.completion_tokens === 'number') { output = usage.completion_tokens; completionTokensPresent = true; }
     if (typeof usage.total_tokens === 'number') total = usage.total_tokens;
-    if (usage.prompt_tokens_details && typeof usage.prompt_tokens_details.cached_tokens === 'number') cached = usage.prompt_tokens_details.cached_tokens;
-    if (typeof usage.cache_read_input_tokens === 'number') cached = usage.cache_read_input_tokens;
-    if (typeof usage.cache_creation_input_tokens === 'number') cacheWrite = usage.cache_creation_input_tokens;
-    if (usage.completion_tokens_details && typeof usage.completion_tokens_details.reasoning_tokens === 'number') reasoning = usage.completion_tokens_details.reasoning_tokens;
-    else if (typeof usage.reasoning_tokens === 'number') reasoning = usage.reasoning_tokens;
+    if (usage.prompt_tokens_details && typeof usage.prompt_tokens_details.cached_tokens === 'number') { cached = usage.prompt_tokens_details.cached_tokens; cachedTokensPresent = true; }
+    if (typeof usage.cache_read_input_tokens === 'number') { cached = usage.cache_read_input_tokens; cachedTokensPresent = true; }
+    if (typeof usage.cache_creation_input_tokens === 'number') { cacheWrite = usage.cache_creation_input_tokens; cacheWriteTokensPresent = true; }
+    if (usage.completion_tokens_details && typeof usage.completion_tokens_details.reasoning_tokens === 'number') { reasoning = usage.completion_tokens_details.reasoning_tokens; reasoningTokensPresent = true; }
+    else if (typeof usage.reasoning_tokens === 'number') { reasoning = usage.reasoning_tokens; reasoningTokensPresent = true; }
   }
   const observed = input !== null || cached !== null || output !== null || total !== null;
-  return { input, cached, cacheWrite, output, reasoning, total, observed, model, provider, responseId };
+  return {
+    input, cached, cacheWrite, output, reasoning, total, observed, model, provider, responseId,
+    fieldPresence: {
+      promptTokens: promptTokensPresent,
+      completionTokens: completionTokensPresent,
+      cachedTokens: cachedTokensPresent,
+      cacheWriteTokens: cacheWriteTokensPresent,
+      reasoningTokens: reasoningTokensPresent
+    }
+  };
 }
 
 function sanitizeTransportReason(value) {
@@ -625,6 +649,7 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
               observed: true,
               simulated: false
             },
+            usageFieldPresence: usage.fieldPresence,
             cacheSimulated: false,
             reservation,
             settlement: 'observed_provider_usage',
@@ -703,6 +728,7 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
               observed: true,
               simulated: false
             },
+            usageFieldPresence: cancelledUsage.fieldPresence,
             cacheSimulated: false,
             reservation,
             settlement: 'observed_provider_usage',
@@ -1308,6 +1334,13 @@ export interface PodaBrokerAccountingRecord {
 	readonly requestSent?: boolean;
 	readonly responseHeadersReceived?: boolean;
 	readonly usageObserved?: boolean;
+	readonly usageFieldPresence?: {
+		readonly promptTokens?: boolean;
+		readonly completionTokens?: boolean;
+		readonly cachedTokens?: boolean;
+		readonly cacheWriteTokens?: boolean;
+		readonly reasoningTokens?: boolean;
+	} | null;
 	readonly transport?: PodaRealTransportEvidence | null;
 	readonly upstreamMode?: string;
 	readonly cacheSimulated?: boolean;
