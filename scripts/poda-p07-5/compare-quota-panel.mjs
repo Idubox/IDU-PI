@@ -10,6 +10,7 @@
  *   ... --read-account --panel 5h=45,week=21,month=57 --observed-at <ISO> [--plan-monthly-credits <credits>] --output <new file>
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 
 const ENDPOINT = "https://api.commandcode.ai/alpha/billing/credits";
 const MAX_SECONDS_APART = 120;
@@ -56,6 +57,7 @@ try {
 	if (!isPodaTime(observedAt)) throw new Error("--observed-at needs a complete date with its zone");
 	if (windows.some(({ pct }) => pct > 100)) throw new Error("--panel has a figure above 100");
 	if (output && existsSync(output)) throw new Error(`--output must be a new file: ${output}`);
+	if (output && !existsSync(dirname(resolve(output)))) throw new Error(`--output needs a folder that exists: ${output}`);
 	if (Math.abs(Date.now() - Date.parse(observedAt)) / 1000 > MAX_SECONDS_APART) throw new Error("the panel figures are too old: refresh it and start again");
 
 	let payload;

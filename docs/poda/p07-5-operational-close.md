@@ -273,6 +273,7 @@ Migrations are now counted on disk before the new session opens, so a restart ca
 
 ## 11. Known limits
 
+- Principles for later research are in [future-learning-roadmap.md](future-learning-roadmap.md). Nothing there is implemented.
 - The survival modules are not connected to a real run. Connecting them needs a broker that accepts a second provider and an authorized contract.
 - Waiting and trying again with one provider is expensive because of section 6. Before connecting it, the operator should set a limit for unconfirmed tokens.
 - The plan table of CommandCode comes from CLI 1.96.3 and can change.

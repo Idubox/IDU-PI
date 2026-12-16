@@ -167,6 +167,8 @@ test("the comparison script reads no account without its flags, its figures and 
 		[["--read-account", ...panel, "--output", "x.json", "--observed-at", "not-a-date"], /complete date/],
 		[["--read-account", "--panel", "5h=145", "--output", "x.json", "--observed-at", now], /above 100/],
 		[["--read-account", ...panel, "--output", "package.json", "--observed-at", now], /new file/],
+		// The account is not read when the result could not be saved.
+		[["--read-account", ...panel, "--output", "no-such-folder/x.json", "--observed-at", now], /folder that exists/],
 		[["--read-account", ...panel, "--output", "x.json", "--observed-at", now], /credential was not supplied/],
 	] as const) {
 		const refused = run(...args);

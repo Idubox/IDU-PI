@@ -27,6 +27,8 @@ if ($Rehearse) {
 
 if ([string]::IsNullOrWhiteSpace($Output)) { throw "-Output must be a new file." }
 if (Test-Path -LiteralPath $Output) { throw "Output must be a new file: $Output" }
+$folder = Split-Path -Parent $Output
+if ($folder -and -not (Test-Path -LiteralPath $folder)) { throw "The evidence folder does not exist: $folder" }
 $phrase = "READ QUOTA ONCE"
 if ((Read-Host "Type exactly: $phrase") -cne $phrase) { throw "The reading was not approved." }
 $secure = Read-Host -AsSecureString "CommandCode credential of the account of the panel"

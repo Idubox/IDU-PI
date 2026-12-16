@@ -622,3 +622,17 @@ Work stopped here by a usage limit. Left, in order:
 ### L5 - Work resumed and closed (2026-12-16)
 
 Recheck `IDU-20261216180148-audit-5-2dhx`: PASS, 15 closed, no new defect. Full suite on `3254a68`: first run 2 intermittent failures of P07.3 and P07.4 that this work does not touch (report, section 10), second run 1,230 of 1,235 with 0 failures. Gates, 9 Docker tests and both quota rehearsals passed. After this commit: inactive preparation of mission 1 at this HEAD and its rehearsals, whose results stay outside the repository because a commit would change the approved revision.
+
+### L6 - Handoff of two operations to the operator (2026-12-16)
+
+The operator accepted the close and asked for two final procedures, run personally: the quota comparison and the first incremental mission of the observer. Also asked to record research principles for later (`docs/poda/future-learning-roadmap.md`) with no implementation, and to look for generative use in the accidental quota readings with local records only.
+
+Local records of the 16:45 UTC reading (correction of L2, which said that it may have cost model calls):
+
+| Source | Local record | Generative use |
+|---|---|---|
+| Claude | Session `b961ecf3`: `/usage` ran as a local command, no assistant message, `totalAPIDuration` 0, `modelUsage` empty, cost 0 | None recorded |
+| Antigravity | `cli-20261216_134518.log`: slash command `/usage`; only `fetchAvailableModels` and `loadCodeAssist` were called | None recorded |
+| Codex, CommandCode (also 17:05 UTC) | No response log. The code sends one GET to a usage or billing address | None by design; the accounts were not asked, so the provider side is unknown |
+
+Found while preparing: `compare-quota-panel` read the account before noticing that the evidence folder did not exist. It is now refused first, with a test.
