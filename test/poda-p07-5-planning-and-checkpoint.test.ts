@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { evaluatePodaPartialCriteria } from "../src/poda/p07-5-mission-runtime.js";
 import {
+	PODA_ECONOMIC_CONTINUITY_APPROVAL_PHRASE,
 	PODA_ECONOMIC_CONTINUITY_BEHAVIORAL_ACCEPTANCE_SCRIPT,
 	PODA_ECONOMIC_CONTINUITY_BUDGET,
 	PODA_ECONOMIC_CONTINUITY_CONTEXT_REFERENCE,
@@ -15,7 +16,9 @@ import {
 	PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE,
 	PODA_ECONOMIC_CONTINUITY_PART_B_LINE,
 	PODA_ECONOMIC_CONTINUITY_POLICY,
+	PODA_ECONOMIC_CONTINUITY_PRESSURE_CLASSIFICATION,
 	PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE,
+	PODA_ECONOMIC_CONTINUITY_UNIT1_NEUTRAL_CONTEXT,
 } from "../src/poda/p07-5-first-mission.js";
 import {
 	PODA_R5_CANDIDATE_ORIGINAL_SHA256,
@@ -260,6 +263,7 @@ test("prepare-continuity-probe prepares one small inactive reduced-budget econom
 		contextAdministration: { enabled: boolean; mandatoryInstructions: string[] };
 		workUnitPlan: { plannedTurns: number; maxAttempts: number; turns: Array<{ workUnitId: string | null; partialCriteriaIds: string[] }> };
 		progressPreservation: { required: boolean };
+		pressureClassification: string;
 		missionSpecSha256: string;
 		activationTemplateSha256: string;
 	};
@@ -280,7 +284,8 @@ test("prepare-continuity-probe prepares one small inactive reduced-budget econom
 	const activation = JSON.parse(readFileSync(activationPath, "utf8")) as { runId: string };
 	assert.equal(plan.status, "prepared_inactive_ready_for_activation");
 	assert.equal(plan.missionId, PODA_ECONOMIC_CONTINUITY_MISSION_ID);
-	assert.equal(plan.approvalPhrase, "APPROVE-ECONOMIC-CONTINUITY-PROBE-BUDGET");
+	assert.equal(plan.approvalPhrase, PODA_ECONOMIC_CONTINUITY_APPROVAL_PHRASE);
+	assert.equal(plan.pressureClassification, PODA_ECONOMIC_CONTINUITY_PRESSURE_CLASSIFICATION);
 	assert.equal(plan.futureHumanAuthorizationRequired, true);
 	assert.equal(plan.notExecuted, true);
 	assert.deepEqual(plan.budget, PODA_ECONOMIC_CONTINUITY_BUDGET);
@@ -303,15 +308,19 @@ test("prepare-continuity-probe prepares one small inactive reduced-budget econom
 	assert.equal(spec.turns[1]?.prompt.includes("CONTINUITY_OK"), true);
 	assert.equal(spec.contextAdministration.enabled, true);
 	assert.equal(spec.workspace.kind, "fixture");
+	assert.equal(Object.keys(spec.workspace.initialFiles).join(","), "README.md");
 	assert.equal(
-		Buffer.byteLength(spec.workspace.initialFiles["context-reference.md"] ?? "", "utf8") > 6000,
+		Buffer.byteLength(spec.turns[0]?.prompt ?? "", "utf8") > 4000,
 		true,
 	);
+	assert.equal(spec.turns[0]?.prompt.includes("Do not read any file before writing"), true);
+	assert.equal(spec.turns[0]?.prompt.includes(PODA_ECONOMIC_CONTINUITY_UNIT1_NEUTRAL_CONTEXT), true);
+	assert.equal(spec.turns[0]?.prompt.includes(PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE), true);
+	assert.equal(spec.turns[1]?.prompt.includes(PODA_ECONOMIC_CONTINUITY_UNIT1_NEUTRAL_CONTEXT), false);
 	assert.equal(PODA_ECONOMIC_CONTINUITY_CONTEXT_REFERENCE.includes(PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE), true);
 	assert.equal(PODA_ECONOMIC_CONTINUITY_CONTEXT_REFERENCE.includes(PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE), true);
 	assert.equal(PODA_ECONOMIC_CONTINUITY_CONTEXT_REFERENCE.includes(PODA_ECONOMIC_CONTINUITY_PART_B_LINE), true);
 	assert.equal(PODA_ECONOMIC_CONTINUITY_CONTEXT_REFERENCE.includes(PODA_ECONOMIC_CONTINUITY_OK_LINE), true);
-	assert.equal(spec.turns[0]?.prompt.includes(PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE), true);
 	assert.equal(spec.turns[1]?.prompt.includes(PODA_ECONOMIC_CONTINUITY_PART_B_LINE), true);
 	assert.equal(spec.turns[1]?.prompt.includes(PODA_ECONOMIC_CONTINUITY_OK_LINE), true);
 	const acceptanceCommand = spec.verification.criteria.commands.find(

@@ -9,8 +9,8 @@ param(
 	[string]$Culture = "en-US",
 	[string]$BaselinePreparedDir = "",
 	[string]$OperatorId = "operator-continuity-preinference-test",
-	[string]$AuthorizationReference = "PODA-ECONOMIC-CONTINUITY-PROBE-PREINFERENCE",
-	[string]$RunId = "poda-economic-continuity-probe-preinference"
+	[string]$AuthorizationReference = "PODA-ECONOMIC-CONTINUITY-PROBE-002-PREINFERENCE",
+	[string]$RunId = "poda-economic-continuity-probe-002-preinference"
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,7 +29,7 @@ if ([string]::IsNullOrWhiteSpace($ApprovedRevision)) {
 }
 if ($ApprovedRevision -notmatch "^[0-9a-f]{40}$") { throw "ApprovedRevision must be a full 40-hex SHA." }
 if ([string]::IsNullOrWhiteSpace($ProcedurePath)) {
-	$ProcedurePath = Join-Path $HOME "poda-runs\p07-5\economic-continuity-probe\first-real-economic-continuity-probe.ps1"
+	$ProcedurePath = Join-Path $HOME "poda-runs\p07-5\economic-continuity-probe\first-real-economic-continuity-probe-002.ps1"
 }
 if (-not (Test-Path -LiteralPath $ProcedurePath)) { throw "Procedure not found: $ProcedurePath" }
 $ProcedurePath = (Resolve-Path -LiteralPath $ProcedurePath).Path
@@ -45,7 +45,7 @@ try {
 		$BaselinePreparedDir = Join-Path $tempRoot "baseline"
 		$prepareOut = & node $cliEntry poda mission prepare-continuity-probe --approved-revision $ApprovedRevision --source $Worktree --pi-package $piPackage --output $BaselinePreparedDir --json
 		if ($LASTEXITCODE -ne 0) { throw "Baseline prepare-continuity-probe failed with exit $LASTEXITCODE." }
-		$baselinePlan = Get-Content -LiteralPath (Join-Path $BaselinePreparedDir "poda-economic-continuity-probe-d0.plan.json") -Raw | ConvertFrom-Json
+		$baselinePlan = Get-Content -LiteralPath (Join-Path $BaselinePreparedDir "poda-economic-continuity-probe-002-d0.plan.json") -Raw | ConvertFrom-Json
 		if ($baselinePlan.status -ne "prepared_pending_operator_authorization") { throw "Baseline prepare did not remain inactive pending operator authorization." }
 	}
 
@@ -113,8 +113,8 @@ try {
 			[switch]$AsSecureString,
 			[Parameter(Position = 0)][string]$Prompt = ""
 		)
-		if ($Prompt -match '^Type exactly APPROVE-ECONOMIC-CONTINUITY-PROBE-BUDGET') {
-			return 'APPROVE-ECONOMIC-CONTINUITY-PROBE-BUDGET'
+		if ($Prompt -match '^Type exactly APPROVE-ECONOMIC-CONTINUITY-PROBE-002-BUDGET') {
+			return 'APPROVE-ECONOMIC-CONTINUITY-PROBE-002-BUDGET'
 		}
 		if ($AsSecureString) {
 			return (ConvertTo-SecureString -String $fakeCredential -AsPlainText -Force)
@@ -136,7 +136,7 @@ try {
 
 	$preflightPath = Join-Path $outputRoot "preflight-report.json"
 	$bindingPath = Join-Path $outputRoot "bound\operator-binding-validation.json"
-	$authorizationPath = Join-Path $outputRoot "bound\economic-continuity-probe.authorization.json"
+	$authorizationPath = Join-Path $outputRoot "bound\economic-continuity-probe-002.authorization.json"
 	$authorizationValidationPath = Join-Path $outputRoot "bound\authorization-validation.json"
 	foreach ($required in @($preflightPath, $bindingPath, $authorizationPath, $authorizationValidationPath)) {
 		if (-not (Test-Path -LiteralPath $required)) { throw "Pre-inference artifact missing: $required" }
@@ -145,9 +145,9 @@ try {
 	if (Test-Path -LiteralPath (Join-Path $outputRoot "mission-run-transcript.log")) { throw "Pre-inference test must stop before mission execution (transcript exists)." }
 
 	$preflight = Get-Content -LiteralPath $preflightPath -Raw | ConvertFrom-Json
-	$plan = Get-Content -LiteralPath (Join-Path $outputRoot "bound\poda-economic-continuity-probe-d0.plan.json") -Raw | ConvertFrom-Json
-	$missionPath = Join-Path $outputRoot "bound\poda-economic-continuity-probe-d0.mission.json"
-	$activationPath = Join-Path $outputRoot "bound\poda-economic-continuity-probe-d0.activation-template.json"
+	$plan = Get-Content -LiteralPath (Join-Path $outputRoot "bound\poda-economic-continuity-probe-002-d0.plan.json") -Raw | ConvertFrom-Json
+	$missionPath = Join-Path $outputRoot "bound\poda-economic-continuity-probe-002-d0.mission.json"
+	$activationPath = Join-Path $outputRoot "bound\poda-economic-continuity-probe-002-d0.activation-template.json"
 	$validation = Get-Content -LiteralPath $authorizationValidationPath -Raw | ConvertFrom-Json
 	$binding = Get-Content -LiteralPath $bindingPath -Raw | ConvertFrom-Json
 	$authDoc = Get-Content -LiteralPath $authorizationPath -Raw | ConvertFrom-Json
@@ -162,10 +162,11 @@ try {
 	if ($validation.credentialFingerprintSha256 -ne $expectedFingerprint) { throw "Authorization validation credential fingerprint mismatch." }
 	if ($preflight.canonicalRegistry.validatedDynamicIntegrity -ne $true) { throw "Dynamic registry integrity was not validated." }
 	if ($preflight.preservedProbe002Evidence.manifestSha256 -ne "08d82b9943e2aeaabc6a24492f1efcb792be0b3bed6550260f5781fa4172496c" -or $preflight.preservedProbe002Evidence.allCopiesMatch -ne $true) { throw "Preserved Probe 002 evidence manifest check failed." }
+	if ($preflight.preservedProbe001Evidence.manifestSha256 -ne "f2691bc191819213a496fbf7459b794f38570eedb32281306d82f6e098f5498c" -or $preflight.preservedProbe001Evidence.allCopiesMatch -ne $true -or $preflight.preservedProbe001Evidence.fileCount -ne 54) { throw "Preserved Probe 001 failure evidence manifest check failed." }
 	if ($preflight.r5CandidateCheckpoint.status -ne "unapproved_candidate_checkpoint" -or $preflight.r5CandidateCheckpoint.untrusted -ne $true -or $preflight.r5CandidateCheckpoint.appliedToRepository -ne $false -or $preflight.r5CandidateCheckpoint.authorizationReactivated -ne $false) { throw "R5 candidate checkpoint preservation flags changed." }
-	if ($preflight.baselinePrepared.status -ne "prepared_pending_operator_authorization" -or $preflight.baselinePrepared.pressureClassification -ne "experimentally_induced_by_large_context_reference_fixture" -or $preflight.baselinePrepared.behavioralAcceptanceCommandId -ne "continuity-final-acceptance" -or $preflight.baselinePrepared.contextReferenceBytes -le 6000) { throw "Baseline economic-continuity contract preflight mismatch." }
+	if ($preflight.baselinePrepared.status -ne "prepared_pending_operator_authorization" -or $preflight.baselinePrepared.pressureClassification -ne "experimentally_induced_by_unit1_assignment_context_retained_to_boundary_not_natural_consumption" -or $preflight.baselinePrepared.behavioralAcceptanceCommandId -ne "continuity-final-acceptance" -or $preflight.baselinePrepared.unit1PromptBytes -le 4000) { throw "Baseline economic-continuity contract preflight mismatch." }
 	if ($binding.status -ne "operator_binding_validated_inactive" -or $binding.realAuthorizationCreated -ne $false -or $binding.budgetAuthorized -ne $false) { throw "Binding validation did not remain inactive/unapproved." }
-	if ($plan.status -ne "prepared_inactive_ready_for_activation" -or $plan.missionId -ne "poda-economic-continuity-probe-d0" -or $plan.approvalPhrase -ne "APPROVE-ECONOMIC-CONTINUITY-PROBE-BUDGET") { throw "Bound plan status/approval metadata mismatch." }
+	if ($plan.status -ne "prepared_inactive_ready_for_activation" -or $plan.missionId -ne "poda-economic-continuity-probe-002-d0" -or $plan.approvalPhrase -ne "APPROVE-ECONOMIC-CONTINUITY-PROBE-002-BUDGET") { throw "Bound plan status/approval metadata mismatch." }
 	if ($plan.missionSpecSha256 -ne $missionSha -or $plan.activationTemplateSha256 -ne $activationSha) { throw "Definitive bound hashes mismatch." }
 	if ($plan.operatorId -ne $OperatorId -or $plan.authorizationReference -ne $AuthorizationReference -or $spec.authorization.operatorId -ne $OperatorId -or $spec.authorization.authorizationReference -ne $AuthorizationReference) { throw "Bound operator/reference mismatch." }
 	if ($plan.budget.maxTurns -ne 2 -or $plan.budget.maxGenerativeProcesses -ne 2 -or $plan.budget.maxGrossTokens -ne 50000 -or $plan.budget.maxNewTokens -ne 15000 -or $plan.budget.maxWallClockMs -ne 240000 -or $plan.budget.maxNativeActivityEvents -ne 40 -or $plan.budget.maxAdditionalUsd -ne 0 -or $plan.budget.providerCaps.commandcode.max5hPp -ne 1 -or $plan.budget.providerCaps.commandcode.maxWeeklyPp -ne 0.5 -or $plan.budget.reserve5hPct -ne 20 -or $plan.budget.reserveWeeklyPct -ne 25) { throw "Bound budget changed from the explicit unchanged budget." }
@@ -175,7 +176,7 @@ try {
 	$behavioral = @($spec.verification.criteria.commands | Where-Object { $_.id -eq "continuity-final-acceptance" })
 	if ($behavioral.Count -ne 1 -or -not ([string]$behavioral[0].args[1]).Contains("PODA_ECONOMIC_CONTINUITY_BEHAVIORAL_OK") -or -not ([string]$behavioral[0].args[1]).Contains("PART_B behavioral continuation invalid")) { throw "Behavioral independent acceptance not bound." }
 	if ($spec.turns.Count -ne 2 -or $spec.turns[0].workUnitId -ne "continuity-part-a" -or $spec.turns[1].workUnitId -ne "continuity-final" -or @($spec.turns[0].partialCriteria).Count -lt 1 -or @($spec.turns[1].partialCriteria).Count -lt 1) { throw "Two-turn partial criteria contract mismatch." }
-	if ($spec.turns[0].prompt -notmatch "PART_A: status=partial" -or $spec.turns[1].prompt -notmatch "CONTINUITY_OK: final=true; preserved=PART_A,PART_B" -or $spec.turns[1].prompt -notmatch "Do not reconstruct the file from scratch") { throw "Continuation protocol prompt mismatch." }
+	if ($spec.turns[0].prompt -notmatch "PART_A: status=partial" -or $spec.turns[1].prompt -notmatch "CONTINUITY_OK: final=true; preserved=PART_A,PART_B" -or $spec.turns[1].prompt -notmatch "Do not reconstruct the file from scratch" -or $spec.turns[0].prompt -notmatch "Experimental neutral assignment context carried with work unit 1" -or $spec.turns[0].prompt -notmatch "Do not read any file before writing") { throw "Continuation protocol or boundary-pressure prompt mismatch." }
 	if ($spec.contextAdministration.enabled -ne $true -or @($spec.contextAdministration.mandatoryInstructions).Count -ne 4) { throw "Context administration/mandatory instructions mismatch." }
 	if ($spec.upstream.mode -ne "real_provider" -or $spec.upstream.activation -ne $null) { throw "Bound probe must remain real_provider and inactive." }
 	if ($authDoc.authorization.authorizationId -ne "live-auth-$RunId") { throw "AuthorizationId mismatch." }
@@ -186,7 +187,9 @@ try {
 		(Get-FileHash -LiteralPath $registryPath -Algorithm SHA256).Hash.ToLowerInvariant()
 	} else { $null }
 	if ($registryShaBefore -ne $registryShaAfter) { throw "Canonical registry changed during pre-inference test." }
-	if ($binding.pressureClassification -ne "experimentally_induced_by_large_context_reference_fixture") { throw "Pressure classification mismatch." }
+	if ($binding.pressureClassification -ne "experimentally_induced_by_unit1_assignment_context_retained_to_boundary_not_natural_consumption") { throw "Pressure classification mismatch." }
+	if ((@($preflight.baselinePrepared.executorTools) -join ",") -ne "write,edit") { throw "Baseline executor tools must be write/edit only." }
+	if ((@($spec.workspace.initialFiles.PSObject.Properties.Name) -join ",") -ne "README.md") { throw "Baseline workspace must contain only README.md." }
 
 	$secretHits = @()
 	Get-ChildItem -LiteralPath $outputRoot -Recurse -File | ForEach-Object {

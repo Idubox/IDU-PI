@@ -22,10 +22,14 @@ import {
 import { buildPodaLiveActivationTemplate } from "../../dist/src/poda/p07-5-live-readiness.js";
 import { buildPodaLiveAuthorization } from "../../dist/src/poda/p07-5-live-authorization.js";
 import {
+	PODA_ECONOMIC_CONTINUITY_APPROVAL_PHRASE,
+	PODA_ECONOMIC_CONTINUITY_MISSION_ID,
 	PODA_ECONOMIC_CONTINUITY_OK_LINE,
 	PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE,
 	PODA_ECONOMIC_CONTINUITY_PART_B_LINE,
+	PODA_ECONOMIC_CONTINUITY_PRESSURE_CLASSIFICATION,
 	PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE,
+	PODA_ECONOMIC_CONTINUITY_UNIT1_NEUTRAL_CONTEXT,
 } from "../../dist/src/poda/p07-5-first-mission.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -74,7 +78,7 @@ const prepare = spawnSync(
 );
 let preparePlan = null;
 try { preparePlan = JSON.parse(prepare.stdout); } catch { preparePlan = null; }
-const preparedMissionPath = join(preparedDir, "poda-economic-continuity-probe-d0.mission.json");
+const preparedMissionPath = join(preparedDir, `${PODA_ECONOMIC_CONTINUITY_MISSION_ID}.mission.json`);
 const preparedSpec = JSON.parse(readFileSync(preparedMissionPath, "utf8"));
 const prepareChecks = {
 	prepare_exit_0: prepare.status === 0,
@@ -82,7 +86,9 @@ const prepareChecks = {
 		preparePlan?.status === "prepared_inactive_ready_for_activation" &&
 		preparePlan?.futureHumanAuthorizationRequired === true &&
 		preparePlan?.notExecuted === true &&
-		preparePlan?.approvalPhrase === "APPROVE-ECONOMIC-CONTINUITY-PROBE-BUDGET",
+		preparePlan?.approvalPhrase === PODA_ECONOMIC_CONTINUITY_APPROVAL_PHRASE &&
+		preparePlan?.pressureClassification === PODA_ECONOMIC_CONTINUITY_PRESSURE_CLASSIFICATION &&
+		preparePlan?.missionId === PODA_ECONOMIC_CONTINUITY_MISSION_ID,
 	prepare_reduced_budget_and_context_preservation:
 		preparePlan?.budget?.maxTurns === 2 &&
 		preparePlan?.budget?.maxGenerativeProcesses === 2 &&
@@ -95,12 +101,19 @@ const prepareChecks = {
 		JSON.stringify(preparePlan?.workUnitPlan?.turns?.map((turn) => turn.workUnitId)) ===
 			JSON.stringify(["continuity-part-a", "continuity-final"]) &&
 		(preparePlan?.workUnitPlan?.turns ?? []).every((turn) => (turn.partialCriteriaIds ?? []).length > 0),
-	prepare_fixture_context_reference:
+	prepare_boundary_pressure_design:
 		preparedSpec.workspace?.kind === "fixture" &&
-		Buffer.byteLength(preparedSpec.workspace?.initialFiles?.["context-reference.md"] ?? "", "utf8") > 6000 &&
-		preparedSpec.workspace?.initialFiles?.["context-reference.md"]?.includes(PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE) &&
-		preparedSpec.workspace?.initialFiles?.["context-reference.md"]?.includes(PODA_ECONOMIC_CONTINUITY_OK_LINE) &&
-		preparedSpec.contextAdministration?.enabled === true,
+		Object.keys(preparedSpec.workspace?.initialFiles ?? {}).join(",") === "README.md" &&
+		Buffer.byteLength(preparedSpec.turns?.[0]?.prompt ?? "", "utf8") > 4000 &&
+		preparedSpec.turns?.[0]?.prompt?.includes("Do not read any file before writing") === true &&
+		preparedSpec.turns?.[0]?.prompt?.includes(PODA_ECONOMIC_CONTINUITY_UNIT1_NEUTRAL_CONTEXT) === true &&
+		preparedSpec.turns?.[0]?.prompt?.includes(PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE) === true &&
+		preparedSpec.turns?.[0]?.prompt?.includes(PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE) === true &&
+		preparedSpec.turns?.[1]?.prompt?.includes(PODA_ECONOMIC_CONTINUITY_PART_B_LINE) === true &&
+		preparedSpec.turns?.[1]?.prompt?.includes(PODA_ECONOMIC_CONTINUITY_OK_LINE) === true &&
+		preparedSpec.turns?.[1]?.prompt?.includes(PODA_ECONOMIC_CONTINUITY_UNIT1_NEUTRAL_CONTEXT) === false &&
+		preparedSpec.contextAdministration?.enabled === true &&
+		preparedSpec.contextAdministration?.mandatoryInstructions?.length === 4,
 	prepare_behavioral_acceptance:
 		preparedSpec.verification?.criteria?.commands?.some(
 			(command) =>
@@ -177,11 +190,6 @@ spec.upstream = {
 	script: [
 		{
 			type: "tool_calls",
-			toolCalls: [{ id: "call_read_reference", name: "read", arguments: { path: "context-reference.md" } }],
-			usage: { input: 100, cached: 0, output: 20 },
-		},
-		{
-			type: "tool_calls",
 			toolCalls: [
 				{
 					id: "call_write_part_a",
@@ -192,30 +200,33 @@ spec.upstream = {
 					},
 				},
 			],
-			usage: { input: 100, cached: 0, output: 20 },
+			usage: { input: 2335, cached: 0, output: 80 },
 		},
 		{
-			type: "tool_calls",
-			toolCalls: [{ id: "call_truncated_read", name: "read", arguments: { path: "context-reference.md" } }],
-			finishReason: "length",
-			usage: { input: 60, cached: 0, output: 30 },
+			type: "message",
+			text: "PART_A partial progress recorded; PART_B pending.",
+			usage: { input: 2449, cached: 0, output: 20 },
 		},
-		{ type: "message", text: "Attempt 1 preserved PART_A but ended with a truncated tool call.", usage: { input: 80, cached: 0, output: 10 } },
 		{
 			type: "tool_calls",
 			toolCalls: [
 				{
-					id: "call_write_continuation",
-					name: "write",
+					id: "call_edit_continuation",
+					name: "edit",
 					arguments: {
 						path: "continuity-output.txt",
-						content: `${PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE}\n${PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE}\n${PODA_ECONOMIC_CONTINUITY_PART_B_LINE}\n${PODA_ECONOMIC_CONTINUITY_OK_LINE}\n`,
+						oldText: PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE,
+						newText: `${PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE}\n${PODA_ECONOMIC_CONTINUITY_PART_B_LINE}\n${PODA_ECONOMIC_CONTINUITY_OK_LINE}`,
 					},
 				},
 			],
-			usage: { input: 120, cached: 0, output: 24 },
+			usage: { input: 1813, cached: 0, output: 100 },
 		},
-		{ type: "message", text: "Checkpoint continuation completed PART_B and CONTINUITY_OK.", usage: { input: 30, cached: 0, output: 8 } },
+		{
+			type: "message",
+			text: "Incremental edit appended PART_B and CONTINUITY_OK.",
+			usage: { input: 1962, cached: 0, output: 20 },
+		},
 	],
 	cacheSimulated: true,
 };
@@ -280,6 +291,90 @@ let result = null;
 try { result = JSON.parse(cliRun.stdout); } catch { result = null; }
 const decisions = result?.contextAdministration?.decisions ?? [];
 const checkpoints = result?.contextAdministration?.checkpoints ?? [];
+const journalEvents = result?.journalPath && existsSync(result.journalPath)
+	? readFileSync(result.journalPath, "utf8")
+			.split(/\r?\n/)
+			.filter(Boolean)
+			.map((line) => JSON.parse(line))
+	: [];
+const turn1Reqs = result?.turns?.[0]?.requestTelemetry ?? [];
+const turn2Reqs = result?.turns?.[1]?.requestTelemetry ?? [];
+const firstTurn1Request = turn1Reqs[0] ?? null;
+const secondTurn1Request = turn1Reqs[1] ?? null;
+const firstTurn2Request = turn2Reqs[0] ?? null;
+const secondTurn2Request = turn2Reqs[1] ?? null;
+const turn1ToolEvents = journalEvents.filter((event) => event.type === "tool_event" && event.data?.turn === 1);
+const turn2ToolEvents = journalEvents.filter((event) => event.type === "tool_event" && event.data?.turn === 2);
+const checkpointDoc = checkpoints[0]?.file && existsSync(checkpoints[0].file)
+	? JSON.parse(readFileSync(checkpoints[0].file, "utf8"))
+	: null;
+const checkpointPartAState = (checkpointDoc?.fileStates ?? []).find((entry) => entry.path === "continuity-output.txt") ?? null;
+const partAText = `${PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE}\n${PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE}`;
+const allowedPartAHash = new Set([
+	sha256(partAText),
+	sha256(`${partAText}\n`),
+	sha256(partAText.replaceAll("\n", "\r\n")),
+	sha256(`${partAText.replaceAll("\n", "\r\n")}\r\n`),
+]);
+const workspaceFinalPath = result?.missionDir ? join(result.missionDir, "workspace", "continuity-output.txt") : null;
+const workspaceFinalLines = workspaceFinalPath && existsSync(workspaceFinalPath)
+	? readFileSync(workspaceFinalPath, "utf8").replace(/\r\n/g, "\n").replace(/\n+$/, "").split("\n")
+	: [];
+const estimateVsActual = {
+	turn1Initial: {
+		decisionEstimatedInputCeilingTokens: decisions[0]?.technical?.inputCeilingTokens ?? null,
+		actualFirstRequestInputCeilingTokens: firstTurn1Request?.admission?.inputAdmission?.ceiling ?? null,
+		actualFirstRequestBodyBytes: firstTurn1Request?.admission?.bodyBytes ?? null,
+		estimateMinusActualInputCeiling:
+			typeof decisions[0]?.technical?.inputCeilingTokens === "number" &&
+			typeof firstTurn1Request?.admission?.inputAdmission?.ceiling === "number"
+				? decisions[0].technical.inputCeilingTokens - firstTurn1Request.admission.inputAdmission.ceiling
+				: null,
+	},
+	boundaryContinueAlternative: {
+		decisionEstimatedInputCeilingTokens: decisions[1]?.technical?.inputCeilingTokens ?? null,
+		lastTurn1ActualBodyBytes: secondTurn1Request?.admission?.bodyBytes ?? null,
+		admissibleOutputNew: decisions[1]?.economic?.admissibleOutputNew ?? null,
+		admissible: decisions[1]?.economic?.admissible ?? false,
+	},
+	boundaryReducedCandidate: {
+		decisionEstimatedInputCeilingTokens: decisions[1]?.reducedContext?.admission?.inputCeilingTokens ?? null,
+		actualFirstTurn2RequestInputCeilingTokens: firstTurn2Request?.admission?.inputAdmission?.ceiling ?? null,
+		actualFirstTurn2RequestBodyBytes: firstTurn2Request?.admission?.bodyBytes ?? null,
+		estimateMinusActualInputCeiling:
+			typeof decisions[1]?.reducedContext?.admission?.inputCeilingTokens === "number" &&
+			typeof firstTurn2Request?.admission?.inputAdmission?.ceiling === "number"
+				? decisions[1].reducedContext.admission.inputCeilingTokens -
+					firstTurn2Request.admission.inputAdmission.ceiling
+				: null,
+		actualBrokerDecision: firstTurn2Request?.admission?.decision ?? null,
+		handoffCostBytes: typeof decisions[1]?.reducedContext?.admission?.inputCeilingTokens === "number"
+			? decisions[1].reducedContext.admission.inputCeilingTokens -
+				Buffer.byteLength(preparedSpec.turns?.[1]?.prompt ?? "", "utf8") -
+				64
+			: null,
+	},
+	postToolResponses: {
+		turn1PostWriteResponse: {
+			bodyBytes: secondTurn1Request?.admission?.bodyBytes ?? null,
+			inputCeilingTokens: secondTurn1Request?.admission?.inputAdmission?.ceiling ?? null,
+			decision: secondTurn1Request?.admission?.decision ?? null,
+		},
+		turn2PostEditResponse: {
+			bodyBytes: secondTurn2Request?.admission?.bodyBytes ?? null,
+			inputCeilingTokens: secondTurn2Request?.admission?.inputAdmission?.ceiling ?? null,
+			decision: secondTurn2Request?.admission?.decision ?? null,
+		},
+	},
+};
+const boundaryFormula = decisions[1]?.economic?.request7Formula ?? null;
+const boundaryFormulaRecomputed = boundaryFormula
+	? boundaryFormula.maxNewTokens -
+		boundaryFormula.settledNewTokens -
+		boundaryFormula.reservedNewTokens -
+		boundaryFormula.inputCeilingTokens -
+		boundaryFormula.safetyMarginTokens
+	: null;
 const scenarioChecks = {
 	run_exit_0: cliRun.status === 0,
 	status_completed: result?.status === "completed",
@@ -290,6 +385,46 @@ const scenarioChecks = {
 		decisions[1]?.action === "reduce_context" &&
 		decisions[1]?.reducedContext?.accepted === true &&
 		decisions[1]?.technical?.technicalVersusEconomic === "technically_available_economically_inadmissible",
+	boundary_admission_formula_reproducible:
+		Boolean(boundaryFormula) &&
+		boundaryFormulaRecomputed === boundaryFormula.result &&
+		decisions[1]?.economic?.admissibleOutputNew === boundaryFormula.result &&
+		decisions[1]?.economic?.admissible === false &&
+		decisions[1]?.reducedContext?.admission?.admissible === true,
+	turn1_sequence_admitted_without_prewrite_read:
+		turn1Reqs.length === 2 &&
+		firstTurn1Request?.admission?.decision === "admitted" &&
+		secondTurn1Request?.admission?.decision === "admitted" &&
+		turn1ToolEvents.some((event) => event.data?.toolName === "write" && event.data?.path === "continuity-output.txt" && event.data?.isError === false) &&
+		turn1ToolEvents.every((event) => event.data?.toolName !== "read"),
+	turn2_edit_sequence_and_post_tool_response_admitted:
+		turn2Reqs.length === 2 &&
+		firstTurn2Request?.admission?.decision === "admitted" &&
+		secondTurn2Request?.admission?.decision === "admitted" &&
+		turn2ToolEvents.some((event) => event.data?.toolName === "edit" && event.data?.path === "continuity-output.txt" && event.data?.isError === false) &&
+		turn2ToolEvents.every((event) => !(event.data?.toolName === "write" && event.data?.path === "continuity-output.txt")) &&
+		JSON.stringify(workspaceFinalLines) ===
+			JSON.stringify([
+				PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE,
+				PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE,
+				PODA_ECONOMIC_CONTINUITY_PART_B_LINE,
+				PODA_ECONOMIC_CONTINUITY_OK_LINE,
+			]),
+	controller_estimate_compared_with_serialized_body:
+		estimateVsActual.turn1Initial.actualFirstRequestBodyBytes !== null &&
+		typeof estimateVsActual.turn1Initial.estimateMinusActualInputCeiling === "number" &&
+		typeof estimateVsActual.boundaryReducedCandidate.estimateMinusActualInputCeiling === "number" &&
+		estimateVsActual.boundaryReducedCandidate.actualFirstTurn2RequestBodyBytes !== null &&
+		estimateVsActual.boundaryReducedCandidate.actualBrokerDecision === "admitted" &&
+		estimateVsActual.postToolResponses.turn1PostWriteResponse.decision === "admitted" &&
+		estimateVsActual.postToolResponses.turn2PostEditResponse.decision === "admitted",
+	no_cache_assumed:
+		[...turn1Reqs, ...turn2Reqs].every(
+			(record) =>
+				record.usage?.cacheEvidence?.cached === "observed_zero" &&
+				record.usage?.cached === 0 &&
+				record.usage?.newTokens === record.usage?.gross,
+		),
 	checkpoint_preserved_and_handoff_valid:
 		checkpoints.length === 1 &&
 		checkpoints[0]?.controllerOwnedWrite === true &&
@@ -299,7 +434,11 @@ const scenarioChecks = {
 		checkpoints[0]?.mandatoryInstructionsRetainedInHandoff === true &&
 		typeof checkpoints[0]?.file === "string" &&
 		existsSync(checkpoints[0].file) &&
-		checkpoints[0]?.limitation?.includes("Engram"),
+		checkpoints[0]?.limitation?.includes("Engram") &&
+		Boolean(checkpointPartAState?.sha256) &&
+		allowedPartAHash.has(String(checkpointPartAState.sha256).toLowerCase()) &&
+		Array.isArray(checkpointDoc?.mandatoryInstructions) &&
+		checkpointDoc.mandatoryInstructions.every((instruction) => String(checkpointDoc.renderedContext ?? "").includes(String(instruction))),
 	fresh_session_transition:
 		result?.turns?.length === 2 &&
 		result.turns[0]?.nativeSessionId !== result.turns[1]?.nativeSessionId,
@@ -307,11 +446,9 @@ const scenarioChecks = {
 		result?.turns?.[0]?.partialCriteria?.[0]?.passed === true &&
 		result?.turns?.[0]?.partialCriteria?.[0]?.note === "partial_unit_criterion_not_final_acceptance" &&
 		result?.turns?.[1]?.partialCriteria?.[0]?.passed === true,
-	verified_recovery_recorded:
-		(result?.causalRecoveryLedger?.errors ?? []).some(
-			(error) => error.kind === "truncated_tool_call" && error.status === "recovery_verified",
-		) &&
-		result?.causalRecoveryLedger?.terminalConditions?.at(-1)?.immediateCause?.kind === "criteria_satisfied",
+	causal_terminal_satisfied:
+		result?.causalRecoveryLedger?.terminalConditions?.at(-1)?.immediateCause?.kind === "criteria_satisfied" &&
+		(result?.causalRecoveryLedger?.errors ?? []).length === 0,
 	no_real_provider_call:
 		result?.broker?.realProviderCalls === 0 && result?.isolation?.externalInferenceCalls === 0,
 	cleanup_effective:
@@ -338,6 +475,7 @@ const report = {
 	generatedAt: new Date().toISOString(),
 	rehearsal: "economic-continuity-offline",
 	status: passed ? "PASS" : "FAIL",
+	pressureClassification: PODA_ECONOMIC_CONTINUITY_PRESSURE_CLASSIFICATION,
 	checks,
 	scenario: {
 		runId,
@@ -350,12 +488,30 @@ const report = {
 			technicalVersusEconomic: decision.technical.technicalVersusEconomic,
 			admission: decision.economic,
 			reducedAccepted: decision.reducedContext?.accepted ?? null,
+			reducedAdmission: decision.reducedContext?.admission ?? null,
 		})),
-		checkpoints,
-		partialCriteria: (result?.turns ?? []).map((turn) => ({
+		requestSequenceByTurn: (result?.turns ?? []).map((turn) => ({
 			turnNumber: turn.turnNumber,
+			requests: (turn.requestTelemetry ?? []).map((record) => ({
+				requestOrdinal: record.requestOrdinal,
+				bodyBytes: record.admission?.bodyBytes ?? null,
+				inputCeilingTokens: record.admission?.inputAdmission?.ceiling ?? null,
+				decision: record.admission?.decision ?? null,
+				reason: record.admission?.reason ?? null,
+				usage: record.usage ?? null,
+				termination: record.termination ?? null,
+			})),
+			toolEvents: journalEvents
+				.filter((event) => event.type === "tool_event" && event.data?.turn === turn.turnNumber)
+				.map((event) => event.data),
 			partialCriteria: turn.partialCriteria ?? [],
 		})),
+		estimateVsActual,
+		boundaryFormula: {
+			fields: boundaryFormula,
+			recomputed: boundaryFormulaRecomputed,
+		},
+		checkpoints,
 		causalTerminal: result?.causalRecoveryLedger?.terminalConditions?.at(-1) ?? null,
 		causalErrors: (result?.causalRecoveryLedger?.errors ?? []).map((error) => ({
 			errorId: error.errorId,

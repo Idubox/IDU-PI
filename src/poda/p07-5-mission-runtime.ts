@@ -1921,8 +1921,8 @@ export async function runPodaV01Mission(options: {
 								.filter((note) => note !== "two_phase_verdict_pass")
 								.slice(0, 20);
 				const evidenceRefs = [
-					`journal:${journalPath}`,
-					`ledger:${ledgerPath}`,
+					"journal:journal.jsonl",
+					"ledger:ledger.json",
 					`mission-contract:${sha256(spec.missionContract)}`,
 					...(verificationResults.at(-1)?.evidenceRefs ?? []),
 				];

@@ -44,9 +44,9 @@ if ($LASTEXITCODE -ne 0) {
 	throw "Local prepare-continuity-probe command failed with exit code $LASTEXITCODE"
 }
 
-$planPath = Join-Path $OutputDir "poda-economic-continuity-probe-d0.plan.json"
-$missionPath = Join-Path $OutputDir "poda-economic-continuity-probe-d0.mission.json"
-$activationPath = Join-Path $OutputDir "poda-economic-continuity-probe-d0.activation-template.json"
+$planPath = Join-Path $OutputDir "poda-economic-continuity-probe-002-d0.plan.json"
+$missionPath = Join-Path $OutputDir "poda-economic-continuity-probe-002-d0.mission.json"
+$activationPath = Join-Path $OutputDir "poda-economic-continuity-probe-002-d0.activation-template.json"
 $plan = Get-Content -LiteralPath $planPath -Raw | ConvertFrom-Json
 $spec = Get-Content -LiteralPath $missionPath -Raw | ConvertFrom-Json
 $activation = Get-Content -LiteralPath $activationPath -Raw | ConvertFrom-Json
@@ -57,8 +57,8 @@ if ($plan.status -ne "prepared_inactive_ready_for_activation") { throw "Plan is 
 if ($plan.operatorLinked -ne $true) { throw "Plan is not operator-linked." }
 if ($plan.operatorId -ne $OperatorId) { throw "Plan operatorId mismatch." }
 if ($plan.authorizationReference -ne $AuthorizationReference) { throw "Plan authorizationReference mismatch." }
-if ($plan.missionId -ne "poda-economic-continuity-probe-d0") { throw "Plan missionId mismatch." }
-if ($plan.approvalPhrase -ne "APPROVE-ECONOMIC-CONTINUITY-PROBE-BUDGET") { throw "Plan approval phrase mismatch." }
+if ($plan.missionId -ne "poda-economic-continuity-probe-002-d0") { throw "Plan missionId mismatch." }
+if ($plan.approvalPhrase -ne "APPROVE-ECONOMIC-CONTINUITY-PROBE-002-BUDGET") { throw "Plan approval phrase mismatch." }
 if ($plan.missionSpecSha256 -ne $missionSha) { throw "Definitive mission spec hash mismatch." }
 if ($plan.activationTemplateSha256 -ne $activationSha) { throw "Definitive activation template hash mismatch." }
 if ($plan.missionSpecSha256 -ne $plan.definitiveHashes.missionSpecSha256 -or
@@ -150,6 +150,9 @@ if ($null -eq $observedEvidence -or
 if (($spec.missionContract.authorizedPaths -join ",") -ne "continuity-output.txt") {
 	throw "Bound probe authorized paths changed."
 }
+if ((@($spec.executor.tools) -join ",") -ne "write,edit") {
+	throw "Bound probe tools must be write/edit only; no read-before-write tool."
+}
 if ($spec.turns.Count -ne 2 -or
 	$spec.turns[0].workUnitId -ne "continuity-part-a" -or
 	$spec.turns[1].workUnitId -ne "continuity-final" -or
@@ -159,7 +162,7 @@ if ($spec.turns.Count -ne 2 -or
 }
 if ($spec.turns[0].partialCriteria[0].checks[0].containsText -ne "PART_A: status=partial; unit=continuity-part-a; output=continuity-output.txt" -or
 	$spec.turns[1].prompt -notmatch "Do not reconstruct the file from scratch" -or
-	$spec.turns[1].prompt -notmatch "edit tool") {
+	$spec.turns[1].prompt -notmatch "use edit") {
 	throw "Bound probe incremental continuation contract changed."
 }
 $behavioralCommand = @($spec.verification.criteria.commands | Where-Object { $_.id -eq "continuity-final-acceptance" })
@@ -182,11 +185,23 @@ if ($spec.contextAdministration.enabled -ne $true -or
 	($spec.contextAdministration.mandatoryInstructions -join "|") -notmatch "service_window_unpinned") {
 	throw "Bound probe context administration/mandatory instructions changed."
 }
+if ($plan.pressureClassification -ne "experimentally_induced_by_unit1_assignment_context_retained_to_boundary_not_natural_consumption") {
+	throw "Bound probe pressure classification changed."
+}
+$prompt1 = [string]$spec.turns[0].prompt
+$prompt2 = [string]$spec.turns[1].prompt
 if ($spec.workspace.kind -ne "fixture" -or
-	-not $spec.workspace.initialFiles."context-reference.md".Contains("Repeated neutral reference context follows so a large early context creates a real economic transition pressure:") -or
-	-not $spec.workspace.initialFiles."context-reference.md".Contains("PART_A: status=partial; unit=continuity-part-a; output=continuity-output.txt") -or
-	-not $spec.workspace.initialFiles."context-reference.md".Contains("CONTINUITY_OK: final=true; preserved=PART_A,PART_B")) {
-	throw "Bound probe fixture reference/protocol contract changed."
+	((@($spec.workspace.initialFiles.PSObject.Properties.Name) -join ",") -ne "README.md") -or
+	[Text.Encoding]::UTF8.GetByteCount($prompt1) -le 4000 -or
+	-not $prompt1.Contains("Do not read any file before writing") -or
+	-not $prompt1.Contains("Experimental neutral assignment context carried with work unit 1 to induce boundary economic pressure") -or
+	-not $prompt1.Contains("PART_A: status=partial; unit=continuity-part-a; output=continuity-output.txt") -or
+	-not $prompt1.Contains("PROGRESS: completed=PART_A; pending=PART_B,CONTINUITY_OK") -or
+	$prompt2.Contains("Experimental neutral assignment context carried with work unit 1") -or
+	-not $prompt2.Contains("PART_B: status=complete; unit=continuity-final; preserved=PART_A") -or
+	-not $prompt2.Contains("CONTINUITY_OK: final=true; preserved=PART_A,PART_B") -or
+	$prompt2 -notmatch "Do not reconstruct the file from scratch") {
+	throw "Bound probe boundary-pressure prompt/protocol contract changed."
 }
 if ($spec.upstream.mode -ne "real_provider" -or $spec.upstream.activation -ne $null) {
 	throw "Bound probe must remain real_provider and inactive."
@@ -219,7 +234,7 @@ $bindingValidation = [ordered]@{
 	activationTemplateSha256 = $activationSha
 	policySha256 = $plan.policySha256
 	budget = $plan.budget
-	pressureClassification = "experimentally_induced_by_large_context_reference_fixture"
+	pressureClassification = $plan.pressureClassification
 	reasoningProfileId = $plan.reasoningProfile.profileId
 	requestedEffort = "off"
 	wireParameter = $spec.executor.reasoning.requested.wireParameter
@@ -241,6 +256,6 @@ Write-Output "  revision: $ApprovedRevision"
 Write-Output "  missionSpecSha256: $missionSha"
 Write-Output "  activationTemplateSha256: $activationSha"
 Write-Output "  reasoning profile: $($plan.reasoningProfile.profileId) (off; Probe 002 validated, effective effort unknown)"
-Write-Output "  pressure classification: experimentally induced by large context-reference fixture"
+Write-Output "  pressure classification: $($plan.pressureClassification)"
 Write-Output "  behavioral acceptance: $($behavioralCommand[0].id)"
 Write-Output "No real authorization was created and the mission was not run."

@@ -111,28 +111,45 @@ explicit future mission authorization and always remains untrusted input; it nev
 repository, executes candidate code, or reactivates R5 authorization. Compile compatibility was
 verified against the preserved contract modules (`compile-check.json`).
 
-## 6. Inactive economic-continuity probe (I)
+## 6. Inactive economic-continuity probe 002 (I)
 
-One small independent inactive probe is prepared via
-`idu-pi poda mission prepare-continuity-probe`:
+Probe 001 (RunId `poda-economic-continuity-probe-20261216-01`) failed as an experimental design
+failure, not model incapability: its large pre-write fixture read made request 2 exceed
+precautionary admission (`15000 - 1462 - 13486 - 128 = -76`) before PART_A existed, so the
+controller never reached its dispatch boundary. Probe 001 is preserved intact under
+`C:\Users\elmas\poda-runs\p07-5\economic-continuity-probe\preserved-probe-001-20261216`
+(54 files, 598623 bytes, manifest SHA-256
+`f2691bc191819213a496fbf7459b794f38570eedb32281306d82f6e098f5498c`); its session transition was
+not tested and no claim about it is made.
 
-- Mission ID `poda-economic-continuity-probe-d0`, two turns/processes, 50k gross / 15k new tokens,
-  240s, 40 native events, $0 additional, 1pp/0.5pp caps, 20/25 reserves, reasoning `off`.
-- Covers a small initial `PART_A` partial-state write (`PART_A` + `PROGRESS` lines), a controller
-  economic checkpoint/session transition that preserves file hash and mandatory instructions, and
-  an incremental `edit` continuation appending the exact `PART_B` continuation-state and
-  `CONTINUITY_OK` final-state protocol lines.
-- Independent behavioral acceptance (`continuity-final-acceptance`) parses the sequential state
-  protocol, rejects marker-only/duplicate/reordered output and checks preserved-PART_A semantics;
-  it does not accept marker presence alone.
-- Pressure classification: the large neutral `context-reference.md` fixture **experimentally
-  induces** the economic transition pressure; it does not arise from natural discovery consumption.
-- Operational handoff: `scripts/poda-p07-5/bind-continuity-probe-authorization.ps1`,
-  `scripts/poda-p07-5/test-continuity-probe-preinference.ps1` and the external operator procedure
-  prepared under `poda-runs/p07-5/economic-continuity-probe/`.
-- Prepared artifacts are inactive (`prepared_pending_operator_authorization` or ready-for-activation
-  after manual binding), `futureHumanAuthorizationRequired: true`, `approvalPhrase:
-  APPROVE-ECONOMIC-CONTINUITY-PROBE-BUDGET`, no real authorization created and not executed.
+The corrected inactive probe is prepared via `idu-pi poda mission prepare-continuity-probe`:
+
+- Mission ID `poda-economic-continuity-probe-002-d0`, unchanged budget (2 turns, 2 processes,
+  50000 gross / 15000 new, 240s, 40 events, $0, 1pp/0.5pp caps, 20/25 reserves), reasoning `off`.
+- Unit 1 exposes only `write`/`edit` tools (no pre-write `read`) and writes the exact PART_A +
+  PROGRESS lines immediately; no large workspace fixture is read before writing. The large neutral
+  assignment context is carried in work unit 1's prompt and retained in session history, creating
+  boundary pressure only after PART_A completes and verifies.
+- At the dispatch boundary the controller compares continuing the current session against a
+  selective checkpoint + fresh session using its real admission rules. The offline rehearsal uses
+  realistic provider usage (no cache assumption), checks the full per-unit request sequence
+  including post-tool responses, and records controller estimate vs serialized broker body and
+  handoff cost.
+- Unit 2 must preserve the two PART_A lines and `edit`-append the exact PART_B and CONTINUITY_OK
+  protocol lines; independent behavioral acceptance (`continuity-final-acceptance`) parses the
+  complete sequential state protocol and rejects marker-only/duplicate/reordered output.
+- Pressure classification remains experimentally induced:
+  `experimentally_induced_by_unit1_assignment_context_retained_to_boundary_not_natural_consumption`.
+- New identifiers: RunId `poda-economic-continuity-probe-20261216-02`, authorization reference
+  `PODA-ECONOMIC-CONTINUITY-PROBE-002`, approval phrase
+  `APPROVE-ECONOMIC-CONTINUITY-PROBE-002-BUDGET`; prepared artifacts remain inactive and no real
+  authorization is created or executed.
+- Operational handoff scripts: `bind-continuity-probe-authorization.ps1`,
+  `test-continuity-probe-preinference.ps1`, `evaluate-economic-continuity-evidence.mjs`,
+  `reproduce-probe001-failure.mjs`; procedures are under
+  `poda-runs/p07-5/economic-continuity-probe/`.
+- Post-run evidence evaluation always writes a complete summary for PASS and FAIL and exits
+  non-zero on failure; a functional failure is never converted to success.
 
 ## 7. Offline verification (H)
 
@@ -144,7 +161,14 @@ One small independent inactive probe is prepared via
   `test/poda-p07-5-planning-and-checkpoint.test.ts`.
 - Integral offline rehearsals: `scripts/poda-p07-5/run-observer-offline.mjs` and
   `scripts/poda-p07-5/run-economic-continuity-offline.mjs` (real Pi + Docker + simulated provider;
-  zero real provider calls, no repository apply, no real authorization).
+  zero real provider calls, no repository apply, no real authorization). The economic rehearsal
+  also verifies the full unit request sequences, post-tool responses, controller estimate vs
+  serialized broker body comparison, handoff cost and no-cache assumptions.
+- Exact Probe 001 failure reproduction with read-before-write:
+  `scripts/poda-p07-5/reproduce-probe001-failure.mjs` reproduces request 2 rejection with the
+  observed body/input ceiling and formula `-76`.
+- PASS/FAIL evidence export: `scripts/poda-p07-5/evaluate-economic-continuity-evidence.mjs` writes
+  a complete summary in both outcomes.
 
 Constraints preserved: no R6, no experimental inference, no real authorization, no budget increase,
 no main/global configuration change, no auto-apply/merge, no Astra/Claude,

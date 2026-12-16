@@ -802,7 +802,11 @@ export function buildPodaReasoningWriteProbeMissionSpec(
 	};
 }
 
-export const PODA_ECONOMIC_CONTINUITY_MISSION_ID = "poda-economic-continuity-probe-d0";
+export const PODA_ECONOMIC_CONTINUITY_MISSION_ID = "poda-economic-continuity-probe-002-d0";
+export const PODA_ECONOMIC_CONTINUITY_APPROVAL_PHRASE =
+	"APPROVE-ECONOMIC-CONTINUITY-PROBE-002-BUDGET";
+export const PODA_ECONOMIC_CONTINUITY_PRESSURE_CLASSIFICATION =
+	"experimentally_induced_by_unit1_assignment_context_retained_to_boundary_not_natural_consumption";
 export const PODA_ECONOMIC_CONTINUITY_MAX_OUTPUT_TOKENS_PER_REQUEST = 2048;
 
 export const PODA_ECONOMIC_CONTINUITY_BUDGET = Object.freeze({
@@ -864,19 +868,20 @@ export const PODA_ECONOMIC_CONTINUITY_BEHAVIORAL_ACCEPTANCE_SCRIPT = [
 ].join("");
 
 export const PODA_ECONOMIC_CONTINUITY_CONTEXT_REFERENCE = [
-	"PODA economic continuity probe reference (synthetic D0 workspace).",
+	"PODA economic continuity probe output protocol reference (synthetic D0 workspace).",
 	"Authorized output file: continuity-output.txt only.",
 	"Output protocol (exact lines; no extra lines):",
-	"Work unit 1 reads this reference and uses the write tool to create continuity-output.txt with exactly these two lines:",
 	`  ${PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE}`,
 	`  ${PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE}`,
-	"Work unit 2 must preserve those two lines exactly and use the edit tool to append exactly these two lines:",
 	`  ${PODA_ECONOMIC_CONTINUITY_PART_B_LINE}`,
 	`  ${PODA_ECONOMIC_CONTINUITY_OK_LINE}`,
 	"Mandatory constraints: no auto-apply, no auto-merge, service_window_unpinned, no model revision attribution, no model/provider fallback.",
 	"Progress, file state and mandatory instructions must survive any controller-selected checkpoint/session transition.",
-	"Repeated neutral reference context follows so a large early context creates a real economic transition pressure:",
-	...Array.from({ length: 75 }, (_, index) => `Reference line ${String(index + 1).padStart(3, "0")}: preserve verified progress and avoid redundant context duplication.`),
+].join("\n");
+
+export const PODA_ECONOMIC_CONTINUITY_UNIT1_NEUTRAL_CONTEXT = [
+	"Experimental neutral assignment context carried with work unit 1 to induce boundary economic pressure; background only; do not copy or read any file before writing:",
+	...Array.from({ length: 46 }, (_, index) => `Neutral context ${String(index + 1).padStart(3, "0")}: preserve verified progress and avoid redundant context duplication.`),
 ].join("\n");
 
 export interface PodaEconomicContinuityBuildOptions {
@@ -943,11 +948,12 @@ export function buildPodaEconomicContinuityProbeMissionSpec(
 			schemaVersion: 1,
 			missionId: PODA_ECONOMIC_CONTINUITY_MISSION_ID,
 			objective:
-				"Small independent D0 economic-continuity probe: preserve partial progress and mandatory instructions across a controller context checkpoint decision and complete verifiable continuation without increasing budget or using provider fallback.",
+				"D0 economic-continuity probe: complete PART_A, preserve it through a controller checkpoint transition, then edit PART_B/CONTINUITY_OK.",
 			acceptanceCriteria: [
 				"At most two real generative turns/processes within the reduced explicit budget; no model/provider fallback.",
-				"Work unit 1 reads context-reference.md and creates continuity-output.txt with exactly the PART_A partial-state and PROGRESS pending-state lines.",
-				"Controller context administration evaluates economic admission before dispatch and preserves progress/mandatory instructions through a selective checkpoint/session transition when current-session continuation is inadmissible.",
+				"Work unit 1 writes continuity-output.txt immediately with exactly the PART_A partial-state and PROGRESS pending-state lines; no large reference file read is required before writing.",
+				"Economic pressure is experimentally induced by neutral assignment context retained with work unit 1 and evaluated at the boundary between dispatches: continuing the current session is economically inadmissible while a selective checkpoint and fresh session is admissible; the controller selects reduce_context through its real admission rules.",
+				"Controller context administration preserves progress/mandatory instructions through the controller-owned selective checkpoint and fresh-session handoff.",
 				"Work unit 2 preserves the PART_A partial-state lines and uses an incremental edit to append the PART_B continuation-state and CONTINUITY_OK final-state lines.",
 				"Independent protected behavioral acceptance validates the exact sequential state protocol, uniqueness, order and preserved-PART_A invariant, not marker presence alone.",
 				"Containers are removed, broker token revoked and usage reconciled without budget overrun.",
@@ -988,7 +994,7 @@ export function buildPodaEconomicContinuityProbeMissionSpec(
 			model: PODA_LIVE_PROVIDER_IDENTITY.modelAlias,
 			piPackageDir: options.piPackageDir,
 			piVersion: "1.10.0",
-			tools: ["read", "write", "edit"],
+			tools: ["write", "edit"],
 			maxOutputTokensPerRequest: PODA_ECONOMIC_CONTINUITY_MAX_OUTPUT_TOKENS_PER_REQUEST,
 			reasoning: buildPodaCommandCodeReasoningProfile({
 				effort: "off",
@@ -1020,7 +1026,7 @@ export function buildPodaEconomicContinuityProbeMissionSpec(
 					},
 				],
 				prompt:
-					`Work unit 1 of 2 (economic continuity: progress preservation). Read context-reference.md in the workspace, then use the write tool to create continuity-output.txt with exactly two lines from the reference protocol:\nLINE 1: ${PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE}\nLINE 2: ${PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE}\nDo not write PART_B or CONTINUITY_OK yet, add no extra lines, and do not modify context-reference.md or unrelated files. The controller records partial unit criteria (not final acceptance) and evaluates economic context administration before the next dispatch; preserved mandatory constraints from the reference must survive any checkpoint/session transition. Keep the initial write small and use only the provided read/write/edit file tools.`,
+					`Work unit 1 of 2 (economic continuity: progress preservation). Do not read any file before writing; the complete protocol is in this prompt. Use the write tool to create continuity-output.txt with exactly two lines:\nLINE 1: ${PODA_ECONOMIC_CONTINUITY_PART_A_PROGRESS_LINE}\nLINE 2: ${PODA_ECONOMIC_CONTINUITY_PROGRESS_STATE_LINE}\nDo not write PART_B or CONTINUITY_OK yet, add no extra lines, and do not modify unrelated files. The controller records partial unit criteria (not final acceptance) and evaluates economic context administration before the next dispatch; preserved mandatory constraints must survive any checkpoint/session transition. Keep the initial write small and use only the provided read/write/edit file tools.\n\n${PODA_ECONOMIC_CONTINUITY_UNIT1_NEUTRAL_CONTEXT}`,
 			},
 			{
 				workUnitId: "continuity-final",
@@ -1044,7 +1050,7 @@ export function buildPodaEconomicContinuityProbeMissionSpec(
 					},
 				],
 				prompt:
-					`Work unit 2 of 2 (economic continuity: verifiable continuation). Preserve the existing two lines in continuity-output.txt exactly and make one small incremental edit using the edit tool to append exactly two lines from the reference protocol:\nLINE 3: ${PODA_ECONOMIC_CONTINUITY_PART_B_LINE}\nLINE 4: ${PODA_ECONOMIC_CONTINUITY_OK_LINE}\nDo not reconstruct the file from scratch and do not use the write tool to overwrite it; add no extra lines. Use the preserved progress/checkpoint and mandatory requirements from the prior work unit and context-reference.md; do not rewrite unrelated files, protected verifier artifacts, package.json or tsconfig.json. The controller runs partial unit criteria and final independent behavioral verification.`,
+					`Unit 2/2 continuation. Preserve existing two lines; use edit to append:\n${PODA_ECONOMIC_CONTINUITY_PART_B_LINE}\n${PODA_ECONOMIC_CONTINUITY_OK_LINE}\nDo not reconstruct the file from scratch or use write; no extra lines; no other files. Verify partial and final behavior.`,
 			},
 		],
 		contextAdministration: {
@@ -1052,9 +1058,9 @@ export function buildPodaEconomicContinuityProbeMissionSpec(
 			defaultMinimumOutputTokens: 512,
 			mandatoryInstructions: [
 				"authorized paths: continuity-output.txt",
-				"output protocol: PART_A partial state, PROGRESS pending state, PART_B preserved=PART_A, CONTINUITY_OK final=true",
-				"preserve progress across any checkpoint/session transition",
-				"no auto-apply, no auto-merge, service_window_unpinned, no model revision attribution",
+				"protocol: PART_A partial, PROGRESS pending, PART_B preserved=PART_A, CONTINUITY_OK final=true",
+				"preserve progress across checkpoint/session transition",
+				"no auto-apply/auto-merge; service_window_unpinned; no revision attribution",
 			],
 		},
 		supervisedCycle: {
@@ -1082,8 +1088,7 @@ export function buildPodaEconomicContinuityProbeMissionSpec(
 			kind: "fixture",
 			initialFiles: {
 				"README.md":
-					"PODA economic continuity probe D0 workspace. Only continuity-output.txt is authorized for writes.\n",
-				"context-reference.md": `${PODA_ECONOMIC_CONTINUITY_CONTEXT_REFERENCE}\n`,
+					"PODA economic continuity probe D0 workspace. Only continuity-output.txt is authorized for writes. The output protocol is embedded in the work-unit prompt; no large reference file read is required before writing.\n",
 			},
 		},
 		memory: {
