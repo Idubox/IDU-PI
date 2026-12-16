@@ -14,6 +14,7 @@ import {
 	mkdirSync,
 	readFileSync,
 	readdirSync,
+	rmSync,
 	statSync,
 	writeFileSync,
 } from "node:fs";
@@ -128,8 +129,26 @@ export interface PodaDockerContainerSummary {
 	readonly exitCode: number | null;
 }
 
+/**
+ * Pi 1.10.0 resources that a mission never loads. `--no-extensions` drops the
+ * discovered, configured and built-in extensions (only an explicit `-e`, which
+ * PODA never passes, would still load). `--no-approve` ignores the project's own
+ * `.pi` settings, extensions and system prompt files, which the agent can write.
+ * The executor identity of an authorization covers this list.
+ */
+export const PODA_PI_LAUNCH_ISOLATION_FLAGS: readonly string[] = Object.freeze([
+	"--no-skills",
+	"--no-prompt-templates",
+	"--no-context-files",
+	"--no-mcp",
+	"--no-themes",
+	"--no-extensions",
+	"--no-approve",
+]);
+
 export interface PodaDockerPiTurnEvidence {
 	readonly schemaVersion: 1;
+	readonly launchIsolationFlags?: readonly string[];
 	readonly turn: number;
 	readonly nativeActivityEventsObserved?: number;
 	readonly nativeActivityEventSemantics?: string;
@@ -487,9 +506,18 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 				harnessVersion: pkg.version,
 			});
 		}
-		mkdirSync(this.agentDir, { recursive: true });
 		mkdirSync(this.sessionDir, { recursive: true });
 		mkdirSync(this.options.workspacePath, { recursive: true });
+		this.resetAgentDir();
+	}
+
+	/**
+	 * Pi trusts its own configuration directory, and the agent's tools can write
+	 * to it. Every process starts from the controller's files only.
+	 */
+	private resetAgentDir(): void {
+		rmSync(this.agentDir, { recursive: true, force: true });
+		mkdirSync(this.agentDir, { recursive: true });
 		this.writeModelsConfig();
 		this.writePiSettingsConfig();
 	}
@@ -571,7 +599,7 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 		const modulePath = join(this.options.piPackageDir, "dist", "core", "settings-manager.js");
 		const imported = (await import(pathToFileURL(modulePath).href)) as {
 			SettingsManager?: {
-				create: (cwd: string, agentDir?: string) => {
+				create: (cwd: string, agentDir?: string, options?: { projectTrusted?: boolean }) => {
 					getRetrySettings: () => { enabled: boolean; maxRetries: number };
 					getProviderRetrySettings: () => { maxRetries?: number | null };
 				};
@@ -580,7 +608,10 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 		if (!imported.SettingsManager || typeof imported.SettingsManager.create !== "function") {
 			throw new Error("Pi SettingsManager is unavailable; cannot verify effective retry configuration");
 		}
-		const manager = imported.SettingsManager.create(this.options.workspacePath, this.agentDir);
+		const manager = imported.SettingsManager.create(this.options.workspacePath, this.agentDir, {
+			// Same trust as the launch flags.
+			projectTrusted: false,
+		});
 		const retry = manager.getRetrySettings();
 		const provider = manager.getProviderRetrySettings();
 		const effective = {
@@ -960,6 +991,7 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 		};
 
 		try {
+			this.resetAgentDir();
 			piRetryEffectiveConfig = await this.effectivePiRetryConfig();
 			const image = await this.resolveImage();
 			const mounts: Array<{ source: string; target: string; readOnly: boolean }> = [
@@ -1000,12 +1032,7 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 				"/session",
 				"--session-id",
 				sessionId,
-				"--no-skills",
-				"--no-prompt-templates",
-				"--no-context-files",
-				"--no-mcp",
-				"--no-themes",
-				"--approve",
+				...PODA_PI_LAUNCH_ISOLATION_FLAGS,
 				"-t",
 				this.options.tools.join(","),
 				"--",
@@ -1178,6 +1205,7 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 		const contextObservation = buildContextObservation(observations);
 		const evidence: PodaDockerPiTurnEvidence = {
 			schemaVersion: 1,
+			launchIsolationFlags: PODA_PI_LAUNCH_ISOLATION_FLAGS,
 			turn,
 			nativeActivityEventsObserved: nativeActivityEvents,
 			nativeActivityEventSemantics: "unique_assistant_message_end_plus_unique_tool_call",

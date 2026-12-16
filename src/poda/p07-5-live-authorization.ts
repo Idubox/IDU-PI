@@ -29,6 +29,7 @@ import {
 	type PodaBuildIdentity,
 	type PodaExpectedBuildIdentity,
 } from "./p07-5-build-identity.js";
+import { PODA_PI_LAUNCH_ISOLATION_FLAGS } from "./p07-5-docker-pi-executor.js";
 import type { PodaV01MissionSpec } from "./p07-5-mission-runtime.js";
 import type { QuotaSnapshot } from "../types.js";
 
@@ -153,6 +154,7 @@ export function computePodaSpecBindings(params: {
 			maxOutputTokensPerRequest: spec.executor.maxOutputTokensPerRequest ?? null,
 			reasoningProfile: spec.executor.reasoning ?? null,
 			dependencySourceDir: spec.executor.dependencySourceDir ?? null,
+			launchIsolationFlags: PODA_PI_LAUNCH_ISOLATION_FLAGS,
 		}),
 		providerAccountSha256: sha256Canonical({
 			provider: activation.provider.provider,
