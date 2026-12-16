@@ -36,7 +36,7 @@ const server = https.createServer(
 				return;
 			}
 			if (mode === 'http_error') {
-				res.writeHead(503, { 'content-type': 'text/plain' });
+				res.writeHead(503, { 'content-type': 'text/plain', 'retry-after': '7' });
 				res.end('PROVIDER_PRIVATE_BODY_MARKER_9f3a');
 				return;
 			}

@@ -610,6 +610,13 @@ function sanitizeTransportReason(value) {
   return text.slice(0, 160);
 }
 
+// Seconds or an HTTP date. Anything else is not a wait that we can respect.
+function retryAfterMs(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const ms = /^\d+$/.test(value.trim()) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+  return Number.isFinite(ms) ? Math.max(0, ms) : null;
+}
+
 function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
   return new Promise((resolve) => {
     let finished = false;
@@ -622,6 +629,8 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
     let requestSent = false;
     let responseHeadersReceived = false;
     let firstByteReceived = false;
+    let lastChunkAt = 0;
+    let longestStreamGapMs = 0;
     let proxyConnectOk = false;
     let tlsHandshakeOk = false;
     let usageObserved = false;
@@ -662,6 +671,7 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
       requestSent,
       responseHeadersReceived,
       firstByteReceived,
+      longestStreamGapMs: firstByteReceived ? longestStreamGapMs : null,
       usageObserved,
       streamingObserved: chunks > 0,
       failurePhase
@@ -1036,7 +1046,8 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
         responseHeadersReceived = true;
         providerResponsesReceived += 1;
         const statusCode = upstream.statusCode || 0;
-        markPhase('provider_headers_received', { statusCode });
+        const retryAfter = retryAfterMs(upstream.headers['retry-after']);
+        markPhase('provider_headers_received', { statusCode, ...(retryAfter === null ? {} : { retryAfterMs: retryAfter }) });
         if (statusCode >= 400) {
           let errorBytes = 0;
           upstream.on('data', (chunk) => { errorBytes = Math.min(65536, errorBytes + chunk.length); });
@@ -1061,7 +1072,8 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
           if (!firstByteReceived) {
             firstByteReceived = true;
             markPhase('first_byte_received');
-          }
+          } else longestStreamGapMs = Math.max(longestStreamGapMs, Date.now() - lastChunkAt);
+          lastChunkAt = Date.now();
           if (raw.length < 2 * 1024 * 1024) raw += chunk.toString('utf8');
           chunks += 1;
           try { res.write(chunk); } catch (_) {}
@@ -1356,6 +1368,8 @@ export interface PodaRealTransportEvidence {
 	readonly requestSent: boolean;
 	readonly responseHeadersReceived: boolean;
 	readonly firstByteReceived: boolean;
+	/** Longest wait between two parts of the answer. Null before the first one. */
+	readonly longestStreamGapMs?: number | null;
 	readonly usageObserved: boolean;
 	readonly streamingObserved: boolean;
 	readonly failurePhase: string | null;

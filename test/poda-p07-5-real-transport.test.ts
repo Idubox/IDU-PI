@@ -12,6 +12,7 @@ import {
 	type PodaBrokerAccountingRecord,
 	type PodaOperationalBroker,
 } from "../src/poda/p07-5-operational-broker.js";
+import { podaProviderSampleFromBrokerRecord } from "../src/poda/survival/broker-samples.js";
 
 function sleep(ms: number): Promise<void> {
 	return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
@@ -369,6 +370,7 @@ test("P07.5 real transport exercises CONNECT/TLS/HTTP/SSE successfully and isola
 		const providerError = records3[records3.length - 1];
 		assert.equal(providerError.status, "failed");
 		assert.match(String(providerError.reason ?? ""), /provider_http_status: provider_status_503/);
+		assert.equal(podaProviderSampleFromBrokerRecord(providerError)?.retryAfterMs, 7000);
 		assert.equal(providerError.requestSent, true);
 		assert.equal(providerError.responseHeadersReceived, true);
 		assert.equal(providerError.settlement, "conservative_reservation_charge");
