@@ -169,6 +169,32 @@ export function renderObserverTerminal() { return "incomplete"; }
 export function renderObserverHtml() { return "incomplete"; }
 // Deliberately incomplete attempt 1: missing model/render/html/test files and required surfaces.
 `;
+const r6Unit1Model = `// @ts-nocheck
+export function known(value) { return { known: true, value }; }
+export function unknown() { return { known: false, value: null }; }
+export const observerHelperFixture = "${"helper-foundation ".repeat(20)}";
+// __R6_HELPERS_END__
+`;
+const r6Unit2View = `export function buildObserverView(input) { return { schemaVersion: 1, input, appliedEventKeys: [] }; }
+// __R6_HELPERS_END__
+`;
+const r6Unit3Event = `export function applyJournalEvent(view, event) { return view; }
+// __R6_HELPERS_END__
+`;
+const r6RenderStub = pad("export function renderObserverTerminal(view) { return \"\"; }", 600);
+const r6HtmlStub = pad("export function renderObserverHtml(view) { return \"\"; }", 600);
+const r6TestStub = `// @ts-nocheck
+import test from "node:test";
+import assert from "node:assert/strict";
+import { buildObserverView, applyJournalEvent, renderObserverHtml } from "../src/poda/observer/index.js";
+test("observer fixture behavior", () => {
+  const view = buildObserverView({});
+  assert.equal(typeof view, "object");
+  assert.equal(typeof applyJournalEvent(view, { type: "tool_event", toolCallId: "call-1", toolName: "read", path: "README.md", isError: false }), "object");
+  assert.equal(typeof renderObserverHtml(view), "string");
+});
+// ${"controlled offline fixture test padding ".repeat(12)}
+`;
 
 const now = Date.now();
 const resetsAt = new Date(now + 4 * 86_400_000).toISOString();
@@ -457,6 +483,223 @@ const scenarios = {};
 	});
 }
 
+// Scenario D: two-turn boundary transition where the fresh-session unit must still read its
+// bounded range after the checkpoint handoff, then resume incremental work without losing
+// mandatory instructions. The fixture is intentionally partial so final acceptance fails; the
+// economic boundary, checkpoint, fresh session and post-transition read are what this scenario checks.
+{
+	let r6BigModelTs = validObserverTs;
+	while (Buffer.byteLength(r6BigModelTs, "utf8") < 17_500) {
+		r6BigModelTs += "\n// untrusted checkpoint fixture padding for economic boundary geometry";
+	}
+	const spec = buildScenarioSpec("economic-fresh-read-resume", {
+		turns: JSON.parse(JSON.stringify(preparedSpec.turns.slice(0, 2))),
+		supervisedCycle: { enabled: true, maxAttempts: 2, maxFeedbackChars: 4000 },
+		budgetOverride: {
+			maxTurns: 2,
+			maxGenerativeProcesses: 2,
+			maxGrossTokens: 120_000,
+			maxNewTokens: 47_800,
+			maxWallClockMs: 180_000,
+			maxNativeActivityEvents: 30,
+		},
+		script: [
+			{
+				type: "tool_calls",
+				toolCalls: [
+					{
+						id: "call_fresh_u1_read",
+						name: "read",
+						arguments: { path: "src/poda/poda-observer-contract.ts", offset: 1, limit: 53 },
+					},
+				],
+				usage: { input: 1456, cached: 0, output: 25 },
+			},
+			{
+				type: "tool_calls",
+				toolCalls: [
+					{
+						id: "call_fresh_u1_write",
+						name: "write",
+						arguments: { path: "src/poda/observer/observer-model.ts", content: r6BigModelTs },
+					},
+				],
+				usage: { input: 6400, cached: 0, output: 4400 },
+			},
+			{
+				type: "message",
+				text: "Unit 1 recorded the partial helper/model checkpoint before boundary pressure.",
+				usage: { input: 6800, cached: 0, output: 20 },
+			},
+			{
+				type: "tool_calls",
+				toolCalls: [
+					{
+						id: "call_fresh_u2_read",
+						name: "read",
+						arguments: { path: "src/poda/poda-observer-contract.ts", offset: 55, limit: 158 },
+					},
+				],
+				usage: { input: 3300, cached: 0, output: 25 },
+			},
+			{
+				type: "tool_calls",
+				toolCalls: [
+					{
+						id: "call_fresh_u2_edit",
+						name: "edit",
+						arguments: {
+							path: "src/poda/observer/observer-model.ts",
+							oldText: "export { buildObserverView, applyJournalEvent, renderObserverTerminal, renderObserverHtml };",
+							newText:
+								"export { buildObserverView, applyJournalEvent, renderObserverTerminal, renderObserverHtml };\n// export function buildObserverView\n// export function applyJournalEvent",
+						},
+					},
+				],
+				usage: { input: 4900, cached: 0, output: 160 },
+			},
+			{
+				type: "message",
+				text: "Fresh session read the bounded range and resumed incremental work.",
+				usage: { input: 5200, cached: 0, output: 20 },
+			},
+		],
+	});
+	scenarios.economicFreshReadResume = runScenario("economic-fresh-read-resume", spec, "failed", (result) => {
+		const journalPath = result?.missionDir ? join(result.missionDir, "journal.jsonl") : null;
+		const events = journalPath && existsSync(journalPath)
+			? readFileSync(journalPath, "utf8").split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line))
+			: [];
+		const turns = result?.turns ?? [];
+		const decisions = result?.contextAdministration?.decisions ?? [];
+		const reduceDecision = decisions[1] ?? null;
+		const formula = reduceDecision?.economic?.request7Formula ?? null;
+		const recomputed = formula
+			? formula.maxNewTokens -
+				formula.settledNewTokens -
+				formula.reservedNewTokens -
+				formula.inputCeilingTokens -
+				formula.safetyMarginTokens
+			: null;
+		const checkpoints = result?.contextAdministration?.checkpoints ?? [];
+		const cpDoc =
+			checkpoints[0]?.file && existsSync(checkpoints[0].file)
+				? JSON.parse(readFileSync(checkpoints[0].file, "utf8"))
+				: null;
+		const turn2Events = events.filter((event) => event.type === "tool_event" && event.data?.turn === 2);
+		return {
+			first_dispatch_continue_and_existing_session:
+				decisions[0]?.action === "continue_session" &&
+				turns.length === 2 &&
+				turns[0]?.nativeSessionId &&
+				turns[0]?.nativeSessionId !== turns[1]?.nativeSessionId,
+			organic_reduce_context_boundary:
+				reduceDecision?.action === "reduce_context" &&
+				reduceDecision?.technical?.technicalVersusEconomic === "technically_available_economically_inadmissible" &&
+				reduceDecision?.economic?.admissible === false &&
+				reduceDecision?.reducedContext?.accepted === true &&
+				reduceDecision?.reducedContext?.admission?.admissible === true &&
+				formula !== null &&
+				recomputed === formula.result &&
+				reduceDecision?.economic?.admissibleOutputNew === formula.result,
+			checkpoint_progress_and_mandatory_instructions:
+				checkpoints.length === 1 &&
+				checkpoints[0]?.controllerOwnedWrite === true &&
+				checkpoints[0]?.handoffCoverageComplete === true &&
+				checkpoints[0]?.mandatoryInstructionsRetainedInHandoff === true &&
+				Boolean(cpDoc?.renderedContext?.includes("authorized paths: src/poda/observer/**")) &&
+				Boolean(cpDoc?.renderedContext?.includes("observer remains passive and read-only")) &&
+				Boolean(cpDoc?.fileStates?.some((entry) => entry.path === "src/poda/observer/observer-model.ts")),
+			fresh_prompt_keeps_read_directive:
+				preparedSpec.turns[1]?.prompt?.includes(
+					"after a fresh-session checkpoint transition no prior read content is held, so read every listed range",
+				) === true,
+			fresh_read_then_resumed_edit:
+				turn2Events.some(
+					(event) =>
+						event.data?.toolName === "read" &&
+						event.data?.path === "src/poda/poda-observer-contract.ts" &&
+						event.data?.isError === false,
+				) &&
+				turn2Events.some(
+					(event) =>
+						event.data?.toolName === "edit" &&
+						event.data?.path === "src/poda/observer/observer-model.ts" &&
+						event.data?.isError === false,
+				),
+			unit2_partial_criteria_passed:
+				(turns[1]?.partialCriteria ?? []).some(
+					(criterion) => criterion.criterionId === "unit-2-buildObserverView" && criterion.passed === true,
+				),
+			cleanup_effective:
+				(result?.containers ?? []).every((container) => container.containerRemoved === true) &&
+				result?.isolation?.leftoversFound === false &&
+				result?.cleanup?.effective === true,
+		};
+	});
+}
+
+// Scenario E: both continuing and a fresh reduced context are inadmissible -> controlled stop.
+{
+	const spec = buildScenarioSpec("economic-controlled-stop", {
+		turns: JSON.parse(JSON.stringify(preparedSpec.turns.slice(0, 2))),
+		supervisedCycle: { enabled: true, maxAttempts: 2, maxFeedbackChars: 4000 },
+		budgetOverride: {
+			maxTurns: 2,
+			maxGenerativeProcesses: 2,
+			maxGrossTokens: 30_000,
+			maxNewTokens: 12_000,
+			maxWallClockMs: 120_000,
+			maxNativeActivityEvents: 20,
+		},
+		script: [
+			{
+				type: "tool_calls",
+				toolCalls: [
+					{
+						id: "call_stop_unit1_write",
+						name: "write",
+						arguments: { path: "src/poda/observer/observer-model.ts", content: r6Unit1Model },
+					},
+				],
+				usage: { input: 2000, cached: 0, output: 60 },
+			},
+			{
+				type: "message",
+				text: "Unit 1 helper foundation recorded; next dispatch should be stopped if no viable context.",
+				usage: { input: 2000, cached: 0, output: 20 },
+			},
+		],
+	});
+	scenarios.economicControlledStop = runScenario("economic-controlled-stop", spec, "failed", (result) => {
+		const decisions = result?.contextAdministration?.decisions ?? [];
+		const stopDecision = decisions[1] ?? null;
+		return {
+			first_dispatch_continue:
+				decisions[0]?.action === "continue_session" && decisions[0]?.economic?.admissible === true,
+			controlled_stop_decision:
+				stopDecision?.action === "stop" &&
+				stopDecision?.reducedContext?.provided === true &&
+				stopDecision?.reducedContext?.accepted === false &&
+				stopDecision?.reducedContext?.admission?.admissible === false &&
+				result?.supervisedCycle?.stopReason === "context_administration_stop" &&
+				result?.reasons?.some((reason) => String(reason).startsWith("context administration:")) === true,
+			no_second_dispatch_or_unchanged_repeat:
+				(result?.turns?.length ?? 0) === 1 &&
+				(result?.containers?.length ?? 0) === 1 &&
+				(result?.broker?.requests?.length ?? 0) <= 2,
+			progress_preserved_in_workspace:
+				result?.missionDir
+					? existsSync(join(result.missionDir, "workspace", "src", "poda", "observer", "observer-model.ts"))
+					: false,
+			cleanup_effective:
+				(result?.containers ?? []).every((container) => container.containerRemoved === true) &&
+				result?.isolation?.leftoversFound === false &&
+				result?.cleanup?.effective === true,
+		};
+	});
+}
+
 // Scenario B: budget exhaustion blocks the next turn before it is launched.
 {
 	const spec = buildScenarioSpec("budget-exhaustion", {
@@ -583,6 +826,8 @@ const prepareChecks = {
 const checks = {
 	...prepareChecks,
 	scenario_defective_corrective_pass: Object.values(scenarios.defectiveCorrectivePass.checks).every(Boolean),
+	scenario_economic_fresh_read_resume: Object.values(scenarios.economicFreshReadResume.checks).every(Boolean),
+	scenario_economic_controlled_stop: Object.values(scenarios.economicControlledStop.checks).every(Boolean),
 	scenario_budget_exhaustion: Object.values(scenarios.budgetExhaustion.checks).every(Boolean),
 	scenario_cancellation_cleanup: Object.values(scenarios.cancellationCleanup.checks).every(Boolean),
 	no_secret_leaks: secretLeaks.length === 0,
