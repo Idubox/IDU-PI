@@ -29,6 +29,8 @@ export interface PodaWorkingContextRange {
 export const PODA_REQUEST_BASE_BYTES = 4_632;
 /** Body added by one read call and its result, apart from the text read. Same source. */
 export const PODA_READ_CALL_BYTES = 230;
+/** Checkpoint that the controller adds to a fresh session, rounded up from observer step 02. */
+export const PODA_HANDOFF_BYTES = 6_000;
 /** Bytes written per output token. The same run had between 3.8 and 4.1 bytes per input token. */
 export const PODA_BYTES_PER_TOKEN = 4;
 /** Precautionary: a request never cost more than one new token for every 3 bytes of body. */
@@ -173,6 +175,7 @@ export function derivePodaUnitWatermark(params: {
 	);
 	return Object.freeze({
 		bodyWatermarkBytes,
+		freshSessionBodyBytes: contextBytes + PODA_HANDOFF_BYTES,
 		provenance: "unit_working_context_measured_at_preparation",
 		justification: `${params.workUnitId}: context ${contextBytes} B plus one useful write ${writeBytes} B, baseline ${params.baselineBytes} B, authorized maximum ${params.authorizedMaxBodyBytes} B.`,
 	});

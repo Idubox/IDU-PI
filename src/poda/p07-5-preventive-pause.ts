@@ -22,6 +22,12 @@ export interface PodaPreventiveThresholdValues {
 	readonly bodyWatermarkBytes?: number | null;
 	/** Smallest output worth paying a request for; `null` disables this trigger. */
 	readonly minimumUsefulOutputTokens?: number | null;
+	/**
+	 * Body of the first request of a fresh session of this unit. It triggers no
+	 * pause: it only tells a request over the budget that can be recovered from
+	 * one that cannot.
+	 */
+	readonly freshSessionBodyBytes?: number | null;
 	readonly provenance: string;
 	readonly justification: string;
 }
@@ -65,6 +71,7 @@ export interface PodaResolvedPreventivePolicy {
 	readonly model: string;
 	readonly bodyWatermarkBytes: PodaResolvedThreshold;
 	readonly minimumUsefulOutputTokens: PodaResolvedThreshold;
+	readonly freshSessionBodyBytes: PodaResolvedThreshold;
 }
 
 /** Shape mounted read-only into the broker. The broker selects one policy by id. */
@@ -77,6 +84,7 @@ export interface PodaBrokerPreventivePauseConfig {
 			{
 				readonly bodyWatermarkBytes: number | null;
 				readonly minimumUsefulOutputTokens: number | null;
+				readonly freshSessionBodyBytes?: number | null;
 			}
 		>
 	>;
@@ -90,7 +98,7 @@ function isThreshold(value: unknown): boolean {
 
 function validateThresholds(label: string, values: PodaPreventiveThresholdValues): string[] {
 	const reasons: string[] = [];
-	for (const field of ["bodyWatermarkBytes", "minimumUsefulOutputTokens"] as const) {
+	for (const field of ["bodyWatermarkBytes", "minimumUsefulOutputTokens", "freshSessionBodyBytes"] as const) {
 		const value = values[field];
 		if (value !== undefined && !isThreshold(value)) {
 			reasons.push(`${label}.${field} must be a positive integer or null`);
@@ -162,7 +170,7 @@ export function resolvePodaPreventivePolicy(params: {
 		["mission", params.spec.mission],
 	];
 	const pick = (
-		field: "bodyWatermarkBytes" | "minimumUsefulOutputTokens",
+		field: "bodyWatermarkBytes" | "minimumUsefulOutputTokens" | "freshSessionBodyBytes",
 	): PodaResolvedThreshold => {
 		for (const [scope, values] of candidates) {
 			const value = values?.[field];
@@ -190,6 +198,7 @@ export function resolvePodaPreventivePolicy(params: {
 		model: params.model,
 		bodyWatermarkBytes: pick("bodyWatermarkBytes"),
 		minimumUsefulOutputTokens: pick("minimumUsefulOutputTokens"),
+		freshSessionBodyBytes: pick("freshSessionBodyBytes"),
 	});
 }
 
@@ -245,6 +254,7 @@ export function toPodaBrokerPreventiveConfig(
 					Object.freeze({
 						bodyWatermarkBytes: policy.bodyWatermarkBytes.value,
 						minimumUsefulOutputTokens: policy.minimumUsefulOutputTokens.value,
+						...(policy.freshSessionBodyBytes.value === null ? {} : { freshSessionBodyBytes: policy.freshSessionBodyBytes.value }),
 					}),
 				]),
 			),

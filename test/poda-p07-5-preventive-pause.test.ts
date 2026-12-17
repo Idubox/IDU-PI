@@ -349,6 +349,26 @@ test("a request over the budget pauses only when a watermark-sized request would
 	}
 });
 
+test("a closing request over the budget pauses when a fresh session of the unit would fit, and is rejected when it would not", async () => {
+	const sizes = { bodyWatermarkBytes: 5500, minimumUsefulOutputTokens: 512 };
+	const status = async (freshSessionBodyBytes: number | null): Promise<[number, string | undefined]> => {
+		const broker = await startBroker({
+			preventivePause: brokerConfig({ unit: { ...sizes, freshSessionBodyBytes } }),
+			budget: { maxGrossTokens: 5000, maxNewTokens: 5000 },
+		});
+		try {
+			await broker.release("unit", 1);
+			const response = await broker.send(6000);
+			return [response.status, broker.records().at(-1)?.reason ?? undefined];
+		} finally {
+			await broker.stop();
+		}
+	};
+	assert.deepEqual(await status(2000), [422, "preventive_pause"]);
+	assert.deepEqual(await status(null), [402, "budget_exceeded"]);
+	assert.deepEqual(await status(4900), [402, "budget_exceeded"]);
+});
+
 test("pauses count against the mission request limit and a broker without a policy keeps its previous behaviour", async () => {
 	const limited = await startBroker({
 		maxRequests: 2,

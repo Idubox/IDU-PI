@@ -3473,7 +3473,16 @@ export async function runPodaV01Mission(options: {
 		let statusSnapshot = await broker.settle();
 		let accounting = broker.readAccounting();
 		const brokerRejections = accounting.filter((record) => record.status === "rejected");
+		// Pi asks once more after the last write. When every criterion is already verified and
+		// only the budget kept that request from being sent, the limit worked and no work is missing.
+		const last = accounting.at(-1);
+		const closingRequest =
+			supervisedStopReason === "criteria_satisfied" && last?.status === "rejected" && last.reason === "budget_exceeded"
+				? last
+				: null;
+		if (closingRequest) emit("closing_request_not_sent", { brokerRequestId: closingRequest.requestId, reason: closingRequest.reason });
 		for (const rejection of brokerRejections) {
+			if (rejection === closingRequest) continue;
 			reasons.push(`broker rejected request: ${String(rejection.reason ?? "unknown")}`);
 		}
 		if (spec.upstream.mode === "real_provider") {

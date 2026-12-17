@@ -214,8 +214,10 @@ function evaluatePreventivePause(input) {
   if (floor !== null && input.allowedOutputTokens < usefulOutput) triggers.push('output_floor');
   if (triggers.length === 0) return null;
   if (!budgetAdmissible) {
-    // Over budget: it is a pause only if a smaller request would still fit.
-    const referenceBytes = watermark === null ? input.bodyBytes : Math.min(input.bodyBytes, watermark);
+    // Over budget: it is a pause only if a smaller request would still fit, which
+    // is one at the watermark or the first one of a fresh session of the unit.
+    const fresh = policy.freshSessionBodyBytes ? Number(policy.freshSessionBodyBytes) : null;
+    const referenceBytes = Math.min(input.bodyBytes, watermark === null ? input.bodyBytes : watermark, fresh === null ? input.bodyBytes : fresh);
     if (input.allowedOutputTokens + (input.bodyBytes - referenceBytes) < usefulOutput) return null;
   }
   return evidence(triggers, budgetAdmissible);
