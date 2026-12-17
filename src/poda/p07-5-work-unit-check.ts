@@ -223,7 +223,7 @@ function staticFacts(ts, program, file, check) {
   }
   const diagnostics = [...program.getSyntacticDiagnostics(file), ...program.getSemanticDiagnostics(file)].map((entry) => {
     const line = entry.start === undefined ? 0 : file.getLineAndCharacterOfPosition(entry.start).line + 1;
-    return 'TS' + entry.code + ' line ' + line + ': ' + ts.flattenDiagnosticMessageText(entry.messageText, ' ').slice(0, 200);
+    return 'TS' + entry.code + ' line ' + line + ': ' + ts.flattenDiagnosticMessageText(entry.messageText, ' ').replace(/\s+/g, ' ').slice(0, 360);
   });
   const suppressed = /@ts-(nocheck|ignore|expect-error)\b/.test(file.text);
   return { suppressed, imports: [...new Set(imports)], globals: [...new Set(globals)], exports: exported, diagnostics: diagnostics.slice(0, 10), diagnosticsCount: diagnostics.length };
@@ -429,45 +429,97 @@ function markupFailures(text: string, allowed: PodaAllowedMarkup): string[] {
 	return [...failures];
 }
 
-function caseFailure(
+/**
+ * Names the field of the arguments that an expected text comes from, so a repair
+ * learns which field its output lacks and not a test value it could write as a constant.
+ */
+function describeExpected(text: string, args: readonly unknown[], sibling = ""): string {
+	const fields = (value: unknown, matched: (shown: string) => boolean, path: string): string[] => {
+		if (value === null || typeof value !== "object") return value !== undefined && matched(String(value)) ? [path || "argument"] : [];
+		return Object.entries(value).flatMap(([key, entry]) =>
+			fields(entry, matched, Array.isArray(value) ? `${path}[]` : path ? `${path}.${key}` : key),
+		);
+	};
+	const among = (matched: (shown: string) => boolean): string[] => args.flatMap((arg) => fields(arg, matched, ""));
+	const container = /<([^>]*)\.[^.>]*>/.exec(sibling)?.[1];
+	const words = text.trim().split(" ");
+	for (let index = 0; index < words.length; index += 1) {
+		const value = words.slice(index).join(" ");
+		// `unknown` is the label that the contract sets, not a value of the view.
+		if (value === "" || value === "unknown") continue;
+		const exact = among((shown) => shown === value);
+		const found = exact.length > 0 ? exact : among((shown) => shown.includes(value));
+		if (found.length === 0) continue;
+		// Several fields can hold the same value: the label and the line it belongs to tell which one is meant.
+		const label = words[index - 1]?.toLowerCase();
+		const score = (path: string): number => (label && path.toLowerCase().includes(label) ? 2 : 0) + (container && path.startsWith(`${container}.`) ? 1 : 0);
+		const field = found.reduce((best, path) => (score(path) > score(best) ? path : best));
+		return [...words.slice(0, index), `<${field}>`].join(" ");
+	}
+	return JSON.stringify(text);
+}
+
+/** Every reason why a case fails: each one that stayed hidden would cost another attempt. */
+function caseFailures(
 	entry: PodaModuleBehaviourCase,
 	observed: ProbeCase | undefined,
 	all: ReadonlyMap<string, ProbeCase>,
-): string | null {
+): string[] {
 	const label = `behaviour ${entry.id} (${entry.call})`;
-	if (!observed) return `${label}: not observed`;
-	if (!observed.ok) return `${label}: ${observed.error ?? "failed"}`;
+	if (!observed) return [`${label}: not observed`];
+	if (!observed.ok) return [`${label}: ${observed.error ?? "failed"}`];
 	const { expect } = entry;
-	if ("equals" in expect && !isDeepStrictEqual(observed.value, expect.equals)) {
-		return `${label}: unexpected value`;
-	}
-	if ("matches" in expect && !matches(observed.value, expect.matches)) {
-		return `${label}: unexpected value`;
+	const failures: string[] = [];
+	/** An argument, or a part of it, may be the value of an earlier case, as in the probe. */
+	const resolveArg = (arg: unknown): unknown => {
+		if (arg === null || typeof arg !== "object") return arg;
+		if (Array.isArray(arg)) return arg.map(resolveArg);
+		const { $undefined, $ref } = arg as { readonly $undefined?: unknown; readonly $ref?: unknown };
+		if ($undefined === true) return undefined;
+		if (typeof $ref === "string") return all.get($ref)?.value;
+		return Object.fromEntries(Object.entries(arg).map(([key, value]) => [key, resolveArg(value)]));
+	};
+	const args = entry.args.map(resolveArg);
+	const list = (items: readonly string[], limit: number): string => {
+		const unique = [...new Set(items)];
+		return `${unique.slice(0, limit).join(", ")}${unique.length > limit ? ` and ${unique.length - limit} more` : ""}`;
+	};
+	if (
+		("equals" in expect && !isDeepStrictEqual(observed.value, expect.equals)) ||
+		("matches" in expect && !matches(observed.value, expect.matches))
+	) {
+		failures.push(`${label}: unexpected value`);
 	}
 	if (expect.contains || expect.excludes || expect.sameLine || expect.html) {
-		if (typeof observed.value !== "string") return `${label}: expected text`;
+		if (typeof observed.value !== "string") return [...failures, `${label}: expected text`];
 		const text = observed.value;
-		if (expect.contains?.some((part) => !text.includes(part))) return `${label}: required text is missing`;
-		if (expect.excludes?.some((part) => text.includes(part))) return `${label}: contains forbidden text`;
+		const missing = (expect.contains ?? []).filter((part) => !text.includes(part));
+		if (missing.length > 0) {
+			failures.push(`${label}: required text is missing: ${list(missing.map((part) => describeExpected(part, args)), 12)}`);
+		}
+		const forbidden = (expect.excludes ?? []).filter((part) => text.includes(part));
+		if (forbidden.length > 0) failures.push(`${label}: contains forbidden text: ${list(forbidden.map((part) => JSON.stringify(part)), 5)}`);
 		const markup = expect.html ? markupFailures(text, expect.html) : [];
-		if (markup.length > 0) return `${label}: ${markup.slice(0, 5).join(", ")}`;
+		if (markup.length > 0) failures.push(`${label}: ${list(markup, 5)}`);
 		const lines = expect.sameLine ? (expect.html ? htmlLines(text) : text.split(/\r?\n/)).map(plainFields) : [];
 		for (const { first, holds } of expect.sameLine ?? []) {
-			const line = lines.find((entry) => entry.includes(plainFields(first)));
-			const missing = line === undefined ? first : holds.find((part) => !line.includes(plainFields(part)));
-			if (missing !== undefined) return `${label}: the line of ${first} lacks ${missing}`;
+			const line = lines.find((shown) => shown.includes(plainFields(first)));
+			const lacking = line === undefined ? [first] : holds.filter((part) => !line.includes(plainFields(part)));
+			if (lacking.length === 0) continue;
+			const name = describeExpected(first, args);
+			failures.push(
+				line === undefined
+					? `${label}: no line has ${name}`
+					: `${label}: the line of ${name} lacks ${lacking.map((part) => describeExpected(part, args, name)).join(", ")}`,
+			);
 		}
 	}
 	if (expect.sameAs !== undefined) {
 		const other = all.get(expect.sameAs);
-		if (!other?.ok || !isDeepStrictEqual(observed.value, other.value)) {
-			return `${label}: differs from ${expect.sameAs}`;
-		}
+		if (!other?.ok || !isDeepStrictEqual(observed.value, other.value)) failures.push(`${label}: differs from ${expect.sameAs}`);
 	}
-	if (expect.argumentsUnchanged === true && observed.argumentsUnchanged !== true) {
-		return `${label}: modified its arguments`;
-	}
-	return null;
+	if (expect.argumentsUnchanged === true && observed.argumentsUnchanged !== true) failures.push(`${label}: modified its arguments`);
+	return failures;
 }
 
 /** Host-side verdict over the facts the container reported. */
@@ -513,9 +565,9 @@ export function evaluatePodaUnitProbe(
 	const observed = new Map((facts.cases ?? []).map((entry) => [entry.id, entry]));
 	let casesPassed = 0;
 	for (const entry of check.cases) {
-		const failure = caseFailure(entry, observed.get(entry.id), observed);
-		if (failure) failures.push(failure);
-		else casesPassed += 1;
+		const found = caseFailures(entry, observed.get(entry.id), observed);
+		failures.push(...found);
+		if (found.length === 0) casesPassed += 1;
 	}
 	if (check.nodeTest) {
 		const { real, withoutModule } = facts.nodeTest ?? { real: null, withoutModule: null };

@@ -182,11 +182,11 @@ test("a terminal line without its agent's data and markup outside the contract d
 		return check(workspace({ ...applyEvent, ...render, [path]: source.replace(from, () => to) }), unit(id))[0]!.failures.join("\n");
 	};
 	const terminal = (from: string, to: string) => failures("observer-render", renderPath, render[renderPath], from, to);
-	assert.match(terminal('" session " + (agent.sessionId', '"\\nsession " + (agent.sessionId'), /line of agent pi-a lacks/);
-	assert.match(terminal('" write " + showKnown(usage.cacheWrite)', '" write 0"'), /line of reservations 233 lacks write unknown/);
+	assert.match(terminal('" session " + (agent.sessionId', '"\\nsession " + (agent.sessionId'), /line of agent <agents\[\]\.executorId> lacks session <agents\[\]\.sessionId>/);
+	assert.match(terminal('" write " + showKnown(usage.cacheWrite)', '" write 0"'), /line of reservations <usage\.conservativeReservations\.value> lacks "write unknown"/);
 	assert.equal(terminal('"Tokens gross "', '"tokens: gross = "'), "", "the separator after a label is free");
 	const page = (from: string, to: string) => failures("observer-html", htmlPath, html[htmlPath], from, to);
-	assert.match(page('esc(agent.executorId) + " "', 'esc(agent.executorId) + "</p><p>"'), /line of pi-a lacks first answer/);
+	assert.match(page('esc(agent.executorId) + " "', 'esc(agent.executorId) + "</p><p>"'), /line of <[^>]+> lacks <agents\[\]\.publicResponses\[\]>/);
 	assert.match(page('<html data-theme', '<html lang="en" data-theme'), /attribute lang/);
 	assert.match(page("'<details data-card=", "'<div data-card="), /no details element for card sessions/);
 	assert.equal(page("'<details data-card=\"' + card.id + '\"'", "'<details class=\"c\" data-card=\\'' + card.id + '\\''"), "", "the order and the quotes of attributes are free");
