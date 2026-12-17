@@ -29,6 +29,7 @@ import {
 	STEP_04_MODEL_EVENT_REPAIR,
 	step04Script,
 } from "./fixtures/poda-observer-step-04.js";
+import { STEP_05, step05Script, STEP_05_HTML_AGENTS, STEP_05_HTML_JOINED } from "./fixtures/poda-observer-step-05.js";
 import { OBSERVER_MODEL_EDITS, OBSERVER_UNIT_FILES } from "./fixtures/poda-observer-units.js";
 
 const PI_PACKAGE_DIR = "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent";
@@ -581,8 +582,8 @@ test("a repair of the step 04 HTML survives useless reads, a partial edit, a ref
 	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
 	const refused = { oldText: `\t${STEP_04_HTML_REPAIR[2]!.oldText}`, newText: "" };
 	const variants: readonly (readonly [string, readonly PodaBrokerScriptStep[], string])[] = [
-		// The reads of turn 3 again, then only the side panel, then the rest.
-		["reads and partial edit", [...step04Script(8), htmlEdit([STEP_04_HTML_PANEL]), done, htmlEdit(STEP_04_HTML_REPAIR), done], "observer-html:satisfied:2:1"],
+		// The reads of turn 3 again, then only the side panel, then the rest. With the view type in the context one more session starts, and it pauses before any paid request.
+		["reads and partial edit", [...step04Script(8), htmlEdit([STEP_04_HTML_PANEL]), done, htmlEdit(STEP_04_HTML_REPAIR), done], "observer-html:satisfied:3:1"],
 		["refused edit", [htmlEdit([STEP_04_HTML_PANEL, refused]), htmlEdit([STEP_04_HTML_PANEL, ...STEP_04_HTML_REPAIR]), done], "observer-html:satisfied:1:0"],
 		["answer without work", [done, htmlEdit([STEP_04_HTML_PANEL, ...STEP_04_HTML_REPAIR]), done], "observer-html:satisfied:2:0"],
 		// The answer is cut at the output limit before it calls any tool.
@@ -636,4 +637,112 @@ test("from the real files of step 04 two missions repair the model and the HTML 
 	assert.equal(closing.status, "completed", closing.reasons.join("; "));
 	assert.equal(closing.pellizco!.status, "independent_verdict_pass");
 	assert.deepEqual(closing.verification!.staging?.stages.map((stage) => stage.name), ["build", "test", "acceptance"]);
+});
+
+/** What step 05 left: the model repaired by the mission, the renderer and the HTML with six criteria to meet. */
+const afterStep05 = () => observerProject(STEP_05.model.length, STEP_05.model, STEP_04.renderer, STEP_04_HTML);
+/** What the project has left after step 05, and the limit of the mission that only repairs the HTML. */
+const LEFT_NEW_TOKENS = 60_277;
+const HTML_MISSION_NEW_TOKENS = 50_000;
+/** A first request of the HTML repair cost 7,431 new tokens, and a request after it about 700 when the provider had it cached. */
+const COLD = 7_431;
+const correction = (edits: Parameters<typeof htmlEdit>[0], input = 8_900, cached = 8_192) => answer("edit", { path: HTML, edits }, input, 450, cached);
+
+test("the calls of observer step 05 leave no budget for the HTML repair when it comes after the model", async (t) => {
+	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	const { runStep } = await observerProject(STEP_04.model.length, STEP_04.model, STEP_04.renderer, STEP_04_HTML);
+	// The prompts are the current ones. The real session also paused for 264 tokens before its edit, so the edit was refused one session later.
+	const result = await runStep(1, "observer-html", [...step05Script(), correction(STEP_05_HTML_JOINED)]);
+	assert.equal(result.status, "failed");
+	assert.deepEqual(units(result).slice(1), ["observer-build-view:satisfied:1:1", "observer-apply-event:satisfied:0:0", "observer-render:satisfied:0:0", "observer-html:unsatisfied:1:0"]);
+	assert.equal(outcomes(result).at(-1), "budget_rejection");
+	const { bodyBytes } = result.preventivePause!.pauses[0]!.request;
+	assert.ok(Math.abs(bodyBytes! - STEP_05.pausedBodyBytes[0]!) < 2_000, `${bodyBytes} B`);
+	assert.equal(result.ledger.usage.newTokens, 37_073);
+});
+
+test("alone in its mission, the HTML repair survives the refused edit of step 05 and leaves room to close", async (t) => {
+	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	const { runStep } = await afterStep05();
+	const repaired = await runStep(1, "observer-html", [...step05Script(6), correction(STEP_05_HTML_JOINED), done, correction(STEP_05_HTML_AGENTS, 9_500, 0), done], HTML_MISSION_NEW_TOKENS);
+	assert.equal(repaired.status, "completed", repaired.reasons.join("; "));
+	assert.deepEqual(units(repaired).map((unit) => unit.split(":").slice(0, 2).join(":")), ["helpers", "build-view", "apply-event", "render", "html"].map((unit) => `observer-${unit}:satisfied`));
+	// Only the closing message, sent after the last criterion was met, may find no budget.
+	assert.equal(outcomes(repaired).slice(0, -1).includes("budget_rejection"), false);
+	const left = LEFT_NEW_TOKENS - repaired.ledger.usage.newTokens;
+	assert.ok(left > 37_350, `${left} new tokens left`);
+
+	const closing = await runStep(2, "observer-tests", [write("index"), done, write("tests"), done], left);
+	assert.equal(closing.status, "completed", closing.reasons.join("; "));
+	assert.equal(closing.pellizco!.status, "independent_verdict_pass");
+	assert.deepEqual(closing.verification!.staging?.stages.map((stage) => stage.name), ["build", "test", "acceptance"]);
+});
+
+/** The closing mission as a real model works: it reads the contract, and `failing` writes a test that fails and corrects it. */
+const closingScript = (failing: boolean): PodaBrokerScriptStep[] => {
+	const [path, tests] = Object.entries(OBSERVER_UNIT_FILES.tests)[0]!;
+	const right = "/API-equivalent 0/";
+	const wrong = "/API-equivalent 1/";
+	const reads = [[CONTRACT, 31, 218], ["src/poda/poda-event-journal.ts", 44, 7]] as const;
+	return [
+		answer("write", { path: INDEX, content: OBSERVER_UNIT_FILES.index[INDEX]! }, 1_600, 200),
+		done,
+		{
+			type: "tool_calls",
+			toolCalls: reads.map(([file, offset, limit]) => ({ id: `call_${(calls += 1)}`, name: "read", arguments: { path: file, offset, limit } })),
+			usage: { input: 2_400, cached: 0, output: 160 },
+		},
+		answer("write", { path, content: `${failing ? tests.replace(right, wrong) : tests}// ${"x".repeat(2_400)}\n` }, 7_200, 1_900),
+		done,
+		...(failing ? [answer("edit", { path, edits: [{ oldText: wrong, newText: right }] }, 9_000, 120), done] : []),
+	];
+};
+
+test("the closing mission pays its reads, a failing test and lost cache with what the HTML repair leaves", async (t) => {
+	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	const html = [...STEP_05_HTML_JOINED, ...STEP_05_HTML_AGENTS].reduce((text, change) => text.replace(change.oldText, () => change.newText), STEP_04_HTML);
+	const { runStep } = await observerProject(STEP_05.model.length, STEP_05.model, STEP_04.renderer, html);
+	const closing = await runStep(1, "observer-tests", closingScript(true), 37_350);
+	assert.equal(closing.status, "completed", closing.reasons.join("; "));
+	assert.equal(closing.pellizco!.status, "independent_verdict_pass");
+	// The session that corrects the file is told which test failed and why, and holds the file.
+	const prompt = promptOf(closing, 1);
+	assert.match(prompt, /its tests do not pass: [^\n]{0,10}a known zero stays zero: The input did not match the regular expression \/API-equivalent 1\//);
+	assert.match(prompt, /--- test\/poda-observer\.test\.ts lines 1-/);
+});
+
+test("the HTML repair alone survives lost cache, useless reads, a partial edit, a cut answer and a refused call", async (t) => {
+	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	const [spans, totals, agents, panel] = STEP_05_HTML_JOINED;
+	const overlap = STEP_05.requests[5]!.toolCalls[0]!.arguments.edits as Parameters<typeof htmlEdit>[0];
+	const separate = (groups: readonly (readonly { readonly oldText: string; readonly newText: string }[])[]): PodaBrokerScriptStep => ({
+		type: "tool_calls",
+		toolCalls: groups.map((edits) => ({ id: `call_${(calls += 1)}`, name: "edit", arguments: { path: HTML, edits } })),
+		usage: { input: COLD, cached: 0, output: 1_500 },
+	});
+	const lost = (edits: Parameters<typeof htmlEdit>[0]) => answer("edit", { path: HTML, edits }, 8_900, 1_400);
+	const variants: readonly (readonly [string, readonly PodaBrokerScriptStep[]])[] = [
+		["separate calls, one refused", [separate([[spans!], [overlap[2]!, overlap[3]!], [totals!], [panel!]]), correction([agents!]), correction(STEP_05_HTML_AGENTS), done]],
+		["refused and no cache at all", [...step05Script(6), lost(STEP_05_HTML_JOINED), lost(STEP_05_HTML_AGENTS), done]],
+		["the reads of step 05", [...step05Script(4), correction(STEP_05_HTML_JOINED), correction(STEP_05_HTML_AGENTS), done]],
+		["one group at a time", [correction([spans!, totals!], COLD, 0), correction([panel!]), correction([agents!]), correction(STEP_05_HTML_AGENTS), done]],
+		["cut answer", [{ type: "message", text: "I will rewrite the page.", finishReason: "length", usage: { input: COLD, cached: 0, output: 8_192 } }, lost(STEP_05_HTML_JOINED), correction(STEP_05_HTML_AGENTS), done]],
+	];
+	for (const [name, script] of variants) {
+		const { runStep } = await afterStep05();
+		const result = await runStep(1, "observer-html", script, HTML_MISSION_NEW_TOKENS);
+		const spent = result.ledger.usage.newTokens;
+		// A cut answer and then no cache cost too much to finish, but what was written stays and the project keeps more than half.
+		const expected = name === "cut answer" ? "failed" : "completed";
+		assert.equal(result.status, expected, `${name}: ${result.reasons.join("; ")}`);
+		assert.ok(spent < LEFT_NEW_TOKENS / 2, `${name}: ${spent}`);
+		assert.notEqual(readFileSync(join(result.missionDir!, "workspace", HTML), "utf8"), STEP_04_HTML, name);
+		// The call that quotes one line twice is refused, and the other three of the same answer stay.
+		if (name === "separate calls, one refused") assert.deepEqual(result.containers[0]!.toolEvents.slice(0, 4).map((event) => event.isError), [false, true, false, false]);
+		if (name !== "refused and no cache at all") continue;
+		// The most expensive repair that completes: the closing mission still fits if it makes no mistake.
+		const closing = await runStep(2, "observer-tests", closingScript(false), LEFT_NEW_TOKENS - spent);
+		assert.equal(closing.status, "completed", closing.reasons.join("; "));
+		assert.equal(closing.pellizco!.status, "independent_verdict_pass");
+	}
 });

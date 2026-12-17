@@ -248,7 +248,13 @@ function staticFacts(ts, program, file, check) {
 function nodeTest(file) {
   const ran = run(['--test', '--test-reporter=tap', file], '');
   const count = (name) => { const match = new RegExp('^# ' + name + ' (\\d+)$', 'm').exec(ran.stdout || ''); return match ? Number(match[1]) : null; };
-  return { exitCode: ran.status, tests: count('tests'), passed: count('pass'), failed: count('fail') };
+  // Name and message of the first failing tests. The unit wrote them, so they tell it nothing about the acceptance.
+  const failures = (ran.stdout || '').split(/^(?=(?:not )?ok \d+ - |# tests )/m).filter((part) => part.startsWith('not ok ')).slice(0, 5).map((part) => {
+    const [, message] = /^  error: (.*(?:\n    .*|\n(?=\s*\n))*)/m.exec(part) || [null, ''];
+    const short = (text, size) => text.replace(/\s+/g, ' ').trim().slice(0, size);
+    return short(part.split('\n')[0].replace(/^not ok \d+ - /, ''), 80) + ': ' + short(message.replace(/^\|-?/, ''), 200);
+  });
+  return { exitCode: ran.status, tests: count('tests'), passed: count('pass'), failed: count('fail'), failures };
 }
 
 function probe(ts, check, index) {
@@ -337,6 +343,7 @@ interface ProbeTestRun {
 	readonly tests: number | null;
 	readonly passed: number | null;
 	readonly failed: number | null;
+	readonly failures?: readonly string[];
 }
 
 export interface PodaUnitProbeFacts {
@@ -627,8 +634,10 @@ export function evaluatePodaUnitProbe(
 	}
 	if (check.nodeTest) {
 		const { real, withoutModule } = facts.nodeTest ?? { real: null, withoutModule: null };
-		if (!real || real.exitCode !== 0 || (real.failed ?? 1) > 0) failures.push("its tests do not pass");
-		else if ((real.passed ?? 0) < check.nodeTest.minimumTests) {
+		if (!real || real.exitCode !== 0 || (real.failed ?? 1) > 0) {
+			const named = (real?.failures ?? []).map((failure) => JSON.stringify(failure));
+			failures.push(`its tests do not pass${named.length > 0 ? `: ${named.join(", ")}` : ""}`);
+		} else if ((real.passed ?? 0) < check.nodeTest.minimumTests) {
 			failures.push(`only ${real.passed ?? 0} of at least ${check.nodeTest.minimumTests} tests`);
 		}
 		if (!withoutModule || withoutModule.exitCode === 0) {

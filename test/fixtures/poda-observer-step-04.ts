@@ -6,12 +6,12 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { PodaBrokerScriptStep } from "../../src/poda/p07-5-operational-broker.js";
 
-interface RecordedRequest {
+export interface RecordedRequest {
 	readonly bodyBytes: number;
 	readonly usage: { readonly input: number; readonly cached: number; readonly output: number };
 	readonly toolCalls: readonly { readonly name: string; readonly arguments: Record<string, unknown>; readonly isError: boolean }[];
 }
-type Edit = { readonly oldText: string; readonly newText: string };
+export type Edit = { readonly oldText: string; readonly newText: string };
 
 export const STEP_04 = JSON.parse(readFileSync(join(process.cwd(), "test/fixtures/poda-observer-step-04.json"), "utf8")) as {
 	readonly pausedBodyBytes: readonly number[];
@@ -24,12 +24,16 @@ export const STEP_04 = JSON.parse(readFileSync(join(process.cwd(), "test/fixture
 export const STEP_04_HTML = STEP_04.requests[6]!.toolCalls[0]!.arguments.content as string;
 
 /** Requests `from` to `to` of the mission, counted from 1, in the order the model sent them. */
-export const step04Script = (from = 1, to = STEP_04.requests.length): PodaBrokerScriptStep[] =>
-	STEP_04.requests.slice(from - 1, to).map((request, index) => ({
+export const step04Script = (from = 1, to = STEP_04.requests.length): PodaBrokerScriptStep[] => recordedSteps("step04", STEP_04.requests, from, to);
+
+/** Recorded requests as answers of the scripted provider. */
+export function recordedSteps(id: string, requests: readonly RecordedRequest[], from: number, to: number): PodaBrokerScriptStep[] {
+	return requests.slice(from - 1, to).map((request, index) => ({
 		type: "tool_calls",
-		toolCalls: request.toolCalls.map((call, position) => ({ id: `step04_${from + index}_${position + 1}`, name: call.name, arguments: call.arguments })),
+		toolCalls: request.toolCalls.map((call, position) => ({ id: `${id}_${from + index}_${position + 1}`, name: call.name, arguments: call.arguments })),
 		usage: request.usage,
 	}));
+}
 
 /*
  * Test doubles: edits that a session could make to finish those two files. The

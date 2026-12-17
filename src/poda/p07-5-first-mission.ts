@@ -69,14 +69,18 @@ export const PODA_OBSERVER_READ_RANGES = Object.freeze({
 	modelContract: { file: "src/poda/poda-observer-contract.ts", offset: 31, limit: 213, startsWith: "/** Collapsible panels", endsWith: "are rejected." },
 	renderRules: { file: "src/poda/poda-observer-contract.ts", offset: 237, limit: 31, startsWith: " * - Each required side card", endsWith: "*/" },
 	knownType: { file: "src/poda/poda-observer-contract.ts", offset: 50, limit: 4, startsWith: "/** Values the UI must render", endsWith: "readonly value: null };" },
+	cardIds: { file: "src/poda/poda-observer-contract.ts", offset: 31, limit: 23, startsWith: "/** Collapsible panels", endsWith: "readonly value: null };" },
+	inputType: { file: "src/poda/poda-observer-contract.ts", offset: 197, limit: 16, startsWith: "export interface PodaObserverInput", endsWith: "}" },
+	htmlSafety: { file: "src/poda/poda-observer-contract.ts", offset: 249, limit: 17, startsWith: " * - HTML safety", endsWith: "updated HTML renders." },
 	viewRoot: { file: "src/poda/poda-observer-contract.ts", offset: 158, limit: 38, startsWith: "export interface PodaObserverSideCard", endsWith: "}" },
 	cardRules: { file: "src/poda/poda-observer-contract.ts", offset: 237, limit: 12, startsWith: " * - Each required side card", endsWith: "incremental HTML/terminal renders." },
-	testContract: { file: "src/poda/poda-observer-contract.ts", offset: 31, limit: 249, startsWith: "/** Collapsible panels", endsWith: "}" },
+	testContract: { file: "src/poda/poda-observer-contract.ts", offset: 31, limit: 218, startsWith: "/** Collapsible panels", endsWith: "incremental HTML/terminal renders." },
 } as const);
 
 const OBSERVER_MODEL_FILE = "src/poda/observer/observer-model.ts";
 const OBSERVER_RENDER_FILE = "src/poda/observer/observer-render.ts";
 const OBSERVER_HTML_FILE = "src/poda/observer/observer-html.ts";
+const OBSERVER_TESTS_FILE = "test/poda-observer.test.ts";
 /** The prompts ask for about 10,000 characters per renderer; JSON escapes add about a tenth. */
 const OBSERVER_RENDERER_BYTES = 10_000;
 const OBSERVER_RENDERER_MAX_BYTES = 11_000;
@@ -97,7 +101,7 @@ const OBSERVER_UNIT_READS: Readonly<Record<string, { readonly ranges: readonly (
 	"observer-apply-event": { ranges: ["modelContract", "journalEvent"], model: true },
 	"observer-render": { ranges: ["foundation", "viewTypes", "renderRules", "visualSpec"], output: OBSERVER_RENDER_FILE },
 	"observer-html": { ranges: ["foundation", "viewTypes", "renderRules", "visualSpec"], output: OBSERVER_HTML_FILE },
-	"observer-tests": { ranges: ["testContract", "journalEvent", "futureContract"] },
+	"observer-tests": { ranges: ["testContract", "journalEvent"], output: OBSERVER_TESTS_FILE },
 };
 
 function observerWorkingContext(workUnitId: string): PodaWorkingContextRange[] {
@@ -118,20 +122,29 @@ const OBSERVER_REPAIR_READS: Readonly<Record<string, readonly (keyof typeof PODA
 	"observer-build-view": ["knownType", "viewTypes"],
 	"observer-apply-event": ["knownType", "viewTypes"],
 	"observer-render": ["knownType", "viewRoot", "cardRules"],
-	"observer-html": ["knownType", "viewRoot", "renderRules"],
+	"observer-html": ["cardIds", "viewRoot", "htmlSafety"],
+	"observer-tests": ["knownType", "viewRoot", "inputType", "journalEvent"],
 };
 
 /** Field values as both renderers print them, and the rule of each one for agents and cards. */
 const OBSERVER_RENDER_AGENT_RULES =
 	"Give every agent one line, before any other line that names it: agent <executorId> session <sessionId> status <status> responses <public responses> tools <tool names and paths>. Under each side-panel group print its card ids and the card lines verbatim.";
 const OBSERVER_HTML_AGENT_RULES =
-	"Give every agent one block element with its executorId, public responses and tool names inside and only inline tags (span, strong, em, code) in it, because a nested p, li or details starts another line. That element is the first of the document that names the agent: the per-agent tabs, the tool details and the side panel come after the agents in the source, and flex-direction: column-reverse can still show the tabs above them. Write each side card of view.sideCards as <details data-card=\"<id>\" ...><summary>title</summary> and its escaped lines, one per block element. Use no tag or attribute outside the contract list: no lang, meta, title, nav, aside, footer, button or comments. CSS: flat rules with common color, background, border, margin, padding, font, flex, grid-template-columns, gap, size, overflow and shadow properties; no at-rules, var(), repeat(), minmax(), content, filter, animation or color-scheme.";
+	"Give every agent one block element with its executorId, the text of each public response (not how many there are) and its tool names inside, and only inline tags (span, strong, em, code) in it, because a nested p, li or details starts another line. That element is the first of the document that names the agent: the per-agent tabs, the tool details and the side panel come after the agents in the source, and flex-direction: column-reverse can still show the tabs above them.";
+const OBSERVER_HTML_CARD_RULES =
+	"Write each side card of view.sideCards as <details data-card=\"<id>\" ...><summary>title</summary> and its escaped lines, one per block element.";
+const OBSERVER_HTML_MARKUP_RULES =
+	"Use no tag or attribute outside the contract list: no lang, meta, title, nav, aside, footer, button or comments. CSS: flat rules with common color, background, border, margin, padding, font, flex, grid-template-columns, gap, size, overflow and shadow properties; no at-rules, var(), repeat(), minmax(), content, filter, animation or color-scheme.";
 const OBSERVER_PANEL_GROUPS =
 	"(sessions/executors, changes/evidence, integrations/backpacks, quotas/tokens/cache/economy, Cerebelo, El Pellizco, Engram/memory)";
 
 /** In observer step 03 an edit quoted 19 lines, added one tab that the file does not have and was refused. */
 const OBSERVER_EDIT_RULES =
-	"In every edit, oldText is one to three whole consecutive lines copied exactly from the file, with no space or tab added before the first one, and it must appear only once in the file.";
+	"In every edit, oldText is the fewest whole consecutive lines that hold the change, normally one to three, copied exactly from the file, with no space or tab added before the first one, and it must appear only once in the file.";
+
+/** In observer step 05 two of the five entries of one call quoted the same line, and Pi refused the five. */
+const OBSERVER_REPAIR_CALL_RULES =
+	"Make each independent change in its own edit call, all of them in the same answer and up to about 5,000 characters in total: a refused call does not undo the others. Never quote the same line in two entries or two calls: changes to the same line or to lines next to each other go together in one entry. To add a new function or section, quote only one line that no other change touches.";
 
 /** What the protected acceptance reads in the view and its cards. The contract asks for it without naming the labels. */
 const OBSERVER_MODEL_RULES =
@@ -144,7 +157,7 @@ function observerRepairPrompt(params: { readonly unit: string; readonly file: st
 		"If the text of the file is included below, do not read it again, and do not read the contract: the lines that this repair needs are included too, except those that the controller lists as left out. If a name that you need is missing, read only the few lines that define it.",
 		`Finished, the file follows these rules. ${params.rules} ${params.stage}`,
 		"Preserve unknown as unknown and a legitimate zero as 0, and never expose private reasoning.",
-		`Use one edit call with one entry per change, up to about 5,000 characters in total. ${OBSERVER_EDIT_RULES} Do not write the whole file again and do not start other files.`,
+		`${OBSERVER_REPAIR_CALL_RULES} ${OBSERVER_EDIT_RULES} Do not write the whole file again and do not start other files.`,
 		"The controller checks the file afterwards (partial checks, not final acceptance).",
 	].join(" ");
 }
@@ -175,21 +188,27 @@ const OBSERVER_REPAIR_PROMPTS: Readonly<Record<string, string>> = {
 		unit: "5 of 7 (HTML renderer)",
 		file: OBSERVER_HTML_FILE,
 		exported: "renderObserverHtml(view)",
-		rules: `${OBSERVER_FIELD_FORM} ${OBSERVER_HTML_AGENT_RULES}`,
-		stage: `If the side panel is missing, add it with its groups ${OBSERVER_PANEL_GROUPS} as details/summary sections. Escape every dynamic text.`,
+		rules: `(1) Values. ${OBSERVER_FIELD_FORM} (2) Agents. ${OBSERVER_HTML_AGENT_RULES} (3) Side panel. ${OBSERVER_HTML_CARD_RULES} If the side panel is missing, add it with its groups ${OBSERVER_PANEL_GROUPS} as details/summary sections. (4) Markup. ${OBSERVER_HTML_MARKUP_RULES}`,
+		stage: "Escape every dynamic text.",
+	}),
+	"observer-tests": observerRepairPrompt({
+		unit: "7 of 7 (tests)",
+		file: OBSERVER_TESTS_FILE,
+		exported: "no function: it holds the node:test tests of the observer",
+		rules: "At least five tests pass, they fail if the observer stops working, and the file imports the observer only from ../src/poda/observer/index.js and nothing else except node:test, node:assert/strict and the contract and journal types.",
+		stage: "When a test expects something that the observer does not promise, correct the test. Edit the observer only when it breaks its contract.",
 	}),
 };
 
-const OBSERVER_MODEL_UNITS: ReadonlySet<string> = new Set(["observer-build-view", "observer-apply-event"]);
-/** Model file with both functions and cards that only say unknown: what a repair adds is shorter than a construction. */
-const OBSERVER_MODEL_BYTES = 8_000;
+/** Size of a finished file, when it is not the one of a renderer: what a repair adds is shorter than a construction. */
+const OBSERVER_FILE_BYTES: Readonly<Record<string, number>> = { "observer-build-view": 8_000, "observer-apply-event": 8_000, "observer-tests": 5_000 };
 
 function observerRepair(workUnitId: string): PodaV01MissionSpec["turns"][number]["repair"] {
 	const prompt = OBSERVER_REPAIR_PROMPTS[workUnitId];
 	if (!prompt) return null;
 	return {
 		prompt,
-		expectedFileBytes: OBSERVER_MODEL_UNITS.has(workUnitId) ? OBSERVER_MODEL_BYTES : OBSERVER_RENDERER_BYTES,
+		expectedFileBytes: OBSERVER_FILE_BYTES[workUnitId] ?? OBSERVER_RENDERER_BYTES,
 		context: OBSERVER_REPAIR_READS[workUnitId]!.map((name) => {
 			const { file, offset, limit } = PODA_OBSERVER_READ_RANGES[name];
 			return { path: file, offset, limit };
@@ -705,7 +724,7 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 					},
 				],
 				prompt:
-					"Work unit 5 of 7 (responsibility fragment: HTML renderer). Create src/poda/observer/observer-html.ts exporting renderObserverHtml(view) for the same approved PODA Cockpit operational panel in neon inspired by Gentle Shell: very dark navy background, thin violet borders, legible monospace typography, discreet state colors, thin top bar with PODA Cockpit and operational indicators, approximately 70% main conversation/work area with 30% collapsible side panel, compact tabs, groupable/collapsible tool activity, understandable warnings and no giant metric cards/oversized numbers/excessive decoration/enterprise dashboard look. Use the dark theme marker data-theme=\"gentle-shell-dark\", details/summary collapsible panels, the same required data-card sections, escaped dynamic text and active-content-safe structural markup with safe CSS only. Keep technical events collapsed by default and never expose private reasoning. The existing cockpit owns the bottom input area; do not build a new cockpit or duplicate interaction mechanisms, and keep the observer passive and read-only. Keep renders deterministic from fixtures so later human visual review can capture them; functional El Pellizco approval is separate from operator usability approval. observer-model.ts already exports isKnown(entry) and escapeObserverHtml(value); import them without reading that file. Before writing, " + observerReadDirective("observer-html") + ". " + OBSERVER_FIELD_FORM + " " + OBSERVER_HTML_AGENT_RULES + " Build the file in stages by responsibility, in two tool calls of up to about 5,000 characters each, about 10,000 for the whole file: (1) write the file with the document shell (data-theme marker, safe CSS), the top bar, the totals, the agents, the conversation, the grouped tool activity and the warnings; (2) add the side panel with its details/summary sections with an edit call. Do not split a stage into many small edits, because each extra call is charged with the whole context again, and never emit the whole renderer in one call. " + OBSERVER_EDIT_RULES + " Small edit calls to earlier files are allowed only when needed for compatibility. The controller runs partial unit checks (not final acceptance) and protected verification.",
+					"Work unit 5 of 7 (responsibility fragment: HTML renderer). Create src/poda/observer/observer-html.ts exporting renderObserverHtml(view) for the same approved PODA Cockpit operational panel in neon inspired by Gentle Shell: very dark navy background, thin violet borders, legible monospace typography, discreet state colors, thin top bar with PODA Cockpit and operational indicators, approximately 70% main conversation/work area with 30% collapsible side panel, compact tabs, groupable/collapsible tool activity, understandable warnings and no giant metric cards/oversized numbers/excessive decoration/enterprise dashboard look. Use the dark theme marker data-theme=\"gentle-shell-dark\", details/summary collapsible panels, the same required data-card sections, escaped dynamic text and active-content-safe structural markup with safe CSS only. Keep technical events collapsed by default and never expose private reasoning. The existing cockpit owns the bottom input area; do not build a new cockpit or duplicate interaction mechanisms, and keep the observer passive and read-only. Keep renders deterministic from fixtures so later human visual review can capture them; functional El Pellizco approval is separate from operator usability approval. observer-model.ts already exports isKnown(entry) and escapeObserverHtml(value); import them without reading that file. Before writing, " + observerReadDirective("observer-html") + ". " + OBSERVER_FIELD_FORM + " " + OBSERVER_HTML_AGENT_RULES + " " + OBSERVER_HTML_CARD_RULES + " " + OBSERVER_HTML_MARKUP_RULES + " Build the file in stages by responsibility, in two tool calls of up to about 5,000 characters each, about 10,000 for the whole file: (1) write the file with the document shell (data-theme marker, safe CSS), the top bar, the totals, the agents, the conversation, the grouped tool activity and the warnings; (2) add the side panel with its details/summary sections with an edit call. Do not split a stage into many small edits, because each extra call is charged with the whole context again, and never emit the whole renderer in one call. " + OBSERVER_EDIT_RULES + " Small edit calls to earlier files are allowed only when needed for compatibility. The controller runs partial unit checks (not final acceptance) and protected verification.",
 			},
 			{
 				workUnitId: "observer-index",
@@ -744,7 +763,7 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 					},
 				],
 				prompt:
-					"Work unit 7 of 7 (responsibility fragment: tests). " + observerReadDirective("observer-tests").replace(/^read/, "Read") + ". Create test/poda-observer.test.ts with focused deterministic unit tests for the observer view model, public responses, per-agent selection, collapsible tools, warnings for limits/interruptions/stagnation, unknown vs zero, duplicate-event idempotence, safe HTML/CSS structure and field-value associations. Write at least five node:test tests, import the observer only from ../src/poda/observer/index.js, and import nothing else except node:test, node:assert/strict and the contract and journal types; the tests must fail if the observer stops working. Use small edit calls on implementation files only if a failing test reveals a concrete defect; do not rewrite multiple large files. Review the approved PODA Cockpit operational panel in neon visual specification (thin top bar, 70/30 main/side-panel split, compact tabs, very dark navy, thin violet borders, monospace, no private reasoning, no new cockpit/input duplication, passive read-only observer) and ensure the tests pin the required behaviors. Do not modify protected dependencies, package.json, tsconfig or verifier artifacts. The controller runs final protected verification and ends the mission early when criteria pass; prepare deterministic renders for later operator visual usability review, which remains separate from the functional verdict.",
+					"Work unit 7 of 7 (responsibility fragment: tests). " + observerReadDirective("observer-tests").replace(/^read/, "Read") + ". Create test/poda-observer.test.ts with focused deterministic unit tests for the observer view model, public responses, per-agent selection, collapsible tools, warnings for limits/interruptions/stagnation, unknown vs zero, duplicate-event idempotence, dynamic text escaped in the HTML and field-value associations. Write five to eight short node:test tests in one write call of up to about 5,000 characters, import the observer only from ../src/poda/observer/index.js, and import nothing else except node:test, node:assert/strict and the contract and journal types; the tests must fail if the observer stops working. Use small edit calls on implementation files only if a failing test reveals a concrete defect; do not rewrite multiple large files. The observer follows the approved PODA Cockpit operational panel in neon visual specification (thin top bar, 70/30 main/side-panel split, compact tabs, very dark navy, thin violet borders, monospace, no private reasoning, no new cockpit/input duplication, passive read-only observer). Ensure the tests pin the required behaviors. Do not modify protected dependencies, package.json, tsconfig or verifier artifacts. The controller runs final protected verification and ends the mission early when criteria pass; prepare deterministic renders for later operator visual usability review, which remains separate from the functional verdict.",
 			},
 		]),
 		preventivePause: PODA_OBSERVER_PREVENTIVE_PAUSE,
