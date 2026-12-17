@@ -19,6 +19,10 @@ param(
 	[Parameter(Mandatory = $true)][string]$Output,
 	[int]$CapGross = 904040,
 	[int]$CapNew = 283592,
+	# Limits of this mission. They never raise the two caps of the project above.
+	[ValidateRange(1, 7)][int]$UnitsPerMission = 2,
+	[ValidateRange(1, 200000)][int]$MaxGross = 200000,
+	[ValidateRange(1, 60000)][int]$MaxNew = 60000,
 	[string]$FailedMissionDir = "",
 	[string]$Diagnosis = "",
 	[string]$PlanChange = "",
@@ -72,6 +76,7 @@ $prepareArgs = @(
 	"--approved-revision", $ApprovedRevision,
 	"--checkpoint", $Checkpoint, "--checkpoint-sha256", $CheckpointSha256,
 	"--ledger", $Ledger, "--cap-gross", "$CapGross", "--cap-new", "$CapNew",
+	"--units-per-mission", "$UnitsPerMission", "--max-gross", "$MaxGross", "--max-new", "$MaxNew",
 	"--operator", $OperatorId, "--authorize", $AuthorizationReference,
 	"--output", $Output
 )

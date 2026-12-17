@@ -71,6 +71,8 @@ const PREVENTIVE = CONFIG.preventivePause && typeof CONFIG.preventivePause === '
 let preventivePolicyId = null;
 let preventiveEpoch = 0;
 let preventiveHeld = PREVENTIVE !== null;
+// Body of the first request admitted since the last release: a session of this size can exist.
+let firstAdmittedBodyBytes = null;
 let preventiveControlError = null;
 let realProviderCalls = 0;
 let providerAttempts = 0;
@@ -189,6 +191,7 @@ function releasePreventive(cmd) {
   preventiveEpoch = cmd.epoch;
   preventiveHeld = false;
   preventiveControlError = null;
+  firstAdmittedBodyBytes = null;
 }
 
 // Returns the pause evidence, or null when the request may go on to the budget
@@ -216,8 +219,10 @@ function evaluatePreventivePause(input) {
   if (!budgetAdmissible) {
     // Over budget: it is a pause only if a smaller request would still fit, which
     // is one at the watermark or the first one of a fresh session of the unit.
+    // The first size comes from an estimate made before the mission; the request that
+    // opened this turn is a measured one, and it was smaller in observer step 04.
     const fresh = policy.freshSessionBodyBytes ? Number(policy.freshSessionBodyBytes) : null;
-    const referenceBytes = Math.min(input.bodyBytes, watermark === null ? input.bodyBytes : watermark, fresh === null ? input.bodyBytes : fresh);
+    const referenceBytes = Math.min(input.bodyBytes, ...[watermark, fresh, firstAdmittedBodyBytes].filter((bytes) => bytes !== null));
     if (input.allowedOutputTokens + (input.bodyBytes - referenceBytes) < usefulOutput) return null;
   }
   return evidence(triggers, budgetAdmissible);
@@ -1248,6 +1253,7 @@ async function handle(req, res) {
     return;
   }
   totalRequests += 1;
+  if (firstAdmittedBodyBytes === null) firstAdmittedBodyBytes = body.bytes;
   active += 1;
   reserved.gross += reservation.gross;
   reserved.newTokens += reservation.newTokens;

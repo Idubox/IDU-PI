@@ -173,6 +173,21 @@ export function podaAuthorizedMaxBodyBytes(maxNewTokens: number, minimumUsefulOu
 	);
 }
 
+/** Room for the workspace note that the runtime adds to the prompt of a unit with a declared repair. */
+export const PODA_WORKSPACE_NOTE_BYTES = 2_000;
+
+/** Text that a session can still take after its next request, with the precautionary cost of that request. */
+export function podaSessionRoomBytes(params: {
+	readonly nextRequestBytes: number;
+	readonly watermarkBytes: number | null;
+	readonly remainingTokens: number;
+	readonly minimumUsefulOutputTokens: number;
+}): number {
+	const left = params.remainingTokens - Math.ceil(params.nextRequestBytes / BYTES_PER_NEW_TOKEN_FLOOR);
+	const largest = Math.min(params.watermarkBytes ?? Number.POSITIVE_INFINITY, left - PODA_ADMISSION_MARGIN_TOKENS - params.minimumUsefulOutputTokens);
+	return Math.max(0, Math.floor((largest - params.nextRequestBytes) / 100) * 100);
+}
+
 /**
  * Watermark of one unit: its own context plus room for one useful write, so the
  * request that follows the write still fits. It is never below the baseline of

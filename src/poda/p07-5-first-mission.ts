@@ -21,6 +21,7 @@ import {
 	derivePodaUnitWatermark,
 	estimatePodaContextBodyBytes,
 	PODA_HANDOFF_BYTES,
+	PODA_WORKSPACE_NOTE_BYTES,
 	podaAuthorizedMaxBodyBytes,
 	podaJsonBytes,
 	readPodaWorkingContext,
@@ -82,7 +83,7 @@ const OBSERVER_RENDERER_MAX_BYTES = 11_000;
 
 /** The contract asks for unambiguous labels; this is the form that its protected acceptance reads. */
 const OBSERVER_FIELD_FORM =
-	"Field form, the label followed by a space and the value, with unknown for an unknown value: API-equivalent <v>; Additional spend <v>; Included credits <v>; Quota remaining <v> reset <v>; Tokens gross <v> new <v> input <v> output <v>; Cache read <v> write <v> reservations <v>. Use these label words only for these values, one line each.";
+	"Field form, the label followed by a space and the value, with unknown for an unknown value: API-equivalent <v>; Additional spend <v>; Included credits <v>; Quota remaining <v> reset <v>; Tokens gross <v> new <v> input <v> output <v>; Cache read <v> write <v> reservations <v>. Use these label words only for these values, one line each, and print a value exactly as String(value) does: no currency sign and no rounding.";
 
 /**
  * What each unit reads, whatever earlier units did. Observer step 01 skipped the
@@ -114,6 +115,8 @@ function observerWorkingContext(workUnitId: string): PodaWorkingContextRange[] {
 
 /** What a renderer that already exists still needs. Its file, its defects and the types they name come from the controller. */
 const OBSERVER_REPAIR_READS: Readonly<Record<string, readonly (keyof typeof PODA_OBSERVER_READ_RANGES)[]>> = {
+	"observer-build-view": ["knownType", "viewTypes"],
+	"observer-apply-event": ["knownType", "viewTypes"],
 	"observer-render": ["knownType", "viewRoot", "cardRules"],
 	"observer-html": ["knownType", "viewRoot", "renderRules"],
 };
@@ -122,7 +125,7 @@ const OBSERVER_REPAIR_READS: Readonly<Record<string, readonly (keyof typeof PODA
 const OBSERVER_RENDER_AGENT_RULES =
 	"Give every agent one line, before any other line that names it: agent <executorId> session <sessionId> status <status> responses <public responses> tools <tool names and paths>. Under each side-panel group print its card ids and the card lines verbatim.";
 const OBSERVER_HTML_AGENT_RULES =
-	"Give every agent one block element, before the side panel, with its executorId, public responses and tool names inside and only inline tags (span, strong, em, code) in it. Write each side card as <details data-card=\"<id>\" ...><summary>title</summary> and its escaped lines, one per block element. Use no tag or attribute outside the contract list: no lang, meta, title, nav, aside, footer, button or comments. CSS: flat rules with common color, background, border, margin, padding, font, flex, grid-template-columns, gap, size, overflow and shadow properties; no at-rules, var(), repeat(), minmax(), content, filter, animation or color-scheme.";
+	"Give every agent one block element with its executorId, public responses and tool names inside and only inline tags (span, strong, em, code) in it, because a nested p, li or details starts another line. That element is the first of the document that names the agent: the per-agent tabs, the tool details and the side panel come after the agents in the source, and flex-direction: column-reverse can still show the tabs above them. Write each side card of view.sideCards as <details data-card=\"<id>\" ...><summary>title</summary> and its escaped lines, one per block element. Use no tag or attribute outside the contract list: no lang, meta, title, nav, aside, footer, button or comments. CSS: flat rules with common color, background, border, margin, padding, font, flex, grid-template-columns, gap, size, overflow and shadow properties; no at-rules, var(), repeat(), minmax(), content, filter, animation or color-scheme.";
 const OBSERVER_PANEL_GROUPS =
 	"(sessions/executors, changes/evidence, integrations/backpacks, quotas/tokens/cache/economy, Cerebelo, El Pellizco, Engram/memory)";
 
@@ -130,12 +133,16 @@ const OBSERVER_PANEL_GROUPS =
 const OBSERVER_EDIT_RULES =
 	"In every edit, oldText is one to three whole consecutive lines copied exactly from the file, with no space or tab added before the first one, and it must appear only once in the file.";
 
+/** What the protected acceptance reads in the view and its cards. The contract asks for it without naming the labels. */
+const OBSERVER_MODEL_RULES =
+	"Sessions: use input.sessions, or when it is missing one entry per distinct agent sessionId that is not null, with every executorId that uses it, and continuity and reused unknown; topBar.sessionCount counts them. Conversation: one entry {role: \"assistant\", text: String(data.summary || \"\"), at} per executor_response event of input.events, in order. Side cards: their lines show the values of the same view, also after applyJournalEvent, so derive them in one function that buildObserverView and applyJournalEvent both call last. Every field is its label, a space and its value, with unknown for an unknown value, and a card without data has one line that says unknown. Lines per card: sessions: session <id> executors <ids> continuity <v> reused <v>, one line per session; backpacks: tools <v>, skills <v>, mcp <v>, and capability <id> state <v> evidence <v> per capability; changes: change <path> status <v> authorized or unauthorized diff <v>, one line per change; evidence: evidence <kind> status <v> ref <v>, one line per entry; engram: engram <state> read <v> write <v>; quotas: quota remaining <v> reset <v>; tokens: gross <v> new <v> input <v> output <v>; cache: read <v> write <v> reservations <v>; economy: API-equivalent <v>, additional spend <v>, included credits <v>; memory: memory unknown; cerebelo: decision <id> route <v> reason <v> constraints <list>, one line per decision; pellizco: verdict <v> defects <id and reason of each> reasons <list> evidence <refs>.";
+
 function observerRepairPrompt(params: { readonly unit: string; readonly file: string; readonly exported: string; readonly rules: string; readonly stage: string }): string {
 	return [
 		`Work unit ${params.unit}, repair of ${params.file}. This file exports ${params.exported} for the approved PODA Cockpit panel and an earlier session left it unfinished.`,
 		"Correct the criteria that the controller lists below, and change nothing that already works: keep the structure, the look and the names of the file.",
 		"If the text of the file is included below, do not read it again, and do not read the contract: the lines that this repair needs are included too, except those that the controller lists as left out. If a name that you need is missing, read only the few lines that define it.",
-		`Finished, the file follows these rules. ${OBSERVER_FIELD_FORM} ${params.rules} ${params.stage}`,
+		`Finished, the file follows these rules. ${params.rules} ${params.stage}`,
 		"Preserve unknown as unknown and a legitimate zero as 0, and never expose private reasoning.",
 		`Use one edit call with one entry per change, up to about 5,000 characters in total. ${OBSERVER_EDIT_RULES} Do not write the whole file again and do not start other files.`,
 		"The controller checks the file afterwards (partial checks, not final acceptance).",
@@ -143,28 +150,46 @@ function observerRepairPrompt(params: { readonly unit: string; readonly file: st
 }
 
 const OBSERVER_REPAIR_PROMPTS: Readonly<Record<string, string>> = {
+	"observer-build-view": observerRepairPrompt({
+		unit: "2 of 7 (buildObserverView)",
+		file: OBSERVER_MODEL_FILE,
+		exported: "buildObserverView(input) and applyJournalEvent(view, event)",
+		rules: OBSERVER_MODEL_RULES,
+		stage: "Correct both functions in this repair when they share the defect. Keep every export, and never mutate the arguments.",
+	}),
+	"observer-apply-event": observerRepairPrompt({
+		unit: "3 of 7 (applyJournalEvent)",
+		file: OBSERVER_MODEL_FILE,
+		exported: "buildObserverView(input) and applyJournalEvent(view, event)",
+		rules: OBSERVER_MODEL_RULES,
+		stage: "Keep every export, keep repeated events without effect, and never mutate the arguments.",
+	}),
 	"observer-render": observerRepairPrompt({
 		unit: "4 of 7 (terminal renderer)",
 		file: OBSERVER_RENDER_FILE,
 		exported: "renderObserverTerminal(view)",
-		rules: OBSERVER_RENDER_AGENT_RULES,
+		rules: `${OBSERVER_FIELD_FORM} ${OBSERVER_RENDER_AGENT_RULES}`,
 		stage: `If the side panel is missing, add it with its groups ${OBSERVER_PANEL_GROUPS}.`,
 	}),
 	"observer-html": observerRepairPrompt({
 		unit: "5 of 7 (HTML renderer)",
 		file: OBSERVER_HTML_FILE,
 		exported: "renderObserverHtml(view)",
-		rules: OBSERVER_HTML_AGENT_RULES,
+		rules: `${OBSERVER_FIELD_FORM} ${OBSERVER_HTML_AGENT_RULES}`,
 		stage: `If the side panel is missing, add it with its groups ${OBSERVER_PANEL_GROUPS} as details/summary sections. Escape every dynamic text.`,
 	}),
 };
+
+const OBSERVER_MODEL_UNITS: ReadonlySet<string> = new Set(["observer-build-view", "observer-apply-event"]);
+/** Model file with both functions and cards that only say unknown: what a repair adds is shorter than a construction. */
+const OBSERVER_MODEL_BYTES = 8_000;
 
 function observerRepair(workUnitId: string): PodaV01MissionSpec["turns"][number]["repair"] {
 	const prompt = OBSERVER_REPAIR_PROMPTS[workUnitId];
 	if (!prompt) return null;
 	return {
 		prompt,
-		expectedFileBytes: OBSERVER_RENDERER_BYTES,
+		expectedFileBytes: OBSERVER_MODEL_UNITS.has(workUnitId) ? OBSERVER_MODEL_BYTES : OBSERVER_RENDERER_BYTES,
 		context: OBSERVER_REPAIR_READS[workUnitId]!.map((name) => {
 			const { file, offset, limit } = PODA_OBSERVER_READ_RANGES[name];
 			return { path: file, offset, limit };
@@ -253,7 +278,7 @@ export function buildPodaObserverPreventivePause(params: {
 				.map((turn) => {
 					const unit = derivePodaUnitWatermark({
 						workUnitId: turn.workUnitId!,
-						promptBytes: podaJsonBytes(turn.prompt),
+						promptBytes: podaJsonBytes(turn.prompt) + (turn.repair ? PODA_WORKSPACE_NOTE_BYTES : 0),
 						context: readPodaWorkingContext(params.workspaceSourceDir, turn.workingContext ?? []),
 						minimumUsefulOutputTokens,
 						baselineBytes,
@@ -261,13 +286,15 @@ export function buildPodaObserverPreventivePause(params: {
 					});
 					if (!turn.repair) return [turn.workUnitId!, unit] as const;
 					// After a pause in the middle of the unit, the next session is a repair of its file.
+					const path = turn.partialCriteria?.flatMap((criterion) => criterion.moduleChecks ?? [])[0]?.path;
+					const existing = path ? (readPodaWorkingContext(params.workspaceSourceDir, [{ path }]).excerpts[0]?.text ?? "") : "";
 					const repairBytes =
 						estimatePodaContextBodyBytes(
-							podaJsonBytes(turn.repair.prompt),
+							podaJsonBytes(turn.repair.prompt) + PODA_WORKSPACE_NOTE_BYTES,
 							readPodaWorkingContext(params.workspaceSourceDir, turn.repair.context),
 						) +
 						PODA_HANDOFF_BYTES +
-						OBSERVER_RENDERER_MAX_BYTES;
+						Math.max(OBSERVER_RENDERER_MAX_BYTES, podaJsonBytes(existing));
 					return [turn.workUnitId!, { ...unit, freshSessionBodyBytes: Math.min(unit.freshSessionBodyBytes!, repairBytes) }] as const;
 				}),
 		),

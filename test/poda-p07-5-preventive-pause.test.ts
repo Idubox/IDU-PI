@@ -369,6 +369,25 @@ test("a closing request over the budget pauses when a fresh session of the unit 
 	assert.deepEqual(await status(4900), [402, "budget_exceeded"]);
 });
 
+test("a request over the budget pauses when the session that sent it started small enough, as in observer step 04", async () => {
+	const broker = await startBroker({
+		// The estimate made before the mission (4,900 B) does not fit; the request that opened the turn did.
+		preventivePause: brokerConfig({ unit: { bodyWatermarkBytes: 5500, minimumUsefulOutputTokens: 512, freshSessionBodyBytes: 4900 } }),
+		budget: { maxGrossTokens: 5000, maxNewTokens: 5000 },
+	});
+	try {
+		await broker.release("unit", 1);
+		assert.equal((await broker.send(1500)).status, 200);
+		assert.equal((await broker.send(6000)).status, 422);
+		assert.equal(broker.records().at(-1)?.reason, "preventive_pause");
+		// The next turn has not opened any session yet, so the measured size of the last one does not count.
+		await broker.release("unit", 2);
+		assert.equal((await broker.send(6000)).status, 402);
+	} finally {
+		await broker.stop();
+	}
+});
+
 test("pauses count against the mission request limit and a broker without a policy keeps its previous behaviour", async () => {
 	const limited = await startBroker({
 		maxRequests: 2,

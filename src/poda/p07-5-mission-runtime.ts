@@ -96,8 +96,10 @@ import {
 import {
 	classifyPodaPendingOperation,
 	describePodaDefects,
+	describePodaWorkspace,
 	explainPodaRejectedEdit,
 	podaDeclarationsNamedIn,
+	podaImportedSignatures,
 	podaRepairsFile,
 	type PodaPendingOperation,
 } from "./p07-5-pending-operation.js";
@@ -111,6 +113,7 @@ import {
 	PODA_READ_CALL_BYTES,
 	PODA_REQUEST_BASE_BYTES,
 	podaAuthorizedMaxBodyBytes,
+	podaSessionRoomBytes,
 	readPodaWorkingContext,
 	podaExcerptKey,
 	renderPodaRecoveredContext,
@@ -1372,6 +1375,24 @@ function readUnitFile(workspacePath: string, path: string | null): string | null
 	return path === null ? null : (readPodaWorkingContext(workspacePath, [{ path }]).excerpts[0]?.text ?? null);
 }
 
+/** The files that exist, the ones that later units create, and the functions this unit imports. */
+function describeWorkspaceForUnit(spec: PodaV01MissionSpec, workspacePath: string, unitFile: string): (roomBytes: number | null) => string {
+	const read = (path: string): string | null => readUnitFile(workspacePath, path);
+	const expected = new Set([
+		...spec.turns.flatMap((turn) => moduleChecksOf(turn).map((check) => check.path)),
+		...spec.missionContract.authorizedPaths.filter((path) => !path.includes("*")),
+	]);
+	const facts = {
+		files: [...snapshotWorkspaceFiles(workspacePath).keys()].sort().flatMap((path) => {
+			const text = read(path);
+			return text === null ? [] : [{ path, readBytes: podaJsonBytes(text) + PODA_READ_CALL_BYTES }];
+		}),
+		notCreated: [...expected].filter((path) => path !== unitFile && read(path) === null).sort(),
+		signatures: podaImportedSignatures(read(unitFile) ?? "", unitFile, read),
+	};
+	return (roomBytes) => describePodaWorkspace({ ...facts, roomBytes });
+}
+
 /** The file first, then the lines every repair of this unit needs, then the declarations its defects name. */
 function repairContextRanges(
 	workspacePath: string,
@@ -2567,6 +2588,9 @@ export async function runPodaV01Mission(options: {
 						? repairContextRanges(workspace, unitFile!, repair, dispatchUnit.failures)
 						: spec.turns[unitIndex]!.workingContext;
 				const unitContext = readPodaWorkingContext(workspace, contextRanges ?? []);
+				const workspaceNote = dispatchUnit && unitFile && activeTurnSpec?.repair ? describeWorkspaceForUnit(spec, workspace, unitFile) : null;
+				const promptBeforeNote = turnPrompt;
+				if (workspaceNote) turnPrompt += workspaceNote(null);
 				const freshBaseBytes = podaFirstRequestBytes([turnPrompt, checkpoint.renderedContext]);
 				const recovery = fitPodaRecoveredContext(
 					unitContext,
@@ -2674,6 +2698,18 @@ export async function runPodaV01Mission(options: {
 					reasons: decision.reasons,
 					piLimitation: decision.piIntegration.limitation,
 				});
+				if (workspaceNote) {
+					const roomBytes = podaSessionRoomBytes({
+						nextRequestBytes: decision.action === "reduce_context" ? freshRequestBytes : retainedRequestBytes,
+						watermarkBytes: policy?.bodyWatermarkBytes.value ?? null,
+						remainingTokens: Math.min(
+							budgetState.maxNewTokens - budgetState.settledNewTokens,
+							budgetState.maxGrossTokens - budgetState.settledGrossTokens,
+						),
+						minimumUsefulOutputTokens: usefulOutputTokens,
+					});
+					turnPrompt = promptBeforeNote + workspaceNote(roomBytes);
+				}
 				const deliverContext = (evidencePath: string | null, checkpointId: string | null): void => {
 					deliveredExcerpts = new Set(recovery.included.excerpts.map(podaExcerptKey));
 					if (!recoveredContext) return;

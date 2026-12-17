@@ -18,7 +18,17 @@ import { runPodaV01Mission, type PodaV01MissionResult, type PodaV01MissionSpec }
 import type { PodaBrokerScriptStep } from "../src/poda/p07-5-operational-broker.js";
 import { classifyPodaBrokerOutcome } from "../src/poda/p07-5-preventive-pause.js";
 import { buildPodaSanitizedWorkspace } from "../src/poda/p07-5-sanitized-workspace.js";
+import { PODA_WORKSPACE_NOTE_BYTES } from "../src/poda/p07-5-working-context.js";
 import { STEP_03, STEP_03_RENDERER, STEP_03_REPAIR, step03Script } from "./fixtures/poda-observer-step-03.js";
+import {
+	STEP_04,
+	STEP_04_HTML,
+	STEP_04_HTML_PANEL,
+	STEP_04_HTML_REPAIR,
+	STEP_04_MODEL_BUILD_REPAIR,
+	STEP_04_MODEL_EVENT_REPAIR,
+	step04Script,
+} from "./fixtures/poda-observer-step-04.js";
 import { OBSERVER_MODEL_EDITS, OBSERVER_UNIT_FILES } from "./fixtures/poda-observer-units.js";
 
 const PI_PACKAGE_DIR = "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent";
@@ -54,7 +64,7 @@ const write = (unit: "render" | "html" | "index" | "tests") => {
 const done: PodaBrokerScriptStep = { type: "message", text: "done", usage: { input: 2000, cached: 1500, output: 20 } };
 
 /** A project that starts from unapproved helpers, with its ledger and one mission per call of `runStep`. */
-async function observerProject(modelBytes = 0, model: string = OBSERVER_UNIT_FILES.helpers[MODEL]!, renderer: string | null = null) {
+async function observerProject(modelBytes = 0, model: string = OBSERVER_UNIT_FILES.helpers[MODEL]!, renderer: string | null = null, html: string | null = null) {
 	const root = mkdtempSync(join(tmpdir(), "poda-observer-missions-"));
 	const verifierRepo = join(root, "verifier");
 	for (const file of VERIFIERS) {
@@ -89,10 +99,12 @@ async function observerProject(modelBytes = 0, model: string = OBSERVER_UNIT_FIL
 	let files: string[] = [MODEL];
 	const seed = join(root, "seed");
 	mkdirSync(dirname(join(seed, MODEL)), { recursive: true });
-	writeFileSync(join(seed, MODEL), `${model}// ${"x".repeat(Math.max(0, modelBytes - Buffer.byteLength(model) - 4))}\n`);
-	if (renderer !== null) {
-		writeFileSync(join(seed, RENDER), renderer);
-		files.push(RENDER);
+	const padding = modelBytes - Buffer.byteLength(model) - 4;
+	writeFileSync(join(seed, MODEL), padding > 0 || modelBytes === 0 ? `${model}// ${"x".repeat(Math.max(0, padding)).replace(/x{73}/g, (text) => `${text.slice(4)}\n// `)}\n` : model);
+	for (const [path, source] of [[RENDER, renderer], [HTML, html]] as const) {
+		if (source === null) continue;
+		writeFileSync(join(seed, path), source);
+		files.push(path);
 	}
 	let checkpointDir = join(root, "checkpoint-0");
 	let manifestSha256 = savePodaProjectCheckpoint({
@@ -104,7 +116,7 @@ async function observerProject(modelBytes = 0, model: string = OBSERVER_UNIT_FIL
 		source: { missionId: "earlier-missions", authorizationReference: "earlier", evidence: "test", note: "not approved" },
 	}).manifestSha256;
 
-	const runStep = async (sequence: number, throughWorkUnitId: string, script: readonly PodaBrokerScriptStep[]) => {
+	const runStep = async (sequence: number, throughWorkUnitId: string, script: readonly PodaBrokerScriptStep[], maxNewTokens = 60_000) => {
 		const workspaceDir = join(root, `workspace-${sequence}`);
 		const sanitized = buildPodaSanitizedWorkspace({ sourceRepoRoot: process.cwd(), outputDir: workspaceDir, plan: PODA_OBSERVER_WORKSPACE_PLAN });
 		assert.equal(sanitized.valid, true, sanitized.reasons.join("; "));
@@ -136,7 +148,7 @@ async function observerProject(modelBytes = 0, model: string = OBSERVER_UNIT_FIL
 					maxTurns: 4,
 					maxGenerativeProcesses: 4,
 					maxGrossTokens: 200_000,
-					maxNewTokens: 60_000,
+					maxNewTokens,
 					maxWallClockMs: 600_000,
 					maxNativeActivityEvents: 80,
 					maxAdditionalUsd: 0,
@@ -329,7 +341,7 @@ test("a renderer paused halfway is finished in a fresh session, and a closing re
 		done,
 		{
 			...call("write", { path: HTML, content: `${page}// ${"x".repeat(12_000)}\n` }),
-			usage: { input: 16_100, cached: 0, output: 3_400 },
+			usage: { input: 12_000, cached: 0, output: 3_400 },
 		} as PodaBrokerScriptStep,
 		done,
 	]);
@@ -358,8 +370,8 @@ test("a closing request that the budget rejects fails a mission with unfinished 
 		return runStep(2, "observer-render", [
 			{
 				...call("write", { path: RENDER, content: `${content}// ${"x".repeat(12_000)}\n` }),
-				// After this answer not even a fresh session of the unit fits the budget.
-				usage: { input: 40_000, cached: 0, output: 3_400 },
+				// After this answer not even a session as small as the one that sent it fits the budget.
+				usage: { input: 44_000, cached: 0, output: 3_400 },
 			} as PodaBrokerScriptStep,
 			done,
 		]);
@@ -372,7 +384,7 @@ test("a closing request that the budget rejects fails a mission with unfinished 
 	for (const result of [finished, unfinished]) {
 		// The rejection stays in the evidence, and nothing was sent or charged for it.
 		assert.deepEqual(outcomes(result), ["admitted_request", "budget_rejection"]);
-		assert.equal(result.ledger.usage.newTokens, 43_400);
+		assert.equal(result.ledger.usage.newTokens, 47_400);
 		const events = readFileSync(join(result.missionDir!, "journal.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
 		const unsent = events.filter((event) => event.type === "closing_request_not_sent").map((event) => event.data.brokerRequestId);
 		assert.deepEqual(unsent, result === finished ? [result.broker.requests.at(-1)!.requestId] : []);
@@ -519,4 +531,109 @@ test("a repair that does not finish keeps its defects open and the mission faile
 	const terminal = result.causalRecoveryLedger!.terminalConditions.at(-1)!;
 	assert.ok(defects.every((error) => terminal.contributingCauseErrorIds.includes(error.errorId)));
 	assert.ok(result.workUnits!.at(-1)!.status === "unsatisfied");
+});
+
+/** What step 04 measured: one new token for every 3.5 bytes of a first request. */
+const answer = (name: string, args: Record<string, unknown>, input: number, output: number, cached = 0): PodaBrokerScriptStep =>
+	({ ...call(name, args), usage: { input, cached, output } }) as PodaBrokerScriptStep;
+const htmlEdit = (edits: readonly { readonly oldText: string; readonly newText: string }[]) => answer("edit", { path: HTML, edits }, 7_400, 1_100);
+const promptOf = (result: PodaV01MissionResult, session: number) =>
+	readFileSync(join(result.missionDir!, "pi-session", sessionFiles(result)[session]!), "utf8");
+const padded = () => observerProject(STEP_04.model.length, OBSERVER_UNIT_FILES.applyEvent[MODEL], STEP_04.renderer, STEP_04_HTML);
+
+test("the trajectory of observer step 04 is repeated, and its last session is paused and repaired instead of rejected", async (t) => {
+	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	const { runStep } = await observerProject(STEP_04.model.length, OBSERVER_UNIT_FILES.applyEvent[MODEL], STEP_03_RENDERER);
+	// Without the read of package.json, whose result the real mission never sent: its next request was the paused one.
+	const requests = [...STEP_04.requests.slice(0, 5), ...STEP_04.requests.slice(6)];
+	const result = await runStep(2, "observer-html", [...step04Script(1, 5), ...step04Script(7), htmlEdit([STEP_04_HTML_PANEL, ...STEP_04_HTML_REPAIR]), done]);
+
+	// The same calls, with the same results, in the same sessions as in the real mission.
+	const recorded = requests.map((request) => request.toolCalls.map((entry) => [entry.name, entry.isError]));
+	assert.deepEqual(result.containers.slice(0, 3).map((turn) => turn.toolEvents.map((event) => [event.toolName, event.isError])), [recorded.slice(0, 5).flat(), recorded[5], recorded[6]]);
+	const pauses = result.preventivePause!.pauses.map((pause) => pause.request.bodyBytes!);
+	assert.equal(pauses.length, 3, JSON.stringify(result.reasons));
+	for (const [index, bytes] of [...STEP_04.pausedBodyBytes, STEP_04.rejectedBodyBytes].entries()) assert.ok(Math.abs(pauses[index]! - bytes) < 3_000, `${pauses[index]} B, recorded ${bytes} B`);
+
+	// The throwaway script stayed in the container: it is neither in the workspace nor in the checkpoint.
+	assert.ok(result.containers[0]!.toolEvents.some((event) => event.toolName === "write" && event.path === "<external-path>"));
+	assert.equal(existsSync(join(result.missionDir!, "workspace", "check-render.ts")), false);
+
+	// Request 11 of the real mission was rejected although a session like the one that sent it still fitted.
+	// Now it pauses. Only the closing message, sent after the last criterion was met, may find no budget.
+	assert.equal(outcomes(result).slice(0, -1).includes("budget_rejection"), false);
+	assert.equal(result.status, "completed", result.reasons.join("; "));
+	assert.deepEqual(units(result).slice(3), ["observer-render:satisfied:1:1", "observer-html:satisfied:3:2"]);
+
+	// What the third session is told before it decides to read.
+	const prompt = promptOf(result, 2);
+	assert.match(prompt, /Not created yet, so do not read them: test\/poda-observer\.test\.ts\./);
+	assert.match(prompt, /observer-model\.ts: export function escapeObserverHtml\(value: string\): string/);
+	const note = prompt.slice(prompt.indexOf("Workspace, as the controller sees it now"));
+	assert.ok(note.indexOf("do not write scripts to try your work") > 0 && note.indexOf("do not write scripts to try your work") < PODA_WORKSPACE_NOTE_BYTES - 60);
+	const [, model] = /src\/poda\/observer\/observer-model\.ts (\d+)/.exec(prompt)!;
+	const [, room] = /can read about (\d+) more bytes/.exec(prompt)!;
+	assert.ok(Number(model) > 12_800 && Number(room) < 6_000, `model ${model} B, room ${room} B`);
+	for (const id of ["sessions", "pellizco"]) assert.match(prompt, new RegExp(`for the cards [a-z ]*${id}`));
+});
+
+test("a repair of the step 04 HTML survives useless reads, a partial edit, a refused edit, a cut answer and an answer without work", async (t) => {
+	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	const refused = { oldText: `\t${STEP_04_HTML_REPAIR[2]!.oldText}`, newText: "" };
+	const variants: readonly (readonly [string, readonly PodaBrokerScriptStep[], string])[] = [
+		// The reads of turn 3 again, then only the side panel, then the rest.
+		["reads and partial edit", [...step04Script(8), htmlEdit([STEP_04_HTML_PANEL]), done, htmlEdit(STEP_04_HTML_REPAIR), done], "observer-html:satisfied:2:1"],
+		["refused edit", [htmlEdit([STEP_04_HTML_PANEL, refused]), htmlEdit([STEP_04_HTML_PANEL, ...STEP_04_HTML_REPAIR]), done], "observer-html:satisfied:1:0"],
+		["answer without work", [done, htmlEdit([STEP_04_HTML_PANEL, ...STEP_04_HTML_REPAIR]), done], "observer-html:satisfied:2:0"],
+		// The answer is cut at the output limit before it calls any tool.
+		["cut answer", [{ type: "message", text: "I will rewrite the page.", finishReason: "length", usage: { input: 7_400, cached: 0, output: 8_192 } }, htmlEdit([STEP_04_HTML_PANEL, ...STEP_04_HTML_REPAIR]), done], "observer-html:satisfied:2:0"],
+	];
+	for (const [name, script, expected] of variants) {
+		const { runStep } = await padded();
+		const result = await runStep(2, "observer-html", script);
+		assert.equal(result.status, "completed", `${name}: ${result.reasons.join("; ")}`);
+		assert.equal(units(result)[4], expected, name);
+		assert.ok(result.ledger.usage.newTokens < 40_000, `${name}: ${result.ledger.usage.newTokens}`);
+	}
+});
+
+test("a repair that never edits stops early and keeps most of its budget", async (t) => {
+	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	const { runStep } = await padded();
+	const result = await runStep(2, "observer-html", [done, done, done, done]);
+	assert.equal(result.status, "failed");
+	assert.equal(result.workUnits![4]!.status, "unsatisfied");
+	assert.ok(result.workUnits![4]!.dispatches <= 2, `${result.workUnits![4]!.dispatches}`);
+	assert.ok(result.ledger.usage.newTokens < 6_000, `${result.ledger.usage.newTokens}`);
+	assert.equal(readFileSync(join(result.missionDir!, "workspace", HTML), "utf8"), STEP_04_HTML);
+});
+
+test("from the real files of step 04 two missions repair the model and the HTML and pass the protected acceptance", async (t) => {
+	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	const { runStep } = await observerProject(STEP_04.model.length, STEP_04.model, STEP_04.renderer, STEP_04_HTML);
+	const repaired = await runStep(1, "observer-html", [
+		// The first repair forgets the cards after an event; the check of the next unit asks for them.
+		answer("edit", { path: MODEL, edits: STEP_04_MODEL_BUILD_REPAIR }, 9_300, 2_000),
+		done,
+		answer("edit", { path: MODEL, edits: [STEP_04_MODEL_EVENT_REPAIR] }, 3_000, 300, 1_000),
+		done,
+		htmlEdit([STEP_04_HTML_PANEL, ...STEP_04_HTML_REPAIR]),
+		done,
+	]);
+	assert.equal(repaired.status, "completed", repaired.reasons.join("; "));
+	assert.deepEqual(units(repaired), [
+		"observer-helpers:satisfied:0:0",
+		"observer-build-view:satisfied:1:0",
+		"observer-apply-event:satisfied:1:0",
+		"observer-render:satisfied:0:0",
+		"observer-html:satisfied:1:0",
+	]);
+	const first = journalOf(repaired).find((event) => event.type === "context_admin_decision")!.data;
+	assert.equal(first.operation, "localized_edit");
+	assert.ok(first.freshRequestBytes < 38_000, `${first.freshRequestBytes} B`);
+	// What is left of the project, even if this mission had spent its whole budget.
+	const closing = await runStep(2, "observer-tests", [write("index"), done, write("tests"), done], 37_350);
+	assert.equal(closing.status, "completed", closing.reasons.join("; "));
+	assert.equal(closing.pellizco!.status, "independent_verdict_pass");
+	assert.deepEqual(closing.verification!.staging?.stages.map((stage) => stage.name), ["build", "test", "acceptance"]);
 });
