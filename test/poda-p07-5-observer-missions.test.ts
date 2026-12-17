@@ -53,7 +53,7 @@ const write = (unit: "render" | "html" | "index" | "tests") => {
 const done: PodaBrokerScriptStep = { type: "message", text: "done", usage: { input: 2000, cached: 1500, output: 20 } };
 
 /** A project that starts from unapproved helpers, with its ledger and one mission per call of `runStep`. */
-async function observerProject(modelBytes = 0) {
+async function observerProject(modelBytes = 0, model: string = OBSERVER_UNIT_FILES.helpers[MODEL]!) {
 	const root = mkdtempSync(join(tmpdir(), "poda-observer-missions-"));
 	const verifierRepo = join(root, "verifier");
 	for (const file of VERIFIERS) {
@@ -88,8 +88,7 @@ async function observerProject(modelBytes = 0) {
 	let files: string[] = [MODEL];
 	const seed = join(root, "seed");
 	mkdirSync(dirname(join(seed, MODEL)), { recursive: true });
-	const helpers = OBSERVER_UNIT_FILES.helpers[MODEL]!;
-	writeFileSync(join(seed, MODEL), `${helpers}// ${"x".repeat(Math.max(0, modelBytes - Buffer.byteLength(helpers) - 4))}\n`);
+	writeFileSync(join(seed, MODEL), `${model}// ${"x".repeat(Math.max(0, modelBytes - Buffer.byteLength(model) - 4))}\n`);
 	let checkpointDir = join(root, "checkpoint-0");
 	let manifestSha256 = savePodaProjectCheckpoint({
 		workspacePath: seed,
@@ -307,6 +306,72 @@ test("the reads of observer step 01 now reach the write, and the pause that foll
 	assert.deepEqual(result.containers.map((turn) => turn.toolEvents.map((event) => event.toolName)), [["read", "read", "read", "read", "edit"], ["edit"]]);
 	assert.equal(result.verificationScopes!.workUnits.status, "passed");
 	assert.equal(result.verificationScopes!.fullAcceptance.status, "not_evaluated");
+});
+
+test("a renderer paused halfway is finished in a fresh session, and a closing request over the budget does not fail finished work", async (t) => {
+	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	const { runStep } = await observerProject(0, OBSERVER_UNIT_FILES.applyEvent[MODEL]);
+	const renderer = OBSERVER_UNIT_FILES.render[RENDER]!;
+	const agents = renderer.slice(renderer.indexOf("\tfor (const agent of"), renderer.indexOf("\tfor (const entry of"));
+	const STAGE = "\t// next stage\n";
+	const page = OBSERVER_UNIT_FILES.html[HTML]!;
+	const result = await runStep(2, "observer-html", [
+		readAll(),
+		call("write", { path: RENDER, content: renderer.replace(agents, () => STAGE) }),
+		readRange(1, 366),
+		// Fresh session: the unfinished file came with the prompt, so it is edited without a read.
+		call("edit", { path: RENDER, edits: [{ oldText: STAGE, newText: agents }] }),
+		done,
+		{
+			...call("write", { path: HTML, content: `${page}// ${"x".repeat(12_000)}\n` }),
+			usage: { input: 14_000, cached: 0, output: 3_400 },
+		} as PodaBrokerScriptStep,
+		done,
+	]);
+	assert.equal(result.status, "completed", result.reasons.join("; "));
+	assert.deepEqual(units(result).slice(3), ["observer-render:satisfied:2:1", "observer-html:satisfied:1:1"]);
+	const [halfway, closing] = result.preventivePause!.pauses;
+	assert.equal(halfway!.decision.action, "retry_work_unit");
+	assert.deepEqual(result.containers.map((turn) => turn.toolEvents.map((event) => [event.toolName, event.isError])).slice(0, 2), [
+		[["read", false], ["write", false], ["read", false]],
+		[["edit", false]],
+	]);
+	// The whole file was written and checked, and the next request did not fit the budget any more.
+	const last = result.broker.requests.at(-1)!;
+	assert.deepEqual([last.status, last.preventivePause?.budgetAdmissible], ["paused", false]);
+	assert.ok((last.bodyBytes ?? 0) + result.ledger.usage.newTokens > 60_000);
+	assert.equal(closing!.request.bodyBytes, last.bodyBytes);
+	assert.equal(outcomes(result).includes("budget_rejection"), false);
+	assert.ok(result.ledger.usage.newTokens < 60_000);
+});
+
+test("a closing request that the budget rejects fails a mission with unfinished work and not one that met every criterion", async (t) => {
+	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	const renderer = OBSERVER_UNIT_FILES.render[RENDER]!;
+	const run = async (content: string) => {
+		const { runStep } = await observerProject(0, OBSERVER_UNIT_FILES.applyEvent[MODEL]);
+		return runStep(2, "observer-render", [
+			{
+				...call("write", { path: RENDER, content: `${content}// ${"x".repeat(12_000)}\n` }),
+				// After this answer not even a fresh session of the unit fits the budget.
+				usage: { input: 40_000, cached: 0, output: 3_400 },
+			} as PodaBrokerScriptStep,
+			done,
+		]);
+	};
+	const finished = await run(renderer);
+	assert.equal(finished.status, "completed", finished.reasons.join("; "));
+	const unfinished = await run(renderer.replace("export function renderObserverTerminal", "export function other"));
+	assert.equal(unfinished.status, "failed");
+	assert.ok(unfinished.reasons.includes("broker rejected request: budget_exceeded"));
+	for (const result of [finished, unfinished]) {
+		// The rejection stays in the evidence, and nothing was sent or charged for it.
+		assert.deepEqual(outcomes(result), ["admitted_request", "budget_rejection"]);
+		assert.equal(result.ledger.usage.newTokens, 43_400);
+		const events = readFileSync(join(result.missionDir!, "journal.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+		const unsent = events.filter((event) => event.type === "closing_request_not_sent").map((event) => event.data.brokerRequestId);
+		assert.deepEqual(unsent, result === finished ? [result.broker.requests.at(-1)!.requestId] : []);
+	}
 });
 
 test("after a pause the next session receives the context, writes without reading again and keeps the evidence", async (t) => {

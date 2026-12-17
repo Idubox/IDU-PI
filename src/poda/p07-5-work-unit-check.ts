@@ -25,6 +25,15 @@ import {
 
 export type PodaModuleExportKind = "function" | "string" | "number" | "boolean" | "object";
 
+export interface PodaAllowedMarkup {
+	readonly tags: readonly string[];
+	readonly attributes: readonly string[];
+	readonly cssProperties: readonly string[];
+	readonly cssFunctions: readonly string[];
+	/** Values of `data-card` that must be on a `<details>` element. */
+	readonly detailsCards: readonly string[];
+}
+
 export interface PodaModuleBehaviourCase {
 	readonly id: string;
 	/** Name of the exported function to call. */
@@ -44,6 +53,13 @@ export interface PodaModuleBehaviourCase {
 		readonly matches?: unknown;
 		readonly contains?: readonly string[];
 		readonly excludes?: readonly string[];
+		/**
+		 * The first line that names `first` must also hold every entry of `holds`.
+		 * Case and the separator after a label do not matter. With `html`, the lines a reader sees.
+		 */
+		readonly sameLine?: readonly { readonly first: string; readonly holds: readonly string[] }[];
+		/** The text is HTML and uses nothing outside these lists. */
+		readonly html?: PodaAllowedMarkup;
 		/** The value must equal what another case returned. */
 		readonly sameAs?: string;
 		/** The call must not modify its arguments. */
@@ -364,6 +380,55 @@ function matches(actual: unknown, expected: unknown): boolean {
 	);
 }
 
+const BLOCK_TAGS = "p|div|li|tr|section|article|details|summary|header|main|ul|ol|table|thead|tbody|h[1-6]|br|style|head|body|html";
+
+const plainFields = (text: string): string => text.toLowerCase().replace(/[\s:=|-]+/g, " ");
+
+/** Lines as a reader sees them: block elements start a line, inline ones do not. */
+function htmlLines(text: string): string[] {
+	const entities: Readonly<Record<string, string>> = { "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&#x27;": "'", "&amp;": "&" };
+	return text
+		.replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, "\n")
+		.replace(new RegExp(`</?(?:${BLOCK_TAGS})\\b[^>]*>`, "gi"), "\n")
+		.replace(/<[^>]*>/g, " ")
+		.replace(/&(?:lt|gt|quot|#39|#x27|amp);/gi, (entity) => entities[entity.toLowerCase()]!)
+		.split(/\r?\n/);
+}
+
+/** Names outside the allowed lists. It is not a parser of hostile HTML: the protected acceptance is. */
+function markupFailures(text: string, allowed: PodaAllowedMarkup): string[] {
+	const failures = new Set<string>();
+	const cards = new Set<string>();
+	const only = (kind: string, name: string, list: readonly string[]): void => {
+		if (!list.includes(name.toLowerCase())) failures.add(`${kind} ${name.toLowerCase()} is not allowed`);
+	};
+	const declarations = (css: string): void => {
+		for (const declaration of css.split(";").map((entry) => entry.trim()).filter(Boolean)) {
+			const colon = declaration.indexOf(":");
+			only("CSS property", colon < 0 ? declaration : declaration.slice(0, colon).trim(), allowed.cssProperties);
+			for (const [, name] of declaration.slice(colon + 1).matchAll(/([a-z_-][\w-]*)\s*\(/gi)) only("CSS function", name!, allowed.cssFunctions);
+		}
+	};
+	const rest = text.replace(/^\s*<!doctype html>/i, "").replace(/<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi, (_all, css: string) => {
+		const rules = css.replace(/\/\*[\s\S]*?\*\//g, " ");
+		if (rules.includes("@")) failures.add("CSS at-rule is not allowed");
+		for (const [, block] of rules.matchAll(/\{([^{}]*)\}/g)) declarations(block!);
+		return "<style></style>";
+	});
+	const outside = rest.replace(/<\/?([a-z][a-z0-9-]*)((?:[^<>"']|"[^"]*"|'[^']*')*)>/gi, (_all, tag: string, attributes: string) => {
+		only("tag", tag, allowed.tags);
+		for (const [, name, double, single] of attributes.matchAll(/([a-z_:][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|[^\s"'>]+))?/gi)) {
+			only("attribute", name!, allowed.attributes);
+			if (tag.toLowerCase() === "details" && name!.toLowerCase() === "data-card") cards.add(double ?? single ?? "");
+			if (name!.toLowerCase() === "style") declarations(double ?? single ?? "");
+		}
+		return "";
+	});
+	if (outside.includes("<")) failures.add("markup that is not a tag is not allowed");
+	for (const id of allowed.detailsCards) if (!cards.has(id)) failures.add(`no details element for card ${id}`);
+	return [...failures];
+}
+
 function caseFailure(
 	entry: PodaModuleBehaviourCase,
 	observed: ProbeCase | undefined,
@@ -379,11 +444,19 @@ function caseFailure(
 	if ("matches" in expect && !matches(observed.value, expect.matches)) {
 		return `${label}: unexpected value`;
 	}
-	if (expect.contains || expect.excludes) {
+	if (expect.contains || expect.excludes || expect.sameLine || expect.html) {
 		if (typeof observed.value !== "string") return `${label}: expected text`;
 		const text = observed.value;
 		if (expect.contains?.some((part) => !text.includes(part))) return `${label}: required text is missing`;
 		if (expect.excludes?.some((part) => text.includes(part))) return `${label}: contains forbidden text`;
+		const markup = expect.html ? markupFailures(text, expect.html) : [];
+		if (markup.length > 0) return `${label}: ${markup.slice(0, 5).join(", ")}`;
+		const lines = expect.sameLine ? (expect.html ? htmlLines(text) : text.split(/\r?\n/)).map(plainFields) : [];
+		for (const { first, holds } of expect.sameLine ?? []) {
+			const line = lines.find((entry) => entry.includes(plainFields(first)));
+			const missing = line === undefined ? first : holds.find((part) => !line.includes(plainFields(part)));
+			if (missing !== undefined) return `${label}: the line of ${first} lacks ${missing}`;
+		}
 	}
 	if (expect.sameAs !== undefined) {
 		const other = all.get(expect.sameAs);

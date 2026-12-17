@@ -71,6 +71,27 @@ const NEEDED: Readonly<Record<string, readonly (readonly [file: string, text: st
 	"observer-tests": [[CONTRACT, "export interface PodaObserverView "], [CONTRACT, "HTML safety: every dynamic text value"], [CONTRACT, "|${canonical(event.data)}`"], [CONTRACT, "`applyJournalEvent(view, event)` is pure"], ["src/poda/poda-event-journal.ts", "export interface PodaJournalEvent"]],
 };
 
+/** The file a renderer unit writes: it exists only after a pause in the middle of the unit. */
+const OWN_FILE: Readonly<Record<string, string>> = {
+	"observer-render": "src/poda/observer/observer-render.ts",
+	"observer-html": "src/poda/observer/observer-html.ts",
+};
+
+test("a renderer unit gets its own unfinished file after its contract, and is told to finish it", () => {
+	const workspace = mkdtempSync(join(tmpdir(), "poda-unit-own-file-"));
+	mkdirSync(dirname(join(workspace, CONTRACT)), { recursive: true });
+	cpSync(join(process.cwd(), CONTRACT), join(workspace, CONTRACT));
+	for (const [unit, path] of Object.entries(OWN_FILE)) {
+		const turn = observerSpec().turns.find((entry) => entry.workUnitId === unit)!;
+		assert.deepEqual(turn.workingContext!.at(-1), { path });
+		assert.ok(turn.prompt.includes(`If ${path} already exists`), unit);
+		assert.equal(turn.prompt.includes(`${path} (whole file)`), false, "a first session must not try to read it");
+		mkdirSync(dirname(join(workspace, path)), { recursive: true });
+		writeFileSync(join(workspace, path), "export const half = 1;\n");
+		assert.equal(readPodaWorkingContext(workspace, turn.workingContext!).excerpts.at(-1)!.text.trim(), "export const half = 1;");
+	}
+});
+
 test("every unit can start alone: its own list holds all that its prompt asks for, as in observer step 01", () => {
 	const workspace = mkdtempSync(join(tmpdir(), "poda-unit-context-"));
 	for (const path of [CONTRACT, "src/poda/poda-event-journal.ts"]) {
@@ -82,11 +103,13 @@ test("every unit can start alone: its own list holds all that its prompt asks fo
 	for (const [unit, needed] of Object.entries(NEEDED)) {
 		const turn = observerSpec().turns.find((entry) => entry.workUnitId === unit)!;
 		const context = readPodaWorkingContext(workspace, turn.workingContext!);
-		assert.deepEqual(context.unavailable, [], unit);
+		const own = OWN_FILE[unit];
+		assert.deepEqual(context.unavailable.map((entry) => entry.path), own ? [own] : [], unit);
 		for (const [path, text] of needed) {
 			assert.ok(context.excerpts.some((excerpt) => excerpt.path === path && excerpt.text.includes(text)), `${unit} does not read: ${text}`);
 		}
 		for (const range of turn.workingContext!) {
+			if (range.path === own) continue;
 			assert.ok(turn.prompt.includes(range.offset ? `${range.path} (read offset ${range.offset}, limit ${range.limit})` : `${range.path} (whole file)`), `${unit} does not name ${range.path}`);
 		}
 	}

@@ -174,6 +174,40 @@ test("a renderer that dumps its input or repeats fixed text does not satisfy its
 	);
 });
 
+test("a terminal line without its agent's data and markup outside the contract do not satisfy a renderer", () => {
+	const renderPath = "src/poda/observer/observer-render.ts";
+	const htmlPath = "src/poda/observer/observer-html.ts";
+	const failures = (id: string, path: string, source: string, from: string, to: string) => {
+		assert.ok(source.includes(from), from);
+		return check(workspace({ ...applyEvent, ...render, [path]: source.replace(from, () => to) }), unit(id))[0]!.failures.join("\n");
+	};
+	const terminal = (from: string, to: string) => failures("observer-render", renderPath, render[renderPath], from, to);
+	assert.match(terminal('" session " + (agent.sessionId', '"\\nsession " + (agent.sessionId'), /line of agent pi-a lacks/);
+	assert.match(terminal('" write " + showKnown(usage.cacheWrite)', '" write 0"'), /line of reservations 233 lacks write unknown/);
+	assert.equal(terminal('"Tokens gross "', '"tokens: gross = "'), "", "the separator after a label is free");
+	const page = (from: string, to: string) => failures("observer-html", htmlPath, html[htmlPath], from, to);
+	assert.match(page('esc(agent.executorId) + " "', 'esc(agent.executorId) + "</p><p>"'), /line of pi-a lacks first answer/);
+	assert.match(page('<html data-theme', '<html lang="en" data-theme'), /attribute lang/);
+	assert.match(page("'<details data-card=", "'<div data-card="), /no details element for card sessions/);
+	assert.equal(page("'<details data-card=\"' + card.id + '\"'", "'<details class=\"c\" data-card=\\'' + card.id + '\\''"), "", "the order and the quotes of attributes are free");
+	assert.match(page("<head>", '<head><meta charset="utf-8">'), /tag meta/);
+	assert.match(page("color:#eee", "color:#eee;color-scheme:dark"), /CSS property color-scheme/);
+	assert.match(page("color:#eee", "width:var(--w)"), /CSS function var/);
+	assert.match(page("color:#eee}", "color:#eee}@media print{body{color:#000}}"), /CSS at-rule/);
+	assert.match(page("<body>", "<body><!-- cockpit -->"), /markup that is not a tag/);
+});
+
+test("the markup the unit check allows is the markup the protected acceptance allows", () => {
+	const evaluator = readFileSync(join(process.cwd(), "src/poda/verifier/p07-5-protected-evaluator.cjs"), "utf8");
+	const listed = (name: string) =>
+		[...evaluator.slice(evaluator.indexOf(`const ${name} = new Set([`)).split("]);")[0]!.matchAll(/'([^']+)'/g)].map((match) => match[1]!).sort();
+	const allowed = unit("observer-html")[0]!.cases[0]!.expect.html!;
+	assert.deepEqual([...allowed.tags].sort(), listed("SAFE_HTML_TAGS"));
+	assert.deepEqual([...allowed.attributes].sort(), listed("SAFE_HTML_ATTRS"));
+	assert.deepEqual([...allowed.cssProperties].sort(), listed("SAFE_CSS_PROPERTIES"));
+	assert.deepEqual([...allowed.cssFunctions].sort(), listed("SAFE_CSS_FUNCTIONS"));
+});
+
 test("a test file counts only if its tests fail once the observer does nothing", () => {
 	const vacuous = `import test from "node:test";
 import { buildObserverView } from "../src/poda/observer/index.js";

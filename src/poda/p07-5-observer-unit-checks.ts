@@ -12,7 +12,7 @@ import {
 	type PodaObserverView,
 } from "./poda-observer-contract.js";
 import type { PodaJournalEvent } from "./poda-event-journal.js";
-import type { PodaModuleBehaviourCase, PodaWorkUnitModuleCheck } from "./p07-5-work-unit-check.js";
+import type { PodaAllowedMarkup, PodaModuleBehaviourCase, PodaWorkUnitModuleCheck } from "./p07-5-work-unit-check.js";
 
 const MODEL = "src/poda/observer/observer-model.ts";
 const RENDER = "src/poda/observer/observer-render.ts";
@@ -250,6 +250,41 @@ const EVENT_CASES: readonly PodaModuleBehaviourCase[] = [
 	},
 ];
 
+const words = (text: string): readonly string[] => text.split(" ");
+
+/** The contract allows "safe" markup; these are the names its protected acceptance accepts, and a test compares them. */
+const ALLOWED_MARKUP: PodaAllowedMarkup = {
+	detailsCards: PODA_OBSERVER_SIDE_CARD_IDS,
+	tags: words(
+		"html head style body header main section article div span h1 h2 h3 h4 h5 h6 p ul ol li pre code " +
+		"details summary table thead tbody tr th td strong em br hr",
+	),
+	attributes: words(
+		"data-card data-theme class id open style",
+	),
+	cssProperties: words(
+		"color background background-color background-image background-position background-size " +
+		"background-repeat border border-color border-style border-width border-radius border-top " +
+		"border-right border-bottom border-left border-top-color border-right-color border-bottom-color " +
+		"border-left-color border-top-width border-right-width border-bottom-width border-left-width " +
+		"border-top-style border-right-style border-bottom-style border-left-style margin margin-top " +
+		"margin-right margin-bottom margin-left padding padding-top padding-right padding-bottom padding-left " +
+		"font font-family font-size font-weight font-style line-height letter-spacing text-align " +
+		"text-decoration text-transform text-overflow white-space word-break word-wrap overflow overflow-x " +
+		"overflow-y display flex flex-direction flex-wrap flex-grow flex-shrink flex-basis align-items " +
+		"align-content align-self justify-content justify-items justify-self gap row-gap column-gap grid " +
+		"grid-template-columns grid-template-rows grid-column grid-row width height min-width max-width " +
+		"min-height max-height box-sizing position top right bottom left z-index opacity visibility cursor " +
+		"outline outline-color outline-style outline-width list-style list-style-type vertical-align " +
+		"box-shadow text-shadow transition transform border-collapse border-spacing table-layout",
+	),
+	cssFunctions: words(
+		"rgb rgba hsl hsla hwb lab lch oklab oklch color color-mix calc min max clamp linear-gradient " +
+		"radial-gradient conic-gradient repeating-linear-gradient repeating-radial-gradient drop-shadow blur " +
+		"brightness contrast saturate grayscale sepia hue-rotate invert opacity",
+	),
+};
+
 const NOT_RENDERED = ["undefined", "NaN", "[object Object]"] as const;
 
 export const PODA_OBSERVER_UNIT_CHECKS: Readonly<Record<string, readonly PodaWorkUnitModuleCheck[]>> =
@@ -307,6 +342,16 @@ export const PODA_OBSERVER_UNIT_CHECKS: Readonly<Record<string, readonly PodaWor
 								...PODA_OBSERVER_SIDE_CARD_IDS.flatMap(SIDE_CARD_LINES),
 							],
 							excludes: [...NOT_RENDERED, '{"', '":'],
+							sameLine: [
+								{ first: "agent pi-a", holds: ["session session-a", "status running", "responses first answer", "tools ", "read", "src/a.ts"] },
+								{ first: "agent pi-b", holds: ["session unknown", "status idle"] },
+								{ first: "API-equivalent 1.37", holds: [] },
+								{ first: "Additional spend 0", holds: [] },
+								{ first: "Included credits 29.5", holds: [] },
+								{ first: "remaining 61", holds: ["quota", "reset unknown"] },
+								{ first: "gross 4181", holds: ["new 987", "input 610", "output 377"] },
+								{ first: "reservations 233", holds: ["cache", "read 0", "write unknown"] },
+							],
 							argumentsUnchanged: true,
 						},
 					},
@@ -337,14 +382,15 @@ export const PODA_OBSERVER_UNIT_CHECKS: Readonly<Record<string, readonly PodaWor
 						expect: {
 							contains: [
 								'data-theme="gentle-shell-dark"',
-								"<details",
 								"<summary",
 								"&lt;img",
 								"1.37",
 								"4181",
 								"first answer",
-								...PODA_OBSERVER_SIDE_CARD_IDS.map((id) => `data-card="${id}"`),
+								...PODA_OBSERVER_SIDE_CARD_IDS.flatMap(SIDE_CARD_LINES),
 							],
+							html: ALLOWED_MARKUP,
+							sameLine: [{ first: "pi-a", holds: ["first answer", "read"] }],
 							excludes: [...NOT_RENDERED, "<img", "<script", "<iframe", "javascript:", "@import", "url("],
 							argumentsUnchanged: true,
 						},
