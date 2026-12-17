@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { runDocker } from "../src/lab.js";
 import { PODA_ADMISSION_SAFETY_MARGIN_TOKENS, PODA_INPUT_TEMPLATE_OVERHEAD_TOKENS } from "../src/poda/p07-5-context-administration.js";
 import { PODA_OBSERVER_PREVENTIVE_PAUSE } from "../src/poda/p07-5-first-mission.js";
 import { PODA_OBSERVER_UNIT_CHECKS } from "../src/poda/p07-5-observer-unit-checks.js";
@@ -16,7 +16,7 @@ import {
 	podaImportedSignatures,
 } from "../src/poda/p07-5-pending-operation.js";
 import { buildPodaPreventivePolicies, toPodaBrokerPreventiveConfig, validatePodaPreventivePauseSpec } from "../src/poda/p07-5-preventive-pause.js";
-import { buildPodaUnitProbeRequest, evaluatePodaUnitProbe, PODA_UNIT_CHECK_SCRIPT, type PodaUnitProbeFacts } from "../src/poda/p07-5-work-unit-check.js";
+import { evaluatePodaUnitProbe, runPodaWorkUnitModuleChecks, type PodaUnitProbeFacts } from "../src/poda/p07-5-work-unit-check.js";
 import { evaluatePodaPauseStrategy, PODA_ADMISSION_MARGIN_TOKENS, PODA_WORKSPACE_NOTE_BYTES, podaJsonBytes, podaSessionRoomBytes } from "../src/poda/p07-5-working-context.js";
 import { OBSERVER_UNIT_FILES } from "./fixtures/poda-observer-units.js";
 import { STEP_03_EDIT, STEP_03_RENDERER, STEP_03_REPAIR } from "./fixtures/poda-observer-step-03.js";
@@ -26,31 +26,29 @@ const RENDER = "src/poda/observer/observer-render.ts";
 const CONTRACT = "src/poda/poda-observer-contract.ts";
 const contract = readFileSync(join(process.cwd(), CONTRACT), "utf8").replace(/\r\n/g, "\n");
 
-/** Failures of the real unfinished renderer, from the probe that the container runs. */
-function rendererFailures(renderer: string): readonly string[] {
+const dockerMissing = async () => (await runDocker(["version", "--format", "{{.Server.Version}}"])).code !== 0;
+
+/** Failures of a renderer, the real unfinished one included. A model wrote it, so it runs only in the container of the unit checks. */
+async function rendererFailures(renderer: string): Promise<readonly string[]> {
 	const root = mkdtempSync(join(tmpdir(), "poda-step-03-"));
 	for (const [path, text] of [[MODEL, OBSERVER_UNIT_FILES.applyEvent[MODEL]!], [RENDER, renderer]] as const) {
 		mkdirSync(dirname(join(root, path)), { recursive: true });
 		writeFileSync(join(root, path), text);
 	}
 	for (const name of ["poda-observer-contract.ts", "poda-event-journal.ts"]) cpSync(join(process.cwd(), "src/poda", name), join(root, "src/poda", name));
-	const checks = PODA_OBSERVER_UNIT_CHECKS["observer-render"]!;
-	const dir = mkdtempSync(join(tmpdir(), "poda-step-03-probe-"));
-	writeFileSync(join(dir, "probe.cjs"), PODA_UNIT_CHECK_SCRIPT);
-	writeFileSync(join(dir, "request.json"), JSON.stringify(buildPodaUnitProbeRequest(checks)));
-	const ran = spawnSync(process.execPath, [join(dir, "probe.cjs")], {
-		input: "token\n",
-		encoding: "utf8",
-		env: { ...process.env, PODA_UNIT_WORKSPACE: root, PODA_UNIT_DEPS: join(process.cwd(), "node_modules"), PODA_UNIT_TMP: dir, PODA_UNIT_REQUEST: join(dir, "request.json") },
+	const [result] = await runPodaWorkUnitModuleChecks({
+		checks: PODA_OBSERVER_UNIT_CHECKS["observer-render"]!,
+		workspacePath: root,
+		dependencySourceDir: join(process.cwd(), "node_modules"),
+		evidenceDir: mkdtempSync(join(tmpdir(), "poda-unit-evidence-")),
 	});
-	const marker = "PODA_UNIT_CHECK_RESULT:token:";
-	const line = ran.stdout.split("\n").find((entry) => entry.startsWith(marker));
-	assert.ok(line, ran.stderr);
-	return evaluatePodaUnitProbe(checks[0]!, (JSON.parse(line.slice(marker.length)) as { checks: PodaUnitProbeFacts[] }).checks[0]).failures;
+	assert.equal(result!.conclusive, true, JSON.stringify(result));
+	return result!.failures;
 }
 
-test("the defects of step 03 name the cause of each type error and every field that is missing, without test values", () => {
-	const failures = rendererFailures(STEP_03_RENDERER);
+test("the defects of step 03 name the cause of each type error and every field that is missing, without test values", async (t) => {
+	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	const failures = await rendererFailures(STEP_03_RENDERER);
 	const typeErrors = failures.filter((failure) => failure.startsWith("typecheck TS2345"));
 	assert.deepEqual(typeErrors.map((failure) => /line (\d+)/.exec(failure)![1]), ["14", "15"]);
 	assert.ok(typeErrors.every((failure) => failure.includes("Type 'boolean' is not assignable to type 'true'")), typeErrors.join("\n"));
@@ -62,12 +60,13 @@ test("the defects of step 03 name the cause of each type error and every field t
 	assert.equal(classifyPodaPendingOperation({ satisfied: false, fileExists: true, failures, missingBytes: 10_000 - STEP_03_RENDERER.length }), "localized_edit");
 });
 
-test("a renderer that prints nothing learns every field that it lacks, by name", () => {
+test("a renderer that prints nothing learns every field that it lacks, by name", async (t) => {
+	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
 	const stub = 'import type { PodaObserverView } from "../poda-observer-contract.js";\nexport function renderObserverTerminal(view: PodaObserverView): string {\n\treturn view.sessions.map(() => "").join("");\n}\n';
-	const all = rendererFailures(stub).join("\n");
+	const all = (await rendererFailures(stub)).join("\n");
 	assert.doesNotMatch(all, / and \d+ more/);
 	for (const value of ["4181", "5290", "first answer", "other answer", "session-a"]) assert.equal(all.includes(value), false, `${value} in ${all}`);
-	assert.equal(classifyPodaPendingOperation({ satisfied: false, fileExists: true, failures: rendererFailures(stub), missingBytes: 10_000 - stub.length }), "construction");
+	assert.equal(classifyPodaPendingOperation({ satisfied: false, fileExists: true, failures: await rendererFailures(stub), missingBytes: 10_000 - stub.length }), "construction");
 });
 
 test("an argument that is the result of an earlier case is described by its fields", () => {
@@ -239,10 +238,11 @@ test("the figures of step 03 stop a construction and let a localized edit contin
 	assert.equal(evaluatePodaPauseStrategy({ ...step03, remainingNewTokens: 37_000, minimumUsefulOutputTokens: 2_048 }).proceed, false);
 });
 
-test("the double that finishes the renderer in the rehearsal meets its unit", () => {
+test("the double that finishes the renderer in the rehearsal meets its unit", async (t) => {
+	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
 	const repaired = STEP_03_REPAIR.reduce((text, change) => {
 		assert.equal(explainPodaRejectedEdit(change.oldText, text), null, change.oldText);
 		return text.replace(change.oldText, () => change.newText);
 	}, STEP_03_RENDERER);
-	assert.deepEqual(rendererFailures(repaired), []);
+	assert.deepEqual(await rendererFailures(repaired), []);
 });
