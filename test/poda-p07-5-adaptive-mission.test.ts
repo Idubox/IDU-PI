@@ -201,7 +201,10 @@ test("a satisfied unit is skipped, an oversized request is paused and a fresh se
 	assert.equal(result.ledger.usage.newTokens, 3 * 440);
 	assert.equal(result.ledger.usage.turnsStarted, 2);
 	assert.equal(result.ledger.usage.generativeProcesses, 2);
-	assert.equal(result.causalRecoveryLedger!.errors.length, 0);
+	// The paused session left the unit undone; the next one closed each defect. The pause is not an error.
+	const errors = result.causalRecoveryLedger!.errors;
+	assert.ok(errors.length > 0);
+	assert.ok(errors.every((error) => error.kind === "work_unit_defect" && error.workUnitId === "observer-build-view" && error.status === "recovery_verified"), JSON.stringify(errors));
 	assert.equal(result.pellizco!.status, "independent_verdict_pass");
 	assert.equal(result.memory.mountedReadOnly, true);
 	assert.equal(result.isolation.leftoversFound, false);
@@ -236,7 +239,7 @@ test("a mission whose units are already done is verified without any inference",
 test("a pause stops the mission when no smaller request, pause, process or progress is available", async (t) => {
 	const units = ["observer-build-view"];
 	const cases = [
-		["no-alternative", "preventive_pause_no_viable_alternative", { preventivePause: preventive({ bytes: 4600 }), script: [done] }],
+		["no-alternative", "preventive_pause_no_viable_alternative", { preventivePause: preventive({ bytes: 4750 }), script: [readContract()] }],
 		["pause-limit", "preventive_pause_limit_reached", { preventivePause: preventive({ limits: { maxPausesPerWorkUnit: 0 } }), script: [readContract()] }],
 		["fresh-limit", "preventive_pause_limit_reached", { preventivePause: preventive({ limits: { maxFreshSessionsPerMission: 0 } }), script: [readContract()] }],
 		["process-limit", "preventive_pause_requires_new_authorization", { maxTurns: 1, script: [readContract()] }],
@@ -254,6 +257,14 @@ test("a pause stops the mission when no smaller request, pause, process or progr
 		assert.equal(result.broker.requests.some((record) => record.status === "rejected"), false, name);
 		assert.equal(result.isolation.leftoversFound, false, name);
 	}
+});
+
+test("a first request over the watermark is stopped before it starts a process", async (t) => {
+	const value = await run(t, "first-request", { files: helpers, units: ["observer-build-view"], preventivePause: preventive({ bytes: 4600 }), script: [done] });
+	if (!value) return;
+	const result = accepted(value);
+	assert.deepEqual([result.status, result.supervisedCycle!.stopReason], ["failed", "context_administration_stop"]);
+	assert.deepEqual([result.broker.requests.length, result.ledger.usage.generativeProcesses, result.ledger.usage.newTokens], [0, 0, 0]);
 });
 
 test("a unit that never behaves as required stops the mission even when the final commands pass", async (t) => {

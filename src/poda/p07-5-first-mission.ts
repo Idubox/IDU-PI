@@ -19,6 +19,8 @@ import { PODA_OBSERVER_UNIT_CHECKS } from "./p07-5-observer-unit-checks.js";
 import type { PodaPreventivePauseSpec } from "./p07-5-preventive-pause.js";
 import {
 	derivePodaUnitWatermark,
+	estimatePodaContextBodyBytes,
+	PODA_HANDOFF_BYTES,
 	podaAuthorizedMaxBodyBytes,
 	podaJsonBytes,
 	readPodaWorkingContext,
@@ -65,12 +67,18 @@ export const PODA_OBSERVER_READ_RANGES = Object.freeze({
 	journalEvent: { file: "src/poda/poda-event-journal.ts", offset: 44, limit: 7, startsWith: "export interface PodaJournalEvent", endsWith: "}" },
 	modelContract: { file: "src/poda/poda-observer-contract.ts", offset: 31, limit: 213, startsWith: "/** Collapsible panels", endsWith: "are rejected." },
 	renderRules: { file: "src/poda/poda-observer-contract.ts", offset: 237, limit: 31, startsWith: " * - Each required side card", endsWith: "*/" },
+	knownType: { file: "src/poda/poda-observer-contract.ts", offset: 50, limit: 4, startsWith: "/** Values the UI must render", endsWith: "readonly value: null };" },
+	viewRoot: { file: "src/poda/poda-observer-contract.ts", offset: 158, limit: 38, startsWith: "export interface PodaObserverSideCard", endsWith: "}" },
+	cardRules: { file: "src/poda/poda-observer-contract.ts", offset: 237, limit: 12, startsWith: " * - Each required side card", endsWith: "incremental HTML/terminal renders." },
 	testContract: { file: "src/poda/poda-observer-contract.ts", offset: 31, limit: 249, startsWith: "/** Collapsible panels", endsWith: "}" },
 } as const);
 
 const OBSERVER_MODEL_FILE = "src/poda/observer/observer-model.ts";
 const OBSERVER_RENDER_FILE = "src/poda/observer/observer-render.ts";
 const OBSERVER_HTML_FILE = "src/poda/observer/observer-html.ts";
+/** The prompts ask for about 10,000 characters per renderer; JSON escapes add about a tenth. */
+const OBSERVER_RENDERER_BYTES = 10_000;
+const OBSERVER_RENDERER_MAX_BYTES = 11_000;
 
 /** The contract asks for unambiguous labels; this is the form that its protected acceptance reads. */
 const OBSERVER_FIELD_FORM =
@@ -102,6 +110,67 @@ function observerWorkingContext(workUnitId: string): PodaWorkingContextRange[] {
 		...(reads.model ? [{ path: OBSERVER_MODEL_FILE }] : []),
 		...(reads.output ? [{ path: reads.output }] : []),
 	];
+}
+
+/** What a renderer that already exists still needs. Its file, its defects and the types they name come from the controller. */
+const OBSERVER_REPAIR_READS: Readonly<Record<string, readonly (keyof typeof PODA_OBSERVER_READ_RANGES)[]>> = {
+	"observer-render": ["knownType", "viewRoot", "cardRules"],
+	"observer-html": ["knownType", "viewRoot", "renderRules"],
+};
+
+/** Field values as both renderers print them, and the rule of each one for agents and cards. */
+const OBSERVER_RENDER_AGENT_RULES =
+	"Give every agent one line, before any other line that names it: agent <executorId> session <sessionId> status <status> responses <public responses> tools <tool names and paths>. Under each side-panel group print its card ids and the card lines verbatim.";
+const OBSERVER_HTML_AGENT_RULES =
+	"Give every agent one block element, before the side panel, with its executorId, public responses and tool names inside and only inline tags (span, strong, em, code) in it. Write each side card as <details data-card=\"<id>\" ...><summary>title</summary> and its escaped lines, one per block element. Use no tag or attribute outside the contract list: no lang, meta, title, nav, aside, footer, button or comments. CSS: flat rules with common color, background, border, margin, padding, font, flex, grid-template-columns, gap, size, overflow and shadow properties; no at-rules, var(), repeat(), minmax(), content, filter, animation or color-scheme.";
+const OBSERVER_PANEL_GROUPS =
+	"(sessions/executors, changes/evidence, integrations/backpacks, quotas/tokens/cache/economy, Cerebelo, El Pellizco, Engram/memory)";
+
+/** In observer step 03 an edit quoted 19 lines, added one tab that the file does not have and was refused. */
+const OBSERVER_EDIT_RULES =
+	"In every edit, oldText is one to three whole consecutive lines copied exactly from the file, with no space or tab added before the first one, and it must appear only once in the file.";
+
+function observerRepairPrompt(params: { readonly unit: string; readonly file: string; readonly exported: string; readonly rules: string; readonly stage: string }): string {
+	return [
+		`Work unit ${params.unit}, repair of ${params.file}. This file exports ${params.exported} for the approved PODA Cockpit panel and an earlier session left it unfinished.`,
+		"Correct the criteria that the controller lists below, and change nothing that already works: keep the structure, the look and the names of the file.",
+		"If the text of the file is included below, do not read it again, and do not read the contract: the lines that this repair needs are included too, except those that the controller lists as left out. If a name that you need is missing, read only the few lines that define it.",
+		`Finished, the file follows these rules. ${OBSERVER_FIELD_FORM} ${params.rules} ${params.stage}`,
+		"Preserve unknown as unknown and a legitimate zero as 0, and never expose private reasoning.",
+		`Use one edit call with one entry per change, up to about 5,000 characters in total. ${OBSERVER_EDIT_RULES} Do not write the whole file again and do not start other files.`,
+		"The controller checks the file afterwards (partial checks, not final acceptance).",
+	].join(" ");
+}
+
+const OBSERVER_REPAIR_PROMPTS: Readonly<Record<string, string>> = {
+	"observer-render": observerRepairPrompt({
+		unit: "4 of 7 (terminal renderer)",
+		file: OBSERVER_RENDER_FILE,
+		exported: "renderObserverTerminal(view)",
+		rules: OBSERVER_RENDER_AGENT_RULES,
+		stage: `If the side panel is missing, add it with its groups ${OBSERVER_PANEL_GROUPS}.`,
+	}),
+	"observer-html": observerRepairPrompt({
+		unit: "5 of 7 (HTML renderer)",
+		file: OBSERVER_HTML_FILE,
+		exported: "renderObserverHtml(view)",
+		rules: OBSERVER_HTML_AGENT_RULES,
+		stage: `If the side panel is missing, add it with its groups ${OBSERVER_PANEL_GROUPS} as details/summary sections. Escape every dynamic text.`,
+	}),
+};
+
+function observerRepair(workUnitId: string): PodaV01MissionSpec["turns"][number]["repair"] {
+	const prompt = OBSERVER_REPAIR_PROMPTS[workUnitId];
+	if (!prompt) return null;
+	return {
+		prompt,
+		expectedFileBytes: OBSERVER_RENDERER_BYTES,
+		context: OBSERVER_REPAIR_READS[workUnitId]!.map((name) => {
+			const { file, offset, limit } = PODA_OBSERVER_READ_RANGES[name];
+			return { path: file, offset, limit };
+		}),
+		declarationsFrom: PODA_OBSERVER_READ_RANGES.viewTypes.file,
+	};
 }
 
 type PodaObserverReadRange = (typeof PODA_OBSERVER_READ_RANGES)[keyof typeof PODA_OBSERVER_READ_RANGES];
@@ -141,6 +210,19 @@ export const PODA_OBSERVER_PREVENTIVE_PAUSE: PodaPreventivePauseSpec = Object.fr
 			justification: "Helpers and the public index are short files; 1024 tokens write either of them.",
 		},
 	},
+	byOperation: {
+		localized_edit: {
+			minimumUsefulOutputTokens: 2_048,
+			provenance: "observer_real_edits_r5_to_step_03",
+			justification:
+				"The largest of the real edits used 1544 output tokens; 5000 characters, the limit that the repair prompt sets, need about 1920 at the lowest measured density of 2.6 bytes per token.",
+		},
+		correction: {
+			minimumUsefulOutputTokens: 1_024,
+			provenance: "observer_real_corrections_r6",
+			justification: "Corrections of one point used between 125 and 427 output tokens.",
+		},
+	},
 	limits: { maxPausesPerWorkUnit: 2, maxPausesPerMission: 4, maxFreshSessionsPerMission: 4 },
 });
 
@@ -168,17 +250,26 @@ export function buildPodaObserverPreventivePause(params: {
 		byWorkUnit: Object.fromEntries(
 			params.turns
 				.filter((turn) => turn.taskProfile === "module")
-				.map((turn) => [
-					turn.workUnitId!,
-					derivePodaUnitWatermark({
+				.map((turn) => {
+					const unit = derivePodaUnitWatermark({
 						workUnitId: turn.workUnitId!,
 						promptBytes: podaJsonBytes(turn.prompt),
 						context: readPodaWorkingContext(params.workspaceSourceDir, turn.workingContext ?? []),
 						minimumUsefulOutputTokens,
 						baselineBytes,
 						authorizedMaxBodyBytes,
-					}),
-				]),
+					});
+					if (!turn.repair) return [turn.workUnitId!, unit] as const;
+					// After a pause in the middle of the unit, the next session is a repair of its file.
+					const repairBytes =
+						estimatePodaContextBodyBytes(
+							podaJsonBytes(turn.repair.prompt),
+							readPodaWorkingContext(params.workspaceSourceDir, turn.repair.context),
+						) +
+						PODA_HANDOFF_BYTES +
+						OBSERVER_RENDERER_MAX_BYTES;
+					return [turn.workUnitId!, { ...unit, freshSessionBodyBytes: Math.min(unit.freshSessionBodyBytes!, repairBytes) }] as const;
+				}),
 		),
 	};
 }
@@ -197,6 +288,7 @@ function withObserverUnitChecks(turns: PodaV01MissionSpec["turns"]): PodaV01Miss
 			...turn,
 			taskProfile: OBSERVER_TASK_PROFILES[id] ?? "module",
 			workingContext: observerWorkingContext(id),
+			repair: observerRepair(id),
 			partialCriteria: [{ ...criterion!, moduleChecks: PODA_OBSERVER_UNIT_CHECKS[id]! }, ...rest],
 		};
 	});
@@ -569,7 +661,7 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 					},
 				],
 				prompt:
-					"Work unit 4 of 7 (responsibility fragment: terminal renderer). Create src/poda/observer/observer-render.ts exporting renderObserverTerminal(view) for the approved PODA Cockpit operational panel in neon, inspired by Gentle Shell: a human work tool, not an audit or enterprise dashboard. Use a thin top bar with PODA Cockpit, active/configured sessions and executors, accumulated API-equivalent cost, context utilization when available and operational status; approximately 70% conversation/work area and 30% collapsible side panel; compact general and per-agent tabs; very dark navy background, thin violet borders, legible monospace typography and discreet status/error/warning colors; no giant metric cards, oversized numbers, excessive decoration or enterprise dashboard look. Show chronological conversation, public agent responses, groupable/collapsible tool activity, relevant Cerebelo decisions, relevant El Pellizco results, understandable limit/interruption/stagnation warnings and per-agent activity selection; keep technical events collapsed by default and never expose private reasoning. In the side panel group sessions/executors, changes/evidence, integrations/backpacks, quotas/tokens/cache/economy, Cerebelo, El Pellizco and Engram/memory compactly without unnecessarily displacing conversation. Preserve unknown as unknown, legitimate zero as 0, keep API-equivalent cost, additional spend, included credits and quotas separate, and preserve required contract surfaces and field-value associations. observer-model.ts already exports isKnown(entry) and sanitizeObserverTerminalText(value); import them without reading that file. Before writing, " + observerReadDirective("observer-render") + ". " + OBSERVER_FIELD_FORM + " Give every agent one line, before any other line that names it: agent <executorId> session <sessionId> status <status> responses <public responses> tools <tool names and paths>. Under each side-panel group print its card ids and the card lines verbatim. Build the file in stages by responsibility, in two tool calls of up to about 5,000 characters each, about 10,000 for the whole file: (1) write the file with the top bar, the totals, the agent lines, the conversation, the grouped tool activity and the limit/interruption/stagnation warnings; (2) add the side panel with its groups (sessions/executors, changes/evidence, integrations/backpacks, quotas/tokens/cache/economy, Cerebelo, El Pellizco, Engram/memory) with an edit call. Do not split a stage into many small edits, because each extra call is charged with the whole context again, and never emit the whole renderer in one call. If " + OBSERVER_RENDER_FILE + " already exists, an earlier session of this unit started it: finish it with edit calls instead of writing it again, and read it only if its text is not included below. The controller runs partial unit checks (not final acceptance) and protected verification.",
+					"Work unit 4 of 7 (responsibility fragment: terminal renderer). Create src/poda/observer/observer-render.ts exporting renderObserverTerminal(view) for the approved PODA Cockpit operational panel in neon, inspired by Gentle Shell: a human work tool, not an audit or enterprise dashboard. Use a thin top bar with PODA Cockpit, active/configured sessions and executors, accumulated API-equivalent cost, context utilization when available and operational status; approximately 70% conversation/work area and 30% collapsible side panel; compact general and per-agent tabs; very dark navy background, thin violet borders, legible monospace typography and discreet status/error/warning colors; no giant metric cards, oversized numbers, excessive decoration or enterprise dashboard look. Show chronological conversation, public agent responses, groupable/collapsible tool activity, relevant Cerebelo decisions, relevant El Pellizco results, understandable limit/interruption/stagnation warnings and per-agent activity selection; keep technical events collapsed by default and never expose private reasoning. In the side panel group sessions/executors, changes/evidence, integrations/backpacks, quotas/tokens/cache/economy, Cerebelo, El Pellizco and Engram/memory compactly without unnecessarily displacing conversation. Preserve unknown as unknown, legitimate zero as 0, keep API-equivalent cost, additional spend, included credits and quotas separate, and preserve required contract surfaces and field-value associations. observer-model.ts already exports isKnown(entry) and sanitizeObserverTerminalText(value); import them without reading that file. Before writing, " + observerReadDirective("observer-render") + ". " + OBSERVER_FIELD_FORM + " " + OBSERVER_RENDER_AGENT_RULES + " Build the file in stages by responsibility, in two tool calls of up to about 5,000 characters each, about 10,000 for the whole file: (1) write the file with the top bar, the totals, the agent lines, the conversation, the grouped tool activity and the limit/interruption/stagnation warnings; (2) add the side panel with its groups (sessions/executors, changes/evidence, integrations/backpacks, quotas/tokens/cache/economy, Cerebelo, El Pellizco, Engram/memory) with an edit call. Do not split a stage into many small edits, because each extra call is charged with the whole context again, and never emit the whole renderer in one call. " + OBSERVER_EDIT_RULES + " The controller runs partial unit checks (not final acceptance) and protected verification.",
 			},
 			{
 				workUnitId: "observer-html",
@@ -586,7 +678,7 @@ export function buildPodaObserverFirstMissionSpec(options: PodaObserverMissionBu
 					},
 				],
 				prompt:
-					"Work unit 5 of 7 (responsibility fragment: HTML renderer). Create src/poda/observer/observer-html.ts exporting renderObserverHtml(view) for the same approved PODA Cockpit operational panel in neon inspired by Gentle Shell: very dark navy background, thin violet borders, legible monospace typography, discreet state colors, thin top bar with PODA Cockpit and operational indicators, approximately 70% main conversation/work area with 30% collapsible side panel, compact tabs, groupable/collapsible tool activity, understandable warnings and no giant metric cards/oversized numbers/excessive decoration/enterprise dashboard look. Use the dark theme marker data-theme=\"gentle-shell-dark\", details/summary collapsible panels, the same required data-card sections, escaped dynamic text and active-content-safe structural markup with safe CSS only. Keep technical events collapsed by default and never expose private reasoning. The existing cockpit owns the bottom input area; do not build a new cockpit or duplicate interaction mechanisms, and keep the observer passive and read-only. Keep renders deterministic from fixtures so later human visual review can capture them; functional El Pellizco approval is separate from operator usability approval. observer-model.ts already exports isKnown(entry) and escapeObserverHtml(value); import them without reading that file. Before writing, " + observerReadDirective("observer-html") + ". " + OBSERVER_FIELD_FORM + " Give every agent one block element, before the side panel, with its executorId, public responses and tool names inside and only inline tags (span, strong, em, code) in it. Write each side card as <details data-card=\"<id>\" ...><summary>title</summary> and its escaped lines, one per block element. Use no tag or attribute outside the contract list: no lang, meta, title, nav, aside, footer, button or comments. CSS: flat rules with common color, background, border, margin, padding, font, flex, grid-template-columns, gap, size, overflow and shadow properties; no at-rules, var(), repeat(), minmax(), content, filter, animation or color-scheme. Build the file in stages by responsibility, in two tool calls of up to about 5,000 characters each, about 10,000 for the whole file: (1) write the file with the document shell (data-theme marker, safe CSS), the top bar, the totals, the agents, the conversation, the grouped tool activity and the warnings; (2) add the side panel with its details/summary sections with an edit call. Do not split a stage into many small edits, because each extra call is charged with the whole context again, and never emit the whole renderer in one call. If " + OBSERVER_HTML_FILE + " already exists, an earlier session of this unit started it: finish it with edit calls instead of writing it again, and read it only if its text is not included below. Small edit calls to earlier files are allowed only when needed for compatibility. The controller runs partial unit checks (not final acceptance) and protected verification.",
+					"Work unit 5 of 7 (responsibility fragment: HTML renderer). Create src/poda/observer/observer-html.ts exporting renderObserverHtml(view) for the same approved PODA Cockpit operational panel in neon inspired by Gentle Shell: very dark navy background, thin violet borders, legible monospace typography, discreet state colors, thin top bar with PODA Cockpit and operational indicators, approximately 70% main conversation/work area with 30% collapsible side panel, compact tabs, groupable/collapsible tool activity, understandable warnings and no giant metric cards/oversized numbers/excessive decoration/enterprise dashboard look. Use the dark theme marker data-theme=\"gentle-shell-dark\", details/summary collapsible panels, the same required data-card sections, escaped dynamic text and active-content-safe structural markup with safe CSS only. Keep technical events collapsed by default and never expose private reasoning. The existing cockpit owns the bottom input area; do not build a new cockpit or duplicate interaction mechanisms, and keep the observer passive and read-only. Keep renders deterministic from fixtures so later human visual review can capture them; functional El Pellizco approval is separate from operator usability approval. observer-model.ts already exports isKnown(entry) and escapeObserverHtml(value); import them without reading that file. Before writing, " + observerReadDirective("observer-html") + ". " + OBSERVER_FIELD_FORM + " " + OBSERVER_HTML_AGENT_RULES + " Build the file in stages by responsibility, in two tool calls of up to about 5,000 characters each, about 10,000 for the whole file: (1) write the file with the document shell (data-theme marker, safe CSS), the top bar, the totals, the agents, the conversation, the grouped tool activity and the warnings; (2) add the side panel with its details/summary sections with an edit call. Do not split a stage into many small edits, because each extra call is charged with the whole context again, and never emit the whole renderer in one call. " + OBSERVER_EDIT_RULES + " Small edit calls to earlier files are allowed only when needed for compatibility. The controller runs partial unit checks (not final acceptance) and protected verification.",
 			},
 			{
 				workUnitId: "observer-index",

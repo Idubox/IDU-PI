@@ -42,6 +42,7 @@ import {
 import {
 	extractPodaHttpStatusFromError,
 	type PodaPiRequestObservation,
+	type PodaToolRefusal,
 } from "./p07-5-request-telemetry.js";
 
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", ".pnpm-store", ".codegraph"]);
@@ -74,6 +75,25 @@ export interface PodaPiToolEvent {
 	readonly isError: boolean;
 	readonly offset?: number | null;
 	readonly limit?: number | null;
+	/** What the tool answered when it refused the call. */
+	readonly error?: string;
+	/** Old texts of a refused edit, to tell why they did not match. The mission result does not keep them. */
+	readonly rejectedOldTexts?: readonly string[];
+}
+
+/** Old texts of an edit call, in either form that Pi accepts. */
+function editOldTexts(args: Record<string, unknown> | undefined): string[] {
+	const edits = Array.isArray(args?.edits) ? args.edits : [args];
+	return edits.flatMap((entry) => {
+		const text = (entry as { oldText?: unknown } | null | undefined)?.oldText;
+		return typeof text === "string" ? [text.slice(0, 8_000)] : [];
+	}).slice(0, 10);
+}
+
+function toolErrorText(result: unknown): string {
+	const content = (result as { content?: unknown } | null | undefined)?.content;
+	const text = Array.isArray(content) ? content.map((part) => (part as { text?: unknown } | null)?.text).find((part) => typeof part === "string") : null;
+	return typeof text === "string" ? text.replace(/\s+/g, " ").slice(0, 300) : "no reason given";
 }
 
 export interface PodaDockerPiExecutorOptions {
@@ -432,6 +452,7 @@ interface MutablePodaRequestObservation {
 	};
 	observedThinkingLevel: string | null;
 	observedProviderThinkingLevel: string | null;
+	refusals: PodaToolRefusal[];
 	callIds: Set<string>;
 	truncatedCallIds: Set<string>;
 	executedCallIds: Set<string>;
@@ -714,6 +735,7 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 						truncated,
 						executed,
 						rejected,
+						...(observation.refusals.length > 0 ? { refusals: [...observation.refusals] } : {}),
 					},
 					observedThinkingLevel: observation.observedThinkingLevel,
 					observedProviderThinkingLevel: observation.observedProviderThinkingLevel,
@@ -901,6 +923,7 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 							typeof message.providerThinkingLevel === "string"
 								? message.providerThinkingLevel
 								: null,
+						refusals: [],
 						callIds: new Set<string>(),
 						truncatedCallIds: new Set<string>(),
 						executedCallIds: new Set<string>(),
@@ -958,6 +981,7 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 					entry.offset = typeof args?.offset === "number" ? args.offset : null;
 					entry.limit = typeof args?.limit === "number" ? args.limit : null;
 				}
+				if (toolName === "edit") entry.rejectedOldTexts = editOldTexts(args);
 				toolEvents.push(entry);
 				const callId = typeof event.toolCallId === "string" ? event.toolCallId : "";
 				if (callId) toolEventsById.set(callId, entry);
@@ -972,15 +996,28 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 				const toolName =
 					entry?.toolName ??
 					(typeof event.toolName === "string" ? event.toolName : "unknown");
+				const errorText = isError ? toolErrorText(event.result) : null;
+				const error = errorText === null ? {} : { error: errorText };
 				if (entry) {
 					entry.isError = isError;
+					Object.assign(entry, error);
+					if (!isError) delete entry.rejectedOldTexts;
 				} else {
-					toolEvents.push({ toolName, path: null, isError });
+					toolEvents.push({ toolName, path: null, isError, ...error });
 					recordNativeActivity("tool_call", callId ? `tool:${callId}` : null);
 				}
+				const mappedCall = callId ? toolCallObservationIndex.get(callId) : undefined;
+				if (errorText !== null && !mappedCall) {
+					// Without a usable call id, the request that is running is the one that asked for it.
+					requestObservations.at(-1)?.refusals.push({ toolName, path: entry?.path ?? null, error: errorText });
+				}
 				if (callId) {
-					const mapped = toolCallObservationIndex.get(callId);
+					const mapped = mappedCall;
 					if (mapped) {
+						// A truncated call is already the error of its request.
+						if (errorText !== null && !mapped.truncated && !mapped.observation.rejectedCallIds.has(callId)) {
+							mapped.observation.refusals.push({ toolName, path: entry?.path ?? null, error: errorText });
+						}
 						if (isError || mapped.truncated) {
 							mapped.observation.rejectedCallIds.add(callId);
 						} else {
@@ -1000,6 +1037,7 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 					path: entry?.path ?? null,
 					isError,
 					...(entry && "offset" in entry ? { offset: entry.offset, limit: entry.limit } : {}),
+					...error,
 				});
 				if (toolEvents.length > 0) descendantProcessesObserved = true;
 			}

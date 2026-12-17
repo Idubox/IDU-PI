@@ -14,8 +14,19 @@
  * model, task profile or work unit.
  */
 import type { PodaBrokerAccountingRecord } from "./p07-5-operational-broker.js";
+import type { PodaPendingOperation } from "./p07-5-pending-operation.js";
 
-export type PodaPreventiveThresholdScope = "mission" | "model" | "task" | "work_unit";
+export type PodaPreventiveThresholdScope = "mission" | "model" | "task" | "work_unit" | "operation";
+
+/** Output floor of one kind of pending work, with the evidence it comes from. */
+export interface PodaOperationOutputFloor {
+	readonly minimumUsefulOutputTokens: number;
+	readonly provenance: string;
+	readonly justification: string;
+}
+
+/** Construction keeps the floor of its unit and verification needs no request, so neither is here. */
+export type PodaFloorOperation = Extract<PodaPendingOperation, "localized_edit" | "correction">;
 
 export interface PodaPreventiveThresholdValues {
 	/** Serialized request body bytes above which the request is paused; `null` disables this trigger. */
@@ -48,6 +59,12 @@ export interface PodaPreventivePauseSpec {
 	readonly byModel?: Readonly<Record<string, PodaPreventiveThresholdValues>>;
 	readonly byTask?: Readonly<Record<string, PodaPreventiveThresholdValues>>;
 	readonly byWorkUnit?: Readonly<Record<string, PodaPreventiveThresholdValues>>;
+	/**
+	 * Output that a unit needs when its file exists and only an edit is missing.
+	 * It can lower the floor of the unit and never raise it; the controller picks
+	 * the operation from the unit check, among these authorized values.
+	 */
+	readonly byOperation?: Readonly<Partial<Record<PodaFloorOperation, PodaOperationOutputFloor>>>;
 	readonly limits: PodaPreventivePauseLimits;
 	/**
 	 * Hard limit of every watermark, derived from the authorized budget. The
@@ -68,6 +85,7 @@ export interface PodaResolvedPreventivePolicy {
 	readonly profileId: string;
 	readonly workUnitId: string | null;
 	readonly taskProfile: string | null;
+	readonly operation?: PodaFloorOperation;
 	readonly model: string;
 	readonly bodyWatermarkBytes: PodaResolvedThreshold;
 	readonly minimumUsefulOutputTokens: PodaResolvedThreshold;
@@ -121,6 +139,11 @@ export function validatePodaPreventivePauseSpec(spec: PodaPreventivePauseSpec): 
 			reasons.push(...validateThresholds(`preventivePause.${scope}[${key}]`, values));
 		}
 	}
+	for (const [operation, floor] of Object.entries(spec.byOperation ?? {})) {
+		if (operation !== "localized_edit" && operation !== "correction") {
+			reasons.push(`preventivePause.byOperation[${operation}] is not an operation with its own floor`);
+		} else reasons.push(...validateThresholds(`preventivePause.byOperation[${operation}]`, floor));
+	}
 	const maximum = spec.authorizedMaxBodyBytes;
 	if (maximum !== undefined) {
 		if (!Number.isSafeInteger(maximum) || maximum <= 0) {
@@ -154,6 +177,7 @@ export function resolvePodaPreventivePolicy(params: {
 	readonly model: string;
 	readonly workUnitId?: string | null;
 	readonly taskProfile?: string | null;
+	readonly operation?: PodaFloorOperation;
 }): PodaResolvedPreventivePolicy {
 	const own = (
 		map: Readonly<Record<string, PodaPreventiveThresholdValues>> | undefined,
@@ -190,23 +214,39 @@ export function resolvePodaPreventivePolicy(params: {
 			justification: null,
 		});
 	};
+	const unitFloor = pick("minimumUsefulOutputTokens");
+	const forOperation = params.operation ? params.spec.byOperation?.[params.operation] : undefined;
+	const floor: PodaResolvedThreshold =
+		forOperation && unitFloor.value !== null && forOperation.minimumUsefulOutputTokens < unitFloor.value
+			? Object.freeze({
+					value: forOperation.minimumUsefulOutputTokens,
+					scope: "operation",
+					provenance: forOperation.provenance,
+					justification: forOperation.justification,
+				})
+			: unitFloor;
 	return Object.freeze({
 		policyId: params.policyId,
 		profileId: params.spec.profileId,
 		workUnitId: params.workUnitId ?? null,
 		taskProfile: params.taskProfile ?? null,
+		...(params.operation ? { operation: params.operation } : {}),
 		model: params.model,
 		bodyWatermarkBytes: pick("bodyWatermarkBytes"),
-		minimumUsefulOutputTokens: pick("minimumUsefulOutputTokens"),
+		minimumUsefulOutputTokens: floor,
 		freshSessionBodyBytes: pick("freshSessionBodyBytes"),
 	});
 }
 
-export function podaWorkUnitPolicyId(index: number): string {
-	return `unit-${index + 1}`;
+export function podaWorkUnitPolicyId(index: number, operation?: PodaFloorOperation): string {
+	return `unit-${index + 1}${operation ? `-${operation}` : ""}`;
 }
 
-/** One policy per planned unit plus the one used by corrective turns. */
+/**
+ * One policy per planned unit, one more for each operation with its own floor, and
+ * the one used by corrective turns. All of them are mounted before the mission
+ * starts: the controller selects one and cannot invent another.
+ */
 export function buildPodaPreventivePolicies(params: {
 	readonly spec: PodaPreventivePauseSpec;
 	readonly model: string;
@@ -217,17 +257,20 @@ export function buildPodaPreventivePolicies(params: {
 }): ReadonlyMap<string, PodaResolvedPreventivePolicy> {
 	const policies = new Map<string, PodaResolvedPreventivePolicy>();
 	params.units.forEach((unit, index) => {
-		const policyId = podaWorkUnitPolicyId(index);
-		policies.set(
-			policyId,
-			resolvePodaPreventivePolicy({
-				spec: params.spec,
+		for (const operation of [undefined, ...(Object.keys(params.spec.byOperation ?? {}) as PodaFloorOperation[])]) {
+			const policyId = podaWorkUnitPolicyId(index, operation);
+			policies.set(
 				policyId,
-				model: params.model,
-				workUnitId: unit.workUnitId ?? null,
-				taskProfile: unit.taskProfile ?? null,
-			}),
-		);
+				resolvePodaPreventivePolicy({
+					spec: params.spec,
+					policyId,
+					model: params.model,
+					workUnitId: unit.workUnitId ?? null,
+					taskProfile: unit.taskProfile ?? null,
+					operation,
+				}),
+			);
+		}
 	});
 	policies.set(
 		PODA_CORRECTIVE_POLICY_ID,

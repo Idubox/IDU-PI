@@ -8,7 +8,12 @@
  * a later request completed: partial recovery requires linked work-unit
  * progress (mutating tool success and/or changed workspace content), and
  * verified recovery requires independent criterion/verification evidence.
+ *
+ * Functional errors count too: observer step 03 reported `errors=0` with four
+ * defects in its unit and a refused edit, because only terminations of provider
+ * and broker requests became errors.
  */
+import { createHash } from "node:crypto";
 import {
 	summarizePodaRequestTerminations,
 	type PodaRequestTelemetry,
@@ -28,7 +33,11 @@ export type PodaCausalErrorKind =
 	| "budget_admission_rejected"
 	| "provider_error"
 	| "cancelled"
-	| "no_verifiable_progress";
+	| "no_verifiable_progress"
+	/** Pi ran the request and refused one of its tool calls, such as an edit that matches nothing. */
+	| "tool_call_refused"
+	/** A criterion of the unit that its deterministic check does not find met. */
+	| "work_unit_defect";
 
 export interface PodaCausalCriterionVerification {
 	readonly criterion: string;
@@ -73,6 +82,12 @@ export interface PodaCausalRecoveryAttemptInput {
 	readonly changedFiles: readonly string[];
 	readonly mutatingToolSuccesses: number;
 	readonly workspaceStateSha256: string | null;
+	/** Units that were checked after this attempt, with the failures of each one. */
+	readonly workUnitChecks?: readonly {
+		readonly workUnitId: string;
+		readonly criterionRef: string | null;
+		readonly failures: readonly string[];
+	}[];
 	readonly at: string;
 }
 
@@ -85,7 +100,7 @@ export interface PodaCausalErrorRecord {
 	readonly status: PodaCausalErrorStatus;
 	readonly workUnitId: string;
 	readonly criterionRef: string | null;
-	readonly source: "request_telemetry" | "attempt_assessment";
+	readonly source: "request_telemetry" | "attempt_assessment" | "work_unit_check";
 	readonly reason: string | null;
 	readonly linkedEvidence: {
 		readonly mutatingToolSuccesses: number;
@@ -187,7 +202,8 @@ function hasLaterLinkedToolProgress(
 			record.termination !== "preventive_pause" &&
 			record.termination !== "provider_error" &&
 			((record.toolCalls.executed ?? 0) > 0 ||
-				(record.toolCalls.complete ?? 0) > 0),
+				// A request whose calls were all refused changed nothing.
+				(record.toolCalls.complete ?? 0) > (record.toolCalls.rejected ?? 0)),
 	);
 }
 
@@ -224,8 +240,46 @@ export function recordPodaCausalAttempt(
 		else errors.push(frozen);
 	};
 
+	const observe = (error: Omit<PodaCausalErrorRecord, "linkedEvidence" | "attempt">): void => {
+		const observed: PodaCausalErrorRecord = {
+			...error,
+			attempt: input.attempt,
+			linkedEvidence: {
+				mutatingToolSuccesses: 0,
+				changedFiles: [],
+				workspaceStateSha256: null,
+				independentEvidenceRefs: [],
+				criterionVerified: null,
+			},
+		};
+		replaceError(observed);
+		pushEvent("error_observed", {
+			errorId: observed.errorId,
+			attempt: observed.attempt,
+			requestOrdinal: observed.requestOrdinal,
+			brokerRequestId: observed.brokerRequestId,
+			kind: observed.kind,
+			workUnitId: observed.workUnitId,
+			criterionRef: observed.criterionRef,
+			reason: observed.reason,
+		});
+	};
+
 	// 1. Record every newly observed request-level error, preserving request order.
 	for (const record of input.requestTelemetry) {
+		for (const [index, tool] of (record.toolCalls.refusals ?? []).entries()) {
+			observe({
+				errorId: `err-a${input.attempt}-r${record.requestOrdinal}-tool_call_refused-${index + 1}`,
+				requestOrdinal: record.requestOrdinal,
+				brokerRequestId: record.brokerRequestId,
+				workUnitId: input.workUnitId,
+				criterionRef: input.criterionRef,
+				kind: "tool_call_refused",
+				status: "observed",
+				source: "request_telemetry",
+				reason: `${tool.toolName} ${tool.path ?? "unknown path"}: ${tool.error}`,
+			});
+		}
 		if (record.termination === "preventive_pause") {
 			// A pause is history worth keeping, but it is not an error to recover from.
 			pushEvent("preventive_pause_observed", {
@@ -351,8 +405,57 @@ export function recordPodaCausalAttempt(
 		});
 	}
 
+	// 2b. Defects of the units. Only the check of a unit closes its defects: later progress is not evidence.
+	for (const check of input.workUnitChecks ?? []) {
+		const defects = new Map(
+			check.failures.map((failure) => [
+				`err-unit-${check.workUnitId}-${createHash("sha256").update(failure).digest("hex").slice(0, 10)}`,
+				failure,
+			]),
+		);
+		for (const entry of errors.filter((error) => error.kind === "work_unit_defect" && error.workUnitId === check.workUnitId)) {
+			const reappeared = entry.status === "recovery_verified" && defects.has(entry.errorId);
+			const closed = entry.status === "pending" && !defects.has(entry.errorId);
+			if (!reappeared && !closed) continue;
+			const status = closed ? ("recovery_verified" as const) : ("pending" as const);
+			const linkedEvidence = {
+				...entry.linkedEvidence,
+				mutatingToolSuccesses: input.mutatingToolSuccesses,
+				changedFiles: [...input.changedFiles],
+				workspaceStateSha256: input.workspaceStateSha256,
+				independentEvidenceRefs: closed ? [`work-unit-check:attempt-${input.attempt}`] : [],
+				criterionVerified: closed,
+			};
+			replaceError({ ...entry, status, linkedEvidence });
+			pushEvent("error_status_changed", {
+				errorId: entry.errorId,
+				attempt: input.attempt,
+				workUnitId: check.workUnitId,
+				from: entry.status,
+				to: status,
+				linkedEvidence,
+				criterionRef: entry.criterionRef,
+			});
+		}
+		for (const [errorId, defect] of defects) {
+			if (errors.some((entry) => entry.errorId === errorId)) continue;
+			observe({
+				errorId,
+				requestOrdinal: null,
+				brokerRequestId: null,
+				workUnitId: check.workUnitId,
+				criterionRef: check.criterionRef,
+				kind: "work_unit_defect",
+				status: "pending",
+				source: "work_unit_check",
+				reason: defect,
+			});
+		}
+	}
+
 	// 3. Re-evaluate open errors linked to this work unit/criterion.
 	const openErrors = errors
+		.filter((entry) => entry.kind !== "work_unit_defect")
 		.filter((entry) => entry.status !== "terminal" && entry.status !== "recovery_verified")
 		.filter(
 			(entry) =>

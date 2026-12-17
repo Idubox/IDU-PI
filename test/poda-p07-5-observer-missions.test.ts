@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { runDocker } from "../src/lab.js";
@@ -18,6 +18,7 @@ import { runPodaV01Mission, type PodaV01MissionResult, type PodaV01MissionSpec }
 import type { PodaBrokerScriptStep } from "../src/poda/p07-5-operational-broker.js";
 import { classifyPodaBrokerOutcome } from "../src/poda/p07-5-preventive-pause.js";
 import { buildPodaSanitizedWorkspace } from "../src/poda/p07-5-sanitized-workspace.js";
+import { STEP_03, STEP_03_RENDERER, STEP_03_REPAIR, step03Script } from "./fixtures/poda-observer-step-03.js";
 import { OBSERVER_MODEL_EDITS, OBSERVER_UNIT_FILES } from "./fixtures/poda-observer-units.js";
 
 const PI_PACKAGE_DIR = "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent";
@@ -53,7 +54,7 @@ const write = (unit: "render" | "html" | "index" | "tests") => {
 const done: PodaBrokerScriptStep = { type: "message", text: "done", usage: { input: 2000, cached: 1500, output: 20 } };
 
 /** A project that starts from unapproved helpers, with its ledger and one mission per call of `runStep`. */
-async function observerProject(modelBytes = 0, model: string = OBSERVER_UNIT_FILES.helpers[MODEL]!) {
+async function observerProject(modelBytes = 0, model: string = OBSERVER_UNIT_FILES.helpers[MODEL]!, renderer: string | null = null) {
 	const root = mkdtempSync(join(tmpdir(), "poda-observer-missions-"));
 	const verifierRepo = join(root, "verifier");
 	for (const file of VERIFIERS) {
@@ -89,6 +90,10 @@ async function observerProject(modelBytes = 0, model: string = OBSERVER_UNIT_FIL
 	const seed = join(root, "seed");
 	mkdirSync(dirname(join(seed, MODEL)), { recursive: true });
 	writeFileSync(join(seed, MODEL), `${model}// ${"x".repeat(Math.max(0, modelBytes - Buffer.byteLength(model) - 4))}\n`);
+	if (renderer !== null) {
+		writeFileSync(join(seed, RENDER), renderer);
+		files.push(RENDER);
+	}
 	let checkpointDir = join(root, "checkpoint-0");
 	let manifestSha256 = savePodaProjectCheckpoint({
 		workspacePath: seed,
@@ -324,7 +329,7 @@ test("a renderer paused halfway is finished in a fresh session, and a closing re
 		done,
 		{
 			...call("write", { path: HTML, content: `${page}// ${"x".repeat(12_000)}\n` }),
-			usage: { input: 14_000, cached: 0, output: 3_400 },
+			usage: { input: 16_100, cached: 0, output: 3_400 },
 		} as PodaBrokerScriptStep,
 		done,
 	]);
@@ -406,4 +411,112 @@ test("after a pause the next session receives the context, writes without readin
 	// The handoff names only what this unit misses.
 	const prompt = readFileSync(result.contextAdministration!.checkpoints[0]!.file!, "utf8");
 	assert.doesNotMatch(prompt, /applyJournalEvent: /);
+});
+
+const journalOf = (result: PodaV01MissionResult) =>
+	readFileSync(result.journalPath!, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { type: string; data: Record<string, any> });
+const repairCall = (extra = ""): PodaBrokerScriptStep => ({
+	...call("edit", { path: RENDER, edits: STEP_03_REPAIR.map((change, index) => (index === 0 ? { ...change, newText: change.newText + extra } : change)) }),
+	usage: { input: 6_000, cached: 0, output: 1_200 },
+}) as PodaBrokerScriptStep;
+const htmlCall = (): PodaBrokerScriptStep => ({ ...write("html"), usage: { input: 7_000, cached: 0, output: 2_600 } }) as PodaBrokerScriptStep;
+/** Sessions in the order they started. */
+const sessionFiles = (result: PodaV01MissionResult) => readdirSync(join(result.missionDir!, "pi-session")).sort();
+/** The first request of a turn, as the broker received it. */
+const firstRequestOf = (result: PodaV01MissionResult, turn: number) => {
+	const id = result.turns[turn]!.requestTelemetry![0]!.brokerRequestId;
+	return result.broker.requests.find((record) => record.requestId === id)!;
+};
+
+test("the trajectory of observer step 03 is repeated and its recovery now finishes the renderer", async (t) => {
+	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	const { runStep } = await observerProject(0, OBSERVER_UNIT_FILES.applyEvent[MODEL]);
+	const result = await runStep(2, "observer-html", [...step03Script(), repairCall(), done]);
+
+	// The same refused calls, the same pause and the same defects as in the real mission.
+	const first = result.containers[0]!.toolEvents;
+	assert.deepEqual(first.map((event) => [event.toolName, event.isError]), STEP_03.requests.slice(0, 5).flatMap((request) => request.toolCalls.map((entry) => [entry.name, entry.isError])));
+	assert.match(first.at(-1)!.error!, /Could not find the exact text/);
+	const pause = result.preventivePause!.pauses[0]!;
+	assert.deepEqual([pause.request.triggers, pause.request.budgetAdmissible], [["output_floor"], false]);
+	assert.ok(Math.abs(pause.request.bodyBytes! - STEP_03.pausedBodyBytes) < 2_000, `${pause.request.bodyBytes} B`);
+	const journal = journalOf(result);
+	const checked = journal.find((event) => event.type === "partial_criteria_verified")!;
+	assert.match(JSON.stringify(checked.data), /TS2345 line 14[\s\S]*TS2345 line 15/);
+
+	// The recovery: an edit, with its own floor and only what the defects need.
+	const [strategy] = result.preventivePause!.strategyEvaluations;
+	assert.deepEqual([strategy!.operation, strategy!.minimumUsefulOutputTokens, strategy!.proceed], ["localized_edit", 2_048, true]);
+	assert.ok(strategy!.actionBodyBytes! < 26_000, `${strategy!.actionBodyBytes} B`);
+	const recovered = journal.find((event) => event.type === "recovered_context")!.data;
+	assert.equal(recovered.excerpts[0].path, RENDER);
+	const contractLines = recovered.excerpts.slice(1).reduce((sum: number, entry: { firstLine: number; lastLine: number }) => sum + entry.lastLine - entry.firstLine + 1, 0);
+	assert.ok(contractLines < 120, `${contractLines} lines of contract`);
+
+	// Administration, strategy and broker speak of the same request with the same floor.
+	const decision = journal.filter((event) => event.type === "context_admin_decision")[1]!.data;
+	assert.equal(decision.freshRequestBytes, strategy!.actionBodyBytes);
+	assert.equal(decision.reducedContext.admission.admissibleOutputTokens, strategy!.outputAtActionTokens);
+	assert.equal(decision.usefulOutputTokens, strategy!.minimumUsefulOutputTokens);
+	const released = journal.filter((event) => event.type === "preventive_policy_released").map((event) => event.data.policy);
+	assert.deepEqual([released[1].policyId, released[1].minimumUsefulOutputTokens.value], ["unit-4-localized_edit", 2_048]);
+	const fresh = firstRequestOf(result, 1);
+	assert.ok(Math.abs(fresh.bodyBytes! - strategy!.actionBodyBytes!) < 600, `${fresh.bodyBytes} B, expected ${strategy!.actionBodyBytes} B`);
+
+	// What the model is told.
+	const prompt = readFileSync(join(result.missionDir!, "pi-session", sessionFiles(result)[1]!), "utf8");
+	for (const text of ["its old text has", "Type 'boolean' is not assignable to type 'true'", "line 14 of the file is:", "sideCards[].lines[]"]) assert.ok(prompt.includes(text), text);
+
+	// The renderer is done. What step 03 had spent leaves no room to build the HTML:
+	// the mission stops before it sends a request that the broker would have to refuse.
+	assert.equal(units(result)[3], "observer-render:satisfied:2:1");
+	assert.deepEqual([result.workUnits![4]!.dispatches, result.status, result.supervisedCycle!.stopReason], [0, "failed", "context_administration_stop"]);
+	assert.equal(outcomes(result).includes("budget_rejection"), false);
+	assert.ok(result.ledger.usage.newTokens < 30_000, `${result.ledger.usage.newTokens}`);
+
+	// The ledger keeps the functional errors and says what closed each one.
+	const errors = result.causalRecoveryLedger!.errors;
+	const of = (kind: string) => errors.filter((error) => error.kind === kind);
+	assert.deepEqual(of("tool_call_refused").map((error) => [error.requestOrdinal, /^\w+/.exec(error.reason!)![0]]), [[3, "read"], [5, "edit"]]);
+	assert.ok(of("work_unit_defect").length >= 4);
+	assert.ok(of("work_unit_defect").every((error) => error.status === "recovery_verified" && error.linkedEvidence.independentEvidenceRefs[0] === "work-unit-check:attempt-2"));
+	assert.match(result.operatorReport, /causal: errors=\d+ \(unit defects=[1-9]\d* refused tools=2\)/);
+});
+
+test("a mission that starts from the checkpoint of step 03 receives the file and its defects, and the next unit gets its own session", async (t) => {
+	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	const { runStep } = await observerProject(0, OBSERVER_UNIT_FILES.applyEvent[MODEL], STEP_03_RENDERER);
+	// A longer session: with the contract that the HTML needs it would pass the watermark.
+	const longer = repairCall(`\n// ${"x".repeat(3_000)}`);
+	const result = await runStep(2, "observer-html", [longer, done, htmlCall(), done]);
+	assert.equal(result.status, "completed", result.reasons.join("; "));
+	assert.deepEqual(units(result).slice(3), ["observer-render:satisfied:1:0", "observer-html:satisfied:1:0"]);
+	const first = firstRequestOf(result, 0);
+	assert.ok(first.bodyBytes! < 23_000, `${first.bodyBytes} B`);
+	const journal = journalOf(result);
+	const decisions = journal.filter((event) => event.type === "context_admin_decision").map((event) => event.data);
+	assert.deepEqual(decisions.map((decision) => [decision.operation, decision.action]), [["localized_edit", "continue_session"], ["construction", "reduce_context"]]);
+	assert.ok(Math.abs(first.bodyBytes! - decisions[0]!.retainedRequestBytes) < 100, `${first.bodyBytes} B, expected ${decisions[0]!.retainedRequestBytes} B`);
+	assert.ok(decisions[1]!.retainedRequestBytes < 40_000 && decisions[1]!.retainedRequestBytes + decisions[1]!.unreadContextBytes > 41_000);
+	// Nothing was read, and no request was paused.
+	assert.deepEqual(result.containers.flatMap((turn) => turn.toolEvents.map((event) => event.toolName)), ["edit", "write"]);
+	assert.equal(result.preventivePause!.pauses.length, 0);
+	const prompts = sessionFiles(result).map((file) => readFileSync(join(result.missionDir!, "pi-session", file), "utf8"));
+	assert.doesNotMatch(prompts[0]!, /required file missing|Work unit 4 of 7 \(responsibility/);
+	assert.match(prompts[1]!, /observer-html\.ts does not exist yet\. Create it and do not read it/);
+	// The construction of the next unit keeps the approved visual specification.
+	assert.match(prompts[1]!, /PODA_OBSERVER_VISUAL_SPECIFICATION/);
+});
+
+test("a repair that does not finish keeps its defects open and the mission failed", async (t) => {
+	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	const { runStep } = await observerProject(0, OBSERVER_UNIT_FILES.applyEvent[MODEL], STEP_03_RENDERER);
+	const typesOnly = call("edit", { path: RENDER, edits: [STEP_03_REPAIR[0]!] });
+	const result = await runStep(2, "observer-render", [typesOnly, done, done]);
+	assert.equal(result.status, "failed");
+	const defects = result.causalRecoveryLedger!.errors.filter((error) => error.kind === "work_unit_defect");
+	assert.ok(defects.length > 0 && defects.every((error) => error.status === "pending"), JSON.stringify(defects));
+	const terminal = result.causalRecoveryLedger!.terminalConditions.at(-1)!;
+	assert.ok(defects.every((error) => terminal.contributingCauseErrorIds.includes(error.errorId)));
+	assert.ok(result.workUnits!.at(-1)!.status === "unsatisfied");
 });

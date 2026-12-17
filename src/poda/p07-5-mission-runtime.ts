@@ -33,6 +33,7 @@ import {
 	resolvePodaMaxOutputTokensPerRequest,
 	snapshotWorkspaceFiles,
 	type PodaDockerPiTurnEvidence,
+	type PodaPiToolEvent,
 } from "./p07-5-docker-pi-executor.js";
 import {
 	PODA_ADMISSION_SAFETY_MARGIN_TOKENS,
@@ -93,15 +94,25 @@ import {
 	type PodaResolvedPreventivePolicy,
 } from "./p07-5-preventive-pause.js";
 import {
+	classifyPodaPendingOperation,
+	describePodaDefects,
+	explainPodaRejectedEdit,
+	podaDeclarationsNamedIn,
+	podaRepairsFile,
+	type PodaPendingOperation,
+} from "./p07-5-pending-operation.js";
+import {
 	createPodaReadTracker,
 	estimatePodaContextBodyBytes,
-	podaJsonBytes,
 	evaluatePodaPauseStrategy,
 	fitPodaRecoveredContext,
+	podaFirstRequestBytes,
+	podaJsonBytes,
 	PODA_READ_CALL_BYTES,
 	PODA_REQUEST_BASE_BYTES,
 	podaAuthorizedMaxBodyBytes,
 	readPodaWorkingContext,
+	podaExcerptKey,
 	renderPodaRecoveredContext,
 	validatePodaWorkingContext,
 	type PodaPauseStrategyEvaluation,
@@ -269,6 +280,9 @@ export interface PodaPreventivePauseRecord {
 export interface PodaPauseStrategyRecord extends PodaPauseStrategyEvaluation {
 	readonly turn: number;
 	readonly workUnitId: string;
+	readonly operation: PodaPendingOperation | null;
+	/** The floor it was compared with, the same one that the broker applies. */
+	readonly minimumUsefulOutputTokens: number;
 	readonly previousReads: PodaReadProgress | null;
 }
 
@@ -291,6 +305,19 @@ export interface PodaV01MissionSpec {
 		 * receives it from the controller instead of reading it again.
 		 */
 		readonly workingContext?: readonly PodaWorkingContextRange[];
+		/**
+		 * Used instead of the prompt and the whole context once the file of the unit
+		 * exists and only an edit or a correction is missing. The controller adds the
+		 * file, the defects and the declarations that the defects name.
+		 */
+		readonly repair?: {
+			readonly prompt: string;
+			readonly context: readonly PodaWorkingContextRange[];
+			/** Size of the finished file. While most of it is missing the unit is still a construction. */
+			readonly expectedFileBytes: number;
+			/** File whose exported declarations the defects may name. */
+			readonly declarationsFrom?: string;
+		} | null;
 	}[];
 	/** Counts this mission in the cumulative ledger of a project built through several missions. */
 	readonly project?: PodaProjectLink | null;
@@ -1165,7 +1192,6 @@ export function createPodaSupervisedAttemptTracker() {
 	};
 }
 
-const PODA_REQUEST_ESTIMATE_BASE_OVERHEAD_BYTES = 4096;
 
 export function evaluatePodaPartialCriteria(params: {
 	readonly criteria: readonly PodaWorkUnitPartialCriterion[] | null | undefined;
@@ -1274,7 +1300,15 @@ function validateAdaptiveExecution(spec: PodaV01MissionSpec): string[] {
 		}
 		reasons.push(...checks.flatMap(validatePodaWorkUnitModuleCheck));
 	}
-	reasons.push(...spec.turns.flatMap((turn) => validatePodaWorkingContext(turn.workingContext ?? [])));
+	reasons.push(
+		...spec.turns.flatMap((turn) =>
+			validatePodaWorkingContext([
+				...(turn.workingContext ?? []),
+				...(turn.repair?.context ?? []),
+				...(turn.repair?.declarationsFrom ? [{ path: turn.repair.declarationsFrom }] : []),
+			]),
+		),
+	);
 	if (spec.preventivePause?.enabled === true) {
 		reasons.push(...validatePodaPreventivePauseSpec(spec.preventivePause));
 		const maximum = spec.preventivePause.authorizedMaxBodyBytes;
@@ -1333,19 +1367,66 @@ const MISSION_ENGRAM_RECOVERY = Object.freeze({
 		"Engram recovery is not mounted under P07.5 mission conditions; the controller uses the authorized local mission checkpoint and declares this limitation.",
 });
 
+/** Text of a workspace file, or `null` when it does not exist. Links are not followed. */
+function readUnitFile(workspacePath: string, path: string | null): string | null {
+	return path === null ? null : (readPodaWorkingContext(workspacePath, [{ path }]).excerpts[0]?.text ?? null);
+}
+
+/** The file first, then the lines every repair of this unit needs, then the declarations its defects name. */
+function repairContextRanges(
+	workspacePath: string,
+	unitFile: string,
+	repair: NonNullable<PodaV01MissionSpec["turns"][number]["repair"]>,
+	failures: readonly string[],
+): PodaWorkingContextRange[] {
+	const source = repair.declarationsFrom ?? null;
+	const text = readUnitFile(workspacePath, source);
+	const named = source && text ? podaDeclarationsNamedIn(failures.join("\n"), source, text) : [];
+	const covered = (range: PodaWorkingContextRange): boolean =>
+		repair.context.some(
+			(fixed) =>
+				fixed.path === range.path &&
+				(fixed.offset ?? 1) <= range.offset! &&
+				(fixed.offset ?? 1) + (fixed.limit ?? Number.POSITIVE_INFINITY) >= range.offset! + range.limit!,
+		);
+	return [{ path: unitFile }, ...repair.context, ...named.filter((range) => !covered(range))];
+}
+
+/** Edits of the last session that were refused and that no later change of the same file replaced. */
+function describeRefusedEdits(events: readonly PodaPiToolEvent[], workspacePath: string): Map<string, string[]> {
+	const refused = new Map<string, string[]>();
+	for (const event of events) {
+		if (event.path === null || (event.toolName !== "edit" && event.toolName !== "write")) continue;
+		if (!event.isError) refused.delete(event.path);
+		else if (event.toolName === "edit") {
+			const text = readUnitFile(workspacePath, event.path);
+			const causes = text === null ? [] : (event.rejectedOldTexts ?? []).flatMap((old) => explainPodaRejectedEdit(old, text) ?? []);
+			if (causes.length > 0) refused.set(event.path, [...(refused.get(event.path) ?? []), ...causes]);
+		}
+	}
+	return refused;
+}
+
+/** The old texts of a refused edit only serve to explain it: the result of the mission does not keep them. */
+const withoutModelText = (evidence: readonly PodaDockerPiTurnEvidence[]): PodaDockerPiTurnEvidence[] =>
+	evidence.map((turn) => ({ ...turn, toolEvents: turn.toolEvents.map(({ rejectedOldTexts: _text, ...event }) => event) }));
+
 function buildWorkUnitContinuationNote(params: {
 	readonly failures: readonly string[];
+	readonly refusedEdits: readonly string[];
 	readonly paused: boolean;
 	readonly maxChars: number;
 }): string {
 	const lines = [
-		"Controller note: this is the same work unit again. Files already written are kept; continue from them and do not start over.",
+		"Controller note: this work unit was started before. Files already written are kept; continue from them and do not start over.",
 		...(params.paused
 			? ["The previous run was stopped before a request that had grown too large. Read only the ranges you need and make small edits."]
 			: []),
 	];
 	const failures = sanitizePodaDefectFeedback(params.failures, params.maxChars);
 	if (failures.length > 0) lines.push("Unit criteria not met yet:", ...failures);
+	const refused = sanitizePodaDefectFeedback(params.refusedEdits, params.maxChars);
+	if (refused.length > 0) lines.push("The last edit was refused and changed nothing:", ...refused);
 	return `\n\n${lines.join("\n")}`;
 }
 
@@ -1360,6 +1441,7 @@ function defaultContextMandatoryInstructions(spec: PodaV01MissionSpec): string[]
 }
 
 function buildOperatorReport(result: Omit<PodaV01MissionResult, "operatorReport">): string {
+	const causalErrors = (kind: string): number => result.causalRecoveryLedger?.errors.filter((entry) => entry.kind === kind).length ?? 0;
 	const lines = [
 		`PODA v0.1 mission ${result.missionId}: ${result.status.toUpperCase()}`,
 		...(result.acceptanceScope === "partial_step"
@@ -1383,7 +1465,7 @@ function buildOperatorReport(result: Omit<PodaV01MissionResult, "operatorReport"
 		`  ledger: gross=${result.ledger.usage.grossTokens} new=${result.ledger.usage.newTokens} turns=${result.ledger.usage.turnsStarted} violations=${result.ledger.capViolations.length}`,
 		`  isolation: inspected=${result.isolation.dockerInspectedPerTurn} hostFallback=${result.isolation.hostFallbackUsed} realCredentialsInWorker=${result.isolation.realCredentialsInWorker}`,
 		`  memory: arm=${result.memory.armId} ro=${result.memory.mountedReadOnly} controllerWrites=${result.memory.controllerOwnedWrites} proposals=${result.memory.workerProposalCount} secondTurnSession=${result.memory.secondTurnSessionRecovered}`,
-		`  causal: errors=${result.causalRecoveryLedger?.errors.length ?? 0} partial=${result.causalRecoveryLedger?.errors.filter((entry) => entry.status === "recovery_partial").length ?? 0} verified=${result.causalRecoveryLedger?.errors.filter((entry) => entry.status === "recovery_verified").length ?? 0} terminal=${result.causalRecoveryLedger?.terminalConditions.at(-1)?.immediateCause.kind ?? "none"}`,
+		`  causal: errors=${result.causalRecoveryLedger?.errors.length ?? 0} (unit defects=${causalErrors("work_unit_defect")} refused tools=${causalErrors("tool_call_refused")}) partial=${result.causalRecoveryLedger?.errors.filter((entry) => entry.status === "recovery_partial").length ?? 0} verified=${result.causalRecoveryLedger?.errors.filter((entry) => entry.status === "recovery_verified").length ?? 0} terminal=${result.causalRecoveryLedger?.terminalConditions.at(-1)?.immediateCause.kind ?? "none"}`,
 		`  reasons: ${result.reasons.length === 0 ? "none" : result.reasons.join("; ")}`,
 	];
 	return lines.join("\n");
@@ -1860,6 +1942,11 @@ export async function runPodaV01Mission(options: {
 	const readTracker = createPodaReadTracker();
 	let lastReadProgress: PodaReadProgress | null = null;
 	let deliveredExcerpts: ReadonlySet<string> = new Set();
+	/** What the session that can be resumed already holds. */
+	let sessionReads = createPodaReadTracker();
+	let sessionExcerpts: ReadonlySet<string> = new Set();
+	let sessionChanges = new Set<string>();
+	let refusedEdits: ReadonlyMap<string, readonly string[]> = new Map();
 	const strategyEvaluations: PodaPauseStrategyRecord[] = [];
 
 	/** Checks several units in one container and records their state. */
@@ -2190,8 +2277,12 @@ export async function runPodaV01Mission(options: {
 					(attempt) =>
 						`Attempt ${attempt.attempt} independent verification passed (verificationExecuted=${String(attempt.verificationExecuted)})`,
 				);
+			const unitHere = workUnits[unitIndex];
 			const pendingDefects =
-				lastSupervisedFeedback.length > 0
+				unitHere?.status === "unsatisfied" && unitHere.failures.length > 0
+					? // The defects of the unit, not the generic verdict of the whole step.
+						sanitizePodaDefectFeedback(unitHere.failures, supervisedFeedbackChars).map((line) => line.slice(2))
+					: lastSupervisedFeedback.length > 0
 					? lastSupervisedFeedback.slice(0, 20)
 					: (verificationResults.at(-1)?.notes ?? [])
 							.filter((note) => note !== "two_phase_verdict_pass")
@@ -2352,20 +2443,43 @@ export async function runPodaV01Mission(options: {
 			const activeTurnSpec =
 				unitIndex < spec.turns.length ? spec.turns[unitIndex] : spec.turns.at(-1) ?? null;
 			const turnKind: "planned" | "corrective" = unitIndex < spec.turns.length ? "planned" : "corrective";
+			const dispatchUnit = adaptive && unitIndex < plannedTurns ? workUnits[unitIndex]! : null;
+			const unitFile = dispatchUnit ? (moduleChecksOf(activeTurnSpec)[0]?.path ?? null) : null;
+			const unitFileText = readUnitFile(workspace, unitFile);
+			/** What is still missing, from the unit check: it selects the output floor, the prompt and the context. */
+			const operation =
+				dispatchUnit && unitFile && dispatchUnit.status !== "no_behaviour_criteria"
+					? classifyPodaPendingOperation({
+							satisfied: dispatchUnit.status === "satisfied",
+							fileExists: unitFileText !== null,
+							failures: dispatchUnit.failures,
+							missingBytes: activeTurnSpec?.repair
+								? activeTurnSpec.repair.expectedFileBytes - Buffer.byteLength(unitFileText ?? "", "utf8")
+								: null,
+						})
+					: null;
+			const repair = podaRepairsFile(operation) ? (activeTurnSpec?.repair ?? null) : null;
 			let turnPrompt: string;
 			if (!supervised) {
 				turnPrompt = spec.turns[Math.min(index, spec.turns.length - 1)].prompt;
 			} else if (unitIndex < spec.turns.length) {
-				turnPrompt = spec.turns[unitIndex].prompt;
-				if (adaptive && workUnits[unitIndex]!.dispatches > 0) {
+				turnPrompt = repair ? repair.prompt : spec.turns[unitIndex].prompt;
+				if (!repair && spec.turns[unitIndex].repair) {
+					turnPrompt += unitFileText === null
+						? `\n\nController note: ${unitFile} does not exist yet. Create it and do not read it.`
+						: `\n\nController note: ${unitFile} already exists and is not finished. Complete it with edit calls instead of writing it again.`;
+				}
+				if (dispatchUnit && (repair || dispatchUnit.dispatches > 0)) {
 					turnPrompt += buildWorkUnitContinuationNote({
-						failures: workUnits[unitIndex]!.failures,
+						failures: describePodaDefects(dispatchUnit.failures, unitFileText ?? ""),
+						refusedEdits: (unitFile && refusedEdits.get(unitFile)) || [],
 						paused: recoveringFromPause !== null,
 						maxChars: supervisedFeedbackChars,
 					});
 				}
-				// The continuation note already carries the criteria of this unit.
-				const feedback = lastSupervisedFeedback.filter((line) => !turnPrompt.includes(line));
+				// The continuation note already carries the criteria of this unit, and a repair
+				// is not told about the files of other units.
+				const feedback = repair ? [] : lastSupervisedFeedback.filter((line) => !turnPrompt.includes(line));
 				if (feedback.length > 0) {
 					turnPrompt += `\n\nSanitized controller verification feedback:\n${feedback.join("\n")}`;
 				}
@@ -2418,9 +2532,13 @@ export async function runPodaV01Mission(options: {
 			let pendingContinuityMandatoryInstructions: readonly string[] = [];
 			let continuityHandoffFailed = false;
 			const policy =
+				(operation === "localized_edit" || operation === "correction"
+					? preventivePolicies?.get(podaWorkUnitPolicyId(unitIndex, operation))
+					: undefined) ??
 				preventivePolicies?.get(
 					unitIndex < plannedTurns ? podaWorkUnitPolicyId(unitIndex) : PODA_CORRECTIVE_POLICY_ID,
-				) ?? null;
+				) ??
+				null;
 			if (contextAdministrationEnabled) {
 				const turnSpec = activeTurnSpec;
 				const workUnitId = turnSpec?.workUnitId?.trim() || `attempt-${turn}`;
@@ -2430,11 +2548,12 @@ export async function runPodaV01Mission(options: {
 					turnSpec?.minimumOutputTokens ??
 					spec.contextAdministration?.defaultMinimumOutputTokens ??
 					1;
-				const promptBytes = Buffer.byteLength(turnPrompt, "utf8");
-				const plannedRequestBytes =
-					lastAccountingBodyBytes !== null
-						? lastAccountingBodyBytes + promptBytes
-						: promptBytes + PODA_REQUEST_ESTIMATE_BASE_OVERHEAD_BYTES;
+				/** One floor for the administration, the strategy and the policy that the broker applies. */
+				const usefulOutputTokens = Math.max(
+					minimumOutputTokens,
+					// The broker compares with what Pi asks for, which is never more than this.
+					Math.min(policy?.minimumUsefulOutputTokens.value ?? 0, resolvedMaxOutputTokensPerRequest),
+				);
 				const checkpoint = buildMissionCheckpoint({
 					turn,
 					unitIndex,
@@ -2442,21 +2561,38 @@ export async function runPodaV01Mission(options: {
 					mandatoryInstructions,
 				});
 				// A fresh session gets what the unit needs, read again from the workspace by the controller.
-				const contextRanges =
-					adaptive && unitIndex < plannedTurns ? spec.turns[unitIndex]!.workingContext : undefined;
-				const freshBaseBytes =
-					PODA_REQUEST_BASE_BYTES + podaJsonBytes(turnPrompt) + podaJsonBytes(checkpoint.renderedContext);
+				const contextRanges = !dispatchUnit
+					? undefined
+					: repair
+						? repairContextRanges(workspace, unitFile!, repair, dispatchUnit.failures)
+						: spec.turns[unitIndex]!.workingContext;
+				const unitContext = readPodaWorkingContext(workspace, contextRanges ?? []);
+				const freshBaseBytes = podaFirstRequestBytes([turnPrompt, checkpoint.renderedContext]);
 				const recovery = fitPodaRecoveredContext(
-					readPodaWorkingContext(workspace, contextRanges ?? []),
+					unitContext,
 					(policy?.bodyWatermarkBytes.value ?? Number.POSITIVE_INFINITY) - freshBaseBytes,
 				);
-				const recoveredContext = renderPodaRecoveredContext(recovery.included);
-				const recoveredContextBytes = podaJsonBytes(recoveredContext);
-				const candidatePlannedRequestBytes =
-					promptBytes +
-					Buffer.byteLength(checkpoint.renderedContext, "utf8") +
-					recoveredContextBytes +
-					PODA_REQUEST_ESTIMATE_BASE_OVERHEAD_BYTES;
+				const recoveredContext = renderPodaRecoveredContext(recovery.included, recovery.omitted);
+				const freshRequestBytes = podaFirstRequestBytes([turnPrompt, checkpoint.renderedContext, recoveredContext]);
+				/** A repair starts with its file and defects even when the mission has no session to recover. */
+				const contextInFirstPrompt = repair !== null && turnsDispatched === 0 ? recoveredContext : "";
+				const retainedRequestBytes =
+					lastAccountingBodyBytes !== null
+						? lastAccountingBodyBytes + podaJsonBytes(turnPrompt)
+						: podaFirstRequestBytes([turnPrompt, contextInFirstPrompt]);
+				/** Context of this unit that the retained session would still have to read before it can write. */
+				const unreadContextBytes =
+					lastAccountingBodyBytes === null || policy === null
+						? 0
+						: estimatePodaContextBodyBytes(0, {
+								excerpts: unitContext.excerpts.filter(
+									(excerpt) =>
+										!sessionExcerpts.has(podaExcerptKey(excerpt)) &&
+										!sessionChanges.has(excerpt.path) &&
+										!sessionReads.covers(excerpt),
+								),
+								unavailable: [],
+							}) - PODA_REQUEST_BASE_BYTES;
 				const brokerStatusBefore = broker?.readStatus() ?? null;
 				const budgetState = {
 					maxGrossTokens: spec.missionContract.budget.maxGrossTokens,
@@ -2470,7 +2606,7 @@ export async function runPodaV01Mission(options: {
 					maxProcesses: spec.missionContract.budget.maxGenerativeProcesses,
 					processesUsed: ledger.usage.generativeProcesses,
 				};
-				const decision = evaluatePodaContextAdministration({
+				const administer = (plannedRequestBytes: number) => evaluatePodaContextAdministration({
 					decisionPoint: "before_dispatch",
 					workUnit: {
 						id: workUnitId,
@@ -2491,7 +2627,7 @@ export async function runPodaV01Mission(options: {
 					mandatoryInstructions,
 					reducedContextCandidate: {
 						kind: "selective_checkpoint_transition",
-						plannedRequestBytes: candidatePlannedRequestBytes,
+						plannedRequestBytes: freshRequestBytes,
 						renderedContext: checkpoint.renderedContext,
 						checkpoint,
 						minimumOutputTokens,
@@ -2500,14 +2636,7 @@ export async function runPodaV01Mission(options: {
 					preventive: policy
 						? {
 								bodyWatermarkBytes: policy.bodyWatermarkBytes.value,
-								// The broker compares with what Pi asks for, which is never more than this.
-								minimumUsefulOutputTokens:
-									policy.minimumUsefulOutputTokens.value === null
-										? null
-										: Math.min(
-												policy.minimumUsefulOutputTokens.value,
-												resolvedMaxOutputTokensPerRequest,
-											),
+								minimumUsefulOutputTokens: usefulOutputTokens,
 								requireFreshSession: recoveringFromPause?.forceFreshSession === true,
 							}
 						: null,
@@ -2519,9 +2648,20 @@ export async function runPodaV01Mission(options: {
 						currentPricing: spec.contextAdministration?.pricing ?? null,
 					},
 				});
+				// The retained session also has to fit what it still has to read. Without a
+				// smaller alternative, that prediction alone does not stop the mission.
+				const predicted = administer(retainedRequestBytes + unreadContextBytes);
+				const decision =
+					predicted.action === "stop" && unreadContextBytes > 0 ? administer(retainedRequestBytes) : predicted;
 				contextAdminDecisions.push(decision);
 				emit("context_admin_decision", {
 					turn,
+					operation,
+					usefulOutputTokens,
+					retainedRequestBytes,
+					unreadContextBytes,
+					freshRequestBytes,
+					predictedStopIgnored: decision !== predicted,
 					action: decision.action,
 					contractAction: decision.contractAction,
 					executableNow: decision.executableNow,
@@ -2534,6 +2674,32 @@ export async function runPodaV01Mission(options: {
 					reasons: decision.reasons,
 					piLimitation: decision.piIntegration.limitation,
 				});
+				const deliverContext = (evidencePath: string | null, checkpointId: string | null): void => {
+					deliveredExcerpts = new Set(recovery.included.excerpts.map(podaExcerptKey));
+					if (!recoveredContext) return;
+					turnPrompt += recoveredContext;
+					const evidence = {
+						schemaVersion: 1,
+						checkpointId,
+						workUnitId,
+						operation,
+						readBy: "controller",
+						readAt: now(),
+						permission: "working context declared for this unit in the authorized mission",
+						dataClass: spec.missionContract.dataClass,
+						excerpts: recovery.included.excerpts.map(({ text: _text, ...excerpt }) => ({
+							...excerpt,
+							alreadyReadInThisMission: readTracker.covers(excerpt),
+						})),
+						notIncluded: [
+							...recovery.omitted.map(({ text: _text, ...excerpt }) => ({ ...excerpt, reason: "it does not fit the watermark" })),
+							...recovery.included.unavailable,
+						],
+					};
+					if (evidencePath) writeJson(evidencePath, evidence);
+					emit("recovered_context", { turn, ...evidence });
+				};
+				if (decision.action === "continue_session" && contextInFirstPrompt) deliverContext(null, null);
 				if (decision.action === "stop") {
 					reasons.push(
 						...decision.reasons.map((reason) => `context administration: ${reason}`),
@@ -2558,20 +2724,19 @@ export async function runPodaV01Mission(options: {
 				if (decision.action === "reduce_context" && decision.reducedContext?.accepted) {
 					if (recoveringFromPause && preventive) {
 						const lastPause = pauses.at(-1)!;
-						const minimumUsefulOutputTokens =
-							policy?.minimumUsefulOutputTokens.value ?? minimumOutputTokens;
 						const evaluation = evaluatePodaPauseStrategy({
 							pausedBodyBytes: lastPause.request.bodyBytes,
 							watermarkBytes: policy?.bodyWatermarkBytes.value ?? null,
-							minimumUsefulOutputTokens,
+							minimumUsefulOutputTokens: usefulOutputTokens,
+							pendingUnitOutputTokens: Math.max(minimumOutputTokens, preventive.mission.minimumUsefulOutputTokens ?? 0),
 							remainingNewTokens: budgetState.maxNewTokens - budgetState.settledNewTokens,
 							remainingGrossTokens: budgetState.maxGrossTokens - budgetState.settledGrossTokens,
-							firstRequestBytes: freshBaseBytes + recoveredContextBytes,
+							firstRequestBytes: freshRequestBytes,
 							pendingContextBytes: contextRanges
 								? recovery.omitted.reduce((sum, excerpt) => sum + podaJsonBytes(excerpt.text) + PODA_READ_CALL_BYTES, 0)
 								: null,
 							recoveredBytes: recovery.included.excerpts
-								.filter((excerpt) => !deliveredExcerpts.has(excerpt.excerptSha256))
+								.filter((excerpt) => !deliveredExcerpts.has(podaExcerptKey(excerpt)))
 								.reduce((sum, excerpt) => sum + excerpt.bytes, 0),
 							pendingUnitBodyBytes: spec.turns.slice(unitIndex + 1).flatMap((entry, offset) =>
 								workUnits[unitIndex + 1 + offset]!.status === "satisfied" || !entry.workingContext
@@ -2587,6 +2752,8 @@ export async function runPodaV01Mission(options: {
 						const record: PodaPauseStrategyRecord = {
 							turn,
 							workUnitId,
+							operation,
+							minimumUsefulOutputTokens: usefulOutputTokens,
 							previousReads: lastReadProgress,
 							...evaluation,
 						};
@@ -2627,29 +2794,7 @@ export async function runPodaV01Mission(options: {
 					continuityCheckpoints.push(metadata);
 					pendingContinuityHandoff = checkpoint;
 					pendingContinuityMandatoryInstructions = mandatoryInstructions;
-					deliveredExcerpts = new Set(recovery.included.excerpts.map((excerpt) => excerpt.excerptSha256));
-					if (recoveredContext) {
-						turnPrompt += recoveredContext;
-						const evidence = {
-							schemaVersion: 1,
-							checkpointId: checkpoint.checkpointId,
-							workUnitId,
-							readBy: "controller",
-							readAt: now(),
-							permission: "working context declared for this unit in the authorized mission",
-							dataClass: spec.missionContract.dataClass,
-							excerpts: recovery.included.excerpts.map(({ text: _text, ...excerpt }) => ({
-								...excerpt,
-								alreadyReadInThisMission: readTracker.covers(excerpt),
-							})),
-							notIncluded: [
-								...recovery.omitted.map(({ text: _text, ...excerpt }) => ({ ...excerpt, reason: "it does not fit the watermark" })),
-								...recovery.included.unavailable,
-							],
-						};
-						writeJson(file.replace(/\.json$/, "-context.json"), evidence);
-						emit("recovered_context", { turn, ...evidence });
-					}
+					deliverContext(file.replace(/\.json$/, "-context.json"), checkpoint.checkpointId);
 					emit("context_admin_checkpoint_saved", {
 						turn,
 						checkpointId: checkpoint.checkpointId,
@@ -2996,13 +3141,22 @@ export async function runPodaV01Mission(options: {
 						).length,
 					0,
 				);
-				const readProgress = readTracker.record(
-					newEvidence.flatMap((evidence) => evidence.toolEvents),
-					(path) => {
-						const excerpt = readPodaWorkingContext(workspace, [{ path }]).excerpts[0];
-						return excerpt ? { sha256: excerpt.fileSha256, lines: excerpt.totalLines } : null;
-					},
-				);
+				const turnToolEvents = newEvidence.flatMap((evidence) => evidence.toolEvents);
+				const fileVersion = (path: string) => {
+					const excerpt = readPodaWorkingContext(workspace, [{ path }]).excerpts[0];
+					return excerpt ? { sha256: excerpt.fileSha256, lines: excerpt.totalLines } : null;
+				};
+				const readProgress = readTracker.record(turnToolEvents, fileVersion);
+				if (result.route.reusedSessionId === null) {
+					sessionReads = createPodaReadTracker();
+					sessionExcerpts = deliveredExcerpts;
+					sessionChanges = new Set();
+				}
+				sessionReads.record(turnToolEvents, fileVersion);
+				for (const event of turnToolEvents) {
+					if (!event.isError && event.path && (event.toolName === "write" || event.toolName === "edit")) sessionChanges.add(event.path);
+				}
+				refusedEdits = describeRefusedEdits(turnToolEvents, workspace);
 				lastReadProgress = readProgress;
 				const workspaceManifest = verifierAdapter?.lastEvidence?.workspaceManifest ?? null;
 				const workspaceStateSha256 = workspaceManifest ? sha256(workspaceManifest) : null;
@@ -3075,6 +3229,11 @@ export async function runPodaV01Mission(options: {
 					changedFiles: executorResponse?.changedFiles ?? [],
 					mutatingToolSuccesses,
 					workspaceStateSha256,
+					// A corrective turn can finish any unit, so every one that was just checked counts. Later units have not started.
+					workUnitChecks: workUnits
+						.map((unit, index) => ({ ...unit, index, criterionRef: spec.turns[index]?.criterionRef?.trim() || null }))
+						.filter((unit) => adaptive && unit.index <= unitIndex && unit.checkedAtDispatch === turnsDispatched)
+						.map(({ workUnitId, criterionRef, failures }) => ({ workUnitId, criterionRef, failures })),
 					at: now(),
 				});
 				const newCausalEvents = updatedCausalLedger.events.slice(causalLedgerEventsWritten);
@@ -3690,7 +3849,7 @@ export async function runPodaV01Mission(options: {
 								}
 							: null,
 					},
-					containers: turnEvidence,
+					containers: withoutModelText(turnEvidence),
 					memory: { journalEvidence: toolJournal },
 					isolation: { leftoversFound: isolation.leftoversFound },
 					cleanup,
@@ -3819,7 +3978,7 @@ export async function runPodaV01Mission(options: {
 				cleanup: brokerCleanup,
 				tokenRevocationEvidence,
 			},
-			containers: turnEvidence,
+			containers: withoutModelText(turnEvidence),
 			ledger: {
 				path: ledgerPath,
 				usage: ledgerUsage,
@@ -3909,7 +4068,7 @@ export async function runPodaV01Mission(options: {
 				cleanup: brokerCleanup,
 				tokenRevocationEvidence,
 			},
-			containers: executor?.turnEvidence ?? [],
+			containers: withoutModelText(executor?.turnEvidence ?? []),
 			ledger: {
 				path: ledgerPath,
 				usage: fallbackLedger?.usage ?? createEmptyPodaCumulativeUsage(),

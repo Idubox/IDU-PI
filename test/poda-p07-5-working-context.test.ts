@@ -16,6 +16,7 @@ import {
 	podaAuthorizedMaxBodyBytes,
 	podaJsonBytes,
 	readPodaWorkingContext,
+	podaExcerptKey,
 	renderPodaRecoveredContext,
 	validatePodaWorkingContext,
 	type PodaPauseStrategyInput,
@@ -173,6 +174,13 @@ test("excerpts that do not fit are named instead of silently dropped", () => {
 	const excerpt = (path: string, bytes: number) => ({ path, firstLine: 1, lastLine: 1, totalLines: 1, bytes, fileSha256: "", excerptSha256: path, text: "x".repeat(bytes) });
 	const fit = fitPodaRecoveredContext({ excerpts: [excerpt("a", 1000), excerpt("b", 9000), excerpt("c", 500)], unavailable: [] }, 2_000);
 	assert.deepEqual([fit.included.excerpts.map((entry) => entry.path), fit.omitted.map((entry) => entry.path)], [["a", "c"], ["b"]]);
+	assert.match(renderPodaRecoveredContext(fit.included, fit.omitted), /Left out because they did not fit; read them only if you need them: b lines 1-1\.$/);
+	assert.doesNotMatch(renderPodaRecoveredContext(fit.included), /Left out/);
+	const none = fitPodaRecoveredContext({ excerpts: [excerpt("b", 9000)], unavailable: [] }, 2_000);
+	assert.match(renderPodaRecoveredContext(none.included, none.omitted), /^\n\nContext of this unit\. Left out because .*: b lines 1-1\.$/);
+	// The same text in another file, or in other lines, is another excerpt.
+	const key = (path: string, firstLine: number) => podaExcerptKey({ path, firstLine, lastLine: firstLine, excerptSha256: "x" });
+	assert.equal(new Set([key("a", 1), key("b", 1), key("a", 3)]).size, 3);
 });
 
 test("a new session starts only when something that caused the pause has changed", () => {

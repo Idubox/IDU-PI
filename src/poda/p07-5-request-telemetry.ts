@@ -25,6 +25,13 @@ export type PodaRequestTermination =
 	| "cancelled"
 	| "unknown";
 
+/** A complete tool call that Pi ran and that failed, such as an edit whose old text matches nothing. */
+export interface PodaToolRefusal {
+	readonly toolName: string;
+	readonly path: string | null;
+	readonly error: string;
+}
+
 export interface PodaPiRequestObservation {
 	readonly schemaVersion: 1;
 	readonly requestOrdinal: number;
@@ -50,6 +57,7 @@ export interface PodaPiRequestObservation {
 		readonly truncated: number;
 		readonly executed: number;
 		readonly rejected: number;
+		readonly refusals?: readonly PodaToolRefusal[];
 	};
 	readonly observedThinkingLevel: string | null;
 	readonly observedProviderThinkingLevel: string | null;
@@ -206,6 +214,8 @@ export interface PodaRequestTelemetry {
 		readonly truncated: number | null;
 		readonly executed: number | null;
 		readonly rejected: number | null;
+		/** Why Pi refused each complete call of this request. */
+		readonly refusals?: readonly PodaToolRefusal[];
 	};
 	readonly observedThinkingLevel: string | null;
 	readonly observedProviderThinkingLevel: string | null;

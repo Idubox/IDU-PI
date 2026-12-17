@@ -733,3 +733,64 @@ test("causal recovery scenario 4 / R5 fixture: request 4 truncation is a partial
 	assert.ok(ledger.events.some((event) => event.type === "error_status_changed" && (event.payload as { errorId?: string }).errorId === req7.errorId && (event.payload as { to?: string }).to === "terminal"));
 	assert.equal(ledger.events.at(-1)?.type, "terminal_classified");
 });
+
+test("unit defects and refused tools are errors, and only the check of the unit closes a defect", () => {
+	const base = {
+		workUnitId: "observer-render",
+		criterionRef: "renderObserverTerminal",
+		promptSha256: "a".repeat(64),
+		assessment: {
+			processSuccess: true, functionalSuccess: false, verifiableProgress: true, effectiveContentChange: true, defectsChanged: false, defectsReduced: false,
+			defectSignatureSha256: "b".repeat(64), workspaceStateSha256: null, generationLimitExhausted: false, truncatedToolCallDetected: false,
+			budgetAdmissionRejected: false, terminationClasses: [], stagnationStreak: 0, stopReason: null,
+		},
+		verification: null,
+		changedFiles: ["src/poda/observer/observer-render.ts"],
+		mutatingToolSuccesses: 1,
+		workspaceStateSha256: null,
+		at: "2026-12-17T08:26:16.000Z",
+	};
+	const request = (ordinal: number, executed: number, refusals: readonly string[] = [], termination = "completed_with_tool_action") =>
+		({
+			requestOrdinal: ordinal,
+			brokerRequestId: `brk-${ordinal}`,
+			termination,
+			toolCalls: {
+				emitted: 1, complete: 1, truncated: 0, executed, rejected: refusals.length,
+				...(refusals.length > 0 ? { refusals: refusals.map((error) => ({ toolName: "edit", path: "x.ts", error })) } : {}),
+			},
+		}) as never;
+	const checked = (failures: readonly string[], workUnitId = base.workUnitId) => [{ workUnitId, criterionRef: null, failures }];
+	const at = (state: ReturnType<typeof createEmptyPodaCausalRecoveryLedger>) => Object.fromEntries(state.errors.map((error) => [error.reason, error.status]));
+
+	const first = recordPodaCausalAttempt(createEmptyPodaCausalRecoveryLedger(), {
+		...base,
+		attempt: 1,
+		// A refusal counts too when the same request had public text.
+		requestTelemetry: [request(1, 0, ["first"], "completed_with_public_text"), request(2, 1), request(3, 0, ["second"]), request(4, 0, ["third"])],
+		workUnitChecks: checked(["type error", "missing text"]),
+	});
+	// A write after the first refusal is partial recovery. Another refused call after the second one is not.
+	assert.deepEqual(at(first), { "edit x.ts: first": "recovery_partial", "edit x.ts: second": "pending", "edit x.ts: third": "pending", "type error": "pending", "missing text": "pending" });
+	assert.deepEqual(first.errors.slice(0, 3).map((error) => error.requestOrdinal), [1, 3, 4]);
+
+	// Progress alone, or a check of another unit, closes nothing.
+	const unchecked = recordPodaCausalAttempt(first, { ...base, attempt: 2, requestTelemetry: [request(1, 1)] });
+	assert.equal(at(unchecked)["type error"], "pending");
+	const otherUnit = recordPodaCausalAttempt(unchecked, { ...base, workUnitId: "observer-html", criterionRef: "renderObserverHtml", attempt: 3, requestTelemetry: [], workUnitChecks: checked([], "observer-html") });
+	assert.equal(at(otherUnit)["type error"], "pending");
+	const second = recordPodaCausalAttempt(otherUnit, { ...base, attempt: 4, requestTelemetry: [request(1, 1)], workUnitChecks: checked(["missing text"]) });
+	assert.deepEqual([at(second)["type error"], at(second)["missing text"]], ["recovery_verified", "pending"]);
+	assert.equal(second.errors.filter((error) => error.kind === "work_unit_defect").length, 2, "the same defect is one error");
+	// A defect that comes back is open again, and its history stays. A corrective turn
+	// runs under another unit, and its check closes the defects of every unit it covers.
+	const third = recordPodaCausalAttempt(second, { ...base, workUnitId: "observer-html", criterionRef: null, attempt: 5, requestTelemetry: [], workUnitChecks: [...checked(["type error"]), ...checked([], "observer-html")] });
+	assert.deepEqual([at(third)["type error"], at(third)["missing text"]], ["pending", "recovery_verified"]);
+	const terminal = finalizePodaCausalRecoveryLedger(third, { attempt: 5, stopReason: "work_unit_criteria_unmet", at: base.at }).terminalConditions.at(-1)!;
+	// The open defect and the three refused calls contribute to the stop; the closed defect does not.
+	assert.deepEqual(
+		terminal.contributingCauseErrorIds.map((id) => id.replace(/-[0-9a-f]{10}$/, "")),
+		["err-a1-r1-tool_call_refused-1", "err-a1-r3-tool_call_refused-1", "err-a1-r4-tool_call_refused-1", "err-unit-observer-render"],
+	);
+	assert.ok(third.events.length > second.events.length);
+});

@@ -84,7 +84,8 @@ test("a renderer unit gets its own unfinished file after its contract, and is to
 	for (const [unit, path] of Object.entries(OWN_FILE)) {
 		const turn = observerSpec().turns.find((entry) => entry.workUnitId === unit)!;
 		assert.deepEqual(turn.workingContext!.at(-1), { path });
-		assert.ok(turn.prompt.includes(`If ${path} already exists`), unit);
+		// Whether the file exists is a fact that the controller adds; the prompt does not make the model look.
+		assert.doesNotMatch(turn.prompt, /already exists, an earlier session/);
 		assert.equal(turn.prompt.includes(`${path} (whole file)`), false, "a first session must not try to read it");
 		mkdirSync(dirname(join(workspace, path)), { recursive: true });
 		writeFileSync(join(workspace, path), "export const half = 1;\n");
@@ -118,7 +119,7 @@ test("every unit can start alone: its own list holds all that its prompt asks fo
 test("bounded observer reads are far smaller than the whole files read in R5", () => {
 	let rangeBytes = 0;
 	// The model units read one range that replaces the view types and the event rules.
-	const { modelContract: _model, testContract: _tests, renderRules: _render, ...disjoint } = PODA_OBSERVER_READ_RANGES;
+	const { modelContract: _model, testContract: _tests, renderRules: _render, knownType: _known, viewRoot: _view, cardRules: _cards, ...disjoint } = PODA_OBSERVER_READ_RANGES;
 	for (const range of Object.values(disjoint)) {
 		const lines = readFileSync(join(process.cwd(), range.file), "utf8").replace(/\r\n/g, "\n").split("\n");
 		rangeBytes += Buffer.byteLength(lines.slice(range.offset - 1, range.offset - 1 + range.limit).join("\n"), "utf8");
