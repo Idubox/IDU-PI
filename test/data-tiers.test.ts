@@ -500,3 +500,32 @@ test("profiles-init never adds a slot the fleet's tier forbids, and --force keep
 		assert.deepEqual(Object.keys(read().profiles), allowed);
 	});
 });
+
+test("owner-verified exact route permits a custom gateway at normal tier", async () => {
+	await withHome(({ iduHome }) => {
+		writeFileSync(join(iduHome, "config.json"), JSON.stringify({
+			version: "test",
+			oneOrchestratorRule: { enabled: true, allowRecursiveDelegation: false },
+			clis: {},
+			defaultTimeoutMs: 300_000,
+			maxConcurrentWorkers: 1,
+			verifiedModelRoutes: [
+				{
+					route: "open-design-hash/deepseek-v4.1-flash-1214",
+					policy: "paid",
+					source: "owner attestation: private relay, own API key, paid upstream models",
+					verifiedAt: "2026-12-17",
+				},
+				{ route: "open-design-hash/*", policy: "paid", source: "x", verifiedAt: "2026-12-17" },
+				{ route: "open-design-hash/no-source", policy: "paid", source: "", verifiedAt: "2026-12-17" },
+			],
+		}));
+		const policy = (model: string) =>
+			classifyModelDataPolicy({ harness: "opencode", model } as IduProfile);
+
+		assert.equal(policy("open-design-hash/deepseek-v4.1-flash-1214"), "paid");
+		assert.equal(isPolicyAllowed(policy("open-design-hash/deepseek-v4.1-flash-1214"), "normal"), true);
+		assert.equal(policy("open-design-hash/other"), "unverified", "wildcards are not evidence");
+		assert.equal(policy("open-design-hash/no-source"), "unverified", "source is required");
+	});
+});
