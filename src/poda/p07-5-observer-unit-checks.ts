@@ -202,7 +202,86 @@ const BUILD_CASES: readonly PodaModuleBehaviourCase[] = [
 	},
 ];
 
+/** What the protected acceptance also looks at: step 02 passed its units without it. */
+const SOURCES_INPUT = {
+	...FULL_INPUT,
+	events: [RESPONSE_EVENT, OTHER_EVENT],
+	agents: [...AGENTS, { executorId: "pi-c", sessionId: "session-a", status: "idle", publicResponses: [], tools: [] }],
+	backpacks: {
+		tools: known(["read", "write"]),
+		skills: known(["tests"]),
+		mcp: unknown,
+		capabilities: [{ id: "cap-7", state: "exposed", evidence: known("probe-3") }],
+	},
+	evidence: [{ kind: "verification", status: "present", ref: known("run-8") }],
+	cerebelo: { decisions: [{ id: "d-1", route: known("R2"), reason: unknown, constraints: ["no network"] }] },
+	pellizco: { verdict: known("fail"), defects: [{ id: "def-4", reason: "late answer" }], reasons: ["one defect"], evidenceRefs: ["ev-5"] },
+};
+
+/** Label and value of every field, as the acceptance reads them in the lines of each card. */
+const CARD_FIELDS: Readonly<Record<string, readonly (readonly string[])[]>> = {
+	sessions: [["session session-a", "executors", "pi-a", "pi-c", "continuity unknown", "reused unknown"]],
+	backpacks: [["tools read", "write"], ["skills tests"], ["mcp unknown"], ["capability cap-7", "state exposed", "evidence probe-3"]],
+	changes: [["change src/a.ts", "status modified", "unauthorized", "diff unknown"]],
+	evidence: [["evidence verification", "status present", "ref run-8"]],
+	engram: [["engram not_mounted"], ["read false"], ["write unknown"]],
+	quotas: [["remaining 61"], ["reset unknown"]],
+	tokens: [["gross 4181"], ["new 987"], ["input 610"], ["output 377"]],
+	cache: [["read 0"], ["write unknown"], ["reservations 233"]],
+	economy: [["API-equivalent 1.37"], ["additional spend 0"], ["included credits 29.5"]],
+	memory: [["unknown"]],
+	cerebelo: [["decision d-1", "route R2", "reason unknown", "constraints no network"]],
+	pellizco: [["verdict fail"], ["defects def-4", "late answer"], ["reasons one defect"], ["evidence ev-5"]],
+};
+/** An empty list has no unknown value, so the acceptance takes any line there. */
+const LIST_CARDS: readonly string[] = ["sessions", "changes", "evidence", "cerebelo"];
+const NO_DATA_CARDS = Object.fromEntries(PODA_OBSERVER_SIDE_CARD_IDS.map((id) => [id, [[LIST_CARDS.includes(id) ? "" : "unknown"]]]));
+
+const SOURCE_CASES: readonly PodaModuleBehaviourCase[] = [
+	{
+		id: "view-derives-sessions-and-conversation",
+		call: "buildObserverView",
+		args: [SOURCES_INPUT],
+		expect: {
+			matches: {
+				topBar: { executorCount: 3, sessionCount: 1 },
+				sessions: [{ sessionId: "session-a", executorIds: ["pi-a", "pi-c"], continuity: unknown, reused: unknown }],
+				conversation: [{ role: "assistant", text: "second answer", at: RESPONSE_EVENT.at }],
+			},
+			argumentsUnchanged: true,
+		},
+	},
+	{
+		id: "cards-show-their-own-fields",
+		call: "buildObserverView",
+		args: [SOURCES_INPUT],
+		expect: { itemLines: { list: "sideCards", text: "lines", holds: CARD_FIELDS } },
+	},
+	{
+		id: "cards-without-data-say-unknown",
+		call: "buildObserverView",
+		args: [EMPTY_INPUT],
+		expect: { itemLines: { list: "sideCards", text: "lines", holds: NO_DATA_CARDS } },
+	},
+];
+
 const VIEW_REF = { $ref: "known-input-is-copied" };
+
+const CARD_EVENT_CASES: readonly PodaModuleBehaviourCase[] = [
+	{
+		id: "cards-follow-the-events",
+		call: "applyJournalEvent",
+		args: [{ $ref: "cards-show-their-own-fields" }, DECISION_EVENT],
+		expect: {
+			itemLines: {
+				list: "sideCards",
+				text: "lines",
+				holds: { ...CARD_FIELDS, cerebelo: [...CARD_FIELDS.cerebelo!, ["decision d-9", "route R1", "reason unknown", "constraints read only"]] },
+			},
+			argumentsUnchanged: true,
+		},
+	},
+];
 
 const EVENT_CASES: readonly PodaModuleBehaviourCase[] = [
 	{
@@ -306,7 +385,7 @@ export const PODA_OBSERVER_UNIT_CHECKS: Readonly<Record<string, readonly PodaWor
 				approvedFiles: APPROVED_FILES,
 				exports: [...HELPER_EXPORTS.map(fn), fn("buildObserverView")],
 				allowedImports: CONTRACT_IMPORTS,
-				cases: [...HELPER_CASES, ...BUILD_CASES],
+				cases: [...HELPER_CASES, ...BUILD_CASES, ...SOURCE_CASES],
 			},
 		],
 		"observer-apply-event": [
@@ -316,7 +395,7 @@ export const PODA_OBSERVER_UNIT_CHECKS: Readonly<Record<string, readonly PodaWor
 				approvedFiles: APPROVED_FILES,
 				exports: [...HELPER_EXPORTS.map(fn), fn("buildObserverView"), fn("applyJournalEvent")],
 				allowedImports: CONTRACT_IMPORTS,
-				cases: [...HELPER_CASES, ...BUILD_CASES, ...EVENT_CASES],
+				cases: [...HELPER_CASES, ...BUILD_CASES, ...SOURCE_CASES, ...EVENT_CASES, ...CARD_EVENT_CASES],
 			},
 		],
 		"observer-render": [
@@ -390,7 +469,16 @@ export const PODA_OBSERVER_UNIT_CHECKS: Readonly<Record<string, readonly PodaWor
 								...PODA_OBSERVER_SIDE_CARD_IDS.flatMap(SIDE_CARD_LINES),
 							],
 							html: ALLOWED_MARKUP,
-							sameLine: [{ first: "pi-a", holds: ["first answer", "read"] }],
+							sameLine: [{ first: "pi-a", holds: ["first answer", "read"], field: "<agents[].executorId>" }],
+							// The side cards may be the only place that shows them, so the labels are not required.
+							exactAfter: [
+								["API-equivalent", "1.37"],
+								["Additional spend", "0"],
+								["Included credits", "29.5"],
+								["Quota remaining", "61"],
+								["gross", "4181"],
+								["reservations", "233"],
+							],
 							excludes: [...NOT_RENDERED, "<img", "<script", "<iframe", "javascript:", "@import", "url("],
 							argumentsUnchanged: true,
 						},

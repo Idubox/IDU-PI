@@ -1,0 +1,192 @@
+{
+	"note": "Real requests of observer step 04 (mission poda-observer-through-html-1797501783867-5a64df) and the two modules it left. They are the unfinished work of the model, kept as they were.",
+	"pausedBodyBytes": [
+		43075,
+		36296
+	],
+	"rejectedBodyBytes": 38647,
+	"model": "/**\n * PODA P07.3/P07.5 — pure, passive observer view model.\n *\n * This module is the read-only transformation layer of the unified observer.\n * It contains no I/O, no network, no child processes, no timers, no state\n * writes and no inference consumption: the observer only reads already\n * sanitized journal events and already collected telemetry, then derives an\n * immutable view. Rendering lives in sibling modules; this file owns the\n * data model, unknown-vs-zero handling, idempotent event application and the\n * deterministic fixture helpers used by renderers and tests.\n */\nimport {\n\tPODA_OBSERVER_SIDE_CARD_IDS,\n\tPODA_OBSERVER_UNKNOWN_LABEL,\n\tpodaObserverEventKey,\n} from \"../poda-observer-contract.js\";\nimport type {\n\tPodaObserverAgentStream,\n\tPodaObserverBackpackCapability,\n\tPodaObserverBackpackView,\n\tPodaObserverCerebeloDecision,\n\tPodaObserverCerebeloView,\n\tPodaObserverChangeView,\n\tPodaObserverConversationEntry,\n\tPodaObserverCostView,\n\tPodaObserverEngramPermissions,\n\tPodaObserverEngramView,\n\tPodaObserverEvidenceView,\n\tPodaObserverInput,\n\tPodaObserverKnown,\n\tPodaObserverPellizcoDefect,\n\tPodaObserverPellizcoView,\n\tPodaObserverSessionView,\n\tPodaObserverSideCard,\n\tPodaObserverToolView,\n\tPodaObserverUsageView,\n\tPodaObserverView,\n} from \"../poda-observer-contract.js\";\nimport type { PodaJournalEvent } from \"../poda-event-journal.js\";\n\n/** Renderable side-card id, derived from the contract list. */\nexport type PodaObserverSideCardId = (typeof PODA_OBSERVER_SIDE_CARD_IDS)[number];\n\n/** Label used whenever a value is unavailable or untrustworthy. */\nexport const PODA_OBSERVER_MODEL_UNKNOWN = PODA_OBSERVER_UNKNOWN_LABEL;\n\n// ---------------------------------------------------------------------------\n// Known-value constructors. No coercion, no defaulting, no fabrication: an\n// absent value must stay explicitly unknown rather than become 0/false/\"\".\n// ---------------------------------------------------------------------------\n\nexport function known<T>(value: T): PodaObserverKnown<T> {\n\treturn { known: true, value };\n}\n\nexport function unknownKnown<T>(): PodaObserverKnown<T> {\n\treturn { known: false, value: null };\n}\n\n/** Normative known-or-unknown helper for nullable input fields. */\nexport function knownOrUnknown<T>(value: T | null | undefined): PodaObserverKnown<T> {\n\tif (value === null || value === undefined) return unknownKnown<T>();\n\treturn known(value);\n}\n\nexport function isKnown<T>(value: PodaObserverKnown<T>): value is { readonly known: true; readonly value: T } {\n\treturn value !== null && typeof value === \"object\" && value.known === true && value.value !== null && value.value !== undefined;\n}\n\n/**\n * Convert a PodaObserverKnown value to display text: a legitimate known 0\n * stays \"0\", known false stays \"false\", known strings stay verbatim, and an\n * unknown marker renders the contract `unknown` label.\n */\nexport function formatObserverKnown<T>(value: PodaObserverKnown<T>): string {\n\tif (!isKnown(value)) return PODA_OBSERVER_UNKNOWN_LABEL;\n\tif (typeof value.value === \"boolean\") return value.value ? \"true\" : \"false\";\n\treturn String(value.value);\n}\n\n/** Boolean-unknown variant: keeps false distinct from unknown. */\nexport function formatObserverKnownBoolean(value: PodaObserverKnown<boolean>): string {\n\tif (!isKnown(value)) return PODA_OBSERVER_UNKNOWN_LABEL;\n\treturn value.value ? \"true\" : \"false\";\n}\n\n/** Number-unknown variant: finite numbers render exactly, 0 renders \"0\". */\nexport function formatObserverKnownNumber(value: PodaObserverKnown<number>): string {\n\tif (!isKnown(value)) return PODA_OBSERVER_UNKNOWN_LABEL;\n\treturn Number.isFinite(value.value) ? String(value.value) : PODA_OBSERVER_UNKNOWN_LABEL;\n}\n\n// ---------------------------------------------------------------------------\n// Safe view-data helpers. Dynamic text is exposed to renderers only through\n// these helpers so any HTML consumer can escape it and the terminal consumer\n// can neutralize control characters. The model never emits markup itself.\n// ---------------------------------------------------------------------------\n\nconst HTML_ESCAPES: Readonly<Record<string, string>> = Object.freeze({\n\t\"&\": \"&amp;\",\n\t\"<\": \"&lt;\",\n\t\">\": \"&gt;\",\n\t'\"': \"&quot;\",\n\t\"'\": \"&#39;\",\n});\n\n/** Escape `&`, `<`, `>`, `\"`, `'` so text can only ever render as text. */\nexport function escapeObserverHtml(value: string): string {\n\treturn String(value).replace(/[&<>\"']/g, (character) => HTML_ESCAPES[character] ?? character);\n}\n\n/** Remove C0/C1 control characters (except tab/newline) from terminal text. */\nexport function sanitizeObserverTerminalText(value: string): string {\n\treturn String(value).replace(/[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f-\\u009f]/g, \" \");\n}\n\n/**\n * Normalize an arbitrary input string into a safe single-line value: trimmed,\n * control characters removed, and a placeholder when empty. Never returns raw\n * untrusted markup; renderers must still call `escapeObserverHtml`.\n */\nexport function safeObserverText(value: string, fallback = PODA_OBSERVER_UNKNOWN_LABEL): string {\n\tconst normalized = sanitizeObserverTerminalText(String(value)).replace(/[\\r\\n]+/g, \" \").trim();\n\treturn normalized.length > 0 ? normalized : fallback;\n}\n\n/** Safe, escaped text used by HTML card renderers. */\nexport function safeObserverHtmlText(value: string): string {\n\treturn escapeObserverHtml(safeObserverText(value));\n}\n\n// ---------------------------------------------------------------------------\n// Deterministic fixture construction and passive view builder.\n// ---------------------------------------------------------------------------\n\nconst SIDE_CARD_TITLES: Readonly<Record<PodaObserverSideCardId, string>> = Object.freeze({\n\tsessions: \"Sessions\",\n\tbackpacks: \"Backpacks\",\n\tchanges: \"Changes\",\n\tevidence: \"Evidence\",\n\tengram: \"Engram\",\n\tquotas: \"Quotas\",\n\ttokens: \"Tokens\",\n\tcache: \"Cache\",\n\teconomy: \"Economy\",\n\tmemory: \"Memory\",\n\tcerebelo: \"Cerebelo\",\n\tpellizco: \"El Pellizco\",\n});\n\nfunction unknownCostView(): PodaObserverCostView {\n\treturn {\n\t\taccumulatedApiEquivalentUsd: unknownKnown<number>(),\n\t\tadditionalSpendUsd: unknownKnown<number>(),\n\t\tincludedCreditsUsd: unknownKnown<number>(),\n\t\tquotaRemainingPct: unknownKnown<number>(),\n\t\tquotaResetAt: unknownKnown<string>(),\n\t};\n}\n\nfunction unknownUsageView(): PodaObserverUsageView {\n\treturn {\n\t\tgross: unknownKnown<number>(),\n\t\tnewTokens: unknownKnown<number>(),\n\t\tinput: unknownKnown<number>(),\n\t\toutput: unknownKnown<number>(),\n\t\tcacheRead: unknownKnown<number>(),\n\t\tcacheWrite: unknownKnown<number>(),\n\t\tconservativeReservations: unknownKnown<number>(),\n\t};\n}\n\nfunction emptyBackpackView(): PodaObserverBackpackView {\n\treturn {\n\t\ttools: unknownKnown<readonly string[]>(),\n\t\tskills: unknownKnown<readonly string[]>(),\n\t\tmcp: unknownKnown<readonly string[]>(),\n\t\tcapabilities: [],\n\t};\n}\n\nfunction unknownEngramView(): PodaObserverEngramView {\n\tconst permissions: PodaObserverEngramPermissions = {\n\t\tread: unknownKnown<boolean>(),\n\t\twrite: unknownKnown<boolean>(),\n\t};\n\treturn { state: \"unknown\", permissions };\n}\n\nexport function buildObserverView(input: PodaObserverInput): PodaObserverView {\n\tconst costs = input.costs;\n\tconst sessions: readonly PodaObserverSessionView[] = input.sessions ?? [];\n\tconst sideCards: readonly PodaObserverSideCard[] =\n\t\tinput.sideCards ??\n\t\tPODA_OBSERVER_SIDE_CARD_IDS.map((id): PodaObserverSideCard => ({\n\t\t\tid,\n\t\t\ttitle: SIDE_CARD_TITLES[id],\n\t\t\tcollapsed: false,\n\t\t\tlines: [PODA_OBSERVER_UNKNOWN_LABEL],\n\t\t}));\n\tconst appliedKeys: string[] = [];\n\tconst seenKeys = new Set<string>();\n\tfor (const event of input.events) {\n\t\tconst key = podaObserverEventKey(event);\n\t\tif (!seenKeys.has(key)) {\n\t\t\tseenKeys.add(key);\n\t\t\tappliedKeys.push(key);\n\t\t}\n\t}\n\treturn {\n\t\tschemaVersion: 1,\n\t\tmissionId: input.missionId,\n\t\tstatus: input.status,\n\t\ttopBar: {\n\t\t\texecutorCount: input.agents.length,\n\t\t\tsessionCount: sessions.length,\n\t\t\tcosts,\n\t\t},\n\t\tconversation: [],\n\t\tsessions,\n\t\tagents: input.agents,\n\t\tbackpacks: input.backpacks ?? emptyBackpackView(),\n\t\tchanges: input.changes ?? [],\n\t\tevidence: input.evidence ?? [],\n\t\tengram: input.engram ?? unknownEngramView(),\n\t\tusage: input.usage ?? unknownUsageView(),\n\t\tcerebelo: input.cerebelo ?? { decisions: [] },\n\t\tpellizco: input.pellizco ?? { verdict: unknownKnown<string>(), defects: [], reasons: [], evidenceRefs: [] },\n\t\tsideCards,\n\t\tappliedEventKeys: appliedKeys,\n\t\tinferenceConsumedByObserver: false,\n\t};\n}\n\n/** Map a value to a known-or-unknown string marker without fabricating text. */\nfunction knownString(value: unknown): PodaObserverKnown<string> {\n\tif (value === null || value === undefined) return unknownKnown<string>();\n\treturn known(String(value));\n}\n\nfunction stringField(value: unknown): string | null {\n\tif (value === null || value === undefined) return null;\n\treturn String(value);\n}\n\nfunction applyToolEvent(view: PodaObserverView, event: PodaJournalEvent): PodaObserverView {\n\tconst data = event.data;\n\tconst toolName = stringField(data.toolName) ?? stringField(data.name) ?? PODA_OBSERVER_MODEL_UNKNOWN;\n\tconst tool: PodaObserverToolView = {\n\t\ttoolName,\n\t\tpath: stringField(data.path),\n\t\tisError: data.isError === true || data.isError === \"true\",\n\t\tat: event.at,\n\t};\n\tconst executorId = stringField(data.executorId);\n\tlet targetIndex = executorId === null ? 0 : view.agents.findIndex((agent) => agent.executorId === executorId);\n\tif (view.agents.length === 0) {\n\t\tconst agent: PodaObserverAgentStream = {\n\t\t\texecutorId: executorId ?? PODA_OBSERVER_MODEL_UNKNOWN,\n\t\t\tsessionId: null,\n\t\t\tstatus: PODA_OBSERVER_MODEL_UNKNOWN,\n\t\t\tpublicResponses: [],\n\t\t\ttools: [tool],\n\t\t};\n\t\treturn { ...view, agents: [agent] };\n\t}\n\tif (targetIndex < 0) targetIndex = 0;\n\tconst agents = view.agents.map((agent, index) =>\n\t\tindex === targetIndex ? { ...agent, tools: [...agent.tools, tool] } : agent,\n\t);\n\treturn { ...view, agents };\n}\n\nfunction applyExecutorResponse(view: PodaObserverView, event: PodaJournalEvent): PodaObserverView {\n\tconst entry: PodaObserverConversationEntry = {\n\t\trole: \"assistant\",\n\t\ttext: String(event.data.summary || \"\"),\n\t\tat: event.at,\n\t};\n\treturn { ...view, conversation: [...view.conversation, entry] };\n}\n\nfunction applyControllerDecision(view: PodaObserverView, event: PodaJournalEvent): PodaObserverView {\n\tconst data = event.data;\n\tconst id = stringField(data.decisionId) ?? stringField(data.id) ?? PODA_OBSERVER_MODEL_UNKNOWN;\n\tconst constraintsRaw = data.constraints;\n\tconst constraints = Array.isArray(constraintsRaw)\n\t\t? constraintsRaw.map((item) => String(item))\n\t\t: [];\n\tconst decision: PodaObserverCerebeloDecision = {\n\t\tid,\n\t\troute: knownString(data.route),\n\t\treason: knownString(data.reason),\n\t\tconstraints,\n\t};\n\tconst cerebelo: PodaObserverCerebeloView = {\n\t\tdecisions: [...view.cerebelo.decisions, decision],\n\t};\n\treturn { ...view, cerebelo };\n}\n\n/**\n * Pure, idempotent incremental event application. Applies each canonical\n * journal event key once (in application order, without duplicates) and never\n * mutates the input view. Unknown event types append their key and leave the\n * rest of the view untouched.\n */\nexport function applyJournalEvent(view: PodaObserverView, event: PodaJournalEvent): PodaObserverView {\n\tconst key = podaObserverEventKey(event);\n\tif (view.appliedEventKeys.includes(key)) return view;\n\tlet next: PodaObserverView = view;\n\tswitch (event.type) {\n\t\tcase \"tool_event\":\n\t\t\tnext = applyToolEvent(view, event);\n\t\t\tbreak;\n\t\tcase \"executor_response\":\n\t\t\tnext = applyExecutorResponse(view, event);\n\t\t\tbreak;\n\t\tcase \"controller_decision\":\n\t\t\tnext = applyControllerDecision(view, event);\n\t\t\tbreak;\n\t\tdefault:\n\t\t\tnext = view;\n\t\t\tbreak;\n\t}\n\treturn { ...next, appliedEventKeys: [...view.appliedEventKeys, key] };\n}\n\n/** Deterministic fixture input/agent/session helpers for renderers and tests. */\nexport function observerFixtureAgentStream(overrides: Partial<PodaObserverAgentStream> = {}): PodaObserverAgentStream {\n\treturn {\n\t\texecutorId: overrides.executorId ?? \"executor-1\",\n\t\tsessionId: overrides.sessionId === undefined ? null : overrides.sessionId,\n\t\tstatus: overrides.status ?? \"idle\",\n\t\tpublicResponses: overrides.publicResponses ?? [],\n\t\ttools: overrides.tools ?? [],\n\t};\n}\n\nexport function observerFixtureSessionView(overrides: Partial<PodaObserverSessionView> = {}): PodaObserverSessionView {\n\treturn {\n\t\tsessionId: overrides.sessionId ?? \"session-1\",\n\t\texecutorIds: overrides.executorIds ?? [],\n\t\tcontinuity: overrides.continuity ?? unknownKnown<string>(),\n\t\treused: overrides.reused ?? unknownKnown<boolean>(),\n\t};\n}\nexport function unknownCost(): PodaObserverCostView { return unknownCostView(); }\nexport function unknownUsage(): PodaObserverUsageView { return unknownUsageView(); }\nexport function emptyBackpack(): PodaObserverBackpackView { return emptyBackpackView(); }\nexport function unknownEngram(): PodaObserverEngramView { return unknownEngramView(); }\n",
+	"renderer": "import type {\n\tPodaObserverAgentStream,\n\tPodaObserverCerebeloDecision,\n\tPodaObserverConversationEntry,\n\tPodaObserverPellizcoView,\n\tPodaObserverToolView,\n\tPodaObserverView,\n} from \"../poda-observer-contract.js\";\nimport { isKnown, sanitizeObserverTerminalText } from \"./observer-model.js\";\n\nconst u = \"unknown\";\ntype Known = { readonly known: boolean; readonly value?: unknown };\n\nconst kn = (entry: Known): string => { const v = entry.value; return entry.known && v !== null && v !== undefined ? String(v) : u; };\nconst k = (entry: Known): string => kn(entry);\nconst n = (entry: Known): string => kn(entry);\nconst t = (value: unknown): string => sanitizeObserverTerminalText(value === undefined || value === null ? u : String(value));\nconst list = (items: readonly string[] | undefined): string => (items && items.length > 0 ? items.map(t).join(\", \") : \"none\");\n\nfunction apiEquivalent(costs: PodaObserverView[\"topBar\"][\"costs\"]): string {\n\treturn `API-equivalent ${n(costs.accumulatedApiEquivalentUsd)}`;\n}\n\nfunction additional(costs: PodaObserverView[\"topBar\"][\"costs\"]): string {\n\treturn `Additional spend ${n(costs.additionalSpendUsd)}`;\n}\n\nfunction credits(costs: PodaObserverView[\"topBar\"][\"costs\"]): string {\n\treturn `Included credits ${n(costs.includedCreditsUsd)}`;\n}\n\nfunction quota(costs: PodaObserverView[\"topBar\"][\"costs\"]): string {\n\treturn `Quota remaining ${n(costs.quotaRemainingPct)} reset ${k(costs.quotaResetAt)}`;\n}\n\nfunction tokenLine(view: PodaObserverView): string {\n\treturn `Tokens gross ${n(view.usage.gross)} new ${n(view.usage.newTokens)} input ${n(view.usage.input)} output ${n(view.usage.output)}`;\n}\n\nfunction cacheLine(view: PodaObserverView): string {\n\treturn `Cache read ${n(view.usage.cacheRead)} write ${n(view.usage.cacheWrite)} reservations ${n(view.usage.conservativeReservations)}`;\n}\n\nfunction toolNames(tools: readonly PodaObserverToolView[]): string {\n\tif (tools.length === 0) return \"none\";\n\treturn tools\n\t\t.map((tool) => (tool.path ? `${t(tool.toolName)} ${t(tool.path)}` : t(tool.toolName)))\n\t\t.join(\", \");\n}\n\nfunction publicResponses(agent: PodaObserverAgentStream): string {\n\tif (agent.publicResponses.length === 0) return \"none\";\n\treturn agent.publicResponses.map(t).join(\" | \");\n}\n\nfunction agentLine(agent: PodaObserverAgentStream): string {\n\treturn `agent ${t(agent.executorId)} session ${t(agent.sessionId ?? u)} status ${t(agent.status)} responses ${publicResponses(agent)} tools ${toolNames(agent.tools)}`;\n}\n\nfunction topBar(view: PodaObserverView): string[] {\n\tconst active = view.sessions.length + view.agents.length;\n\tconst quotaValue = n(view.topBar.costs.quotaRemainingPct);\n\tconst lines = [\n\t\t`PODA Cockpit  mission ${t(view.missionId)}  active ${active}  configured sessions ${view.topBar.sessionCount}  executors ${view.topBar.executorCount}  ${apiEquivalent(view.topBar.costs)}  context ${quotaValue}  status ${t(view.status)}`,\n\t\t`PODA Cockpit  status ${t(view.status)}  ${additional(view.topBar.costs)}  ${credits(view.topBar.costs)}`,\n\t\tquota(view.topBar.costs),\n\t];\n\treturn lines;\n}\n\nfunction conversationLine(entry: PodaObserverConversationEntry): string {\n\tconst at = entry.at ? ` ${t(entry.at)}` : \"\";\n\treturn `${t(entry.role)}${at}: ${t(entry.text)}`;\n}\n\nfunction toolActivity(view: PodaObserverView): string[] {\n\tconst lines: string[] = [\"tool activity (collapsed)\"];\n\tfor (const agent of view.agents) {\n\t\tif (agent.tools.length === 0) continue;\n\t\tlines.push(`[+] ${t(agent.executorId)} tools (${agent.tools.length})`);\n\t\tfor (const tool of agent.tools) {\n\t\t\tconst path = tool.path ? ` ${t(tool.path)}` : \"\";\n\t\t\tconst err = tool.isError ? \" error\" : \"\";\n\t\t\tconst at = tool.at ? ` ${t(tool.at)}` : \"\";\n\t\t\tlines.push(`  ${t(tool.toolName)}${path}${err}${at}`);\n\t\t}\n\t}\n\treturn lines;\n}\n\nfunction decisionLine(view: PodaObserverView): string[] {\n\tif (view.cerebelo.decisions.length === 0) return [\"relevant Cerebelo decisions: none\"];\n\treturn [\n\t\t\"relevant Cerebelo decisions\",\n\t\t...view.cerebelo.decisions.map((d: PodaObserverCerebeloDecision) =>\n\t\t\t`${t(d.id)} route ${k(d.route)} reason ${k(d.reason)} constraints ${list(d.constraints)}`,\n\t\t),\n\t];\n}\n\nfunction pellizcoLines(view: PodaObserverView): string[] {\n\tconst p: PodaObserverPellizcoView = view.pellizco;\n\treturn [\n\t\t`relevant El Pellizco results verdict ${k(p.verdict)}`,\n\t\t` defects ${p.defects.length === 0 ? \"none\" : p.defects.map((d) => `${t(d.id)} ${t(d.reason)}`).join(\"; \")}`,\n\t\t` reasons ${list(p.reasons)}`,\n\t\t` evidence ${list(p.evidenceRefs)}`,\n\t];\n}\n\nfunction warnings(view: PodaObserverView): string[] {\n\tconst lines: string[] = [];\n\tconst status = t(view.status).toLowerCase();\n\tfor (const agent of view.agents) {\n\t\tconst s = t(agent.status).toLowerCase();\n\t\tif (s.includes(\"limit\") || s.includes(\"quota\")) lines.push(`warning limit: ${t(agent.executorId)} ${t(agent.status)}`);\n\t\tif (s.includes(\"interrupt\") || s.includes(\"cancel\") || s.includes(\"abort\")) lines.push(`warning interruption: ${t(agent.executorId)} ${t(agent.status)}`);\n\t\tif (s.includes(\"stagnat\") || s.includes(\"stuck\") || s.includes(\"idle\")) lines.push(`warning stagnation: ${t(agent.executorId)} ${t(agent.status)}`);\n\t\tfor (const tool of agent.tools) {\n\t\t\tif (tool.isError) lines.push(`warning tool error: ${t(agent.executorId)} ${t(tool.toolName)}${tool.path ? ` ${t(tool.path)}` : \"\"}`);\n\t\t}\n\t}\n\tif (status.includes(\"limit\") || status.includes(\"quota\")) lines.push(`warning limit: ${t(view.status)}`);\n\tif (status.includes(\"interrupt\") || status.includes(\"cancel\") || status.includes(\"abort\")) lines.push(`warning interruption: ${t(view.status)}`);\n\tif (status.includes(\"stagnat\") || status.includes(\"stuck\")) lines.push(`warning stagnation: ${t(view.status)}`);\n\treturn lines;\n}\n\nfunction agentLines(view: PodaObserverView): string[] {\n\treturn [\"executors\", ...view.agents.map(agentLine)];\n}\n\nfunction sideCards(view: PodaObserverView): string[] {\n\tconst cards = view.sideCards ?? [];\n\tconst lines: string[] = [\"\", \"side panel\"];\n\tfor (const card of cards) {\n\t\tlines.push(`card ${t(card.id)} ${t(card.title)} collapsed ${card.collapsed}`);\n\t\tfor (const line of card.lines) lines.push(t(line));\n\t}\n\treturn lines;\n}\n\nfunction usageLines(view: PodaObserverView): string[] {\n\treturn [tokenLine(view), cacheLine(view)];\n}\n\nexport function renderObserverTerminal(view: PodaObserverView): string {\n\tconst lines: string[] = [];\n\tlines.push(...topBar(view));\n\tconst requiredMain: string[] = [\n\t\t\"\",\n\t\t...agentLines(view),\n\t\t\"\",\n\t\t\"conversation\",\n\t\t...(view.conversation.length === 0 ? [\"(empty)\"] : view.conversation.map(conversationLine)),\n\t\t\"\",\n\t\t...toolActivity(view),\n\t\t\"\",\n\t\t...decisionLine(view),\n\t\t...pellizcoLines(view),\n\t\t...usageLines(view),\n\t\t...sideCards(view),\n\t\t...warnings(view),\n\t];\n\tlines.push(...requiredMain);\n\treturn lines.join(\"\\n\");\n}\n",
+	"requests": [
+		{
+			"bodyBytes": 18262,
+			"usage": {
+				"input": 4732,
+				"cached": 0,
+				"output": 145
+			},
+			"toolCalls": [
+				{
+					"name": "read",
+					"arguments": {
+						"limit": 60,
+						"offset": 1,
+						"path": "src/poda/poda-observer-contract.ts"
+					},
+					"isError": false
+				},
+				{
+					"name": "read",
+					"arguments": {
+						"limit": 60,
+						"offset": 50,
+						"path": "src/poda/observer/observer-model.ts"
+					},
+					"isError": false
+				}
+			]
+		},
+		{
+			"bodyBytes": 23658,
+			"usage": {
+				"input": 6019,
+				"cached": 4608,
+				"output": 78
+			},
+			"toolCalls": [
+				{
+					"name": "read",
+					"arguments": {
+						"limit": 120,
+						"offset": 256,
+						"path": "src/poda/poda-observer-contract.ts"
+					},
+					"isError": false
+				}
+			]
+		},
+		{
+			"bodyBytes": 31233,
+			"usage": {
+				"input": 7788,
+				"cached": 5888,
+				"output": 78
+			},
+			"toolCalls": [
+				{
+					"name": "read",
+					"arguments": {
+						"limit": 120,
+						"offset": 61,
+						"path": "src/poda/poda-observer-contract.ts"
+					},
+					"isError": false
+				}
+			]
+		},
+		{
+			"bodyBytes": 35590,
+			"usage": {
+				"input": 8844,
+				"cached": 7680,
+				"output": 805
+			},
+			"toolCalls": [
+				{
+					"name": "edit",
+					"arguments": {
+						"edits": [
+							{
+								"oldText": "const u = \"unknown\";\ntype Known = { readonly known: boolean; readonly value?: unknown };\n\nconst k = (entry: Known): string => (isKnown(entry) ? String(entry.value) : u);\nconst n = (entry: Known): string => (isKnown(entry) ? String(entry.value) : u);",
+								"newText": "const u = \"unknown\";\ntype Known = { readonly known: boolean; readonly value?: unknown };\n\nconst kn = (entry: Known): string => { const v = entry.value; return entry.known && v !== null && v !== undefined ? String(v) : u; };\nconst k = (entry: Known): string => kn(entry);\nconst n = (entry: Known): string => kn(entry);"
+							},
+							{
+								"oldText": "function publicCount(agent: PodaObserverAgentStream): number {\n\treturn agent.publicResponses.length;\n}\n\nfunction agentLine(agent: PodaObserverAgentStream): string {\n\treturn `agent ${t(agent.executorId)} session ${t(agent.sessionId ?? u)} status ${t(agent.status)} responses ${publicCount(agent)} tools ${toolNames(agent.tools)}`;\n}",
+								"newText": "function publicResponses(agent: PodaObserverAgentStream): string {\n\tif (agent.publicResponses.length === 0) return \"none\";\n\treturn agent.publicResponses.map(t).join(\" | \");\n}\n\nfunction agentLine(agent: PodaObserverAgentStream): string {\n\treturn `agent ${t(agent.executorId)} session ${t(agent.sessionId ?? u)} status ${t(agent.status)} responses ${publicResponses(agent)} tools ${toolNames(agent.tools)}`;\n}"
+							},
+							{
+								"oldText": "function agentLines(view: PodaObserverView): string[] {\n\treturn [\"executors\", ...view.agents.map(agentLine)];\n}",
+								"newText": "function agentLines(view: PodaObserverView): string[] {\n\treturn [\"executors\", ...view.agents.map(agentLine)];\n}\n\nfunction sideCards(view: PodaObserverView): string[] {\n\tconst cards = view.sideCards ?? [];\n\tconst lines: string[] = [\"\", \"side panel\"];\n\tfor (const card of cards) {\n\t\tlines.push(`card ${t(card.id)} ${t(card.title)} collapsed ${card.collapsed}`);\n\t\tfor (const line of card.lines) lines.push(t(line));\n\t}\n\treturn lines;\n}\n\nfunction usageLines(view: PodaObserverView): string[] {\n\treturn [tokenLine(view), cacheLine(view)];\n}"
+							},
+							{
+								"oldText": "\t\t...decisionLine(view),\n\t\t...pellizcoLines(view),\n\t\t...warnings(view),\n\t];\n\tlines.push(...requiredMain);",
+								"newText": "\t\t...decisionLine(view),\n\t\t...pellizcoLines(view),\n\t\t...usageLines(view),\n\t\t...sideCards(view),\n\t\t...warnings(view),\n\t];\n\tlines.push(...requiredMain);"
+							}
+						],
+						"path": "src/poda/observer/observer-render.ts"
+					},
+					"isError": false
+				}
+			]
+		},
+		{
+			"bodyBytes": 38602,
+			"usage": {
+				"input": 9679,
+				"cached": 8704,
+				"output": 588
+			},
+			"toolCalls": [
+				{
+					"name": "write",
+					"arguments": {
+						"content": "import { renderObserverTerminal } from \"./src/poda/observer/observer-render.js\";\nimport type { PodaObserverView } from \"./src/poda/poda-observer-contract.js\";\n\nconst kn = <T,>(value: unknown): any => ({ known: true, value });\nconst view: any = {\n\tschemaVersion: 1,\n\tmissionId: \"m1\",\n\tstatus: \"running\",\n\ttopBar: {\n\t\texecutorCount: 1,\n\t\tsessionCount: 1,\n\t\tcosts: {\n\t\t\taccumulatedApiEquivalentUsd: kn(1.5),\n\t\t\tadditionalSpendUsd: kn(0),\n\t\t\tincludedCreditsUsd: { known: false, value: null },\n\t\t\tquotaRemainingPct: kn(42),\n\t\t\tquotaResetAt: kn(\"2026-01-01T00:00:00Z\"),\n\t\t},\n\t},\n\tconversation: [{ role: \"user\", text: \"hello\", at: \"t1\" }],\n\tsessions: [],\n\tagents: [\n\t\t{\n\t\t\texecutorId: \"ex1\",\n\t\t\tsessionId: \"s1\",\n\t\t\tstatus: \"running\",\n\t\t\tpublicResponses: [\"done A\", \"done B\"],\n\t\t\ttools: [{ toolName: \"read\", path: \"a.ts\", isError: false }],\n\t\t},\n\t],\n\tbackpacks: { tools: kn([]), skills: kn([]), mcp: kn([]), capabilities: [] },\n\tchanges: [],\n\tevidence: [],\n\tengram: { state: \"unknown\", permissions: { read: kn(false), write: kn(false) } },\n\tusage: {\n\t\tgross: kn(1234),\n\t\tnewTokens: kn(0),\n\t\tinput: kn(100),\n\t\toutput: kn(50),\n\t\tcacheRead: kn(7),\n\t\tcacheWrite: kn(8),\n\t\tconservativeReservations: kn(9),\n\t},\n\tcerebelo: { decisions: [] },\n\tpellizco: { verdict: kn(\"pass\"), defects: [], reasons: [], evidenceRefs: [] },\n\tsideCards: [{ id: \"tokens\", title: \"tokens\", collapsed: true, lines: [\"Tokens gross 1234\", \"extra line\"] }],\n\tappliedEventKeys: [],\n\tinferenceConsumedByObserver: false,\n};\n\nconsole.log(renderObserverTerminal(view as PodaObserverView));\n",
+						"path": "/tmp/check-render.ts"
+					},
+					"isError": false
+				}
+			]
+		},
+		{
+			"bodyBytes": 40877,
+			"usage": {
+				"input": 10289,
+				"cached": 9472,
+				"output": 70
+			},
+			"toolCalls": [
+				{
+					"name": "read",
+					"arguments": {
+						"limit": 60,
+						"offset": 1,
+						"path": "package.json"
+					},
+					"isError": false
+				}
+			]
+		},
+		{
+			"bodyBytes": 27663,
+			"usage": {
+				"input": 6971,
+				"cached": 0,
+				"output": 2385
+			},
+			"toolCalls": [
+				{
+					"name": "write",
+					"arguments": {
+						"content": "import {\n\tPODA_OBSERVER_UNKNOWN_LABEL,\n\tPODA_OBSERVER_HTML_THEME_ATTRIBUTE,\n\tPODA_OBSERVER_SIDE_CARD_IDS,\n\ttype PodaObserverKnown,\n\ttype PodaObserverView,\n\ttype PodaObserverBackpackCapability,\n} from \"../poda-observer-contract.js\";\nimport { isKnown, escapeObserverHtml } from \"./observer-model.js\";\n\nfunction knownValue<T>(\n\tfield: PodaObserverKnown<T>,\n\tformat: (value: T) => string = (value) => String(value),\n): string {\n\treturn field.known ? format(field.value) : PODA_OBSERVER_UNKNOWN_LABEL;\n}\n\nfunction listValues(field: PodaObserverKnown<readonly string[]>): string {\n\tif (!field.known) return PODA_OBSERVER_UNKNOWN_LABEL;\n\treturn field.value.length === 0 ? \"none\" : field.value.map((v) => escapeObserverHtml(v)).join(\", \");\n}\n\nfunction line(text: string): string {\n\treturn `<p>${escapeObserverHtml(text)}</p>`;\n}\n\nconst SAFE_CSS = [\n\t\"body{background:#070a17;color:#d7dcf0;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;margin:0;padding:0}\",\n\t\"header{display:flex;gap:16px;align-items:center;border-bottom:1px solid #5d4b9a;padding:6px 12px;background:#0b0f20}\",\n\t\"h1{font-size:14px;margin:0;color:#b9a8ff}\",\n\t\"#poda-layout{display:flex;gap:12px;padding:12px;align-items:flex-start}\",\n\t\"main{flex:1;min-width:0}\",\n\t\"section{margin:0 0 12px 0}\",\n\t\"article{border:1px solid #3f3470;padding:6px 10px;margin:0 0 8px 0;background:#0a0e1c}\",\n\t\"details{border:1px solid #3f3470;padding:4px 8px;margin:0 0 6px 0;background:#0a0e1c}\",\n\t\"summary{cursor:pointer;color:#a996e8}\",\n\t\"pre{overflow-x:auto;margin:4px 0;color:#c9cfe6}\",\n\t\"code{color:#8fe0c8}\",\n\t\"p{margin:2px 0}\",\n\t\"ul{margin:4px 0;padding-left:18px}\",\n\t\".poda-top-status{color:#7fe0b8}\",\n\t\".poda-warning{color:#f0c060}\",\n\t\".poda-error{color:#f08080}\",\n\t\".poda-panel{width:30%;flex:0 1 30%;min-width:220px;max-height:80vh;overflow-y:auto}\",\n\t\".poda-tabs{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 8px 0}\",\n\t\".poda-tab{border:1px solid #3f3470;padding:2px 6px}\",\n\t\".poda-side-title{color:#9b8ad8}\",\n\t\"#poda-side-panel{width:30%;flex:0 1 30%;min-width:220px}\",\n].join(\"\\n\");\n\nfunction knownTopBarIndicators(view: PodaObserverView): string {\n\tconst costs = view.topBar.costs;\n\treturn [\n\t\t`<span>sessions ${escapeObserverHtml(String(view.topBar.sessionCount))}</span>`,\n\t\t`<span>executors ${escapeObserverHtml(String(view.topBar.executorCount))}</span>`,\n\t\t`<span>API-equivalent ${knownValue(costs.accumulatedApiEquivalentUsd, (v) => `$${v.toFixed(2)}`)}</span>`,\n\t\t`<span class=\"poda-top-status\">status ${escapeObserverHtml(view.status)}</span>`,\n\t].join(\"\\n\");\n}\n\nfunction renderTools(agent: PodaObserverView[\"agents\"][number], index: number): string {\n\tconst tools = agent.tools ?? [];\n\tif (tools.length === 0) {\n\t\treturn `<details data-card=\"tools-${index}\"><summary>${escapeObserverHtml(agent.executorId)} tools</summary>${line(\"no tool activity\")}</details>`;\n\t}\n\tconst items = tools\n\t\t.map((tool) => {\n\t\t\tconst path = tool.path === null ? \"no path\" : escapeObserverHtml(tool.path);\n\t\t\tconst at = tool.at ? ` at ${escapeObserverHtml(String(tool.at))}` : \"\";\n\t\t\tconst state = tool.isError ? \" error\" : \"\";\n\t\t\treturn `<li><code>${escapeObserverHtml(tool.toolName)}</code> ${path}${at}${state}</li>`;\n\t\t})\n\t\t.join(\"\\n\");\n\treturn `<details data-card=\"tools-${index}\"><summary>${escapeObserverHtml(agent.executorId)} tools (${tools.length})</summary><ul>\\n${items}\\n</ul></details>`;\n}\n\nfunction renderConversation(view: PodaObserverView): string {\n\tconst entries = view.conversation ?? [];\n\tconst items = entries\n\t\t.map((entry) => {\n\t\t\tconst at = entry.at ? ` at ${escapeObserverHtml(String(entry.at))}` : \"\";\n\t\t\treturn `<article data-card=\"conversation\"><p><strong>${escapeObserverHtml(entry.role)}</strong>${at}</p>${line(entry.text)}</article>`;\n\t\t})\n\t\t.join(\"\\n\");\n\treturn `<section data-card=\"conversation\" id=\"poda-conversation\"><h2>Conversation</h2>${items || line(\"no conversation entries\")}</section>`;\n}\n\nfunction renderAgents(view: PodaObserverView): string {\n\tconst agents = view.agents ?? [];\n\tconst blocks = agents\n\t\t.map((agent, index) => {\n\t\t\tconst responses = agent.publicResponses.length\n\t\t\t\t? agent.publicResponses.map((response) => line(response)).join(\"\\n\")\n\t\t\t\t: line(\"no public responses\");\n\t\t\tconst toolNames = agent.tools.map((tool) => `<code>${escapeObserverHtml(tool.toolName)}</code>`).join(\" \");\n\t\t\treturn `<article data-card=\"agent\"><p><strong>${escapeObserverHtml(agent.executorId)}</strong> <span>status ${escapeObserverHtml(agent.status)}</span></p>${responses}<p>tools ${toolNames || \"none\"}</p>${renderTools(agent, index)}</article>`;\n\t\t})\n\t\t.join(\"\\n\");\n\treturn `<section data-card=\"executors\" id=\"poda-agents\"><h2>Executors</h2>${blocks || line(\"no agents connected\")}</section>`;\n}\n\nfunction renderTotals(view: PodaObserverView): string {\n\tconst costs = view.topBar.costs;\n\tconst usage = view.usage;\n\treturn `<section data-card=\"totals\" id=\"poda-totals\"><h2>Totals</h2>\n${line(`API-equivalent ${knownValue(costs.accumulatedApiEquivalentUsd, (v) => `$${v.toFixed(2)}`)}`)}\n${line(`Additional spend ${knownValue(costs.additionalSpendUsd, (v) => `$${v.toFixed(2)}`)}`)}\n${line(`Included credits ${knownValue(costs.includedCreditsUsd, (v) => `$${v.toFixed(2)}`)}`)}\n${line(`Quota remaining ${knownValue(costs.quotaRemainingPct, (v) => `${v}%`)} reset ${knownValue(costs.quotaResetAt)}`)}\n${line(`Tokens gross ${knownValue(usage.gross)} new ${knownValue(usage.newTokens)} input ${knownValue(usage.input)} output ${knownValue(usage.output)}`)}\n${line(`Cache read ${knownValue(usage.cacheRead)} write ${knownValue(usage.cacheWrite)} reservations ${knownValue(usage.conservativeReservations)}`)}\n</section>`;\n}\n\nfunction renderWarnings(view: PodaObserverView): string {\n\tconst warnings: string[] = [];\n\tif (!view.topBar.costs.quotaRemainingPct.known) warnings.push(\"Quota remaining unknown\");\n\tif (!view.usage.gross.known) warnings.push(\"Token usage unknown\");\n\tconst pellizcoVerdict = view.pellizco?.verdict;\n\tif (pellizcoVerdict && pellizcoVerdict.known && /fail/i.test(String(pellizcoVerdict.value))) {\n\t\twarnings.push(`El Pellizco verdict ${String(pellizcoVerdict.value)}`);\n\t}\n\tconst items = warnings.length\n\t\t? warnings.map((warning) => `<p class=\"poda-warning\">${escapeObserverHtml(warning)}</p>`).join(\"\\n\")\n\t\t: line(\"no active warnings\");\n\treturn `<section data-card=\"warnings\" id=\"poda-warnings\"><h2>Warnings</h2>${items}</section>`;\n}\n\nexport function renderObserverHtml(view: PodaObserverView): string {\n\tconst topBar = `<header data-card=\"top-bar\" id=\"poda-top-bar\"><h1>PODA Cockpit</h1><span>${escapeObserverHtml(view.missionId)}</span>${knownTopBarIndicators(view)}</header>`;\n\tconst tabs = `<section class=\"poda-tabs\"><span class=\"poda-tab\">general</span>${(view.agents ?? []).map((a) => `<span class=\"poda-tab\">${escapeObserverHtml(a.executorId)}</span>`).join(\"\")}</section>`;\n\treturn `<!DOCTYPE html>\n<html ${PODA_OBSERVER_HTML_THEME_ATTRIBUTE}>\n<head><style>${SAFE_CSS}</style></head>\n<body>\n${topBar}\n<div id=\"poda-layout\">\n<main>\n${tabs}\n${renderTotals(view)}\n${renderAgents(view)}\n${renderConversation(view)}\n${renderWarnings(view)}\n</main>\n</div>\n</body>\n</html>`;\n}\n",
+						"path": "src/poda/observer/observer-html.ts"
+					},
+					"isError": false
+				}
+			]
+		},
+		{
+			"bodyBytes": 24321,
+			"usage": {
+				"input": 6841,
+				"cached": 0,
+				"output": 100
+			},
+			"toolCalls": [
+				{
+					"name": "read",
+					"arguments": {
+						"path": "/workspace/test/poda-observer.test.ts"
+					},
+					"isError": true
+				},
+				{
+					"name": "read",
+					"arguments": {
+						"path": "/workspace/src/poda/observer/observer-model.ts"
+					},
+					"isError": false
+				}
+			]
+		}
+	]
+}

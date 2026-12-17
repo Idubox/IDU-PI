@@ -57,7 +57,23 @@ export interface PodaModuleBehaviourCase {
 		 * The first line that names `first` must also hold every entry of `holds`.
 		 * Case and the separator after a label do not matter. With `html`, the lines a reader sees.
 		 */
-		readonly sameLine?: readonly { readonly first: string; readonly holds: readonly string[] }[];
+		readonly sameLine?: readonly {
+			readonly first: string;
+			readonly holds: readonly string[];
+			/** What `first` is, when several fields of the arguments hold that value. */
+			readonly field?: string;
+		}[];
+		/** Wherever the text shows one of these labels, its value follows exactly: no currency sign and no rounding. */
+		readonly exactAfter?: readonly (readonly [label: string, value: string])[];
+		/**
+		 * Lists of lines inside the returned object: in the item of `list` with that id, one
+		 * line has to hold every text of each group, whatever separates labels and values.
+		 */
+		readonly itemLines?: {
+			readonly list: string;
+			readonly text: string;
+			readonly holds: Readonly<Record<string, readonly (readonly string[])[]>>;
+		};
 		/** The text is HTML and uses nothing outside these lists. */
 		readonly html?: PodaAllowedMarkup;
 		/** The value must equal what another case returned. */
@@ -380,7 +396,28 @@ function matches(actual: unknown, expected: unknown): boolean {
 	);
 }
 
+/** Paths where `matches` fails, so that a repair knows which fields to look at. */
+function mismatches(actual: unknown, expected: unknown, path = ""): string[] {
+	if (matches(actual, expected)) return [];
+	const plain = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+	if (plain(actual) && plain(expected) && !("$includes" in expected)) {
+		return Object.entries(expected).flatMap(([key, value]) => mismatches(actual[key], value, path ? `${path}.${key}` : key));
+	}
+	if (Array.isArray(actual) && Array.isArray(expected) && actual.length === expected.length) {
+		return [...new Set(expected.flatMap((value, index) => mismatches(actual[index], value, `${path}[]`)))];
+	}
+	if (Array.isArray(actual) && Array.isArray(expected)) return [`${path} has ${actual.length} entries instead of ${expected.length}`];
+	return [path];
+}
+
 const BLOCK_TAGS = "p|div|li|tr|section|article|details|summary|header|main|ul|ol|table|thead|tbody|h[1-6]|br|style|head|body|html";
+
+/** Whole words: `gross 41815` does not show `gross 4181`, and the acceptance takes no dot after a number either. */
+function showsField(line: string, part: string): boolean {
+	const wanted = plainFields(part).trim().replace(/[.*+?^${}()[\]\\]/g, "\\$&");
+	if (wanted === "") return line.trim() !== "";
+	return new RegExp(`(?<![\\w.])${wanted}${/\s[\d.]+$/.test(part) ? "(?![\\w.])" : "(?!\\w|\\.\\w)"}`).test(line);
+}
 
 const plainFields = (text: string): string => text.toLowerCase().replace(/[\s:=|-]+/g, " ");
 
@@ -425,7 +462,8 @@ function markupFailures(text: string, allowed: PodaAllowedMarkup): string[] {
 		return "";
 	});
 	if (outside.includes("<")) failures.add("markup that is not a tag is not allowed");
-	for (const id of allowed.detailsCards) if (!cards.has(id)) failures.add(`no details element for card ${id}`);
+	const missing = allowed.detailsCards.filter((id) => !cards.has(id));
+	if (missing.length > 0) failures.add(`no <details data-card="<id>"> for the cards ${missing.join(" ")}`);
 	return [...failures];
 }
 
@@ -484,13 +522,24 @@ function caseFailures(
 		const unique = [...new Set(items)];
 		return `${unique.slice(0, limit).join(", ")}${unique.length > limit ? ` and ${unique.length - limit} more` : ""}`;
 	};
-	if (
-		("equals" in expect && !isDeepStrictEqual(observed.value, expect.equals)) ||
-		("matches" in expect && !matches(observed.value, expect.matches))
-	) {
-		failures.push(`${label}: unexpected value`);
+	if ("equals" in expect && !isDeepStrictEqual(observed.value, expect.equals)) failures.push(`${label}: unexpected value`);
+	if ("matches" in expect) {
+		const wrong = mismatches(observed.value, expect.matches);
+		if (wrong.length > 0) failures.push(`${label}: unexpected value${wrong[0] ? ` in ${list(wrong, 12)}` : ""}`);
 	}
-	if (expect.contains || expect.excludes || expect.sameLine || expect.html) {
+	if (expect.itemLines) {
+		const { list: name, text, holds } = expect.itemLines;
+		const items = (observed.value as Record<string, unknown> | null | undefined)?.[name];
+		for (const [id, groups] of Object.entries(holds)) {
+			const item = Array.isArray(items) ? items.find((entry) => entry?.id === id) : undefined;
+			const lines = Array.isArray(item?.[text]) ? (item[text] as unknown[]).map((line) => plainFields(String(line))) : [];
+			const lacking = groups.filter((parts) => !lines.some((line) => parts.every((part) => showsField(line, part))));
+			if (lacking.length === 0) continue;
+			const wanted = lacking.map((parts) => parts.join("") === "" ? "any text" : `"${parts.map((part) => describeExpected(part, args)).join(" ").replaceAll('"', "")}"`);
+			failures.push(`${label}: ${name} ${id} has no line with ${list(wanted, 12)}`);
+		}
+	}
+	if (expect.contains || expect.excludes || expect.sameLine || expect.exactAfter || expect.html) {
 		if (typeof observed.value !== "string") return [...failures, `${label}: expected text`];
 		const text = observed.value;
 		const missing = (expect.contains ?? []).filter((part) => !text.includes(part));
@@ -501,16 +550,23 @@ function caseFailures(
 		if (forbidden.length > 0) failures.push(`${label}: contains forbidden text: ${list(forbidden.map((part) => JSON.stringify(part)), 5)}`);
 		const markup = expect.html ? markupFailures(text, expect.html) : [];
 		if (markup.length > 0) failures.push(`${label}: ${list(markup, 5)}`);
-		const lines = expect.sameLine ? (expect.html ? htmlLines(text) : text.split(/\r?\n/)).map(plainFields) : [];
-		for (const { first, holds } of expect.sameLine ?? []) {
+		const lines = expect.sameLine || expect.exactAfter ? (expect.html ? htmlLines(text) : text.split(/\r?\n/)).map(plainFields) : [];
+		// The title of a card may repeat a label without its value; the acceptance does not read it either.
+		const untitled = expect.exactAfter && expect.html ? htmlLines(text.replace(/<summary\b[^>]*>[\s\S]*?<\/summary>/gi, "\n")).map(plainFields) : lines;
+		for (const [name, value] of expect.exactAfter ?? []) {
+			const shown = untitled.flatMap((line) => ` ${line} `.split(` ${plainFields(name)} `).slice(1));
+			if (shown.every((rest) => rest.startsWith(value) && !/^[\w.]/.test(rest.slice(value.length)))) continue;
+			failures.push(`${label}: the text after "${name}" is not the exact value ${describeExpected(`${name} ${value}`, args).slice(name.length + 1)} as String() prints it`);
+		}
+		for (const { first, holds, field } of expect.sameLine ?? []) {
 			const line = lines.find((shown) => shown.includes(plainFields(first)));
 			const lacking = line === undefined ? [first] : holds.filter((part) => !line.includes(plainFields(part)));
 			if (lacking.length === 0) continue;
-			const name = describeExpected(first, args);
+			const name = field ?? describeExpected(first, args);
 			failures.push(
 				line === undefined
 					? `${label}: no line has ${name}`
-					: `${label}: the line of ${name} lacks ${lacking.map((part) => describeExpected(part, args, name)).join(", ")}`,
+					: `${label}: the ${expect.html ? "first block element that names" : "line of"} ${name} lacks ${lacking.map((part) => describeExpected(part, args, name)).join(", ")}`,
 			);
 		}
 	}

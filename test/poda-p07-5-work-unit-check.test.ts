@@ -15,6 +15,14 @@ import {
 	type PodaUnitProbeFacts,
 	type PodaWorkUnitModuleCheck,
 } from "../src/poda/p07-5-work-unit-check.js";
+import {
+	STEP_04,
+	STEP_04_HTML,
+	STEP_04_HTML_PANEL,
+	STEP_04_HTML_REPAIR,
+	STEP_04_MODEL_BUILD_REPAIR,
+	STEP_04_MODEL_EVENT_REPAIR,
+} from "./fixtures/poda-observer-step-04.js";
 import { OBSERVER_UNIT_FILES } from "./fixtures/poda-observer-units.js";
 
 const MODEL = "src/poda/observer/observer-model.ts";
@@ -186,15 +194,66 @@ test("a terminal line without its agent's data and markup outside the contract d
 	assert.match(terminal('" write " + showKnown(usage.cacheWrite)', '" write 0"'), /line of reservations <usage\.conservativeReservations\.value> lacks "write unknown"/);
 	assert.equal(terminal('"Tokens gross "', '"tokens: gross = "'), "", "the separator after a label is free");
 	const page = (from: string, to: string) => failures("observer-html", htmlPath, html[htmlPath], from, to);
-	assert.match(page('esc(agent.executorId) + " "', 'esc(agent.executorId) + "</p><p>"'), /line of <[^>]+> lacks <agents\[\]\.publicResponses\[\]>/);
+	assert.match(page('esc(agent.executorId) + " "', 'esc(agent.executorId) + "</p><p>"'), /first block element that names <agents\[\]\.executorId> lacks <agents\[\]\.publicResponses\[\]>/);
 	assert.match(page('<html data-theme', '<html lang="en" data-theme'), /attribute lang/);
-	assert.match(page("'<details data-card=", "'<div data-card="), /no details element for card sessions/);
+	assert.match(page("'<details data-card=", "'<div data-card="), /no <details data-card="<id>"> for the cards sessions/);
 	assert.equal(page("'<details data-card=\"' + card.id + '\"'", "'<details class=\"c\" data-card=\\'' + card.id + '\\''"), "", "the order and the quotes of attributes are free");
 	assert.match(page("<head>", '<head><meta charset="utf-8">'), /tag meta/);
 	assert.match(page("color:#eee", "color:#eee;color-scheme:dark"), /CSS property color-scheme/);
 	assert.match(page("color:#eee", "width:var(--w)"), /CSS function var/);
 	assert.match(page("color:#eee}", "color:#eee}@media print{body{color:#000}}"), /CSS at-rule/);
 	assert.match(page("<body>", "<body><!-- cockpit -->"), /markup that is not a tag/);
+});
+
+/** Written by the model, so it only runs in the container of the unit check. */
+async function checkInDocker(unitIds: readonly string[], ...files: readonly Readonly<Record<string, string>>[]) {
+	const results = await runPodaWorkUnitModuleChecks({
+		checks: unitIds.flatMap(unit),
+		workspacePath: workspace(...files),
+		dependencySourceDir: DEPENDENCIES,
+		evidenceDir: mkdtempSync(join(tmpdir(), "poda-unit-evidence-")),
+	});
+	assert.ok(results.every((result) => result.conclusive), JSON.stringify(results));
+	return results.map((result) => result.failures.join("\n"));
+}
+const applyEdits = (source: string, edits: readonly { readonly oldText: string; readonly newText: string }[]): string =>
+	edits.reduce((current, { oldText, newText }) => {
+		assert.equal(current.split(oldText).length, 2, oldText);
+		return current.replace(oldText, () => newText);
+	}, source);
+
+test("the HTML of observer step 04 fails for what the acceptance rejects, and each repair closes its own defect", async (t) => {
+	if ((await runDocker(["version", "--format", "{{.Server.Version}}"])).code !== 0) return t.skip("Docker daemon unavailable");
+	const htmlPath = "src/poda/observer/observer-html.ts";
+	const html = async (edits: typeof STEP_04_HTML_REPAIR) => (await checkInDocker(["observer-html"], applyEvent, render, { [htmlPath]: applyEdits(STEP_04_HTML, edits) }))[0]!;
+	const real = await html([]);
+	assert.match(real, /required text is missing: <sideCards\[\]\.lines\[\]>/);
+	// Every card is named, and the agent line is not attributed to a session.
+	assert.match(real, /no <details data-card="<id>"> for the cards sessions backpacks changes evidence engram quotas tokens cache economy memory cerebelo pellizco$/m);
+	assert.match(real, /first block element that names <agents\[\]\.executorId> lacks <agents\[\]\.publicResponses\[\]>, <agents\[\]\.tools\[\]\.toolName>/);
+	// The acceptance wants exact values: $1.37 and $0.00 are not 1.37 and 0.
+	for (const name of ["API-equivalent", "Additional spend", "Included credits"]) assert.match(real, new RegExp(`the text after "${name}" is not the exact value <topBar\\.costs\\.`));
+	assert.doesNotMatch(real, /the text after "(?:Quota remaining|gross|reservations)"/);
+
+	const panelOnly = await html([STEP_04_HTML_PANEL]);
+	assert.doesNotMatch(panelOnly, /sideCards|for the cards/);
+	assert.match(panelOnly, /first block element/);
+	// One block per agent is not enough while the tabs name the agents before it.
+	assert.match(await html([STEP_04_HTML_PANEL, ...STEP_04_HTML_REPAIR.slice(0, 2)]), /first block element that names/);
+	assert.equal(await html([STEP_04_HTML_PANEL, ...STEP_04_HTML_REPAIR]), "");
+});
+
+test("the model of observer step 04 fails for its three pending defects, with the fields that a repair needs", async (t) => {
+	if ((await runDocker(["version", "--format", "{{.Server.Version}}"])).code !== 0) return t.skip("Docker daemon unavailable");
+	const model = (edits: typeof STEP_04_HTML_REPAIR) => checkInDocker(["observer-build-view", "observer-apply-event"], { [MODEL]: applyEdits(STEP_04.model, edits) });
+	const [build, event] = await model([]);
+	assert.match(build!, /view-derives-sessions-and-conversation \(buildObserverView\): unexpected value in topBar\.sessionCount, sessions has 0 entries instead of 1, conversation has 0 entries instead of 1/);
+	assert.match(build!, /sideCards tokens has no line with "gross <usage\.gross\.value>", "new <usage\.newTokens\.value>"/);
+	assert.match(event!, /cards-follow-the-events/);
+	const [built, stale] = await model(STEP_04_MODEL_BUILD_REPAIR);
+	assert.equal(built, "");
+	assert.match(stale!, /^behaviour cards-follow-the-events \(applyJournalEvent\): sideCards cerebelo has no line with/);
+	assert.deepEqual(await model([...STEP_04_MODEL_BUILD_REPAIR, STEP_04_MODEL_EVENT_REPAIR]), ["", ""]);
 });
 
 test("the markup the unit check allows is the markup the protected acceptance allows", () => {

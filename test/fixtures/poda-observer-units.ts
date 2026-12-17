@@ -62,7 +62,8 @@ function withCards(view: CardSource): PodaObserverView {
 }
 
 export function buildObserverView(input: PodaObserverInput): PodaObserverView {
-	const sessions = input.sessions ?? input.agents.filter((a) => a.sessionId !== null).map((a) => ({ sessionId: String(a.sessionId), executorIds: [a.executorId], continuity: unknownKnown<string>(), reused: unknownKnown<boolean>() }));
+	const sessionIds = [...new Set(input.agents.flatMap((a) => a.sessionId ?? []))];
+	const sessions = input.sessions ?? sessionIds.map((sessionId) => ({ sessionId, executorIds: input.agents.filter((a) => a.sessionId === sessionId).map((a) => a.executorId), continuity: unknownKnown<string>(), reused: unknownKnown<boolean>() }));
 	const u = unknownKnown;
 	return structuredClone(withCards({
 		schemaVersion: 1,
