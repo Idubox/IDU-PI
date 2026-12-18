@@ -284,16 +284,21 @@ export async function runPodaCli(args: string[]): Promise<number> {
 		const { runPodaMissionCli } = await import("./p07-5-mission-cli.js");
 		return runPodaMissionCli(args.slice(1));
 	}
+	if (args[0] === "terminal") {
+		const { runPodaTerminalCli } = await import("./terminal/app.js");
+		return runPodaTerminalCli(args.slice(1));
+	}
 	if (args[0] === "cockpit") {
 		return runPiCockpitCli(args.slice(1));
 	}
 	if (args.includes("--help") || args.includes("-h")) {
 		console.log(
 			[
-				"Usage: idu-pi poda [cockpit|mission] [options]",
+				"Usage: idu-pi poda [terminal|cockpit|mission] [options]",
 				"",
 				"PODA P00/P05.2 external pre-launch controller and v0.1 operational mission cockpit.",
 				"Subcommands:",
+				"  terminal                  PODA's own screen: missions, live view, approval and keys (`--help`)",
 				"  cockpit                   Launch experimental Pi interactive cockpit (`idu-pi poda cockpit --help`)",
 				"  mission run|prepare|status  PODA v0.1 operational missions (`idu-pi poda mission --help`)",
 				"",

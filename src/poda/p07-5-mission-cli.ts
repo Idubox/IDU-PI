@@ -88,6 +88,7 @@ function printMissionHelp(): void {
 			"      Execute one authorized mission through PodaController, the isolated Docker Pi",
 			"      executor, the operational broker and two-phase El Pellizco verification.",
 			"      --follow streams sanitized journal events while the mission runs.",
+			"      --cancel-from-stdin cancels the mission when its standard input closes.",
 			"      Live path: --authorization-file <file> --credential-stdin [--authorization-registry <file>]",
 			"      (stdin only; never pass credentials via argv, environment, files or logs).",
 			"      Offline rehearsal (no real provider): --offline-rehearsal --offline-fixture <file>",
@@ -167,6 +168,25 @@ function readStdinLine(): Promise<string> {
 		process.stdin.on("error", () => done(""));
 		process.stdin.resume();
 	});
+}
+
+/** For a program that drives the mission: closing this input, also by dying, cancels it. */
+function cancelWhenStdinCloses(): { readonly signal: AbortSignal; release(): void } {
+	const controller = new AbortController();
+	const cancel = (): void => controller.abort();
+	if (process.stdin.readableEnded || process.stdin.destroyed) cancel();
+	process.stdin.once("end", cancel);
+	process.stdin.once("error", cancel);
+	process.stdin.once("close", cancel);
+	process.stdin.resume();
+	return {
+		signal: controller.signal,
+		release: () => {
+			for (const event of ["end", "error", "close"]) process.stdin.off(event, cancel);
+			process.stdin.pause();
+			process.stdin.unref?.();
+		},
+	};
 }
 
 interface PodaOfflineFixture {
@@ -264,8 +284,10 @@ async function runMissionCommand(args: string[]): Promise<number> {
 		quotaReader = createCommandCodeQuotaReaderFromKey(credential);
 		liveBillingGate = () => checkCommandCodeBillingGateForP051WithKey(credential);
 	}
+	const cancellation = args.includes("--cancel-from-stdin") ? cancelWhenStdinCloses() : null;
 	const result = await runPodaV01Mission({
 		spec,
+		abortSignal: cancellation?.signal,
 		operatorId: operator,
 		authorizationReference: authorize,
 		missionRootDir: missionRoot ? resolve(missionRoot) : undefined,
@@ -284,7 +306,7 @@ async function runMissionCommand(args: string[]): Promise<number> {
 					else console.log(line);
 				}
 			: undefined,
-	});
+	}).finally(() => cancellation?.release());
 	if (asJson) {
 		console.log(JSON.stringify(result, null, 2));
 	} else if (result.status === "rejected") {

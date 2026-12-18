@@ -1694,7 +1694,9 @@ export async function runPodaV01Mission(options: {
 						gate: baselineGate!,
 					}));
 					authorizationReasons.push(...baseline.reasons);
-					if (baseline.ok) {
+					if (baseline.ok && options.abortSignal?.aborted) {
+						authorizationReasons.push("the operator cancelled before the single-use authorization was consumed");
+					} else if (baseline.ok) {
 						const consumed = await consumePodaLiveAuthorization({
 							authorization: options.liveAuthorization,
 							registryPath:

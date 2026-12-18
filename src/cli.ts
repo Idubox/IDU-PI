@@ -2100,6 +2100,7 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi delegate <task> --stock [--mcp a,b] Launch worker in a stock capsule (0 MCPs or selective allowlist)");
 	out("  idu-pi advise [--input <json>|--scenario <id>] [--json] Opt-in 4-route deterministic routing advisor ($0, no LLM)");
 	out("  idu-pi replay [--dataset all|experimental|synthetic] [--json] Reproducible offline replay over T01/T02/T02b & synthetic fixtures ($0)");
+	out("  idu-pi poda terminal [--root <folder>]  PODA's own screen: missions, live view, approval and keys");
 	out("  idu-pi poda cockpit [--conversation <id>] [--dry-run]  Launch experimental Pi interactive cockpit ($0 dry-run default)");
 	out("  idu-pi poda mission run|prepare|status            PODA v0.1 operational missions (isolated Docker Pi + fictitious upstream)");
 	out("  idu-pi delegate <task> --repo <url>        Download a public repo and run it in isolated Docker containers (free models, no access to your PC)");

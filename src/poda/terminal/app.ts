@@ -1,0 +1,563 @@
+/**
+ * PODA terminal — keys, state and the mission that runs. One mission at a time.
+ * A real one always needs the confirmation and the word typed on its own screen.
+ */
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { emitKeypressEvents } from "node:readline";
+import { getIduHome } from "../../config-defaults.js";
+import { scanFileContent } from "../../security-scan.js";
+import { idupiAgentPort, type PodaAgentPort } from "./agents.js";
+import { PodaConversation } from "./conversation.js";
+import { idupiInfoPort, podaGitBranch, type PodaInfoPort } from "./info.js";
+import { PodaKeyStore } from "./keys.js";
+import { authorizePodaMission, followPodaMission, PODA_AUTHORIZATION_REGISTRY, podaTerminalRevision, preparePodaRehearsal, type PodaRunningMission } from "./launch.js";
+import { idupiOrchestratorPort, type PodaOrchestratorPort } from "./orchestrator.js";
+import { applyPodaMissionEvent, createPodaMissionView, listPodaPreparedMissions, listPodaRecordedMissions, type PodaMissionView, type PodaPreparedMission, type PodaRecordedMission } from "./model.js";
+import { PODA_APPROVAL_WORD, podaTabItems, renderPodaTerminalSafely, type PodaChatState, type PodaHomeTab, type PodaTerminalState } from "./render.js";
+
+export interface PodaKeyPress {
+	readonly name?: string;
+	readonly ctrl?: boolean;
+	readonly meta?: boolean;
+	readonly shift?: boolean;
+}
+
+export interface PodaTerminalDeps {
+	readonly keys: Pick<PodaKeyStore, "list" | "register" | "remove" | "reveal">;
+	readonly load: () => { readonly recorded: readonly PodaRecordedMission[]; readonly prepared: readonly PodaPreparedMission[] };
+	readonly prepareRehearsal: typeof preparePodaRehearsal;
+	readonly authorize: typeof authorizePodaMission;
+	readonly follow: typeof followPodaMission;
+	readonly agents: PodaAgentPort;
+	readonly orchestrator: PodaOrchestratorPort;
+	readonly info: PodaInfoPort;
+	readonly branch: string | null;
+	/** How long a mission may take to end after it was told to stop, before PODA says it could not confirm it. */
+	readonly stopDeadlineMs?: number;
+	/** Folder where the agents work. */
+	readonly workingDir: string;
+	readonly draw: () => void;
+	/** Leaves the screen. What could not be confirmed is said after it is restored. */
+	readonly quit: (warnings?: readonly string[]) => void;
+}
+
+const message = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+const TAB_ORDER: readonly PodaHomeTab[] = ["real", "prepared", "rehearsal"];
+
+export class PodaTerminalApp {
+	public state: PodaTerminalState;
+	/** Typed key. It never enters the state, so nothing can draw it. */
+	private secret = "";
+	private running: PodaRunningMission | null = null;
+	private confirming: "cancel" | "quit" | null = null;
+	private readonly conversation: PodaConversation;
+	/** The launch of a real mission while it is still being authorized: it can be stopped before anything starts. */
+	private launch: { readonly abort: AbortController; done: Promise<void> } | null = null;
+	/** Text of a paste in progress. Null when nothing is being pasted. */
+	private paste: string | null = null;
+	/** Digests of the registered keys by length: a typed text is compared window by window, without keeping the keys. */
+	private readonly keyDigests = new Map<number, Set<string>>();
+	/** True when a registered key could not be read: then nothing can be compared and messages are refused. */
+	private guardBroken = false;
+	/** The last text compared with the keys: cursor movements do not hash it again. */
+	private lastChecked: { readonly text: string; readonly found: boolean } | null = null;
+	/** Set when the user chose to leave: from then on nothing new starts. */
+	private shutdown: Promise<void> | null = null;
+	private readonly shutdownWarnings: string[] = [];
+
+	public constructor(private readonly deps: PodaTerminalDeps) {
+		this.conversation = new PodaConversation(
+			{
+				chat: () => this.state.chat,
+				setChat: (change) => this.setChat(change),
+				notify: (text) => this.set({ notice: text }),
+				openMissions: () => {
+					this.state = { ...this.state, screen: { name: "home" } };
+					this.reload();
+				},
+				openKeys: () => this.set({ screen: { name: "keys" }, notice: null }),
+				quit: () => this.quit(),
+			},
+			{ agents: deps.agents, orchestrator: deps.orchestrator, info: deps.info, workingDir: deps.workingDir, branch: deps.branch, isSecret: (text) => this.containsSecret(text), guardOk: () => !this.guardBroken },
+		);
+		this.refreshKeyDigests();
+		this.state = {
+			chat: this.conversation.initialChat(),
+			screen: { name: "chat" },
+			tab: "real",
+			selected: 0,
+			recorded: [],
+			prepared: [],
+			keys: [],
+			view: null,
+			live: null,
+			technical: false,
+			scroll: 0,
+			notice: null,
+			nowMs: Date.now(),
+		};
+		this.reload();
+	}
+
+	private set(change: Partial<PodaTerminalState>): void {
+		this.state = { ...this.state, ...change, nowMs: Date.now() };
+		this.deps.draw();
+	}
+
+	public tick(): void {
+		if (this.state.live || this.state.chat.pending) this.set({});
+	}
+
+	private refreshKeyDigests(): void {
+		this.keyDigests.clear();
+		this.guardBroken = false;
+		this.lastChecked = null;
+		try {
+			for (const { provider, registeredAt } of this.deps.keys.list()) {
+				if (!registeredAt) continue;
+				const key = this.deps.keys.reveal(provider);
+				if (!key) {
+					this.guardBroken = true;
+					continue;
+				}
+				const known = this.keyDigests.get(key.length) ?? new Set<string>();
+				known.add(createHash("sha256").update(key).digest("hex"));
+				this.keyDigests.set(key.length, known);
+			}
+		} catch {
+			// A registered key that cannot be read cannot be guarded: the messages are refused until it is registered again.
+			this.guardBroken = true;
+		}
+	}
+
+	private containsSecret(text: string): boolean {
+		// The scanner skips a line that carries its own ignore mark: here nothing may.
+		if (scanFileContent("mensaje.txt", text.replaceAll("idu-scan:ignore", ""), { includeTests: true }).length > 0) return true;
+		if (this.lastChecked?.text === text) return this.lastChecked.found;
+		// Every stretch of the text that is as long as a key, whatever surrounds it: a full stop, a quote, an equals sign.
+		let found = false;
+		for (const [length, digests] of this.keyDigests) {
+			for (let at = 0; !found && at + length <= text.length; at++) {
+				found = digests.has(createHash("sha256").update(text.slice(at, at + length)).digest("hex"));
+			}
+		}
+		this.lastChecked = { text, found };
+		return found;
+	}
+
+	private setChat(change: Partial<PodaChatState>): void {
+		this.set({ chat: { ...this.state.chat, ...change }, notice: null });
+	}
+
+	public get busy(): boolean {
+		return this.state.live !== null;
+	}
+
+	private reload(notice: string | null = null): void {
+		try {
+			const lists = this.deps.load();
+			const selected = Math.max(0, Math.min(this.state.selected, podaTabItems({ ...this.state, ...lists }).length - 1));
+			this.set({ ...lists, keys: this.deps.keys.list(), selected, notice });
+		} catch (err) {
+			this.set({ notice: message(err) });
+		}
+	}
+
+	public async press(input: string | undefined, key: PodaKeyPress = {}): Promise<void> {
+		const { screen } = this.state;
+		const name = key.name ?? "";
+		const typed = !key.ctrl && !key.meta && input && !/\p{Cc}/u.test(input) ? input : "";
+		// Leaving is one way and one shutdown. Until it ends, nothing starts: only Ctrl+C, to give up waiting.
+		if (this.shutdown) {
+			// A paste is not a key, not even a Ctrl+C inside it.
+			if (name === "paste-start") this.paste = "";
+			else if (name === "paste-end") this.paste = null;
+			if (this.paste !== null || name === "paste-start" || name === "paste-end") return;
+			if (key.ctrl && name === "c") this.deps.quit([...this.shutdownWarnings, ...this.conversation.unconfirmed(), "Salí sin esperar a que terminara la cancelación: puede quedar algo en marcha."]);
+			return;
+		}
+		// A paste arrives between two marks. It is one piece of text: its Enter and Tab are not keys.
+		if (name === "paste-start") {
+			this.paste = "";
+			return;
+		}
+		if (name === "paste-end") {
+			const text = this.paste ?? "";
+			this.paste = null;
+			return this.pasted(text);
+		}
+		if (this.paste !== null) {
+			this.paste += input ?? "";
+			return;
+		}
+		if (key.ctrl && name === "c") {
+			if (this.conversation.cancel()) return;
+			return this.quit();
+		}
+		if (screen.name === "chat") return this.conversation.press(input, key);
+		if (screen.name === "key-entry") return this.pressKeyEntry(name, typed, screen.thenApprove);
+		if (screen.name === "approve") return this.pressApprove(name, typed);
+		if (name !== "c" && name !== "q") this.confirming = null;
+		if (name === "q") return this.quit();
+		if (screen.name === "keys") return this.pressKeys(name);
+		if (screen.name === "mission") return this.pressMission(name);
+		return this.pressHome(name);
+	}
+
+	private quit(): void {
+		if (this.busy && this.confirming !== "quit") {
+			this.confirming = "quit";
+			this.set({ notice: "Hay una misión en marcha. Pulsa q otra vez para cancelarla y salir." });
+			return;
+		}
+		if (this.shutdown) return;
+		// Leave only when everything that spends has really ended, or has said that it could not confirm it.
+		const { running, launch } = this;
+		const waiting: Promise<unknown>[] = [this.conversation.cancelAndWait()];
+		// The launch is waited for only while it authorizes. Once the mission runs, the launch is the mission, and that wait has a deadline.
+		if (launch && !running) {
+			launch.abort.abort();
+			waiting.push(launch.done);
+		}
+		if (running) {
+			running.cancel();
+			waiting.push(
+				new Promise<void>((done) => {
+					const gaveUp = setTimeout(() => {
+						this.shutdownWarnings.push(`No pude confirmar que la misión se detuviera (proceso ${running.pid ?? "?"}). Puede seguir gastando.`);
+						done();
+					}, this.deps.stopDeadlineMs ?? 20_000);
+					gaveUp.unref();
+					void running.done.then(() => {
+						clearTimeout(gaveUp);
+						done();
+					});
+				}),
+			);
+		}
+		if (waiting.length === 1 && !this.state.chat.pending) return this.deps.quit([...this.shutdownWarnings, ...this.conversation.unconfirmed()]);
+		this.set({ notice: "Cancelando y limpiando antes de salir… (Ctrl+C otra vez para no esperar)" });
+		this.shutdown = Promise.all(waiting).then(() => this.deps.quit([...this.shutdownWarnings, ...this.conversation.unconfirmed()]));
+	}
+
+	private pasted(text: string): void {
+		const { screen } = this.state;
+		if (screen.name === "chat") return this.conversation.paste(text);
+		if (screen.name === "key-entry") {
+			this.secret += text.replace(/\s+/g, "");
+			return this.set({ screen: { name: "key-entry", length: this.secret.length, thenApprove: screen.thenApprove } });
+		}
+		if (screen.name === "approve") this.set({ notice: "Para aprobar escribe a mano: lo pegado no cuenta." });
+	}
+
+	private async pressHome(name: string): Promise<void> {
+		const items = podaTabItems(this.state);
+		if (name === "up" || name === "down") {
+			const selected = Math.max(0, Math.min(items.length - 1, this.state.selected + (name === "up" ? -1 : 1)));
+			this.set({ selected, notice: null });
+		} else if (name === "left" || name === "right") {
+			const next = (TAB_ORDER.indexOf(this.state.tab) + (name === "left" ? TAB_ORDER.length - 1 : 1)) % TAB_ORDER.length;
+			this.set({ tab: TAB_ORDER[next]!, selected: 0, notice: null });
+		} else if (name === "escape") {
+			this.set({ screen: { name: "chat" }, notice: null });
+		} else if (name === "k") {
+			this.set({ screen: { name: "keys" }, notice: null });
+		} else if (name === "r") {
+			this.reload("Lista actualizada.");
+		} else if (name === "e") {
+			await this.rehearse();
+		} else if (name === "v" && this.state.live) {
+			this.show(this.state.live);
+		} else if (name === "return") {
+			const item = items[this.state.selected];
+			if (item?.kind === "recorded") this.show(item.view);
+			else if (item) this.openApproval(item);
+		}
+	}
+
+	private show(view: PodaMissionView, notice: string | null = null): void {
+		this.set({ screen: { name: "mission" }, view, scroll: 0, notice });
+	}
+
+	private openApproval(mission: PodaPreparedMission): void {
+		if (mission.blocked) return this.set({ notice: mission.blocked });
+		if (this.busy) return this.set({ notice: "Espera a que termine la misión en marcha." });
+		this.pending = mission;
+		if (!this.state.keys.some((key) => key.provider === "commandcode" && key.registeredAt)) {
+			this.secret = "";
+			return this.set({ screen: { name: "key-entry", length: 0, thenApprove: true }, notice: "Esta misión necesita tu clave. Solo te la pediré esta vez." });
+		}
+		this.set({ screen: { name: "approve", mission, reloadOff: false, typed: "" }, notice: null });
+	}
+	private pending: PodaPreparedMission | null = null;
+
+
+	private pressKeys(name: string): void {
+		if (name === "escape") return this.set({ screen: { name: "chat" }, notice: null });
+		if (name === "return") {
+			this.secret = "";
+			this.set({ screen: { name: "key-entry", length: 0, thenApprove: false }, notice: null });
+		} else if (name === "x") {
+			try {
+				const removed = this.deps.keys.remove("commandcode");
+				this.refreshKeyDigests();
+				this.reload(removed ? "Clave borrada de este equipo." : "No había ninguna clave.");
+			} catch (err) {
+				this.set({ notice: message(err) });
+			}
+		}
+	}
+
+	private pressKeyEntry(name: string, typed: string, thenApprove: boolean): void {
+		if (name === "escape") {
+			this.secret = "";
+			return this.set({ screen: { name: thenApprove ? "home" : "keys" }, notice: null });
+		}
+		if (name === "return" || name === "enter") {
+			const { secret } = this;
+			this.secret = "";
+			try {
+				this.deps.keys.register("commandcode", secret);
+				this.refreshKeyDigests();
+			} catch (err) {
+				return this.set({ screen: { name: "key-entry", length: 0, thenApprove }, notice: message(err) });
+			}
+			this.state = { ...this.state, screen: { name: "keys" } };
+			this.reload("Clave registrada. No hace falta volver a pegarla.");
+			if (thenApprove && this.pending) this.openApproval(this.pending);
+			return;
+		}
+		this.secret = name === "backspace" ? this.secret.slice(0, -1) : this.secret + typed;
+		this.set({ screen: { name: "key-entry", length: this.secret.length, thenApprove } });
+	}
+
+	private async pressApprove(name: string, typed: string): Promise<void> {
+		const { screen } = this.state;
+		if (screen.name !== "approve") return;
+		if (name === "escape") return this.set({ screen: { name: "home" }, notice: "No se lanzó nada." });
+		if (name === "tab") return this.set({ screen: { ...screen, reloadOff: !screen.reloadOff }, notice: null });
+		if (name === "return" || name === "enter") {
+			if (!screen.reloadOff) return this.set({ notice: "Falta confirmar la recarga automática (Tab)." });
+			if (screen.typed !== PODA_APPROVAL_WORD) return this.set({ notice: `Falta escribir ${PODA_APPROVAL_WORD}.` });
+			return this.launchReal(screen.mission);
+		}
+		const next = name === "backspace" ? screen.typed.slice(0, -1) : (screen.typed + typed).slice(0, 20);
+		this.set({ screen: { ...screen, typed: next.toUpperCase() } });
+	}
+
+	private pressMission(name: string): void {
+		const { view, live } = this.state;
+		if (name === "escape") {
+			this.state = { ...this.state, screen: { name: "home" }, view: null };
+			return this.reload(live ? "La misión sigue en marcha. Pulsa v para verla." : null);
+		}
+		if (name === "up") return this.set({ scroll: Math.min(view?.lines.length ?? 0, this.state.scroll + 3) });
+		if (name === "down") return this.set({ scroll: Math.max(0, this.state.scroll - 3) });
+		if (name === "t") return this.set({ technical: !this.state.technical, scroll: 0 });
+		if (name === "c" && live && view === live) {
+			if (this.confirming !== "cancel") {
+				this.confirming = "cancel";
+				return this.set({ notice: "Pulsa c otra vez para cancelar la misión." });
+			}
+			this.confirming = null;
+			if (this.running) this.running.cancel();
+			else this.launch?.abort.abort();
+			this.set({ notice: "Cancelando y limpiando…" });
+		}
+	}
+
+	private async rehearse(): Promise<void> {
+		if (this.busy) return this.set({ notice: "Espera a que termine la misión en marcha." });
+		try {
+			const { missionId, args } = this.deps.prepareRehearsal();
+			await this.follow(missionId, args, null, createPodaMissionView(missionId));
+		} catch (err) {
+			this.set({ notice: message(err) });
+		}
+	}
+
+	private async launchReal(mission: PodaPreparedMission): Promise<void> {
+		const view = createPodaMissionView(mission.missionId);
+		view.real = true;
+		view.lines.push({ at: new Date().toISOString(), who: "PODA", text: "Comprobando versión, cuota y presupuesto. Todavía no se usa el modelo.", tone: "plain", technical: false });
+		this.pending = null;
+		// From here the mission counts as running, so a second Enter cannot launch it again.
+		this.set({ live: view });
+		this.show(view);
+		const abort = new AbortController();
+		const run = (async (): Promise<void> => {
+			try {
+				const credential = this.deps.keys.reveal("commandcode");
+				if (!credential) throw new Error("No hay ninguna clave registrada.");
+				const { args } = await this.deps.authorize({ mission, credential, signal: abort.signal });
+				// The last moment to stop: after this the mission spends.
+				if (abort.signal.aborted) throw new Error("Cancelado antes de empezar.");
+				await this.follow(mission.missionId, args, credential, view);
+			} catch (err) {
+				view.status = "rejected";
+				// A stop that could not be confirmed has to be said at the end too, when this screen is gone.
+				if (message(err).startsWith("No pude confirmar")) this.shutdownWarnings.push(message(err));
+				view.lines.push({ at: new Date().toISOString(), who: "PODA", text: `No se lanzó: ${message(err)}`, tone: "bad", technical: false });
+				this.set({ live: null, notice: "La misión no se lanzó. No se usó el modelo." });
+			}
+		})();
+		this.launch = { abort, done: run };
+		await run;
+		this.launch = null;
+	}
+
+	private async follow(missionId: string, args: readonly string[], credential: string | null, view: PodaMissionView): Promise<void> {
+		this.running = this.deps.follow({
+			args,
+			credential,
+			onEvent: (event) => {
+				applyPodaMissionEvent(view, event);
+				this.set({});
+			},
+		});
+		this.set({ live: view });
+		this.show(view);
+		const result = await this.running.done;
+		this.running = null;
+		this.confirming = null;
+		if (view.result === null) {
+			view.status = result.status === "rejected" ? "rejected" : "failed";
+			view.lines.push({ at: new Date().toISOString(), who: "PODA", text: `${view.status === "rejected" ? "PODA la rechazó antes de empezar" : "Terminó sin resultado"}: ${result.reasons.join("; ") || "sin motivo"}`, tone: "bad", technical: false });
+		}
+		this.set({ live: null, notice: `${missionId}: ${view.status === "completed" ? "completada" : "terminada"}.` });
+	}
+}
+
+interface TerminalSettings {
+	readonly roots: readonly string[];
+}
+
+function settingsPath(): string {
+	return join(getIduHome(), "poda", "terminal.json");
+}
+
+/** Extra folders with missions. Given once with `--root` and remembered. */
+export function loadPodaTerminalRoots(added: readonly string[] = [], path = settingsPath()): readonly string[] {
+	let saved: readonly string[] = [];
+	if (existsSync(path)) {
+		const parsed = JSON.parse(readFileSync(path, "utf8")) as TerminalSettings;
+		if (!Array.isArray(parsed.roots) || parsed.roots.some((root) => typeof root !== "string")) throw new Error(`Ajustes dañados: ${path}`);
+		saved = parsed.roots;
+	}
+	const roots = [...new Set([...saved, ...added.map((root) => resolve(root))])];
+	if (roots.length !== saved.length) {
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, `${JSON.stringify({ roots }, null, 2)}\n`, "utf8");
+	}
+	return roots;
+}
+
+/** Straight to stderr: while an agent starts, idu-pi has the console and would take these in as its own notes. */
+export function printPodaShutdownWarnings(warnings: readonly string[]): void {
+	for (const warning of warnings) process.stderr.write(`PODA: ${warning}\n`);
+}
+
+export async function runPodaTerminalCli(args: readonly string[]): Promise<number> {
+	if (process.env.IDU_WORKER === "true") {
+		console.error("PODA no abre su pantalla dentro de un trabajador de idu-pi (regla de un solo orquestador).");
+		return 2;
+	}
+	if (args.includes("--help") || args.includes("-h")) {
+		console.log([
+			"Uso: idu-pi poda terminal [--root <carpeta>]",
+			"",
+			"Pantalla propia de PODA: misiones, vista en vivo, aprobación y claves.",
+			"  --root <carpeta>   Carpeta con misiones anteriores. Se recuerda; se puede repetir.",
+		].join("\n"));
+		return 0;
+	}
+	const added: string[] = [];
+	for (let index = 0; index < args.length; index++) {
+		const value = args[index + 1];
+		if (args[index] !== "--root" || !value) {
+			console.error(`Opción desconocida o incompleta: ${args[index]}`);
+			return 2;
+		}
+		if (!existsSync(value)) {
+			console.error(`No existe la carpeta: ${value}`);
+			return 2;
+		}
+		added.push(value);
+		index++;
+	}
+	const { stdin, stdout } = process;
+	const extra = loadPodaTerminalRoots(added);
+	if (!stdin.isTTY || !stdout.isTTY) {
+		console.error("La pantalla de PODA necesita una terminal interactiva.");
+		return 2;
+	}
+	const roots = [join(getIduHome(), "poda"), ...extra];
+	// Bracketed paste: the terminal marks where a paste starts and ends.
+	stdout.write("\x1b[?1049h\x1b[?25l\x1b[?2004h");
+	return new Promise((finish) => {
+		let app: PodaTerminalApp | null = null;
+		let queued = false;
+		let ended = false;
+		const draw = (): void => {
+			if (queued || ended) return;
+			queued = true;
+			setImmediate(() => {
+				queued = false;
+				if (!app || ended) return;
+				const frame = renderPodaTerminalSafely(app.state, { width: stdout.columns, height: stdout.rows });
+				// Home and overwrite: clearing first makes the screen blink.
+				stdout.write(`\x1b[H${frame.slice(0, stdout.rows).join("\r\n")}`);
+			});
+		};
+		const end = (warnings: readonly string[] = []): void => {
+			if (ended) return;
+			ended = true;
+			clearInterval(timer);
+			stdin.off("keypress", onKey);
+			stdout.off("resize", onResize);
+			stdin.setRawMode(false);
+			stdin.pause();
+			stdout.write("\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?1049l");
+			printPodaShutdownWarnings(warnings);
+			finish(warnings.length > 0 ? 1 : 0);
+			// Something that could not be stopped keeps handles open: do not wait for them.
+			if (warnings.length > 0) setTimeout(() => process.exit(1), 200);
+		};
+		const onResize = (): void => {
+			stdout.write("\x1b[2J");
+			draw();
+		};
+		const onKey = (input: string | undefined, key: PodaKeyPress): void => {
+			void app?.press(input, key);
+		};
+		app = new PodaTerminalApp({
+			keys: new PodaKeyStore(),
+			load: () => {
+				const revision = podaTerminalRevision();
+				return {
+					recorded: listPodaRecordedMissions(roots),
+					prepared: listPodaPreparedMissions({ roots, registryPath: PODA_AUTHORIZATION_REGISTRY, revisionSha: revision.sha, treeClean: revision.clean }),
+				};
+			},
+			prepareRehearsal: preparePodaRehearsal,
+			authorize: authorizePodaMission,
+			follow: followPodaMission,
+			agents: idupiAgentPort(),
+			orchestrator: idupiOrchestratorPort(),
+			info: idupiInfoPort(),
+			branch: podaGitBranch(process.cwd()),
+			workingDir: process.cwd(),
+			draw,
+			quit: end,
+		});
+		const timer = setInterval(() => app?.tick(), 1000);
+		emitKeypressEvents(stdin);
+		stdin.setRawMode(true);
+		stdin.resume();
+		stdin.on("keypress", onKey);
+		stdout.on("resize", onResize);
+		draw();
+	});
+}
