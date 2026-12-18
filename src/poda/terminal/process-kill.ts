@@ -48,6 +48,51 @@ export function killProcessTreeAsync(pid: number | undefined): Promise<boolean> 
 	return Promise.resolve(false);
 }
 
+/**
+ * When a process began, in milliseconds, or null when it does not exist. A pid alone is not an identity: the system hands it out again.
+ * Comparing this with when the run began tells the process of the agent from a stranger that got the same number.
+ */
+export function processStartTime(pid: number): Promise<number | null> {
+	if (!Number.isInteger(pid) || pid <= 0) return Promise.resolve(null);
+	return new Promise((done) => {
+		const [command, args] = process.platform === "win32"
+			? [process.env.SystemRoot ? `${process.env.SystemRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe` : "powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().ToString('o')`]]
+			: ["ps", ["-o", "etimes=", "-p", String(pid)]];
+		try {
+			const child = spawn(command as string, args as string[], { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+			let out = "";
+			const hung = setTimeout(() => {
+				child.kill();
+				done(null);
+			}, 8_000);
+			hung.unref();
+			child.stdout.on("data", (chunk: Buffer) => void (out += chunk.toString()));
+			child.once("error", () => done(null));
+			child.once("close", (code) => {
+				clearTimeout(hung);
+				if (code !== 0) return done(null);
+				const value = out.trim();
+				const at = process.platform === "win32" ? Date.parse(value) : Date.now() - Number(value) * 1000;
+				done(Number.isFinite(at) ? at : null);
+			});
+		} catch {
+			done(null);
+		}
+	});
+}
+
+/**
+ * Ends the process of a run, but only if it is the one that the run started: it must have begun when the run did. A record that does
+ * not say when, or a process that began at another time, is left alone. Returns false when it could not be confirmed.
+ */
+export async function killRecordedProcess(pid: number, runStartedAt: string, toleranceMs = 120_000): Promise<boolean> {
+	const began = Date.parse(runStartedAt);
+	const startedAt = await processStartTime(pid);
+	if (startedAt === null) return true;
+	if (!Number.isFinite(began) || Math.abs(startedAt - began) > toleranceMs) return false;
+	return killProcessTreeAsync(pid);
+}
+
 /** Cuts a stream of text into lines, and says when a line is longer than it can be. */
 export class PodaLineBuffer {
 	private pending = "";

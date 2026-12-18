@@ -7,6 +7,8 @@
 import { homedir } from "node:os";
 import type { PodaAgentInfo } from "./agents.js";
 import type { PodaEditor } from "./chat.js";
+import { buildSplash, DUCK_WIDTH, splashScale, type Rgb } from "./duck.js";
+import type { PodaChange, PodaRunInfo } from "./info.js";
 import type { PodaCliInfo, PodaOrchestratorConfig } from "./orchestrator.js";
 import { formatPodaNumber, type PodaMissionStatus, type PodaMissionView, type PodaPreparedMission, type PodaRecordedMission, type PodaTone } from "./model.js";
 
@@ -36,7 +38,7 @@ export interface PodaPickerItem {
 
 /** A list to choose from, drawn in place of the conversation. */
 export interface PodaPicker {
-	readonly kind: "cli" | "model" | "effort" | "fleet";
+	readonly kind: "cli" | "model" | "effort" | "fleet" | "runs" | "changes" | "sessions";
 	readonly title: string;
 	readonly items: readonly PodaPickerItem[];
 	readonly index: number;
@@ -51,8 +53,39 @@ export interface PodaMenu {
 	readonly index: number;
 }
 
+/** A window over the conversation: the terminal of an agent that works, a diff, a list of branches. */
+export interface PodaViewer {
+	readonly title: string;
+	readonly lines: readonly string[];
+	/** Lines up from the end. */
+	readonly scroll: number;
+	/** The run that it follows, if it follows one. */
+	readonly runId: string | null;
+}
+
+export interface PodaInspector {
+	readonly visible: boolean;
+	readonly fleetOpen: boolean;
+	readonly changesOpen: boolean;
+	/** Rows of the open list that are above the window. */
+	readonly scroll: number;
+}
+
 export interface PodaChatState {
 	readonly entries: readonly PodaChatEntry[];
+	/** A session that has not begun: the duck swims and PODA appears. */
+	readonly fresh: boolean;
+	readonly splashAt: number;
+	readonly inspector: PodaInspector;
+	readonly runs: readonly PodaRunInfo[];
+	readonly changes: readonly PodaChange[];
+	/** The last reading of the changes failed: what is shown may be old. */
+	readonly changesStale: boolean;
+	/** What the CLIs reported it cost, in dollars of the API. Not what the plan charged. */
+	readonly cost: number;
+	/** The orchestrator may delegate to agents that write in the folder. Only the user turns it on. */
+	readonly allowWrite: boolean;
+	readonly viewer: PodaViewer | null;
 	readonly editor: PodaEditor;
 	/** Specialist that receives the next message instead of the orchestrator. */
 	readonly agent: string | null;
@@ -113,6 +146,9 @@ type Color = keyof typeof COLORS;
 interface Span {
 	readonly text: string;
 	readonly color: Color;
+	/** A color of its own, for the picture. */
+	readonly rgb?: Rgb;
+	readonly bg?: Rgb;
 }
 type Line = readonly Span[];
 
@@ -159,7 +195,7 @@ function paint(line: Line, width: number, background = BACKGROUND): string {
 	for (const part of line) {
 		if (left <= 0) break;
 		const value = cut(cleanPodaText(part.text), left);
-		out += COLORS[part.color] + value;
+		out += (part.bg ? `\x1b[48;2;${part.bg.join(";")}m` : "") + (part.rgb ? `\x1b[38;2;${part.rgb.join(";")}m` : COLORS[part.color]) + value + (part.bg ? background : "");
 		left -= podaTextWidth(value);
 	}
 	return `${out}${" ".repeat(Math.max(0, left))}${RESET}`;
@@ -412,7 +448,7 @@ function approveScreen(screen: Extract<PodaScreen, { name: "approve" }>, width: 
 }
 
 const HELP: Readonly<Record<PodaScreen["name"], string>> = {
-	chat: "/ Comandos   @ Flota   Alt+T Terminal   Alt+M Modelo   Shift+Tab Esfuerzo   RePág/AvPág desplazar   Ctrl+C cancelar",
+	chat: "/ Comandos   @ Flota   Alt+T Terminal   Alt+M Modelo   Alt+A Agentes   Alt+B Panel   Shift+Tab Esfuerzo   Ctrl+C cancelar",
 	home: "↑↓ elegir   ←→ lista   Enter abrir   e ensayo sin gasto   v ver la que corre   k claves   r actualizar   Esc volver a la conversación   q salir",
 	mission: "↑↓ mover   t eventos técnicos   c cancelar la misión   Esc volver   q salir",
 	keys: "Enter registrar o cambiar   x borrar   Esc volver a la conversación",
@@ -435,9 +471,16 @@ function compact(tokens: number): string {
 	return tokens >= 1000 ? `${(tokens / 1000).toFixed(1)}K` : String(tokens);
 }
 
+function splashLines(width: number, nowMs: number, startedAt: number): Line[] {
+	const art = Math.min(width, 96);
+	if (splashScale(art) === null) return [];
+	const pad = " ".repeat(Math.max(0, Math.floor((width - art) / 2)));
+	return buildSplash(art, nowMs - startedAt).map((row): Line => [span(pad), ...row.map((cell): Span => ({ text: cell.char, color: "plain", ...(cell.fg ? { rgb: cell.fg } : {}), ...(cell.bg ? { bg: cell.bg } : {}) }))]);
+}
+
 function chatLines(chat: PodaChatState, nowMs: number, width: number): Line[] {
 	const textWidth = Math.max(10, width - 20);
-	const lines: Line[] = [];
+	const lines: Line[] = chat.fresh ? [...splashLines(width, nowMs, chat.splashAt), []] : [];
 	for (const entry of chat.entries) {
 		const colors = CHAT_KINDS[entry.kind];
 		const pieces = entry.text.split(/\r?\n/).flatMap((paragraph) => wrap(paragraph, textWidth));
@@ -484,37 +527,62 @@ const CLEAN_FACTS = (clean: boolean): Line[] =>
 		? [[span("Acceso       ", "dim"), span("idu_do", "brain")], [span("MCP externos ", "dim"), span("0")], [span("Skills·plugins", "dim"), span(" 0 · 0")], [span("Memoria      ", "dim"), span("0")], [span("Archivos y terminal: ninguno", "dim")]]
 		: [[span("PODA todavía no sabe dejar", "warn")], [span("esta CLI limpia. No se abre.", "warn")]];
 
-function inspector(chat: PodaChatState, width: number, rows: number): Line[] {
+const elapsedShort = (iso: string, nowMs: number): string => {
+	const seconds = Math.max(0, Math.round((nowMs - Date.parse(iso)) / 1000));
+	return seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min`;
+};
+
+function inspector(chat: PodaChatState, nowMs: number, width: number, rows: number): Line[] {
 	const cli = chat.clis.find((item) => item.name === chat.orchestrator.cli);
 	const clean = cli?.clean === true;
-	const lines: Line[] = [
+	const working = chat.runs.filter((run) => run.status === "running" || run.status === "pending");
+	const head: Line[] = [
 		[span("ORQUESTADOR ", "title"), span(clean ? "● Stock" : "○ sin cápsula", clean ? "good" : "warn")],
 		[span("Terminal  ", "dim"), span(chat.orchestrator.cli, "agent")],
 		[span("Agente    ", "dim"), span(chat.orchestrator.profile)],
 		[span("Modelo    ", "dim"), span(chat.orchestrator.model, "brain")],
 		[span("Esfuerzo  ", "dim"), span(chat.orchestrator.effort, "warn")],
+		[span(clean ? "Cápsula: idu_do · 0 MCP · 0 skills" : "Cápsula: no se abre", clean ? "dim" : "warn")],
+		[span("Delegar    ", "dim"), span(chat.allowWrite ? "puede escribir" : "solo leer", chat.allowWrite ? "warn" : "good"), span("  /escritura", "dim")],
 		[],
-		[span("CÁPSULA LIMPIA", "title")],
-		...CLEAN_FACTS(clean),
+		[span(`TRABAJANDO  ${working.length}`, "title"), span(working.length > 0 ? "   Alt+A abrir" : "", "dim")],
+		...(working.length === 0 ? [[span("Nadie por ahora.", "dim")] as Line] : working.slice(0, 5).map((run): Line => [span("● ", "good"), span(run.slot.padEnd(10), "agent"), span(cut(run.harness, 12).padEnd(12), "dim"), span(` ${elapsedShort(run.startedAt, nowMs)}`, "dim")])),
 		[],
-		[span(`FLOTA IDU-PI  ${chat.agents.length}`, "title")],
 	];
-	const room = Math.max(0, rows - lines.length);
-	const at = Math.max(0, chat.agents.findIndex((agent) => agent.slot === chat.agent));
-	const first = Math.max(0, Math.min(at - Math.floor(room / 2), chat.agents.length - room));
-	for (const agent of chat.agents.slice(first, first + room)) {
-		const here = agent.slot === chat.agent;
-		lines.push([span(here ? "● " : "  ", here ? "agent" : "dim"), span(agent.slot.padEnd(10), here ? "agent" : "plain"), span(cut(agent.harness, Math.max(4, width - 16)), "dim"), span(agent.canWrite ? " +" : "", "warn")]);
+	const fold = (open: boolean, label: string, count: number, key: string, note = ""): Line => [span(open ? "▾ " : "▸ ", "title"), span(`${label}  ${count}`, "title"), span(note ? `  ${note}` : "", "warn"), span(`   ${key}`, "dim")];
+	const lines: Line[] = [...head, fold(chat.inspector.changesOpen, "CAMBIOS", chat.changes.length, "/cambios", chat.changesStale ? "⚠ sin leer git" : "")];
+	if (chat.inspector.changesOpen) {
+		if (chat.changes.length === 0) lines.push([span("Sin archivos modificados.", "dim")]);
+		for (const change of chat.changes.slice(0, 12)) lines.push([span(change.status.padEnd(3), change.status.includes("?") ? "warn" : "good"), span(cut(change.path, Math.max(8, width - 14))), span(change.added === null ? "" : ` +${change.added} -${change.removed}`, "dim")]);
+	}
+	lines.push([], fold(chat.inspector.fleetOpen, "FLOTA IDU-PI", chat.agents.length, "Alt+F"));
+	if (chat.inspector.fleetOpen) {
+		const room = Math.max(1, rows - lines.length - 1);
+		const scroll = Math.max(0, Math.min(chat.inspector.scroll, chat.agents.length - room));
+		const slotWidth = 10;
+		const cliWidth = 12;
+		lines.push([span(`${"agente".padEnd(slotWidth)} ${"CLI".padEnd(cliWidth)} modelo`, "dim")]);
+		for (const agent of chat.agents.slice(scroll, scroll + room - 1)) {
+			const here = agent.slot === chat.agent;
+			lines.push([span(here ? "●" : " ", here ? "agent" : "dim"), span(agent.slot.slice(0, slotWidth - 1).padEnd(slotWidth - 1), here ? "agent" : "plain"), span(` ${cut(agent.harness, cliWidth).padEnd(cliWidth)} `, "dim"), span(cut(agent.model, Math.max(6, width - slotWidth - cliWidth - 4)), "brain"), span(agent.canWrite ? " +" : "", "warn")]);
+		}
+		if (chat.agents.length > room - 1) lines.push([span(`${scroll + 1}-${Math.min(chat.agents.length, scroll + room - 1)} de ${chat.agents.length}   Alt+↑↓ desplaza`, "dim")]);
 	}
 	return lines;
+}
+
+function viewerLines(viewer: PodaViewer, width: number): Line[] {
+	return viewer.lines.flatMap((line) => wrap(line, Math.max(10, width)).map((piece): Line => [span(piece, piece.startsWith("+") ? "good" : piece.startsWith("-") ? "bad" : piece.startsWith("@@") ? "brain" : "plain")]));
 }
 
 function pickerLines(picker: PodaPicker, rows: number): (Line | { readonly line: Line; readonly selected: true })[] {
 	const head: Line[] = picker.filterable ? [[span("Buscar ", "dim"), span(picker.query, "agent"), span("▌", "title")], []] : [];
 	const room = Math.max(1, rows - head.length - 2);
 	const first = Math.max(0, Math.min(picker.index - Math.floor(room / 2), picker.items.length - room));
+	// The label column is as wide as the longest label, with a space after it.
+	const labelWidth = Math.min(34, Math.max(18, ...picker.items.map((item) => podaTextWidth(item.label) + 2)));
 	const items = picker.items.slice(first, first + room).map((item, offset) => {
-		const line: Line = [span(first + offset === picker.index ? "› " : "  ", "title"), span(item.label.padEnd(18), item.tone === "dim" ? "dim" : "plain"), span(item.detail, item.tone === "plain" ? "dim" : item.tone)];
+		const line: Line = [span(first + offset === picker.index ? "› " : "  ", "title"), span(cut(item.label, labelWidth - 1).padEnd(labelWidth), item.tone === "dim" ? "dim" : "plain"), span(item.detail, item.tone === "plain" ? "dim" : item.tone)];
 		return first + offset === picker.index ? { line, selected: true as const } : line;
 	});
 	return [...head, ...(items.length > 0 ? items : [[span("Sin coincidencias.", "dim")] as Line]), [], [span(picker.hint, "dim")]];
@@ -531,7 +599,8 @@ function menuBox(menu: PodaMenu, width: number, rows: number): string[] {
 
 function chatScreen(state: PodaTerminalState, width: number, height: number): string[] {
 	const { chat } = state;
-	const sideWidth = width >= 100 ? Math.max(34, Math.floor(width * 0.3)) : 0;
+	const wanted = chat.inspector.fleetOpen ? Math.max(50, Math.floor(width * 0.4)) : Math.max(34, Math.floor(width * 0.3));
+	const sideWidth = chat.inspector.visible && width >= 100 ? Math.min(wanted, width - 52) : 0;
 	const mainWidth = width - sideWidth;
 	const typed = inputRows(chat.editor, width - 8, Math.min(4, Math.max(1, height - 12)), chat.secretInput);
 	const cli = chat.clis.find((item) => item.name === chat.orchestrator.cli);
@@ -553,10 +622,17 @@ function chatScreen(state: PodaTerminalState, width: number, height: number): st
 	const rows = bodyHeight - 2;
 	const lines = chatLines(chat, state.nowMs, mainWidth - 4);
 	const end = Math.max(Math.min(rows, lines.length), lines.length - chat.scroll);
-	const main = chat.picker
-		? box(chat.picker.title, pickerLines(chat.picker, rows), mainWidth, bodyHeight)
-		: box(`Terminal lista / ${chat.orchestrator.model}${chat.scroll > 0 ? "  (AvPág para volver al final)" : ""}`, lines.slice(Math.max(0, end - rows), end), mainWidth, bodyHeight);
-	const side = sideWidth === 0 ? null : box("Inspector", inspector(chat, sideWidth - 4, rows), sideWidth, bodyHeight);
+	let main: string[];
+	if (chat.picker) {
+		main = box(chat.picker.title, pickerLines(chat.picker, rows), mainWidth, bodyHeight);
+	} else if (chat.viewer) {
+		const shown = viewerLines(chat.viewer, mainWidth - 4);
+		const stop = Math.max(Math.min(rows, shown.length), shown.length - chat.viewer.scroll);
+		main = box(`${chat.viewer.title}   Esc volver${chat.viewer.runId ? " · c detener" : ""}`, shown.slice(Math.max(0, stop - rows), stop), mainWidth, bodyHeight);
+	} else {
+		main = box(`Terminal lista / ${chat.orchestrator.model}${chat.scroll > 0 ? "  (AvPág para volver al final)" : ""}`, lines.slice(Math.max(0, end - rows), end), mainWidth, bodyHeight);
+	}
+	const side = sideWidth === 0 ? null : box("Inspector", inspector(chat, state.nowMs, sideWidth - 4, rows), sideWidth, bodyHeight);
 	return [...(side ? main.map((line, row) => line + side[row]!) : main), ...popup, strip, ...editor];
 }
 
@@ -590,6 +666,7 @@ export function renderPodaTerminal(state: PodaTerminalState, size: { readonly wi
 		span(state.chat.pending ? `● ${state.chat.pending.slot} trabajando` : live ? `● misión en marcha: ${live.title}` : "○ en reposo", state.chat.pending || live ? "agent" : "dim"),
 		span("   "),
 		span(missing === 0 ? "✓ clave" : "○ falta la clave (/claves)", missing === 0 ? "good" : "warn"),
+		span(`   $${state.chat.cost.toFixed(2)}`, "good"),
 		span(`   Contexto ${"▮".repeat(cells)}${"▯".repeat(8 - cells)}`, "dim"),
 	], width);
 	const bodyHeight = height - 3;

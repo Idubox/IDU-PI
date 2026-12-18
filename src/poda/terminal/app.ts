@@ -107,7 +107,9 @@ export class PodaTerminalApp {
 	}
 
 	public tick(): void {
-		if (this.state.live || this.state.chat.pending) this.set({});
+		const now = Date.now();
+		if (this.state.screen.name === "chat") this.conversation.poll(now);
+		if (this.state.live || this.conversation.animating(now)) this.set({});
 	}
 
 	private refreshKeyDigests(): void {
@@ -237,7 +239,7 @@ export class PodaTerminalApp {
 				}),
 			);
 		}
-		if (waiting.length === 1 && !this.state.chat.pending) return this.deps.quit([...this.shutdownWarnings, ...this.conversation.unconfirmed()]);
+		if (waiting.length === 1 && !this.state.chat.pending && !this.conversation.busy) return this.deps.quit([...this.shutdownWarnings, ...this.conversation.unconfirmed()]);
 		this.set({ notice: "Cancelando y limpiando antes de salir… (Ctrl+C otra vez para no esperar)" });
 		this.shutdown = Promise.all(waiting).then(() => this.deps.quit([...this.shutdownWarnings, ...this.conversation.unconfirmed()]));
 	}
@@ -552,7 +554,7 @@ export async function runPodaTerminalCli(args: readonly string[]): Promise<numbe
 			draw,
 			quit: end,
 		});
-		const timer = setInterval(() => app?.tick(), 1000);
+		const timer = setInterval(() => app?.tick(), 200);
 		emitKeypressEvents(stdin);
 		stdin.setRawMode(true);
 		stdin.resume();

@@ -60,6 +60,8 @@ export const PODA_DEFAULT_ORCHESTRATOR: PodaOrchestratorConfig = Object.freeze({
 export interface PodaOrchestratorReply extends PodaAgentReply {
 	/** Size of the context that the last request of the turn carried. */
 	readonly contextTokens: number | null;
+	/** What the CLI reported for the turn, in dollars of the API. Null when it did not say. */
+	readonly costUsd?: number | null;
 }
 
 export interface PodaOrchestratorCall {
@@ -75,6 +77,12 @@ export interface PodaOrchestratorPort {
 		readonly sessionId: string | null;
 		readonly workingDir: string;
 		readonly onActivity: (activity: { readonly text: string }) => void;
+		/** The specialists that this orchestrator starts begin with a clean capsule. Default true. */
+		readonly cleanSpecialists?: boolean;
+		readonly terminalId?: string;
+		readonly turnId?: string;
+		readonly allowWrite?: boolean;
+		readonly dataFloor?: "normal" | "critico";
 	}): PodaOrchestratorCall;
 }
 
@@ -96,11 +104,31 @@ export function claudeCleanArgs(params: { readonly config: PodaOrchestratorConfi
 }
 
 /** The only MCP server of the session: idu-pi, showing the single `idu_do` tool. One file for each launch, removed when it ends. */
-export function writeIduDoMcpConfig(dir = join(getIduHome(), "runtime", "poda-terminal")): string {
+export interface IduDoPolicy {
+	readonly workingDir?: string;
+	readonly cleanSpecialists?: boolean;
+	/** Who owns the runs that this turn starts. */
+	readonly terminalId?: string;
+	readonly turnId?: string;
+	/** The orchestrator may delegate to agents that write in the folder. Off unless the user says so. */
+	readonly allowWrite?: boolean;
+	/** `critico` when something the user said asks for paid models only: a delegation never goes below it. */
+	readonly dataFloor?: "normal" | "critico";
+}
+
+export function writeIduDoMcpConfig(dir = join(getIduHome(), "runtime", "poda-terminal"), options: IduDoPolicy = {}): string {
 	mkdirSync(dir, { recursive: true });
 	const path = join(dir, `mcp-idu-do-${randomBytes(6).toString("hex")}.json`);
-	const env: Record<string, string> = { IDU_MCP_PROFILE: "idu_do_only", ...(process.env.IDU_HOME ? { IDU_HOME: process.env.IDU_HOME } : {}) };
-	writeFileSync(path, `${JSON.stringify({ mcpServers: { "idu-pi": { command: process.execPath, args: [join(PODA_TERMINAL_REPO, "dist", "src", "mcp-server.js")], env } } }, null, 2)}\n`, { encoding: "utf8", flag: "wx" });
+	const env: Record<string, string> = {
+		PODA_DO_CWD: options.workingDir ?? process.cwd(),
+		PODA_DO_CLEAN: options.cleanSpecialists === false ? "0" : "1",
+		PODA_DO_WRITE: options.allowWrite === true ? "1" : "0",
+		PODA_DO_FLOOR: options.dataFloor === "critico" ? "critico" : "normal",
+		PODA_TERMINAL_ID: options.terminalId ?? "unknown",
+		PODA_TURN_ID: options.turnId ?? "unknown",
+		...(process.env.IDU_HOME ? { IDU_HOME: process.env.IDU_HOME } : {}),
+	};
+	writeFileSync(path, `${JSON.stringify({ mcpServers: { "idu-pi": { command: process.execPath, args: [join(PODA_TERMINAL_REPO, "dist", "src", "poda", "terminal", "delegate-server.js")], env } } }, null, 2)}\n`, { encoding: "utf8", flag: "wx" });
 	return path;
 }
 
@@ -116,10 +144,11 @@ export interface ClaudeStreamState {
 	/** The CLI printed its inventory. Without it nothing can be said about what the session has. */
 	initSeen: boolean;
 	results: number;
+	costUsd: number | null;
 }
 
 export function newClaudeStreamState(): ClaudeStreamState {
-	return { text: null, isError: false, sessionId: null, contextTokens: null, tokens: null, violations: [], errors: [], initSeen: false, results: 0 };
+	return { text: null, isError: false, sessionId: null, contextTokens: null, tokens: null, violations: [], errors: [], initSeen: false, results: 0, costUsd: null };
 }
 
 const num = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
@@ -175,6 +204,7 @@ export function readClaudeStreamLine(state: ClaudeStreamState, line: string): st
 		state.isError = event.is_error === true || event.subtype !== "success" || state.text === null;
 		if (Array.isArray(event.errors)) state.errors.push(...event.errors.map((item) => String(item).slice(0, MAX_ACTIVITY)));
 		if (typeof event.subtype === "string" && event.subtype !== "success") state.errors.push(event.subtype);
+		state.costUsd = typeof event.total_cost_usd === "number" && Number.isFinite(event.total_cost_usd) && event.total_cost_usd >= 0 ? event.total_cost_usd : null;
 		const usage = isRecord(event.usage) ? event.usage : null;
 		if (usage) state.tokens = { input: num(usage.input_tokens) + num(usage.cache_creation_input_tokens) + num(usage.cache_read_input_tokens), output: num(usage.output_tokens) };
 	}
@@ -192,7 +222,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 			const configured = loadIduConfig().clis;
 			return PODA_CLIS.map((name) => ({ name, available: checkCliAvailable(configured[name]?.command ?? name), clean: CLEAN_CLIS.has(name) }));
 		},
-		send: ({ config, text, sessionId, workingDir, onActivity }) => {
+		send: ({ config, text, sessionId, workingDir, onActivity, cleanSpecialists, terminalId, turnId, allowWrite, dataFloor }) => {
 			const startedAt = Date.now();
 			let child: ReturnType<typeof spawn> | null = null;
 			let cancelled = false;
@@ -217,7 +247,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 				}
 				const id = sessionId ?? randomUUID();
 				const configured = loadIduConfig().clis[config.cli];
-				const mcpConfigPath = writeIduDoMcpConfig();
+				const mcpConfigPath = writeIduDoMcpConfig(undefined, { workingDir, cleanSpecialists, terminalId, turnId, allowWrite, dataFloor });
 				const args = claudeCleanArgs({ config, text, sessionId: id, resumed: sessionId !== null, mcpConfigPath });
 				const cli = options.launcher ? { isShell: false, ...options.launcher(args) } : unwrapCmdExecutable(configured?.command ?? config.cli, args);
 				// Nothing of idu-pi's own state goes to the orchestrator, except where its home is.
@@ -272,7 +302,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 						if (state.text === null && !state.isError) return end(fail(`${config.cli} terminó sin respuesta (código ${code}). ${detail}`.trim()));
 						if (code !== 0) return end(fail(`${config.cli} terminó con código ${code}. ${detail}`.trim()));
 						if (!state.isError && state.sessionId !== id) return end(fail(`${config.cli} ${state.sessionId === null ? "no confirmó la sesión" : `contestó desde otra sesión (${state.sessionId})`}: no la uso.`));
-						end({ ok: !state.isError, text: state.isError ? [state.text, detail].filter(Boolean).join(" · ") || "La respuesta fue un error." : state.text!, slot: config.cli, harness: config.cli, model: config.model, sessionId: id, durationMs: Date.now() - startedAt, tokens: state.tokens, notes: [], contextTokens: state.contextTokens });
+						end({ ok: !state.isError, text: state.isError ? [state.text, detail].filter(Boolean).join(" · ") || "La respuesta fue un error." : state.text!, slot: config.cli, harness: config.cli, model: config.model, sessionId: id, durationMs: Date.now() - startedAt, tokens: state.tokens, notes: [], contextTokens: state.contextTokens, costUsd: state.costUsd });
 					});
 				});
 			})();

@@ -33,9 +33,50 @@ of yours or another MCP server; a CLI that prints no inventory is not trusted. T
 its inventory only when it has the first message (measured), so there is no moment to look before it can contact the model. If a future
 version ignored a flag, the first turn would be stopped, but a request may already have left.
 
-**What `idu_do` is today.** It is the capability manager that idu-pi already had (`discover`, `retrieve`, `invoke`, `resolve_direct`,
-`prepare_specialist`). Its catalog is empty here: the orchestrator calls it and gets no capabilities. The behaviour of the reference
-design, `idu_do(need)`, where PODA picks the specialist, runs it and returns only the result, is not built yet.
+**What `idu_do` is.** The one tool of the orchestrator is served by PODA (`delegate-server.ts`), not by idu-pi's own MCP server. Its
+schema is `idu_do(need, agent?, files?)` and its description is under 400 characters. With `agent` it delegates: it runs that agent of the
+fleet (a slot such as `work-1`, a role such as `audit`, or a CLI), waits for it, and returns only its answer plus its CLI, model, time and
+tokens. Without `agent` it returns the table of the fleet, so the list costs context only when the orchestrator asks for it. Several
+delegations can run at once, and when the orchestrator goes away or is cancelled, the agents it started are stopped. The orchestrator
+names the agent: PODA does not choose it yet (the probabilistic predictor is the next step).
+
+**What the orchestrator may do is what you allow, not what it asks for.** It is a model, and it reads text that can steer it.
+- *Writing.* By default it can delegate only to agents that read. An agent that writes in your folder is refused, with the reason, until
+  you type `/escritura` (and again to take it back). It holds from the next message. A CLI named without a slot picks an agent that reads
+  while writing is off. What you type yourself with `@work-1` is yours and is not limited. The check is made on the profile that will really
+  run, after idu-pi routes the task: a slot that only reads in the normal fleet can write in the paid one. Taking the permission back is
+  refused while the orchestrator works, because the one that runs keeps what it started with.
+- *Files.* `files` must lie inside the folder of the project, links followed, with a path of up to 500 characters and no control
+  characters.
+- *Data.* If anything you said asks for paid models only (a password, a key, a customer), every later delegation of the session goes to
+  the paid fleet, however the orchestrator words it. It can go up, never down.
+- *Spend.* Up to 4 delegations at once and 12 attempts in a turn (a refused one counts), and anything returned to the orchestrator, an
+  answer or an error, is cut at 60,000 characters.
+- *Ownership.* Every run is written with the screen and the turn that started it, so the list of agents, the cost and the cancel only touch
+  their own. Cancelling stops the runs of that turn, looks again when the orchestrator has ended, and says what it could not confirm.
+  Before it ends a process it checks that the process began when the run did, since the system reuses numbers.
+
+## The screen
+
+- **Splash.** Every new session, and every start, shows the duck swimming across with the word PODA appearing behind it, as in the
+  reference. The first message ends it. `/nueva` and a change of CLI clear the old conversation and start again.
+- **Inspector** (right). `Alt+B` hides it, which also lets you select text without taking its columns: `Alt`+drag selects a block in
+  Windows Terminal, and `/copiar` puts the last answer in the clipboard. Sections: the orchestrator and its clean capsule; **TRABAJANDO**,
+  the agents that work now; **CAMBIOS**, the modified files of the project; **FLOTA IDU-PI**, folded at the start, opened with `Alt+F`
+  as a table of agent, CLI and model, and scrolled with `Alt+↑` and `Alt+↓`.
+- **Agents that work.** `/trabajando` or `Alt+A` lists those that this terminal or its orchestrator started, working ones first. Enter
+  opens the terminal of one: its output, refreshed while it runs, and `c` twice stops it. `/ir work-1` goes straight to one. There is no
+  mouse yet: a click does nothing.
+- **Changes.** `/cambios` lists the files that git sees as modified and opens the diff of one. Git is run for looking only: without the
+  file system monitor, external diff or text conversion that the project's own configuration may name, without writing to its index, and
+  with names read as they are, so opening a project you do not trust runs none of its programs. `/ramas` shows the branches, and `/issues`
+  and `/pr` read GitHub with `gh`.
+- **Sessions.** `/resumen` lists the sessions that the CLI in use keeps for this folder and takes one up, with its last messages. Only
+  Claude Code is read so far; for the others it says so. A transcript is offered only if it says it belongs to this folder (two folders can
+  share a dashed name). A session opened in the CLI itself is marked `[en la CLI]`, and resuming it warns that it carries all the context
+  it loaded. Sessions that PODA opens are normal sessions of the CLI, so they also appear in its own history.
+- **Cost.** The top bar adds up what the CLIs report, in dollars of the API. It is not what your plan charged, and some CLIs report
+  nothing. `/uso` explains it. `/recargar` reads the fleet, the CLIs, the changes and the agents again.
 
 ## Typing
 
@@ -88,5 +129,13 @@ authorization and the mission; `poda mission run --cancel-from-stdin` is what ma
   chosen and how it ended, as the retry decider does, so that a probabilistic model can propose it.
 - The missions it launches use Command Code only.
 - The screen needs 60 × 16 and says so when the window is smaller.
+- Git can still run the `clean` filters that a repository configures, to compare a file with the index: PODA turns off the monitor,
+  the external diff, the text conversion and the pager, not the filters. Do not open a project you do not trust.
+- A process of an agent is stopped only if it began when its run did (within two minutes). A worker that started later than that is
+  reported as not confirmed instead of being stopped.
+- Files are read up to a limit (400 KB of a log, 200 KB of a transcript or of a new file), links are not followed, and the log of a run is
+  read only from the folders where idu-pi keeps them.
+- No mouse: clicking an agent is not supported, use `Alt+A`, `/ir` or `/trabajando`.
+- Specialists run through idu-pi, so a delegation that the orchestrator starts is subject to the same data tiers and quotas as any other.
 - The text of the model is shown without control characters, so it cannot change the screen. The tokens of each request arrive at the
   end of the turn, not while the model writes.

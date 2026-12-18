@@ -1,19 +1,23 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
-import { spawn } from "node:child_process";
+import { isAbsolute, join, resolve } from "node:path";
+import { execFileSync, spawn } from "node:child_process";
 import { emitKeypressEvents } from "node:readline";
 import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { loadPodaTerminalRoots, PodaTerminalApp, printPodaShutdownWarnings, type PodaTerminalDeps } from "../src/poda/terminal/app.js";
+import type { PodaChange, PodaCliSession, PodaRunInfo } from "../src/poda/terminal/info.js";
 import type { PodaOrchestratorCall } from "../src/poda/terminal/orchestrator.js";
 import { type PodaAgentCall, type PodaAgentInfo, type PodaAgentReply, resolvePodaAgent } from "../src/poda/terminal/agents.js";
 import { editPodaInput, parsePodaChatInput, podaTypedText } from "../src/poda/terminal/chat.js";
 import { PODA_COMMANDS } from "../src/poda/terminal/conversation.js";
+import { callDelegateTool, containedPath, PODA_DO_TOOL, runDelegateServer } from "../src/poda/terminal/delegate-server.js";
+import { buildSplash, DUCK_WIDTH, lettersWidth, splashScale, SPLASH_MS } from "../src/poda/terminal/duck.js";
+import { claudeProjectDir, idupiInfoPort, readBounded } from "../src/poda/terminal/info.js";
 import { PodaKeyStore } from "../src/poda/terminal/keys.js";
-import { captureConsole } from "../src/poda/terminal/agents.js";
-import { killProcessTreeAsync, PodaLineBuffer } from "../src/poda/terminal/process-kill.js";
+import { captureConsole, type PodaAgentPort } from "../src/poda/terminal/agents.js";
+import { killProcessTreeAsync, killRecordedProcess, PodaLineBuffer, processStartTime } from "../src/poda/terminal/process-kill.js";
 import { PODA_POWERSHELL_PATH } from "../src/poda/terminal/keys.js";
 import { claudeCleanArgs, idupiOrchestratorPort, type PodaOrchestratorReply, podaEffortsFor, readClaudeStreamLine, writeIduDoMcpConfig, newClaudeStreamState, claudeInitViolations, type ClaudeStreamState } from "../src/poda/terminal/orchestrator.js";
 import { authorizePodaMission } from "../src/poda/terminal/launch.js";
@@ -60,9 +64,18 @@ interface SentToAgent {
 }
 
 function harness(options: { readonly registered?: boolean; readonly mission?: PodaPreparedMission; readonly authorize?: PodaTerminalDeps["authorize"]; readonly agents?: readonly PodaAgentInfo[]; readonly revealFails?: boolean } = {}) {
+	const fake = {
+		runs: [] as PodaRunInfo[],
+		changes: [] as PodaChange[],
+		stopped: [] as string[],
+		unresolved: [] as string[],
+		copied: [] as string[],
+		sessions: [] as PodaCliSession[],
+		tail: [] as { role: "user" | "assistant"; text: string }[],
+	};
 	const sent: SentToAgent[] = [];
 	const answers: ((reply: Partial<PodaAgentReply>) => void)[] = [];
-	const asked: { readonly config: PodaChatState["orchestrator"]; readonly text: string; readonly sessionId: string | null }[] = [];
+	const asked: { readonly config: PodaChatState["orchestrator"]; readonly text: string; readonly sessionId: string | null; readonly turnId?: string; readonly terminalId?: string; readonly allowWrite?: boolean; readonly dataFloor?: string }[] = [];
 	const orchestratorAnswers: ((reply: Partial<PodaOrchestratorReply>, activity?: string) => void)[] = [];
 	let orchestratorCancels = 0;
 	let agentCancels = 0;
@@ -108,15 +121,34 @@ function harness(options: { readonly registered?: boolean; readonly mission?: Po
 		workingDir: "carpeta",
 		stopDeadlineMs: 60,
 		branch: "feat/prueba",
-		info: { status: async () => ["Flota activa: default"], sessions: () => ["work-1 opencode 3 turnos"], quota: async () => ["claude 80 %"] },
+		info: {
+			status: async () => ["Flota activa: default"],
+			sessions: () => ["work-1 opencode 3 turnos"],
+			quota: async () => ["claude 80 %"],
+			runs: () => fake.runs,
+			runOutput: (runId) => ({ status: "running", text: `salida de ${runId}\nsegunda línea` }),
+			stopRuns: async (ids) => {
+				fake.stopped.push(...ids);
+				return fake.unresolved;
+			},
+			changes: async () => fake.changes,
+			diff: async (_dir, path) => `@@ ${path}\n+nuevo\n-viejo`,
+			list: async (kind) => `lista de ${kind}`,
+			copy: async (text) => {
+				fake.copied.push(text);
+				return true;
+			},
+			cliSessions: (cli) => (cli === "claude" ? fake.sessions : []),
+			sessionTail: () => fake.tail,
+		},
 		orchestrator: {
 			clis: () => [
 				{ name: "claude", available: true, clean: true },
 				{ name: "opencode", available: true, clean: false },
 				{ name: "kimi", available: false, clean: false },
 			],
-			send: ({ config, text, sessionId, onActivity }): PodaOrchestratorCall => {
-				asked.push({ config, text, sessionId });
+			send: ({ config, text, sessionId, onActivity, turnId, terminalId, allowWrite, dataFloor }): PodaOrchestratorCall => {
+				asked.push({ config, text, sessionId, turnId, terminalId, allowWrite, dataFloor });
 				const done = new Promise<PodaOrchestratorReply>((finish) =>
 					orchestratorAnswers.push((reply, activity) => {
 						if (activity) onActivity({ text: activity });
@@ -159,7 +191,7 @@ function harness(options: { readonly registered?: boolean; readonly mission?: Po
 		await settle();
 	};
 	const chat = () => app!.state.chat;
-	return { app, goHome, say, answer, sent, asked, quitWarnings, orchestrate, chat, orchestratorCancels: () => orchestratorCancels, agentCancels: () => agentCancels, screen, calls, screens, type, settle, finish: () => finish({ status: "completed", reasons: [] }), count: () => ({ cancels, quits }) };
+	return { app, fake, goHome, say, answer, sent, asked, quitWarnings, orchestrate, chat, orchestratorCancels: () => orchestratorCancels, agentCancels: () => agentCancels, screen, calls, screens, type, settle, finish: () => finish({ status: "completed", reasons: [] }), count: () => ({ cancels, quits }) };
 }
 
 test("PODA terminal: the registered key is read back, replaced and removed, and never appears in its file", (t) => {
@@ -584,7 +616,7 @@ test("PODA terminal: the conversation screen has the exact width with the strip,
 	};
 	check(h.app.state);
 	const text = plain(renderPodaTerminal(h.app.state, { width: 140, height: 40 }));
-	for (const expected of [/▌/, /claude ▾/, /● Stock/, /▣ idu_do/, /\[ sonnet ▾ \]/, /ORQUESTADOR/, /CÁPSULA LIMPIA/, /FLOTA IDU-PI  4/, /↳\s+idu_do action=discover/, /≈ 5\.2K tok/, /Contexto/, /feat\/prueba/, /Alt\+T Terminal/]) assert.match(text, expected);
+	for (const expected of [/▌/, /claude ▾/, /● Stock/, /▣ idu_do/, /\[ sonnet ▾ \]/, /ORQUESTADOR/, /Cápsula: idu_do · 0 MCP · 0 skills/, /FLOTA IDU-PI  4/, /↳\s+idu_do action=discover/, /≈ 5\.2K tok/, /Contexto/, /feat\/prueba/, /Alt\+T Terminal/]) assert.match(text, expected);
 	await h.app.press(undefined, { name: "escape" });
 	await h.type("/m");
 	check(h.app.state);
@@ -615,8 +647,9 @@ test("PODA terminal: the orchestrator is opened clean with one tool, and a CLI t
 	const dir = folder(t);
 	const config = JSON.parse(readFileSync(writeIduDoMcpConfig(dir), "utf8")) as { mcpServers: Record<string, { env: Record<string, string>; args: string[] }> };
 	assert.deepEqual(Object.keys(config.mcpServers), ["idu-pi"]);
-	assert.equal(config.mcpServers["idu-pi"]!.env.IDU_MCP_PROFILE, "idu_do_only");
-	assert.match(config.mcpServers["idu-pi"]!.args[0]!, /mcp-server\.js$/);
+	assert.equal(config.mcpServers["idu-pi"]!.env.PODA_DO_CLEAN, "1");
+	assert.equal(config.mcpServers["idu-pi"]!.env.IDU_MCP_PROFILE, undefined, "it is the server of PODA, not the surface of idu-pi");
+	assert.match(config.mcpServers["idu-pi"]!.args[0]!.replaceAll("\\", "/"), /poda\/terminal\/delegate-server\.js$/);
 
 	const state: ClaudeStreamState = newClaudeStreamState();
 	assert.equal(readClaudeStreamLine(state, "no es json"), null);
@@ -1165,4 +1198,692 @@ test("PODA terminal: the warnings of a forced exit reach stderr even while idu-p
 	}
 	assert.deepEqual(written, ["PODA: No pude confirmar que claude se detuviera (proceso 7).\n"]);
 	assert.deepEqual(capture.notes, [], "it did not go through the captured console");
+});
+
+const fakePort = (calls: { slot: string; text: string; clean: boolean; contextFiles?: readonly string[] }[], reply: Partial<PodaAgentReply> = {}) => ({
+	list: () => AGENTS,
+	send: ({ slot, text, clean, contextFiles }: { slot: string; text: string; clean: boolean; contextFiles?: readonly string[] }): PodaAgentCall => {
+		calls.push({ slot, text, clean, contextFiles });
+		return { cancel: () => void calls.push({ slot, text: "CANCEL", clean }), done: Promise.resolve({ ok: true, text: "hecho", slot, harness: "opencode", model: "deepseek", sessionId: "s", durationMs: 4000, tokens: { input: 19558, output: 12 }, notes: [], ...reply }) };
+	},
+});
+
+test("PODA terminal: idu_do lists the agents without one, and with one runs it and gives back its answer and what it used", async () => {
+	const calls: { slot: string; text: string; clean: boolean; contextFiles?: readonly string[] }[] = [];
+	const options = { port: fakePort(calls), workingDir: "C:/proyecto", clean: true, allowWrite: true };
+	assert.equal(PODA_DO_TOOL.name, "idu_do");
+	assert.deepEqual(Object.keys(PODA_DO_TOOL.inputSchema.properties), ["need", "agent", "files"]);
+	assert.ok(PODA_DO_TOOL.description.length < 400, "the one tool that the orchestrator carries stays small");
+	const list = await callDelegateTool({}, options);
+	assert.equal(list.isError, undefined);
+	assert.match(list.content[0]!.text, /work-1\s+opencode\s+deepseek · max · writes\n/);
+	assert.match(list.content[0]!.text, /explore-1\s+opencode\s+m1 · reads/);
+	assert.equal(calls.length, 0, "listing starts nothing");
+
+	const done = await callDelegateTool({ need: "revisa esto", agent: "work", files: ["src/a.ts"] }, options);
+	assert.equal(done.isError, undefined);
+	assert.match(done.content[0]!.text, /^work-1 \(opencode · deepseek\) · 4 s · 19558 tokens in, 12 out\n\nhecho$/);
+	assert.deepEqual(calls[0], { slot: "work-1", text: "revisa esto", clean: true, contextFiles: [resolve("C:/proyecto", "src/a.ts")] });
+	assert.equal((await callDelegateTool({ need: "x", agent: "cmdc" }, { ...options, clean: false })).isError, undefined);
+	assert.equal(calls[1]!.clean, false);
+
+	for (const bad of [{ agent: "work-1" }, { agent: "work-1", need: "  " }, { agent: "nadie", need: "x" }, { agent: "work-1", need: "x", files: "a" }, { agent: "work-1", need: "x", files: [1] }, { agent: "work-1", need: "x".repeat(100_001) }, "texto", null, [1]]) {
+		const before: number = calls.length;
+		const result = await callDelegateTool(bad, options);
+		// What is not an object, or names no agent, is read as a request for the list.
+		if (typeof bad !== "object" || bad === null || Array.isArray(bad) || !("agent" in bad)) {
+			assert.equal(calls.length, before);
+			continue;
+		}
+		assert.equal(result.isError, true, JSON.stringify(bad)?.slice(0, 40));
+		assert.equal(calls.length, before, "nothing started on a bad call");
+	}
+	assert.match((await callDelegateTool({ need: "x", agent: "nadie" }, options)).content[0]!.text, /No conozco a @nadie[\s\S]*work-1/);
+	const failed = await callDelegateTool({ need: "x", agent: "work-1" }, { port: fakePort([], { ok: false, text: "cuota agotada" }), workingDir: "c", clean: true, allowWrite: true });
+	assert.deepEqual([failed.isError, /cuota agotada/.test(failed.content[0]!.text)], [true, true]);
+});
+
+test("PODA terminal: the server of idu_do answers the handshake, several calls at once, and cancels what it started when the orchestrator goes away", async () => {
+	const input = new PassThrough();
+	const output = new PassThrough();
+	const lines: Record<string, unknown>[] = [];
+	output.on("data", (chunk: Buffer) => void lines.push(...chunk.toString().split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>)));
+	const calls: { slot: string; text: string; clean: boolean }[] = [];
+	let release: () => void = () => {};
+	const slow: PodaAgentPort = {
+		list: () => AGENTS,
+		send: ({ slot, text, clean }) => {
+			calls.push({ slot, text, clean });
+			const done = new Promise<PodaAgentReply>((finish) => {
+				if (text === "lenta") release = () => finish({ ok: true, text: "lenta lista", slot, harness: "h", model: "m", sessionId: null, durationMs: 1000, tokens: null, notes: [] });
+				else finish({ ok: true, text: "rápida lista", slot, harness: "h", model: "m", sessionId: null, durationMs: 1000, tokens: null, notes: [] });
+			});
+			return { cancel: () => { calls.push({ slot, text: `CANCEL ${text}`, clean }); release(); }, done };
+		},
+	};
+	const finished = runDelegateServer({ input, output, options: { port: slow, workingDir: "c", clean: true, allowWrite: true } });
+	const send = (message: object) => input.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+	const settle = () => new Promise((resume) => setTimeout(resume, 30));
+	send({ id: 1, method: "initialize", params: {} });
+	send({ method: "notifications/initialized" });
+	send({ id: 2, method: "tools/list" });
+	input.write("esto no es json\n");
+	send({ id: 3, method: "tools/call", params: { name: "idu_do", arguments: { need: "lenta", agent: "work-1" } } });
+	send({ id: 4, method: "tools/call", params: { name: "idu_do", arguments: { need: "rápida", agent: "work-2" } } });
+	send({ id: 5, method: "tools/call", params: { name: "otra", arguments: {} } });
+	send({ id: 6, method: "no/existe" });
+	send({ id: 7, method: "ping" });
+	await settle();
+	const byId = (id: number) => lines.find((line) => line.id === id) as { result?: { content?: { text: string }[]; tools?: { name: string }[]; serverInfo?: { name: string } }; error?: { code: number } } | undefined;
+	assert.equal(byId(1)!.result!.serverInfo!.name, "idu-pi");
+	assert.deepEqual(byId(2)!.result!.tools!.map((tool) => tool.name), ["idu_do"]);
+	assert.match(byId(4)!.result!.content![0]!.text, /rápida lista/, "a short call is answered while a long one still runs");
+	assert.equal(byId(3), undefined);
+	assert.equal(byId(5)!.result!.content![0]!.text.includes("Unknown tool"), true);
+	assert.equal(byId(6)!.error!.code, -32601);
+	assert.ok(byId(7));
+	assert.equal(lines.some((line) => (line.error as { code?: number } | undefined)?.code === -32700), true);
+	input.end();
+	await finished;
+	assert.ok(calls.some((call) => call.text === "CANCEL lenta"), "the call that was still running was cancelled");
+	release();
+});
+
+test("PODA terminal: the duck swims across, the word appears behind it, and the frame has the width it should", () => {
+	assert.equal(splashScale(lettersWidth(2) + 2 + DUCK_WIDTH), 2);
+	assert.equal(splashScale(lettersWidth(1) + 2 + DUCK_WIDTH), 1);
+	assert.equal(splashScale(DUCK_WIDTH), 0);
+	assert.equal(splashScale(DUCK_WIDTH - 1), null);
+	assert.deepEqual(buildSplash(DUCK_WIDTH - 1, 0), []);
+	const lit = (width: number, at: number): number[] => {
+		const rows = buildSplash(width, at);
+		return Array.from({ length: width }, (_, column) => rows.slice(0, -1).filter((row) => row[column]!.char !== " ").length);
+	};
+	for (const width of [DUCK_WIDTH, 70, 100]) for (const at of [0, 500, 1500, SPLASH_MS, SPLASH_MS * 3]) assert.ok(buildSplash(width, at).every((row) => row.length === width));
+	const start = lit(100, 0);
+	const end = lit(100, SPLASH_MS);
+	assert.ok(start.slice(30).every((count) => count === 0), "at the start only the duck is on the page, at the left");
+	const wordColumns = lettersWidth(2);
+	assert.ok(end.slice(0, wordColumns).filter((count) => count > 0).length > wordColumns / 2, "at the end the word is there");
+	const middle = lit(100, SPLASH_MS * 0.2);
+	assert.ok(middle.slice(0, wordColumns).filter((count) => count > 0).length < end.slice(0, wordColumns).filter((count) => count > 0).length, "half way only a part of it shows");
+	assert.deepEqual(buildSplash(100, SPLASH_MS), buildSplash(100, SPLASH_MS * 9), "after the swim the frame stays");
+});
+
+test("PODA terminal: a session that begins shows the duck, the first message ends it, and a new one clears the old conversation", async () => {
+	const h = harness();
+	const wide = () => plain(renderPodaTerminal(h.app.state, { width: 140, height: 40 }));
+	assert.equal(h.chat().fresh, true);
+	assert.match(wide(), /[▀▄█]{3}/, "the duck is drawn");
+	const frame = renderPodaTerminal(h.app.state, { width: 140, height: 40 });
+	assert.ok(frame.every((line) => podaTextWidth(plain([line])) === 140));
+	await h.say("hola");
+	await h.orchestrate({ text: "una respuesta" });
+	assert.equal(h.chat().fresh, false);
+	assert.doesNotMatch(wide(), /[▀▄█]{3}/);
+	await h.say("/nueva");
+	assert.equal(h.chat().fresh, true);
+	assert.equal(h.chat().entries.filter((entry) => entry.kind === "user" || entry.kind === "agent").length, 0, "nothing of the old conversation is left");
+	assert.doesNotMatch(wide(), /una respuesta/);
+	assert.match(wide(), /[▀▄█]{3}/);
+	await h.say("otra");
+	assert.equal(h.asked.at(-1)!.sessionId, null);
+});
+
+test("PODA terminal: the fleet starts folded, opens with agent, CLI and model in columns, scrolls, and the panel can be hidden", async () => {
+	const many: PodaAgentInfo[] = Array.from({ length: 40 }, (_, index) => ({ slot: `work-${index + 1}`, harness: index % 2 ? "commandcode" : "opencode", model: `opencode-go/modelo-${index + 1}`, effort: "high", role: "Trabajo", canWrite: index % 3 === 0 }));
+	const h = harness({ agents: many });
+	const side = () => plain(renderPodaTerminal(h.app.state, { width: 150, height: 40 }));
+	assert.match(side(), /▸ FLOTA IDU-PI  40/);
+	assert.doesNotMatch(side(), /modelo-1/);
+	await h.app.press("f", { name: "f", meta: true });
+	assert.match(side(), /▾ FLOTA IDU-PI  40/);
+	assert.match(side(), /agente\s+CLI\s+modelo/);
+	assert.match(side(), /work-1\s+opencode\s+opencode-go\/modelo-1/);
+	assert.match(side(), /work-2\s+commandcode\s+opencode-go\/modelo-2/);
+	assert.doesNotMatch(side(), /work-40/);
+	for (let step = 0; step < 14; step++) await h.app.press(undefined, { name: "down", meta: true });
+	assert.match(side(), /work-3\d/, "the list scrolls");
+	assert.match(side(), /de 40   Alt\+↑↓ desplaza/);
+	await h.app.press("f", { name: "f", meta: true });
+	assert.match(side(), /▸ FLOTA IDU-PI/);
+	await h.app.press("b", { name: "b", meta: true });
+	const full = renderPodaTerminal(h.app.state, { width: 150, height: 40 });
+	assert.doesNotMatch(plain(full), /ORQUESTADOR/);
+	assert.ok(full.every((line) => podaTextWidth(plain([line])) === 150));
+	await h.app.press("b", { name: "b", meta: true });
+	assert.match(side(), /ORQUESTADOR/);
+});
+
+const RUN = (change: Partial<PodaRunInfo> = {}): PodaRunInfo => ({ turnId: null, runId: "IDU-20261218120000-explore-2-abcd", slot: "explore-2", harness: "commandcode", model: "deepseek/deepseek-v4.1-flash", status: "running", startedAt: new Date().toISOString(), bytes: 1200, costUsd: null, pids: [11, 12], ...change });
+
+test("PODA terminal: the agents that work are listed, opened as a terminal of their own, followed, and stopped when asked", async () => {
+	const h = harness();
+	h.fake.runs = [RUN(), RUN({ runId: "IDU-20261218110000-work-1-zzzz", slot: "work-1", status: "completed", bytes: 90 })];
+	h.app.tick();
+	h.app.tick();
+	await h.settle();
+	assert.equal(h.chat().runs.length, 2);
+	assert.match(plain(renderPodaTerminal(h.app.state, { width: 150, height: 40 })), /TRABAJANDO  1[\s\S]*● explore-2\s+commandcode/);
+	await h.say("/trabajando");
+	assert.equal(h.chat().picker!.items[0]!.id, RUN().runId, "those at work come first");
+	assert.match(h.chat().picker!.title, /1 trabajando de 2/);
+	await h.app.press("\r", { name: "return" });
+	assert.equal(h.chat().viewer!.runId, RUN().runId);
+	assert.match(plain(renderPodaTerminal(h.app.state, { width: 150, height: 40 })), /explore-2 · commandcode · deepseek[\s\S]*salida de IDU-20261218120000-explore-2-abcd/);
+	await h.app.press("c", { name: "c" });
+	assert.deepEqual(h.fake.stopped, [], "one c only asks");
+	await h.app.press("c", { name: "c" });
+	await h.settle();
+	assert.deepEqual(h.fake.stopped, [RUN().runId]);
+	await h.app.press(undefined, { name: "escape" });
+	assert.equal(h.chat().viewer, null);
+	await h.say("/ir work-1");
+	assert.equal(h.chat().viewer!.runId, "IDU-20261218110000-work-1-zzzz");
+	await h.app.press(undefined, { name: "escape" });
+	await h.say("/ir nadie");
+	assert.match(h.chat().entries.at(-1)!.text, /nadie no ha trabajado/);
+	await h.app.press("a", { name: "a", meta: true });
+	assert.equal(h.chat().picker!.kind, "runs");
+});
+
+test("PODA terminal: cancelling the orchestrator stops the agents that its turn started, by owner and not by time, and says what it could not confirm", async () => {
+	const h = harness();
+	await h.say("delega");
+	const turn = h.asked[0]!.turnId!;
+	assert.ok(turn && h.asked[0]!.terminalId, "every turn carries who owns what it starts");
+	h.fake.runs = [
+		RUN({ runId: "IDU-20261218120001-explore-2-mia", turnId: turn }),
+		RUN({ runId: "IDU-20261218120002-explore-2-otro-turno", turnId: "999" }),
+		RUN({ runId: "IDU-20261218090000-explore-2-terminada", turnId: turn, status: "completed" }),
+	];
+	await h.app.press("c", { name: "c", ctrl: true });
+	await h.settle();
+	assert.deepEqual(h.fake.stopped, ["IDU-20261218120001-explore-2-mia"]);
+	h.fake.stopped.length = 0;
+	// A run that began as the orchestrator died is caught by the second look, once the orchestrator has ended.
+	h.fake.runs = [...h.fake.runs, RUN({ runId: "IDU-20261218120003-explore-2-tardia", turnId: turn })];
+	h.fake.unresolved = ["IDU-20261218120003-explore-2-tardia"];
+	await h.orchestrate({ ok: false, text: "Cancelado." });
+	await h.settle();
+	assert.ok(h.fake.stopped.includes("IDU-20261218120003-explore-2-tardia"));
+	await h.app.press("c", { name: "c", ctrl: true });
+	assert.match(h.quitWarnings.flat().join(" ") + h.chat().entries.map((entry) => entry.text).join(" "), /No pude confirmar que se detuviera la ejecución IDU-20261218120003-explore-2-tardia|^$/);
+});
+
+test("PODA terminal: modified files, branches, issues and pull requests are read from the project, and a diff opens in the window", async () => {
+	const h = harness();
+	h.fake.changes = [{ status: "M", path: "src/a.ts", added: 12, removed: 3 }, { status: "??", path: "docs/nuevo.md", added: null, removed: null }];
+	h.app.tick();
+	await h.settle();
+	await h.app.press("\x1b", { name: "escape" });
+	assert.match(plain(renderPodaTerminal(h.app.state, { width: 150, height: 40 })), /▸ CAMBIOS  2/);
+	await h.say("/cambios");
+	assert.deepEqual(h.chat().picker!.items.map((item) => [item.id, item.detail]), [["src/a.ts", "+12 -3"], ["docs/nuevo.md", "nuevo o binario"]]);
+	await h.app.press("\r", { name: "return" });
+	await h.settle();
+	assert.match(h.chat().viewer!.title, /diff · src\/a\.ts/);
+	assert.match(plain(renderPodaTerminal(h.app.state, { width: 150, height: 40 })), /@@ src\/a\.ts[\s\S]*\+nuevo[\s\S]*-viejo/);
+	await h.app.press(undefined, { name: "escape" });
+	for (const [command, title] of [["/ramas", /Ramas/], ["/issues", /Issues/], ["/pr", /Pull requests/]] as const) {
+		await h.say(command);
+		await h.settle();
+		assert.match(h.chat().viewer!.title, title);
+		assert.match(h.chat().viewer!.lines.join("\n"), /lista de/);
+		await h.app.press(undefined, { name: "escape" });
+	}
+	const none = harness();
+	await none.say("/cambios");
+	assert.match(none.app.state.notice!, /Sin archivos modificados/);
+});
+
+test("PODA terminal: /resumen lists the sessions that the CLI keeps, takes one up with its last messages, and the next message goes on in it", async () => {
+	const h = harness();
+	h.fake.sessions = [
+		{ id: "11111111-2222-3333-4444-555555555555", modifiedAt: "2026-12-18T15:50:00.000Z", title: "Arregla el lanzador", bytes: 100, origin: "sdk" },
+		{ id: "66666666-7777-8888-9999-000000000000", modifiedAt: "2026-12-17T10:00:00.000Z", title: "Otra cosa", bytes: 50, origin: "cli" },
+	];
+	h.fake.tail = [{ role: "user", text: "primera pregunta" }, { role: "assistant", text: "primera respuesta" }];
+	await h.say("/resumen");
+	assert.match(h.chat().picker!.title, /Sesiones de claude en esta carpeta · 2/);
+	assert.deepEqual(h.chat().picker!.items.map((item) => [item.id.slice(0, 8), item.detail]), [["11111111", "Arregla el lanzador"], ["66666666", "[en la CLI] Otra cosa"]]);
+	await h.app.press("\r", { name: "return" });
+	assert.deepEqual(h.chat().entries.filter((entry) => entry.kind === "user" || entry.kind === "agent").map((entry) => [entry.who, entry.text]), [["Tú", "primera pregunta"], ["claude", "primera respuesta"]]);
+	assert.match(h.chat().entries.map((entry) => entry.text).join("\n"), /Retomas la sesión 11111111 de claude/);
+	assert.equal(h.chat().fresh, false);
+	assert.doesNotMatch(h.chat().entries.map((entry) => entry.text).join("\n"), /Se abrió en la CLI con todo su contexto/, "a session opened by PODA carries no warning");
+	await h.say("sigue");
+	assert.equal(h.asked[0]!.sessionId, "11111111-2222-3333-4444-555555555555");
+	await h.orchestrate({ sessionId: "11111111-2222-3333-4444-555555555555" });
+
+	const other = harness();
+	await other.say("/terminal");
+	await other.app.press("\r", { name: "return" });
+	await other.say("/terminal");
+	await other.app.press(undefined, { name: "down" });
+	await other.app.press("\r", { name: "return" });
+	await other.say("/resumen");
+	assert.match(other.chat().entries.at(-1)!.text, /solo sé leer las sesiones de claude/);
+	const empty = harness();
+	await empty.say("/resumen");
+	assert.match(empty.chat().entries.at(-1)!.text, /no tiene sesiones guardadas/);
+});
+
+test("PODA terminal: the sessions of Claude are read from its own folder, with their title and last messages, and no secret is shown", (t) => {
+	const home = folder(t);
+	const dir = claudeProjectDir("C:\\Users\\yo\\mi proyecto", home);
+	assert.equal(dir, join(home, ".claude", "projects", "C--Users-yo-mi-proyecto"));
+	mkdirSync(dir, { recursive: true });
+	const id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+	const secret = `${"AKIA"}${"IOSFODNN7EXAMPLQ"}`;
+	const record = (value: object) => JSON.stringify(value);
+	writeFileSync(join(dir, `${id}.jsonl`), [
+		record({ type: "user", isMeta: true, message: { content: "meta" } }),
+		record({ type: "user", message: { content: "<system-reminder>no</system-reminder>" } }),
+		record({ type: "user", cwd: "C:\\Users\\yo\\mi proyecto", entrypoint: "sdk-cli", message: { content: `Revisa mi código ${secret}` } }),
+		record({ type: "assistant", message: { content: [{ type: "tool_use", name: "Bash" }, { type: "text", text: "Lo reviso." }] } }),
+		record({ type: "user", message: { content: [{ type: "tool_result", content: "x" }] } }),
+		"{ no es json",
+	].join("\n"));
+	writeFileSync(join(dir, "no-es-una-sesion.jsonl"), "x");
+	writeFileSync(join(dir, "bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl"), [record({ type: "summary", summary: "Un resumen propio" }), record({ type: "user", cwd: "C:\\Users\\yo\\mi proyecto", message: { content: "x" } })].join("\n"));
+	const port = idupiInfoPort({ home });
+	const found = port.cliSessions("claude", "C:\\Users\\yo\\mi proyecto");
+	assert.equal(found.length, 2);
+	assert.equal(found.find((session) => session.id === id)!.title.includes(secret), false);
+	assert.match(found.find((session) => session.id === id)!.title, /^Revisa mi código/);
+	assert.equal(found.find((session) => session.id.startsWith("bbbbbbbb"))!.title, "Un resumen propio");
+	const tail = port.sessionTail("claude", id, "C:\\Users\\yo\\mi proyecto");
+	assert.deepEqual(tail.map((message) => message.role), ["user", "assistant"]);
+	assert.equal(tail[0]!.text.includes(secret), false);
+	assert.deepEqual(port.sessionTail("claude", "../../etc/passwd", "x"), [], "an id that is not a session id reads nothing");
+	assert.deepEqual(port.cliSessions("opencode", "x"), []);
+	assert.deepEqual(port.cliSessions("claude", "C:\\no\\existe"), []);
+});
+
+test("PODA terminal: the cost that the CLIs report is added up at the top, /uso says it, /copiar takes the last answer and /recargar reads again", async () => {
+	const h = harness();
+	assert.match(plain(renderPodaTerminal(h.app.state, { width: 150, height: 40 })), /\$0\.00/);
+	await h.say("uno");
+	await h.orchestrate({ costUsd: 0.0123 });
+	await h.say("dos");
+	await h.orchestrate({ costUsd: 0.0201, text: "la segunda respuesta" });
+	assert.match(plain(renderPodaTerminal(h.app.state, { width: 150, height: 40 })), /\$0\.03/);
+	await h.say("/uso");
+	assert.match(h.chat().entries.at(-1)!.text, /\$0\.0324[\s\S]*no lo que cobró tu plan/);
+	await h.say("/copiar");
+	await h.settle();
+	assert.deepEqual(h.fake.copied, ["la segunda respuesta"]);
+	assert.match(h.app.state.notice!, /copiada/);
+	h.fake.changes = [{ status: "M", path: "x", added: 1, removed: 0 }];
+	await h.say("/recargar");
+	await h.settle();
+	assert.match(h.chat().entries.at(-1)!.text, /Recargado: 4 agentes, 2\/3 CLIs/);
+	assert.equal(h.chat().changes.length, 1);
+	const state = newClaudeStreamState();
+	readClaudeStreamLine(state, JSON.stringify({ type: "result", subtype: "success", result: "x", session_id: "s", total_cost_usd: 0.5 }));
+	assert.equal(state.costUsd, 0.5);
+	readClaudeStreamLine(state, JSON.stringify({ type: "result", subtype: "success", result: "x", session_id: "s", total_cost_usd: -1 }));
+	assert.equal(state.costUsd, null);
+});
+
+test("PODA terminal: the orchestrator cannot give itself more authority: agents that write need the user, files stay in the project, the paid floor holds and a turn has limits", async (t) => {
+	const calls: { slot: string; text: string; clean: boolean; contextFiles?: readonly string[]; parent?: string; fleet?: string }[] = [];
+	const port = {
+		list: () => AGENTS,
+		send: (params: { slot: string; text: string; clean: boolean; contextFiles?: readonly string[]; parent?: string; fleet?: string }): PodaAgentCall => {
+			calls.push(params);
+			return { cancel: () => {}, done: Promise.resolve({ ok: true, text: "x".repeat(70_000), slot: params.slot, harness: "h", model: "m", sessionId: null, durationMs: 1000, tokens: null, notes: [] }) };
+		},
+	};
+	const base = { port, workingDir: folder(t), clean: true };
+	const denied = await callDelegateTool({ need: "cambia esto", agent: "work-1" }, base);
+	assert.equal(denied.isError, true);
+	assert.match(denied.content[0]!.text, /writes in the folder and the user has not allowed that/);
+	assert.match(denied.content[0]!.text, /work-1\s+opencode\s+deepseek · max · writes: not allowed now/);
+	assert.equal(calls.length, 0);
+	assert.equal((await callDelegateTool({ need: "x", agent: "work" }, base)).isError, true, "a role that begins with an agent that writes is refused too");
+	const byCli = await callDelegateTool({ need: "x", agent: "opencode" }, base);
+	assert.equal(byCli.isError, undefined, "a CLI picks the agent that reads while writing is not allowed");
+	assert.equal(calls[0]!.slot, "explore-1");
+	assert.equal((await callDelegateTool({ need: "x", agent: "work-1" }, { ...base, allowWrite: true })).isError, undefined);
+	assert.equal(calls.at(-1)!.slot, "work-1");
+	assert.equal((await callDelegateTool({}, { ...base, allowWrite: true })).content[0]!.text.includes("not allowed"), false);
+
+	const files = ["src/a.ts", "./b.md", "carpeta/../c.txt"];
+	assert.equal((await callDelegateTool({ need: "x", agent: "explore-1", files }, base)).isError, undefined);
+	for (const outside of ["../fuera.txt", "src/../../fuera.txt", resolve(base.workingDir, "..", "otro.txt"), "C:\\Windows\\win.ini", "a".repeat(501), "con\ncontrol", "con\u0000nul"]) {
+		const before: number = calls.length;
+		const result = await callDelegateTool({ need: "x", agent: "explore-1", files: [outside] }, base);
+		assert.equal(result.isError, true, outside.slice(0, 30));
+		assert.match(result.content[0]!.text, /inside the folder of the project/);
+		assert.equal(calls.length, before);
+	}
+	assert.equal(containedPath(base.workingDir, "dentro.txt"), resolve(base.workingDir, "dentro.txt"));
+	assert.equal(containedPath(base.workingDir, "."), resolve(base.workingDir));
+	const linkTarget = folder(t);
+	try {
+		symlinkSync(linkTarget, join(base.workingDir, "enlace"), "junction");
+		writeFileSync(join(linkTarget, "secreto.txt"), "x");
+		assert.equal(containedPath(base.workingDir, "enlace/secreto.txt"), null, "a link that leaves the project does not count as inside it");
+	} catch {
+		// Links cannot be made here: the rest is still checked.
+	}
+
+	const answer = await callDelegateTool({ need: "x", agent: "explore-1" }, { ...base, parent: "poda-terminal:ab:3", floor: "critico" });
+	assert.match(answer.content[0]!.text, /\[cut: \d+ characters more\]$/);
+	assert.ok(answer.content[0]!.text.length < 60_300);
+	assert.deepEqual([calls.at(-1)!.parent, calls.at(-1)!.fleet], ["poda-terminal:ab:3", "critico"]);
+	await callDelegateTool({ need: "x", agent: "explore-1" }, { ...base, floor: "normal" });
+	assert.equal(calls.at(-1)!.fleet, undefined, "the floor only goes up");
+
+	const started = { count: 0 };
+	const results = [];
+	for (let n = 0; n < 14; n++) results.push(await callDelegateTool({ need: "x", agent: "explore-1" }, { ...base, started }));
+	assert.equal(results.filter((result) => result.isError).length, 2, "twelve in a turn, then no more");
+	assert.match(results.at(-1)!.content[0]!.text, /already started 12 delegations/);
+
+	const hung: PodaAgentCall[] = [];
+	const active = new Set<PodaAgentCall>();
+	const hangingPort = { list: () => AGENTS, send: (): PodaAgentCall => { const call = { cancel: () => {}, done: new Promise<PodaAgentReply>(() => {}) }; hung.push(call); return call; } };
+	const pending = [1, 2, 3, 4].map(() => callDelegateTool({ need: "x", agent: "explore-1" }, { port: hangingPort, workingDir: base.workingDir, clean: true, active }));
+	await new Promise((resume) => setTimeout(resume, 20));
+	assert.equal(active.size, 4);
+	const fifth = await callDelegateTool({ need: "x", agent: "explore-1" }, { port: hangingPort, workingDir: base.workingDir, clean: true, active });
+	assert.match(fifth.content[0]!.text, /Too many delegations at once \(4\)/);
+	assert.equal(hung.length, 4);
+	void pending;
+});
+
+test("PODA terminal: the writing ceiling, the owner of each turn and the paid floor are carried to the orchestrator, and only the user moves them", async (t) => {
+	const h = harness();
+	await h.say("uno");
+	assert.deepEqual([h.asked[0]!.allowWrite, h.asked[0]!.dataFloor], [false, "normal"]);
+	assert.match(plain(renderPodaTerminal(h.app.state, { width: 150, height: 40 })), /Delegar\s+solo leer\s+\/escritura/);
+	await h.orchestrate();
+	await h.say("/escritura");
+	assert.match(h.chat().entries.at(-1)!.text, /puede delegar en agentes que escriben/);
+	await h.say("dos");
+	assert.equal(h.asked[1]!.allowWrite, true);
+	assert.match(plain(renderPodaTerminal(h.app.state, { width: 150, height: 40 })), /Delegar\s+puede escribir/);
+	await h.orchestrate();
+	await h.say("/escritura");
+	await h.say("tres");
+	assert.equal(h.asked[2]!.allowWrite, false);
+	await h.orchestrate();
+	await h.say("necesito revisar mi contraseña de la base");
+	assert.equal(h.asked[3]!.dataFloor, "critico");
+	await h.orchestrate();
+	await h.say("ahora algo inocente");
+	assert.equal(h.asked[4]!.dataFloor, "critico", "once the user said something that needs the paid fleet, it holds for the rest of the session");
+	const turns = new Set(h.asked.map((call) => call.turnId));
+	assert.equal(turns.size, h.asked.length, "each turn has its own id");
+	assert.equal(new Set(h.asked.map((call) => call.terminalId)).size, 1);
+	const config = JSON.parse(readFileSync(writeIduDoMcpConfig(folder(t), { allowWrite: true, dataFloor: "critico", terminalId: "ab12", turnId: "7" }), "utf8")) as { mcpServers: { "idu-pi": { env: Record<string, string> } } };
+	assert.deepEqual([config.mcpServers["idu-pi"].env.PODA_DO_WRITE, config.mcpServers["idu-pi"].env.PODA_DO_FLOOR, config.mcpServers["idu-pi"].env.PODA_TERMINAL_ID, config.mcpServers["idu-pi"].env.PODA_TURN_ID], ["1", "critico", "ab12", "7"]);
+	const closed = JSON.parse(readFileSync(writeIduDoMcpConfig(folder(t)), "utf8")) as { mcpServers: { "idu-pi": { env: Record<string, string> } } };
+	assert.deepEqual([closed.mcpServers["idu-pi"].env.PODA_DO_WRITE, closed.mcpServers["idu-pi"].env.PODA_DO_FLOOR], ["0", "normal"], "by default it reads only and goes to the normal fleet");
+});
+
+test("PODA terminal: the answer of a conversation that was cleared does not come back into the new one", async () => {
+	const h = harness();
+	await h.say("pregunta de la sesión vieja");
+	await h.say("/nueva");
+	await h.orchestrate({ text: "respuesta de la sesión vieja", costUsd: 0.01 });
+	await h.settle();
+	assert.equal(h.chat().pending, null);
+	assert.equal(h.chat().entries.some((entry) => entry.text.includes("respuesta de la sesión vieja")), false);
+	assert.equal(h.chat().entries.some((entry) => entry.text.includes("pregunta de la sesión vieja")), false);
+	assert.equal(h.chat().cost > 0, true, "what it cost is still counted");
+	await h.say("/copiar");
+	assert.match(h.app.state.notice!, /Todavía no hay una respuesta que copiar/);
+	await h.say("@work-1 vieja");
+	await h.say("/nueva");
+	await h.answer({ text: "especialista viejo" });
+	assert.equal(h.chat().entries.some((entry) => entry.text.includes("especialista viejo")), false);
+});
+
+const git = (cwd: string, ...args: string[]): string => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", ...args], { cwd, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+
+test("PODA terminal: the changes of a project are read with git in a way that never runs what its configuration names, and names are parsed whole", async (t) => {
+	const repo = folder(t);
+	git(repo, "init", "-q");
+	writeFileSync(join(repo, "a.txt"), "uno\ndos\n");
+	writeFileSync(join(repo, "viejo.txt"), "contenido\n".repeat(20));
+	writeFileSync(join(repo, "con espacios.txt"), "x\n");
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "base");
+	writeFileSync(join(repo, "a.txt"), "uno\ndos\ntres\ncuatro\n");
+	git(repo, "mv", "viejo.txt", "nuevo nombre ñ.txt");
+	writeFileSync(join(repo, "con espacios.txt"), "x\ny\n");
+	writeFileSync(join(repo, "sin seguimiento.md"), "# nuevo\nlínea\n");
+	// A repository that names programs to run: none of them may run.
+	const marker = join(folder(t), "ejecutado.txt");
+	const script = join(folder(t), "marca.mjs");
+	writeFileSync(script, `import { appendFileSync } from "node:fs"; appendFileSync(${JSON.stringify(marker)}, "corrió\\n");`);
+	const runner = `${process.execPath.replaceAll("\\", "/")} ${script.replaceAll("\\", "/")}`;
+	git(repo, "config", "core.fsmonitor", runner);
+	git(repo, "config", "diff.external", runner);
+	git(repo, "config", "core.pager", runner);
+	writeFileSync(join(repo, ".gitattributes"), "*.txt diff=raro\n");
+	git(repo, "config", "diff.raro.textconv", runner);
+	const port = idupiInfoPort();
+	const changes = await port.changes(repo);
+	const byPath = new Map(changes.map((change) => [change.path, change]));
+	assert.deepEqual([byPath.get("a.txt")!.status, byPath.get("a.txt")!.added, byPath.get("a.txt")!.removed], ["M", 2, 0]);
+	assert.ok(byPath.has("con espacios.txt"));
+	assert.ok(byPath.has("sin seguimiento.md"));
+	assert.equal(byPath.get("sin seguimiento.md")!.status, "??");
+	const renamed = changes.find((change) => change.status.startsWith("R"));
+	assert.equal(renamed?.path, "nuevo nombre ñ.txt", "a renamed file is listed by its new name, with its accents and spaces whole");
+	assert.ok(!changes.some((change) => change.path === "viejo.txt"), "the old name of a rename is not a change of its own");
+	const diff = await port.diff(repo, "a.txt");
+	assert.match(diff, /\+tres/);
+	assert.match(await port.diff(repo, "sin seguimiento.md"), /\+# nuevo/);
+	assert.equal(existsSync(marker), false, "nothing that the repository configuration names was run");
+	await assert.rejects(port.changes(join(repo, "no-existe")), /./, "a folder that git cannot read is an error, not a clean tree");
+	assert.equal(await port.list("ramas", repo).then((text) => text.length > 0), true);
+});
+
+test("PODA terminal: a file is read only as far as it should, and a link is not read at all", (t) => {
+	const dir = folder(t);
+	const big = join(dir, "grande.txt");
+	writeFileSync(big, `${"a".repeat(1000)}\n${"b".repeat(1000)}`);
+	assert.equal(readBounded(big, "start", 10).text, "a".repeat(10));
+	assert.equal(readBounded(big, "end", 10).text, "b".repeat(10));
+	assert.deepEqual([readBounded(big, "start", 5000).whole, readBounded(big, "start", 100).whole], [true, false]);
+	assert.deepEqual(readBounded(join(dir, "no-existe"), "start", 10), { text: "", whole: true });
+	assert.deepEqual(readBounded(dir, "start", 10), { text: "", whole: true }, "a folder is not read");
+	try {
+		symlinkSync(big, join(dir, "enlace.txt"), "file");
+		assert.equal(readBounded(join(dir, "enlace.txt"), "start", 10).text, "", "a link is not followed");
+	} catch {
+		// Links cannot be made here.
+	}
+});
+
+test("PODA terminal: a process is known by when it began, so a stranger with the same number is told apart", async () => {
+	const child = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore", windowsHide: true });
+	const closed = new Promise<void>((done) => child.once("close", () => done()));
+	try {
+		const began = await processStartTime(child.pid!);
+		assert.ok(began !== null && Math.abs(began - Date.now()) < 30_000, "its start time is the time it was launched");
+		assert.equal(await processStartTime(0), null);
+		assert.equal(await processStartTime(-5), null);
+		assert.equal(await processStartTime(1.5), null);
+	} finally {
+		child.kill();
+		await closed;
+	}
+	assert.equal(await processStartTime(child.pid!), null, "a process that ended is not there");
+});
+
+test("PODA terminal: a transcript that belongs to another folder with the same dashed name is not offered, and where a session came from is told", (t) => {
+	const home = folder(t);
+	const dir = claudeProjectDir("C:\\work\\a-b", home);
+	mkdirSync(dir, { recursive: true });
+	const line = (value: object) => JSON.stringify(value);
+	writeFileSync(join(dir, "aaaaaaaa-0000-0000-0000-000000000001.jsonl"), [line({ type: "user", cwd: "C:\\work\\a-b", entrypoint: "sdk-cli", message: { content: "mía por PODA" } })].join("\n"));
+	writeFileSync(join(dir, "aaaaaaaa-0000-0000-0000-000000000002.jsonl"), [line({ type: "user", cwd: "C:\\work\\a_b", entrypoint: "cli", message: { content: "de otra carpeta" } })].join("\n"));
+	writeFileSync(join(dir, "aaaaaaaa-0000-0000-0000-000000000003.jsonl"), [line({ type: "user", cwd: "c:/work/a-b/", entrypoint: "cli", message: { content: "abierta en la CLI" } })].join("\n"));
+	const found = idupiInfoPort({ home }).cliSessions("claude", "C:\\work\\a-b");
+	assert.deepEqual(found.map((session) => [session.id.slice(-1), session.origin, session.title]).sort(), [["1", "sdk", "mía por PODA"], ["3", "cli", "abierta en la CLI"]]);
+});
+
+test("PODA terminal: what counts for writing is the profile that will really run, after idu-pi routes the task, and a path under a link that leaves the project is outside it", async (t) => {
+	const calls: { slot: string; fleet?: string }[] = [];
+	const routed: { slot: string; task: string; fleet?: string; files: readonly string[] }[] = [];
+	let verdict: { canWrite: boolean; fleet: string } | { error: string } = { canWrite: true, fleet: "critico" };
+	const port: PodaAgentPort = {
+		list: () => AGENTS,
+		resolveProfile: (params) => {
+			routed.push({ slot: params.slot, task: params.task, fleet: params.fleet, files: params.files });
+			return verdict;
+		},
+		send: (params) => {
+			calls.push({ slot: params.slot, fleet: params.fleet });
+			return { cancel: () => {}, done: Promise.resolve({ ok: true, text: "listo", slot: params.slot, harness: "h", model: "m", sessionId: null, durationMs: 1000, tokens: null, notes: [] }) };
+		},
+	};
+	const base = { port, workingDir: folder(t), clean: true };
+	const refused = await callDelegateTool({ need: "revisa la contraseña", agent: "explore-1" }, base);
+	assert.equal(refused.isError, true, "explore-1 reads in the fleet that was checked, but it writes in the one that will run");
+	assert.match(refused.content[0]!.text, /explore-1 writes in the folder and the user has not allowed that/);
+	assert.equal(calls.length, 0);
+	assert.deepEqual([routed[0]!.slot, routed[0]!.task], ["explore-1", "revisa la contraseña"]);
+	const allowed = await callDelegateTool({ need: "x", agent: "explore-1" }, { ...base, allowWrite: true, floor: "critico" });
+	assert.equal(allowed.isError, undefined);
+	assert.equal(routed.at(-1)!.fleet, "critico", "the routing is asked with the floor of the session");
+	verdict = { error: "esta tarea necesita el nivel critico y la flota no lo cumple" };
+	const blocked = await callDelegateTool({ need: "x", agent: "explore-1" }, { ...base, allowWrite: true });
+	assert.deepEqual([blocked.isError, /necesita el nivel critico/.test(blocked.content[0]!.text)], [true, true]);
+	assert.equal(calls.length, 1, "a task that idu-pi would refuse is not started");
+	verdict = { canWrite: false, fleet: "default" };
+	assert.equal((await callDelegateTool({ need: "x", agent: "explore-1" }, base)).isError, undefined);
+
+	const outside = folder(t);
+	try {
+		symlinkSync(outside, join(base.workingDir, "salida"), "junction");
+		assert.equal(containedPath(base.workingDir, "salida/no-existe-todavia.txt"), null, "a file that is not there yet, under a link that leaves");
+		assert.equal(containedPath(base.workingDir, "salida/a/b/c.txt"), null);
+		mkdirSync(join(base.workingDir, "dentro"));
+		assert.equal(containedPath(base.workingDir, "dentro/nuevo/archivo.txt"), resolve(base.workingDir, "dentro/nuevo/archivo.txt"));
+	} catch (err) {
+		if (err instanceof assert.AssertionError) throw err;
+	}
+});
+
+test("PODA terminal: the server cuts every kind of answer, and a line that is too long is refused whichever way the chunks arrive", async () => {
+	const long: PodaAgentPort = { list: () => AGENTS, send: (params) => ({ cancel: () => {}, done: Promise.resolve({ ok: false, text: "e".repeat(70_000), slot: params.slot, harness: "h", model: "m", sessionId: null, durationMs: 1000, tokens: null, notes: [] }) }) };
+	const failed = await callDelegateTool({ need: "x", agent: "explore-1" }, { port: long, workingDir: "c", clean: true });
+	assert.equal(failed.isError, true);
+	assert.ok(failed.content[0]!.text.length < 60_200 && /\[cut: \d+ characters more\]$/.test(failed.content[0]!.text), "an error is cut too");
+
+	const input = new PassThrough();
+	const output = new PassThrough();
+	const lines: Record<string, unknown>[] = [];
+	output.on("data", (chunk: Buffer) => void lines.push(...chunk.toString().split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>)));
+	const finished = runDelegateServer({ input, output, options: { port: long, workingDir: "c", clean: true } });
+	input.write(`${"a".repeat(1_999_000)}`);
+	input.write(`${"b".repeat(2_000)}\n${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`);
+	await new Promise((resume) => setTimeout(resume, 60));
+	assert.equal(lines.some((line) => (line.error as { code?: number } | undefined)?.code === -32600), true, "the long line is refused even though its last chunk ends with a newline");
+	input.end();
+	await finished;
+});
+
+test("PODA terminal: the permission to write cannot be taken back under a turn that is running, and what the user says to a specialist counts for the paid floor too", async () => {
+	const h = harness();
+	await h.say("/escritura");
+	await h.say("uno");
+	await h.say("/escritura");
+	assert.match(h.app.state.notice!, /No puedo quitar el permiso mientras el orquestador trabaja/);
+	assert.equal(h.chat().allowWrite, true);
+	await h.orchestrate();
+	await h.say("/escritura");
+	assert.equal(h.chat().allowWrite, false);
+	await h.say("@work-1 revisa mi contraseña de la base");
+	await h.answer();
+	await h.say("/principal");
+	await h.say("algo inocente");
+	assert.equal(h.asked.at(-1)!.dataFloor, "critico");
+});
+
+test("PODA terminal: a stop is said once however many times it is asked, leaving waits for it, and what an old conversation was doing does not appear in the new one", async () => {
+	const h = harness();
+	await h.say("delega");
+	const turn = h.asked[0]!.turnId!;
+	h.fake.runs = [RUN({ runId: "IDU-20261218120001-explore-2-terca", turnId: turn })];
+	h.fake.unresolved = ["IDU-20261218120001-explore-2-terca"];
+	await h.app.press("c", { name: "c", ctrl: true });
+	await h.app.press("c", { name: "c", ctrl: true });
+	await h.orchestrate({ ok: false, text: "Cancelado." });
+	await h.settle();
+	await h.app.press("c", { name: "c", ctrl: true });
+	await h.settle();
+	assert.equal(h.quitWarnings.flat().filter((warning) => warning.includes("terca")).length, 1, "the same run is not said twice");
+
+	const old = harness();
+	await old.say("pregunta");
+	await old.say("/nueva");
+	await old.orchestrate({}, "idu_do agent=explore-2 need=algo de la sesión vieja");
+	assert.equal(old.chat().entries.some((entry) => entry.kind === "tool"), false);
+
+	const stale = harness();
+	stale.fake.changes = [{ status: "M", path: "x", added: 1, removed: 0 }];
+	stale.app.tick();
+	await stale.settle();
+	assert.equal(stale.chat().changesStale, false);
+});
+
+test("PODA terminal: when git cannot be read the list says so instead of looking clean", async () => {
+	const h = harness();
+	const original = h.fake.changes;
+	h.fake.changes = original;
+	(h.app as unknown as { deps: { info: { changes: () => Promise<never> } } }).deps.info.changes = async () => {
+		throw new Error("git falló");
+	};
+	h.app.tick();
+	await h.settle();
+	await h.settle();
+	assert.equal(h.chat().changesStale, true);
+	assert.match(plain(renderPodaTerminal(h.app.state, { width: 150, height: 40 })), /CAMBIOS\s+0\s+⚠ sin leer git/);
+});
+
+test("PODA terminal: a process is ended only if it is the run's, and a record that says nothing about when is left alone", async () => {
+	const spawnSleeper = () => spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore", windowsHide: true });
+	const mine = spawnSleeper();
+	const stranger = spawnSleeper();
+	const goneMine = new Promise<void>((done) => mine.once("close", () => done()));
+	try {
+		await new Promise((resume) => setTimeout(resume, 300));
+		assert.equal(await killRecordedProcess(stranger.pid!, new Date(Date.now() - 3_600_000).toISOString()), false, "it began an hour after the run: not its process");
+		assert.equal(await killRecordedProcess(stranger.pid!, "no es una fecha"), false, "a record without a date is not enough");
+		assert.equal(stranger.exitCode, null);
+		assert.equal(await killRecordedProcess(mine.pid!, new Date().toISOString()), true);
+		await goneMine;
+		assert.equal(await killRecordedProcess(mine.pid!, new Date().toISOString()), true, "a process that is not there needs nothing");
+	} finally {
+		stranger.kill();
+	}
+});
+
+test("PODA terminal: a transcript has to say that it is this folder's, an unknown origin is treated as the CLI's, and a cut never shows half a character", (t) => {
+	const home = folder(t);
+	const dir = claudeProjectDir("C:\\work\\p", home);
+	mkdirSync(dir, { recursive: true });
+	const line = (value: object) => JSON.stringify(value);
+	writeFileSync(join(dir, "cccccccc-0000-0000-0000-000000000001.jsonl"), line({ type: "user", message: { content: "sin carpeta" } }));
+	writeFileSync(join(dir, "cccccccc-0000-0000-0000-000000000002.jsonl"), line({ type: "user", cwd: "C:\\work\\p", message: { content: "sin origen" } }));
+	const port = idupiInfoPort({ home });
+	const found = port.cliSessions("claude", "C:\\work\\p");
+	assert.deepEqual(found.map((session) => [session.id.slice(-1), session.origin]), [["2", "cli"]], "no folder in the transcript: not offered; no origin: marked as the CLI's");
+	assert.deepEqual(port.sessionTail("claude", "cccccccc-0000-0000-0000-000000000001", "C:\\work\\p"), []);
+
+	const file = join(folder(t), "texto.txt");
+	writeFileSync(file, `${"ñ".repeat(1000)}\n${"é".repeat(1000)}`);
+	for (const cut of [5, 7, 101, 1001, 1501]) {
+		assert.equal(readBounded(file, "start", cut).text.includes("\uFFFD"), false, `start ${cut}`);
+		assert.equal(readBounded(file, "end", cut).text.includes("\uFFFD"), false, `end ${cut}`);
+	}
 });

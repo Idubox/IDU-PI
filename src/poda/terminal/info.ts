@@ -1,25 +1,163 @@
 /**
- * PODA terminal — what idu-pi knows, for quick reading from the conversation.
- * Read only. Nothing here starts an agent.
+ * PODA terminal — what idu-pi and the project know, for quick reading from the conversation.
+ *
+ * Reads, and the one stop that the user asks for. Nothing here starts an agent.
  */
-import { execFileSync } from "node:child_process";
-import { homedir } from "node:os";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { closeSync, fstatSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve, sep } from "node:path";
+import { IDU_LOGS_DIR, IDU_SESSIONS_DIR } from "../../config.js";
+import { CrossCliProcessManager, isSafeLogPath } from "../../process-manager.js";
 import { readQuotaSnapshots } from "../../quota.js";
-import { CrossCliProcessManager } from "../../process-manager.js";
+import { redactSecretsInText } from "../../security-scan.js";
+import { extractCleanSummary } from "../../summary.js";
+import { PODA_POWERSHELL_PATH } from "./keys.js";
+import { killRecordedProcess } from "./process-kill.js";
+
+export interface PodaRunInfo {
+	readonly runId: string;
+	readonly slot: string;
+	readonly harness: string;
+	readonly model: string;
+	readonly status: "pending" | "running" | "completed" | "failed" | "timeout";
+	readonly startedAt: string;
+	/** The turn of the orchestrator that started it, or null when the user did, with @. */
+	readonly turnId: string | null;
+	readonly bytes: number;
+	/** What the CLI reported it cost, when it did. */
+	readonly costUsd: number | null;
+	readonly pids: readonly number[];
+}
+
+export interface PodaChange {
+	readonly status: string;
+	readonly path: string;
+	readonly added: number | null;
+	readonly removed: number | null;
+}
+
+export type PodaListKind = "ramas" | "issues" | "pr";
+
+/** A conversation that the CLI itself keeps, to take it up again. */
+export interface PodaCliSession {
+	readonly id: string;
+	readonly modifiedAt: string;
+	readonly title: string;
+	readonly bytes: number;
+	/** Where it was opened: by PODA or another program (`sdk`), or in the CLI itself (`cli`) with all its context. */
+	readonly origin: "sdk" | "cli";
+}
+
+export interface PodaSessionMessage {
+	readonly role: "user" | "assistant";
+	readonly text: string;
+}
 
 export interface PodaInfoPort {
 	status(workingDir: string): Promise<readonly string[]>;
 	sessions(): readonly string[];
 	/** Reads the cache of 10 minutes: Claude and Antigravity spend one small call when it is empty. */
 	quota(): Promise<readonly string[]>;
+	/** The runs that this terminal, or its orchestrator, started: the owner is written in the run, not guessed from the time. Newest first. */
+	runs(terminalId: string): readonly PodaRunInfo[];
+	/** What a run has written so far, cleaned. */
+	runOutput(runId: string): { readonly status: string; readonly text: string };
+	/** Stops the runs and returns the ones that could not be confirmed stopped. */
+	stopRuns(runIds: readonly string[]): Promise<readonly string[]>;
+	/** Rejects when git cannot say: an empty list means that nothing changed. */
+	changes(workingDir: string): Promise<readonly PodaChange[]>;
+	diff(workingDir: string, path: string): Promise<string>;
+	list(kind: PodaListKind, workingDir: string): Promise<string>;
+	copy(text: string): Promise<boolean>;
+	/** The sessions that a CLI keeps for a folder. Only Claude Code is read so far. Newest first. */
+	cliSessions(cli: string, workingDir: string): readonly PodaCliSession[];
+	/** The last messages of one of them, to show when it is taken up. */
+	sessionTail(cli: string, id: string, workingDir: string): readonly PodaSessionMessage[];
+}
+
+/** Claude Code names the folder of a project by replacing everything that is not a letter or a digit with a dash. */
+export function claudeProjectDir(workingDir: string, home = homedir()): string {
+	return join(home, ".claude", "projects", workingDir.replace(/[^A-Za-z0-9]/g, "-"));
+}
+
+/** Reads at most `bytes` from the start or the end of a regular file. A link or a device reads nothing. */
+export function readBounded(path: string, from: "start" | "end", bytes: number): { readonly text: string; readonly whole: boolean } {
+	let fd: number | null = null;
+	try {
+		if (!lstatSync(path).isFile()) return { text: "", whole: true };
+		fd = openSync(path, "r");
+		const size = fstatSync(fd).size;
+		const length = Math.min(size, bytes);
+		const buffer = Buffer.alloc(length);
+		readSync(fd, buffer, 0, length, from === "start" ? 0 : size - length);
+		const whole = size <= bytes;
+		// A cut can fall inside a character: what is left of it is dropped, not shown as a broken one.
+		const decoded = buffer.toString("utf8");
+		return { text: whole ? decoded : from === "start" ? decoded.replace(/\uFFFD+$/, "") : decoded.replace(/^\uFFFD+/, ""), whole };
+	} catch {
+		return { text: "", whole: true };
+	} finally {
+		if (fd !== null) closeSync(fd);
+	}
+}
+
+function sameFolder(a: string, b: string): boolean {
+	const normal = (value: string): string => value.replace(/[\\/]+$/, "").replaceAll("\\", "/").toLowerCase();
+	return normal(a) === normal(b);
+}
+
+const SESSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+/** The words of a message of a transcript, without what the harness added around them. */
+function claudeMessageText(record: Record<string, unknown>): string | null {
+	if (record.isMeta === true || record.isSidechain === true) return null;
+	const message = record.message as { content?: unknown } | undefined;
+	const content = message?.content;
+	const parts = typeof content === "string" ? [content] : Array.isArray(content) ? content.flatMap((block) => (block && typeof block === "object" && (block as { type?: unknown }).type === "text" && typeof (block as { text?: unknown }).text === "string" ? [(block as { text: string }).text] : [])) : [];
+	const text = parts.join("\n").trim();
+	return text && !text.startsWith("<") ? text : null;
+}
+
+function readClaudeLines(path: string, from: "start" | "end", bytes: number): Record<string, unknown>[] {
+	const { text: raw, whole } = readBounded(path, from, bytes);
+	const cutAtEnd = !whole;
+	const lines = raw.split("\n");
+	// A cut leaves half a line at that end. A file read whole has none.
+	const complete = !cutAtEnd ? lines : from === "start" ? lines.slice(0, -1) : lines.slice(1);
+	return complete.flatMap((line) => {
+		try {
+			const parsed = JSON.parse(line) as unknown;
+			return parsed && typeof parsed === "object" ? [parsed as Record<string, unknown>] : [];
+		} catch {
+			return [];
+		}
+	});
 }
 
 export function podaGitBranch(dir: string): string | null {
 	try {
-		return execFileSync("git", ["-C", dir, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }).trim() || null;
+		return execFileSync("git", [...gitLooking(dir, "rev-parse", "--abbrev-ref", "HEAD")], { encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }).trim() || null;
 	} catch {
 		return null;
 	}
+}
+
+/**
+ * Git for looking, in the folder of someone else's project: no program that its configuration names runs (file system monitor, external
+ * diff, text conversion), nothing is written to its index, and a path is a path, not a pattern.
+ */
+function gitLooking(dir: string, ...args: string[]): readonly string[] {
+	return ["-c", "core.fsmonitor=false", "-c", "core.pager=cat", "--no-optional-locks", "--literal-pathspecs", "-C", dir, ...args];
+}
+
+function runCapture(command: string, args: readonly string[], cwd: string, deadlineMs: number): Promise<{ readonly code: number | null; readonly out: string; readonly err: string }> {
+	return new Promise((finish) => {
+		execFile(command, [...args], { cwd, encoding: "utf8", windowsHide: true, timeout: deadlineMs, maxBuffer: 8 * 1024 * 1024 }, (error, out, err) => {
+			const code = error ? (typeof (error as { code?: unknown }).code === "number" ? ((error as { code: number }).code) : null) : 0;
+			finish({ code, out: String(out ?? ""), err: String(err ?? "") });
+		});
+	});
 }
 
 const ago = (iso: string): string => {
@@ -27,10 +165,20 @@ const ago = (iso: string): string => {
 	return minutes < 60 ? `${minutes} min` : minutes < 2880 ? `${Math.round(minutes / 60)} h` : `${Math.round(minutes / 1440)} d`;
 };
 
-export function idupiInfoPort(): PodaInfoPort {
+/** `IDU-20261218190814-audit-1-uugo` → when the run began, in milliseconds. */
+function runStart(name: string): number | null {
+	const match = /^IDU-(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})-/.exec(name);
+	return match ? Date.UTC(+match[1]!, +match[2]! - 1, +match[3]!, +match[4]!, +match[5]!, +match[6]!) : null;
+}
+
+const MAX_DIFF_LINES = 600;
+
+export function idupiInfoPort(options: { readonly home?: string } = {}): PodaInfoPort {
+	const home = options.home ?? homedir();
+	const manager = (): CrossCliProcessManager => CrossCliProcessManager.getInstance();
 	return {
 		status: async (workingDir) => {
-			const result = await CrossCliProcessManager.getInstance().getCapabilities({ projectPath: workingDir });
+			const result = await manager().getCapabilities({ projectPath: workingDir });
 			const ok = result.installedClis.filter((cli) => cli.available).length;
 			return [
 				`Flota activa: ${result.activeFleet} (${result.fleetSource}) · otras: ${(result.availableFleets ?? []).filter((name) => name !== result.activeFleet).join(", ") || "ninguna"}`,
@@ -39,7 +187,7 @@ export function idupiInfoPort(): PodaInfoPort {
 			];
 		},
 		sessions: () =>
-			CrossCliProcessManager.getInstance()
+			manager()
 				.listSessions()
 				.slice(0, 12)
 				.map((entry) => `${entry.profile.padEnd(10)} ${entry.harness.padEnd(12)} ${String(entry.turnCount).padStart(3)} turnos · hace ${ago(entry.lastActiveAt)} · ${entry.workingDir.replace(homedir(), "~")}`),
@@ -49,6 +197,172 @@ export function idupiInfoPort(): PodaInfoPort {
 				const windows = Object.values(snapshot.meters).flatMap((meter) => Object.entries(meter.windows).map(([name, window]) => `${name} ${window.remainingPercent === null || window.remainingPercent === undefined ? "?" : `${Math.round(window.remainingPercent)} %`}`));
 				return `${snapshot.harness.padEnd(12)} ${windows.join(" · ") || snapshot.unknownReason || "sin lectura"}${snapshot.stale ? "  (de caché)" : ""}`;
 			});
+		},
+		runs: (terminalId) => {
+			let names: string[];
+			try {
+				names = readdirSync(IDU_SESSIONS_DIR);
+			} catch {
+				return [];
+			}
+			const found: PodaRunInfo[] = [];
+			const owner = `poda-terminal:${terminalId}:`;
+			// The name carries the time, so only the latest are opened; who owns a run is what its record says.
+			const since = Date.now() - 24 * 3_600_000;
+			for (const name of names.filter((candidate) => candidate.startsWith("IDU-") && candidate.endsWith(".json")).sort().reverse().slice(0, 400)) {
+				const started = name.endsWith(".json") ? runStart(name) : null;
+				if (started === null || started < since) continue;
+				const record = manager().getStatus(name.slice(0, -".json".length));
+				const parent = record?.request.parentOrchestrator;
+				if (!record || typeof parent !== "string" || !parent.startsWith(owner)) continue;
+				const cost = record.usage?.reportedCostUsd;
+				found.push({
+					runId: record.runId,
+					slot: record.request.profile,
+					harness: record.profile.harness,
+					model: [record.profile.provider, record.profile.model].filter(Boolean).join("/"),
+					status: record.status,
+					startedAt: record.startedAt,
+					turnId: parent.slice(owner.length) || null,
+					bytes: record.bytesEmitted ?? 0,
+					costUsd: typeof cost === "number" ? cost : null,
+					pids: [record.pid, record.runnerPid].filter((pid): pid is number => typeof pid === "number"),
+				});
+			}
+			return found.sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, 100);
+		},
+		runOutput: (runId) => {
+			const record = manager().getStatus(runId);
+			if (!record) return { status: "desconocida", text: "No encuentro esta ejecución." };
+			// Only the logs that idu-pi keeps for runs: a record that points elsewhere is not a reason to read that file.
+			const raw = isSafeLogPath(record.logPath) && /\.log$/.test(record.logPath) && resolve(record.logPath).startsWith(`${resolve(IDU_LOGS_DIR)}${sep}`) ? redactSecretsInText(readBounded(record.logPath, "end", 400_000).text) : "";
+			const text = raw ? extractCleanSummary(raw, record.profile.harness) : "";
+			const done = record.status !== "running" && record.status !== "pending";
+			return { status: record.status, text: text || (done ? redactSecretsInText(record.resultSummary ?? "(sin respuesta)") : `(sin respuesta todavía: ${record.bytesEmitted ?? 0} bytes emitidos)`) };
+		},
+		stopRuns: async (runIds) => {
+			const unresolved: string[] = [];
+			for (const runId of runIds) {
+				const record = manager().getStatus(runId);
+				if (!record || (record.status !== "running" && record.status !== "pending")) continue;
+				let reached = true;
+				for (const pid of new Set([record.pid, record.runnerPid])) {
+					// The number was the agent's when it was written. It is only the agent's now if the process began when the run did.
+					if (pid && !(await killRecordedProcess(pid, record.startedAt))) reached = false;
+				}
+				// Confirm in the record, which the runner updates when it ends.
+				for (let wait = 0; reached && wait < 6; wait++) {
+					const now = manager().getStatus(runId);
+					if (!now || (now.status !== "running" && now.status !== "pending")) break;
+					if (wait === 5) reached = false;
+					else await new Promise((resume) => setTimeout(resume, 500));
+				}
+				if (!reached) unresolved.push(runId);
+			}
+			return unresolved;
+		},
+		changes: async (workingDir) => {
+			const status = await runCapture("git", gitLooking(workingDir, "status", "--porcelain=v1", "-z", "-uall"), workingDir, 15_000);
+			if (status.code !== 0) throw new Error(status.err.trim() || "git no pudo leer el estado");
+			// Nul-separated, so that a name with spaces, arrows or quotes is a name. A rename carries two names.
+			const counts = new Map<string, { added: number | null; removed: number | null }>();
+			const numstat = await runCapture("git", gitLooking(workingDir, "diff", "HEAD", "--no-ext-diff", "--no-textconv", "--numstat", "-z"), workingDir, 15_000);
+			if (numstat.code !== 0) throw new Error(numstat.err.trim() || "git no pudo contar los cambios");
+			const stat = numstat.out.split("\0");
+			for (let at = 0; at < stat.length; at++) {
+				const match = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(stat[at] ?? "");
+				if (!match) continue;
+				let path = match[3]!;
+				if (path === "") {
+					path = stat[at + 2] ?? "";
+					at += 2;
+				}
+				counts.set(path, { added: match[1] === "-" ? null : Number(match[1]), removed: match[2] === "-" ? null : Number(match[2]) });
+			}
+			const records = status.out.split("\0");
+			const changes: PodaChange[] = [];
+			for (let at = 0; at < records.length && changes.length < 300; at++) {
+				const record = records[at]!;
+				if (record.length < 4) continue;
+				const code = record.slice(0, 2);
+				if (code.includes("R") || code.includes("C")) at += 1;
+				const path = record.slice(3);
+				changes.push({ status: code.trim() || "?", path, ...(counts.get(path) ?? { added: null, removed: null }) });
+			}
+			return changes;
+		},
+		diff: async (workingDir, path) => {
+			const tracked = await runCapture("git", gitLooking(workingDir, "diff", "HEAD", "--no-ext-diff", "--no-textconv", "--", path), workingDir, 15_000);
+			let text = tracked.out;
+			if (!text.trim()) {
+				// A new file has no diff against HEAD: its beginning is the change. A link or a device is not read.
+				const read = readBounded(join(workingDir, path), "start", 200_000);
+				text = read.text ? read.text.split("\n").map((line) => `+${line}`).join("\n") : "(sin cambios que mostrar)";
+			}
+			const lines = text.split("\n");
+			return redactSecretsInText(lines.length > MAX_DIFF_LINES ? `${lines.slice(0, MAX_DIFF_LINES).join("\n")}\n… ${lines.length - MAX_DIFF_LINES} líneas más` : text);
+		},
+		list: async (kind, workingDir) => {
+			const [command, args]: [string, string[]] = kind === "ramas" ? ["git", [...gitLooking(workingDir, "branch", "-vv", "--sort=-committerdate")]] : ["gh", [kind === "issues" ? "issue" : "pr", "list", "--limit", "25"]];
+			const result = await runCapture(command, args, workingDir, 30_000);
+			if (result.code !== 0 && !result.out.trim()) return command === "gh" ? `No pude leer GitHub con gh: ${result.err.trim() || "¿está instalado y con sesión?"}` : `git falló: ${result.err.trim()}`;
+			const lines = result.out.split("\n").filter(Boolean).slice(0, 40);
+			return lines.length > 0 ? lines.join("\n") : kind === "ramas" ? "Sin ramas." : kind === "issues" ? "Sin issues abiertos." : "Sin pull requests abiertos.";
+		},
+		cliSessions: (cli, workingDir) => {
+			if (cli !== "claude") return [];
+			const dir = claudeProjectDir(workingDir, home);
+			let names: string[];
+			try {
+				names = readdirSync(dir).filter((name) => name.endsWith(".jsonl") && SESSION_ID.test(name.slice(0, -6)));
+			} catch {
+				return [];
+			}
+			return names
+				.map((name) => ({ name, stat: statSync(join(dir, name)) }))
+				.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs)
+				.slice(0, 40)
+				.map(({ name, stat }) => {
+					const records = readClaudeLines(join(dir, name), "start", 200_000);
+					const cwd = records.find((record) => typeof record.cwd === "string")?.cwd as string | undefined;
+					// Two folders can share a name once their symbols are dashes: the transcript has to say that it belongs to this one.
+					if (cwd === undefined || !sameFolder(cwd, workingDir)) return null;
+					const summary = records.find((record) => record.type === "summary" && typeof record.summary === "string");
+					const first = records.find((record) => record.type === "user" && claudeMessageText(record) !== null);
+					const title = (summary?.summary as string | undefined) ?? (first ? claudeMessageText(first) : null) ?? "(sin título)";
+					const entry = records.find((record) => typeof record.entrypoint === "string")?.entrypoint;
+					return { id: name.slice(0, -6), modifiedAt: new Date(stat.mtimeMs).toISOString(), title: redactSecretsInText(title.replace(/\s+/g, " ").slice(0, 90)), bytes: stat.size, origin: entry === "sdk-cli" ? ("sdk" as const) : ("cli" as const) };
+				})
+				.filter((session): session is PodaCliSession => session !== null);
+		},
+		sessionTail: (cli, id, workingDir) => {
+			if (cli !== "claude" || !SESSION_ID.test(id)) return [];
+			const path = join(claudeProjectDir(workingDir, home), `${id}.jsonl`);
+			const owner = readClaudeLines(path, "start", 200_000).find((record) => typeof record.cwd === "string")?.cwd as string | undefined;
+			if (owner === undefined || !sameFolder(owner, workingDir)) return [];
+			return readClaudeLines(join(claudeProjectDir(workingDir, home), `${id}.jsonl`), "end", 400_000)
+				.flatMap((record): PodaSessionMessage[] => {
+					const text = record.type === "user" || record.type === "assistant" ? claudeMessageText(record) : null;
+					return text ? [{ role: record.type as "user" | "assistant", text: redactSecretsInText(text.slice(0, 1500)) }] : [];
+				})
+				.slice(-8);
+		},
+		copy: async (text) => {
+			const clipboard = process.platform === "win32" ? [PODA_POWERSHELL_PATH, ["-NoProfile", "-NonInteractive", "-Command", "Set-Clipboard -Value (Get-Content -Raw -Encoding UTF8 -LiteralPath $env:PODA_CLIP)"]] : process.platform === "darwin" ? ["pbcopy", []] : ["xclip", ["-selection", "clipboard"]];
+			const dir = mkdtempSync(join(tmpdir(), "poda-clip-"));
+			try {
+				const file = join(dir, "texto.txt");
+				writeFileSync(file, text, { encoding: "utf8", mode: 0o600 });
+				return await new Promise<boolean>((finish) => {
+					const child = spawn(clipboard[0] as string, clipboard[1] as string[], { stdio: ["pipe", "ignore", "ignore"], windowsHide: true, env: { ...process.env, PODA_CLIP: file } });
+					child.once("error", () => finish(false));
+					child.once("close", (code) => finish(code === 0));
+					if (process.platform !== "win32") child.stdin!.end(text);
+					else child.stdin!.end();
+				});
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
 		},
 	};
 }

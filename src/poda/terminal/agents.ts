@@ -8,7 +8,9 @@
 import { loadIduConfig } from "../../config.js";
 import { inferProfileRole, resolveEffectiveFleet } from "../../fleets.js";
 import { CrossCliProcessManager } from "../../process-manager.js";
-import { killProcessTreeAsync } from "./process-kill.js";
+import { routeFleetByTier } from "../../tier-routing.js";
+import { resolveDelegationSlot } from "../../fleets.js";
+import { killRecordedProcess } from "./process-kill.js";
 import { canonicalHarnessName } from "../../session-policy.js";
 import type { DelegateResult } from "../../types.js";
 
@@ -42,6 +44,8 @@ export interface PodaAgentCall {
 
 export interface PodaAgentPort {
 	list(workingDir: string): readonly PodaAgentInfo[];
+	/** The profile that idu-pi would really run for this task: it may route it to another fleet, where the same slot has other permissions. */
+	resolveProfile?(params: { readonly slot: string; readonly task: string; readonly files: readonly string[]; readonly fleet?: string; readonly workingDir: string }): { readonly canWrite: boolean; readonly fleet: string } | { readonly error: string };
 	send(params: {
 		readonly slot: string;
 		readonly text: string;
@@ -50,6 +54,12 @@ export interface PodaAgentPort {
 		readonly clean: boolean;
 		readonly workingDir: string;
 		readonly onProgress: (progress: { readonly elapsedMs: number; readonly bytes: number }) => void;
+		/** Files the agent is told to read. */
+		readonly contextFiles?: readonly string[];
+		/** Who asked, written in the run: `poda-terminal:<screen>:<turn>`. It is how a run is told to be this screen's. */
+		readonly parent?: string;
+		/** A fleet to go up to, never down: the data floor of what the user said. */
+		readonly fleet?: string;
 	}): PodaAgentCall;
 }
 
@@ -70,7 +80,7 @@ const HARNESS_ALIASES: Readonly<Record<string, string>> = {
 };
 
 /** What `@name` means: an exact slot, a role (`@audit`), or a CLI (`@claude`). A CLI picks a slot that can write first. */
-export function resolvePodaAgent(ref: string, agents: readonly PodaAgentInfo[]): { readonly agent: PodaAgentInfo } | { readonly error: string } {
+export function resolvePodaAgent(ref: string, agents: readonly PodaAgentInfo[], preferWrite = true): { readonly agent: PodaAgentInfo } | { readonly error: string } {
 	const name = ref.trim().toLowerCase();
 	const exact = agents.find((agent) => agent.slot.toLowerCase() === name);
 	if (exact) return { agent: exact };
@@ -79,7 +89,7 @@ export function resolvePodaAgent(ref: string, agents: readonly PodaAgentInfo[]):
 	const harness = HARNESS_ALIASES[name];
 	if (harness) {
 		const ofHarness = agents.filter((agent) => canonicalHarnessName(agent.harness) === harness);
-		const pick = ofHarness.find((agent) => agent.canWrite) ?? ofHarness[0];
+		const pick = ofHarness.find((agent) => agent.canWrite === preferWrite) ?? ofHarness[0];
 		return pick ? { agent: pick } : { error: `Tu flota no tiene ningún agente de ${name}.` };
 	}
 	return { error: `No conozco a @${ref}. Escribe /agentes para ver los que hay.` };
@@ -126,6 +136,16 @@ export function captureConsole(): { readonly notes: string[]; release(): void } 
 
 export function idupiAgentPort(): PodaAgentPort {
 	return {
+		resolveProfile: ({ slot, task, files, fleet, workingDir }) => {
+			try {
+				const routing = routeFleetByTier({ task, profileName: slot, ...(fleet ? { fleet } : {}), workingDir, contextFiles: [...files] });
+				const resolved = resolveDelegationSlot(routing.effective.config.profiles, slot);
+				if (!resolved) return { error: `${slot} does not exist in the fleet "${routing.effective.fleetName}", where this task would run.` };
+				return { canWrite: resolved.profile.permissions === "workspace", fleet: routing.effective.fleetName };
+			} catch (err) {
+				return { error: err instanceof Error ? err.message : String(err) };
+			}
+		},
 		list: (workingDir) => {
 			const { config } = resolveEffectiveFleet({ workingDir });
 			return Object.entries(config.profiles).map(([slot, profile]) => ({
@@ -137,14 +157,14 @@ export function idupiAgentPort(): PodaAgentPort {
 				canWrite: profile.permissions === "workspace",
 			}));
 		},
-		send: ({ slot, text, sessionId, clean, workingDir, onProgress }) => {
+		send: ({ slot, text, sessionId, clean, workingDir, onProgress, contextFiles, parent, fleet }) => {
 			const manager = CrossCliProcessManager.getInstance();
 			const startedAt = Date.now();
 			let runId: string | null = null;
 			let cancelled = false;
 			const stop = (): void => {
 				const record = runId ? manager.getStatus(runId) : null;
-				for (const pid of new Set([record?.pid, record?.runnerPid])) if (pid) void killProcessTreeAsync(pid);
+				if (record) for (const pid of new Set([record.pid, record.runnerPid])) if (pid) void killRecordedProcess(pid, record.startedAt);
 			};
 			const known = (): { harness: string; model: string } => {
 				try {
@@ -192,7 +212,7 @@ export function idupiAgentPort(): PodaAgentPort {
 				};
 				try {
 					const first = await manager.delegate(
-						{ task: text, profile: slot, profileExplicit: true, workingDir, sessionId: sessionId ?? undefined, parentOrchestrator: "poda-terminal", stock: clean },
+						{ task: text, profile: slot, profileExplicit: true, workingDir, sessionId: sessionId ?? undefined, parentOrchestrator: parent ?? "poda-terminal", stock: clean, ...(fleet ? { fleet } : {}), ...(contextFiles?.length ? { contextFiles: [...contextFiles] } : {}) },
 						true,
 					);
 					runId = first.runId;
