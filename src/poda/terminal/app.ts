@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { emitKeypressEvents } from "node:readline";
+import { PassThrough } from "node:stream";
 import { getIduHome } from "../../config-defaults.js";
 import { scanFileContent } from "../../security-scan.js";
 import { idupiAgentPort, type PodaAgentPort } from "./agents.js";
@@ -15,6 +16,9 @@ import { PodaKeyStore } from "./keys.js";
 import { authorizePodaMission, followPodaMission, PODA_AUTHORIZATION_REGISTRY, podaTerminalRevision, preparePodaRehearsal, type PodaRunningMission } from "./launch.js";
 import { idupiOrchestratorPort, type PodaOrchestratorPort } from "./orchestrator.js";
 import { applyPodaMissionEvent, createPodaMissionView, listPodaPreparedMissions, listPodaRecordedMissions, type PodaMissionView, type PodaPreparedMission, type PodaRecordedMission } from "./model.js";
+import { MOUSE_OFF, MOUSE_ON, PodaInputSplitter, type PodaMouseEvent } from "./input.js";
+import { claudeInsightPort, type PodaInsightPort } from "./insight.js";
+import { newPodaLayout, renderPodaTerminal, type PodaLayout } from "./render.js";
 import { PODA_APPROVAL_WORD, podaTabItems, renderPodaTerminalSafely, type PodaChatState, type PodaHomeTab, type PodaTerminalState } from "./render.js";
 
 export interface PodaKeyPress {
@@ -33,6 +37,8 @@ export interface PodaTerminalDeps {
 	readonly agents: PodaAgentPort;
 	readonly orchestrator: PodaOrchestratorPort;
 	readonly info: PodaInfoPort;
+	/** The summary and the suggestion of the next message. Without it, the conversation has neither. */
+	readonly insight?: PodaInsightPort;
 	readonly branch: string | null;
 	/** How long a mission may take to end after it was told to stop, before PODA says it could not confirm it. */
 	readonly stopDeadlineMs?: number;
@@ -53,6 +59,8 @@ export class PodaTerminalApp {
 	private running: PodaRunningMission | null = null;
 	private confirming: "cancel" | "quit" | null = null;
 	private readonly conversation: PodaConversation;
+	/** What the last frame drew, so that a click knows what it touched. The host fills it when it draws. */
+	public readonly layout: PodaLayout = newPodaLayout();
 	/** The launch of a real mission while it is still being authorized: it can be stopped before anything starts. */
 	private launch: { readonly abort: AbortController; done: Promise<void> } | null = null;
 	/** Text of a paste in progress. Null when nothing is being pasted. */
@@ -80,9 +88,10 @@ export class PodaTerminalApp {
 				openKeys: () => this.set({ screen: { name: "keys" }, notice: null }),
 				quit: () => this.quit(),
 			},
-			{ agents: deps.agents, orchestrator: deps.orchestrator, info: deps.info, workingDir: deps.workingDir, branch: deps.branch, isSecret: (text) => this.containsSecret(text), guardOk: () => !this.guardBroken },
+			{ agents: deps.agents, orchestrator: deps.orchestrator, info: deps.info, ...(deps.insight ? { insight: deps.insight } : {}), workingDir: deps.workingDir, branch: deps.branch, isSecret: (text) => this.containsSecret(text), guardOk: () => !this.guardBroken },
 		);
 		this.refreshKeyDigests();
+		this.conversation.loadModels();
 		this.state = {
 			chat: this.conversation.initialChat(),
 			screen: { name: "chat" },
@@ -105,6 +114,17 @@ export class PodaTerminalApp {
 		this.state = { ...this.state, ...change, nowMs: Date.now() };
 		this.deps.draw();
 	}
+
+	/** A click, a drag or the wheel. Only the conversation answers the mouse for now. */
+	public mouse(event: PodaMouseEvent): void {
+		if (this.shutdown || this.paste !== null || this.state.screen.name !== "chat") return;
+		// What was clicked is read on the screen as it is now, not on the last frame that was drawn.
+		if (this.screenSize) renderPodaTerminal(this.state, this.screenSize, this.layout);
+		this.conversation.mouse(event, this.layout);
+	}
+
+	/** The size of the screen, given by the host when it draws. */
+	public screenSize: { readonly width: number; readonly height: number } | null = null;
 
 	public tick(): void {
 		const now = Date.now();
@@ -497,7 +517,10 @@ export async function runPodaTerminalCli(args: readonly string[]): Promise<numbe
 	}
 	const roots = [join(getIduHome(), "poda"), ...extra];
 	// Bracketed paste: the terminal marks where a paste starts and ends.
-	stdout.write("\x1b[?1049h\x1b[?25l\x1b[?2004h");
+	// If the process dies without passing through `end`, the terminal is still given back: no mouse reports in the user's shell.
+	const restoreTerminal = (): void => void stdout.write(`\x1b[0m${MOUSE_OFF}\x1b[?2004l\x1b[?25h\x1b[?1049l`);
+	process.once("exit", restoreTerminal);
+	stdout.write(`\x1b[?1049h\x1b[?25l\x1b[?2004h${MOUSE_ON}`);
 	return new Promise((finish) => {
 		let app: PodaTerminalApp | null = null;
 		let queued = false;
@@ -508,7 +531,8 @@ export async function runPodaTerminalCli(args: readonly string[]): Promise<numbe
 			setImmediate(() => {
 				queued = false;
 				if (!app || ended) return;
-				const frame = renderPodaTerminalSafely(app.state, { width: stdout.columns, height: stdout.rows });
+				app.screenSize = { width: stdout.columns, height: stdout.rows };
+				const frame = renderPodaTerminalSafely(app.state, app.screenSize, app.layout);
 				// Home and overwrite: clearing first makes the screen blink.
 				stdout.write(`\x1b[H${frame.slice(0, stdout.rows).join("\r\n")}`);
 			});
@@ -517,11 +541,14 @@ export async function runPodaTerminalCli(args: readonly string[]): Promise<numbe
 			if (ended) return;
 			ended = true;
 			clearInterval(timer);
-			stdin.off("keypress", onKey);
+			if (flushTimer) clearTimeout(flushTimer);
+			process.off("exit", restoreTerminal);
+			stdin.off("data", onData);
+			keys.off("keypress", onKey);
 			stdout.off("resize", onResize);
 			stdin.setRawMode(false);
 			stdin.pause();
-			stdout.write("\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?1049l");
+			stdout.write(`\x1b[0m${MOUSE_OFF}\x1b[?2004l\x1b[?25h\x1b[?1049l`);
 			printPodaShutdownWarnings(warnings);
 			finish(warnings.length > 0 ? 1 : 0);
 			// Something that could not be stopped keeps handles open: do not wait for them.
@@ -549,16 +576,45 @@ export async function runPodaTerminalCli(args: readonly string[]): Promise<numbe
 			agents: idupiAgentPort(),
 			orchestrator: idupiOrchestratorPort(),
 			info: idupiInfoPort(),
+			insight: claudeInsightPort(),
 			branch: podaGitBranch(process.cwd()),
 			workingDir: process.cwd(),
 			draw,
 			quit: end,
 		});
-		const timer = setInterval(() => app?.tick(), 200);
-		emitKeypressEvents(stdin);
+		// Smooth while something moves; tick draws only then.
+		const timer = setInterval(() => app?.tick(), 70);
+		// The mouse reports are taken out before the parser of keys sees them.
+		const keys = new PassThrough();
+		const splitter = new PodaInputSplitter();
+		let flushTimer: NodeJS.Timeout | null = null;
+		// One queue, so that a click and the keys around it are handled in the order in which they came.
+		let queue: Promise<void> = Promise.resolve();
+		const typeKeys = (text: string): void => {
+			queue = queue.then(() => new Promise<void>((done) => keys.write(text, () => setImmediate(done))));
+		};
+		const onData = (chunk: string): void => {
+			for (const item of splitter.push(chunk)) {
+				if (item.kind === "text") typeKeys(item.text);
+				else {
+					const event = item.event;
+					queue = queue.then(() => app?.mouse(event));
+				}
+			}
+			if (flushTimer) clearTimeout(flushTimer);
+			flushTimer = splitter.holding
+				? setTimeout(() => {
+						const rest = splitter.flush();
+						if (rest) typeKeys(rest);
+					}, 80)
+				: null;
+		};
+		emitKeypressEvents(keys);
 		stdin.setRawMode(true);
+		stdin.setEncoding("utf8");
 		stdin.resume();
-		stdin.on("keypress", onKey);
+		stdin.on("data", onData);
+		keys.on("keypress", onKey);
 		stdout.on("resize", onResize);
 		draw();
 	});

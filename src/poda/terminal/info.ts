@@ -343,7 +343,7 @@ export function idupiInfoPort(options: { readonly home?: string } = {}): PodaInf
 			return readClaudeLines(join(claudeProjectDir(workingDir, home), `${id}.jsonl`), "end", 400_000)
 				.flatMap((record): PodaSessionMessage[] => {
 					const text = record.type === "user" || record.type === "assistant" ? claudeMessageText(record) : null;
-					return text ? [{ role: record.type as "user" | "assistant", text: redactSecretsInText(text.slice(0, 1500)) }] : [];
+					return text ? [{ role: record.type as "user" | "assistant", text: redactSecretsInText(text).slice(0, 1500) }] : [];
 				})
 				.slice(-8);
 		},

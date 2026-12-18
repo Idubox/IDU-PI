@@ -1,0 +1,340 @@
+/**
+ * PODA terminal — the extension that leaves Pi with one tool, `idu_do`, and checks every request before it leaves.
+ *
+ * Pi loads it with `-e` while every other extension, skill, template, MCP server and built-in tool is off. It registers `idu_do` in
+ * Pi's own process. Then, for each run:
+ * - before the run, the options of the prompt must be exactly those of a clean Pi: no prompt of its own, no extra section, guideline,
+ *   skill or context file, and `idu_do` as the only tool; and the prompt must be the text that PODA sent;
+ * - before each request, its tools must be `idu_do` alone, its one system prompt the one that Pi built for this run, and its messages
+ *   only what the run explains: the user's text first, then answers and tool results that Pi itself produced (their text is compared
+ *   with what Pi reported), never more than Pi produced.
+ * Anything else aborts the run, which Pi honours before the request leaves (measured), and the payload is emptied in case it still does.
+ * A record of each request is written to the session, where the host reads it.
+ */
+import { createHash } from "node:crypto";
+import { idupiAgentPort, type PodaAgentCall } from "./agents.js";
+import { callDelegateTool, PODA_DO_TOOL } from "./delegate-server.js";
+
+export const PODA_INVENTORY_ENTRY = "poda-inventory";
+export const PODA_VIOLATION_ENTRY = "poda-violation";
+
+interface PiApi {
+	registerTool(definition: Record<string, unknown>): void;
+	on(event: string, handler: (event: Record<string, unknown>, ctx: { abort?: () => void }) => unknown): void;
+	appendEntry(customType: string, data?: unknown): void;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+const sha = (text: string): string => createHash("sha256").update(text).digest("hex");
+
+/** Names of the tools of a provider request, whatever its shape: OpenAI functions, Anthropic tools, responses. */
+export function payloadToolNames(payload: unknown): string[] {
+	const tools = isRecord(payload) ? payload.tools : undefined;
+	if (!Array.isArray(tools)) return [];
+	return tools.map((tool) => {
+		const entry = isRecord(tool) ? tool : {};
+		const fn = isRecord(entry.function) ? entry.function : {};
+		return String(entry.name ?? fn.name ?? "?");
+	});
+}
+
+/** The system prompt of a request, to tell whether something changed it between requests. */
+export function payloadSystem(payload: unknown): string {
+	if (!isRecord(payload)) return "";
+	const first = (list: unknown): unknown => (Array.isArray(list) ? list.filter((message) => isRecord(message) && ["system", "developer"].includes(String(message.role))) : null);
+	return JSON.stringify([payload.system ?? null, payload.instructions ?? null, first(payload.messages), first(payload.input)]);
+}
+
+/** The options of the prompt of a clean Pi, as measured: anything else was added by someone. */
+export function cleanPromptOptions(options: unknown): string | null {
+	if (!isRecord(options)) return "sin opciones del prompt";
+	const empty = (value: unknown): boolean => value === undefined || value === null || value === "" || (Array.isArray(value) && value.length === 0) || (isRecord(value) && Object.keys(value).length === 0);
+	const selected = options.selectedTools;
+	if (!Array.isArray(selected) || selected.length !== 1 || selected[0] !== "idu_do") return `herramientas: ${Array.isArray(selected) ? selected.join(", ") : "?"}`;
+	for (const field of ["customPrompt", "forceSystemPrompt", "hiddenTools", "toolSnippets", "toolGuidelines", "promptGuidelines", "appendSystemPrompt", "sections"]) {
+		if (!empty(options[field])) return `el prompt trae «${field}»`;
+	}
+	for (const field of ["skills", "contextFiles"]) {
+		if (!Array.isArray(options[field])) return `no sé qué «${field}» lleva`;
+		if ((options[field] as unknown[]).length > 0) return `${field}: ${(options[field] as unknown[]).length}`;
+	}
+	return null;
+}
+
+interface Message {
+	readonly role: string;
+	/** Text of the message, for the checks of the prompt and of where an answer came from. */
+	readonly text: string;
+	/** Only text: no image, file or other block that the hash of the prompt would not cover. */
+	readonly onlyText: boolean;
+	/** Only results of tools: what the provider sends back after a tool call. */
+	readonly onlyToolResults: boolean;
+	readonly raw: string;
+	readonly item: Record<string, unknown>;
+}
+
+/** The conversation of a request, whatever its shape. Null when the shape is unknown: then nothing can be said and it is refused. */
+export function payloadMessages(payload: unknown): Message[] | null {
+	if (!isRecord(payload)) return null;
+	// Two conversations in one request: one of them would go unchecked.
+	if (Array.isArray(payload.messages) && Array.isArray(payload.input)) return null;
+	const list = Array.isArray(payload.messages) ? payload.messages : Array.isArray(payload.input) ? payload.input : null;
+	if (!list) return null;
+	const messages: Message[] = [];
+	for (const item of list) {
+		if (!isRecord(item)) return null;
+		const role = typeof item.role === "string" ? item.role : typeof item.type === "string" ? item.type : "?";
+		if (role === "system" || role === "developer") continue;
+		const content = item.content;
+		const blocks = Array.isArray(content) ? content.filter(isRecord) : [];
+		const text = textOf(content) || (typeof item.output === "string" ? item.output : "");
+		const onlyText = typeof content === "string" || (blocks.length === (Array.isArray(content) ? content.length : 0) && blocks.every((block) => block.type === "text" || block.type === "input_text"));
+		const onlyToolResults = blocks.length > 0 && blocks.every((block) => block.type === "tool_result");
+		messages.push({ role, text, onlyText, onlyToolResults, raw: JSON.stringify(item), item });
+	}
+	return messages;
+}
+
+/** The text of a content, whatever its shape: a string, or blocks of text, of output or of tool results. */
+export function textOf(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.flatMap((block): string[] => {
+			if (!isRecord(block)) return [];
+			if (typeof block.text === "string") return [block.text];
+			if (typeof block.output === "string") return [block.output];
+			if (block.content !== undefined) return [textOf(block.content)];
+			return [];
+		})
+		.join("");
+}
+
+/** The system prompt of a request when there is exactly one: null when there is none or more than one. */
+export function singleSystem(payload: unknown): string | null {
+	if (!isRecord(payload)) return null;
+	const found: string[] = [];
+	if (typeof payload.system === "string") found.push(payload.system);
+	else if (Array.isArray(payload.system)) found.push(textOf(payload.system));
+	if (typeof payload.instructions === "string") found.push(payload.instructions);
+	for (const list of [payload.messages, payload.input]) {
+		if (!Array.isArray(list)) continue;
+		for (const message of list) if (isRecord(message) && (message.role === "system" || message.role === "developer")) found.push(textOf(message.content));
+	}
+	return found.length === 1 ? found[0]! : null;
+}
+
+/** JSON with sorted keys, so that the same arguments compare equal whatever order they were written in. */
+export function canonical(value: unknown): string {
+	if (typeof value === "string") {
+		try {
+			return canonical(JSON.parse(value) as unknown);
+		} catch {
+			return JSON.stringify(value);
+		}
+	}
+	if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+	if (isRecord(value)) return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join(",")}}`;
+	return JSON.stringify(value ?? null);
+}
+
+export interface Call {
+	readonly id: string;
+	readonly name: string;
+	readonly args: string;
+}
+
+/** What Pi produced in a run, as it reported it: answers with their calls, and the results of those calls. */
+export interface Produced {
+	answers: { readonly text: string; readonly calls: readonly Call[]; readonly thinking: boolean }[];
+	results: { readonly id: string; readonly text: string }[];
+	/** Calls of the answers, for providers that send each call as an item of its own. */
+	calls: Call[];
+	thinking: number;
+}
+
+export const emptyProduced = (): Produced => ({ answers: [], results: [], calls: [], thinking: 0 });
+
+/** Records a message that Pi finished: an answer of the model or a result of a tool. */
+export function recordProduced(produced: Produced, message: Record<string, unknown>): void {
+	const blocks = Array.isArray(message.content) ? message.content.filter(isRecord) : [];
+	if (message.role === "assistant") {
+		const calls = blocks.filter((block) => block.type === "toolCall").map((block) => ({ id: String(block.id ?? ""), name: String(block.name ?? ""), args: canonical(block.arguments ?? {}) }));
+		const thinking = blocks.some((block) => block.type === "thinking");
+		produced.answers.push({ text: blocks.filter((block) => block.type === "text").map((block) => String(block.text ?? "")).join(""), calls, thinking });
+		produced.calls.push(...calls);
+		if (thinking) produced.thinking += 1;
+	} else if (message.role === "toolResult") {
+		produced.results.push({ id: String(message.toolCallId ?? ""), text: textOf(message.content) });
+	}
+}
+
+/** The calls of an assistant message of a request, whatever its shape. */
+function callsOf(item: Record<string, unknown>): Call[] {
+	const calls: Call[] = [];
+	if (Array.isArray(item.tool_calls)) {
+		for (const call of item.tool_calls.filter(isRecord)) {
+			const fn = isRecord(call.function) ? call.function : {};
+			calls.push({ id: String(call.id ?? ""), name: String(fn.name ?? ""), args: canonical(fn.arguments ?? {}) });
+		}
+	}
+	if (Array.isArray(item.content)) {
+		for (const block of item.content.filter(isRecord)) if (block.type === "tool_use") calls.push({ id: String(block.id ?? ""), name: String(block.name ?? ""), args: canonical(block.input ?? {}) });
+	}
+	return calls;
+}
+
+const sameCalls = (a: readonly Call[], b: readonly Call[]): boolean => a.length === b.length && a.every((call, index) => call.id === b[index]!.id && call.name === b[index]!.name && call.args === b[index]!.args);
+
+/**
+ * Takes from `produced` what the added messages of a request use, and says what could not be matched. All or nothing: a refused
+ * request takes nothing, so a correct retry still finds its evidence.
+ */
+export function matchAdded(produced: Produced, added: readonly Message[]): string | null {
+	const left: Produced = { answers: [...produced.answers], results: [...produced.results], calls: [...produced.calls], thinking: produced.thinking };
+	const take = <T>(list: T[], test: (item: T) => boolean): boolean => {
+		const at = list.findIndex(test);
+		if (at < 0) return false;
+		list.splice(at, 1);
+		return true;
+	};
+	for (const message of added) {
+		const item = message.item;
+		if (message.role === "assistant") {
+			const calls = callsOf(item);
+			const text = Array.isArray(item.content) ? item.content.filter(isRecord).filter((block) => block.type === "text").map((block) => String(block.text ?? "")).join("") : textOf(item.content);
+			if (!take(left.answers, (answer) => answer.text === text && sameCalls(answer.calls, calls))) return "una respuesta del modelo que Pi no produjo";
+			for (const call of calls) take(left.calls, (known) => known.id === call.id);
+		} else if (message.role === "tool" || message.role === "function_call_output") {
+			const id = String(item.tool_call_id ?? item.call_id ?? "");
+			if (!take(left.results, (result) => result.id === id && result.text === message.text)) return "un resultado de herramienta que Pi no produjo";
+		} else if (message.role === "user" && message.onlyToolResults) {
+			// Several results grouped in one message: each is matched on its own.
+			for (const block of (item.content as unknown[]).filter(isRecord)) {
+				const id = String(block.tool_use_id ?? "");
+				const text = textOf(block.content);
+				if (!take(left.results, (result) => result.id === id && result.text === text)) return "un resultado de herramienta que Pi no produjo";
+			}
+		} else if (message.role === "function_call") {
+			const call = { id: String(item.call_id ?? item.id ?? ""), name: String(item.name ?? ""), args: canonical(item.arguments ?? {}) };
+			if (!take(left.calls, (known) => known.id === call.id && known.name === call.name && known.args === call.args)) return "una llamada a herramienta que Pi no produjo";
+		} else if (message.role === "reasoning") {
+			if (left.thinking <= 0) return "un razonamiento que Pi no produjo";
+			left.thinking -= 1;
+		} else {
+			return "se añadió un mensaje que no es del modelo ni de idu_do";
+		}
+	}
+	Object.assign(produced, left);
+	return null;
+}
+
+/** What the model and the tool may add to a conversation between two requests of one run. */
+const ADDED_BY_THE_RUN = new Set(["assistant", "tool", "function_call", "function_call_output", "reasoning"]);
+
+function neutral(payload: unknown): unknown {
+	if (!isRecord(payload)) return payload;
+	const copy: Record<string, unknown> = { ...payload, tools: [] };
+	if ("messages" in copy) copy.messages = [{ role: "user", content: "." }];
+	if ("input" in copy) copy.input = ".";
+	if ("system" in copy) copy.system = "";
+	if ("instructions" in copy) copy.instructions = "";
+	return copy;
+}
+
+export default function podaIduDoExtension(pi: PiApi): void {
+	const env = process.env;
+	const active = new Set<PodaAgentCall>();
+	const expectedPrompt = env.PODA_PROMPT_SHA256 ?? "";
+	const resumed = env.PODA_RESUMED === "1";
+	const options = {
+		port: idupiAgentPort(),
+		workingDir: env.PODA_DO_CWD || process.cwd(),
+		clean: env.PODA_DO_CLEAN !== "0",
+		allowWrite: env.PODA_DO_WRITE === "1",
+		parent: `poda-terminal:${env.PODA_TERMINAL_ID ?? "unknown"}:${env.PODA_TURN_ID ?? "unknown"}`,
+		floor: env.PODA_DO_FLOOR === "critico" ? ("critico" as const) : ("normal" as const),
+		active,
+		started: { count: 0 },
+	};
+	pi.registerTool({
+		name: PODA_DO_TOOL.name,
+		label: PODA_DO_TOOL.name,
+		description: PODA_DO_TOOL.description,
+		parameters: PODA_DO_TOOL.inputSchema,
+		async execute(_id: string, params: unknown, signal?: AbortSignal) {
+			const stop = (): void => {
+				for (const call of active) call.cancel();
+			};
+			signal?.addEventListener("abort", stop, { once: true });
+			try {
+				const result = await callDelegateTool(params, options);
+				const text = result.content.map((part) => part.text).join("\n");
+				if (result.isError) throw new Error(text);
+				return { content: [{ type: "text", text }], details: {} };
+			} finally {
+				signal?.removeEventListener("abort", stop);
+			}
+		},
+	});
+	/** Why the run is not clean, from what was seen before it started. Null: nothing seen yet, which is not clean either. */
+	let runProblem: string | null = "el arranque no pasó por PODA";
+	pi.on("before_agent_start", (event) => {
+		const problem = cleanPromptOptions(event.systemPromptOptions);
+		const prompt = typeof event.prompt === "string" ? event.prompt : "";
+		runProblem = problem ?? (event.messageType !== "user" ? "la ejecución no la empezó un mensaje" : !expectedPrompt || sha(prompt) !== expectedPrompt ? "el mensaje no es el que envió PODA" : null);
+		builtSystem = typeof event.systemPrompt === "string" ? event.systemPrompt : null;
+		return undefined;
+	});
+	/** The system prompt that Pi built for the run, as it was handed to this extension. */
+	let builtSystem: string | null = null;
+	/** Texts of what Pi itself produced during the run and has not yet been seen in a request: answers and tool results. */
+	const produced = emptyProduced();
+	pi.on("message_end", (event) => {
+		if (isRecord(event.message)) recordProduced(produced, event.message);
+		return undefined;
+	});
+	let firstSystem: string | null = null;
+	let previous: Message[] | null = null;
+	pi.on("before_provider_request", (event, ctx) => {
+		const tools = payloadToolNames(event.payload);
+		const system = payloadSystem(event.payload);
+		const messages = payloadMessages(event.payload);
+		let problem: string | null = runProblem;
+		if (!problem && (tools.length !== 1 || tools[0] !== "idu_do")) problem = `herramientas: ${tools.join(", ") || "ninguna"}`;
+		if (!problem && !messages) problem = "no reconozco la forma de la petición";
+		// One system prompt, and it is the one that Pi built: nothing added beside it, nothing changed in it.
+		const single = singleSystem(event.payload);
+		if (!problem && (single === null || builtSystem === null || single !== builtSystem)) problem = single === null ? "la petición no trae un único prompt de sistema" : "el prompt del sistema no es el que construyó Pi";
+		if (!problem && messages) {
+			if (previous === null) {
+				const last = messages.at(-1);
+				if (!last || last.role !== "user" || !last.onlyText || sha(last.text) !== expectedPrompt) problem = "el último mensaje no es el que envió PODA";
+				else if (!resumed && messages.length !== 1) problem = `la conversación nueva trae ${messages.length - 1} mensajes de más`;
+			} else {
+				const kept = previous.every((message, index) => messages[index]?.raw === message.raw);
+				const added = messages.slice(previous.length);
+				if (!kept) problem = "cambió la conversación anterior";
+				else if (added.some((message) => !ADDED_BY_THE_RUN.has(message.role) && !(message.role === "user" && message.onlyToolResults))) problem = "se añadió un mensaje que no es del modelo ni de idu_do";
+				// Every added message must be something that Pi produced in this run, once: an answer by its text and its calls, a result by
+				// the id of its call and its text.
+				else problem = matchAdded(produced, added);
+			}
+		}
+		if (!problem && firstSystem !== null && system !== firstSystem) problem = "el prompt del sistema cambió durante la sesión";
+		const first = firstSystem === null;
+		if (first) firstSystem = system;
+		// A refused request is not a baseline: the next one is compared with the last request that was let through.
+		if (messages && problem === null) previous = messages;
+		if (first) pi.appendEntry(PODA_INVENTORY_ENTRY, { tools, systemChars: system.length, clean: problem === null, problem });
+		else if (problem) pi.appendEntry(PODA_VIOLATION_ENTRY, { tools, problem });
+		if (problem === null) return undefined;
+		// Aborting stops the request before it leaves; the empty payload is for the case that it did not.
+		ctx.abort?.();
+		return neutral(event.payload);
+	});
+	pi.on("session_shutdown", () => {
+		for (const call of active) call.cancel();
+		return undefined;
+	});
+}

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { emitKeypressEvents } from "node:readline";
 import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
@@ -13,16 +14,19 @@ import { type PodaAgentCall, type PodaAgentInfo, type PodaAgentReply, resolvePod
 import { editPodaInput, parsePodaChatInput, podaTypedText } from "../src/poda/terminal/chat.js";
 import { PODA_COMMANDS } from "../src/poda/terminal/conversation.js";
 import { callDelegateTool, containedPath, PODA_DO_TOOL, runDelegateServer } from "../src/poda/terminal/delegate-server.js";
-import { buildSplash, DUCK_WIDTH, lettersWidth, splashScale, SPLASH_MS } from "../src/poda/terminal/duck.js";
+import { buildSplash, DUCK_WIDTH, lettersWidth, splashScale, SPLASH_BOB_MS, SPLASH_MS, splashWidth } from "../src/poda/terminal/duck.js";
+import { decodeMouse, PodaInputSplitter, type PodaInputItem, type PodaMouseEvent } from "../src/poda/terminal/input.js";
+import { claudeInsightArgs, insightPrompt, parseInsight, type PodaInsight } from "../src/poda/terminal/insight.js";
 import { claudeProjectDir, idupiInfoPort, readBounded } from "../src/poda/terminal/info.js";
 import { PodaKeyStore } from "../src/poda/terminal/keys.js";
 import { captureConsole, type PodaAgentPort } from "../src/poda/terminal/agents.js";
+import podaIduDoExtension, { canonical, cleanPromptOptions, emptyProduced, matchAdded, payloadMessages, payloadToolNames, recordProduced, type Produced } from "../src/poda/terminal/pi-idu-do.js";
 import { killProcessTreeAsync, killRecordedProcess, PodaLineBuffer, processStartTime } from "../src/poda/terminal/process-kill.js";
 import { PODA_POWERSHELL_PATH } from "../src/poda/terminal/keys.js";
-import { claudeCleanArgs, idupiOrchestratorPort, type PodaOrchestratorReply, podaEffortsFor, readClaudeStreamLine, writeIduDoMcpConfig, newClaudeStreamState, claudeInitViolations, type ClaudeStreamState } from "../src/poda/terminal/orchestrator.js";
+import { parsePiModels, piCleanArgs, readPiStreamLine, PODA_PI_EXTENSION, claudeCleanArgs, idupiOrchestratorPort, type PodaOrchestratorReply, podaEffortsFor, readClaudeStreamLine, writeIduDoMcpConfig, newClaudeStreamState, claudeInitViolations, type ClaudeStreamState } from "../src/poda/terminal/orchestrator.js";
 import { authorizePodaMission } from "../src/poda/terminal/launch.js";
 import { applyPodaMissionEvent, createPodaMissionView, listPodaPreparedMissions, listPodaRecordedMissions, type PodaPreparedMission } from "../src/poda/terminal/model.js";
-import { cleanPodaText, podaTextWidth, renderPodaTerminal, renderPodaTerminalSafely, type PodaChatState, type PodaTerminalState } from "../src/poda/terminal/render.js";
+import { cleanPodaText, newPodaLayout, podaTextWidth, renderPodaTerminal, renderPodaTerminalSafely, selectedText, type PodaChatState, type PodaLayout, type PodaPane, type PodaTerminalState } from "../src/poda/terminal/render.js";
 
 const KEY = "ficticia-0123456789-abcdef";
 const folder = (t: TestContext): string => {
@@ -63,7 +67,9 @@ interface SentToAgent {
 	readonly clean: boolean;
 }
 
-function harness(options: { readonly registered?: boolean; readonly mission?: PodaPreparedMission; readonly authorize?: PodaTerminalDeps["authorize"]; readonly agents?: readonly PodaAgentInfo[]; readonly revealFails?: boolean } = {}) {
+function harness(options: { readonly registered?: boolean; readonly mission?: PodaPreparedMission; readonly authorize?: PodaTerminalDeps["authorize"]; readonly agents?: readonly PodaAgentInfo[]; readonly revealFails?: boolean; readonly noInsight?: boolean } = {}) {
+	const insightAsks: (readonly { role: "user" | "assistant"; text: string }[])[] = [];
+	const insightAnswers: ((value: PodaInsight | null) => void)[] = [];
 	const fake = {
 		runs: [] as PodaRunInfo[],
 		changes: [] as PodaChange[],
@@ -120,6 +126,16 @@ function harness(options: { readonly registered?: boolean; readonly mission?: Po
 		},
 		workingDir: "carpeta",
 		stopDeadlineMs: 60,
+		...(options.noInsight ? {} : {
+			insight: {
+				ask: (history: readonly { role: "user" | "assistant"; text: string }[]) => {
+					insightAsks.push(history);
+					let cancelled = false;
+					const done = new Promise<PodaInsight | null>((finish) => insightAnswers.push((value) => finish(cancelled ? null : value)));
+					return { cancel: () => void (cancelled = true), done };
+				},
+			},
+		}),
 		branch: "feat/prueba",
 		info: {
 			status: async () => ["Flota activa: default"],
@@ -191,7 +207,20 @@ function harness(options: { readonly registered?: boolean; readonly mission?: Po
 		await settle();
 	};
 	const chat = () => app!.state.chat;
-	return { app, fake, goHome, say, answer, sent, asked, quitWarnings, orchestrate, chat, orchestratorCancels: () => orchestratorCancels, agentCancels: () => agentCancels, screen, calls, screens, type, settle, finish: () => finish({ status: "completed", reasons: [] }), count: () => ({ cancels, quits }) };
+	const draw = (width = 150, height = 40): string[] => {
+		app!.screenSize = { width, height };
+		return renderPodaTerminal(app!.state, { width, height }, app!.layout);
+	};
+	const mouse = async (kind: PodaMouseEvent["kind"], row: number, col: number) => {
+		app!.mouse({ kind, row, col, button: 0, shift: false });
+		await settle();
+		draw();
+	};
+	const insight = async (value: PodaInsight | null) => {
+		insightAnswers.shift()!(value);
+		await settle();
+	};
+	return { app, draw, mouse, insight, insightAsks, fake, goHome, say, answer, sent, asked, quitWarnings, orchestrate, chat, orchestratorCancels: () => orchestratorCancels, agentCancels: () => agentCancels, screen, calls, screens, type, settle, finish: () => finish({ status: "completed", reasons: [] }), count: () => ({ cancels, quits }) };
 }
 
 test("PODA terminal: the registered key is read back, replaced and removed, and never appears in its file", (t) => {
@@ -1289,9 +1318,10 @@ test("PODA terminal: the server of idu_do answers the handshake, several calls a
 	release();
 });
 
-test("PODA terminal: the duck swims across, the word appears behind it, and the frame has the width it should", () => {
-	assert.equal(splashScale(lettersWidth(2) + 2 + DUCK_WIDTH), 2);
-	assert.equal(splashScale(lettersWidth(1) + 2 + DUCK_WIDTH), 1);
+test("PODA terminal: the duck swims in from outside, the word fades in behind it with its shadow, and the picture stays still at the end", () => {
+	assert.equal(splashScale(lettersWidth(3) + 3 + DUCK_WIDTH), 3);
+	assert.equal(splashScale(lettersWidth(2) + 3 + DUCK_WIDTH), 2);
+	assert.equal(splashScale(lettersWidth(1) + 3 + DUCK_WIDTH), 1);
 	assert.equal(splashScale(DUCK_WIDTH), 0);
 	assert.equal(splashScale(DUCK_WIDTH - 1), null);
 	assert.deepEqual(buildSplash(DUCK_WIDTH - 1, 0), []);
@@ -1299,20 +1329,28 @@ test("PODA terminal: the duck swims across, the word appears behind it, and the 
 		const rows = buildSplash(width, at);
 		return Array.from({ length: width }, (_, column) => rows.slice(0, -1).filter((row) => row[column]!.char !== " ").length);
 	};
-	for (const width of [DUCK_WIDTH, 70, 100]) for (const at of [0, 500, 1500, SPLASH_MS, SPLASH_MS * 3]) assert.ok(buildSplash(width, at).every((row) => row.length === width));
-	const start = lit(100, 0);
+	for (const width of [DUCK_WIDTH, 70, 100, 130]) for (const at of [0, 500, 1500, SPLASH_MS, SPLASH_MS * 3]) assert.ok(buildSplash(width, at).every((row) => row.length === width));
+	assert.ok(lit(100, 0).every((count) => count === 0), "at the start the duck is still outside the picture");
+	const word = lettersWidth(2);
 	const end = lit(100, SPLASH_MS);
-	assert.ok(start.slice(30).every((count) => count === 0), "at the start only the duck is on the page, at the left");
-	const wordColumns = lettersWidth(2);
-	assert.ok(end.slice(0, wordColumns).filter((count) => count > 0).length > wordColumns / 2, "at the end the word is there");
-	const middle = lit(100, SPLASH_MS * 0.2);
-	assert.ok(middle.slice(0, wordColumns).filter((count) => count > 0).length < end.slice(0, wordColumns).filter((count) => count > 0).length, "half way only a part of it shows");
-	assert.deepEqual(buildSplash(100, SPLASH_MS), buildSplash(100, SPLASH_MS * 9), "after the swim the frame stays");
+	assert.ok(end.slice(0, word).filter((count) => count > 0).length > word / 2, "at the end the word is there");
+	assert.ok(end.slice(word + 3).some((count) => count > 0), "and the duck is to its right");
+	const early = lit(100, SPLASH_MS * 0.15);
+	assert.ok(early.slice(0, word).filter((count) => count > 0).length < end.slice(0, word).filter((count) => count > 0).length, "half way only a part of it shows");
+	// The letters brighten from the dark as the duck passes: a column just revealed is darker than one revealed long ago.
+	const brightness = (rows: ReturnType<typeof buildSplash>, column: number): number => Math.max(0, ...rows.map((row) => (row[column]!.fg ? row[column]!.fg![0] + row[column]!.fg![1] + row[column]!.fg![2] : 0)));
+	const midway = buildSplash(100, SPLASH_MS * 0.35);
+	const litColumns = lit(100, SPLASH_MS * 0.35).map((count, column) => [count, column] as const).filter(([count, column]) => count > 0 && column < word).map(([, column]) => column);
+	assert.ok(brightness(midway, litColumns[0]!) >= brightness(midway, litColumns.at(-1)!), "the newest columns are the darkest");
+	const still = SPLASH_MS + SPLASH_BOB_MS + 10;
+	assert.deepEqual(buildSplash(100, still).slice(0, -1), buildSplash(100, still + 5_000).slice(0, -1), "after the bobbing the picture stays");
+	assert.equal(splashWidth(100), lettersWidth(2) + 3 + DUCK_WIDTH);
+	assert.equal(splashWidth(10), 0);
 });
 
 test("PODA terminal: a session that begins shows the duck, the first message ends it, and a new one clears the old conversation", async () => {
 	const h = harness();
-	const wide = () => plain(renderPodaTerminal(h.app.state, { width: 140, height: 40 }));
+	const wide = () => plain(renderPodaTerminal({ ...h.app.state, nowMs: h.chat().splashAt + 2_500 }, { width: 140, height: 40 }));
 	assert.equal(h.chat().fresh, true);
 	assert.match(wide(), /[▀▄█]{3}/, "the duck is drawn");
 	const frame = renderPodaTerminal(h.app.state, { width: 140, height: 40 });
@@ -1344,7 +1382,7 @@ test("PODA terminal: the fleet starts folded, opens with agent, CLI and model in
 	assert.doesNotMatch(side(), /work-40/);
 	for (let step = 0; step < 14; step++) await h.app.press(undefined, { name: "down", meta: true });
 	assert.match(side(), /work-3\d/, "the list scrolls");
-	assert.match(side(), /de 40   Alt\+↑↓ desplaza/);
+	assert.match(side(), /de 40   rueda o Alt\+↑↓/);
 	await h.app.press("f", { name: "f", meta: true });
 	assert.match(side(), /▸ FLOTA IDU-PI/);
 	await h.app.press("b", { name: "b", meta: true });
@@ -1886,4 +1924,436 @@ test("PODA terminal: a transcript has to say that it is this folder's, an unknow
 		assert.equal(readBounded(file, "start", cut).text.includes("\uFFFD"), false, `start ${cut}`);
 		assert.equal(readBounded(file, "end", cut).text.includes("\uFFFD"), false, `end ${cut}`);
 	}
+});
+
+test("PODA terminal: input is read in order, a mouse report cut between chunks waits for its end, and inside a paste nothing is a click", () => {
+	assert.deepEqual(decodeMouse(0, 10, 5, "M"), { row: 4, col: 9, button: 0, shift: false, kind: "press" });
+	assert.equal(decodeMouse(32, 1, 1, "M").kind, "drag");
+	assert.equal(decodeMouse(0, 1, 1, "m").kind, "release");
+	assert.equal(decodeMouse(64, 1, 1, "M").kind, "wheel-up");
+	assert.equal(decodeMouse(65, 1, 1, "M").kind, "wheel-down");
+	assert.equal(decodeMouse(4, 1, 1, "M").shift, true);
+	const shape = (items: readonly PodaInputItem[]) => items.map((item) => (item.kind === "text" ? item.text : `<${item.event.kind} ${item.event.row},${item.event.col}>`));
+	const splitter = new PodaInputSplitter();
+	assert.deepEqual(shape(splitter.push("ab\x1b[<0;3;4Mc\x1b[<3")), ["ab", "<press 3,2>", "c"], "in the order they came");
+	assert.equal(splitter.holding, true);
+	assert.deepEqual(shape(splitter.push("2;5;6Md\x1b[A")), ["<drag 5,4>", "d\x1b[A"]);
+	for (const cut of ["\x1b", "\x1b[", "\x1b[<", "\x1b[<0;1"]) {
+		const pieces = new PodaInputSplitter();
+		const first = shape(pieces.push(`x${cut}`));
+		assert.deepEqual([first, pieces.holding], [["x"], true], JSON.stringify(cut));
+		assert.deepEqual(shape(pieces.push("\x1b[<0;1;1M".slice(cut.length))), ["<press 0,0>"], JSON.stringify(cut));
+	}
+	const held = new PodaInputSplitter();
+	held.push("\x1b[<0;9");
+	assert.equal(held.flush(), "", "half a mouse report is dropped, never typed");
+	held.push("\x1b");
+	assert.equal(held.flush(), "\x1b", "a lone Escape is a key");
+	const paste = new PodaInputSplitter();
+	assert.deepEqual(shape(paste.push("\x1b[200~hola\x1b[<0;5;5M")), ["\x1b[200~hola\x1b[<0;5;5M"], "a click inside a paste is text");
+	assert.equal(paste.pasting, true);
+	assert.deepEqual(shape(paste.push("más\x1b[201~\x1b[<0;2;2M")), ["más\x1b[201~", "<press 1,1>"], "after the paste the mouse counts again");
+});
+
+test("PODA terminal: a selection copies the text of one pane only, without the frame of the message, and a cut paragraph comes back whole", () => {
+	const pane: PodaPane = {
+		name: "chat", top: 2, left: 2, width: 80, height: 10, first: 0,
+		rows: [
+			{ text: "19:18:47 claude    Delegué a explore-1 una lectura", gutter: 19, continues: false },
+			{ text: "                   del repositorio entero.", gutter: 19, continues: true },
+			{ text: "                   Segundo párrafo.", gutter: 19, continues: false },
+		],
+	};
+	assert.equal(selectedText(pane, { pane: "chat", anchor: { row: 0, col: 19 }, focus: { row: 2, col: 60 } }), "Delegué a explore-1 una lectura del repositorio entero.\nSegundo párrafo.");
+	assert.equal(selectedText(pane, { pane: "chat", anchor: { row: 2, col: 60 }, focus: { row: 0, col: 0 } }), "Delegué a explore-1 una lectura del repositorio entero.\nSegundo párrafo.", "backwards is the same, and across rows the hour is left out");
+	assert.equal(selectedText(pane, { pane: "chat", anchor: { row: 0, col: 0 }, focus: { row: 0, col: 15 } }), "19:18:47 claude", "on one row what is chosen is what you get");
+	assert.equal(selectedText(pane, { pane: "chat", anchor: { row: 0, col: 27 }, focus: { row: 0, col: 34 } }), "a explor");
+});
+
+test("PODA terminal: dragging in the conversation selects only there, paints only there, and copies what it covers when released", async () => {
+	const h = harness();
+	await h.say("hola");
+	await h.orchestrate({ text: "Primera línea de la respuesta que es larga y que el usuario quiere copiar entera sin el panel de al lado" });
+	h.draw();
+	const pane = h.app.layout.panes.find((candidate) => candidate.name === "chat")!;
+	const row = pane.rows.findIndex((candidate) => candidate.text.includes("Primera línea"));
+	assert.ok(row >= 0);
+	const screenRow = pane.top + row - pane.first;
+	await h.mouse("press", screenRow, pane.left + 19);
+	await h.mouse("drag", screenRow + 1, pane.left + pane.width + 20);
+	assert.equal(h.chat().selection!.pane, "chat");
+	const frame = h.draw();
+	const side = h.app.layout.panes.find((candidate) => candidate.name === "side")!;
+	const highlighted = (line: string) => line.includes("\x1b[48;2;92;70;176m");
+	assert.ok(highlighted(frame[screenRow]!), "the selected row of the conversation is painted");
+	const sideCells = (line: string) => {
+		// Everything after the conversation box: the inspector of that row.
+		const at = line.lastIndexOf("╮") >= 0 ? line.lastIndexOf("╮") : line.indexOf("││");
+		return line.slice(line.indexOf("││") >= 0 ? line.indexOf("││") : at);
+	};
+	assert.equal(highlighted(sideCells(frame[screenRow]!)), false, "the inspector beside it is not");
+	assert.ok(side.left > pane.left + pane.width);
+	await h.mouse("release", screenRow + 1, pane.left + pane.width + 20);
+	await h.settle();
+	assert.equal(h.fake.copied.length, 1);
+	assert.match(h.fake.copied[0]!, /^Primera línea de la respuesta/);
+	assert.doesNotMatch(h.fake.copied[0]!, /ORQUESTADOR|TRABAJANDO|Terminal\s+claude|│/, "nothing of the inspector or the borders");
+	assert.match(h.app.state.notice!, /Copiado: \d+ caracteres/);
+	await h.app.press("x", { name: "x" });
+	assert.equal(h.chat().selection, null, "a key clears the selection");
+	await h.mouse("press", screenRow, pane.left + 3);
+	await h.mouse("release", screenRow, pane.left + 3);
+	assert.equal(h.fake.copied.length, 1, "a click without dragging copies nothing");
+});
+
+test("PODA terminal: a click on ▸ unfolds, on an agent at work opens its terminal, on the chips opens their list, and the wheel scrolls where it is", async () => {
+	const h = harness();
+	h.fake.runs = [RUN()];
+	h.app.tick();
+	h.app.tick();
+	await h.settle();
+	h.draw();
+	const hit = (kind: string, extra: (action: Record<string, unknown>) => boolean = () => true) => h.app.layout.hits.find((candidate) => candidate.action.kind === kind && extra(candidate.action as unknown as Record<string, unknown>))!;
+	const fleet = hit("fold", (action) => action.section === "fleet");
+	await h.mouse("press", fleet.row, fleet.col + 1);
+	assert.equal(h.chat().inspector.fleetOpen, true);
+	const agent = hit("agent", (action) => action.slot === "work-2");
+	await h.mouse("press", agent.row, agent.col + 2);
+	assert.equal(h.chat().agent, "work-2");
+	const changes = hit("fold", (action) => action.section === "changes");
+	await h.mouse("press", changes.row, changes.col);
+	assert.equal(h.chat().inspector.changesOpen, true);
+	const run = hit("run");
+	await h.mouse("press", run.row, run.col + 1);
+	assert.equal(h.chat().viewer!.runId, RUN().runId);
+	await h.app.press(undefined, { name: "escape" });
+	h.draw();
+	const model = hit("chip", (action) => action.chip === "model");
+	await h.mouse("press", model.row, model.col);
+	assert.equal(h.chat().picker!.kind, "model");
+	const option = h.app.layout.hits.find((candidate) => candidate.action.kind === "picker" && (candidate.action as { id: string }).id === "haiku")!;
+	await h.mouse("press", option.row, option.col + 3);
+	assert.equal(h.chat().orchestrator.model, "haiku", "a click on an option chooses it");
+	const effort = hit("chip", (action) => action.chip === "effort");
+	await h.mouse("press", effort.row, effort.col + 1);
+	assert.equal(h.chat().picker!.kind, "effort");
+	await h.mouse("wheel-down", effort.row - 10, 10);
+	assert.equal(h.chat().picker!.index, 1, "the wheel moves through a list");
+	await h.app.press(undefined, { name: "escape" });
+	const cli = hit("chip", (action) => action.chip === "cli");
+	await h.mouse("press", cli.row, cli.col + 2);
+	assert.equal(h.chat().picker!.kind, "cli");
+	await h.app.press(undefined, { name: "escape" });
+	await h.say("/principal");
+	for (let n = 0; n < 30; n++) await h.say(`mensaje ${n}`), await h.orchestrate();
+	h.draw();
+	const chat = h.app.layout.panes.find((candidate) => candidate.name === "chat")!;
+	await h.mouse("wheel-up", chat.top + 2, chat.left + 5);
+	assert.equal(h.chat().scroll, 3);
+	await h.mouse("wheel-down", chat.top + 2, chat.left + 5);
+	assert.equal(h.chat().scroll, 0);
+	const side = h.app.layout.panes.find((candidate) => candidate.name === "side")!;
+	await h.mouse("wheel-down", side.top + 2, side.left + 2);
+	assert.equal(h.chat().inspector.scroll, 3, "over the inspector the wheel scrolls the inspector");
+	await h.type("/mo");
+	h.draw();
+	const menu = h.app.layout.hits.find((candidate) => candidate.action.kind === "menu")!;
+	await h.mouse("press", menu.row, menu.col + 1);
+	assert.equal(h.chat().picker!.kind, "model", "a click on the menu runs that command");
+});
+
+test("PODA terminal: dragging past the edge of the conversation scrolls it, and every frame records hits inside the screen", async () => {
+	const h = harness();
+	for (let n = 0; n < 40; n++) await h.say(`línea ${n}`), await h.orchestrate();
+	h.draw();
+	const chat = h.app.layout.panes.find((candidate) => candidate.name === "chat")!;
+	await h.mouse("press", chat.top + 3, chat.left + 20);
+	await h.mouse("drag", chat.top - 1, chat.left + 20);
+	await h.mouse("drag", chat.top - 1, chat.left + 20);
+	assert.equal(h.chat().scroll, 2);
+	await h.mouse("release", chat.top - 1, chat.left + 20);
+	for (const [width, height] of [[60, 16], [100, 30], [150, 40]] as const) {
+		const layout: PodaLayout = newPodaLayout();
+		const frame = renderPodaTerminal(h.app.state, { width, height }, layout);
+		for (const hit of layout.hits) assert.ok(hit.row >= 0 && hit.row < frame.length && hit.col >= 0 && hit.col + hit.width <= width, `${JSON.stringify(hit)} at ${width}x${height}`);
+		for (const pane of layout.panes) assert.ok(pane.top + pane.height <= frame.length && pane.left + pane.width <= width);
+	}
+});
+
+test("PODA terminal: after an answer a line sums up the session and a grey suggestion waits in the editor; Tab takes it", async () => {
+	const h = harness();
+	await h.say("revisa el lanzador");
+	await h.orchestrate({ text: "Revisé el lanzador: está bien." });
+	assert.deepEqual(h.insightAsks[0]!.map((message) => message.role), ["user", "assistant"]);
+	await h.insight({ recap: "Revisaste el lanzador de PODA", suggestion: "ahora prueba la cancelación", costUsd: 0.0007 });
+	assert.deepEqual([h.chat().recap, h.chat().suggestion], ["Revisaste el lanzador de PODA", "ahora prueba la cancelación"]);
+	const frame = plain(h.draw());
+	assert.match(frame, /◇ Revisaste el lanzador de PODA/);
+	assert.match(frame, /❯ ▌ahora prueba la cancelación\s+Tab/);
+	assert.ok(h.chat().cost > 0);
+	await h.app.press("\t", { name: "tab" });
+	assert.equal(h.chat().editor.text, "ahora prueba la cancelación");
+	await h.app.press("\r", { name: "return" });
+	assert.equal(h.asked.at(-1)!.text, "ahora prueba la cancelación");
+	assert.equal(h.chat().suggestion, null, "sending clears it");
+	await h.orchestrate();
+	await h.say("/nueva");
+	await h.insight({ recap: "vieja", suggestion: "vieja", costUsd: null });
+	assert.deepEqual([h.chat().recap, h.chat().suggestion], [null, null], "an answer for a conversation that was cleared is not shown");
+	await h.say("/sugerencias");
+	assert.equal(h.chat().insights, false);
+	await h.say("otra");
+	await h.orchestrate();
+	assert.equal(h.insightAsks.length, 2, "off: nothing is asked");
+	const none = harness({ noInsight: true });
+	assert.equal(none.chat().insights, false);
+	await none.say("/sugerencias");
+	assert.match(none.chat().entries.at(-1)!.text, /no tiene con qué/);
+});
+
+test("PODA terminal: the call for the summary reads only the last messages, redacted, asks for JSON, and starts clean and unsaved", () => {
+	const secret = `${"AKIA"}${"IOSFODNN7EXAMPLQ"}`;
+	const prompt = insightPrompt([...Array.from({ length: 10 }, (_, index) => ({ role: "user" as const, text: `mensaje ${index}` })), { role: "assistant", text: `la clave ${secret} ${"x".repeat(3000)}` }]);
+	assert.equal(prompt.includes(secret), false);
+	assert.equal(prompt.includes("mensaje 0"), false, "only the last six");
+	assert.ok(prompt.includes("mensaje 9"));
+	assert.ok(prompt.length < 6_000);
+	assert.deepEqual(parseInsight('texto {"resumen": "  Hecho   algo ", "siguiente": "sigue"} fin'), { recap: "Hecho algo", suggestion: "sigue" });
+	assert.equal(parseInsight("sin json"), null);
+	assert.equal(parseInsight('{"resumen": 5}'), null);
+	assert.equal(parseInsight(`{"resumen": "${"a".repeat(500)}", "siguiente": ""}`)!.recap.length, 140);
+	const args = claudeInsightArgs("p", "cfg.json");
+	for (const flag of ["--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands"]) assert.ok(args.includes(flag), flag);
+	assert.equal(args[args.indexOf("--tools") + 1], "");
+	assert.equal(args[args.indexOf("--setting-sources") + 1], "");
+	assert.equal(args[args.indexOf("--model") + 1], "haiku");
+});
+
+const FAKE_PI = join(process.cwd(), "test", "poda-terminal-fake-pi.mjs");
+
+function fakePiOrchestrator(t: TestContext, scenario: string, cli: "pi" | "gentle-shell" = "pi") {
+	const home = folder(t);
+	const previous = { home: process.env.IDU_HOME, scenario: process.env.FAKE_SCENARIO, worker: process.env.IDU_WORKER };
+	process.env.IDU_HOME = home;
+	process.env.FAKE_SCENARIO = scenario;
+	delete process.env.IDU_WORKER;
+	t.after(() => {
+		for (const [name, value] of [["IDU_HOME", previous.home], ["FAKE_SCENARIO", previous.scenario], ["IDU_WORKER", previous.worker]] as const) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+	});
+	const port = idupiOrchestratorPort({ launcher: (args) => ({ command: process.execPath, args: [FAKE_PI, ...args] }) });
+	return { home, send: (sessionId: string | null = null, extra: Record<string, unknown> = {}) => port.send({ config: { cli, profile: "principal", model: "commandcode/deepseek/deepseek-v4.1-flash", effort: "high" }, text: "hola", sessionId, workingDir: home, onActivity: () => {}, terminalId: "ab12", turnId: "3", allowWrite: false, dataFloor: "critico", ...extra }) };
+}
+
+test("PODA terminal: Pi is opened with its extension only, one tool and nothing else; gentle-shell gets the same after its separator", () => {
+	const args = piCleanArgs({ config: { cli: "pi", profile: "principal", model: "commandcode/deepseek/deepseek-v4.1-flash", effort: "high" }, text: "--no-tools hola", sessionId: "s-1", extensionPath: "ext.js" });
+	for (const flag of ["--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files", "--no-mcp", "--no-builtin-tools", "--no-approve"]) assert.ok(args.includes(flag), flag);
+	assert.deepEqual(args.slice(args.indexOf("-e"), args.indexOf("-e") + 2), ["-e", "ext.js"]);
+	assert.equal(args.filter((arg) => arg === "-e").length, 1, "one extension: PODA's");
+	assert.equal(args[args.indexOf("--tools") + 1], "idu_do");
+	assert.equal(args[args.indexOf("--model") + 1], "commandcode/deepseek/deepseek-v4.1-flash");
+	assert.equal(args[args.indexOf("--thinking") + 1], "high");
+	assert.equal(args[args.indexOf("--session-id") + 1], "s-1");
+	assert.deepEqual(args.slice(-2), ["--", "--no-tools hola"], "the message is after --, so it is never read as a flag");
+	const auto = piCleanArgs({ config: { cli: "pi", profile: "principal", model: "auto", effort: "auto" }, text: "x", sessionId: "s", extensionPath: "e" });
+	assert.equal(auto.includes("--model") || auto.includes("--thinking"), false);
+	const gentle = piCleanArgs({ config: { cli: "gentle-shell", profile: "principal", model: "auto", effort: "auto" }, text: "x", sessionId: "s", extensionPath: "e" });
+	assert.equal(gentle[0], "--");
+	assert.deepEqual(gentle.slice(1), auto);
+	assert.match(PODA_PI_EXTENSION.replaceAll("\\", "/"), /dist\/src\/poda\/terminal\/pi-idu-do\.js$/);
+	assert.deepEqual(parsePiModels("provider  model  context\nopencode-go  deepseek-v4.1-flash  128K\ncommandcode  deepseek/deepseek-v4.1-flash  128K\n\nbasura", { provider: "commandcode", model: "deepseek/deepseek-v4.1-flash" }), ["commandcode/deepseek/deepseek-v4.1-flash", "opencode-go/deepseek-v4.1-flash"]);
+});
+
+const CLEAN_OPTIONS = { selectedTools: ["idu_do"], hiddenTools: [], toolSnippets: {}, toolGuidelines: {}, promptGuidelines: [], appendSystemPrompt: "", sections: {}, model: { id: "m" }, cwd: "c", contextFiles: [], skills: [] };
+
+function loadExtension(prompt: string, resumed = false) {
+	const previous = { sha: process.env.PODA_PROMPT_SHA256, resumed: process.env.PODA_RESUMED };
+	process.env.PODA_PROMPT_SHA256 = createHash("sha256").update(prompt).digest("hex");
+	process.env.PODA_RESUMED = resumed ? "1" : "0";
+	const tools: Record<string, unknown>[] = [];
+	const handlers = new Map<string, (event: Record<string, unknown>, ctx: { abort?: () => void }) => unknown>();
+	const entries: [string, Record<string, unknown>][] = [];
+	try {
+		podaIduDoExtension({ registerTool: (tool) => void tools.push(tool), on: (event, handler) => void handlers.set(event, handler), appendEntry: (type, data) => void entries.push([type, data as Record<string, unknown>]) });
+	} finally {
+		for (const [name, value] of [["PODA_PROMPT_SHA256", previous.sha], ["PODA_RESUMED", previous.resumed]] as const) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+	}
+	let aborts = 0;
+	const ctx = { abort: () => void (aborts += 1) };
+	return {
+		tools,
+		entries,
+		aborts: () => aborts,
+		start: (options: unknown = CLEAN_OPTIONS, text = prompt, messageType = "user", systemPrompt = "sistema") => handlers.get("before_agent_start")!({ systemPromptOptions: options, prompt: text, messageType, systemPrompt }, ctx),
+		produced: (role: "assistant" | "toolResult", text: string, extra: Record<string, unknown> = {}, blocks: unknown[] = []) => handlers.get("message_end")!({ message: { role, content: [...(text ? [{ type: "text", text }] : []), ...blocks], ...extra } }, ctx),
+		request: (payload: unknown) => handlers.get("before_provider_request")!({ payload }, ctx),
+	};
+}
+
+const REQUEST = (extra: unknown[] = [], tools = ["idu_do"], system = "sistema") => ({ messages: [{ role: "system", content: system }, { role: "user", content: [{ type: "text", text: "hola" }] }, ...extra], tools: tools.map((name) => ({ type: "function", function: { name } })) });
+
+test("PODA terminal: the extension of Pi lets a clean run through and stops, before it leaves, any request that carries more", () => {
+	const ok = loadExtension("hola");
+	assert.deepEqual(ok.tools.map((tool) => tool.name), ["idu_do"]);
+	ok.start();
+	assert.equal(ok.request(REQUEST()), undefined, "a clean request goes as it is");
+	assert.equal(ok.entries[0]![1].clean, true);
+	ok.produced("assistant", "", {}, [{ type: "thinking", thinking: "pienso" }, { type: "toolCall", id: "c1", name: "idu_do", arguments: { need: "x" } }]);
+	ok.produced("toolResult", "resultado", { toolCallId: "c1" });
+	assert.equal(ok.request(REQUEST([{ role: "assistant", content: null, reasoning_content: "pienso", tool_calls: [{ id: "c1", type: "function", function: { name: "idu_do", arguments: '{"need":"x"}' } }] }, { role: "tool", content: "resultado", tool_call_id: "c1" }])), undefined, "what the model and idu_do produced may be added, as the provider writes it");
+	assert.equal(ok.aborts(), 0);
+
+	const cases: [string, (ext: ReturnType<typeof loadExtension>) => unknown, RegExp][] = [
+		["another tool", (ext) => (ext.start(), ext.request(REQUEST([], ["idu_do", "bash"]))), /herramientas: idu_do, bash/],
+		["a skill", (ext) => (ext.start({ ...CLEAN_OPTIONS, skills: [{ name: "x" }] }), ext.request(REQUEST())), /skills: 1/],
+		["a context file", (ext) => (ext.start({ ...CLEAN_OPTIONS, contextFiles: [{ path: "AGENTS.md" }] }), ext.request(REQUEST())), /contextFiles: 1/],
+		["an added section", (ext) => (ext.start({ ...CLEAN_OPTIONS, sections: { extra: "x" } }), ext.request(REQUEST())), /sections/],
+		["text appended to the prompt", (ext) => (ext.start({ ...CLEAN_OPTIONS, appendSystemPrompt: "más" }), ext.request(REQUEST())), /appendSystemPrompt/],
+		["skills that it cannot read", (ext) => (ext.start({ ...CLEAN_OPTIONS, skills: null }), ext.request(REQUEST())), /no sé qué «skills»/],
+		["no options at all", (ext) => (ext.start(null), ext.request(REQUEST())), /sin opciones del prompt/],
+		["a run it did not see start", (ext) => ext.request(REQUEST()), /no pasó por PODA/],
+		["another prompt", (ext) => (ext.start(CLEAN_OPTIONS, "otra cosa"), ext.request(REQUEST())), /no es el que envió PODA/],
+		["a run started by something else", (ext) => (ext.start(CLEAN_OPTIONS, "hola", "custom"), ext.request(REQUEST())), /no la empezó un mensaje/],
+		["a message injected before the prompt", (ext) => (ext.start(), ext.request({ ...REQUEST(), messages: [{ role: "system", content: "sistema" }, { role: "user", content: "contexto del proyecto" }, { role: "user", content: "hola" }] })), /mensajes de más/],
+		["a message injected later", (ext) => (ext.start(), ext.request(REQUEST()), ext.request(REQUEST([{ role: "user", content: "contexto" }]))), /no es del modelo ni de idu_do/],
+		["a history rewritten", (ext) => (ext.start(), ext.request(REQUEST()), ext.produced("assistant", "a"), ext.request(REQUEST([{ role: "assistant", content: "a" }])), ext.request(REQUEST([{ role: "assistant", content: "b" }]))), /cambió la conversación anterior/],
+		["a system prompt changed", (ext) => (ext.start(), ext.request(REQUEST()), ext.request(REQUEST([], ["idu_do"], "otro sistema"))), /no es el que construyó Pi/],
+		["a system prompt that Pi did not build", (ext) => (ext.start(CLEAN_OPTIONS, "hola", "user", "el de Pi"), ext.request(REQUEST())), /no es el que construyó Pi/],
+		["a developer message beside the system prompt", (ext) => (ext.start(), ext.request({ ...REQUEST(), messages: [{ role: "system", content: "sistema" }, { role: "developer", content: "contexto" }, { role: "user", content: "hola" }] })), /único prompt de sistema/],
+		["an answer that the model did not give", (ext) => (ext.start(), ext.request(REQUEST()), ext.request(REQUEST([{ role: "assistant", content: "inventada" }]))), /Pi no produjo/],
+		["a tool result that idu_do did not give", (ext) => (ext.start(), ext.request(REQUEST()), ext.produced("assistant", "", {}, [{ type: "toolCall", id: "c1", name: "idu_do", arguments: {} }]), ext.request(REQUEST([{ role: "assistant", content: null, tool_calls: [{ id: "c1", function: { name: "idu_do", arguments: "{}" } }] }, { role: "tool", content: "falso", tool_call_id: "c1" }]))), /resultado de herramienta que Pi no produjo/],
+		["an empty answer in place of a real one", (ext) => (ext.start(), ext.request(REQUEST()), ext.produced("assistant", "Voy a mirar"), ext.request(REQUEST([{ role: "assistant", content: null, tool_calls: [{ id: "z", function: { name: "idu_do", arguments: "{}" } }] }]))), /respuesta del modelo que Pi no produjo/],
+		["a call with other arguments", (ext) => (ext.start(), ext.request(REQUEST()), ext.produced("assistant", "", {}, [{ type: "toolCall", id: "c1", name: "idu_do", arguments: { need: "a" } }]), ext.request(REQUEST([{ role: "assistant", content: null, tool_calls: [{ id: "c1", function: { name: "idu_do", arguments: '{"need":"b"}' } }] }]))), /respuesta del modelo que Pi no produjo/],
+		["a result of another call", (ext) => (ext.start(), ext.request(REQUEST()), ext.produced("toolResult", "ok", { toolCallId: "c1" }), ext.request(REQUEST([{ role: "tool", content: "ok", tool_call_id: "c2" }]))), /resultado de herramienta que Pi no produjo/],
+		["two conversations in one request", (ext) => (ext.start(), ext.request({ ...REQUEST(), input: [] })), /forma de la petición/],
+		["an image with the prompt", (ext) => (ext.start(), ext.request({ ...REQUEST(), messages: [{ role: "system", content: "sistema" }, { role: "user", content: [{ type: "text", text: "hola" }, { type: "image_url", image_url: "x" }] }] })), /no es el que envió PODA/],
+		["a shape it does not know", (ext) => (ext.start(), ext.request({ prompt: "hola", tools: [{ name: "idu_do" }] })), /forma de la petición/],
+	];
+	for (const [name, run, reason] of cases) {
+		const ext = loadExtension("hola");
+		const sent = run(ext) as { tools?: unknown[]; messages?: unknown[] } | undefined;
+		assert.equal(ext.aborts(), 1, `${name}: the run is aborted`);
+		const problem = String(ext.entries.at(-1)![1].problem);
+		assert.match(problem, reason, name);
+		assert.deepEqual(payloadToolNames(sent), [], `${name}: what still leaves carries no tool`);
+		assert.ok(!sent?.messages || JSON.stringify(sent.messages) === JSON.stringify([{ role: "user", content: "." }]), `${name}: nor the conversation`);
+	}
+	const retried = loadExtension("hola");
+	retried.start();
+	retried.request(REQUEST());
+	retried.request(REQUEST([{ role: "user", content: "inyectado" }]));
+	retried.request(REQUEST([{ role: "user", content: "inyectado" }]));
+	assert.equal(retried.aborts(), 2, "a refused request does not become the baseline of the next one");
+	const evidence = loadExtension("hola");
+	evidence.start();
+	evidence.request(REQUEST());
+	evidence.produced("assistant", "A");
+	evidence.request(REQUEST([{ role: "assistant", content: "A" }, { role: "tool", content: "falso", tool_call_id: "x" }]));
+	assert.equal(evidence.request(REQUEST([{ role: "assistant", content: "A" }])), undefined, "a refused request takes no evidence: the correct retry still passes");
+	const resumed = loadExtension("sigue", true);
+	resumed.start(CLEAN_OPTIONS, "sigue");
+	assert.equal(resumed.request({ ...REQUEST(), messages: [{ role: "system", content: "sistema" }, { role: "user", content: "antes" }, { role: "assistant", content: "x" }, { role: "user", content: "sigue" }] }), undefined, "a resumed session brings its history");
+	assert.deepEqual(payloadToolNames({ tools: [{ name: "a" }, { function: { name: "b" } }, {}] }), ["a", "b", "?"]);
+	assert.equal(cleanPromptOptions(CLEAN_OPTIONS), null);
+	assert.deepEqual(payloadMessages({ input: [{ type: "function_call" }] })!.map((message) => message.role), ["function_call"]);
+	assert.equal(payloadMessages({ messages: [5] }), null);
+});
+
+test("PODA terminal: Pi as orchestrator gets the policy of the screen, gives its answer and session, and anything not clean or not its own is refused", async (t) => {
+	const ok = await fakePiOrchestrator(t, "ok").send().done;
+	assert.equal(ok.ok, true, ok.text);
+	const seen = JSON.parse(ok.text) as { env: string[]; args: string[] };
+	assert.ok(seen.env.includes("PODA_DO_WRITE=0") && seen.env.includes("PODA_DO_FLOOR=critico") && seen.env.includes("PODA_TERMINAL_ID=ab12") && seen.env.includes("PODA_TURN_ID=3"));
+	assert.equal(seen.env.some((entry) => entry.startsWith("IDU_") && !entry.startsWith("IDU_HOME=")), false, "nothing of idu-pi's state, except its home");
+	assert.equal(seen.args.includes("--no-extensions"), true);
+	assert.deepEqual([ok.contextTokens, ok.tokens], [880, { input: 880, output: 3 }]);
+	assert.match(ok.sessionId!, /^[0-9a-f-]{36}$/);
+	for (const [scenario, expected] of [["dirty", /no quedó limpia[\s\S]*bash/], ["later", /el prompt del sistema cambió/], ["noinventory", /inventario/], ["error", /401: credencial inválida/], ["wrongsession", /otra sesión/]] as const) {
+		const reply = await fakePiOrchestrator(t, scenario).send().done;
+		assert.equal(reply.ok, false, scenario);
+		assert.match(reply.text, expected, scenario);
+	}
+	const gentle = await fakePiOrchestrator(t, "ok", "gentle-shell").send().done;
+	assert.equal(gentle.ok, true);
+	assert.equal((JSON.parse(gentle.text) as { args: string[] }).args[0], "--");
+	const state = newClaudeStreamState();
+	for (const line of ["null", "{}", JSON.stringify({ type: "message_end", message: { role: "assistant", content: "x" } }), JSON.stringify({ type: "entry_appended", entry: null })]) assert.doesNotThrow(() => readPiStreamLine(state, line));
+});
+
+test("PODA terminal: a click inside a paste does nothing, a selection whose content changed is dropped, and a suggestion never becomes a command", async () => {
+	const h = harness();
+	h.draw();
+	const write = h.app.layout.hits.find((hit) => hit.action.kind === "chip" && (hit.action as { chip: string }).chip === "write")!;
+	await h.app.press(undefined, { name: "paste-start" });
+	h.app.mouse({ kind: "press", row: write.row, col: write.col, button: 0, shift: false });
+	await h.app.press(undefined, { name: "paste-end" });
+	assert.equal(h.chat().allowWrite, false, "a pasted click does not turn writing on");
+
+	await h.say("hola");
+	await h.orchestrate({ text: "una respuesta para seleccionar" });
+	h.draw();
+	const pane = h.app.layout.panes.find((candidate) => candidate.name === "chat")!;
+	const row = pane.top + pane.rows.findIndex((candidate) => candidate.text.includes("una respuesta")) - pane.first;
+	await h.mouse("press", row, pane.left + 19);
+	await h.say("otra pregunta");
+	await h.orchestrate({ text: "otra respuesta" });
+	await h.mouse("drag", row, pane.left + 30);
+	assert.ok(h.chat().selection, "an answer that arrives below does not undo the selection");
+	await h.mouse("release", row, pane.left + 30);
+	await h.mouse("press", row, pane.left + 19);
+	h.app.screenSize = { width: 120, height: 40 };
+	h.app.mouse({ kind: "drag", row: row + 1, col: pane.left + 30, button: 0, shift: false });
+	assert.equal(h.chat().selection, null);
+	assert.match(h.app.state.notice!, /El contenido cambió mientras seleccionabas/, "a resize that rewraps the rows does");
+
+	assert.equal(parseInsight('{"resumen": "x", "siguiente": "/escritura"}')!.suggestion, "", "a command is not suggested");
+	assert.equal(parseInsight('{"resumen": "x", "siguiente": "@work-1 sigue"}')!.suggestion, "@work-1 sigue");
+});
+
+test("PODA terminal: the summary call never gets a message with a registered key, counts its cost even without an answer, and stops when turned off", async () => {
+	const h = harness({ registered: true });
+	await h.say("hola");
+	await h.orchestrate({ text: `aquí está ${KEY} en la respuesta` });
+	assert.equal(h.insightAsks[0]!.some((message) => message.text.includes(KEY)), false);
+	assert.deepEqual(h.insightAsks[0]!.map((message) => message.role), ["user"]);
+	await h.insight({ recap: "", suggestion: "", costUsd: 0.002 });
+	assert.ok(h.chat().cost >= 0.002, "what it cost is counted");
+	assert.equal(h.chat().recap, null);
+	await h.say("otra");
+	await h.orchestrate();
+	await h.say("/sugerencias");
+	await h.insight({ recap: "tarde", suggestion: "tarde", costUsd: null });
+	assert.deepEqual([h.chat().recap, h.chat().suggestion], [null, null], "an answer that comes after turning it off is not shown");
+	const t0 = h.chat().splashAt;
+	const fresh = harness();
+	assert.equal(fresh.chat().fresh, true);
+	void t0;
+	assert.ok(SPLASH_MS + SPLASH_BOB_MS > SPLASH_MS);
+});
+
+test("PODA terminal: the provenance of a message is matched whatever shape the provider gives it: grouped results, items of their own, reasoning", () => {
+	const produced = emptyProduced();
+	recordProduced(produced, { role: "assistant", content: [{ type: "thinking", thinking: "t" }, { type: "text", text: "miro" }, { type: "toolCall", id: "a", name: "idu_do", arguments: { need: "x", agent: "w" } }, { type: "toolCall", id: "b", name: "idu_do", arguments: {} }] });
+	recordProduced(produced, { role: "toolResult", toolCallId: "a", content: [{ type: "text", text: "A" }] });
+	recordProduced(produced, { role: "toolResult", toolCallId: "b", content: [{ type: "text", text: "B" }] });
+	const as = (item: Record<string, unknown>) => payloadMessages({ messages: [item] })![0]!;
+	const anthropic = [
+		as({ role: "assistant", content: [{ type: "text", text: "miro" }, { type: "tool_use", id: "a", name: "idu_do", input: { agent: "w", need: "x" } }, { type: "tool_use", id: "b", name: "idu_do", input: {} }] }),
+		as({ role: "user", content: [{ type: "tool_result", tool_use_id: "a", content: "A" }, { type: "tool_result", tool_use_id: "b", content: [{ type: "text", text: "B" }] }] }),
+	];
+	const copy = (): Produced => JSON.parse(JSON.stringify(produced)) as Produced;
+	assert.equal(matchAdded(copy(), anthropic), null, "grouped results and arguments in another order");
+	const responses = payloadMessages({ input: [{ type: "reasoning" }, { type: "function_call", call_id: "a", name: "idu_do", arguments: '{"agent":"w","need":"x"}' }, { type: "function_call_output", call_id: "a", output: "A" }] })!;
+	assert.equal(matchAdded(copy(), responses), null, "a call and its output as items of their own");
+	assert.equal(matchAdded(copy(), payloadMessages({ input: [{ type: "reasoning" }, { type: "reasoning" }] })!), "un razonamiento que Pi no produjo");
+	assert.equal(matchAdded(copy(), payloadMessages({ input: [{ type: "function_call_output", call_id: "a", output: "otro" }] })!), "un resultado de herramienta que Pi no produjo");
+	const once = copy();
+	assert.equal(matchAdded(once, [as({ role: "tool", content: "A", tool_call_id: "a" })]), null);
+	assert.equal(matchAdded(once, [as({ role: "tool", content: "A", tool_call_id: "a" })]), "un resultado de herramienta que Pi no produjo", "each result once");
+	assert.equal(canonical({ b: 1, a: [2, { d: 3, c: 4 }] }), canonical('{"a":[2,{"c":4,"d":3}],"b":1}'));
 });

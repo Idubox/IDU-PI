@@ -7,7 +7,7 @@
 import { homedir } from "node:os";
 import type { PodaAgentInfo } from "./agents.js";
 import type { PodaEditor } from "./chat.js";
-import { buildSplash, DUCK_WIDTH, splashScale, type Rgb } from "./duck.js";
+import { buildSplash, splashWidth, type Rgb } from "./duck.js";
 import type { PodaChange, PodaRunInfo } from "./info.js";
 import type { PodaCliInfo, PodaOrchestratorConfig } from "./orchestrator.js";
 import { formatPodaNumber, type PodaMissionStatus, type PodaMissionView, type PodaPreparedMission, type PodaRecordedMission, type PodaTone } from "./model.js";
@@ -71,8 +71,76 @@ export interface PodaInspector {
 	readonly scroll: number;
 }
 
+/** A place on the screen, by row and column of what the pane shows: row counts from the first line of all of it. */
+export interface PodaPoint {
+	readonly row: number;
+	readonly col: number;
+}
+
+export type PodaPaneName = "chat" | "viewer" | "side";
+
+/** Text chosen with the mouse, inside one pane only. */
+export interface PodaSelection {
+	readonly pane: PodaPaneName;
+	readonly anchor: PodaPoint;
+	readonly focus: PodaPoint;
+}
+
+export type PodaHitAction =
+	| { readonly kind: "fold"; readonly section: "fleet" | "changes" }
+	| { readonly kind: "run"; readonly runId: string }
+	| { readonly kind: "agent"; readonly slot: string }
+	| { readonly kind: "change"; readonly path: string }
+	| { readonly kind: "picker"; readonly id: string }
+	| { readonly kind: "menu"; readonly value: string }
+	| { readonly kind: "chip"; readonly chip: "cli" | "model" | "effort" | "agent" | "write" | "working" };
+
+/** Something that a click does, and where it is. */
+export interface PodaHit {
+	readonly row: number;
+	readonly col: number;
+	readonly width: number;
+	readonly action: PodaHitAction;
+}
+
+export interface PodaPaneRow {
+	/** What the row shows, without colors. */
+	readonly text: string;
+	/** Columns at the start that belong to the frame of a message: the hour and who speaks. */
+	readonly gutter: number;
+	/** The row goes on the line above: the same paragraph, cut by the width. */
+	readonly continues: boolean;
+}
+
+/** A window of the screen: where it is, and all the rows that it can show. */
+export interface PodaPane {
+	readonly name: PodaPaneName;
+	readonly top: number;
+	readonly left: number;
+	readonly width: number;
+	readonly height: number;
+	/** Index of the first row that is visible. */
+	readonly first: number;
+	readonly rows: readonly PodaPaneRow[];
+}
+
+/** What a frame drew, so that the mouse knows what it touched. Filled by `renderPodaTerminal`. */
+export interface PodaLayout {
+	hits: PodaHit[];
+	panes: PodaPane[];
+}
+
+export const newPodaLayout = (): PodaLayout => ({ hits: [], panes: [] });
+
 export interface PodaChatState {
 	readonly entries: readonly PodaChatEntry[];
+	readonly selection: PodaSelection | null;
+	/** One line about what this session has done so far. */
+	readonly recap: string | null;
+	/** What the user will probably write next: shown in grey in an empty editor, Tab takes it. */
+	readonly suggestion: string | null;
+	/** The summary and the suggestion are on. */
+	readonly insights: boolean;
 	/** A session that has not begun: the duck swims and PODA appears. */
 	readonly fresh: boolean;
 	readonly splashAt: number;
@@ -199,6 +267,79 @@ function paint(line: Line, width: number, background = BACKGROUND): string {
 		left -= podaTextWidth(value);
 	}
 	return `${out}${" ".repeat(Math.max(0, left))}${RESET}`;
+}
+
+const HIGHLIGHT: Rgb = [92, 70, 176];
+
+/** The row as text, as the screen shows it. */
+const plainLine = (line: Line): string => line.map((part) => cleanPodaText(part.text)).join("");
+
+/** Paints the columns [from, to) of a row with the color of a selection. */
+function highlight(line: Line, from: number, to: number, width: number): Line {
+	if (to <= from) return line;
+	const out: Span[] = [];
+	let col = 0;
+	for (const part of line) {
+		let text = "";
+		let inside: boolean | null = null;
+		const flush = (): void => {
+			if (text) out.push({ ...part, text, ...(inside ? { bg: HIGHLIGHT } : {}) });
+			text = "";
+		};
+		for (const char of cleanPodaText(part.text)) {
+			const now = col >= from && col < to;
+			if (inside !== null && now !== inside) flush();
+			inside = now;
+			text += char;
+			col += charWidth(char);
+		}
+		flush();
+	}
+	// A selection that goes past the end of the text paints the rest of the row too.
+	const end = Math.min(to, width);
+	if (end > col && from <= col) out.push({ text: " ".repeat(end - col), color: "plain", bg: HIGHLIGHT });
+	return out;
+}
+
+const ordered = (selection: PodaSelection): readonly [PodaPoint, PodaPoint] => {
+	const { anchor, focus } = selection;
+	return anchor.row < focus.row || (anchor.row === focus.row && anchor.col <= focus.col) ? [anchor, focus] : [focus, anchor];
+};
+
+/** Columns of a row that a selection covers, or null. */
+function selectedColumns(selection: PodaSelection, row: number): readonly [number, number] | null {
+	const [start, end] = ordered(selection);
+	if (row < start.row || row > end.row) return null;
+	return [row === start.row ? start.col : 0, row === end.row ? end.col + 1 : Infinity];
+}
+
+/** The text that a selection covers. Across rows, the frame of a message is left out and a paragraph cut by the width is joined again. */
+export function selectedText(pane: PodaPane, selection: PodaSelection): string {
+	const [start, end] = ordered(selection);
+	const many = end.row > start.row;
+	let out = "";
+	for (let row = start.row; row <= end.row && row < pane.rows.length; row++) {
+		const meta = pane.rows[row]!;
+		let from = row === start.row ? start.col : 0;
+		const to = row === end.row ? end.col + 1 : Infinity;
+		if (many) from = Math.max(from, meta.gutter);
+		const piece = sliceColumns(meta.text, from, to).replace(/\s+$/, "");
+		if (row === start.row) out = piece;
+		else if (meta.continues) out += ` ${piece.trimStart()}`;
+		else out += `\n${piece}`;
+	}
+	return out.replace(/^\n+|\n+$/g, "");
+}
+
+function sliceColumns(text: string, from: number, to: number): string {
+	let out = "";
+	let col = 0;
+	for (const char of text) {
+		if (col >= from && col < to) out += char;
+		col += charWidth(char);
+		if (col >= to) break;
+	}
+	return out;
 }
 
 function wrap(value: string, width: number): string[] {
@@ -448,7 +589,7 @@ function approveScreen(screen: Extract<PodaScreen, { name: "approve" }>, width: 
 }
 
 const HELP: Readonly<Record<PodaScreen["name"], string>> = {
-	chat: "/ Comandos   @ Flota   Alt+T Terminal   Alt+M Modelo   Alt+A Agentes   Alt+B Panel   Shift+Tab Esfuerzo   Ctrl+C cancelar",
+	chat: "/ Comandos   @ Flota   Arrastra para copiar   Clic en ▸ despliega   Alt+T Terminal   Alt+M Modelo   Alt+A Agentes   Alt+B Panel   Ctrl+C cancelar",
 	home: "↑↓ elegir   ←→ lista   Enter abrir   e ensayo sin gasto   v ver la que corre   k claves   r actualizar   Esc volver a la conversación   q salir",
 	mission: "↑↓ mover   t eventos técnicos   c cancelar la misión   Esc volver   q salir",
 	keys: "Enter registrar o cambiar   x borrar   Esc volver a la conversación",
@@ -472,32 +613,52 @@ function compact(tokens: number): string {
 }
 
 function splashLines(width: number, nowMs: number, startedAt: number): Line[] {
-	const art = Math.min(width, 96);
-	if (splashScale(art) === null) return [];
+	const art = splashWidth(width);
+	if (art === 0) return [];
 	const pad = " ".repeat(Math.max(0, Math.floor((width - art) / 2)));
 	return buildSplash(art, nowMs - startedAt).map((row): Line => [span(pad), ...row.map((cell): Span => ({ text: cell.char, color: "plain", ...(cell.fg ? { rgb: cell.fg } : {}), ...(cell.bg ? { bg: cell.bg } : {}) }))]);
 }
 
-function chatLines(chat: PodaChatState, nowMs: number, width: number): Line[] {
+interface Rows {
+	readonly lines: Line[];
+	readonly meta: PodaPaneRow[];
+}
+
+const GUTTER = 19;
+
+function chatLines(chat: PodaChatState, nowMs: number, width: number): Rows {
 	const textWidth = Math.max(10, width - 20);
-	const lines: Line[] = chat.fresh ? [...splashLines(width, nowMs, chat.splashAt), []] : [];
+	const lines: Line[] = [];
+	const meta: PodaPaneRow[] = [];
+	const add = (line: Line, gutter: number, continues: boolean): void => {
+		lines.push(line);
+		meta.push({ text: plainLine(line), gutter, continues });
+	};
+	if (chat.fresh) {
+		for (const line of splashLines(width, nowMs, chat.splashAt)) add(line, 0, false);
+		add([], 0, false);
+	}
 	for (const entry of chat.entries) {
 		const colors = CHAT_KINDS[entry.kind];
-		const pieces = entry.text.split(/\r?\n/).flatMap((paragraph) => wrap(paragraph, textWidth));
-		pieces.forEach((piece, index) => {
-			lines.push([span(index === 0 ? `${localTime(entry.at)} ` : " ".repeat(9), "dim"), span((index === 0 ? (entry.kind === "tool" ? "↳" : entry.who) : "").padEnd(10), colors.who), span(piece, colors.text)]);
-		});
+		let first = true;
+		for (const paragraph of entry.text.split(/\r?\n/)) {
+			wrap(paragraph, textWidth).forEach((piece, index) => {
+				add([span(first ? `${localTime(entry.at)} ` : " ".repeat(9), "dim"), span((first ? (entry.kind === "tool" ? "↳" : entry.who) : "").padEnd(10), colors.who), span(piece, colors.text)], GUTTER, index > 0);
+				first = false;
+			});
+		}
 	}
 	if (chat.pending) {
 		const seconds = Math.max(0, Math.round((nowMs - chat.pending.startedAt) / 1000));
 		const size = chat.pending.bytes > 0 ? ` · ${(chat.pending.bytes / 1024).toFixed(1)} KB` : "";
-		lines.push([span(`${localTime(new Date(nowMs).toISOString())} `, "dim"), span(chat.pending.slot.padEnd(10), "agent"), span(`trabajando… ${seconds} s${size}`, "dim")]);
+		add([span(`${localTime(new Date(nowMs).toISOString())} `, "dim"), span(chat.pending.slot.padEnd(10), "agent"), span(`trabajando… ${seconds} s${size}`, "dim")], GUTTER, false);
 	}
-	return lines;
+	return { lines, meta };
 }
 
 /** The text with a cursor, in rows of a fixed width. A long text shows the rows around the cursor. */
-function inputRows(editor: PodaEditor, width: number, maxRows: number, hidden: boolean): Line[] {
+function inputRows(editor: PodaEditor, width: number, maxRows: number, hidden: boolean, ghost: string | null = null): Line[] {
+	if (ghost && editor.text === "") return [[span("❯ ", "title"), span("▌", "plain"), span(cut(cleanPodaText(ghost), Math.max(4, width - 12)), "dim"), span("  Tab", "brain")]];
 	const chars = Array.from(hidden ? "•".repeat(Array.from(editor.text).length) : cleanPodaText(editor.text));
 	const at = Math.max(0, Math.min(editor.cursor, chars.length));
 	const rows: string[] = [];
@@ -532,7 +693,7 @@ const elapsedShort = (iso: string, nowMs: number): string => {
 	return seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min`;
 };
 
-function inspector(chat: PodaChatState, nowMs: number, width: number, rows: number): Line[] {
+function inspector(chat: PodaChatState, nowMs: number, width: number, rows: number, actions: (PodaHitAction | null)[] = []): Line[] {
 	const cli = chat.clis.find((item) => item.name === chat.orchestrator.cli);
 	const clean = cli?.clean === true;
 	const working = chat.runs.filter((run) => run.status === "running" || run.status === "pending");
@@ -549,47 +710,76 @@ function inspector(chat: PodaChatState, nowMs: number, width: number, rows: numb
 		...(working.length === 0 ? [[span("Nadie por ahora.", "dim")] as Line] : working.slice(0, 5).map((run): Line => [span("● ", "good"), span(run.slot.padEnd(10), "agent"), span(cut(run.harness, 12).padEnd(12), "dim"), span(` ${elapsedShort(run.startedAt, nowMs)}`, "dim")])),
 		[],
 	];
+	actions.push(null, { kind: "chip", chip: "cli" }, null, { kind: "chip", chip: "model" }, { kind: "chip", chip: "effort" }, null, { kind: "chip", chip: "write" }, null, { kind: "chip", chip: "working" });
+	if (working.length === 0) actions.push(null);
+	else for (const run of working.slice(0, 5)) actions.push({ kind: "run", runId: run.runId });
+	actions.push(null);
 	const fold = (open: boolean, label: string, count: number, key: string, note = ""): Line => [span(open ? "▾ " : "▸ ", "title"), span(`${label}  ${count}`, "title"), span(note ? `  ${note}` : "", "warn"), span(`   ${key}`, "dim")];
 	const lines: Line[] = [...head, fold(chat.inspector.changesOpen, "CAMBIOS", chat.changes.length, "/cambios", chat.changesStale ? "⚠ sin leer git" : "")];
+	actions.push({ kind: "fold", section: "changes" });
 	if (chat.inspector.changesOpen) {
-		if (chat.changes.length === 0) lines.push([span("Sin archivos modificados.", "dim")]);
-		for (const change of chat.changes.slice(0, 12)) lines.push([span(change.status.padEnd(3), change.status.includes("?") ? "warn" : "good"), span(cut(change.path, Math.max(8, width - 14))), span(change.added === null ? "" : ` +${change.added} -${change.removed}`, "dim")]);
+		if (chat.changes.length === 0) {
+			lines.push([span("Sin archivos modificados.", "dim")]);
+			actions.push(null);
+		}
+		for (const change of chat.changes.slice(0, 12)) {
+			lines.push([span(change.status.padEnd(3), change.status.includes("?") ? "warn" : "good"), span(cut(change.path, Math.max(8, width - 14))), span(change.added === null ? "" : ` +${change.added} -${change.removed}`, "dim")]);
+			actions.push({ kind: "change", path: change.path });
+		}
 	}
 	lines.push([], fold(chat.inspector.fleetOpen, "FLOTA IDU-PI", chat.agents.length, "Alt+F"));
+	actions.push(null, { kind: "fold", section: "fleet" });
 	if (chat.inspector.fleetOpen) {
 		const room = Math.max(1, rows - lines.length - 1);
 		const scroll = Math.max(0, Math.min(chat.inspector.scroll, chat.agents.length - room));
 		const slotWidth = 10;
 		const cliWidth = 12;
 		lines.push([span(`${"agente".padEnd(slotWidth)} ${"CLI".padEnd(cliWidth)} modelo`, "dim")]);
+		actions.push(null);
 		for (const agent of chat.agents.slice(scroll, scroll + room - 1)) {
 			const here = agent.slot === chat.agent;
+			actions.push({ kind: "agent", slot: agent.slot });
 			lines.push([span(here ? "●" : " ", here ? "agent" : "dim"), span(agent.slot.slice(0, slotWidth - 1).padEnd(slotWidth - 1), here ? "agent" : "plain"), span(` ${cut(agent.harness, cliWidth).padEnd(cliWidth)} `, "dim"), span(cut(agent.model, Math.max(6, width - slotWidth - cliWidth - 4)), "brain"), span(agent.canWrite ? " +" : "", "warn")]);
 		}
-		if (chat.agents.length > room - 1) lines.push([span(`${scroll + 1}-${Math.min(chat.agents.length, scroll + room - 1)} de ${chat.agents.length}   Alt+↑↓ desplaza`, "dim")]);
+		if (chat.agents.length > room - 1) {
+			lines.push([span(`${scroll + 1}-${Math.min(chat.agents.length, scroll + room - 1)} de ${chat.agents.length}   rueda o Alt+↑↓`, "dim")]);
+			actions.push(null);
+		}
 	}
 	return lines;
 }
 
-function viewerLines(viewer: PodaViewer, width: number): Line[] {
-	return viewer.lines.flatMap((line) => wrap(line, Math.max(10, width)).map((piece): Line => [span(piece, piece.startsWith("+") ? "good" : piece.startsWith("-") ? "bad" : piece.startsWith("@@") ? "brain" : "plain")]));
+function viewerLines(viewer: PodaViewer, width: number): Rows {
+	const lines: Line[] = [];
+	const meta: PodaPaneRow[] = [];
+	for (const raw of viewer.lines) {
+		wrap(raw, Math.max(10, width)).forEach((piece, index) => {
+			const line: Line = [span(piece, raw.startsWith("+") ? "good" : raw.startsWith("-") ? "bad" : raw.startsWith("@@") ? "brain" : "plain")];
+			lines.push(line);
+			meta.push({ text: plainLine(line), gutter: 0, continues: index > 0 });
+		});
+	}
+	return { lines, meta };
 }
 
-function pickerLines(picker: PodaPicker, rows: number): (Line | { readonly line: Line; readonly selected: true })[] {
+function pickerLines(picker: PodaPicker, rows: number, actions: (PodaHitAction | null)[] = []): (Line | { readonly line: Line; readonly selected: true })[] {
 	const head: Line[] = picker.filterable ? [[span("Buscar ", "dim"), span(picker.query, "agent"), span("▌", "title")], []] : [];
 	const room = Math.max(1, rows - head.length - 2);
 	const first = Math.max(0, Math.min(picker.index - Math.floor(room / 2), picker.items.length - room));
 	// The label column is as wide as the longest label, with a space after it.
 	const labelWidth = Math.min(34, Math.max(18, ...picker.items.map((item) => podaTextWidth(item.label) + 2)));
+	for (const _ of head) actions.push(null);
 	const items = picker.items.slice(first, first + room).map((item, offset) => {
+		actions.push({ kind: "picker", id: item.id });
 		const line: Line = [span(first + offset === picker.index ? "› " : "  ", "title"), span(cut(item.label, labelWidth - 1).padEnd(labelWidth), item.tone === "dim" ? "dim" : "plain"), span(item.detail, item.tone === "plain" ? "dim" : item.tone)];
 		return first + offset === picker.index ? { line, selected: true as const } : line;
 	});
 	return [...head, ...(items.length > 0 ? items : [[span("Sin coincidencias.", "dim")] as Line]), [], [span(picker.hint, "dim")]];
 }
 
-function menuBox(menu: PodaMenu, width: number, rows: number): string[] {
+function menuBox(menu: PodaMenu, width: number, rows: number, actions: (PodaHitAction | null)[] = []): string[] {
 	const first = Math.max(0, Math.min(menu.index - Math.floor(rows / 2), menu.items.length - rows));
+	for (let offset = 0; offset < rows && first + offset < menu.items.length; offset++) actions.push({ kind: "menu", value: menu.items[first + offset]!.value });
 	const shown = menu.items.slice(first, first + rows);
 	return box("", shown.map((item, offset) => {
 		const line: Line = [span(item.value.padEnd(14), "title"), span(item.detail, "dim")];
@@ -597,59 +787,111 @@ function menuBox(menu: PodaMenu, width: number, rows: number): string[] {
 	}), width, shown.length + 2);
 }
 
-function chatScreen(state: PodaTerminalState, width: number, height: number): string[] {
+/** Rows of a pane that are visible, painted with the selection if it is in this pane. */
+function visibleRows(rows: Rows, first: number, count: number, selection: PodaSelection | null, name: PodaPaneName, width: number): Line[] {
+	return rows.lines.slice(first, first + count).map((line, offset) => {
+		const range = selection && selection.pane === name ? selectedColumns(selection, first + offset) : null;
+		return range ? highlight(line, range[0], range[1], width) : line;
+	});
+}
+
+/** A row as the screen shows it: a row cut by the width is copied as it is seen, never with what was hidden. */
+const shownAs = (row: PodaPaneRow, width: number): PodaPaneRow => (podaTextWidth(row.text) > width ? { ...row, text: cut(row.text, width) } : row);
+
+/** Body rows start one row below the top bar; content rows start one more, under the border of their box. */
+const BODY_TOP = 1;
+
+function chatScreen(state: PodaTerminalState, width: number, height: number, layout: PodaLayout): string[] {
 	const { chat } = state;
 	const wanted = chat.inspector.fleetOpen ? Math.max(50, Math.floor(width * 0.4)) : Math.max(34, Math.floor(width * 0.3));
 	const sideWidth = chat.inspector.visible && width >= 100 ? Math.min(wanted, width - 52) : 0;
 	const mainWidth = width - sideWidth;
-	const typed = inputRows(chat.editor, width - 8, Math.min(4, Math.max(1, height - 12)), chat.secretInput);
+	const typed = inputRows(chat.editor, width - 8, Math.min(4, Math.max(1, height - 12)), chat.secretInput, chat.insights ? chat.suggestion : null);
 	const cli = chat.clis.find((item) => item.name === chat.orchestrator.cli);
-	const chips: Line = [
-		span("[ ", "dim"), span(chat.orchestrator.model, "brain"), span(" ▾ ]  [ ⚡", "dim"), span(chat.orchestrator.effort, "warn"), span(" ▾ ]  ", "dim"),
-		span(chat.agent ? `@${chat.agent}` : "@ Agente", chat.agent ? "agent" : "dim"),
+	const chipParts: readonly [string, Color, PodaHitAction | null][] = [
+		["[ ", "dim", null], [chat.orchestrator.model, "brain", { kind: "chip", chip: "model" }], [" ▾ ]  ", "dim", null],
+		["[ ⚡", "dim", { kind: "chip", chip: "effort" }], [chat.orchestrator.effort, "warn", { kind: "chip", chip: "effort" }], [" ▾ ]  ", "dim", null],
+		[chat.agent ? `@${chat.agent}` : "@ Agente", chat.agent ? "agent" : "dim", { kind: "chip", chip: "agent" }],
 	];
+	const chips: Line = chipParts.map(([text, color]) => span(text, color));
 	const title = chat.secretInput ? "Eso parece una clave: no se enviará. Bórralo y registra la clave con /claves" : chat.agent ? `Mensaje para @${chat.agent} · /principal para volver` : "Escribe una tarea, / para comandos o @ para elegir agente…";
 	const editor = box(title, [...typed, chips], width, typed.length + 3);
-	const strip = paint([
+	const context = chat.context === null ? "" : `  ≈ ${compact(chat.context)} tok · ${Math.max(1, Math.ceil((chat.context / PODA_CONTEXT_LIMIT) * 100))} %`;
+	const stripParts: Line = [
 		span(" ▸ ", "title"), span(chat.orchestrator.cli, "agent"), span(" ▾ ", "dim"), span("│ ", "dim"),
 		span(cli?.clean ? "● Stock" : "○ sin cápsula", cli?.clean ? "good" : "warn"), span(" │ ", "dim"), span("▣ idu_do", "brain"),
-		span(chat.context === null ? "" : `     ≈ ${compact(chat.context)} tok · ${Math.max(1, Math.ceil((chat.context / PODA_CONTEXT_LIMIT) * 100))} %`, "dim"),
-	], width);
+		span(context, "dim"),
+		span(chat.insights && chat.recap ? `   ◇ ${chat.recap}` : "", "plain"),
+	];
+	const strip = paint(stripParts, width);
 	// The menu takes what is left after the editor, the strip and a conversation box of at least four rows.
 	const roomForMenu = height - editor.length - 1 - 4 - 2;
-	const popup = chat.menu && chat.menu.items.length > 0 && roomForMenu >= 1 ? menuBox(chat.menu, width, Math.min(7, chat.menu.items.length, roomForMenu)) : [];
+	const menuActions: (PodaHitAction | null)[] = [];
+	const popup = chat.menu && chat.menu.items.length > 0 && roomForMenu >= 1 ? menuBox(chat.menu, width, Math.min(7, chat.menu.items.length, roomForMenu), menuActions) : [];
 	const bodyHeight = height - editor.length - 1 - popup.length;
 	const rows = bodyHeight - 2;
-	const lines = chatLines(chat, state.nowMs, mainWidth - 4);
-	const end = Math.max(Math.min(rows, lines.length), lines.length - chat.scroll);
+	const contentTop = BODY_TOP + 1;
+	const addHits = (actions: readonly (PodaHitAction | null)[], top: number, left: number, hitWidth: number): void => {
+		actions.forEach((action, index) => {
+			if (action && index < rows + 8) layout.hits.push({ row: top + index, col: left, width: hitWidth, action });
+		});
+	};
 	let main: string[];
 	if (chat.picker) {
-		main = box(chat.picker.title, pickerLines(chat.picker, rows), mainWidth, bodyHeight);
+		const actions: (PodaHitAction | null)[] = [];
+		main = box(chat.picker.title, pickerLines(chat.picker, rows, actions), mainWidth, bodyHeight);
+		addHits(actions.slice(0, rows), contentTop, 2, mainWidth - 4);
 	} else if (chat.viewer) {
 		const shown = viewerLines(chat.viewer, mainWidth - 4);
-		const stop = Math.max(Math.min(rows, shown.length), shown.length - chat.viewer.scroll);
-		main = box(`${chat.viewer.title}   Esc volver${chat.viewer.runId ? " · c detener" : ""}`, shown.slice(Math.max(0, stop - rows), stop), mainWidth, bodyHeight);
+		const stop = Math.max(Math.min(rows, shown.lines.length), shown.lines.length - chat.viewer.scroll);
+		const first = Math.max(0, stop - rows);
+		main = box(`${chat.viewer.title}   Esc volver${chat.viewer.runId ? " · c detener" : ""}`, visibleRows(shown, first, rows, chat.selection, "viewer", mainWidth - 4), mainWidth, bodyHeight);
+		layout.panes.push({ name: "viewer", top: contentTop, left: 2, width: mainWidth - 4, height: rows, first, rows: shown.meta.map((row) => shownAs(row, mainWidth - 4)) });
 	} else {
-		main = box(`Terminal lista / ${chat.orchestrator.model}${chat.scroll > 0 ? "  (AvPág para volver al final)" : ""}`, lines.slice(Math.max(0, end - rows), end), mainWidth, bodyHeight);
+		const all = chatLines(chat, state.nowMs, mainWidth - 4);
+		const end = Math.max(Math.min(rows, all.lines.length), all.lines.length - chat.scroll);
+		const first = Math.max(0, end - rows);
+		main = box(`Terminal lista / ${chat.orchestrator.model}${chat.scroll > 0 ? "  (AvPág para volver al final)" : ""}`, visibleRows(all, first, rows, chat.selection, "chat", mainWidth - 4), mainWidth, bodyHeight);
+		layout.panes.push({ name: "chat", top: contentTop, left: 2, width: mainWidth - 4, height: rows, first, rows: all.meta.map((row) => shownAs(row, mainWidth - 4)) });
 	}
-	const side = sideWidth === 0 ? null : box("Inspector", inspector(chat, state.nowMs, sideWidth - 4, rows), sideWidth, bodyHeight);
-	return [...(side ? main.map((line, row) => line + side[row]!) : main), ...popup, strip, ...editor];
+	let side: string[] | null = null;
+	if (sideWidth > 0) {
+		const actions: (PodaHitAction | null)[] = [];
+		const lines = inspector(chat, state.nowMs, sideWidth - 4, rows, actions);
+		const meta = lines.map((line) => shownAs({ text: plainLine(line), gutter: 0, continues: false }, sideWidth - 4));
+		side = box("Inspector", visibleRows({ lines, meta }, 0, rows, chat.selection, "side", sideWidth - 4), sideWidth, bodyHeight);
+		addHits(actions.slice(0, rows), contentTop, mainWidth + 2, sideWidth - 4);
+		layout.panes.push({ name: "side", top: contentTop, left: mainWidth + 2, width: sideWidth - 4, height: rows, first: 0, rows: meta });
+	}
+	addHits(menuActions, BODY_TOP + bodyHeight + 1, 2, width - 4);
+	const stripRow = BODY_TOP + bodyHeight + popup.length;
+	layout.hits.push({ row: stripRow, col: 0, width: 3 + podaTextWidth(chat.orchestrator.cli) + 3, action: { kind: "chip", chip: "cli" } });
+	let col = 2;
+	const chipsRow = stripRow + 1 + 1 + typed.length;
+	for (const [text, , action] of chipParts) {
+		const w = podaTextWidth(text);
+		if (action) layout.hits.push({ row: chipsRow, col, width: w, action });
+		col += w;
+	}
+	return [...(side ? main.map((line, row) => line + side![row]!) : main), ...popup, strip, ...editor];
 }
 
 export const PODA_MIN_SIZE = Object.freeze({ width: 60, height: 16 });
 
 /** A screen that never throws: if drawing fails, the terminal still shows why instead of closing. */
-export function renderPodaTerminalSafely(state: PodaTerminalState, size: { readonly width: number; readonly height: number }): string[] {
+export function renderPodaTerminalSafely(state: PodaTerminalState, size: { readonly width: number; readonly height: number }, layout?: PodaLayout): string[] {
 	try {
-		return renderPodaTerminal(state, size);
+		return renderPodaTerminal(state, size, layout);
 	} catch (err) {
 		const width = Math.max(1, size.width);
 		return Array.from({ length: Math.max(1, size.height) }, (_, row) => paint([span(row === 0 ? ` Error al dibujar la pantalla: ${err instanceof Error ? err.message : String(err)}` : "", "bad")], width));
 	}
 }
 
-export function renderPodaTerminal(state: PodaTerminalState, size: { readonly width: number; readonly height: number }): string[] {
+export function renderPodaTerminal(state: PodaTerminalState, size: { readonly width: number; readonly height: number }, layout: PodaLayout = newPodaLayout()): string[] {
 	const { width, height } = size;
+	layout.hits.length = 0;
+	layout.panes.length = 0;
 	if (width < PODA_MIN_SIZE.width || height < PODA_MIN_SIZE.height) {
 		return Array.from({ length: Math.max(1, height) }, (_, row) => paint([span(row === 0 ? ` Agranda la ventana: mínimo ${PODA_MIN_SIZE.width} × ${PODA_MIN_SIZE.height}, ahora ${width} × ${height}` : "", "warn")], Math.max(1, width)));
 	}
@@ -672,7 +914,7 @@ export function renderPodaTerminal(state: PodaTerminalState, size: { readonly wi
 	const bodyHeight = height - 3;
 	const screen = state.screen;
 	const body =
-		screen.name === "chat" ? chatScreen(state, width, bodyHeight)
+		screen.name === "chat" ? chatScreen(state, width, bodyHeight, layout)
 		: screen.name === "mission" && state.view ? missionScreen(state, state.view, width, bodyHeight)
 		: screen.name === "keys" ? keysScreen(state, width, bodyHeight)
 		: screen.name === "key-entry" ? keyEntryScreen(screen.length, width, bodyHeight)

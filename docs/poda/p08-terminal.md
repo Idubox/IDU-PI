@@ -12,8 +12,28 @@ The first screen is a conversation with the **orchestrator**: a CLI, a model and
   type. **Shift+Tab** or `/esfuerzo` cycles the effort. `/agentes` takes the CLI, model and effort of a fleet slot (Ctrl+O).
 - Choosing a CLI opens a **clean session**: no MCP server, skill, plugin, hook, slash command, memory or built-in tool of yours, and one
   tool, `idu_do`. A change of model or effort keeps the session.
-- **Only `claude` is opened today.** The other nine are listed and refused with a message, because PODA has not measured how to leave
-  them clean, and opening one with all its context would break the promise.
+- **`claude`, `pi` and `gentle-shell` are opened today.** The other seven are listed and refused with a message, because PODA has not
+  measured how to leave them clean, and opening one with all its context would break the promise.
+
+**Pi and gentle-shell.** They are started with every extension, skill, prompt template, theme, context file, MCP server and built-in tool
+off, project files ignored (`--no-approve`), and one extension of PODA (`pi-idu-do.ts`) loaded with `-e`, which registers `idu_do` in Pi's
+own process. That extension checks the run and every request before it leaves:
+- before the run, the options of the prompt must be those of a clean Pi (`idu_do` as the only tool; no prompt of its own, appended text,
+  section, guideline, skill or context file), and the message must be the one that PODA sent (its SHA-256 goes by environment);
+- before each request, the tools must be `idu_do` alone; there must be one system prompt and it must be the one that Pi built for the run
+  (nothing beside it, such as a developer message); the first conversation must be only the message of PODA, text alone (a resumed one
+  may bring its history, which comes from the session that PODA itself opened); and later requests may only add answers and tool results
+  that Pi itself produced in this run, compared by their text with what Pi reported, each once, without changing what came before.
+  A refused request never becomes the reference for the next one. A shape of request that it does not know is refused.
+
+Anything else aborts the run. Measured with Pi 1.10: aborting in that hook stops the request before it leaves (0 tokens, stopped as
+aborted), while throwing an error in it does not (Pi logs the error and sends the request). The payload is also emptied of tools and
+conversation in case it still left. The host refuses the answer too, and refuses a session that runs any tool other than `idu_do`. What
+this cannot cover: a provider of Pi that would not call the hook, or another extension that would change the request after it; with
+`--no-extensions` the only other code is gentle-shell's own package, which `--no-extensions` does not turn off, and which in the
+measured run added nothing to the prompt or the conversation. Measured (DeepSeek V4.1 Flash through Command Code, one short message): Pi 875 tokens and
+gentle-shell 879 in the first request; the only difference in the prompt is the path of the documentation of their own copy of Pi. The
+models of Pi come from `pi --list-models` (596 here), with the default of its settings first.
 
 What was measured with Claude Code (haiku, one short message, real runs):
 
@@ -58,15 +78,28 @@ names the agent: PODA does not choose it yet (the probabilistic predictor is the
 
 ## The screen
 
-- **Splash.** Every new session, and every start, shows the duck swimming across with the word PODA appearing behind it, as in the
-  reference. The first message ends it. `/nueva` and a change of CLI clear the old conversation and start again.
+- **Mouse.** The screen takes the mouse, as Pi does in full screen. Dragging selects text inside one window only (the conversation, the
+  terminal of an agent, or the inspector), and releasing copies it to the clipboard. Across rows the hour and the name are left out and a
+  paragraph cut by the width comes back whole. Dragging past the edge of the conversation scrolls it. A click on `▸` unfolds, on an agent
+  of the fleet talks to it, on an agent at work opens its terminal, on a modified file opens its diff, and on the chips (CLI, model,
+  effort, agent) opens their list; a click on a list or on the `/` menu chooses. The wheel scrolls what is under it. In Windows Terminal,
+  Shift and drag still selects the terminal's own way.
+- **Summary and suggestion.** After each answer of the orchestrator, a small separate call to Claude haiku writes one line about the
+  session (shown after `◇` under the conversation) and a guess of the next message (in grey in the empty editor; Tab or → takes it).
+  That call has no tools, no MCP server (an empty config in a private folder of its own, removed after), no settings and no saved session;
+  it reads the last six messages, redacted before they are cut, and leaves out any that holds the registered key or looks like a secret.
+  A suggestion that would be a command (`/...`) is dropped, so Tab never prepares one. It cost
+  about 0.001 dollars and 5 seconds when measured. It is a model, not PODA's probabilistic decider. `/sugerencias` turns it off.
+- **Splash.** Every new session, and every start, shows the duck of the reference swimming in from outside, bobbing and leaving a wake,
+  while the word PODA fades in behind it with its shadow; a few sparkles light up at the end, and after a few seconds the picture stays
+  still. The first message ends it. `/nueva` and a change of CLI clear the old conversation and start again.
 - **Inspector** (right). `Alt+B` hides it, which also lets you select text without taking its columns: `Alt`+drag selects a block in
   Windows Terminal, and `/copiar` puts the last answer in the clipboard. Sections: the orchestrator and its clean capsule; **TRABAJANDO**,
   the agents that work now; **CAMBIOS**, the modified files of the project; **FLOTA IDU-PI**, folded at the start, opened with `Alt+F`
   as a table of agent, CLI and model, and scrolled with `Alt+↑` and `Alt+↓`.
 - **Agents that work.** `/trabajando` or `Alt+A` lists those that this terminal or its orchestrator started, working ones first. Enter
-  opens the terminal of one: its output, refreshed while it runs, and `c` twice stops it. `/ir work-1` goes straight to one. There is no
-  mouse yet: a click does nothing.
+  opens the terminal of one: its output, refreshed while it runs, and `c` twice stops it. `/ir work-1` goes straight to one, and a click on it in the inspector
+  opens it too.
 - **Changes.** `/cambios` lists the files that git sees as modified and opens the diff of one. Git is run for looking only: without the
   file system monitor, external diff or text conversion that the project's own configuration may name, without writing to its index, and
   with names read as they are, so opening a project you do not trust runs none of its programs. `/ramas` shows the branches, and `/issues`
@@ -135,7 +168,9 @@ authorization and the mission; `poda mission run --cancel-from-stdin` is what ma
   reported as not confirmed instead of being stopped.
 - Files are read up to a limit (400 KB of a log, 200 KB of a transcript or of a new file), links are not followed, and the log of a run is
   read only from the folders where idu-pi keeps them.
-- No mouse: clicking an agent is not supported, use `Alt+A`, `/ir` or `/trabajando`.
+- The mouse works in the conversation screen only; the screens of missions and keys use the keyboard. Inside a bracketed paste nothing is a
+  click. A selection whose rows change while you drag (an answer arrives, the window is resized) is dropped. Only what the screen shows is
+  copied: a row cut by the width is copied with its `…`.
 - Specialists run through idu-pi, so a delegation that the orchestrator starts is subject to the same data tiers and quotas as any other.
 - The text of the model is shown without control characters, so it cannot change the screen. The tokens of each request arrive at the
   end of the turn, not while the model writes.
