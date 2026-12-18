@@ -18,6 +18,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { planPodaInputTokens, type PodaPlannedAnchor } from "./p07-5-input-estimate.js";
 import { lookupModelPrice } from "../optimizer/plan-economics.js";
 import {
 	computeCacheSwitchEconomics,
@@ -376,6 +377,8 @@ export interface PodaContextAdministrationInput {
 		/** The retained session was paused before sending anything: do not resume it. */
 		readonly requireFreshSession?: boolean;
 	} | null;
+	/** Last request of the retained session that can anchor the estimate of the broker. Absent: one token per byte. */
+	readonly retainedAnchor?: PodaPlannedAnchor | null;
 	readonly cache?: {
 		readonly observedCachedTokens?: number | null;
 		readonly modelProfile?: string | null;
@@ -417,8 +420,9 @@ function evaluateEconomicAdmission(params: {
 	readonly budget: PodaContextAdminBudgetState;
 	readonly bodyWatermarkBytes?: number | null;
 	readonly includeRequest7Formula?: boolean;
+	readonly anchor?: PodaPlannedAnchor | null;
 }): PodaContextAdmissionEvaluation {
-	const inputCeilingTokens = params.plannedRequestBytes + PODA_INPUT_TEMPLATE_OVERHEAD_TOKENS;
+	const inputCeilingTokens = planPodaInputTokens(params.plannedRequestBytes, params.anchor ?? null) + PODA_INPUT_TEMPLATE_OVERHEAD_TOKENS;
 	const minimumOutputTokens = Math.max(1, Math.floor(params.minimumOutputTokens || 1));
 	const reservedGross = params.budget.pendingReservedGrossTokens ?? 0;
 	const reservedNew = params.budget.pendingReservedNewTokens ?? 0;
@@ -536,6 +540,7 @@ export function evaluatePodaContextAdministration(
 		plannedRequestBytes: input.plannedRequestBytes,
 		minimumOutputTokens: withUsefulMinimum(input.workUnit.minimumOutputTokens),
 		bodyWatermarkBytes,
+		anchor: input.retainedAnchor,
 		budget: input.budget,
 		includeRequest7Formula: true,
 	});

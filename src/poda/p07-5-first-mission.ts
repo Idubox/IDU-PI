@@ -7,6 +7,7 @@
  * cannot pass. The minimal LIVE contract is synthetic D0, one turn, and stays
  * inactive until an approved activation artifact exists.
  */
+import type { PodaInputReservationProfile } from "./p07-5-input-estimate.js";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -281,10 +282,11 @@ export function buildPodaObserverPreventivePause(params: {
 	readonly turns: PodaV01MissionSpec["turns"];
 	readonly workspaceSourceDir: string;
 	readonly maxNewTokens: number;
+	readonly inputReservation?: PodaInputReservationProfile | null;
 }): PodaPreventivePauseSpec {
 	const { mission } = PODA_OBSERVER_PREVENTIVE_PAUSE;
 	const minimumUsefulOutputTokens = mission.minimumUsefulOutputTokens!;
-	const authorizedMaxBodyBytes = podaAuthorizedMaxBodyBytes(params.maxNewTokens, minimumUsefulOutputTokens);
+	const authorizedMaxBodyBytes = podaAuthorizedMaxBodyBytes(params.maxNewTokens, minimumUsefulOutputTokens, Boolean(params.inputReservation));
 	const baselineBytes = Math.min(mission.bodyWatermarkBytes!, authorizedMaxBodyBytes);
 	return {
 		...PODA_OBSERVER_PREVENTIVE_PAUSE,
@@ -840,6 +842,8 @@ export interface PodaObserverIncrementalOptions extends PodaObserverMissionBuild
 	readonly missionId: string;
 	readonly budget: PodaV01MissionSpec["missionContract"]["budget"];
 	readonly project: NonNullable<PodaV01MissionSpec["project"]>;
+	/** Reserve from the reported input of the previous request. Absent: one token per byte. */
+	readonly inputReservation?: PodaInputReservationProfile | null;
 }
 
 /**
@@ -880,7 +884,9 @@ export function buildPodaObserverIncrementalMissionSpec(
 			turns,
 			workspaceSourceDir: options.workspaceSourceDir,
 			maxNewTokens: options.budget.maxNewTokens,
+			inputReservation: options.inputReservation,
 		}),
+		...(options.inputReservation ? { inputReservation: options.inputReservation } : {}),
 		supervisedCycle: { ...full.supervisedCycle!, maxAttempts: options.budget.maxTurns },
 		verification: {
 			...full.verification,

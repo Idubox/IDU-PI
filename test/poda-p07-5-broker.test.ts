@@ -2,10 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { P07_5_BROKER_SCRIPT, startPodaOperationalBroker, type PodaBrokerScriptStep } from "../src/poda/p07-5-operational-broker.js";
+import { P07_5_BROKER_SCRIPT, podaRealUsageReadingRefusal, startPodaOperationalBroker, type PodaBrokerScriptStep } from "../src/poda/p07-5-operational-broker.js";
+import { readPodaUsageReport } from "../src/poda/p07-5-usage-report.js";
 
 function sha256(value: string): string {
 	return createHash("sha256").update(value).digest("hex");
@@ -407,6 +408,32 @@ test("P07.5 operational broker real mode refuses to start without an approved ac
 	);
 });
 
+test("real mode refuses counting modes and cache profiles without demonstrated guarantees, before anything starts", async () => {
+	const profile = { semantics: "inside_input", provenance: "test", measuredAt: "2026-12-17T00:00:00Z", expiresAt: "2026-12-24T00:00:00Z" } as const;
+	for (const [usageReading, reason] of [
+		[{ counting: "cumulative" }, /not cumulative counting/],
+		[{ counting: "incremental" }, /not incremental counting/],
+		[{ cacheProfile: profile }, /a cache profile stays in the lab/],
+		[{ counting: "single", cacheProfile: profile }, /a cache profile stays in the lab/],
+	] as const) {
+		const missionDir = join(mkdtempSync(join(tmpdir(), "poda-broker-real-reading-")), "mission");
+		await assert.rejects(
+			startPodaOperationalBroker({
+				missionId: "real-reading", sessionId: "session", executionId: "execution", expectedModel: "poda-fake-chat",
+				workerToken: "token", tokenExpiresAtEpochMs: Date.now() + 60_000, deadlineEpochMs: Date.now() + 60_000,
+				budget: { maxGrossTokens: 1000, maxNewTokens: 1000 }, requestLimits: { maxBytes: 1024, maxConcurrent: 1, maxRequests: 2 },
+				script: [], upstreamMode: "real_provider", activation: null, providerCredential: "broker-only-credential", missionDir,
+				usageReading: usageReading as never,
+				docker: (() => { throw new Error("docker must not be reached"); }) as never,
+			}),
+			reason,
+		);
+		assert.equal(existsSync(missionDir), false, "nothing was created");
+	}
+	assert.equal(podaRealUsageReadingRefusal(undefined), null);
+	assert.equal(podaRealUsageReadingRefusal({ counting: "single" }), null);
+});
+
 test("P07.5 operational broker deadline cancels an in-flight stream", async () => {
 	const broker = await startTestBroker({
 		deadlineEpochMs: Date.now() + 500,
@@ -539,4 +566,18 @@ test("P07.5 operational broker records budget rejection output-limit requested/e
 	} finally {
 		await broker.stop();
 	}
+});
+
+test("a usage report without its input or its output is not an observed one, so its reservation is charged whole", () => {
+	// The broker runs this same function: its source is copied into the script.
+	assert.ok(P07_5_BROKER_SCRIPT.includes(String(readPodaUsageReport)));
+	const options = { counting: "single", cachePolicy: "conservative", bodyBytes: 4_000, maxBytesPerToken: 5, streamEnded: true, truncated: false } as const;
+	const observed = (usage: unknown) => readPodaUsageReport(`data: ${JSON.stringify({ model: "m", usage })}\n\ndata: [DONE]\n`, options).usable;
+	assert.equal(observed({ prompt_tokens: 900, completion_tokens: 10, total_tokens: 910 }), true);
+	assert.equal(observed({ prompt_tokens: 900, completion_tokens: 0 }), true);
+	assert.equal(observed({ completion_tokens: 120, total_tokens: 120 }), false);
+	assert.equal(observed({ prompt_tokens: 900 }), false);
+	assert.equal(observed({ total_tokens: 910 }), false);
+	assert.equal(observed({ prompt_tokens_details: { cached_tokens: 800 } }), false);
+	assert.equal(observed(null), false);
 });

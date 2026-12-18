@@ -326,3 +326,22 @@ test("context admin reports implemented vs proposed actions and inspected Pi nat
 	assert.ok(PODA_PI_NATIVE_CONTEXT_HOOKS_INSPECTED.includes("session_before_compact"));
 	assert.equal(PODA_PI_CONTEXT_ADMIN_LIMITATION.includes("new explicit authorization"), true);
 });
+
+test("the administration plans with the anchor of the retained session, and the watermark still stops it", () => {
+	const evaluate = (retainedAnchor: { inputTokens: number; bodyBytes: number } | undefined, bodyWatermarkBytes: number | null = null) =>
+		evaluatePodaContextAdministration({
+			decisionPoint: "before_dispatch",
+			workUnit: { id: "tests", criterionRef: null, minimumOutputTokens: 4_096, mandatoryInstructions: [] },
+			contextObservation: r5Context(),
+			plannedRequestBytes: 25_000,
+			budget: { ...r5Budget(), settledNewTokens: 52_000, pendingReservedNewTokens: 0 },
+			preventive: { bodyWatermarkBytes, minimumUsefulOutputTokens: 4_096 },
+			retainedAnchor,
+		});
+	assert.equal(evaluate(undefined).economic.inputCeilingTokens, 25_064);
+	assert.equal(evaluate(undefined).action, "stop");
+	const anchor = { inputTokens: 6_400, bodyBytes: 23_000 };
+	assert.equal(evaluate(anchor).economic.inputCeilingTokens, 8_464);
+	assert.equal(evaluate(anchor).action, "continue_session");
+	assert.equal(evaluate(anchor, 24_000).action, "stop");
+});

@@ -147,6 +147,14 @@ type PodaProjectEntryBody =
 			readonly openedSha256: string;
 			readonly status: string;
 			readonly usage: PodaProjectUsage;
+	  }
+	| {
+			/** The mission ended without confirming its final use. It stays open; `usage` is what was measured so far. */
+			readonly kind: "unconfirmed";
+			readonly missionId: string;
+			readonly openedSha256: string;
+			readonly status: string;
+			readonly usage: PodaProjectUsage;
 	  };
 
 export type PodaProjectLedgerEntry = PodaProjectEntryBody & {
@@ -286,17 +294,33 @@ export function summarizePodaProjectLedger(entries: readonly PodaProjectLedgerEn
 		entry.kind === "opened" && !closed.has(entry.sha256) ? [entry] : [],
 	);
 	const spent = entries.reduce(
-		(sum, entry) => (entry.kind === "opened" ? sum : addUsage(sum, entry.usage)),
+		(sum, entry) => (entry.kind === "imported" || entry.kind === "closed" ? addUsage(sum, entry.usage) : sum),
 		NO_USAGE,
 	);
+	const held = unclosed.map((opened) => {
+		const notes = entries.flatMap((entry) => (entry.kind === "unconfirmed" && entry.openedSha256 === opened.sha256 ? [entry.usage] : []));
+		const measured = {
+			grossTokens: Math.max(0, ...notes.map((usage) => usage.grossTokens)),
+			newTokens: Math.max(0, ...notes.map((usage) => usage.newTokens)),
+		};
+		return { measured, imputed: podaImputedBudget(opened.budget, measured) };
+	});
+	const total = (of: "measured" | "imputed"): PodaProjectAmount => ({
+		grossTokens: held.reduce((sum, mission) => sum + mission[of].grossTokens, 0),
+		newTokens: held.reduce((sum, mission) => sum + mission[of].newTokens, 0),
+	});
+	const measured = total("measured");
+	const imputed = total("imputed");
 	return {
 		headSha256: entries.at(-1)?.sha256 ?? GENESIS,
-		missions: entries.filter((entry) => entry.kind !== "closed").length,
+		missions: entries.filter((entry) => entry.kind === "imported" || entry.kind === "opened").length,
 		spent,
-		/** A mission that never closed counts with its whole budget. */
+		/** Of the missions that never closed: what was measured, and the rest of their budget, charged without being measured. */
+		unconfirmed: { measured, imputed },
+		/** A mission that never closed counts with its whole budget, or with what was measured when that is more. */
 		committed: {
-			grossTokens: unclosed.reduce((sum, entry) => sum + entry.budget.maxGrossTokens, spent.grossTokens),
-			newTokens: unclosed.reduce((sum, entry) => sum + entry.budget.maxNewTokens, spent.newTokens),
+			grossTokens: spent.grossTokens + measured.grossTokens + imputed.grossTokens,
+			newTokens: spent.newTokens + measured.newTokens + imputed.newTokens,
 		},
 		unclosedMissions: unclosed.map((entry) => entry.missionId),
 		lastMission: lastMissionOf(entries),
@@ -330,6 +354,15 @@ interface PodaProjectAmount {
 	readonly grossTokens: number;
 	readonly newTokens: number;
 }
+
+/** What is left of a mission's budget after what was measured: the part charged when its final use is not confirmed. */
+export const podaImputedBudget = (
+	budget: { readonly maxGrossTokens: number; readonly maxNewTokens: number },
+	measured: PodaProjectAmount,
+): PodaProjectAmount => ({
+	grossTokens: Math.max(0, budget.maxGrossTokens - measured.grossTokens),
+	newTokens: Math.max(0, budget.maxNewTokens - measured.newTokens),
+});
 
 /**
  * Reserves the planned work explicitly. The admission only looks at the next
@@ -575,7 +608,7 @@ export function evaluatePodaProjectAdmission(params: {
 	if (summary.headSha256 !== link.expectedHeadSha256) {
 		reasons.push("project ledger changed after this mission was prepared; prepare and authorize it again");
 	}
-	if (entries.some((entry) => entry.kind !== "closed" && entry.authorizationReference.trim() === params.authorizationReference.trim())) {
+	if (entries.some((entry) => "authorizationReference" in entry && entry.authorizationReference.trim() === params.authorizationReference.trim())) {
 		reasons.push(`authorization ${params.authorizationReference} was already used in this project`);
 	}
 	const last = summary.lastMission;
@@ -598,7 +631,7 @@ export function evaluatePodaProjectAdmission(params: {
 		raise !== params.authorizationReference.trim() &&
 		!entries.some(
 			(entry) =>
-				entry.kind !== "closed" &&
+				"authorizationReference" in entry &&
 				(entry.authorizationReference.trim() === raise ||
 					(entry.kind === "opened" && entry.capsRaiseAuthorizationReference?.trim() === raise)),
 		);
@@ -650,11 +683,13 @@ export function openPodaProjectMission(params: {
 	});
 }
 
+/** `confirmed: false` leaves the mission open, so its whole budget stays taken, and notes what was measured. */
 export function closePodaProjectMission(params: {
 	readonly link: PodaProjectLink;
 	readonly opened: PodaProjectLedgerEntry;
 	readonly status: string;
 	readonly usage: PodaProjectUsage;
+	readonly confirmed?: boolean;
 	readonly at: string;
 }): PodaProjectLedgerEntry {
 	assertUsage(params.usage);
@@ -663,7 +698,7 @@ export function closePodaProjectMission(params: {
 			params.link.ledgerPath,
 			params.link.projectId,
 			{
-				kind: "closed",
+				kind: params.confirmed === false ? "unconfirmed" : "closed",
 				missionId: params.opened.missionId,
 				openedSha256: params.opened.sha256,
 				status: params.status,

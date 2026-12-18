@@ -20,6 +20,7 @@ import {
 } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { runDocker, type Docker } from "../lab.js";
+import { PODA_DOCKER_CLOSE_TIMEOUT_MS, podaContainerConfirmedGone, withPodaDockerDeadline } from "./p07-5-docker-close.js";
 import {
 	buildP07HardenedDockerCreateArgs,
 	resolveP07ImmutableLocalImage,
@@ -1225,12 +1226,13 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 		} finally {
 			if (captureKill) captureKill();
 			if (containerCreated) {
-				await this.docker(["kill", "--signal", "SIGKILL", containerName]).catch(() => {});
-				const top = await this.docker(["top", containerName]);
-				dockerTopAfterStopFailed = top.code !== 0;
-				await this.docker(["rm", "-f", containerName]).catch(() => {});
-				const left = await this.docker(["inspect", containerName]);
-				containerRemoved = left.code !== 0;
+				await withPodaDockerDeadline(this.docker, PODA_DOCKER_CLOSE_TIMEOUT_MS, async (call) => {
+					await call(["kill", "--signal", "SIGKILL", containerName]);
+					const top = await call(["top", containerName]);
+					dockerTopAfterStopFailed = top.code !== 0;
+					await call(["rm", "-f", containerName]);
+					containerRemoved = podaContainerConfirmedGone(await call(["inspect", containerName]));
+				});
 			}
 		}
 

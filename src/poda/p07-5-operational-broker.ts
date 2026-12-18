@@ -13,12 +13,24 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { LAB_LABEL, PROXY_SCRIPT, removeLab, runDocker, type Docker } from "../lab.js";
+import { PODA_DOCKER_CLOSE_TIMEOUT_MS, podaContainerConfirmedGone, withPodaDockerDeadline } from "./p07-5-docker-close.js";
 import { buildP07HardenedDockerCreateArgs, resolveP07ImmutableLocalImage } from "./p07-docker-isolation.js";
 import type { PodaLiveActivationEnvelope } from "./p07-5-live-readiness.js";
 import type { PodaBrokerPreventivePauseConfig } from "./p07-5-preventive-pause.js";
+import { readPodaUsageReport, validatePodaCacheProfile, type PodaUsageReading } from "./p07-5-usage-report.js";
+import { podaDurableAppend, podaRecoverReservations, podaRecoveredRowLine, type PodaDurableFs, type PodaReservationRecovery } from "./p07-5-reservation-recovery.js";
+import {
+	estimatePodaInputTokens,
+	PODA_ANCHOR_MAX_BYTES_PER_TOKEN,
+	PODA_RESERVATION_MAX_BYTES_PER_TOKEN,
+	PODA_TOOL_ARGUMENT_TAG_TOKENS,
+	podaAddedInputTokens,
+	podaAnchorTokens,
+	type PodaInputReservationProfile,
+} from "./p07-5-input-estimate.js";
 
 const PROVIDER_ROUTE = "/provider/v1/chat/completions";
 const BROKER_PORT = 8787;
@@ -90,6 +102,30 @@ const TRANSPORT_TIMEOUTS = Object.assign({}, DEFAULT_TRANSPORT_TIMEOUTS, CONFIG.
 const settled = { gross: 0, newTokens: 0 };
 const reserved = { gross: 0, newTokens: 0 };
 const inFlight = new Set();
+
+// Write-ahead journal of reservations (R-1). An entry is durable before the request may leave the broker:
+// 'reserved' before anything is sent, 'send_started' just before the first byte is handed to the transport.
+const JOURNAL_FILE = path.join(STATE_DIR, 'reservations.jsonl');
+function durableAppend(file, line) {
+  podaDurableAppend(fs, file, line);
+}
+function journal(entry) {
+  durableAppend(JOURNAL_FILE, JSON.stringify(Object.assign({ at: new Date().toISOString() }, entry)));
+}
+// A broker that starts on a state left by one that stopped without settling settles it first, then starts from the
+// settled total: a reservation whose send had started is imputed in full, one that never left is released.
+{
+  const readText = (file) => {
+    try { return fs.readFileSync(file, 'utf8'); } catch (err) { if (err && err.code === 'ENOENT') return ''; throw err; }
+  };
+  const recovery = podaRecoverReservations(readText(JOURNAL_FILE), readText(ACCOUNTING_FILE));
+  for (const row of recovery.rows) durableAppend(ACCOUNTING_FILE, podaRecoveredRowLine(row, new Date().toISOString(), CONFIG.missionId));
+  settled.gross = recovery.settledGross;
+  settled.newTokens = recovery.settledNewTokens;
+  if (recovery.rows.length > 0 || recovery.problems.length > 0) {
+    process.stderr.write('PODA_BROKER_RECOVERED ' + JSON.stringify({ imputed: recovery.imputed, released: recovery.released, problems: recovery.problems }) + '\n');
+  }
+}
 
 function nowIso() { return new Date().toISOString(); }
 function sha256(value) { return crypto.createHash('sha256').update(value).digest('hex'); }
@@ -223,7 +259,9 @@ function evaluatePreventivePause(input) {
     // opened this turn is a measured one, and it was smaller in observer step 04.
     const fresh = policy.freshSessionBodyBytes ? Number(policy.freshSessionBodyBytes) : null;
     const referenceBytes = Math.min(input.bodyBytes, ...[watermark, fresh, firstAdmittedBodyBytes].filter((bytes) => bytes !== null));
-    if (input.allowedOutputTokens + (input.bodyBytes - referenceBytes) < usefulOutput) return null;
+    // Nothing anchors a fresh session, so it reserves one token for every byte.
+    const referenceTokens = referenceBytes + INPUT_TEMPLATE_OVERHEAD_TOKENS;
+    if (input.allowedOutputTokens + Math.max(0, input.inputCeiling - referenceTokens) < usefulOutput) return null;
   }
   return evidence(triggers, budgetAdmissible);
 }
@@ -294,6 +332,54 @@ function selectStep(body) {
 const INPUT_TEMPLATE_OVERHEAD_TOKENS = 64;
 const ADMISSION_SAFETY_MARGIN_TOKENS = 128;
 const INPUT_ADMISSION_POLICY = 'no_verified_provider_tokenizer_bound; precautionary byte ceiling plus template overhead; not a guaranteed token upper bound';
+const INPUT_RESERVATION = CONFIG.inputReservation && typeof CONFIG.inputReservation === 'object' ? CONFIG.inputReservation : null;
+// The last request sent, once the provider reported a credible input for it.
+let inputAnchor = null;
+let inputBreach = null;
+__ESTIMATOR__
+// How the provider counts its usage, and whether a measured cache profile may be used. Absent: one report, conservative.
+const USAGE_READING = CONFIG.usageReading && typeof CONFIG.usageReading === 'object' ? CONFIG.usageReading : {};
+const USAGE_COUNTING = ['single', 'cumulative', 'incremental'].includes(USAGE_READING.counting) ? USAGE_READING.counting : 'single';
+const CACHE_PROFILE = USAGE_READING.cacheProfile || null;
+let cacheProfileEnded = null;
+// Set once a charge would leave exact integers. From then on nothing is admitted.
+let accountingUnsafe = null;
+function cachePolicyNow() {
+  // Checked at every use: a profile also stops counting when its time ends.
+  return CACHE_PROFILE && !cacheProfileEnded && validatePodaCacheProfile(CACHE_PROFILE, Date.now()).length === 0 ? 'inside_input' : 'conservative';
+}
+function charge(gross, fresh) {
+  const nextGross = settled.gross + gross;
+  const nextFresh = settled.newTokens + fresh;
+  if (![gross, fresh, nextGross, nextFresh].every((value) => Number.isSafeInteger(value) && value >= 0)) {
+    accountingUnsafe = accountingUnsafe || { at: nowIso(), gross, fresh };
+    return;
+  }
+  settled.gross = nextGross;
+  settled.newTokens = nextFresh;
+}
+function withReport(seen, raw, bodyBytes, streamEnded, truncated) {
+  const cachePolicy = cachePolicyNow();
+  const report = readPodaUsageReport(raw, { counting: USAGE_COUNTING, cachePolicy, bodyBytes, maxBytesPerToken: ANCHOR_MAX_BYTES_PER_TOKEN, streamEnded, truncated });
+  if (report.profileContradicted && !cacheProfileEnded) cacheProfileEnded = { at: nowIso(), reason: 'contradicted_by_a_report' };
+  return {
+    ...seen,
+    input: report.input, cached: report.cached, cacheWrite: report.cacheWrite, output: report.output, total: report.total,
+    gross: report.gross, fresh: report.fresh, observed: report.usable, cachedConflict: false,
+    report: { usable: report.usable, reason: report.reason, finished: report.finished, reports: report.reports, counting: USAGE_COUNTING, cachePolicy, cacheMeaning: report.cacheMeaning, profileEnded: cacheProfileEnded }
+  };
+}
+// Returns what goes to the record: the controller plans with the same anchor, or with none.
+function observeInput(raw, inputAdmission, usage, requestId) {
+  if (!INPUT_RESERVATION) return {};
+  if (typeof usage.input === 'number' && usage.input > inputAdmission.ceiling) {
+    inputBreach = inputBreach || { requestId, observed: usage.input, reserved: inputAdmission.ceiling };
+  }
+  const tokens = inputBreach || usage.cachedConflict || usage.model !== CONFIG.expectedModel ? null
+    : podaAnchorTokens(usage, Buffer.byteLength(raw), inputAdmission.anchor ? { reportedTokens: inputAdmission.anchor.reportedTokens, ceiling: inputAdmission.ceiling } : null, ANCHOR_MAX_BYTES_PER_TOKEN);
+  if (tokens !== null) inputAnchor = { inputTokens: tokens, reportedTokens: usage.input, raw };
+  return { anchorTokens: tokens };
+}
 function buildInputAdmission(raw) {
   const bytes = typeof raw === 'string' ? Buffer.byteLength(raw) : NaN;
   if (!Number.isFinite(bytes) || bytes <= 0) {
@@ -307,10 +393,15 @@ function buildInputAdmission(raw) {
       policy: INPUT_ADMISSION_POLICY
     };
   }
+  const usable = INPUT_RESERVATION && !inputBreach ? inputAnchor : null;
+  const addedTokens = usable ? podaAddedInputTokens(usable.raw, raw, TOOL_ARGUMENT_TAG_TOKENS) : null;
+  const anchor = addedTokens === null ? null : { inputTokens: usable.inputTokens, reportedTokens: usable.reportedTokens, addedTokens };
+  const estimate = estimatePodaInputTokens(bytes, anchor, RESERVATION_MAX_BYTES_PER_TOKEN);
   return {
     known: true,
     bytes,
-    ceiling: bytes + INPUT_TEMPLATE_OVERHEAD_TOKENS,
+    ...(INPUT_RESERVATION ? { profileId: INPUT_RESERVATION.profileId, basis: estimate.basis, anchor, breach: inputBreach } : {}),
+    ceiling: estimate.tokens + INPUT_TEMPLATE_OVERHEAD_TOKENS,
     templateOverheadTokens: INPUT_TEMPLATE_OVERHEAD_TOKENS,
     safetyMarginTokens: ADMISSION_SAFETY_MARGIN_TOKENS,
     verifiedUpperBound: false,
@@ -375,7 +466,7 @@ function extractReasoningParameterEvidence(body) {
 
 function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
-async function streamStep(res, step, reservation, accountingBase, inputAdmission) {
+async function streamStep(res, step, reservation, accountingBase, inputAdmission, onInput) {
   let finished = false;
   let abortedReason = null;
   let chunksSent = 0;
@@ -396,11 +487,12 @@ async function streamStep(res, step, reservation, accountingBase, inputAdmission
     const fresh = Math.max(0, usage.input - usage.cached) + usage.output;
     reserved.gross -= reservation.gross;
     reserved.newTokens -= reservation.newTokens;
-    settled.gross += gross;
-    settled.newTokens += fresh;
+    charge(gross, fresh);
     completedRequests += 1;
+    const anchored = onInput({ ...usage, total: gross, model: CONFIG.expectedModel });
     record({
       ...accountingBase,
+      ...anchored,
       status: 'completed',
       httpStatus: 200,
       chunksSent,
@@ -425,8 +517,7 @@ async function streamStep(res, step, reservation, accountingBase, inputAdmission
   const settleInterrupted = (reason, status) => {
     reserved.gross -= reservation.gross;
     reserved.newTokens -= reservation.newTokens;
-    settled.gross += reservation.gross;
-    settled.newTokens += reservation.newTokens;
+    charge(reservation.gross, reservation.newTokens);
     if (status === 'cancelled') cancelledRequests += 1;
     record({
       ...accountingBase,
@@ -574,7 +665,14 @@ function openProxyTunnel(callback) {
 
 function extractUsageFromSse(raw) {
   let input = null, cached = null, cacheWrite = null, output = null, total = null, reasoning = null;
-  let model = null, provider = null, responseId = null;
+  let model = null, provider = null, responseId = null, cachedConflict = false;
+  // Null is the same as absent. Anything else that is not a whole number from zero makes the report unusable.
+  let malformed = false;
+  const count = (value) => {
+    if (Number.isSafeInteger(value) && value >= 0) return value;
+    if (value !== undefined && value !== null) malformed = true;
+    return null;
+  };
   let promptTokensPresent = false, completionTokensPresent = false, cachedTokensPresent = false, cacheWriteTokensPresent = false, reasoningTokensPresent = false;
   for (const line of String(raw).split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -588,23 +686,30 @@ function extractUsageFromSse(raw) {
     if (typeof event.provider === 'string') provider = event.provider;
     const usage = event.usage;
     if (!usage || typeof usage !== 'object') continue;
-    if (typeof usage.prompt_tokens === 'number') { input = usage.prompt_tokens; promptTokensPresent = true; }
-    if (typeof usage.completion_tokens === 'number') { output = usage.completion_tokens; completionTokensPresent = true; }
-    if (typeof usage.total_tokens === 'number') total = usage.total_tokens;
-    if (usage.prompt_tokens_details && typeof usage.prompt_tokens_details.cached_tokens === 'number') { cached = usage.prompt_tokens_details.cached_tokens; cachedTokensPresent = true; }
-    if (typeof usage.cache_read_input_tokens === 'number') { cached = usage.cache_read_input_tokens; cachedTokensPresent = true; }
-    if (typeof usage.cache_creation_input_tokens === 'number') { cacheWrite = usage.cache_creation_input_tokens; cacheWriteTokensPresent = true; }
+    const details = usage.prompt_tokens_details;
+    if (count(usage.prompt_tokens) !== null) { input = usage.prompt_tokens; promptTokensPresent = true; }
+    if (count(usage.completion_tokens) !== null) { output = usage.completion_tokens; completionTokensPresent = true; }
+    if (count(usage.total_tokens) !== null) total = usage.total_tokens;
+    if (details && count(details.cached_tokens) !== null) { cached = details.cached_tokens; cachedTokensPresent = true; }
+    if (count(usage.cache_read_input_tokens) !== null) {
+      // Two different parts: nothing can anchor, and only the smaller one is discounted.
+      cachedConflict = cachedConflict || (cached !== null && usage.cache_read_input_tokens !== cached);
+      cached = cached === null ? usage.cache_read_input_tokens : Math.min(cached, usage.cache_read_input_tokens);
+      cachedTokensPresent = true;
+    }
+    if (count(usage.cache_creation_input_tokens) !== null) { cacheWrite = usage.cache_creation_input_tokens; cacheWriteTokensPresent = true; }
     if (usage.completion_tokens_details && typeof usage.completion_tokens_details.reasoning_tokens === 'number') { reasoning = usage.completion_tokens_details.reasoning_tokens; reasoningTokensPresent = true; }
     else if (typeof usage.reasoning_tokens === 'number') { reasoning = usage.reasoning_tokens; reasoningTokensPresent = true; }
   }
-  const observed = input !== null || cached !== null || output !== null || total !== null;
+  // Identity and field presence only. readPodaUsageReport decides the figures and whether they can be used.
   return {
-    input, cached, cacheWrite, output, reasoning, total, observed, model, provider, responseId,
+    input, cached, cacheWrite, output, reasoning, total, model, provider, responseId, cachedConflict,
     fieldPresence: {
       promptTokens: promptTokensPresent,
       completionTokens: completionTokensPresent,
       cachedTokens: cachedTokensPresent,
       cacheWriteTokens: cacheWriteTokensPresent,
+      totalTokens: total !== null,
       reasoningTokens: reasoningTokensPresent
     }
   };
@@ -624,11 +729,12 @@ function retryAfterMs(value) {
   return Number.isFinite(ms) ? Math.max(0, ms) : null;
 }
 
-function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
+function proxyRealProviderStream(res, parsed, reservation, accountingBase, onInput) {
   return new Promise((resolve) => {
     let finished = false;
     let chunks = 0;
     let raw = '';
+    let rawTruncated = false;
     let upstreamReq = null;
     let proxySocket = null;
     let tlsSocket = null;
@@ -684,6 +790,9 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
       failurePhase
     });
     let handle = null;
+    // Given to the transport, with or without its confirmation. From here the provider may have the whole request.
+    let handedOff = false;
+    const sentOrUnknown = () => requestSent || (handedOff ? null : false);
     const settle = (status, reason, workerErrorStatus) => {
       if (finished) return;
       finished = true;
@@ -694,20 +803,21 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
       active -= 1;
       const safeReason = reason ? sanitizeTransportReason(reason) : null;
       if (status === 'completed') {
-        const usage = extractUsageFromSse(raw);
+        const usage = withReport(extractUsageFromSse(raw), raw, accountingBase.bodyBytes, true, rawTruncated);
         usageObserved = usage.observed;
         if (usage.observed) {
-          const gross = (usage.input || 0) + (usage.output || 0);
-          const fresh = Math.max(0, (usage.input || 0) - (usage.cached || 0)) + (usage.output || 0);
+          const gross = usage.gross;
+          const fresh = usage.fresh;
           reserved.gross -= reservation.gross;
           reserved.newTokens -= reservation.newTokens;
-          settled.gross += gross;
-          settled.newTokens += fresh;
+          charge(gross, fresh);
           completedRequests += 1;
           usageObservedCount += 1;
+          const anchored = onInput(usage);
           markPhase('stream_completed');
           record({
             ...accountingBase,
+            ...anchored,
             status: 'completed',
             httpStatus: 200,
             chunksSent: chunks,
@@ -741,6 +851,7 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
               simulated: false
             },
             usageFieldPresence: usage.fieldPresence,
+            usageReport: usage.report,
             cacheSimulated: false,
             reservation,
             settlement: 'observed_provider_usage',
@@ -750,8 +861,7 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
         } else {
           reserved.gross -= reservation.gross;
           reserved.newTokens -= reservation.newTokens;
-          settled.gross += reservation.gross;
-          settled.newTokens += reservation.newTokens;
+          charge(reservation.gross, reservation.newTokens);
           markPhase('stream_completed_usage_unobserved');
           record({
             ...accountingBase,
@@ -767,6 +877,7 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
             transport: transportSummary(),
             usage: { observed: false, simulated: false, gross: reservation.gross, newTokens: reservation.newTokens },
             reservation,
+            usageReport: usage.report,
             settlement: 'conservative_usage_unobserved',
             realProviderCalls: requestSent ? 1 : 0,
             budgetAfter: { settledGross: settled.gross, settledNewTokens: settled.newTokens }
@@ -776,17 +887,19 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
         markPhase('cancelled', { reason: safeReason });
         reserved.gross -= reservation.gross;
         reserved.newTokens -= reservation.newTokens;
-        const cancelledUsage = extractUsageFromSse(raw);
+        // Cancelled: only [DONE] after the last report shows that the answer finished.
+        const cancelledUsage = withReport(extractUsageFromSse(raw), raw, accountingBase.bodyBytes, false, rawTruncated);
         if (cancelledUsage.observed) {
           usageObserved = true;
-          const gross = (cancelledUsage.input || 0) + (cancelledUsage.output || 0);
-          const fresh = Math.max(0, (cancelledUsage.input || 0) - (cancelledUsage.cached || 0)) + (cancelledUsage.output || 0);
-          settled.gross += gross;
-          settled.newTokens += fresh;
+          const gross = cancelledUsage.gross;
+          const fresh = cancelledUsage.fresh;
+          charge(gross, fresh);
           cancelledRequests += 1;
           usageObservedCount += 1;
+          const anchored = onInput(cancelledUsage);
           record({
             ...accountingBase,
+            ...anchored,
             status: 'cancelled',
             httpStatus: 0,
             chunksSent: chunks,
@@ -820,6 +933,7 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
               simulated: false
             },
             usageFieldPresence: cancelledUsage.fieldPresence,
+            usageReport: cancelledUsage.report,
             cacheSimulated: false,
             reservation,
             settlement: 'observed_provider_usage',
@@ -828,10 +942,9 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
             budgetAfter: { settledGross: settled.gross, settledNewTokens: settled.newTokens }
           });
         } else {
-          const charged = requestSent;
+          const charged = handedOff;
           if (charged) {
-            settled.gross += reservation.gross;
-            settled.newTokens += reservation.newTokens;
+            charge(reservation.gross, reservation.newTokens);
           }
           cancelledRequests += 1;
           record({
@@ -841,7 +954,7 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
             chunksSent: chunks,
             providerAttempted: true,
             providerAttempts: 1,
-            requestSent,
+            requestSent: sentOrUnknown(),
             responseHeadersReceived,
             usageObserved: false,
             transport: transportSummary(),
@@ -864,6 +977,7 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
               newTokens: charged ? reservation.newTokens : 0
             },
             reservation,
+            usageReport: cancelledUsage.report,
             settlement: charged ? 'conservative_reservation_charge' : 'reservation_released_before_send',
             interruptionReason: safeReason || 'cancelled',
             realProviderCalls: requestSent ? 1 : 0,
@@ -873,51 +987,47 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
       } else {
         const httpStatus = workerErrorStatus || 502;
         markPhase('transport_failed', { reason: safeReason });
-        if (requestSent) {
-          reserved.gross -= reservation.gross;
-          reserved.newTokens -= reservation.newTokens;
-          settled.gross += reservation.gross;
-          settled.newTokens += reservation.newTokens;
-          record({
-            ...accountingBase,
-            status: 'failed',
-            reason: safeReason || 'upstream_unavailable',
-            httpStatus,
-            chunksSent: chunks,
-            providerAttempted: true,
-            providerAttempts: 1,
-            requestSent: true,
-            responseHeadersReceived,
-            usageObserved: false,
-            transport: transportSummary(),
-            usage: { observed: false, simulated: false, gross: reservation.gross, newTokens: reservation.newTokens },
-            reservation,
-            settlement: 'conservative_reservation_charge',
-            realProviderCalls: 1,
-            budgetAfter: { settledGross: settled.gross, settledNewTokens: settled.newTokens }
-          });
-        } else {
-          reserved.gross -= reservation.gross;
-          reserved.newTokens -= reservation.newTokens;
-          record({
-            ...accountingBase,
-            status: 'failed',
-            reason: safeReason || 'upstream_unavailable',
-            httpStatus,
-            chunksSent: chunks,
-            providerAttempted: true,
-            providerAttempts: 1,
-            requestSent: false,
-            responseHeadersReceived,
-            usageObserved: false,
-            transport: transportSummary(),
-            usage: { observed: false, simulated: false, gross: 0, newTokens: 0 },
-            reservation,
-            settlement: 'reservation_released_before_send',
-            realProviderCalls: 0,
-            budgetAfter: { settledGross: settled.gross, settledNewTokens: settled.newTokens }
-          });
-        }
+        reserved.gross -= reservation.gross;
+        reserved.newTokens -= reservation.newTokens;
+        // The answer may have finished before the connection broke: the same proof as for a cancelled request.
+        const failedUsage = withReport(extractUsageFromSse(raw), raw, accountingBase.bodyBytes, false, rawTruncated);
+        usageObserved = failedUsage.observed;
+        const gross = usageObserved ? failedUsage.gross : handedOff ? reservation.gross : 0;
+        const newTokens = usageObserved ? failedUsage.fresh : handedOff ? reservation.newTokens : 0;
+        if (usageObserved) usageObservedCount += 1;
+        if (usageObserved || handedOff) charge(gross, newTokens);
+        record({
+          ...accountingBase,
+          ...(usageObserved ? onInput(failedUsage) : {}),
+          status: 'failed',
+          reason: safeReason || 'upstream_unavailable',
+          httpStatus,
+          chunksSent: chunks,
+          providerAttempted: true,
+          providerAttempts: 1,
+          requestSent: sentOrUnknown(),
+          responseHeadersReceived,
+          usageObserved,
+          transport: transportSummary(),
+          usage: usageObserved
+            ? {
+                input: failedUsage.input,
+                cached: failedUsage.cached,
+                cacheWrite: failedUsage.cacheWrite,
+                output: failedUsage.output,
+                reasoning: failedUsage.reasoning,
+                gross,
+                newTokens,
+                observed: true,
+                simulated: false
+              }
+            : { observed: false, simulated: false, gross, newTokens },
+          reservation,
+          ...(chunks > 0 ? { usageReport: failedUsage.report } : {}),
+          settlement: usageObserved ? 'observed_provider_usage' : handedOff ? 'conservative_reservation_charge' : 'reservation_released_before_send',
+          realProviderCalls: requestSent ? 1 : 0,
+          budgetAfter: { settledGross: settled.gross, settledNewTokens: settled.newTokens }
+        });
         if (!res.headersSent && !res.destroyed && !res.writableEnded) {
           sendJson(res, httpStatus, {
             error: 'provider_transport_failed',
@@ -1082,6 +1192,7 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
           } else longestStreamGapMs = Math.max(longestStreamGapMs, Date.now() - lastChunkAt);
           lastChunkAt = Date.now();
           if (raw.length < 2 * 1024 * 1024) raw += chunk.toString('utf8');
+          else rawTruncated = true;
           chunks += 1;
           try { res.write(chunk); } catch (_) {}
         });
@@ -1108,6 +1219,15 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase) {
       });
       upstreamReq.on('error', (err) => fail(currentPhase, err));
       res.on('close', () => { if (!finished) settle('cancelled', 'client_close'); });
+      // The last moment before any byte of the request can reach the provider. Not durable: not sent.
+      try {
+        journal({ type: 'send_started', id: accountingBase.requestId });
+      } catch (err) {
+        try { upstreamReq.destroy(); } catch (_) { /* nothing was written to it */ }
+        fail('send_journal', 'send_not_persisted');
+        return;
+      }
+      handedOff = true;
       upstreamReq.end(requestBody);
     }
   });
@@ -1156,6 +1276,7 @@ async function handle(req, res) {
   if (Date.now() > CONFIG.tokenExpiresAtEpochMs) { reject('capability_token_expired', 'capability token expired', 401); return; }
   if (!tokenMatches(token)) { reject('invalid_capability_token', 'capability token rejected', 401); return; }
   if (cancelled) { reject('mission_cancelled', cancelReason || 'mission cancelled', 409); return; }
+  if (accountingUnsafe) { reject('budget_accounting_unsafe', 'a charge left exact integers; nothing more is admitted', 402); return; }
   if (Date.now() > CONFIG.deadlineEpochMs) { reject('deadline_exceeded', 'mission deadline exceeded', 408); return; }
   if (totalRequests + pausedRequests >= CONFIG.requestLimits.maxRequests) { reject('request_limit_exceeded', 'mission request limit reached', 429); return; }
   if (active >= CONFIG.requestLimits.maxConcurrent) { reject('concurrency_limit', 'broker concurrency limit reached', 429); return; }
@@ -1195,7 +1316,7 @@ async function handle(req, res) {
   const admissibleOutputGross = Math.floor(remainingGrossForOutput - ADMISSION_SAFETY_MARGIN_TOKENS);
   const admissibleOutputNew = Math.floor(remainingNewForOutput - ADMISSION_SAFETY_MARGIN_TOKENS);
   const allowedOutputTokens = Math.min(admissibleOutputGross, admissibleOutputNew);
-  const pause = evaluatePreventivePause({ bodyBytes: body.bytes, requestedOutputTokens, allowedOutputTokens });
+  const pause = evaluatePreventivePause({ bodyBytes: body.bytes, inputCeiling, requestedOutputTokens, allowedOutputTokens });
   if (pause) {
     preventiveHeld = true;
     pausedRequests += 1;
@@ -1252,7 +1373,18 @@ async function handle(req, res) {
     reject('budget_exceeded', 'new-token budget would be exceeded', 402, { reservation, inputAdmission, maxTokens: { requested: requestedOutputTokens, effective: null, clamped: true, admitted: false }, bodyBytes: body.bytes });
     return;
   }
+  if (CONFIG.upstream.mode !== 'fake_script') {
+    // No durable reservation, no request: nothing can be recovered for a request the journal does not know.
+    try {
+      journal({ type: 'reserved', id: base.requestId, gross: reservation.gross, newTokens: reservation.newTokens });
+    } catch (err) {
+      reject('reservation_not_persisted', 'the reservation could not be written before sending', 503, { reservation, bodyBytes: body.bytes });
+      return;
+    }
+  }
   totalRequests += 1;
+  // Only its own report can anchor the next request. Without one, the next reserves one token for every byte.
+  inputAnchor = null;
   if (firstAdmittedBodyBytes === null) firstAdmittedBodyBytes = body.bytes;
   active += 1;
   reserved.gross += reservation.gross;
@@ -1263,12 +1395,12 @@ async function handle(req, res) {
     await proxyRealProviderStream(res, parsed, reservation, {
       ...base,
       bodyBytes: body.bytes
-    });
+    }, (usage) => observeInput(body.raw, inputAdmission, usage, base.requestId));
     return;
   }
 
   const step = selectStep(parsed);
-  await streamStep(res, step, reservation, { ...base, bodyBytes: body.bytes, scriptStep: step.scriptIndex, effectiveMaxTokens: outputReservation }, inputAdmission);
+  await streamStep(res, step, reservation, { ...base, bodyBytes: body.bytes, scriptStep: step.scriptIndex, effectiveMaxTokens: outputReservation }, inputAdmission, (usage) => observeInput(body.raw, inputAdmission, usage, base.requestId));
 }
 
 const server = http.createServer((req, res) => {
@@ -1341,7 +1473,24 @@ if (CONFIG.upstream.mode === 'real_provider') {
 } else {
   startServer();
 }
-`;
+`.replace(
+	"__ESTIMATOR__",
+	// The controller and the broker use one definition: two copies would drift.
+	() =>
+		[
+			`const ANCHOR_MAX_BYTES_PER_TOKEN = ${PODA_ANCHOR_MAX_BYTES_PER_TOKEN};`,
+			`const RESERVATION_MAX_BYTES_PER_TOKEN = ${PODA_RESERVATION_MAX_BYTES_PER_TOKEN};`,
+			`const TOOL_ARGUMENT_TAG_TOKENS = ${PODA_TOOL_ARGUMENT_TAG_TOKENS};`,
+			estimatePodaInputTokens,
+			podaAddedInputTokens,
+			podaAnchorTokens,
+			readPodaUsageReport,
+			validatePodaCacheProfile,
+			podaRecoverReservations,
+			podaRecoveredRowLine,
+			podaDurableAppend,
+		].join("\n"),
+);
 
 export type PodaBrokerScriptStep = {
 	readonly type: "message" | "tool_calls" | "error";
@@ -1399,6 +1548,8 @@ export interface PodaBrokerAccountingRecord {
 	readonly reason?: string;
 	readonly httpStatus?: number;
 	readonly chunksSent?: number;
+	/** With an input reservation: what this request lets the next one reserve from. Null: nothing. */
+	readonly anchorTokens?: number | null;
 	readonly maxTokens?: {
 		readonly requested?: number | null;
 		readonly effective?: number | null;
@@ -1540,6 +1691,10 @@ export interface PodaOperationalBrokerOptions {
 	readonly script: readonly PodaBrokerScriptStep[];
 	/** Policies that may pause a request before it is sent; omitted keeps the broker without pauses. */
 	readonly preventivePause?: PodaBrokerPreventivePauseConfig | null;
+	/** Absent: one input token is reserved for every byte of the body. */
+	readonly inputReservation?: PodaInputReservationProfile | null;
+	/** How the provider counts usage, and an optional measured cache profile. Absent: one report, conservative cache. */
+	readonly usageReading?: PodaUsageReading | null;
 	readonly upstreamMode?: "fake_script" | "real_provider";
 	/** Required for real mode; bound activation artifact, never an env flag alone. */
 	readonly activation?: PodaLiveActivationEnvelope | null;
@@ -1552,10 +1707,13 @@ export interface PodaOperationalBrokerOptions {
 	readonly missionDir: string;
 	readonly imageTag?: string;
 	readonly docker?: Docker;
+	/** How long `stop()` waits for Docker in total. */
+	readonly closeTimeoutMs?: number;
 	readonly nowFn?: () => string;
 }
 
 export interface PodaBrokerCleanupEvidence {
+	/** Docker said that the container does not exist. False also when Docker did not answer. */
 	readonly containerRemoved: boolean;
 	readonly networkRemoved: boolean;
 	readonly leftoversFound: boolean;
@@ -1637,9 +1795,42 @@ function readJsonLines<T>(filePath: string): T[] {
 	return rows;
 }
 
+/**
+ * Real operation reads one usage report per answer, with the conservative cache.
+ * Cumulative and incremental counting, and the cache profile, trust the provider's own count
+ * of what it generated after a report; that has no demonstrated guarantee, so they stay in the lab.
+ */
+/**
+ * Settles, in the accounting file, every reservation a stopped broker left open (R-1), and returns the totals.
+ * Writes only with `write` true, which the caller may pass only when no broker runs on `stateDir` (confirmed stopped,
+ * or known dead). With `write` false it only reads: the totals still impute every open reservation whose send started.
+ * Running it again adds nothing for a reservation that already has a settlement.
+ */
+export function recoverPodaBrokerState(stateDir: string, at: string = new Date().toISOString(), missionId = "", write = true): PodaReservationRecovery {
+	const read = (file: string) => (existsSync(file) ? readFileSync(file, "utf8") : "");
+	const accountingPath = join(stateDir, "accounting.jsonl");
+	const recovery = podaRecoverReservations(read(join(stateDir, "reservations.jsonl")), read(accountingPath));
+	if (write) {
+		const fsApi = { openSync, fstatSync, readSync, writeSync, fsyncSync, closeSync } as unknown as PodaDurableFs;
+		for (const row of recovery.rows) podaDurableAppend(fsApi, accountingPath, podaRecoveredRowLine(row, at, missionId));
+	}
+	return recovery;
+}
+
+export function podaRealUsageReadingRefusal(usageReading: PodaUsageReading | null | undefined): string | null {
+	if (!usageReading) return null;
+	if ((usageReading.counting ?? "single") !== "single") return `real-provider mode only reads one usage report per answer, not ${String(usageReading.counting)} counting`;
+	if (usageReading.cacheProfile) return "real-provider mode charges the cached part conservatively: a cache profile stays in the lab";
+	return null;
+}
+
 export async function startPodaOperationalBroker(
 	options: PodaOperationalBrokerOptions,
 ): Promise<PodaOperationalBroker> {
+	const upstreamModeRequested = options.upstreamMode ?? "fake_script";
+	const usageRefusal = upstreamModeRequested === "real_provider" ? podaRealUsageReadingRefusal(options.usageReading) : null;
+	// Before any folder or container exists.
+	if (usageRefusal) throw new Error(usageRefusal);
 	const docker = options.docker ?? runDocker;
 	const runId = `p07-5-broker-${randomUUID().slice(0, 8)}`;
 	const brokerDir = join(options.missionDir, "broker");
@@ -1665,6 +1856,8 @@ export async function startPodaOperationalBroker(
 	}
 	writeFileSync(join(brokerDir, "proxy.mjs"), PROXY_SCRIPT, "utf8");
 	const configPath = join(brokerDir, "config.json");
+	const cacheProfileProblems = options.usageReading?.cacheProfile ? validatePodaCacheProfile(options.usageReading.cacheProfile, Date.now()) : [];
+	if (cacheProfileProblems.length > 0) throw new Error(cacheProfileProblems.join("; "));
 	const modelMaxTokens = options.modelMaxTokens ?? 512;
 	if (!Number.isInteger(modelMaxTokens) || modelMaxTokens <= 0) {
 		throw new Error("broker modelMaxTokens must be a positive integer per-request output ceiling");
@@ -1694,6 +1887,8 @@ export async function startPodaOperationalBroker(
 		},
 		script: options.script,
 		preventivePause: options.preventivePause ?? null,
+		...(options.inputReservation ? { inputReservation: options.inputReservation } : {}),
+		...(options.usageReading ? { usageReading: options.usageReading } : {}),
 		simulatedCache: true,
 		reasoning: options.reasoning
 			? {
@@ -1912,20 +2107,22 @@ export async function startPodaOperationalBroker(
 				// best effort
 			}
 			credentialChild = null;
-			await removeLab(runId, docker).catch(() => {});
-			const left = await docker(["ps", "-aq", "--filter", `label=${LAB_LABEL}=${runId}`]);
-			const leftIds = left.code === 0 ? left.out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
-			const netLeft = await docker(["network", "ls", "-q", "--filter", `label=${LAB_LABEL}=${runId}`]);
-			const netIds = netLeft.code === 0 ? netLeft.out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
-			const leftovers = [...new Set([...leftIds, ...netIds])];
-			const inspect = await docker(["inspect", containerName]);
-			return {
-				containerRemoved: inspect.code !== 0,
-				networkRemoved: netIds.length === 0,
-				leftoversFound: leftovers.length > 0,
-				leftoverIds: leftovers,
-				accountingRecords: broker.readAccounting().length,
-			};
+			return withPodaDockerDeadline(docker, options.closeTimeoutMs ?? PODA_DOCKER_CLOSE_TIMEOUT_MS, async (call) => {
+				await removeLab(runId, call);
+				const left = await call(["ps", "-aq", "--filter", `label=${LAB_LABEL}=${runId}`]);
+				const leftIds = left.code === 0 ? left.out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
+				const netLeft = await call(["network", "ls", "-q", "--filter", `label=${LAB_LABEL}=${runId}`]);
+				const netIds = netLeft.code === 0 ? netLeft.out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
+				const leftovers = [...new Set([...leftIds, ...netIds])];
+				const inspect = await call(["inspect", containerName]);
+				return {
+					containerRemoved: podaContainerConfirmedGone(inspect),
+					networkRemoved: netLeft.code === 0 && netIds.length === 0,
+					leftoversFound: leftovers.length > 0,
+					leftoverIds: leftovers,
+					accountingRecords: broker.readAccounting().length,
+				};
+			});
 		},
 	};
 	return broker;

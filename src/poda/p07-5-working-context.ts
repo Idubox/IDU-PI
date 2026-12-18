@@ -17,6 +17,7 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { PODA_ADMISSION_SAFETY_MARGIN_TOKENS, PODA_INPUT_TEMPLATE_OVERHEAD_TOKENS } from "./p07-5-context-administration.js";
+import { planPodaInputTokens } from "./p07-5-input-estimate.js";
 import type { PodaPreventiveThresholdValues } from "./p07-5-preventive-pause.js";
 
 /** Lines of a workspace file. Without `offset` and `limit`, the whole file. */
@@ -163,14 +164,14 @@ export function estimatePodaContextBodyBytes(promptBytes: number, context: PodaW
  * The largest request body this mission can ever justify: the budget must still
  * admit a useful output after the same context was already paid once without cache.
  */
-export function podaAuthorizedMaxBodyBytes(maxNewTokens: number, minimumUsefulOutputTokens: number): number {
-	return Math.max(
-		0,
-		Math.floor(
-			((maxNewTokens - minimumUsefulOutputTokens - PODA_ADMISSION_MARGIN_TOKENS) * BYTES_PER_NEW_TOKEN_FLOOR) /
-				(BYTES_PER_NEW_TOKEN_FLOOR + 1),
-		),
-	);
+export function podaAuthorizedMaxBodyBytes(
+	maxNewTokens: number,
+	minimumUsefulOutputTokens: number,
+	anchoring = false,
+): number {
+	const available = maxNewTokens - minimumUsefulOutputTokens - PODA_ADMISSION_MARGIN_TOKENS;
+	// With anchors the second request is estimated from the real input of the first, which sets the limit.
+	return Math.max(0, Math.floor(anchoring ? available : (available * BYTES_PER_NEW_TOKEN_FLOOR) / (BYTES_PER_NEW_TOKEN_FLOOR + 1)));
 }
 
 /** Room for the workspace note that the runtime adds to the prompt of a unit with a declared repair. */
@@ -182,9 +183,12 @@ export function podaSessionRoomBytes(params: {
 	readonly watermarkBytes: number | null;
 	readonly remainingTokens: number;
 	readonly minimumUsefulOutputTokens: number;
+	readonly anchoring?: boolean;
 }): number {
-	const left = params.remainingTokens - Math.ceil(params.nextRequestBytes / BYTES_PER_NEW_TOKEN_FLOOR);
-	const largest = Math.min(params.watermarkBytes ?? Number.POSITIVE_INFINITY, left - PODA_ADMISSION_MARGIN_TOKENS - params.minimumUsefulOutputTokens);
+	const paid = Math.ceil(params.nextRequestBytes / BYTES_PER_NEW_TOKEN_FLOOR);
+	const admissible = params.remainingTokens - paid - PODA_ADMISSION_MARGIN_TOKENS - params.minimumUsefulOutputTokens;
+	const byBudget = params.anchoring ? Math.max(admissible, params.nextRequestBytes + admissible - paid) : admissible;
+	const largest = Math.min(params.watermarkBytes ?? Number.POSITIVE_INFINITY, byBudget);
 	return Math.max(0, Math.floor((largest - params.nextRequestBytes) / 100) * 100);
 }
 
@@ -317,6 +321,8 @@ export interface PodaPauseStrategyInput {
 	readonly pendingUnitBodyBytes: readonly number[];
 	/** Output that each of those units needs. They are still to be built, whatever this one needs. */
 	readonly pendingUnitOutputTokens?: number;
+	/** The second request is estimated from the reported input of the first. */
+	readonly anchoring?: boolean;
 }
 
 export interface PodaPauseStrategyEvaluation {
@@ -364,7 +370,10 @@ export function evaluatePodaPauseStrategy(input: PodaPauseStrategyInput): PodaPa
 	// Reading first costs one request more than starting with the context in the prompt.
 	const readingCost = input.pendingContextBytes! > 0 ? cost(input.firstRequestBytes) : 0;
 	const outputAtActionTokens =
-		Math.min(input.remainingNewTokens, input.remainingGrossTokens) - readingCost - actionBodyBytes - PODA_ADMISSION_MARGIN_TOKENS;
+		Math.min(input.remainingNewTokens, input.remainingGrossTokens) -
+		readingCost -
+		planPodaInputTokens(actionBodyBytes, input.anchoring && readingCost > 0 ? { inputTokens: readingCost, bodyBytes: input.firstRequestBytes } : null) -
+		PODA_ADMISSION_MARGIN_TOKENS;
 	const reasons: string[] = [];
 	if (input.watermarkBytes !== null && actionBodyBytes > input.watermarkBytes) {
 		reasons.push(`the context of the unit needs a request of ${actionBodyBytes} B, over the watermark of ${input.watermarkBytes} B`);

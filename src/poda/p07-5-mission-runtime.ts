@@ -6,6 +6,11 @@
  * broker. Only the generative upstream is fictitious; Docker, Pi, native tools,
  * sessions, verification and accounting are real.
  */
+import {
+	validatePodaInputReservation,
+	type PodaInputReservationProfile,
+	type PodaPlannedAnchor,
+} from "./p07-5-input-estimate.js";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
@@ -68,12 +73,14 @@ import {
 	type PodaCausalRecoveryLedgerState,
 } from "./p07-5-causal-recovery-ledger.js";
 import {
+	recoverPodaBrokerState,
 	startPodaOperationalBroker,
 	type PodaBrokerAccountingRecord,
 	type PodaBrokerCleanupEvidence,
 	type PodaBrokerScriptStep,
 	type PodaOperationalBroker,
 } from "./p07-5-operational-broker.js";
+import { PODA_DOCKER_CLOSE_TIMEOUT_MS, withPodaDockerDeadline } from "./p07-5-docker-close.js";
 import {
 	derivePodaNegativeProbePassed,
 	runPodaTwoPhaseVerification,
@@ -130,6 +137,7 @@ import {
 } from "./p07-5-verification-scopes.js";
 import {
 	closePodaProjectMission,
+	podaImputedBudget,
 	evaluatePodaProjectAdmission,
 	podaProjectUsageOf,
 	openPodaProjectMission,
@@ -328,6 +336,8 @@ export interface PodaV01MissionSpec {
 	readonly acceptanceScope?: "final" | "partial_step";
 	/** Lets the broker return control before it sends an uneconomical request. */
 	readonly preventivePause?: PodaPreventivePauseSpec | null;
+	/** Reserve from the reported input of the previous request. Absent: one token for every byte of the body. */
+	readonly inputReservation?: PodaInputReservationProfile | null;
 	/** Dispatches of one unit that end without meeting its criteria, pauses apart. Default 2. */
 	readonly maxDispatchesPerUnmetWorkUnit?: number;
 	readonly contextAdministration?: {
@@ -519,7 +529,10 @@ export interface PodaV01MissionResult {
 	readonly containers: readonly PodaDockerPiTurnEvidence[];
 	readonly ledger: {
 		readonly path: string;
+		/** Settled use: measured, or each request's own reservation when its report never came. */
 		readonly usage: PodaBudgetLedgerState["usage"];
+		/** The rest of the mission's budget, charged but not measured because its final use was not confirmed. */
+		readonly imputed?: { readonly grossTokens: number; readonly newTokens: number } | null;
 		readonly capViolations: readonly string[];
 	};
 	readonly billing?: PodaLiveBillingCycleEvidence | null;
@@ -1312,11 +1325,12 @@ function validateAdaptiveExecution(spec: PodaV01MissionSpec): string[] {
 			]),
 		),
 	);
+	if (spec.inputReservation) reasons.push(...validatePodaInputReservation(spec.inputReservation, spec.executor.model));
 	if (spec.preventivePause?.enabled === true) {
 		reasons.push(...validatePodaPreventivePauseSpec(spec.preventivePause));
 		const maximum = spec.preventivePause.authorizedMaxBodyBytes;
 		const useful = spec.preventivePause.mission.minimumUsefulOutputTokens ?? 1;
-		if (maximum !== undefined && maximum > podaAuthorizedMaxBodyBytes(spec.missionContract.budget.maxNewTokens, useful)) {
+		if (maximum !== undefined && maximum > podaAuthorizedMaxBodyBytes(spec.missionContract.budget.maxNewTokens, useful, Boolean(spec.inputReservation))) {
 			reasons.push(`preventivePause.authorizedMaxBodyBytes ${maximum} is more than the mission budget can justify`);
 		}
 		if (spec.supervisedCycle?.enabled !== true || spec.contextAdministration?.enabled !== true) {
@@ -1483,13 +1497,32 @@ function buildOperatorReport(result: Omit<PodaV01MissionResult, "operatorReport"
 				]
 			: []),
 		`  broker: upstream=${result.broker.upstreamMode} realProviderCalls=${result.broker.realProviderCalls} requests=${result.broker.requests.length}`,
-		`  ledger: gross=${result.ledger.usage.grossTokens} new=${result.ledger.usage.newTokens} turns=${result.ledger.usage.turnsStarted} violations=${result.ledger.capViolations.length}`,
+		`  ledger: gross=${result.ledger.usage.grossTokens} new=${result.ledger.usage.newTokens}${result.ledger.imputed ? ` imputed (not measured): gross=${result.ledger.imputed.grossTokens} new=${result.ledger.imputed.newTokens}` : ""} turns=${result.ledger.usage.turnsStarted} violations=${result.ledger.capViolations.length}`,
 		`  isolation: inspected=${result.isolation.dockerInspectedPerTurn} hostFallback=${result.isolation.hostFallbackUsed} realCredentialsInWorker=${result.isolation.realCredentialsInWorker}`,
 		`  memory: arm=${result.memory.armId} ro=${result.memory.mountedReadOnly} controllerWrites=${result.memory.controllerOwnedWrites} proposals=${result.memory.workerProposalCount} secondTurnSession=${result.memory.secondTurnSessionRecovered}`,
 		`  causal: errors=${result.causalRecoveryLedger?.errors.length ?? 0} (unit defects=${causalErrors("work_unit_defect")} refused tools=${causalErrors("tool_call_refused")}) partial=${result.causalRecoveryLedger?.errors.filter((entry) => entry.status === "recovery_partial").length ?? 0} verified=${result.causalRecoveryLedger?.errors.filter((entry) => entry.status === "recovery_verified").length ?? 0} terminal=${result.causalRecoveryLedger?.terminalConditions.at(-1)?.immediateCause.kind ?? "none"}`,
 		`  reasons: ${result.reasons.length === 0 ? "none" : result.reasons.join("; ")}`,
 	];
 	return lines.join("\n");
+}
+
+/**
+ * After `broker.stop()`: raises the mission ledger to the settled totals, every open reservation whose send started
+ * imputed in full, when they are higher. Never lowers the ledger. Writes the recovered settlements only when the
+ * broker was confirmed stopped; otherwise a broker that is still alive could settle the same request too, so the
+ * ledger takes the charge and the accounting file is left alone. Returns whether the ledger changed.
+ */
+export function foldRecoveredPodaBrokerSpend(ledgerPath: string, stateDir: string, at: string, missionId: string, brokerStopped: boolean): boolean {
+	const ledger = loadPodaBudgetLedgerOrThrow(ledgerPath);
+	if (!ledger || !existsSync(stateDir)) return false;
+	const recovery = recoverPodaBrokerState(stateDir, at, missionId, brokerStopped);
+	const gross = Math.max(ledger.usage.grossTokens, recovery.settledGross);
+	const fresh = Math.max(ledger.usage.newTokens, recovery.settledNewTokens);
+	if (gross === ledger.usage.grossTokens && fresh === ledger.usage.newTokens) return false;
+	ledger.usage.grossTokens = gross;
+	ledger.usage.newTokens = fresh;
+	savePodaBudgetLedger(ledgerPath, ledger, at);
+	return true;
 }
 
 export async function runPodaV01Mission(options: {
@@ -1725,16 +1758,16 @@ export async function runPodaV01Mission(options: {
 	let usageUnconfirmed = false;
 	const closeProject = (result: PodaV01MissionResult): void => {
 		if (!spec.project || !projectEntry) return;
-		// Left open, the mission counts in the project with its whole budget.
-		if (usageUnconfirmed) return;
 		const entry = closePodaProjectMission({
 			link: spec.project,
 			opened: projectEntry,
 			status: result.status,
 			usage: podaProjectUsageOf(result),
+			// Not confirmed: the mission stays open and counts in the project with its whole budget.
+			confirmed: !usageUnconfirmed,
 			at: now(),
 		});
-		emit("project_ledger_updated", { projectId: spec.project.projectId, headSha256: entry.sha256, usage: entry.kind === "closed" ? entry.usage : null });
+		emit("project_ledger_updated", { projectId: spec.project.projectId, headSha256: entry.sha256, usage: entry.kind === "closed" ? entry.usage : null, imputed: result.ledger.imputed ?? null });
 	};
 	const missionRoot =
 		options.missionRootDir ?? join(getIduHome(), "poda", "missions");
@@ -1855,6 +1888,10 @@ export async function runPodaV01Mission(options: {
 	}> = [];
 	let continuityCheckpointCounter = 0;
 	let lastAccountingBodyBytes: number | null = null;
+	/** The broker stops using anchors after one input above its reservation, and the plan follows it. */
+	let anchoring = Boolean(spec.inputReservation);
+	/** Last request of the retained session, when its reported input can anchor the next one. */
+	let retainedAnchor: PodaPlannedAnchor | null = null;
 	let lastObservedCachedTokens: number | null = null;
 	let lastContextObservation = derivePodaContextUsageObservation({ latestUsage: null });
 	const sessionId = `poda-v01-${safeName(missionId)}-${randomUUID().slice(0, 8)}`;
@@ -2083,6 +2120,7 @@ export async function runPodaV01Mission(options: {
 				preventive && preventivePolicies
 					? toPodaBrokerPreventiveConfig(preventive, preventivePolicies)
 					: null,
+			inputReservation: spec.inputReservation ?? null,
 			upstreamMode,
 			activation:
 				upstreamMode === "real_provider" ? liveContext?.activation ?? null : null,
@@ -2664,6 +2702,7 @@ export async function runPodaV01Mission(options: {
 								requireFreshSession: recoveringFromPause?.forceFreshSession === true,
 							}
 						: null,
+					retainedAnchor,
 					cache: {
 						observedCachedTokens: lastObservedCachedTokens,
 						modelProfile:
@@ -2707,6 +2746,7 @@ export async function runPodaV01Mission(options: {
 							budgetState.maxGrossTokens - budgetState.settledGrossTokens,
 						),
 						minimumUsefulOutputTokens: usefulOutputTokens,
+						anchoring,
 					});
 					turnPrompt = promptBeforeNote + workspaceNote(roomBytes);
 				}
@@ -2768,6 +2808,7 @@ export async function runPodaV01Mission(options: {
 							remainingNewTokens: budgetState.maxNewTokens - budgetState.settledNewTokens,
 							remainingGrossTokens: budgetState.maxGrossTokens - budgetState.settledGrossTokens,
 							firstRequestBytes: freshRequestBytes,
+							anchoring,
 							pendingContextBytes: contextRanges
 								? recovery.omitted.reduce((sum, excerpt) => sum + podaJsonBytes(excerpt.text) + PODA_READ_CALL_BYTES, 0)
 								: null,
@@ -2978,6 +3019,16 @@ export async function runPodaV01Mission(options: {
 			const lastTurnAccounting = turnAccounting.at(-1) ?? null;
 			if (typeof lastTurnAccounting?.bodyBytes === "number") {
 				lastAccountingBodyBytes = lastTurnAccounting.bodyBytes;
+			}
+			// A new session does not continue the requests of the earlier one.
+			if (pendingContinuityHandoff) retainedAnchor = null;
+			for (const { usage, bodyBytes, inputAdmission, status, anchorTokens } of turnAccounting) {
+				// Never sent, so the broker keeps its anchor.
+				if (status === "paused" || status === "rejected") continue;
+				const ceiling = Number((inputAdmission as { ceiling?: number } | undefined)?.ceiling);
+				if (Number(usage?.input) > ceiling) anchoring = false;
+				// Only the broker decides what can anchor.
+				retainedAnchor = anchoring && typeof bodyBytes === "number" && typeof anchorTokens === "number" ? { inputTokens: anchorTokens, bodyBytes } : null;
 			}
 			const piRequestObservations =
 				executorResponse?.requestTelemetry ??
@@ -3703,14 +3754,15 @@ export async function runPodaV01Mission(options: {
 			emit("cancellation", { reason: cancelReason });
 			statusSnapshot = await broker.settle();
 			accounting = broker.readAccounting();
-			const image = await docker(["image", "inspect", "--format", "{{.Id}}", spec.executor.imageTag ?? "node:24"]);
-			tokenRevocationEvidence = await runRevocationProbe({
-				docker,
+			const image = await withPodaDockerDeadline(docker, PODA_DOCKER_CLOSE_TIMEOUT_MS, (call) => call(["image", "inspect", "--format", "{{.Id}}", spec.executor.imageTag ?? "node:24"]));
+			const { networkName } = broker;
+			tokenRevocationEvidence = await withPodaDockerDeadline(docker, PODA_DOCKER_CLOSE_TIMEOUT_MS, (call) => runRevocationProbe({
+				docker: call,
 				imageRef: image.out.trim() || "node:24",
-				networkName: broker.networkName,
+				networkName,
 				workerToken,
 				missionId,
-			});
+			}));
 			emit("capability_token_revocation_probe", tokenRevocationEvidence ?? { probeStarted: false });
 		} else {
 			broker.revoke("mission_complete");
@@ -3800,7 +3852,7 @@ export async function runPodaV01Mission(options: {
 			0,
 		);
 		const accountingRequests = accounting.filter((record) => record.status && record.status !== "rejected").length;
-		const ledgerUsage = loadPodaBudgetLedgerOrThrow(ledgerPath)?.usage ?? ledger.usage;
+		let ledgerUsage = loadPodaBudgetLedgerOrThrow(ledgerPath)?.usage ?? ledger.usage;
 		const pellizco = cancelReason
 			? null
 			: evaluateMissionPellizco({
@@ -3831,6 +3883,16 @@ export async function runPodaV01Mission(options: {
 		if (broker) {
 			brokerCleanup = await broker.stop();
 			emit("broker_stopped", brokerCleanup as unknown as Record<string, unknown>);
+			// A request the broker never settled (it died with it in flight) is settled now, conservatively.
+			if (foldRecoveredPodaBrokerSpend(ledgerPath, join(missionDir, "broker-state"), now(), missionId, brokerCleanup.containerRemoved === true)) {
+				ledgerUsage = loadPodaBudgetLedgerOrThrow(ledgerPath)?.usage ?? ledgerUsage;
+			}
+			if (!brokerCleanup.containerRemoved) {
+				// A broker that may still be alive can still settle a request for more than its reservation.
+				usageUnconfirmed = true;
+				reasons.push("the broker container was not confirmed removed; the mission counts with its whole budget");
+				if (status === "completed") status = "failed";
+			}
 		}
 		const isolation = {
 			dockerInspectedPerTurn:
@@ -4018,6 +4080,7 @@ export async function runPodaV01Mission(options: {
 			ledger: {
 				path: ledgerPath,
 				usage: ledgerUsage,
+				imputed: usageUnconfirmed ? podaImputedBudget(spec.missionContract.budget, ledgerUsage) : null,
 				capViolations,
 			},
 			billing: billingEvidence,
@@ -4076,6 +4139,11 @@ export async function runPodaV01Mission(options: {
 			broker.cancel("runtime_error");
 			broker.revoke("runtime_error");
 			brokerCleanup = await broker.stop().catch(() => null);
+			try {
+				foldRecoveredPodaBrokerSpend(ledgerPath, join(missionDir, "broker-state"), now(), missionId, brokerCleanup?.containerRemoved === true);
+			} catch (recoveryErr) {
+				reasons.push(`broker reservation recovery failed: ${recoveryErr instanceof Error ? recoveryErr.message : String(recoveryErr)}`);
+			}
 		}
 		const fallbackLedger = loadPodaBudgetLedgerOrThrow(ledgerPath);
 		const resultWithoutReport: Omit<PodaV01MissionResult, "operatorReport"> = {
@@ -4108,6 +4176,7 @@ export async function runPodaV01Mission(options: {
 			ledger: {
 				path: ledgerPath,
 				usage: fallbackLedger?.usage ?? createEmptyPodaCumulativeUsage(),
+				imputed: podaImputedBudget(spec.missionContract.budget, fallbackLedger?.usage ?? createEmptyPodaCumulativeUsage()),
 				capViolations: [],
 			},
 			billing: liveContext?.billing.evidence() ?? null,
@@ -4151,6 +4220,12 @@ export async function runPodaV01Mission(options: {
 		};
 		writeJson(join(missionDir, "mission-result.json"), finalResult);
 		// The project entry stays open: after a runtime error the mission counts with its whole budget.
+		usageUnconfirmed = true;
+		try {
+			closeProject(finalResult);
+		} catch (closeErr) {
+			emit("project_ledger_not_updated", { reason: closeErr instanceof Error ? closeErr.message : String(closeErr) });
+		}
 		emit("mission_finished", { status: finalResult.status, reasons: finalResult.reasons });
 		return finalResult;
 	} finally {
