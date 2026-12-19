@@ -261,6 +261,11 @@ function cutMiddle(value: string, width: number): string {
 	return `${head}${tail}`;
 }
 
+/** Pads to a number of screen columns, not of string units: a wide character takes two. */
+function padColumns(value: string, width: number): string {
+	return value + " ".repeat(Math.max(0, width - podaTextWidth(value)));
+}
+
 function cut(value: string, width: number): string {
 	if (podaTextWidth(value) <= width) return value;
 	let out = "";
@@ -787,12 +792,14 @@ function pickerLines(picker: PodaPicker, rows: number, actions: (PodaHitAction |
 	// whole. The details keep a little room only when some item has them.
 	const longest = Math.max(18, ...picker.items.map((item) => podaTextWidth(item.label) + 2));
 	const details = Math.max(0, ...picker.items.map((item) => podaTextWidth(item.detail)));
-	const room2 = Math.max(18, width - 2 - (details > 0 ? Math.min(details, 16) : 0));
+	// Never wider than the row itself (two columns go to the marker), so a narrow box clips nothing the cut kept.
+	const available = Math.max(1, width - 2);
+	const room2 = Math.min(available, Math.max(18, available - (details > 0 ? Math.min(details, 16) : 0)));
 	const labelWidth = Math.min(longest, room2);
 	for (const _ of head) actions.push(null);
 	const items = picker.items.slice(first, first + room).map((item, offset) => {
 		actions.push({ kind: "picker", id: item.id });
-		const line: Line = [span(first + offset === picker.index ? "› " : "  ", "title"), span(cutMiddle(item.label, labelWidth - 1).padEnd(labelWidth), item.tone === "dim" ? "dim" : "plain"), span(item.detail, item.tone === "plain" ? "dim" : item.tone)];
+		const line: Line = [span(first + offset === picker.index ? "› " : "  ", "title"), span(padColumns(cutMiddle(item.label, labelWidth - 1), labelWidth), item.tone === "dim" ? "dim" : "plain"), span(item.detail, item.tone === "plain" ? "dim" : item.tone)];
 		return first + offset === picker.index ? { line, selected: true as const } : line;
 	});
 	return [...head, ...(items.length > 0 ? items : [[span("Sin coincidencias.", "dim")] as Line]), [], [span(picker.hint, "dim")]];

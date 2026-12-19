@@ -2791,4 +2791,11 @@ test("PODA terminal: a long model name is shown whole when the window has room, 
 	for (const model of models) assert.ok(wide.includes(model), `${model} is shown whole`);
 	const narrow = plain(renderPodaTerminal(state, { width: 60, height: 30 }));
 	assert.match(narrow, /openrouter\/[^\n]*…[^\n]*thinking-high/, "both ends of a cut name stay");
+	const wideChars = { ...picker, items: [{ id: "x", label: "模型/" + "長い名前".repeat(6) + "-end", detail: "✓ actual", tone: "good" as const }] };
+	for (const width of [60, 80, 120]) {
+		const lines = renderPodaTerminal({ ...state, chat: { ...state.chat, picker: wideChars } }, { width, height: 30 }).map((line) => plain([line]));
+		const row = lines.find((line) => line.includes("模型"));
+		assert.ok(row, `the row is drawn at ${width}`);
+		assert.ok(row!.includes("-end"), `the end of the name stays at ${width}`);
+	}
 });
