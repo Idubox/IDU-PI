@@ -19,6 +19,7 @@ import { applyPodaMissionEvent, createPodaMissionView, listPodaPreparedMissions,
 import { MOUSE_OFF, MOUSE_ON, PodaInputSplitter, type PodaMouseEvent } from "./input.js";
 import { claudeInsightPort, type PodaInsightPort } from "./insight.js";
 import { idupiUpdatesPort, PodaUpdater, type PodaUpdatesPort } from "./updates.js";
+import { filePodaProjectMemory, type PodaProjectMemory } from "./project-memory.js";
 import { newPodaLayout, renderPodaTerminal, type PodaLayout } from "./render.js";
 import { PODA_APPROVAL_WORD, podaTabItems, renderPodaTerminalSafely, type PodaChatState, type PodaHomeTab, type PodaTerminalState } from "./render.js";
 
@@ -40,6 +41,8 @@ export interface PodaTerminalDeps {
 	readonly info: PodaInfoPort;
 	/** The summary and the suggestion of the next message. Without it, the conversation has neither. */
 	readonly insight?: PodaInsightPort;
+	/** What PODA remembers of the project: last orchestrator and sessions. Optional. */
+	readonly memory?: PodaProjectMemory;
 	/** Where the updates of what PODA uses are found and applied. Without it, /actualizaciones says so. */
 	readonly updates?: PodaUpdatesPort;
 	readonly branch: string | null;
@@ -108,7 +111,7 @@ export class PodaTerminalApp {
 				openKeys: () => this.set({ screen: { name: "keys" }, notice: null }),
 				quit: () => this.quit(),
 			},
-			{ agents: deps.agents, orchestrator: deps.orchestrator, info: deps.info, ...(deps.insight ? { insight: deps.insight } : {}), ...(this.updater ? { updates: this.updater } : {}), workingDir: deps.workingDir, branch: deps.branch, isSecret: (text) => this.containsSecret(text), guardOk: () => {
+			{ agents: deps.agents, orchestrator: deps.orchestrator, info: deps.info, ...(deps.insight ? { insight: deps.insight } : {}), ...(deps.memory ? { memory: deps.memory } : {}), ...(this.updater ? { updates: this.updater } : {}), workingDir: deps.workingDir, branch: deps.branch, isSecret: (text) => this.containsSecret(text), guardOk: () => {
 				this.ensureKeyDigests();
 				return !this.guardBroken;
 			} },
@@ -265,9 +268,12 @@ export class PodaTerminalApp {
 			this.paste += input ?? "";
 			return;
 		}
+		// Ctrl+C is the user's copy key: it copies what is selected, or stops what runs, and never closes PODA.
 		if (key.ctrl && name === "c") {
+			if (screen.name === "chat" && this.conversation.copySelection(this.layout)) return;
 			if (this.conversation.cancel()) return;
-			return this.quit();
+			if (this.busy) return this.set({ notice: "Ctrl+C no detiene una misión: ábrela y pulsa c dos veces para cancelarla, o sal con /salir (q en las misiones)." });
+			return this.set({ notice: "Ctrl+C copia lo seleccionado o detiene lo que corre; no cierra PODA. Para salir: /salir." });
 		}
 		if (screen.name === "chat") return this.conversation.press(input, key);
 		if (screen.name === "key-entry") return this.pressKeyEntry(name, typed, screen.thenApprove);
@@ -670,6 +676,7 @@ export async function runPodaTerminalCli(args: readonly string[]): Promise<numbe
 			orchestrator: idupiOrchestratorPort(),
 			info: idupiInfoPort(),
 			insight: claudeInsightPort(),
+			memory: filePodaProjectMemory(process.cwd()),
 			updates: idupiUpdatesPort(),
 			branch: podaGitBranch(process.cwd()),
 			workingDir: process.cwd(),

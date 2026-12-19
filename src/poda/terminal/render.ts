@@ -620,7 +620,7 @@ function approveScreen(screen: Extract<PodaScreen, { name: "approve" }>, width: 
 }
 
 const HELP: Readonly<Record<PodaScreen["name"], string>> = {
-	chat: "/ Comandos   @ Flota   Arrastra para copiar   Clic en ▸ despliega   Alt+T Terminal   Alt+M Modelo   Alt+A Agentes   Alt+B Panel   Ctrl+C cancelar",
+	chat: "/ Comandos   @ Flota   Arrastra para copiar   Clic en ▸ despliega   Alt+T Terminal   Alt+M Modelo   Alt+A Agentes   Alt+B Panel   Ctrl+C copiar/cancelar   /salir cerrar",
 	home: "↑↓ elegir   ←→ lista   Enter abrir   e ensayo sin gasto   v ver la que corre   k claves   r actualizar   Esc volver a la conversación   q salir",
 	mission: "↑↓ mover   t eventos técnicos   c cancelar la misión   Esc volver   q salir",
 	keys: "Enter registrar o cambiar   x borrar   Esc volver a la conversación",
