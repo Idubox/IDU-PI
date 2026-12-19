@@ -2781,3 +2781,14 @@ test("PODA terminal: a verdict about another version, an older read of the list,
 	assert.deepEqual(podaUpdateUsers(UPDATE(), [PROC(20, "node.exe", "")], 1).map((p) => p.pid), [20], "a node that cannot be read may be running it");
 	for (const latest of ["1.2.3-rc..1", "01.02.03", "1.2.3+a+b", "1.2.3-01"]) assert.equal(planPodaUpdate(UPDATE({ latest, update: ["npm", "install", "-g", `@qwen-code/qwen-code@${latest}`] })), null, latest);
 });
+
+test("PODA terminal: a long model name is shown whole when the window has room, and cut in the middle when it has not", () => {
+	const h = harness();
+	const models = ["commandcode/deepseek/deepseek-v4.1-flash", "openrouter/anthropic/claude-opus-5-5-thinking-high", "nan/kimi-k3.1-pro"];
+	const picker = { kind: "model" as const, title: "Modelo de pi", items: models.map((id) => ({ id, label: id, detail: id === models[0] ? "✓ actual" : "", tone: "good" as const })), index: 0, query: "", hint: "Esc cerrar", filterable: true };
+	const state = { ...h.app.state, chat: { ...h.app.state.chat, picker } };
+	const wide = plain(renderPodaTerminal(state, { width: 150, height: 30 }));
+	for (const model of models) assert.ok(wide.includes(model), `${model} is shown whole`);
+	const narrow = plain(renderPodaTerminal(state, { width: 60, height: 30 }));
+	assert.match(narrow, /openrouter\/[^\n]*…[^\n]*thinking-high/, "both ends of a cut name stay");
+});

@@ -244,6 +244,23 @@ export function podaTextWidth(value: string): number {
 	return width;
 }
 
+/** Cuts in the middle, keeping both ends: two model names that share a provider differ at the end. */
+function cutMiddle(value: string, width: number): string {
+	if (podaTextWidth(value) <= width) return value;
+	if (width < 8) return cut(value, width);
+	const chars = Array.from(value);
+	const tailWidth = Math.floor((width - 1) * 0.6);
+	let tail = "";
+	let used = 0;
+	for (let index = chars.length - 1; index >= 0; index -= 1) {
+		if (used + charWidth(chars[index]!) > tailWidth) break;
+		tail = chars[index]! + tail;
+		used += charWidth(chars[index]!);
+	}
+	const head = cut(value, width - used);
+	return `${head}${tail}`;
+}
+
 function cut(value: string, width: number): string {
 	if (podaTextWidth(value) <= width) return value;
 	let out = "";
@@ -762,16 +779,20 @@ function viewerLines(viewer: PodaViewer, width: number): Rows {
 	return { lines, meta };
 }
 
-function pickerLines(picker: PodaPicker, rows: number, actions: (PodaHitAction | null)[] = []): (Line | { readonly line: Line; readonly selected: true })[] {
+function pickerLines(picker: PodaPicker, rows: number, actions: (PodaHitAction | null)[] = [], width = 80): (Line | { readonly line: Line; readonly selected: true })[] {
 	const head: Line[] = picker.filterable ? [[span("Buscar ", "dim"), span(picker.query, "agent"), span("▌", "title")], []] : [];
 	const room = Math.max(1, rows - head.length - 2);
 	const first = Math.max(0, Math.min(picker.index - Math.floor(room / 2), picker.items.length - room));
-	// The label column is as wide as the longest label, with a space after it.
-	const labelWidth = Math.min(34, Math.max(18, ...picker.items.map((item) => podaTextWidth(item.label) + 2)));
+	// The label column is as wide as the longest label, with a space after it, as far as the window allows: a model name is read
+	// whole. The details keep a little room only when some item has them.
+	const longest = Math.max(18, ...picker.items.map((item) => podaTextWidth(item.label) + 2));
+	const details = Math.max(0, ...picker.items.map((item) => podaTextWidth(item.detail)));
+	const room2 = Math.max(18, width - 2 - (details > 0 ? Math.min(details, 16) : 0));
+	const labelWidth = Math.min(longest, room2);
 	for (const _ of head) actions.push(null);
 	const items = picker.items.slice(first, first + room).map((item, offset) => {
 		actions.push({ kind: "picker", id: item.id });
-		const line: Line = [span(first + offset === picker.index ? "› " : "  ", "title"), span(cut(item.label, labelWidth - 1).padEnd(labelWidth), item.tone === "dim" ? "dim" : "plain"), span(item.detail, item.tone === "plain" ? "dim" : item.tone)];
+		const line: Line = [span(first + offset === picker.index ? "› " : "  ", "title"), span(cutMiddle(item.label, labelWidth - 1).padEnd(labelWidth), item.tone === "dim" ? "dim" : "plain"), span(item.detail, item.tone === "plain" ? "dim" : item.tone)];
 		return first + offset === picker.index ? { line, selected: true as const } : line;
 	});
 	return [...head, ...(items.length > 0 ? items : [[span("Sin coincidencias.", "dim")] as Line]), [], [span(picker.hint, "dim")]];
@@ -839,7 +860,7 @@ function chatScreen(state: PodaTerminalState, width: number, height: number, lay
 	let main: string[];
 	if (chat.picker) {
 		const actions: (PodaHitAction | null)[] = [];
-		main = box(chat.picker.title, pickerLines(chat.picker, rows, actions), mainWidth, bodyHeight);
+		main = box(chat.picker.title, pickerLines(chat.picker, rows, actions, mainWidth - 4), mainWidth, bodyHeight);
 		addHits(actions.slice(0, rows), contentTop, 2, mainWidth - 4);
 	} else if (chat.viewer) {
 		const shown = viewerLines(chat.viewer, mainWidth - 4);
