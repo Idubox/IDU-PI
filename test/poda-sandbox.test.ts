@@ -45,8 +45,10 @@ const connect = (host, p) => new Promise((done) => {
 (async () => {
   r.internet = await connect("1.1.1.1", 443);
   r.hostLoopback = await connect("127.0.0.1", Number(port));
-  // Not detached: on the Windows of GitHub runners a detached child is refused (EPERM) inside the sandbox.
-  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 600000)"], { stdio: "ignore" });
+  // As the module's notes say: files as its standard streams and LOCALAPPDATA in its environment.
+  fs.writeFileSync(rw + "/grandchild.in", "");
+  const stdio = [fs.openSync(rw + "/grandchild.in", "r"), fs.openSync(rw + "/grandchild.out", "w"), fs.openSync(rw + "/grandchild.err", "w")];
+  const child = spawn(process.execPath, [...process.execArgv, "-e", "setTimeout(() => {}, 600000)"], { stdio, env: { SystemRoot: process.env.SystemRoot, LOCALAPPDATA: process.env.LOCALAPPDATA } });
   child.unref();
   fs.writeFileSync(rw + "/grandchild.pid", String(child.pid));
   process.stdout.write(JSON.stringify(r));
