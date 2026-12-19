@@ -57,10 +57,13 @@ test("installer plan lists the shim files this platform actually writes", () => 
 		assert.match(stdout, /idu-pi\.ps1/u, "Windows plan must include the idu-pi.ps1 shim");
 		assert.match(stdout, /idupi\.cmd/u, "Windows plan must include the idupi.cmd shim");
 		assert.match(stdout, /idupi\.ps1/u, "Windows plan must include the idupi.ps1 shim");
+		assert.match(stdout, /poda\.cmd/u, "Windows plan must include the poda.cmd shim");
+		assert.match(stdout, /poda\.ps1/u, "Windows plan must include the poda.ps1 shim");
 		return;
 	}
 	assert.match(stdout, /[\\/]idu-pi$/mu, "POSIX plan must include a bare idu-pi shim");
 	assert.match(stdout, /[\\/]idupi$/mu, "POSIX plan must include a bare idupi shim");
+	assert.match(stdout, /[\\/]poda$/mu, "POSIX plan must include a bare poda shim");
 	assert.doesNotMatch(
 		stdout,
 		/idu-pi\.cmd/u,
@@ -135,6 +138,13 @@ test("POSIX install writes an executable idu-pi shim", { skip: IS_WINDOWS }, () 
 		const idupiLaunched = spawnSync(idupiShim, ["--help"], { encoding: "utf8" });
 		assert.equal(idupiLaunched.status, 0, idupiLaunched.stderr ?? "");
 		assert.match(idupiLaunched.stdout ?? "", /idupi/iu);
+
+		// `poda` opens PODA's own terminal; its help works without a terminal attached.
+		const podaShim = join(shimDir, "poda");
+		assert.ok(existsSync(podaShim), `expected ${podaShim} to exist`);
+		const podaLaunched = spawnSync(podaShim, ["--help"], { encoding: "utf8" });
+		assert.equal(podaLaunched.status, 0, podaLaunched.stderr ?? "");
+		assert.match(podaLaunched.stdout ?? "", /poda terminal/iu);
 	} finally {
 		rmSync(shimDir, { recursive: true, force: true });
 	}
@@ -155,6 +165,9 @@ test("Windows install writes the .cmd and .ps1 shims", { skip: !IS_WINDOWS }, ()
 		assert.ok(existsSync(join(shimDir, "idu-pi.ps1")), "expected idu-pi.ps1");
 		assert.ok(existsSync(join(shimDir, "idupi.cmd")), "expected idupi.cmd");
 		assert.ok(existsSync(join(shimDir, "idupi.ps1")), "expected idupi.ps1");
+		assert.ok(existsSync(join(shimDir, "poda.cmd")), "expected poda.cmd");
+		assert.ok(existsSync(join(shimDir, "poda.ps1")), "expected poda.ps1");
+		assert.match(readFileSync(join(shimDir, "poda.cmd"), "utf8"), /poda-bin\.js/u);
 	} finally {
 		rmSync(shimDir, { recursive: true, force: true });
 	}

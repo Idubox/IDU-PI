@@ -325,9 +325,11 @@ function shimPaths(shimDir) {
 			join(shimDir, "idu-pi.ps1"),
 			join(shimDir, "idupi.cmd"),
 			join(shimDir, "idupi.ps1"),
+			join(shimDir, "poda.cmd"),
+			join(shimDir, "poda.ps1"),
 		];
 	}
-	return [join(shimDir, "idu-pi"), join(shimDir, "idupi")];
+	return [join(shimDir, "idu-pi"), join(shimDir, "idupi"), join(shimDir, "poda")];
 }
 
 /** Single-quote for POSIX sh, so a path with spaces or quotes stays one word. */
@@ -741,7 +743,9 @@ function installShim() {
 	mkdirSync(state.shimDir, { recursive: true });
 	writeLauncherShim(state.shimDir, "idu-pi", join(packageRoot, "dist", "src", "cli.js"));
 	writeLauncherShim(state.shimDir, "idupi", join(packageRoot, "dist", "src", "idupi-bin.js"));
-	console.log(`Shims idu-pi e idupi instalados/verificados en: ${state.shimDir}`);
+	// PODA's own terminal: `poda` opens it straight away.
+	writeLauncherShim(state.shimDir, "poda", join(packageRoot, "dist", "src", "poda-bin.js"));
+	console.log(`Shims idu-pi, idupi y poda instalados/verificados en: ${state.shimDir}`);
 }
 
 function writeIfChangedWithBackup(path, content, prefix, extension) {
