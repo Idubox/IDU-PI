@@ -10,6 +10,8 @@ import { closeSync, existsSync, fstatSync, openSync, readSync, realpathSync, rmS
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
 import { takesExtraMcps } from "../../worker-capsule.js";
+import { filePodaProjectMemory } from "./project-memory.js";
+import { asksAboutConversations, recallText, wantsRecall, type PodaRememberedSession } from "./recall.js";
 import { PodaLineBuffer } from "./process-kill.js";
 import { idupiAgentPort, type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, type PodaArmarioTool, resolvePodaAgent } from "./agents.js";
 import { armarioLine, attributeUse, chooseArmario, chooseSkills, needWords, observeTools, predictArmario, predictSkills, readArmario, recordArmario, type ArmarioRecord } from "./armario.js";
@@ -42,7 +44,7 @@ export function podaDoTool(context: { readonly workingDir: string; readonly allo
 		: "Agents that write are off now: when the task needs changes to the project, ask the user to type /escritura first, before delegating anything.";
 	return {
 		...PODA_DO_TOOL,
-		description: `${PODA_DO_TOOL.description} This tool is all you have: you cannot read, edit or run anything yourself, only the agents can. They work in the user's project, ${context.workingDir}; your own folder is empty on purpose, so never send an agent there. ${writing} Calling it without \`agent\` costs nothing: it also says this conversation's session.`,
+		description: `${PODA_DO_TOOL.description} This tool is all you have: you cannot read, edit or run anything yourself, only the agents can. They work in the user's project, ${context.workingDir}; your own folder is empty on purpose, so never send an agent there. ${writing} Without \`agent\` it is free and says this session; with a \`need\` about earlier work it gives what PODA remembers of past conversations here: ask so before sending agents.`,
 	};
 }
 
@@ -116,6 +118,23 @@ export interface DelegateToolOptions {
 	readonly armario?: ArmarioStore;
 	/** This conversation, as the user would name it: the orchestrator's CLI and session, PODA's screen and turn. */
 	readonly conversation?: string;
+	/** PODA's record of the conversations in this project, and the one going on, which is left out. */
+	readonly memory?: { readonly recent: () => readonly PodaRememberedSession[]; readonly current?: { readonly cli?: string; readonly id?: string } };
+	/** When this turn was first given the memory, and to which requests: those sent with it, before it could be read, get it too. */
+	readonly recalled?: { at: number | null; readonly needs?: Map<string, number> };
+}
+
+/** Calls of one burst arrive together: those that come this soon after the memory was given were sent without reading it. */
+const SAME_BURST_MS = 3_000;
+
+/** What PODA remembers for this request, or null when it is not about earlier work or there is nothing. Never throws. */
+function recallFor(need: string, options: DelegateToolOptions, strict = false): string | null {
+	if (!options.memory || !(strict ? asksAboutConversations(need) : wantsRecall(need))) return null;
+	try {
+		return recallText(options.memory.recent(), options.memory.current);
+	} catch {
+		return null;
+	}
 }
 
 export interface DelegateToolResult {
@@ -192,12 +211,31 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 	}
 	const allowWrite = options.allowWrite === true;
 	const agentRef = typeof input.agent === "string" ? input.agent.trim() : "";
-	if (!agentRef)
-		return text(
-			[`Project: ${options.workingDir}`, ...(options.conversation ? [`This conversation: ${options.conversation}`] : []), "", agentTable(agents, allowWrite, options.clean ? options.port : undefined)].join("\n"),
-		);
 	const need = typeof input.need === "string" ? input.need.trim() : "";
+	if (!agentRef) {
+		const recall = need ? recallFor(need, options) : null;
+		if (recall && options.recalled) options.recalled.at ??= Date.now();
+		return text(
+			[`Project: ${options.workingDir}`, ...(options.conversation ? [`This conversation: ${options.conversation}`] : []), ...(recall ? ["", recall] : []), "", agentTable(agents, allowWrite, options.clean ? options.port : undefined)].join("\n"),
+		);
+	}
 	if (!need) return text("`need` is required: say what the agent has to do.", true);
+	// An agent that reads, sent to find out what was done in earlier conversations: PODA has it already. Given once a turn, and
+	// to the calls sent with it; the same request sent again goes to the agent. One that writes always goes: it has work to do.
+	const chosen = resolvePodaAgent(agentRef, agents, allowWrite);
+	const recalled = options.recalled;
+	if (recalled && "agent" in chosen && !chosen.agent.canWrite) {
+		const now = Date.now();
+		// The same request in the same burst is a copy sent together; later, it was sent again on purpose.
+		const givenAt = recalled.needs?.get(need);
+		const holdBack = givenAt === undefined ? recalled.at === null || now - recalled.at < SAME_BURST_MS : now - givenAt < SAME_BURST_MS;
+		const recall = holdBack ? recallFor(need, options, true) : null;
+		if (recall) {
+			recalled.at ??= now;
+			if (givenAt === undefined) recalled.needs?.set(need, now);
+			return text(`${recall}\n\nNo agent was started: this answers what was asked. If ${agentRef} is still needed (to check the project as it is now, for example), send the same request again and it goes.`);
+		}
+	}
 	if (need.length > MAX_NEED_CHARS) return text(`\`need\` is too long (${MAX_NEED_CHARS} characters at most).`, true);
 	if (input.files !== undefined && !Array.isArray(input.files)) return text(`\`files\` must be a list of up to ${MAX_FILES} paths.`, true);
 	const files: unknown[] = Array.isArray(input.files) ? input.files : [];
@@ -393,7 +431,7 @@ export function podaConversationName(env: NodeJS.ProcessEnv): string {
 /** The loop of the server: one JSON object a line, in and out. Resolves when the input ends. */
 export function runDelegateServer(io: { readonly input: NodeJS.ReadableStream; readonly output: NodeJS.WritableStream; readonly options: DelegateToolOptions }): Promise<void> {
 	const active = new Set<PodaAgentCall>();
-	const options: DelegateToolOptions = { ...io.options, active, started: { count: 0 } };
+	const options: DelegateToolOptions = { ...io.options, active, started: { count: 0 }, recalled: { at: null, needs: new Map<string, number>() } };
 	const send = (message: object): void => void io.output.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
 	const pending = new Set<Promise<void>>();
 	const handle = async (request: Request): Promise<void> => {
@@ -451,6 +489,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 	void runDelegateServer({
 		input: process.stdin,
 		output: process.stdout,
-		options: { port: idupiAgentPort(), workingDir, clean: process.env.PODA_DO_CLEAN !== "0", allowWrite: process.env.PODA_DO_WRITE === "1", parent, floor: process.env.PODA_DO_FLOOR === "critico" ? "critico" : "normal", conversation: podaConversationName(process.env) },
+		options: {
+			port: idupiAgentPort(),
+			workingDir,
+			clean: process.env.PODA_DO_CLEAN !== "0",
+			allowWrite: process.env.PODA_DO_WRITE === "1",
+			parent,
+			floor: process.env.PODA_DO_FLOOR === "critico" ? "critico" : "normal",
+			conversation: podaConversationName(process.env),
+			memory: { recent: () => filePodaProjectMemory(workingDir).recent?.() ?? [], current: { cli: process.env.PODA_ORCH_CLI, id: process.env.PODA_ORCH_SESSION } },
+		},
 	}).then(() => process.exit(0));
 }

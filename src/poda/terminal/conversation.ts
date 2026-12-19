@@ -33,6 +33,8 @@ export interface PodaConversationHost {
 	openMissions(): void;
 	openKeys(): void;
 	quit(): void;
+	/** The conversation in the last frame: how many lines it has and how many fit. Null before the first one. */
+	chatView?(): { readonly lines: number; readonly rows: number } | null;
 }
 
 export interface PodaConversationDeps {
@@ -348,7 +350,23 @@ export class PodaConversation {
 
 	private say(kind: PodaChatEntry["kind"], text: string, who = "PODA"): void {
 		// The first thing the user says ends the welcome.
-		this.host.setChat({ entries: [...this.chat.entries, { kind, who, text, at: now() }], scroll: 0, ...(kind === "user" ? { fresh: false } : {}) });
+		// What the user writes brings the end back; what arrives while they read above does not move them.
+		this.host.setChat({ entries: [...this.chat.entries, { kind, who, text, at: now() }], ...(kind === "user" ? { fresh: false, scroll: 0, scrollBase: null } : {}) });
+	}
+
+	/** Moves the conversation by lines, up when positive. Once the user leaves its end, lines that arrive do not move it. */
+	private scrollChat(lines: number): void {
+		const { scroll, scrollBase } = this.chat;
+		const anchored = typeof scrollBase === "number";
+		if (!anchored && scroll === 0 && lines <= 0) return;
+		const view = this.host.chatView?.() ?? null;
+		if (view === null) return this.host.setChat({ scroll: Math.max(0, scroll + lines), scrollBase: null });
+		const base = anchored ? scrollBase : view.lines;
+		const from = anchored ? scroll : 0;
+		// At most until the first line is at the top; back at the newest one, it follows the end again.
+		const next = Math.min(from + lines, base - Math.min(view.rows, view.lines));
+		if (next <= 0 && base - next >= view.lines) return this.host.setChat({ scroll: 0, scrollBase: null });
+		this.host.setChat({ scroll: next, scrollBase: base });
 	}
 
 	// ── keys ────────────────────────────────────────────────────────────────
@@ -371,8 +389,8 @@ export class PodaConversation {
 		if (this.chat.viewer && !this.chat.picker) return this.pressViewer(name);
 		if (this.chat.picker) return this.pressPicker(input, key);
 		if (this.chat.menu && ["up", "down", "tab", "return", "enter", "escape"].includes(name) && !key.shift) return this.pressMenu(name);
-		if (name === "pageup") return this.host.setChat({ scroll: this.chat.scroll + 8 });
-		if (name === "pagedown") return this.host.setChat({ scroll: Math.max(0, this.chat.scroll - 8) });
+		if (name === "pageup") return this.scrollChat(8);
+		if (name === "pagedown") return this.scrollChat(-8);
 		if (name === "return" || name === "enter") return this.submit();
 		if (name === "escape") {
 			this.historyAt = null;
@@ -401,7 +419,7 @@ export class PodaConversation {
 			}
 			if (paneAt?.name === "side") return this.host.setChat({ inspector: { ...this.chat.inspector, scroll: Math.max(0, this.chat.inspector.scroll + (up ? -3 : 3)) } });
 			if (this.chat.viewer) return this.host.setChat({ viewer: { ...this.chat.viewer, scroll: Math.max(0, this.chat.viewer.scroll + (up ? 3 : -3)) } });
-			return this.host.setChat({ scroll: Math.max(0, this.chat.scroll + (up ? 3 : -3)) });
+			return this.scrollChat(up ? 3 : -3);
 		}
 		if (event.kind === "press" && event.button === 0) {
 			const hit = layout.hits.find((candidate) => candidate.row === event.row && event.col >= candidate.col && event.col < candidate.col + candidate.width);
@@ -415,8 +433,8 @@ export class PodaConversation {
 			const pane = layout.panes.find((candidate) => candidate.name === this.dragging!.pane);
 			if (!pane) return this.dropSelection();
 			// Dragging past the edge of the conversation scrolls it, so that a long answer can be taken whole.
-			if (pane.name === "chat" && event.row < pane.top) this.host.setChat({ scroll: this.chat.scroll + 1 });
-			if (pane.name === "chat" && event.row >= pane.top + pane.height) this.host.setChat({ scroll: Math.max(0, this.chat.scroll - 1) });
+			if (pane.name === "chat" && event.row < pane.top) this.scrollChat(1);
+			if (pane.name === "chat" && event.row >= pane.top + pane.height) this.scrollChat(-1);
 			const focus = pointIn(pane.name)!;
 			// The chosen rows changed under the mouse (the window was resized, a list was redrawn): the selection would no longer be what was chosen.
 			if (!this.sameRows(pane, this.dragging.anchor.row, focus.row)) return this.dropSelection();
@@ -929,6 +947,7 @@ export class PodaConversation {
 			context,
 			agent: null,
 			scroll: 0,
+			scrollBase: null,
 			viewer: null,
 			recap: null,
 			suggestion: null,
@@ -962,7 +981,7 @@ export class PodaConversation {
 		this.generation += 1;
 		this.orchestratorSession = null;
 		// A new session starts from nothing: the conversation of the old one is cleared and the duck swims again.
-		this.host.setChat({ orchestrator: config, context: null, agent: null, entries: [this.welcome(config)], fresh: true, splashAt: Date.now(), scroll: 0, viewer: null, recap: null, suggestion: null, selection: null });
+		this.host.setChat({ orchestrator: config, context: null, agent: null, entries: [this.welcome(config)], fresh: true, splashAt: Date.now(), scroll: 0, scrollBase: null, viewer: null, recap: null, suggestion: null, selection: null });
 		this.rememberOrchestrator();
 		const clean = this.chat.clis.find((cli) => cli.name === config.cli)?.clean === true;
 		this.say("system", `Sesión nueva: ${config.cli} · ${config.profile === "principal" ? "" : `${config.profile} · `}${config.model} · esfuerzo ${config.effort}. ${clean ? "Limpia: una sola herramienta, idu_do." : "PODA todavía no sabe dejar esta CLI limpia: no la abrirá."}`);
@@ -1122,7 +1141,7 @@ export class PodaConversation {
 			{ kind: ok ? "agent" : "error", who, at, text: text || "(sin respuesta)" },
 			...(ok ? [{ kind: "system", who: "", at, text: footer } as PodaChatEntry] : []),
 		];
-		this.host.setChat({ entries: [...this.chat.entries, ...added], pending: null, scroll: 0 });
+		this.host.setChat({ entries: [...this.chat.entries, ...added], pending: null });
 	}
 
 	private askOrchestrator(text: string): void {
@@ -1152,9 +1171,10 @@ export class PodaConversation {
 				this.call = null;
 				if (reply.ok && reply.sessionId && generation === this.generation) {
 					this.orchestratorSession = reply.sessionId;
-					// Claude keeps its own sessions by folder: only the others need PODA's list.
+					// Every CLI is remembered, so that idu_do can tell what was done whichever one did it. /resumen of Claude still
+					// lists Claude's own sessions, which hold more.
 					try {
-						if (config.cli !== "claude") this.deps.memory?.record(config.cli, reply.sessionId, text, reply.text, reply.contextTokens);
+						this.deps.memory?.record(config.cli, reply.sessionId, text, reply.text, reply.contextTokens);
 					} catch {
 						// /resumen only misses this exchange.
 					}
