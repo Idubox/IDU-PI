@@ -45,7 +45,8 @@ const connect = (host, p) => new Promise((done) => {
 (async () => {
   r.internet = await connect("1.1.1.1", 443);
   r.hostLoopback = await connect("127.0.0.1", Number(port));
-  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 600000)"], { detached: true, stdio: "ignore" });
+  // Not detached: on the Windows of GitHub runners a detached child is refused (EPERM) inside the sandbox.
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 600000)"], { stdio: "ignore" });
   child.unref();
   fs.writeFileSync(rw + "/grandchild.pid", String(child.pid));
   process.stdout.write(JSON.stringify(r));
