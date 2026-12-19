@@ -13,7 +13,7 @@ import {
 } from "./p07-5-input-estimate.js";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { getIduHome } from "../config-defaults.js";
 import { createDefaultControlPlaneAuthority } from "../idu-do.js";
 import {
@@ -145,6 +145,19 @@ import {
 	type PodaProjectLink,
 	type PodaProjectUsage,
 } from "./p07-5-incremental-missions.js";
+import {
+	appendPodaRetryEntry,
+	decidePodaRetry,
+	describePodaDefect,
+	judgePodaRetry,
+	newPodaRetryDecisionId,
+	podaRetryDefectLines,
+	readPodaRetryLedger,
+	type PodaRetryDecision,
+	type PodaRetryOption,
+	type PodaRetryOutcomeEntry,
+	type PodaRetrySpec,
+} from "./retry-decider.js";
 import {
 	runPodaWorkUnitModuleChecks,
 	validatePodaWorkUnitModuleCheck,
@@ -340,6 +353,8 @@ export interface PodaV01MissionSpec {
 	readonly inputReservation?: PodaInputReservationProfile | null;
 	/** Dispatches of one unit that end without meeting its criteria, pauses apart. Default 2. */
 	readonly maxDispatchesPerUnmetWorkUnit?: number;
+	/** Chooses what the agent is told after a unit fails its check, from what worked before. Absent: the session continues as always. */
+	readonly retryDecider?: PodaRetrySpec | null;
 	readonly contextAdministration?: {
 		readonly enabled: boolean;
 		readonly defaultMinimumOutputTokens?: number | null;
@@ -389,6 +404,15 @@ export interface PodaV01MissionSpec {
 		| { readonly when: "broker_active" }
 		| { readonly when: "after_first_request"; readonly delayMs?: number }
 		| null;
+}
+
+export interface PodaRetryRecord extends PodaRetryDecision {
+	readonly decisionId: string;
+	readonly turn: number;
+	readonly workUnitId: string;
+	readonly defectKind: string;
+	result: PodaRetryOutcomeEntry["result"];
+	saved: boolean;
 }
 
 export interface PodaV01MissionRejection {
@@ -503,6 +527,8 @@ export interface PodaV01MissionResult {
 	readonly workUnits?: readonly PodaWorkUnitOutcome[] | null;
 	/** What each verification covered. A pass of one scope says nothing about the others. */
 	readonly verificationScopes?: PodaVerificationScopes;
+	/** Every retry that the decider chose. `saved: false`: its ledger could not be written, so nothing is learned from it. */
+	readonly retries?: readonly PodaRetryRecord[] | null;
 	/** Containers started to check work units. They use no inference. */
 	readonly workUnitCheckRuns?: number;
 	readonly acceptanceScope?: "final" | "partial_step";
@@ -1304,6 +1330,18 @@ function validateAdaptiveExecution(spec: PodaV01MissionSpec): string[] {
 	if (maxDispatches !== undefined && (!Number.isSafeInteger(maxDispatches) || maxDispatches <= 0)) {
 		reasons.push("maxDispatchesPerUnmetWorkUnit must be a positive integer");
 	}
+	if (spec.retryDecider) {
+		if (checks.length === 0) reasons.push("the retry decider requires work units with behaviour checks");
+		if (!isAbsolute(spec.retryDecider.ledgerPath ?? "")) {
+			reasons.push("retryDecider.ledgerPath must be an absolute path");
+		} else {
+			try {
+				readPodaRetryLedger(spec.retryDecider.ledgerPath);
+			} catch (err) {
+				reasons.push(`the retry decider cannot use its ledger: ${err instanceof Error ? err.message : String(err)}`);
+			}
+		}
+	}
 	if (checks.length > 0) {
 		if (spec.supervisedCycle?.enabled !== true) {
 			reasons.push("work unit behaviour checks require the supervised cycle");
@@ -1501,6 +1539,10 @@ function buildOperatorReport(result: Omit<PodaV01MissionResult, "operatorReport"
 		`  isolation: inspected=${result.isolation.dockerInspectedPerTurn} hostFallback=${result.isolation.hostFallbackUsed} realCredentialsInWorker=${result.isolation.realCredentialsInWorker}`,
 		`  memory: arm=${result.memory.armId} ro=${result.memory.mountedReadOnly} controllerWrites=${result.memory.controllerOwnedWrites} proposals=${result.memory.workerProposalCount} secondTurnSession=${result.memory.secondTurnSessionRecovered}`,
 		`  causal: errors=${result.causalRecoveryLedger?.errors.length ?? 0} (unit defects=${causalErrors("work_unit_defect")} refused tools=${causalErrors("tool_call_refused")}) partial=${result.causalRecoveryLedger?.errors.filter((entry) => entry.status === "recovery_partial").length ?? 0} verified=${result.causalRecoveryLedger?.errors.filter((entry) => entry.status === "recovery_verified").length ?? 0} terminal=${result.causalRecoveryLedger?.terminalConditions.at(-1)?.immediateCause.kind ?? "none"}`,
+		...(result.retries ?? []).map(
+			(entry) =>
+				`  retry t${entry.turn}: ${entry.workUnitId} ${entry.defectKind} -> ${entry.option} (${entry.basis}, estimated ${Math.round(entry.successProbability * 100)}%) = ${entry.result}${entry.saved ? "" : " NOT SAVED"}`,
+		),
 		`  reasons: ${result.reasons.length === 0 ? "none" : result.reasons.join("; ")}`,
 	];
 	return lines.join("\n");
@@ -2008,6 +2050,20 @@ export async function runPodaV01Mission(options: {
 	let sessionChanges = new Set<string>();
 	let refusedEdits: ReadonlyMap<string, readonly string[]> = new Map();
 	const strategyEvaluations: PodaPauseStrategyRecord[] = [];
+	const retries: PodaRetryRecord[] = [];
+	const retryModel = `${spec.executor.provider}/${spec.executor.model}`;
+	const retrySource = spec.upstream.mode === "real_provider" ? ("real" as const) : ("simulated" as const);
+	/** Options that left the same defect, by unit and defect. */
+	const triedRetries = new Map<string, readonly PodaRetryOption[]>();
+	const saveRetry = (entry: Parameters<typeof appendPodaRetryEntry>[1]): boolean => {
+		try {
+			appendPodaRetryEntry(spec.retryDecider!.ledgerPath, entry);
+			return true;
+		} catch (err) {
+			emit("retry_not_saved", { decisionId: entry.decisionId, entry: entry.kind, reason: err instanceof Error ? err.message : String(err) });
+			return false;
+		}
+	};
 
 	/** Checks several units in one container and records their state. */
 	const verifyWorkUnits = async (
@@ -2520,6 +2576,58 @@ export async function runPodaV01Mission(options: {
 						})
 					: null;
 			const repair = podaRepairsFile(operation) ? (activeTurnSpec?.repair ?? null) : null;
+			let retry: {
+				readonly decision: PodaRetryDecision;
+				readonly defect: ReturnType<typeof describePodaDefect>;
+				readonly lines: readonly string[];
+				readonly key: string;
+				readonly earlierRetries: number;
+			} | null = null;
+			if (
+				spec.retryDecider &&
+				dispatchUnit?.status === "unsatisfied" &&
+				dispatchUnit.dispatches > dispatchUnit.pauses &&
+				recoveringFromPause === null
+			) {
+				const defect = describePodaDefect(dispatchUnit.failures);
+				const lines = podaRetryDefectLines(
+					dispatchUnit.failures,
+					moduleChecksOf(activeTurnSpec).flatMap((check) => check.cases.map((entry) => entry.id)),
+				);
+				const key = `${dispatchUnit.workUnitId}|${defect.signatureSha256}`;
+				const earlierRetries = retries.filter((entry) => entry.workUnitId === dispatchUnit.workUnitId).length;
+				let entries: ReturnType<typeof readPodaRetryLedger> = [];
+				try {
+					entries = readPodaRetryLedger(spec.retryDecider.ledgerPath);
+				} catch (err) {
+					// The work already done is worth more than the memory: it goes on as if it had learned nothing.
+					emit("retry_ledger_unavailable", { turn, reason: err instanceof Error ? err.message : String(err) });
+				}
+				const decision = decidePodaRetry({
+					entries,
+					model: retryModel,
+					source: retrySource,
+					defectKind: defect.kind,
+					earlierRetries,
+					available: [...lines.keys()],
+					tried: triedRetries.get(key) ?? [],
+				});
+				if (decision === null) {
+					supervisedStopReason = "retry_options_exhausted";
+					reasons.push(
+						`work unit ${dispatchUnit.workUnitId} keeps the same defect after every retry option: ${dispatchUnit.failures.slice(0, 5).join("; ")}`,
+					);
+					emit("supervised_cycle_stop", { attempt: turn, reason: supervisedStopReason, earlyFinished: false });
+					break;
+				}
+				retry = { decision, defect, lines: lines.get(decision.option)!, key, earlierRetries };
+				// Nothing of the earlier session counts for a new one.
+				lastAccountingBodyBytes = null;
+				retainedAnchor = null;
+				lastObservedCachedTokens = null;
+				lastContextObservation = derivePodaContextUsageObservation({ latestUsage: null });
+			}
+			const toldFailures = retry?.lines ?? dispatchUnit?.failures ?? [];
 			let turnPrompt: string;
 			if (!supervised) {
 				turnPrompt = spec.turns[Math.min(index, spec.turns.length - 1)].prompt;
@@ -2532,15 +2640,17 @@ export async function runPodaV01Mission(options: {
 				}
 				if (dispatchUnit && (repair || dispatchUnit.dispatches > 0)) {
 					turnPrompt += buildWorkUnitContinuationNote({
-						failures: describePodaDefects(dispatchUnit.failures, unitFileText ?? ""),
-						refusedEdits: (unitFile && refusedEdits.get(unitFile)) || [],
+						failures: describePodaDefects(toldFailures, unitFileText ?? ""),
+						// A new session did not make the edit that was refused.
+						refusedEdits: (!retry && unitFile && refusedEdits.get(unitFile)) || [],
 						paused: recoveringFromPause !== null,
 						maxChars: supervisedFeedbackChars,
 					});
 				}
 				// The continuation note already carries the criteria of this unit, and a repair
 				// is not told about the files of other units.
-				const feedback = repair ? [] : lastSupervisedFeedback.filter((line) => !turnPrompt.includes(line));
+				// A retry is told only what its option says, so that its result can be attributed to it.
+				const feedback = repair || retry ? [] : lastSupervisedFeedback.filter((line) => !turnPrompt.includes(line));
 				if (feedback.length > 0) {
 					turnPrompt += `\n\nSanitized controller verification feedback:\n${feedback.join("\n")}`;
 				}
@@ -2625,7 +2735,7 @@ export async function runPodaV01Mission(options: {
 				const contextRanges = !dispatchUnit
 					? undefined
 					: repair
-						? repairContextRanges(workspace, unitFile!, repair, dispatchUnit.failures)
+						? repairContextRanges(workspace, unitFile!, repair, toldFailures)
 						: spec.turns[unitIndex]!.workingContext;
 				const unitContext = readPodaWorkingContext(workspace, contextRanges ?? []);
 				const workspaceNote = dispatchUnit && unitFile && activeTurnSpec?.repair ? describeWorkspaceForUnit(spec, workspace, unitFile) : null;
@@ -2639,7 +2749,7 @@ export async function runPodaV01Mission(options: {
 				const recoveredContext = renderPodaRecoveredContext(recovery.included, recovery.omitted);
 				const freshRequestBytes = podaFirstRequestBytes([turnPrompt, checkpoint.renderedContext, recoveredContext]);
 				/** A repair starts with its file and defects even when the mission has no session to recover. */
-				const contextInFirstPrompt = repair !== null && turnsDispatched === 0 ? recoveredContext : "";
+				const contextInFirstPrompt = repair !== null && (turnsDispatched === 0 || retry !== null) ? recoveredContext : "";
 				const retainedRequestBytes =
 					lastAccountingBodyBytes !== null
 						? lastAccountingBodyBytes + podaJsonBytes(turnPrompt)
@@ -2914,6 +3024,45 @@ export async function runPodaV01Mission(options: {
 				});
 			}
 			const turnAccountingStartIndex = broker?.readAccounting().length ?? 0;
+			const usageBeforeTurn = { gross: ledger.usage.grossTokens, fresh: ledger.usage.newTokens };
+			let retryRecord: PodaRetryRecord | null = null;
+			if (retry && dispatchUnit) {
+				const { decision, defect, lines, earlierRetries } = retry;
+				const decisionId = newPodaRetryDecisionId();
+				const { workUnitId } = dispatchUnit;
+				const short = (texts: readonly string[]): string[] => texts.slice(0, 20).map((text) => text.slice(0, 400));
+				retryRecord = {
+					...decision,
+					decisionId,
+					turn,
+					workUnitId,
+					defectKind: defect.kind,
+					result: "inconclusive",
+					saved: saveRetry({
+						kind: "decision",
+						decisionId,
+						at: now(),
+						missionId,
+						workUnitId,
+						turn,
+						model: retryModel,
+						source: retrySource,
+						defect: { ...defect, failures: short(dispatchUnit.failures) },
+						earlierRetries,
+						option: decision.option,
+						basis: decision.basis,
+						successProbability: decision.successProbability,
+						delivered: {
+							promptSha256: sha256(turnPrompt),
+							promptBytes: Buffer.byteLength(turnPrompt, "utf8"),
+							defectLines: short(lines),
+						},
+					}),
+				};
+				retries.push(retryRecord);
+				triedRetries.set(retry.key, [...(triedRetries.get(retry.key) ?? []), decision.option]);
+				emit("retry_decided", { ...retryRecord });
+			}
 			turnsDispatched += 1;
 			dispatchedUnitIndex = unitIndex;
 			if (adaptive && unitIndex < plannedTurns) workUnits[unitIndex]!.dispatches += 1;
@@ -2940,7 +3089,14 @@ export async function runPodaV01Mission(options: {
 									pendingContinuityHandoff,
 								),
 							}
-						: {}),
+						: retry
+							? {
+									forceFreshSession: true,
+									forceFreshSessionReason: `retry decider selected ${retry.decision.option}`,
+									// Without this the controller adds a summary of the earlier session to the prompt.
+									handoffPolicy: { allowTransferOnSwitch: false },
+								}
+							: {}),
 				});
 			} catch (err) {
 				reasons.push(`turn ${turn} controller error: ${err instanceof Error ? err.message : String(err)}`);
@@ -3474,6 +3630,29 @@ export async function runPodaV01Mission(options: {
 					preventive !== null &&
 					summarizePodaRequestTerminations(mergedRequestTelemetry).preventivelyPaused;
 				const unit = unitIndex < plannedTurns ? workUnits[unitIndex]! : null;
+				if (retry && retryRecord && unit) {
+					const after = unit.status === "unsatisfied" ? describePodaDefect(unit.failures) : null;
+					retryRecord.result = judgePodaRetry({
+						unitStatus: unit.status,
+						stopped:
+							abortController.signal.aborted ||
+							!["criteria_satisfied", "no_verifiable_progress", null].includes(assessment.stopReason),
+						requests: mergedRequestTelemetry,
+					});
+					if (retryRecord.saved) {
+						retryRecord.saved = saveRetry({
+							kind: "outcome",
+							decisionId: retryRecord.decisionId,
+							at: now(),
+							result: retryRecord.result,
+							defectAfter: after,
+							verifierPass: verification.verifiedPass ?? null,
+							grossTokens: Math.max(0, ledger.usage.grossTokens - usageBeforeTurn.gross),
+							newTokens: Math.max(0, ledger.usage.newTokens - usageBeforeTurn.fresh),
+						});
+					}
+					emit("retry_finished", { ...retryRecord });
+				}
 				if (paused) {
 					const pausedRequest = mergedRequestTelemetry.at(-1)!;
 					if (unit) unit.pauses += 1;
@@ -4044,6 +4223,7 @@ export async function runPodaV01Mission(options: {
 						finalAcceptance: false as const,
 					}))
 				: null,
+			retries: spec.retryDecider ? retries : null,
 			workUnitCheckRuns,
 			acceptanceScope: spec.acceptanceScope ?? "final",
 			preventivePause: preventive
@@ -4163,6 +4343,7 @@ export async function runPodaV01Mission(options: {
 			missionContractValid: contractValidation.valid,
 			missionContractReasons: contractValidation.reasons,
 			turns: [],
+			retries: spec.retryDecider ? retries : null,
 			workUnitCheckRuns,
 			acceptanceScope: spec.acceptanceScope ?? "final",
 			verification: verifierAdapter?.lastEvidence ?? null,

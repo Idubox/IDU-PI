@@ -239,7 +239,7 @@ function append(path: string, projectId: string, body: PodaProjectEntryBody, at:
 	return entry;
 }
 
-function withLedgerLock<T>(path: string, action: () => T): T {
+export function withLedgerLock<T>(path: string, action: () => T): T {
 	const lock = `${path}.lock`;
 	mkdirSync(dirname(path), { recursive: true });
 	for (let attempt = 0; ; attempt += 1) {

@@ -1,7 +1,7 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runDocker } from "../src/lab.js";
@@ -19,6 +19,7 @@ import { podaProviderSamplesFromBrokerRecords } from "../src/poda/survival/broke
 import { planPodaContinuation, readPodaContinuityCapsule, savePodaContinuityCapsule } from "../src/poda/survival/continuity-capsule.js";
 import { buildPodaCapsuleFromMission } from "../src/poda/survival/mission-capsule.js";
 import { classifyPodaProviderFailure } from "../src/poda/survival/provider-health.js";
+import { appendPodaRetryEntry, decidePodaRetry, readPodaRetryLedger } from "../src/poda/retry-decider.js";
 import { OBSERVER_MODEL_EDITS, OBSERVER_UNIT_FILES } from "./fixtures/poda-observer-units.js";
 
 const PI_PACKAGE_DIR = "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent";
@@ -287,6 +288,111 @@ test("a unit that never behaves as required stops the mission even when the fina
 	assert.equal(result.supervisedCycle!.stopReason, "work_unit_criteria_unmet");
 	assert.equal(result.workUnits![0]!.status, "unsatisfied");
 	assert.equal(result.ledger.usage.turnsStarted, 2);
+});
+
+const wrongView = "export function buildObserverView(input: PodaObserverInput): PodaObserverInput {\n\treturn input;\n}\n";
+const editModel = (oldText: string, newText: string) => call("edit", { path: MODEL, edits: [{ oldText, newText }] });
+
+/** Text that the agent received in each session, in order. */
+function promptsBySession(result: PodaV01MissionResult): string[] {
+	const root = join(result.missionDir!, "pi-session");
+	return readdirSync(root, { recursive: true, encoding: "utf8" })
+		.filter((name) => name.endsWith(".jsonl"))
+		.map((name) => ({ name: name.split(/[\\/]/).at(-1)!, text: readFileSync(join(root, name), "utf8") }))
+		.sort((a, b) => a.name.localeCompare(b.name))
+		.map(({ text }) =>
+			text
+				.split("\n")
+				.filter(Boolean)
+				.map((line) => (JSON.parse(line) as { message?: { role: string; content: unknown } }).message)
+				.filter((message) => message?.role === "user")
+				.map((message) => JSON.stringify(message!.content))
+				.join("\n"),
+		);
+}
+
+test("the retry decider starts a clean session that says little, then one that names the defect, and learns from both", async (t) => {
+	const ledgerPath = join(mkdtempSync(join(tmpdir(), "poda-retry-ledger-")), "retries.jsonl");
+	const value = await run(t, "retry", {
+		files: helpers,
+		units: ["observer-build-view"],
+		preventivePause: null,
+		script: [
+			editModel("// next unit goes here\n", wrongView),
+			done,
+			done,
+			call("edit", { path: MODEL, edits: [{ oldText: wrongView, newText: OBSERVER_MODEL_EDITS.buildView.newText }] }),
+			done,
+		],
+		change: (spec) => ({ ...spec, contextAdministration: null, maxDispatchesPerUnmetWorkUnit: 3, retryDecider: { ledgerPath } }),
+	});
+	if (!value) return;
+	const result = accepted(value);
+	assert.equal(result.status, "completed", result.reasons.join("; "));
+	assert.deepEqual(
+		result.retries!.map(({ option, basis, result: ended, saved }) => [option, basis, ended, saved]),
+		[
+			["fresh_contract", "least_information", "not_corrected", true],
+			["fresh_clause", "least_information", "corrected", true],
+		],
+	);
+	assert.equal(new Set(result.turns.map((turn) => turn.nativeSessionId)).size, 3);
+	const [, contract, clause] = promptsBySession(result);
+	const names = PODA_OBSERVER_UNIT_CHECKS["observer-build-view"]!.flatMap((check) => check.cases.map((entry) => `behaviour ${entry.id} (`));
+	assert.match(contract!, /behaviour check-\d+ \(buildObserverView\)/);
+	assert.ok(names.every((name) => !contract!.includes(name)));
+	assert.ok(names.some((name) => clause!.includes(name)));
+	for (const prompt of [contract!, clause!]) assert.doesNotMatch(prompt, /HANDOFF|CATCH-UP/);
+	const entries = readPodaRetryLedger(ledgerPath);
+	assert.deepEqual(entries.map((entry) => entry.kind), ["decision", "outcome", "decision", "outcome"]);
+	assert.ok(entries.every((entry) => entry.kind === "decision" ? entry.source === "simulated" : entry.newTokens > 0));
+	assert.match(result.operatorReport, /retry t2: observer-build-view \w+ -> fresh_contract/);
+	// The next mission starts from these two cases.
+	const [first] = entries;
+	assert.ok(first?.kind === "decision");
+	const next = decidePodaRetry({ entries, model: first.model, source: "simulated", defectKind: first.defect.kind, earlierRetries: 0, available: ["fresh_contract", "fresh_clause"], tried: [] });
+	assert.deepEqual(next!.estimates.map(({ option, closeCases, successProbability }) => [option, closeCases, successProbability < 0.5]), [
+		["fresh_contract", 1, true],
+		["fresh_clause", 0, false],
+	]);
+});
+
+test("what earlier missions learned changes the first retry; the mission stops when no option is left, and a damaged ledger is refused", async (t) => {
+	const ledgerPath = join(mkdtempSync(join(tmpdir(), "poda-retry-ledger-")), "retries.jsonl");
+	const comment = (text: string, next: string) => editModel(`\treturn input;${text}\n`, `\treturn input;${next}\n`);
+	const mission = {
+		files: helpers,
+		units: ["observer-build-view"],
+		script: [editModel("// next unit goes here\n", wrongView), done, comment("", " // a"), done, comment(" // a", " // b"), done, done],
+		change: (spec: PodaV01MissionSpec): PodaV01MissionSpec => ({ ...spec, maxDispatchesPerUnmetWorkUnit: 5, retryDecider: { ledgerPath } }),
+	};
+	const learn = (spec: PodaV01MissionSpec): void => {
+		for (const kind of ["behaviour", "typecheck"] as const) for (let index = 0; index < 4; index += 1) {
+			const entry = { decisionId: `${kind}-${index}`, at: "2026-12-18T16:00:00.000Z" };
+			appendPodaRetryEntry(ledgerPath, {
+				...entry, kind: "decision", missionId: "earlier", workUnitId: "unit", turn: 2, model: `${spec.executor.provider}/${spec.executor.model}`, source: "simulated",
+				defect: { kind, signatureSha256: "a".repeat(64), failures: [] }, earlierRetries: 0, option: "fresh_contract", basis: "least_information", successProbability: 0.5,
+				delivered: { promptSha256: "b".repeat(64), promptBytes: 1, defectLines: [] },
+			});
+			appendPodaRetryEntry(ledgerPath, { ...entry, kind: "outcome", result: "not_corrected", defectAfter: null, verifierPass: false, grossTokens: 900, newTokens: 800 });
+		}
+	};
+	const value = await run(t, "retry-exhausted", { ...mission, change: (spec) => (learn(spec), mission.change(spec)) });
+	if (!value) return;
+	const result = accepted(value);
+	assert.equal(result.status, "failed");
+	assert.equal(result.supervisedCycle!.stopReason, "retry_options_exhausted");
+	assert.deepEqual(result.retries!.map((entry) => [entry.option, entry.basis, entry.result]), [
+		["fresh_clause", "evidence", "not_corrected"],
+		["fresh_contract", "least_information", "not_corrected"],
+	]);
+	assert.equal(result.turns.length, 3);
+	writeFileSync(ledgerPath, readFileSync(ledgerPath, "utf8").replace('"not_corrected"', '"corrected"'));
+	const damaged = await run(t, "retry-damaged", mission);
+	assert.equal(damaged!.status, "rejected");
+	assert.ok(damaged!.reasons.some((reason) => reason.includes("cannot use its ledger")));
+	const relative = await run(t, "retry-relative", { ...mission, change: (spec) => ({ ...spec, retryDecider: { ledgerPath: "retries.jsonl" } }) });
+	assert.ok(relative!.reasons.includes("retryDecider.ledgerPath must be an absolute path"));
 });
 
 test("a mission with an incomplete pause or check configuration is rejected before Docker is used", async (t) => {
