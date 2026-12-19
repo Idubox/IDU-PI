@@ -5,7 +5,9 @@
  * through idu-pi, which here is only a tool: it picks the account, checks the
  * data tier and starts the CLI. The text is sent exactly as it was typed.
  */
+import { execFile } from "node:child_process";
 import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadIduConfig } from "../../config.js";
 import { inferProfileRole, resolveEffectiveFleet } from "../../fleets.js";
@@ -73,6 +75,8 @@ export interface PodaAgentPort {
 	/** The names of the skills the armario tool can hand over in this folder. */
 	skills?(workingDir: string): readonly string[];
 	/** The profile that idu-pi would really run for this task: it may route it to another fleet, where the same slot has other permissions. */
+	/** Gives a slot of the project's fleet another model, the way `idu-pi fleet set-agent` does. Runs already started keep theirs. */
+	setModel?(params: { readonly slot: string; readonly model: string; readonly workingDir: string; readonly previous: string }): Promise<{ readonly ok: boolean; readonly message: string }>;
 	resolveProfile?(params: { readonly slot: string; readonly task: string; readonly files: readonly string[]; readonly fleet?: string; readonly workingDir: string }): { readonly canWrite: boolean; readonly fleet: string } | { readonly error: string };
 	send(params: {
 		readonly slot: string;
@@ -178,8 +182,33 @@ export function captureConsole(): { readonly notes: string[]; release(): void } 
 	};
 }
 
+/** idu-pi's own command line, from this build: it takes its turn to save the fleet like any other idu-pi command. */
+const IDUPI_CLI = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "cli.js");
+
 export function idupiAgentPort(): PodaAgentPort {
 	return {
+		setModel: ({ slot, model, workingDir, previous }) =>
+			new Promise((done) => {
+				// A slot or model that begins like a flag would be read as one (`--test-terminals` starts paid work).
+				if (!/^\w[\w.-]*$/.test(slot) || !/^\w[\w.:/#@+-]*$/.test(model) || model.length > 200) return done({ ok: false, message: "ese nombre de modelo no es válido" });
+				// The fleet this folder really uses: the command alone would change the active one.
+				let fleet: string;
+				try {
+					const effective = resolveEffectiveFleet({ workingDir });
+					fleet = effective.fleetName;
+					// The slot the user saw: if the fleet changed since the list was read, another slot would be changed.
+					const profile = effective.config.profiles[slot];
+					const now = [profile?.provider, profile?.model].filter(Boolean).join("/") || "modelo por defecto";
+					if (now !== previous) return done({ ok: false, message: `la flota cambió desde que se abrió la lista (${slot} usa ${now}); vuelve a abrir /agentes` });
+				} catch (err) {
+					return done({ ok: false, message: err instanceof Error ? err.message : String(err) });
+				}
+				if (fleet.startsWith("local:")) return done({ ok: false, message: "esta carpeta usa su propia flota (.idu/ del proyecto): cámbiala allí" });
+				execFile(process.execPath, [IDUPI_CLI, "fleet", "set-agent", slot, "--model", model, "--fleet", fleet], { cwd: workingDir, encoding: "utf8", windowsHide: true, timeout: 60_000 }, (error, stdout, stderr) => {
+					const said = `${stderr || ""}\n${stdout || ""}`.trim().split("\n").filter(Boolean).at(-1) ?? "";
+					done(error ? { ok: false, message: said || error.message } : { ok: true, message: said });
+				});
+			}),
 		resolveProfile: ({ slot, task, files, fleet, workingDir }) => {
 			try {
 				const routing = routeFleetByTier({ task, profileName: slot, ...(fleet ? { fleet } : {}), workingDir, contextFiles: [...files] });

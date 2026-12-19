@@ -75,6 +75,7 @@ function harness(options: { readonly registered?: boolean; readonly mission?: Po
 	const insightAnswers: ((value: PodaInsight | null) => void)[] = [];
 	const fake = {
 		runs: [] as PodaRunInfo[],
+		setModels: [] as { slot: string; model: string; workingDir: string; previous: string }[],
 		changes: [] as PodaChange[],
 		stopped: [] as string[],
 		unresolved: [] as string[],
@@ -189,6 +190,10 @@ function harness(options: { readonly registered?: boolean; readonly mission?: Po
 		},
 		agents: {
 			list: () => options.agents ?? AGENTS,
+			setModel: async (params) => {
+				fake.setModels.push({ ...params });
+				return { ok: true, message: "" };
+			},
 			send: ({ slot, text, sessionId, clean }): PodaAgentCall => {
 				sent.push({ slot, text, sessionId, clean });
 				const done = new Promise<PodaAgentReply>((finish) =>
@@ -1424,7 +1429,7 @@ test("PODA terminal: the agents that work are listed, opened as a terminal of th
 	h.app.tick();
 	await h.settle();
 	assert.equal(h.chat().runs.length, 2);
-	assert.match(plain(renderPodaTerminal(h.app.state, { width: 150, height: 40 })), /TRABAJANDO  1[\s\S]*● explore-2\s+commandcode/);
+	assert.match(plain(renderPodaTerminal(h.app.state, { width: 150, height: 40 })), /TRABAJANDO  1[\s\S]*● explore-2[^\n]*commandcode/);
 	await h.say("/trabajando");
 	assert.equal(h.chat().picker!.items[0]!.id, RUN().runId, "those at work come first");
 	assert.match(h.chat().picker!.title, /1 trabajando de 2/);
@@ -2976,4 +2981,63 @@ test("PODA terminal: an answer says what its agents spent, /uso says the session
 	h.app.tick();
 	await h.settle();
 	assert.deepEqual(h.chat().viewer!.lines, ["Estado: running", "", "Lo que hizo (lo último):", "· piensa: miro las ramas", "→ powershell: git branch -a", "", "Respuesta:", "(sin respuesta todavía)"]);
+});
+
+test("PODA terminal: while the orchestrator works, models, efforts and agents of the fleet can be changed for what comes next", async () => {
+	const h = harness();
+	await h.say("revisa todo");
+	assert.ok(h.chat().pending, "the orchestrator is at work");
+	h.fake.runs = [RUN({ turnId: h.asked[0]!.turnId!, slot: "explore-2", tokens: { input: 1_239_837, output: 19_309, cached: 1_078_528 } })];
+	h.app.tick();
+	await h.settle();
+	// The working panel shows what the agent at work has spent, even on a common terminal.
+	assert.match(plain(renderPodaTerminal(h.app.state, { width: 120, height: 40 })), /● explore-2\s+0 s\s+1,3M tok/);
+
+	// An agent of the fleet: Ctrl+E on it, then its new model.
+	await h.say("/agentes");
+	assert.equal(h.chat().picker!.kind, "fleet");
+	while (h.chat().picker!.items[h.chat().picker!.index]!.id !== "work-2") await h.app.press(undefined, { name: "down" });
+	await h.app.press("e", { name: "e", ctrl: true });
+	assert.equal(h.chat().picker!.kind, "agent-model");
+	assert.match(h.chat().picker!.title, /work-2 \(commandcode\)/);
+	await h.type("xiaomi/mimo-v2.6-pro");
+	await h.app.press("\r", { name: "return" });
+	await h.settle();
+	assert.deepEqual(h.fake.setModels.map(({ slot, model, previous }) => ({ slot, model, previous })), [{ slot: "work-2", model: "xiaomi/mimo-v2.6-pro", previous: "deepseek" }], "the model it had when the list was read goes along");
+	assert.match(h.chat().entries.at(-1)!.text, /work-2 ahora usa xiaomi\/mimo-v2\.6-pro\. Vale desde su próxima delegación\.$/);
+
+	// The orchestrator's own model holds from the next message; what changes the conversation still waits.
+	await h.say("/modelo");
+	assert.equal(h.chat().picker!.kind, "model");
+	await h.app.press(undefined, { name: "escape" });
+	await h.app.press(undefined, { name: "tab", shift: true });
+	assert.match(h.app.state.notice ?? "", /desde el siguiente mensaje/);
+	await h.say("/terminal");
+	assert.equal(h.chat().picker, null);
+	await h.say("/agentes");
+	await h.app.press("o", { name: "o", ctrl: true });
+	assert.ok(h.chat().pending, "using an agent as orchestrator opens another conversation: it waits");
+	await h.app.press(undefined, { name: "escape" });
+	await h.orchestrate();
+});
+
+test("PODA terminal: a session taken up again shows the context it already holds, not zero", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "poda-context-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const memory = filePodaProjectMemory("C:/proyecto", root);
+	memory.record("opencode", "ses_uno", "hola", "listo", 87_239);
+	memory.record("opencode", "ses_uno", "sigue", "hecho");
+	assert.equal(memory.context!("opencode", "ses_uno"), null, "an answer without a measure makes the old one untrue");
+	memory.record("opencode", "ses_uno", "y ahora", "hecho", 87_239);
+	memory.record("opencode", "ses_dos", "otra", "ok", -5);
+	assert.equal(memory.context!("opencode", "ses_dos"), null, "a measure that is not a count is not kept");
+
+	const h = harness({ memory, clis: [{ name: "claude", available: true, clean: true }, { name: "opencode", available: true, clean: true }] });
+	await h.say("/terminal");
+	while (h.chat().picker!.items[h.chat().picker!.index]!.id !== "opencode") await h.app.press(undefined, { name: "down" });
+	await h.app.press("\r", { name: "return" });
+	await h.say("/resumen");
+	while (h.chat().picker!.items[h.chat().picker!.index]!.id !== "ses_uno") await h.app.press(undefined, { name: "down" });
+	await h.app.press("\r", { name: "return" });
+	assert.equal(h.chat().context, 87_239);
 });

@@ -261,7 +261,7 @@ export default function podaIduDoExtension(pi: PiApi): void {
 	pi.registerTool({
 		name: PODA_DO_TOOL.name,
 		label: PODA_DO_TOOL.name,
-		description: podaDoTool({ workingDir: options.workingDir }).description,
+		description: podaDoTool({ workingDir: options.workingDir, allowWrite: options.allowWrite }).description,
 		parameters: PODA_DO_TOOL.inputSchema,
 		async execute(_id: string, params: unknown, signal?: AbortSignal) {
 			const stop = (): void => {

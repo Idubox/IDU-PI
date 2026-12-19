@@ -131,3 +131,25 @@ test("orchestrator: whatever its session shows on screen is hidden when it holds
 	await call.done;
 	assert.ok(seen.length > 0 && seen.every((line) => !line.includes("abcdefghijklmnopqrstuvwxyz123456")), seen.join("\n"));
 });
+
+test("idu_do: the orchestrator knows from the start whether agents may write, and how the user allows it", async () => {
+	assert.match(podaDoTool({ workingDir: "C:/p", allowWrite: false }).description, /Agents that write are off now: .*ask the user to type \/escritura first, before delegating anything/);
+	assert.match(podaDoTool({ workingDir: "C:/p", allowWrite: true }).description, /may change the project now: send changes straight to one/);
+	const port: PodaAgentPort = { list: () => [{ slot: "work-1", harness: "opencode", model: "m", effort: "", role: "Trabajo", canWrite: true }], send: () => assert.fail("refused before it starts") };
+	const refused = await callDelegateTool({ need: "arregla", agent: "work-1" }, { port, workingDir: "C:/p", clean: true, allowWrite: false });
+	assert.match(refused.content[0]!.text, /ask the user to type \/escritura/);
+});
+
+test("working panel: tokens are short enough for its column", async () => {
+	const { compactTokens } = await import("../src/poda/terminal/render.js");
+	assert.deepEqual([950, 12_400, 1_424_299].map(compactTokens), ["950", "12k", "1,4M"]);
+});
+
+test("fleet: a model or slot that begins like a flag is refused before idu-pi is started", async () => {
+	const { idupiAgentPort } = await import("../src/poda/terminal/agents.js");
+	const port = idupiAgentPort();
+	for (const [slot, model] of [["work-2", "--test-terminals"], ["-x", "m"], ["work-2", "a b"]] as const) {
+		const result = await port.setModel!({ slot, model, workingDir: process.cwd(), previous: "m" });
+		assert.deepEqual(result, { ok: false, message: "ese nombre de modelo no es válido" }, `${slot} ${model}`);
+	}
+});

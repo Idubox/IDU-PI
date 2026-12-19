@@ -35,10 +35,14 @@ export const PODA_DO_TOOL = Object.freeze({
  * A clean orchestrator gets no prompt, so this is the only place where it learns it: without it, it looked for the project in
  * its own empty folder and told the user it could edit files.
  */
-export function podaDoTool(context: { readonly workingDir: string }): Omit<typeof PODA_DO_TOOL, "description"> & { readonly description: string } {
+export function podaDoTool(context: { readonly workingDir: string; readonly allowWrite?: boolean }): Omit<typeof PODA_DO_TOOL, "description"> & { readonly description: string } {
+	// Said before the first delegation: a task that needs changes is not explored first only to be refused at the end.
+	const writing = context.allowWrite
+		? "Agents that write (work) may change the project now: send changes straight to one."
+		: "Agents that write are off now: when the task needs changes to the project, ask the user to type /escritura first, before delegating anything.";
 	return {
 		...PODA_DO_TOOL,
-		description: `${PODA_DO_TOOL.description} This tool is all you have: you cannot read, edit or run anything yourself, only the agents can. They work in the user's project, ${context.workingDir}; your own folder is empty on purpose, so never send an agent there. Calling it without \`agent\` costs nothing: it also says this conversation's session.`,
+		description: `${PODA_DO_TOOL.description} This tool is all you have: you cannot read, edit or run anything yourself, only the agents can. They work in the user's project, ${context.workingDir}; your own folder is empty on purpose, so never send an agent there. ${writing} Calling it without \`agent\` costs nothing: it also says this conversation's session.`,
 	};
 }
 
@@ -145,7 +149,7 @@ function agentTable(agents: readonly PodaAgentInfo[], allowWrite: boolean, port?
 		"Agents (slot, CLI, model, what it can do):",
 		...agents.map((agent) => `${agent.slot.padEnd(11)} ${agent.harness.padEnd(12)} ${agent.model}${agent.effort ? ` · ${agent.effort}` : ""} · ${agent.canWrite ? (allowWrite ? "writes" : "writes: not allowed now") : "reads"}`),
 		"A role alone (work, audit, explore, design, arch, consult) picks its first slot.",
-		...(allowWrite ? [] : ["The user has not allowed agents that write in the folder: only the ones that read can be used."]),
+		...(allowWrite ? [] : ["The user has not allowed agents that write in the folder: only the ones that read can be used. The user turns them on with /escritura."]),
 		...(port ? armarioTable(agents, port) : []),
 	].join("\n");
 }
@@ -214,7 +218,7 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 		if ("error" in final) return text(final.error, true);
 		canWrite = final.canWrite;
 	}
-	if (canWrite && !allowWrite) return text(`${found.agent.slot} writes in the folder and the user has not allowed that. Use an agent that reads, or ask the user to allow it.\n\n${agentTable(agents, allowWrite)}`, true);
+	if (canWrite && !allowWrite) return text(`${found.agent.slot} writes in the folder and the user has not allowed that. Use an agent that reads, or ask the user to type /escritura.\n\n${agentTable(agents, allowWrite)}`, true);
 	// The armario: only a clean agent needs it, the others already carry everything.
 	const armario = options.clean && options.port.offer ? (options.armario ?? defaultArmarioStore) : null;
 	const offer = armario ? offerOf(options.port, found.agent.harness) : [];
@@ -400,7 +404,7 @@ export function runDelegateServer(io: { readonly input: NodeJS.ReadableStream; r
 			case "ping":
 				return reply({});
 			case "tools/list":
-				return reply({ tools: [podaDoTool({ workingDir: options.workingDir })] });
+				return reply({ tools: [podaDoTool({ workingDir: options.workingDir, allowWrite: options.allowWrite === true })] });
 			case "tools/call": {
 				const name = request.params?.name;
 				if (name !== PODA_DO_TOOL.name) return reply(text(`Unknown tool: ${String(name)}`, true));
