@@ -89,8 +89,9 @@ export function observeP07CurrentIsolation(
 		imageList === null
 			? null
 			: imageList.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).length;
+	// PODA's images are Linux: a daemon set to Windows containers cannot run them.
 	const reusableForEffectiveIsolation = Boolean(
-		dockerCli && daemonAvailable && osType && architecture && imageCount !== null && imageCount > 0,
+		dockerCli && daemonAvailable && osType?.trim().toLowerCase() === "linux" && architecture && imageCount !== null && imageCount > 0,
 	);
 	return {
 		schemaVersion: 1,

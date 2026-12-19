@@ -701,9 +701,12 @@ test("P07.3 C6 manifest/skill integrity checks detect drift and tampering; C7 is
 	const actualInventory = observeP07CurrentIsolation();
 	assert.equal(actualInventory.schemaVersion, 1);
 	assert.equal(actualInventory.effectiveProcessIsolation.active, false);
-	if (actualInventory.dockerDesktop.daemonAvailable) {
-		assert.equal(actualInventory.dockerDesktop.reusableForEffectiveIsolation, true);
-	}
+	// Reusable exactly when a Linux daemon with images and a known architecture answers (a CI runner may have none, or Windows containers).
+	const docker = actualInventory.dockerDesktop;
+	assert.equal(
+		docker.reusableForEffectiveIsolation,
+		docker.daemonAvailable && docker.osType?.toLowerCase() === "linux" && docker.architecture !== null && (docker.existingImageCount ?? 0) > 0,
+	);
 
 	const leakedProbe: P07IsolationObservation = {
 		...f.isolation,
