@@ -158,6 +158,8 @@ export interface BuildWorkerArgsOptions {
 	capsuleMcpConfigPath?: string;
 	/** Codex `-c` dotted overrides for selective MCP injection under `--ignore-user-config`. */
 	capsuleCodexMcpOverrides?: string[];
+	/** Tools of extra capsule servers that a read-only Pi worker may also use. */
+	extraReadOnlyTools?: string[];
 }
 
 function hasWorkspacePermissions(profile: IduProfile): boolean {
@@ -299,7 +301,8 @@ export function buildWorkerArgs(
 		case "gentle-shell": {
 			args.push("--mode", "json");
 			if (!hasWorkspacePermissions(profile)) {
-				args.push("--tools", buildPiReadOnlyToolsAllowlist());
+				const extra = sessionOptions.stock ? (sessionOptions.extraReadOnlyTools ?? []) : [];
+				args.push("--tools", [buildPiReadOnlyToolsAllowlist(), ...extra].join(","));
 			}
 			if (profile.provider) {
 				args.push("--provider", profile.provider);
