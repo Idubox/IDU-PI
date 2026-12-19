@@ -31,9 +31,9 @@ export function memoriaAvailable(iduHome: string = getIduHome(), homeDir: string
 	return existsSync(memoriaPath(iduHome)) || existsSync(engramPath(homeDir));
 }
 
-/** The command that serves memoria to an agent working in `workingDir`. */
-export function memoriaLaunch(workingDir: string): { readonly command: string; readonly args: string[] } {
-	return { command: process.execPath, args: [MEMORIA_SCRIPT, "--cwd", workingDir] };
+/** The command that serves memoria in `workingDir`: to read, for an agent, or also to save, for an orchestrator. */
+export function memoriaLaunch(workingDir: string, options: { readonly write?: boolean } = {}): { readonly command: string; readonly args: string[] } {
+	return { command: process.execPath, args: [MEMORIA_SCRIPT, "--cwd", workingDir, ...(options.write ? ["--write"] : [])] };
 }
 
 /**

@@ -141,6 +141,12 @@ export interface MemoriaImport {
 }
 
 /**
+ * What PODA writes takes ids from here up, so that they never meet the ones copied from Engram, which count from one.
+ * An id says where a memory came from, and a copy from Engram never overwrites or removes one of PODA's.
+ */
+export const PODA_ID_BASE = 1_000_000_000;
+
+/**
  * Engram writes "2026-12-19 18:06:39", with or without a fraction of a second; a "T" would sort after every space.
  * The cursor keeps whole seconds: a change written without the fraction after one written with it is still read.
  */
@@ -172,8 +178,8 @@ export function importFromEngram(db: DatabaseSync, source: string = engramPath()
 			// Ties with the last copy are read again: a change in the same second must not be lost. A row already copied as
 			// it is now is skipped.
 			const read = engram
-				.prepare(`select ${pick("observations", obsColumns)} from observations where id > ? or ${STAMP("coalesce(updated_at, created_at)")} >= ? order by id`)
-				.all(maxId, since) as Record<string, unknown>[];
+				.prepare(`select ${pick("observations", obsColumns)} from observations where id < ? and (id > ? or ${STAMP("coalesce(updated_at, created_at)")} >= ?) order by id`)
+				.all(PODA_ID_BASE, maxId, since) as Record<string, unknown>[];
 			const copiedAs = db.prepare("select updated_at, deleted_at, revision_count from observations where id = ?");
 			const changed = read.filter((row) => {
 				const known = copiedAs.get(Number(row.id)) as { updated_at: unknown; deleted_at: unknown; revision_count: unknown } | undefined;
@@ -220,7 +226,7 @@ export function importFromEngram(db: DatabaseSync, source: string = engramPath()
 			// Prompts are only added.
 			const promptColumns = ["id", "sync_id", "session_id", "content", "project", "created_at"];
 			const promptMax = Number(meta(db, "engram.prompts.maxId") ?? "0");
-			const prompts = engram.prepare(`select ${pick("user_prompts", promptColumns)} from user_prompts where id > ? order by id`).all(promptMax) as Record<string, unknown>[];
+			const prompts = engram.prepare(`select ${pick("user_prompts", promptColumns)} from user_prompts where id < ? and id > ? order by id`).all(PODA_ID_BASE, promptMax) as Record<string, unknown>[];
 			const insertPrompt = db.prepare(`insert or ignore into user_prompts (${promptColumns.join(", ")}) values (${promptColumns.map(() => "?").join(", ")})`);
 			let promptLast = promptMax;
 			for (const row of prompts) {
@@ -233,8 +239,8 @@ export function importFromEngram(db: DatabaseSync, source: string = engramPath()
 			const relationColumns = ["id", "sync_id", "source_id", "target_id", "relation", "reason", "confidence", "judgment_status", "created_at", "updated_at"];
 			const relationsSince = meta(db, "engram.relations.updated") ?? "";
 			const relationsRead = engram
-				.prepare(`select ${pick("memory_relations", relationColumns)} from memory_relations where ${STAMP("coalesce(updated_at, created_at)")} >= ?`)
-				.all(relationsSince) as Record<string, unknown>[];
+				.prepare(`select ${pick("memory_relations", relationColumns)} from memory_relations where id < ? and ${STAMP("coalesce(updated_at, created_at)")} >= ?`)
+				.all(PODA_ID_BASE, relationsSince) as Record<string, unknown>[];
 			const relationAs = db.prepare("select updated_at, judgment_status, relation from relations where id = ?");
 			const relations = relationsRead.filter((row) => {
 				const known = relationAs.get(Number(row.id)) as { updated_at: unknown; judgment_status: unknown; relation: unknown } | undefined;
@@ -266,10 +272,13 @@ export function importFromEngram(db: DatabaseSync, source: string = engramPath()
 	}
 }
 
-/** Removes the rows of `target` whose id `source` no longer has. Ids are compared in memory: a few thousand numbers. */
+/**
+ * Removes the rows of `target` copied from Engram whose id `source` no longer has. What PODA wrote is never touched.
+ * Ids are compared in memory: a few thousand numbers.
+ */
 function forgetRemoved(db: DatabaseSync, engram: DatabaseSync, source: string, target: string): number {
 	const kept = new Set((engram.prepare(`select id from "${source}"`).all() as { id: number }[]).map((row) => Number(row.id)));
-	const gone = (db.prepare(`select id from "${target}"`).all() as { id: number }[]).map((row) => Number(row.id)).filter((id) => !kept.has(id));
+	const gone = (db.prepare(`select id from "${target}" where id < ?`).all(PODA_ID_BASE) as { id: number }[]).map((row) => Number(row.id)).filter((id) => !kept.has(id));
 	const remove = db.prepare(`delete from "${target}" where id = ?`);
 	for (const id of gone) remove.run(id);
 	return gone.length;
@@ -409,4 +418,117 @@ export function memoriaStats(db: DatabaseSync, project?: string): Record<string,
 		...(project === undefined ? { relations: count("select count(*) n from relations") } : {}),
 		importedFromEngramAt: meta(db, "engram.importedAt"),
 	};
+}
+
+/** Now, the way Engram writes it: UTC, to the second. */
+function now(): string {
+	return new Date().toISOString().replace("T", " ").slice(0, 19);
+}
+
+function nextPodaId(db: DatabaseSync, table: "observations" | "user_prompts"): number {
+	const row = db.prepare(`select max(id) as id from ${table} where id >= ?`).get(PODA_ID_BASE) as { id: number | null };
+	return row.id === null ? PODA_ID_BASE : Number(row.id) + 1;
+}
+
+export interface MemoriaSave {
+	readonly title: string;
+	readonly content: string;
+	readonly project: string;
+	readonly type?: string;
+	readonly scope?: string;
+	readonly topicKey?: string;
+	readonly sessionId?: string;
+}
+
+/**
+ * Saves a memory written by PODA. With a topic, the project's memory on that topic that PODA wrote is revised instead
+ * of adding another, as Engram does. A memory copied from Engram is never revised here: Engram keeps it while it exists.
+ */
+export function saveObservation(db: DatabaseSync, save: MemoriaSave): { readonly id: number; readonly revised: boolean } {
+	const at = now();
+	db.exec("begin immediate");
+	try {
+		const topic = save.topicKey?.trim() || null;
+		const existing = topic
+			? (db.prepare("select id from observations where project = ? and topic_key = ? and id >= ? and deleted_at is null order by id desc limit 1").get(save.project, topic, PODA_ID_BASE) as { id: number } | undefined)
+			: undefined;
+		if (existing) {
+			db.prepare("update observations set title = ?, content = ?, type = coalesce(?, type), scope = coalesce(?, scope), revision_count = revision_count + 1, updated_at = ? where id = ?").run(
+				save.title,
+				save.content,
+				save.type ?? null,
+				save.scope ?? null,
+				at,
+				existing.id,
+			);
+			db.exec("commit");
+			return { id: Number(existing.id), revised: true };
+		}
+		const id = nextPodaId(db, "observations");
+		db.prepare("insert into observations (id, sync_id, session_id, type, title, content, project, scope, topic_key, revision_count, created_at, updated_at, origin) values (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'poda')").run(
+			id,
+			`poda-${id}`,
+			save.sessionId ?? null,
+			save.type ?? "manual",
+			save.title,
+			save.content,
+			save.project,
+			save.scope ?? "project",
+			topic,
+			at,
+			at,
+		);
+		db.exec("commit");
+		return { id, revised: false };
+	} catch (err) {
+		db.exec("rollback");
+		throw err;
+	}
+}
+
+/**
+ * Changes a memory PODA wrote, in its project. One copied from Engram is refused: the next copy would undo the change.
+ * A topic another of PODA's memories already has is refused too: a topic names one memory.
+ */
+export function updateObservation(db: DatabaseSync, id: number, project: string, change: { readonly title?: string; readonly content?: string; readonly type?: string; readonly topicKey?: string }): "updated" | "missing" | "engram" | "topic-taken" {
+	if (id < PODA_ID_BASE) return db.prepare("select 1 from observations where id = ? and project = ? and deleted_at is null").get(id, project) ? "engram" : "missing";
+	const topic = change.topicKey?.trim() || null;
+	db.exec("begin immediate");
+	try {
+		if (topic && db.prepare("select 1 from observations where project = ? and topic_key = ? and id >= ? and id <> ? and deleted_at is null").get(project, topic, PODA_ID_BASE, id)) {
+			db.exec("rollback");
+			return "topic-taken";
+		}
+		// The checks are in the statement itself: a memory deleted meanwhile is not changed.
+		const changed = db
+			.prepare("update observations set title = coalesce(?, title), content = coalesce(?, content), type = coalesce(?, type), topic_key = coalesce(?, topic_key), revision_count = revision_count + 1, updated_at = ? where id = ? and project = ? and deleted_at is null")
+			.run(change.title ?? null, change.content ?? null, change.type ?? null, topic, now(), id, project).changes;
+		db.exec("commit");
+		return Number(changed) > 0 ? "updated" : "missing";
+	} catch (err) {
+		db.exec("rollback");
+		throw err;
+	}
+}
+
+/** Deletes softly a memory PODA wrote, in its project: it stops being served and stays in the file. */
+export function deleteObservation(db: DatabaseSync, id: number, project: string): "deleted" | "missing" | "engram" {
+	if (id < PODA_ID_BASE) return db.prepare("select 1 from observations where id = ? and project = ? and deleted_at is null").get(id, project) ? "engram" : "missing";
+	const at = now();
+	const changed = db.prepare("update observations set deleted_at = ?, updated_at = ? where id = ? and project = ? and deleted_at is null").run(at, at, id, project).changes;
+	return Number(changed) > 0 ? "deleted" : "missing";
+}
+
+/** Keeps what the user asked, for the project. */
+export function savePrompt(db: DatabaseSync, project: string, content: string, sessionId?: string): number {
+	db.exec("begin immediate");
+	try {
+		const id = nextPodaId(db, "user_prompts");
+		db.prepare("insert into user_prompts (id, sync_id, session_id, content, project, created_at) values (?, ?, ?, ?, ?, ?)").run(id, `poda-prompt-${id}`, sessionId ?? null, content, project, now());
+		db.exec("commit");
+		return id;
+	} catch (err) {
+		db.exec("rollback");
+		throw err;
+	}
 }
