@@ -12,7 +12,8 @@ import { inferProfileRole, resolveEffectiveFleet } from "../../fleets.js";
 import { CrossCliProcessManager } from "../../process-manager.js";
 import { routeFleetByTier } from "../../tier-routing.js";
 import { resolveDelegationSlot } from "../../fleets.js";
-import { listWorkerMcpOffer, resolveWorkerMcpLaunch } from "../../worker-capsule.js";
+import { listWorkerMcpOffer, resolveWorkerMcpLaunch, takesExtraMcps } from "../../worker-capsule.js";
+import { MEMORIA_PI_TOOLS, MEMORIA_SERVER, memoriaAvailable, memoriaLaunch, withMemoria } from "../memory/memoria-launch.js";
 import { killRecordedProcess } from "./process-kill.js";
 import { ARMARIO_PI_TOOLS, ARMARIO_SERVER, armarioBrokerArgs, listArmarioSkills } from "./armario-broker.js";
 import { canonicalHarnessName } from "../../session-policy.js";
@@ -200,14 +201,18 @@ export function idupiAgentPort(): PodaAgentPort {
 				canWrite: profile.permissions === "workspace",
 			}));
 		},
-		offer: (harness) => listWorkerMcpOffer(harness),
-		brokerable: (harness) => listWorkerMcpOffer(harness).filter((name) => resolveWorkerMcpLaunch(harness, name) !== null),
+		// A CLI that takes PODA's own servers reads PODA's memoria instead of the user's Engram.
+		offer: (harness) => withMemoria(listWorkerMcpOffer(harness), takesExtraMcps(harness) && memoriaAvailable()),
+		brokerable: (harness) => withMemoria(listWorkerMcpOffer(harness).filter((name) => resolveWorkerMcpLaunch(harness, name) !== null), takesExtraMcps(harness) && memoriaAvailable()),
 		skills: (workingDir) => listArmarioSkills(workingDir).map((skill) => skill.name),
 		send: ({ slot, text, sessionId, clean, workingDir, onProgress, contextFiles, parent, fleet, resources, armario }) => {
 			const manager = CrossCliProcessManager.getInstance();
 			const startedAt = Date.now();
 			let runId: string | null = null;
 			let cancelled = false;
+			// Memoria is PODA's, not one of the user's servers: it goes to the capsule as PODA's own, and the rest as the user's.
+			const wantsMemoria = clean && (resources ?? []).some((name) => name.toLowerCase() === MEMORIA_SERVER);
+			const userResources = (resources ?? []).filter((name) => name.toLowerCase() !== MEMORIA_SERVER);
 			const stop = (): void => {
 				const record = runId ? manager.getStatus(runId) : null;
 				if (record) for (const pid of new Set([record.pid, record.runnerPid])) if (pid) void killRecordedProcess(pid, record.startedAt);
@@ -243,7 +248,11 @@ export function idupiAgentPort(): PodaAgentPort {
 				tokens: podaReplyTokens(result.usage),
 				...(result.logPath ? { logPath: result.logPath } : {}),
 				// Without the capsule's manifest, nothing is confirmed as handed over.
-				delivered: result.capsule?.resolvedMcps ?? [],
+				delivered: [
+					...(result.capsule?.resolvedMcps ?? []),
+					// PODA's own servers are not in the manifest: memoria arrived if the CLI that ran takes them.
+					...(wantsMemoria && result.capsule && takesExtraMcps(canonicalHarnessName(result.harness ?? "")) ? [MEMORIA_SERVER] : []),
+				],
 				// idu-pi already said most of this on stderr: only what it did not say is added.
 				notes: [
 					...notes,
@@ -262,9 +271,9 @@ export function idupiAgentPort(): PodaAgentPort {
 					return failed(`No pude confirmar que ${slot} se detuviera (ejecución ${runId}). Puede seguir trabajando y gastando: cancélala con idu-pi.`, notes);
 				};
 				try {
-					const broker = clean && armario
-						? {
-								extraMcps: {
+					const extraMcps = {
+						...(clean && armario
+							? {
 									[ARMARIO_SERVER]: {
 										command: process.execPath,
 										args: armarioBrokerArgs(ARMARIO_BROKER_SCRIPT, { ...armario, homeDir: homedir(), workingDir }),
@@ -273,11 +282,14 @@ export function idupiAgentPort(): PodaAgentPort {
 										// A writing agent's Codex already runs without approvals.
 										preapproved: armario.readOnly,
 									},
-								},
-							}
-						: {};
+								}
+							: {}),
+						// Memoria only reads, so no agent needs to ask before using it.
+						...(wantsMemoria ? { [MEMORIA_SERVER]: { ...memoriaLaunch(workingDir), tools: [...MEMORIA_PI_TOOLS], preapproved: true } } : {}),
+					};
+					const broker = Object.keys(extraMcps).length ? { extraMcps } : {};
 					const first = await manager.delegate(
-						{ task: text, profile: slot, profileExplicit: true, workingDir, sessionId: sessionId ?? undefined, parentOrchestrator: parent ?? "poda-terminal", stock: clean, ...(clean && resources?.length ? { allowedMcps: [...resources], optionalMcps: true } : {}), ...broker, ...(fleet ? { fleet } : {}), ...(contextFiles?.length ? { contextFiles: [...contextFiles] } : {}) },
+						{ task: text, profile: slot, profileExplicit: true, workingDir, sessionId: sessionId ?? undefined, parentOrchestrator: parent ?? "poda-terminal", stock: clean, ...(clean && userResources.length ? { allowedMcps: [...userResources], optionalMcps: true } : {}), ...broker, ...(fleet ? { fleet } : {}), ...(contextFiles?.length ? { contextFiles: [...contextFiles] } : {}) },
 						true,
 					);
 					runId = first.runId;
