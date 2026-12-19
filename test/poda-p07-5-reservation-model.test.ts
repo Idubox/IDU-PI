@@ -238,7 +238,12 @@ async function runCase(c: Case, options: { killWhile?: (index: number) => boolea
 	};
 	const sampler = setInterval(sample, 5);
 	const accounting = join(paths.state, "accounting.jsonl");
-	const records = () => (existsSync(accounting) ? readFileSync(accounting, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Rec) : []);
+	// Read while the broker still appends: only lines it has finished (up to the last newline) are records.
+	const records = () => {
+		if (!existsSync(accounting)) return [];
+		const text = readFileSync(accounting, "utf8");
+		return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map((line) => JSON.parse(line) as Rec);
+	};
 	try {
 		child.stdin.write("fake-credential\n");
 		await Promise.race([new Promise((resolve) => child.stdout.once("data", resolve)), closed.then(() => Promise.reject(new Error("the broker did not start")))]);
