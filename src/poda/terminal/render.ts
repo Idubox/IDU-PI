@@ -170,8 +170,10 @@ export interface PodaChatState {
 	readonly context: number | null;
 	readonly workspace: { readonly dir: string; readonly branch: string | null };
 	readonly pending: { readonly slot: string; readonly startedAt: number; readonly bytes: number } | null;
-	/** Lines up from the end of the conversation. */
+	/** Lines up from the end of the conversation; with `scrollBase`, from the end it had then (below 0: lines added since). */
 	readonly scroll: number;
+	/** How many lines the conversation had when the user left its end: what comes after does not move what they read. */
+	readonly scrollBase?: number | null;
 }
 
 export interface PodaTerminalState {
@@ -893,9 +895,11 @@ function chatScreen(state: PodaTerminalState, width: number, height: number, lay
 		layout.panes.push({ name: "viewer", top: contentTop, left: 2, width: mainWidth - 4, height: rows, first, rows: shown.meta.map((row) => shownAs(row, mainWidth - 4)) });
 	} else {
 		const all = chatLines(chat, state.nowMs, mainWidth - 4);
-		const end = Math.max(Math.min(rows, all.lines.length), all.lines.length - chat.scroll);
+		const anchored = typeof chat.scrollBase === "number";
+		const fromEnd = anchored ? all.lines.length - chat.scrollBase! + chat.scroll : chat.scroll;
+		const end = Math.max(Math.min(rows, all.lines.length), Math.min(all.lines.length, all.lines.length - fromEnd));
 		const first = Math.max(0, end - rows);
-		main = box(`Terminal lista / ${chat.orchestrator.model}${chat.scroll > 0 ? "  (AvPág para volver al final)" : ""}`, visibleRows(all, first, rows, chat.selection, "chat", mainWidth - 4), mainWidth, bodyHeight);
+		main = box(`Terminal lista / ${chat.orchestrator.model}${anchored || chat.scroll > 0 ? "  (AvPág para volver al final)" : ""}`, visibleRows(all, first, rows, chat.selection, "chat", mainWidth - 4), mainWidth, bodyHeight);
 		layout.panes.push({ name: "chat", top: contentTop, left: 2, width: mainWidth - 4, height: rows, first, rows: all.meta.map((row) => shownAs(row, mainWidth - 4)) });
 	}
 	let side: string[] | null = null;

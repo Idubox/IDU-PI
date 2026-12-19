@@ -10,6 +10,7 @@ import { getIduHome } from "../../config-defaults.js";
 import { redactSecretsInText } from "../../security-scan.js";
 import type { PodaCliSession, PodaSessionMessage } from "./info.js";
 import type { PodaOrchestratorConfig } from "./orchestrator.js";
+import type { PodaRememberedSession } from "./recall.js";
 
 export interface PodaProjectMemory {
 	/** The orchestrator of the last opening, or null. */
@@ -22,6 +23,8 @@ export interface PodaProjectMemory {
 	record(cli: string, id: string, user: string, answer: string, context?: number | null): void;
 	/** The size of the session's context at its last answer, or null when it was not measured. */
 	context?(cli: string, id: string): number | null;
+	/** Every session it remembers, of any CLI, with its last exchanges. Newest first. */
+	recent?(): readonly PodaRememberedSession[];
 }
 
 interface StoredSession {
@@ -164,6 +167,10 @@ export function filePodaProjectMemory(workingDir: string, root = podaProjectMemo
 				.filter((session) => session.cli === cli)
 				.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt))
 				.map((session) => ({ id: session.id, modifiedAt: session.modifiedAt, title: session.title, bytes: 0, origin: "sdk" as const })),
+		recent: () =>
+			sessions()
+				.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt))
+				.map((session) => ({ cli: session.cli, id: session.id, title: session.title, modifiedAt: session.modifiedAt, messages: session.messages })),
 		tail: (cli, id) => sessions().find((session) => session.cli === cli && session.id === id)?.messages ?? [],
 		context: (cli, id) => sessions().find((session) => session.cli === cli && session.id === id)?.context ?? null,
 		record: (cli, id, user, answer, context) => {

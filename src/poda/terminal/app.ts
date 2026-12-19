@@ -103,6 +103,10 @@ export class PodaTerminalApp {
 			{
 				chat: () => this.state.chat,
 				setChat: (change) => this.setChat(change),
+				chatView: () => {
+					const pane = this.layout.panes.find((candidate) => candidate.name === "chat");
+					return pane ? { lines: pane.rows.length, rows: pane.height } : null;
+				},
 				notify: (text) => this.set({ notice: text }),
 				openMissions: () => {
 					this.state = { ...this.state, screen: { name: "home" } };

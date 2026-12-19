@@ -2168,6 +2168,28 @@ test("PODA terminal: a click on ▸ unfolds, on an agent at work opens its termi
 	assert.equal(h.chat().scroll, 3);
 	await h.mouse("wheel-down", chat.top + 2, chat.left + 5);
 	assert.equal(h.chat().scroll, 0);
+	// Read above while the orchestrator works: what it does and answers arrives below, and the lines read stay put.
+	await h.say("uno más");
+	h.draw();
+	await h.mouse("wheel-up", chat.top + 2, chat.left + 5);
+	await h.mouse("wheel-up", chat.top + 2, chat.left + 5);
+	const shown = () => h.draw().slice(chat.top, chat.top + chat.height).map((row) => plain([row]).slice(chat.left, chat.left + chat.width)).join("\n");
+	const before = shown();
+	await h.orchestrate({ text: "respuesta nueva" }, "idu_do explore-1: mira");
+	assert.equal(shown(), before, "nothing that arrives moves what the user reads");
+	assert.equal(h.chat().scroll, 6);
+	await h.mouse("wheel-down", chat.top + 2, chat.left + 5);
+	await h.mouse("wheel-down", chat.top + 2, chat.left + 5);
+	assert.equal(h.chat().scroll, 0, "down to where it was left: still in place, the new lines below");
+	assert.equal(typeof h.chat().scrollBase, "number");
+	assert.doesNotMatch(shown(), /respuesta nueva/);
+	for (let n = 0; n < 6 && typeof h.chat().scrollBase === "number"; n++) await h.app.press(undefined, { name: "pagedown" });
+	assert.equal(h.chat().scrollBase ?? null, null, "back at the end, it follows it again");
+	assert.match(shown(), /respuesta nueva/);
+	for (let n = 0; n < 200; n++) await h.mouse("wheel-up", chat.top + 2, chat.left + 5);
+	const top = h.chat().scroll;
+	await h.mouse("wheel-down", chat.top + 2, chat.left + 5);
+	assert.equal(h.chat().scroll, top - 3, "at the first line it stops: the way down starts at once");
 	const side = h.app.layout.panes.find((candidate) => candidate.name === "side")!;
 	await h.mouse("wheel-down", side.top + 2, side.left + 2);
 	assert.equal(h.chat().inspector.scroll, 3, "over the inspector the wheel scrolls the inspector");
