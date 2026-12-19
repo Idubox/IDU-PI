@@ -266,8 +266,10 @@ test("P07.5 real transport exercises CONNECT/TLS/HTTP/SSE successfully and isola
 		assert.equal(completed.usage?.input, 123);
 		assert.equal(completed.usage?.cached, 7);
 		assert.equal(completed.usage?.output, 45);
-		assert.equal(completed.usage?.gross, 168);
-		assert.equal(completed.usage?.newTokens, 161);
+		// The total equals input + output, which does not show whether the cached part is inside the input: with no cache
+		// profile, the conservative policy charges it as outside (919ed71), so 123 + 7 + 45 gross and 123 + 45 new.
+		assert.equal(completed.usage?.gross, 175);
+		assert.equal(completed.usage?.newTokens, 168);
 		assert.equal(completed.usage?.observed, true);
 		assert.equal(completed.observedIdentity?.provider, "commandcode");
 		assert.equal(completed.observedIdentity?.model, "deepseek/deepseek-v4.1-flash");
@@ -334,7 +336,8 @@ test("P07.5 real transport exercises CONNECT/TLS/HTTP/SSE successfully and isola
 		assert.equal(noUsage.usageObserved, false);
 		assert.equal(noUsage.settlement, "conservative_usage_unobserved");
 
-		// 2b. Client closes after provider already sent usage: settle observed usage, not reservation.
+		// 2b. Client closes after the provider already sent usage, but before the answer was shown to be finished: since 919ed71
+		// only a report proven final settles, so the whole reservation is charged and the partial report is not taken.
 		const usageCancel = await runClient(broker, image.immutableRef, workerToken, "usage_then_abort");
 		assert.equal(usageCancel.status, 200);
 		assert.equal((usageCancel as { sawUsage?: boolean }).sawUsage, true);
@@ -346,13 +349,15 @@ test("P07.5 real transport exercises CONNECT/TLS/HTTP/SSE successfully and isola
 		assert.equal(cancelledObserved.status, "cancelled");
 		assert.equal(cancelledObserved.requestSent, true);
 		assert.equal(cancelledObserved.responseHeadersReceived, true);
-		assert.equal(cancelledObserved.usageObserved, true);
-		assert.equal(cancelledObserved.settlement, "observed_provider_usage");
-		assert.equal(cancelledObserved.usage?.input, 1407);
-		assert.equal(cancelledObserved.usage?.cached, 1280);
-		assert.equal(cancelledObserved.usage?.output, 65);
-		assert.equal(cancelledObserved.usage?.gross, 1472);
-		assert.equal(cancelledObserved.usage?.newTokens, 192);
+		assert.equal(cancelledObserved.usageObserved, false);
+		assert.equal(cancelledObserved.settlement, "conservative_reservation_charge");
+		assert.equal((cancelledObserved as { usageReport?: { usable?: boolean; reason?: string } }).usageReport?.usable, false);
+		assert.equal((cancelledObserved as { usageReport?: { usable?: boolean; reason?: string } }).usageReport?.reason, "no evidence that the answer finished");
+		const reservation = (cancelledObserved as { reservation?: { gross?: number; newTokens?: number } }).reservation;
+		assert.ok(reservation && typeof reservation.gross === "number" && reservation.gross > 0);
+		assert.equal(cancelledObserved.usage?.observed, false);
+		assert.equal(cancelledObserved.usage?.gross, reservation.gross);
+		assert.equal(cancelledObserved.usage?.newTokens, reservation.newTokens);
 		assert.equal(cancelledObserved.observedIdentity?.provider, "commandcode");
 		assert.equal(cancelledObserved.observedIdentity?.model, "deepseek/deepseek-v4.1-flash");
 		assert.equal(cancelledObserved.observedIdentity?.responseId, "chatcmpl-test-cancel-usage");
