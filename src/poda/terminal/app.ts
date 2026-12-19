@@ -532,6 +532,21 @@ export function loadPodaTerminalRoots(added: readonly string[] = [], path = sett
 	return roots;
 }
 
+/**
+ * What to write to turn the rows on the screen into the next frame. Every row is painted to the full width, so a row
+ * that changed is rewritten in place and the others are left alone. An unknown screen is drawn whole from the top left,
+ * without clearing first (clearing makes the screen blink); one with another number of rows is cleared, so no old row stays.
+ */
+export function podaFrameUpdate(shown: readonly string[] | null, next: readonly string[]): string {
+	if (!shown) return `\x1b[H${next.join("\r\n")}`;
+	if (shown.length !== next.length) return `\x1b[2J\x1b[H${next.join("\r\n")}`;
+	let out = "";
+	for (let row = 0; row < next.length; row++) {
+		if (next[row] !== shown[row]) out += `\x1b[${row + 1};1H${next[row]}`;
+	}
+	return out;
+}
+
 /** Straight to stderr: while an agent starts, idu-pi has the console and would take these in as its own notes. */
 export function printPodaShutdownWarnings(warnings: readonly string[]): void {
 	for (const warning of warnings) process.stderr.write(`PODA: ${warning}\n`);
@@ -544,7 +559,7 @@ export async function runPodaTerminalCli(args: readonly string[]): Promise<numbe
 	}
 	if (args.includes("--help") || args.includes("-h")) {
 		console.log([
-			"Uso: idu-pi poda terminal [--root <carpeta>]",
+			"Uso: poda [--root <carpeta>]   (también: idu-pi poda terminal)",
 			"",
 			"Pantalla propia de PODA: misiones, vista en vivo, aprobación y claves.",
 			"  --root <carpeta>   Carpeta con misiones anteriores. Se recuerda; se puede repetir.",
@@ -582,6 +597,10 @@ export async function runPodaTerminalCli(args: readonly string[]): Promise<numbe
 		let queued = false;
 		let ended = false;
 		let firstShown = false;
+		/** The rows on the screen now. Null when they are unknown: the first frame and after a resize. */
+		let shown: readonly string[] | null = null;
+		/** When the whole screen was last written. */
+		let wholeAt = 0;
 		const draw = (): void => {
 			if (queued || ended) return;
 			queued = true;
@@ -589,9 +608,18 @@ export async function runPodaTerminalCli(args: readonly string[]): Promise<numbe
 				queued = false;
 				if (!app || ended) return;
 				app.screenSize = { width: stdout.columns, height: stdout.rows };
-				const frame = renderPodaTerminalSafely(app.state, app.screenSize, app.layout);
-				// Home and overwrite: clearing first makes the screen blink.
-				stdout.write(`\x1b[H${frame.slice(0, stdout.rows).join("\r\n")}`);
+				const frame = renderPodaTerminalSafely(app.state, app.screenSize, app.layout).slice(0, stdout.rows);
+				// Only the rows that changed: an animation used to rewrite the whole screen every 70 ms.
+				// The whole screen at most once a second: what something else wrote on it, or a character the terminal drew
+				// wider than PODA counted, is repaired on its own, as when every frame was whole.
+				const now = Date.now();
+				if (now - wholeAt >= 1000) {
+					shown = null;
+					wholeAt = now;
+				}
+				const update = podaFrameUpdate(shown, frame);
+				shown = frame;
+				if (update) stdout.write(update);
 				// The screen is up: now the missions on disk and the key digests, which took most of the start.
 				if (!firstShown) {
 					firstShown = true;
@@ -620,6 +648,7 @@ export async function runPodaTerminalCli(args: readonly string[]): Promise<numbe
 		};
 		const onResize = (): void => {
 			stdout.write("\x1b[2J");
+			shown = null;
 			draw();
 		};
 		const onKey = (input: string | undefined, key: PodaKeyPress): void => {

@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { emitKeypressEvents } from "node:readline";
 import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
-import { loadPodaTerminalRoots, PodaTerminalApp, printPodaShutdownWarnings, type PodaTerminalDeps } from "../src/poda/terminal/app.js";
+import { loadPodaTerminalRoots, PodaTerminalApp, podaFrameUpdate, printPodaShutdownWarnings, type PodaTerminalDeps } from "../src/poda/terminal/app.js";
 import type { PodaChange, PodaCliSession, PodaRunInfo } from "../src/poda/terminal/info.js";
 import type { PodaOrchestratorCall } from "../src/poda/terminal/orchestrator.js";
 import { type PodaAgentCall, type PodaAgentInfo, type PodaAgentReply, resolvePodaAgent } from "../src/poda/terminal/agents.js";
@@ -2827,4 +2827,27 @@ test("PODA terminal: without a deferred start the missions and key digests are r
 	const h = harness({ registered: true });
 	assert.deepEqual(h.slow(), { loads: 1, reveals: 1 });
 	assert.equal(h.app.state.prepared.length, 1);
+});
+
+test("PODA terminal: a new frame rewrites only the rows that changed, and draws everything when the screen is unknown", () => {
+	const first = ["fila uno", "fila dos", "fila tres"];
+	assert.equal(podaFrameUpdate(null, first), "\x1b[Hfila uno\r\nfila dos\r\nfila tres");
+	assert.equal(podaFrameUpdate(first, [...first]), "", "an identical frame writes nothing");
+	assert.equal(podaFrameUpdate(first, ["fila uno", "fila 2", "fila tres"]), "\x1b[2;1Hfila 2");
+	assert.equal(podaFrameUpdate(first, ["a", "fila dos", "c"]), "\x1b[1;1Ha\x1b[3;1Hc");
+	assert.equal(podaFrameUpdate(first, ["a", "b"]), "\x1b[2J\x1b[Ha\r\nb", "another height is cleared and drawn whole");
+});
+
+test("PODA terminal: while the duck animates, consecutive frames change only a few rows", () => {
+	const h = harness();
+	const size = { width: 120, height: 36 };
+	const frames: string[][] = [];
+	for (let at = 0; at < 6; at++) {
+		h.app.state = { ...h.app.state, nowMs: h.app.state.nowMs + 70 };
+		frames.push(renderPodaTerminal(h.app.state, size));
+	}
+	for (let i = 1; i < frames.length; i++) {
+		const changed = frames[i].filter((row, at) => row !== frames[i - 1][at]).length;
+		assert.ok(changed < size.height / 2, `frame ${i} changed ${changed} of ${size.height} rows`);
+	}
 });

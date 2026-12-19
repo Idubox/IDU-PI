@@ -282,12 +282,21 @@ function cut(value: string, width: number): string {
 function paint(line: Line, width: number, background = BACKGROUND): string {
 	let left = width;
 	let out = background;
+	// Every color here is a plain foreground or background code, so one that is already set is not written again: the
+	// duck's cells, one span each, used to repeat both codes per cell.
+	let bg = background;
+	let fg = "";
 	for (const part of line) {
 		if (left <= 0) break;
 		const value = cut(cleanPodaText(part.text), left);
-		out += (part.bg ? `\x1b[48;2;${part.bg.join(";")}m` : "") + (part.rgb ? `\x1b[38;2;${part.rgb.join(";")}m` : COLORS[part.color]) + value + (part.bg ? background : "");
+		const wantBg = part.bg ? `\x1b[48;2;${part.bg.join(";")}m` : background;
+		const wantFg = part.rgb ? `\x1b[38;2;${part.rgb.join(";")}m` : COLORS[part.color];
+		if (wantBg !== bg) out += bg = wantBg;
+		if (wantFg !== fg) out += fg = wantFg;
+		out += value;
 		left -= podaTextWidth(value);
 	}
+	if (bg !== background) out += background;
 	return `${out}${" ".repeat(Math.max(0, left))}${RESET}`;
 }
 
