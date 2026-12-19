@@ -13,6 +13,10 @@ import { readQuotaSnapshots } from "../../quota.js";
 import { redactSecretsInText } from "../../security-scan.js";
 import { extractCleanSummary } from "../../summary.js";
 import { runActivity } from "./activity.js";
+import { extractUsage } from "../../usage.js";
+
+const LIVE_TOKENS_EVERY_MS = 8_000;
+const MAX_LIVE_LOG_BYTES = 16 * 1024 * 1024;
 import { canonicalHarnessName } from "../../session-policy.js";
 import type { UsageReport } from "../../types.js";
 import { PODA_POWERSHELL_PATH } from "./keys.js";
@@ -203,6 +207,29 @@ const MAX_DIFF_LINES = 600;
 export function idupiInfoPort(options: { readonly home?: string } = {}): PodaInfoPort {
 	const home = options.home ?? homedir();
 	const manager = (): CrossCliProcessManager => CrossCliProcessManager.getInstance();
+	/** What an agent at work has spent so far, read from its log: idu-pi writes the figures only when the run ends. */
+	const live = new Map<string, { readonly bytes: number; readonly atMs: number; readonly tokens: PodaRunInfo["tokens"] }>();
+	const liveTokens = (record: { readonly runId: string; readonly logPath: string; readonly bytesEmitted?: number; readonly profile: { readonly harness: string } }): PodaRunInfo["tokens"] => {
+		const bytes = record.bytesEmitted ?? 0;
+		const known = live.get(record.runId);
+		// Read again when the log grew, at most every few seconds: a long log costs a moment to read.
+		if (known && (known.bytes === bytes || Date.now() - known.atMs < LIVE_TOKENS_EVERY_MS)) return known.tokens;
+		let tokens: PodaRunInfo["tokens"] = known?.tokens ?? null;
+		try {
+			if (isSafeLogPath(record.logPath) && /\.log$/.test(record.logPath) && resolve(record.logPath).startsWith(`${resolve(IDU_LOGS_DIR)}${sep}`)) {
+				// A log too long to read often is not read at all: its figures come when the run ends.
+				if (statSync(record.logPath).size <= MAX_LIVE_LOG_BYTES) {
+					const read = readBounded(record.logPath, "start", MAX_LIVE_LOG_BYTES);
+					// A log cut at the start would count only part: what cannot be counted whole is not counted.
+					if (read.whole) tokens = podaRunTokens(record.profile.harness, extractUsage(read.text, record.profile.harness));
+				}
+			}
+		} catch {
+			// Without figures the screen shows the time it has been working.
+		}
+		live.set(record.runId, { bytes, atMs: Date.now(), tokens });
+		return tokens;
+	};
 	return {
 		status: async (workingDir) => {
 			const result = await manager().getCapabilities({ projectPath: workingDir });
@@ -253,7 +280,7 @@ export function idupiInfoPort(options: { readonly home?: string } = {}): PodaInf
 					turnId: parent.slice(owner.length) || null,
 					bytes: record.bytesEmitted ?? 0,
 					costUsd: typeof cost === "number" ? cost : null,
-					tokens: podaRunTokens(record.profile.harness, record.usage),
+					tokens: record.status === "running" || record.status === "pending" ? liveTokens(record) : podaRunTokens(record.profile.harness, record.usage),
 					pids: [record.pid, record.runnerPid].filter((pid): pid is number => typeof pid === "number"),
 				});
 			}

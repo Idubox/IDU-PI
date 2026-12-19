@@ -38,7 +38,7 @@ export interface PodaPickerItem {
 
 /** A list to choose from, drawn in place of the conversation. */
 export interface PodaPicker {
-	readonly kind: "cli" | "model" | "effort" | "fleet" | "runs" | "changes" | "sessions" | "updates" | "update";
+	readonly kind: "cli" | "model" | "effort" | "fleet" | "agent-model" | "runs" | "changes" | "sessions" | "updates" | "update";
 	readonly title: string;
 	readonly items: readonly PodaPickerItem[];
 	readonly index: number;
@@ -724,6 +724,13 @@ const elapsedShort = (iso: string, nowMs: number): string => {
 	return seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min`;
 };
 
+/** A count of tokens in a few characters: 950, 12k, 1,4M. */
+export function compactTokens(count: number): string {
+	if (count < 1_000) return String(count);
+	if (count < 1_000_000) return `${Math.round(count / 1_000)}k`;
+	return `${(count / 1_000_000).toFixed(1).replace(".", ",")}M`;
+}
+
 function inspector(chat: PodaChatState, nowMs: number, width: number, rows: number, actions: (PodaHitAction | null)[] = []): Line[] {
 	const cli = chat.clis.find((item) => item.name === chat.orchestrator.cli);
 	const clean = cli?.clean === true;
@@ -738,7 +745,7 @@ function inspector(chat: PodaChatState, nowMs: number, width: number, rows: numb
 		[span("Delegar    ", "dim"), span(chat.allowWrite ? "puede escribir" : "solo leer", chat.allowWrite ? "warn" : "good"), span("  /escritura", "dim")],
 		[],
 		[span(`TRABAJANDO  ${working.length}`, "title"), span(working.length > 0 ? "   Alt+A abrir" : "", "dim")],
-		...(working.length === 0 ? [[span("Nadie por ahora.", "dim")] as Line] : working.slice(0, 5).map((run): Line => [span("● ", "good"), span(run.slot.padEnd(10), "agent"), span(cut(run.harness, 12).padEnd(12), "dim"), span(` ${elapsedShort(run.startedAt, nowMs)}`, "dim")])),
+		...(working.length === 0 ? [[span("Nadie por ahora.", "dim")] as Line] : working.slice(0, 5).map((run): Line => [span("● ", "good"), span(run.slot.padEnd(10), "agent"), span(elapsedShort(run.startedAt, nowMs).padEnd(5), "dim"), span(run.tokens ? ` ${compactTokens(run.tokens.input + run.tokens.output)} tok ` : " ", "brain"), span(run.harness, "dim")])),
 		[],
 	];
 	actions.push(null, { kind: "chip", chip: "cli" }, null, { kind: "chip", chip: "model" }, { kind: "chip", chip: "effort" }, null, { kind: "chip", chip: "write" }, null, { kind: "chip", chip: "working" });
