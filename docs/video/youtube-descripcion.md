@@ -24,7 +24,7 @@ Ningún modelo gana en todo, y el arnés pesa más que el modelo. IDU-PI asigna 
 9 configuraciones · 3 pruebas con tests ocultos · 127/133 tests superados · 0 cortes de comunicación en ~70 runs.
 
 🚀 Repositorio
-https://github.com/Wladimirfn/IDU-PI
+https://github.com/Idubox/IDU-PI
 
 ⏱️ Capítulos
 0:00 Qué es IDU-PI

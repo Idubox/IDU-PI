@@ -58,7 +58,7 @@ guarda —y sus límites— está en [SECURITY.md](SECURITY.md).
 
 ```bash
 # 1. Clonar
-git clone https://github.com/Wladimirfn/IDU-PI.git
+git clone https://github.com/Idubox/IDU-PI.git
 cd IDU-PI
 
 # 2. Activar pnpm y compilar
