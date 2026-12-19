@@ -24,6 +24,7 @@ import {
 	STEP_04_MODEL_EVENT_REPAIR,
 } from "./fixtures/poda-observer-step-04.js";
 import { OBSERVER_UNIT_FILES } from "./fixtures/poda-observer-units.js";
+import { podaDockerProbe } from "./poda-docker-probe.js";
 
 const MODEL = "src/poda/observer/observer-model.ts";
 const DEPENDENCIES = join(process.cwd(), "node_modules");
@@ -223,7 +224,7 @@ const applyEdits = (source: string, edits: readonly { readonly oldText: string; 
 	}, source);
 
 test("the HTML of observer step 04 fails for what the acceptance rejects, and each repair closes its own defect", async (t) => {
-	if ((await runDocker(["version", "--format", "{{.Server.Version}}"])).code !== 0) return t.skip("Docker daemon unavailable");
+	if ((await podaDockerProbe()).code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const htmlPath = "src/poda/observer/observer-html.ts";
 	const html = async (edits: typeof STEP_04_HTML_REPAIR) => (await checkInDocker(["observer-html"], applyEvent, render, { [htmlPath]: applyEdits(STEP_04_HTML, edits) }))[0]!;
 	const real = await html([]);
@@ -244,7 +245,7 @@ test("the HTML of observer step 04 fails for what the acceptance rejects, and ea
 });
 
 test("the model of observer step 04 fails for its three pending defects, with the fields that a repair needs", async (t) => {
-	if ((await runDocker(["version", "--format", "{{.Server.Version}}"])).code !== 0) return t.skip("Docker daemon unavailable");
+	if ((await podaDockerProbe()).code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const model = (edits: typeof STEP_04_HTML_REPAIR) => checkInDocker(["observer-build-view", "observer-apply-event"], { [MODEL]: applyEdits(STEP_04.model, edits) });
 	const [build, event] = await model([]);
 	assert.match(build!, /view-derives-sessions-and-conversation \(buildObserverView\): unexpected value in topBar\.sessionCount, sessions has 0 entries instead of 1, conversation has 0 entries instead of 1/);
@@ -294,7 +295,7 @@ test("expected values never reach the container, and a check that could not run 
 });
 
 test("cancelling the mission ends a check that does not finish and removes its container", async (t) => {
-	if ((await runDocker(["version", "--format", "{{.Server.Version}}"])).code !== 0) return t.skip("Docker daemon unavailable");
+	if ((await podaDockerProbe()).code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const started = Date.now();
 	const evidenceDir = mkdtempSync(join(tmpdir(), "poda-unit-evidence-"));
 	const [result] = await runPodaWorkUnitModuleChecks({
@@ -311,7 +312,7 @@ test("cancelling the mission ends a check that does not finish and removes its c
 });
 
 test("the container check runs the candidate without network or write access and leaves nothing behind", async (t) => {
-	if ((await runDocker(["version", "--format", "{{.Server.Version}}"])).code !== 0) return t.skip("Docker daemon unavailable");
+	if ((await podaDockerProbe()).code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const root = workspace(helpers);
 	const before = readdirSync(root, { recursive: true }).sort();
 	const evidenceDirs: string[] = [];

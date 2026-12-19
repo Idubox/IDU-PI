@@ -60,14 +60,15 @@ import {
 	P07_SERVICE_WINDOW_PROVENANCE,
 } from "../src/poda/p07-policy.js";
 import { evaluateP07EffectiveIsolation } from "../src/poda/p07-isolation.js";
+import { podaDockerProbe } from "./poda-docker-probe.js";
 
 function tmp(prefix: string): string {
 	return mkdtempSync(join(tmpdir(), prefix));
 }
 
 test("P07.4 Docker isolation helper: hardened create flags, local immutable image identity, and evaluator fail-closed", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	let image;
 	try {
 		image = await resolveP07ImmutableLocalImage("node:24");
@@ -100,8 +101,8 @@ test("P07.4 Docker isolation helper: hardened create flags, local immutable imag
 });
 
 test("P07.4 real Docker isolation probe: identity/config, positive controls, negative canaries, network/socket/process limits, termination and cleanup", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	let evidence;
 	try {
 		evidence = await runP07DockerIsolationProbe({ rootDir: tmpdir() });
@@ -166,8 +167,8 @@ test("P07.4 real Docker isolation probe: identity/config, positive controls, neg
 });
 
 test("P07.4 real isolated El Pellizco verifier: read-only mounts, no network/socket, valid pass, tampered cases rejected, cleanup", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	let evidence;
 	try {
 		evidence = await runP07IsolatedVerifierProbe({ rootDir: tmpdir() });
@@ -272,8 +273,8 @@ test("P07.4 offline fictitious inference transport: identity binding, streaming,
 });
 
 test("P07.4 real Docker two-container fictitious transport: internal network, broker-only secret, streaming/accounting/cancel/cache, no worker internet", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	let ev;
 	try {
 		ev = await runP07DockerFakeTransportProbe({ rootDir: tmpdir() });
@@ -641,7 +642,7 @@ test("P07.4 v0.1 transition seam prepares cockpit mission dispatch only when anc
 		humanInterventionLog: { required: true, requiredFields: ["at", "actor", "action", "reason"] },
 		rollback: { strategy: "discard_workspace", snapshotRequired: true, restorePaths: ["src/poda/observer/**"] },
 	};
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
+	const version = await podaDockerProbe();
 	let isolationEvidence;
 	let verifierEvidence;
 	if (version.code === 0) {

@@ -21,6 +21,7 @@ import { buildPodaCapsuleFromMission } from "../src/poda/survival/mission-capsul
 import { classifyPodaProviderFailure } from "../src/poda/survival/provider-health.js";
 import { appendPodaRetryEntry, decidePodaRetry, readPodaRetryLedger } from "../src/poda/retry-decider.js";
 import { OBSERVER_MODEL_EDITS, OBSERVER_UNIT_FILES } from "./fixtures/poda-observer-units.js";
+import { podaDockerProbe } from "./poda-docker-probe.js";
 
 const PI_PACKAGE_DIR = "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent";
 const MODEL = "src/poda/observer/observer-model.ts";
@@ -86,8 +87,8 @@ async function run(
 		docker?: typeof runDocker;
 	},
 ): Promise<PodaV01MissionResult | PodaV01MissionRejection | null> {
-	if ((await runDocker(["version", "--format", "{{.Server.Version}}"])).code !== 0) {
-		t.skip("Docker daemon unavailable");
+	if ((await podaDockerProbe()).code !== 0) {
+		t.skip("Docker with Linux containers and the local node:24 image unavailable");
 		return null;
 	}
 	const root = mkdtempSync(join(tmpdir(), `poda-adaptive-${name}-`));

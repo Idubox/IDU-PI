@@ -33,6 +33,7 @@ import { evaluatePodaPreTurnBudgetGuard, runPodaV01Mission } from "../src/poda/p
 import { validatePodaMissionContract } from "../src/poda/poda-mission-contract.js";
 import { runDocker } from "../src/lab.js";
 import type { QuotaSnapshot } from "../src/types.js";
+import { podaDockerProbe } from "./poda-docker-probe.js";
 
 const require = createRequire(import.meta.url);
 
@@ -380,8 +381,8 @@ test("P07.5 cumulative pre-turn budget guard stops exhausted turns/processes/tok
 });
 
 test("P07.5 observer workspace closure builds with read-only dependencies and excludes protected verifiers", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const output = mkdtempSync(join(tmpdir(), "poda-observer-workspace-"));
 	const sanitized = buildPodaSanitizedWorkspace({
 		sourceRepoRoot: process.cwd(),

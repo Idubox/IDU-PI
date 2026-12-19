@@ -2492,6 +2492,14 @@ test("P03.1.1 Defect #3 — Instructions/skills without direct stream evidence s
 	}
 });
 
+/**
+ * Windows PowerShell 5.1 started from PowerShell 7 (a GitHub runner, or a pwsh terminal) inherits PowerShell 7's module path
+ * and then cannot load its own Get-FileHash. Without PSModulePath it builds its default one.
+ */
+function windowsPowerShellEnv(): NodeJS.ProcessEnv {
+	return Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== "PSMODULEPATH"));
+}
+
 test("P03.1.1 Defect #4 — Postflight StrictMode works on empty/missing/populated capsule dirs and S1 reports dynamic profile instead of S0", async () => {
 	const eco = buildSyntheticEcosystemFixture();
 	try {
@@ -2652,7 +2660,7 @@ test("P03.1.1 Defect #4 — Postflight StrictMode works on empty/missing/populat
 					"-Command",
 					"$p = @(Get-CimInstance Win32_Process -Filter \"Name='opencode.exe' OR Name='opencode-cli.exe' OR Name='codegraph.exe'\" -ErrorAction SilentlyContinue | ForEach-Object { @{ pid = [int]$_.ProcessId; name = [string]$_.Name } }); ConvertTo-Json @{ processes = @($p) } -Depth 4 -Compress",
 				],
-				{ encoding: "utf8" },
+				{ encoding: "utf8", env: windowsPowerShellEnv() },
 			);
 			const procBaselineJson =
 				baseProcsRes.status === 0 && baseProcsRes.stdout.trim().startsWith("{")
@@ -2699,7 +2707,7 @@ test("P03.1.1 Defect #4 — Postflight StrictMode works on empty/missing/populat
 					"-ResultsRoot",
 					psOutRoot,
 				],
-				{ encoding: "utf8" },
+				{ encoding: "utf8", env: windowsPowerShellEnv() },
 			);
 			assert.equal(runPs.status, 0, `Postflight PS stderr: ${runPs.stderr}\nstdout: ${runPs.stdout}`);
 			const pfReport = JSON.parse(readFileSync(join(artifactsDir, "postflight-report.json"), "utf8")) as {
@@ -2725,7 +2733,7 @@ test("P03.1.1 Defect #4 — Postflight StrictMode works on empty/missing/populat
 					"-ResultsRoot",
 					psOutRoot,
 				],
-				{ encoding: "utf8" },
+				{ encoding: "utf8", env: windowsPowerShellEnv() },
 			);
 			assert.equal(runPsDirty.status, 1);
 			const pfDirty = JSON.parse(readFileSync(join(artifactsDir, "postflight-report.json"), "utf8")) as {

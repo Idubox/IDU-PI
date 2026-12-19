@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +10,18 @@ import { createExternalControlPlaneQuotaResponder } from "../src/poda/p05-3-exte
 import { p053Fixture, verifyP053Stage } from "../src/poda/p05-3-pilot.js";
 import { EXPLICIT_LIVE_AUTH_TOKEN } from "../src/poda/real-executor.js";
 import { loadConversationHistory, loadOperationalState } from "../src/poda/stores.js";
+import { unwrapCmdExecutable } from "../src/cmdline.js";
+
+/** This test drives the real Pi CLI; where it is not installed (CI) it says so instead of waiting on it. */
+function piMissing(): boolean {
+	try {
+		const resolved = unwrapCmdExecutable("pi", ["--version"]);
+		const probe = spawnSync(resolved.command, resolved.args, { encoding: "utf8", timeout: 20_000, shell: false });
+		return probe.error !== undefined || probe.status !== 0;
+	} catch {
+		return true;
+	}
+}
 
 function makeCmdcSnapshot(nowMs: number, remaining5h: number): QuotaSnapshot {
 	return {
@@ -67,6 +80,10 @@ function makeCodexSnapshot(nowMs: number, remaining5h: number): QuotaSnapshot {
 
 async function runRpc(descriptor: ReturnType<typeof preparePiCockpitLaunchDescriptor>, messages: string[], timeoutMs = 25_000) {
 	const child = spawnPiCockpitProcess(descriptor, { stdio: "pipe" });
+	let spawnError: Error | null = null;
+	child.on("error", (error) => {
+		spawnError = error;
+	});
 	const events: any[] = [];
 	let stdoutBuf = "";
 	let stderrText = "";
@@ -92,10 +109,19 @@ async function runRpc(descriptor: ReturnType<typeof preparePiCockpitLaunchDescri
 		const id = `p053-rpc-${i}`;
 		const startCount = events.length;
 		await new Promise<void>((resolve, reject) => {
+			// The poll is cleared on every way out, so a missing reply cannot keep the test process alive.
 			const timer = setTimeout(() => {
+				clearInterval(poll);
+				child.kill();
 				reject(new Error(`P05.3 RPC timeout on message ${i} (stderr tail=${stderrText.slice(-2000)})`));
 			}, timeoutMs);
 			const poll = setInterval(() => {
+				if (spawnError) {
+					clearInterval(poll);
+					clearTimeout(timer);
+					reject(spawnError);
+					return;
+				}
 				const done = events
 					.slice(startCount)
 					.some((entry) => entry.type === "response" && entry.id === id && entry.success === true);
@@ -110,11 +136,22 @@ async function runRpc(descriptor: ReturnType<typeof preparePiCockpitLaunchDescri
 		await new Promise((resolve) => setTimeout(resolve, 350));
 	}
 	child.stdin?.end();
-	const exitCode = await new Promise<number>((resolve) => child.on("close", (code) => resolve(code ?? 1)));
+	const exitCode = await new Promise<number>((resolve) => {
+		if (child.exitCode !== null || child.signalCode !== null) return resolve(child.exitCode ?? 1);
+		const timer = setTimeout(() => {
+			child.kill();
+			resolve(1);
+		}, 30_000);
+		child.on("close", (code) => {
+			clearTimeout(timer);
+			resolve(code ?? 1);
+		});
+	});
 	return { events, stderrText, exitCode };
 }
 
-test("P05.3: real Pi RPC cockpit dispatches Turn 1 to Pi and Turn 2 to Codex via simulated transport, handing off all seven categories", async () => {
+test("P05.3: real Pi RPC cockpit dispatches Turn 1 to Pi and Turn 2 to Codex via simulated transport, handing off all seven categories", async (t) => {
+	if (piMissing()) return t.skip("Pi CLI not installed");
 	const root = mkdtempSync(join(tmpdir(), "poda-p053-rpc-"));
 	const quotaDir = join(root, "control-plane-quota");
 	const auditLogPath = join(root, "control-plane-quota-audit.jsonl");

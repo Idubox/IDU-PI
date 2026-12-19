@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runDocker } from "../src/lab.js";
 import { runPodaTwoPhaseVerification, type PodaVerifierCriteria } from "../src/poda/p07-5-two-phase-verifier.js";
+import { podaDockerProbe } from "./poda-docker-probe.js";
 
 function sha256(value: string | Buffer): string {
 	return createHash("sha256").update(value).digest("hex");
@@ -59,8 +60,8 @@ const oracleProbeCandidate = [
 ].join("\n");
 
 test("P07.5 two-phase verifier: candidate output cannot decide the verdict and the oracle is absent", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const root = mkdtempSync(join(tmpdir(), "poda-verifier-test-"));
 	const validWorkspace = makeWorkspace(join(root, "valid"), correctCandidate, { a: 2, b: 3 });
 	const valid = await runPodaTwoPhaseVerification({
@@ -117,8 +118,8 @@ test("P07.5 two-phase verifier: candidate output cannot decide the verdict and t
 });
 
 test("P07.5 two-phase verifier seals the result after reaping detached descendants and never mounts /out", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const root = mkdtempSync(join(tmpdir(), "poda-verifier-reap-"));
 	const detachedCandidate = [
 		"const fs=require('fs');",
@@ -160,8 +161,8 @@ test("P07.5 two-phase verifier seals the result after reaping detached descendan
 });
 
 test("P07.5 two-phase verifier rejects a tampered verifier artifact and an unauthorized file change", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const root = mkdtempSync(join(tmpdir(), "poda-verifier-tamper-"));
 	const workspace = makeWorkspace(join(root, "workspace"), correctCandidate, { a: 2, b: 3 });
 	const baseline = join(root, "baseline");
@@ -227,8 +228,8 @@ function validWorkspacePath(root: string): string {
 }
 
 test("H05 staged verification fails closed when the build stage modifies source instead of only compiled artifacts", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const root = mkdtempSync(join(tmpdir(), "poda-verifier-h05-tamper-"));
 	const workspace = makeWorkspace(join(root, "workspace"), correctCandidate, { a: 2, b: 3 });
 	const criteria: PodaVerifierCriteria = {
@@ -271,8 +272,8 @@ test("H05 staged verification fails closed when the build stage modifies source 
 });
 
 test("H06 verifier withholds collection and fails closed when Docker cannot positively confirm removal", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const root = mkdtempSync(join(tmpdir(), "poda-verifier-h06-docker-error-"));
 	const workspace = makeWorkspace(join(root, "workspace"), correctCandidate, { a: 2, b: 3 });
 	let rmSeen = false;
@@ -308,8 +309,8 @@ test("H06 verifier withholds collection and fails closed when Docker cannot posi
 });
 
 test("H05 staged acceptance mounts read-only workspace with read-only dependency tree", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const root = mkdtempSync(join(tmpdir(), "poda-verifier-h05-deps-"));
 	const workspace = join(root, "workspace");
 	mkdirSync(workspace, { recursive: true });

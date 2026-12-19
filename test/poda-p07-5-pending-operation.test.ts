@@ -20,13 +20,14 @@ import { evaluatePodaUnitProbe, runPodaWorkUnitModuleChecks, type PodaUnitProbeF
 import { evaluatePodaPauseStrategy, PODA_ADMISSION_MARGIN_TOKENS, PODA_WORKSPACE_NOTE_BYTES, podaJsonBytes, podaSessionRoomBytes } from "../src/poda/p07-5-working-context.js";
 import { OBSERVER_UNIT_FILES } from "./fixtures/poda-observer-units.js";
 import { STEP_03_EDIT, STEP_03_RENDERER, STEP_03_REPAIR } from "./fixtures/poda-observer-step-03.js";
+import { podaDockerProbe } from "./poda-docker-probe.js";
 
 const MODEL = "src/poda/observer/observer-model.ts";
 const RENDER = "src/poda/observer/observer-render.ts";
 const CONTRACT = "src/poda/poda-observer-contract.ts";
 const contract = readFileSync(join(process.cwd(), CONTRACT), "utf8").replace(/\r\n/g, "\n");
 
-const dockerMissing = async () => (await runDocker(["version", "--format", "{{.Server.Version}}"])).code !== 0;
+const dockerMissing = async () => (await podaDockerProbe()).code !== 0;
 
 /** Failures of a renderer, the real unfinished one included. A model wrote it, so it runs only in the container of the unit checks. */
 async function rendererFailures(renderer: string): Promise<readonly string[]> {
@@ -47,7 +48,7 @@ async function rendererFailures(renderer: string): Promise<readonly string[]> {
 }
 
 test("the defects of step 03 name the cause of each type error and every field that is missing, without test values", async (t) => {
-	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	if (await dockerMissing()) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const failures = await rendererFailures(STEP_03_RENDERER);
 	const typeErrors = failures.filter((failure) => failure.startsWith("typecheck TS2345"));
 	assert.deepEqual(typeErrors.map((failure) => /line (\d+)/.exec(failure)![1]), ["14", "15"]);
@@ -61,7 +62,7 @@ test("the defects of step 03 name the cause of each type error and every field t
 });
 
 test("a renderer that prints nothing learns every field that it lacks, by name", async (t) => {
-	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	if (await dockerMissing()) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const stub = 'import type { PodaObserverView } from "../poda-observer-contract.js";\nexport function renderObserverTerminal(view: PodaObserverView): string {\n\treturn view.sessions.map(() => "").join("");\n}\n';
 	const all = (await rendererFailures(stub)).join("\n");
 	assert.doesNotMatch(all, / and \d+ more/);
@@ -239,7 +240,7 @@ test("the figures of step 03 stop a construction and let a localized edit contin
 });
 
 test("the double that finishes the renderer in the rehearsal meets its unit", async (t) => {
-	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	if (await dockerMissing()) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const repaired = STEP_03_REPAIR.reduce((text, change) => {
 		assert.equal(explainPodaRejectedEdit(change.oldText, text), null, change.oldText);
 		return text.replace(change.oldText, () => change.newText);

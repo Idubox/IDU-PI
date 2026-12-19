@@ -31,6 +31,7 @@ import {
 } from "./fixtures/poda-observer-step-04.js";
 import { STEP_05, step05Script, STEP_05_HTML_AGENTS, STEP_05_HTML_JOINED } from "./fixtures/poda-observer-step-05.js";
 import { OBSERVER_MODEL_EDITS, OBSERVER_UNIT_FILES } from "./fixtures/poda-observer-units.js";
+import { podaDockerProbe } from "./poda-docker-probe.js";
 
 const PI_PACKAGE_DIR = "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent";
 const MODEL = "src/poda/observer/observer-model.ts";
@@ -195,13 +196,13 @@ async function observerProject(modelBytes = 0, model: string = OBSERVER_UNIT_FIL
 	return { runStep, summary, checkpointDir: () => checkpointDir };
 }
 
-const dockerMissing = async () => (await runDocker(["version", "--format", "{{.Server.Version}}"])).code !== 0;
+const dockerMissing = async () => (await podaDockerProbe()).code !== 0;
 const outcomes = (result: PodaV01MissionResult) => result.broker.requests.map(classifyPodaBrokerOutcome);
 const units = (result: PodaV01MissionResult) =>
 	result.workUnits!.map((unit) => `${unit.workUnitId}:${unit.status}:${unit.dispatches}:${unit.pauses}`);
 
 test("three small missions finish the observer after wasteful reads, failed edits and pauses", async (t) => {
-	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	if (await dockerMissing()) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const { runStep, summary, checkpointDir } = await observerProject();
 
 	const plan = planPodaIncrementalMissions({
@@ -302,7 +303,7 @@ const step01Reads = () => [
 ];
 
 test("the reads of observer step 01 now reach the write, and the pause that follows finds the unit done", async (t) => {
-	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	if (await dockerMissing()) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	// The size that the file had in that run.
 	const { runStep } = await observerProject(5_358);
 	const result = await runStep(1, "observer-apply-event", [
@@ -327,7 +328,7 @@ test("the reads of observer step 01 now reach the write, and the pause that foll
 });
 
 test("a renderer paused halfway is finished in a fresh session, and a closing request over the budget does not fail finished work", async (t) => {
-	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	if (await dockerMissing()) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const { runStep } = await observerProject(0, OBSERVER_UNIT_FILES.applyEvent[MODEL]);
 	const renderer = OBSERVER_UNIT_FILES.render[RENDER]!;
 	const agents = renderer.slice(renderer.indexOf("\tfor (const agent of"), renderer.indexOf("\tfor (const entry of"));
@@ -364,7 +365,7 @@ test("a renderer paused halfway is finished in a fresh session, and a closing re
 });
 
 test("a closing request that the budget rejects fails a mission with unfinished work and not one that met every criterion", async (t) => {
-	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	if (await dockerMissing()) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const renderer = OBSERVER_UNIT_FILES.render[RENDER]!;
 	const run = async (content: string) => {
 		const { runStep } = await observerProject(0, OBSERVER_UNIT_FILES.applyEvent[MODEL]);
@@ -393,7 +394,7 @@ test("a closing request that the budget rejects fails a mission with unfinished 
 });
 
 test("after a pause the next session receives the context, writes without reading again and keeps the evidence", async (t) => {
-	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	if (await dockerMissing()) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const { runStep } = await observerProject();
 	const result = await runStep(1, "observer-build-view", [
 		...step01Reads(),
@@ -442,7 +443,7 @@ const firstRequestOf = (result: PodaV01MissionResult, turn: number) => {
 };
 
 test("the trajectory of observer step 03 is repeated and its recovery now finishes the renderer", async (t) => {
-	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	if (await dockerMissing()) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const { runStep } = await observerProject(0, OBSERVER_UNIT_FILES.applyEvent[MODEL]);
 	const result = await runStep(2, "observer-html", [...step03Script(), repairCall(), done]);
 
@@ -497,7 +498,7 @@ test("the trajectory of observer step 03 is repeated and its recovery now finish
 });
 
 test("a mission that starts from the checkpoint of step 03 receives the file and its defects, and the next unit gets its own session", async (t) => {
-	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	if (await dockerMissing()) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const { runStep } = await observerProject(0, OBSERVER_UNIT_FILES.applyEvent[MODEL], STEP_03_RENDERER);
 	// A longer session: with the contract that the HTML needs it would pass the watermark.
 	const longer = repairCall(`\n// ${"x".repeat(3_000)}`);
@@ -522,7 +523,7 @@ test("a mission that starts from the checkpoint of step 03 receives the file and
 });
 
 test("a repair that does not finish keeps its defects open and the mission failed", async (t) => {
-	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	if (await dockerMissing()) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const { runStep } = await observerProject(0, OBSERVER_UNIT_FILES.applyEvent[MODEL], STEP_03_RENDERER);
 	const typesOnly = call("edit", { path: RENDER, edits: [STEP_03_REPAIR[0]!] });
 	const result = await runStep(2, "observer-render", [typesOnly, done, done]);
@@ -543,7 +544,7 @@ const promptOf = (result: PodaV01MissionResult, session: number) =>
 const padded = () => observerProject(STEP_04.model.length, OBSERVER_UNIT_FILES.applyEvent[MODEL], STEP_04.renderer, STEP_04_HTML);
 
 test("the trajectory of observer step 04 is repeated, and its last session is paused and repaired instead of rejected", async (t) => {
-	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	if (await dockerMissing()) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const { runStep } = await observerProject(STEP_04.model.length, OBSERVER_UNIT_FILES.applyEvent[MODEL], STEP_03_RENDERER);
 	// Without the read of package.json, whose result the real mission never sent: its next request was the paused one.
 	const requests = [...STEP_04.requests.slice(0, 5), ...STEP_04.requests.slice(6)];
@@ -579,7 +580,7 @@ test("the trajectory of observer step 04 is repeated, and its last session is pa
 });
 
 test("a repair of the step 04 HTML survives useless reads, a partial edit, a refused edit, a cut answer and an answer without work", async (t) => {
-	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	if (await dockerMissing()) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const refused = { oldText: `\t${STEP_04_HTML_REPAIR[2]!.oldText}`, newText: "" };
 	const variants: readonly (readonly [string, readonly PodaBrokerScriptStep[], string])[] = [
 		// The reads of turn 3 again, then only the side panel, then the rest. With the view type in the context one more session starts, and it pauses before any paid request.
@@ -599,7 +600,7 @@ test("a repair of the step 04 HTML survives useless reads, a partial edit, a ref
 });
 
 test("a repair that never edits stops early and keeps most of its budget", async (t) => {
-	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	if (await dockerMissing()) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const { runStep } = await padded();
 	const result = await runStep(2, "observer-html", [done, done, done, done]);
 	assert.equal(result.status, "failed");
@@ -610,7 +611,7 @@ test("a repair that never edits stops early and keeps most of its budget", async
 });
 
 test("from the real files of step 04 two missions repair the model and the HTML and pass the protected acceptance", async (t) => {
-	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	if (await dockerMissing()) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const { runStep } = await observerProject(STEP_04.model.length, STEP_04.model, STEP_04.renderer, STEP_04_HTML);
 	const repaired = await runStep(1, "observer-html", [
 		// The first repair forgets the cards after an event; the check of the next unit asks for them.
@@ -649,7 +650,7 @@ const COLD = 7_431;
 const correction = (edits: Parameters<typeof htmlEdit>[0], input = 8_900, cached = 8_192) => answer("edit", { path: HTML, edits }, input, 450, cached);
 
 test("the calls of observer step 05 leave no budget for the HTML repair when it comes after the model", async (t) => {
-	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	if (await dockerMissing()) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const { runStep } = await observerProject(STEP_04.model.length, STEP_04.model, STEP_04.renderer, STEP_04_HTML);
 	// The prompts are the current ones. The real session also paused for 264 tokens before its edit, so the edit was refused one session later.
 	const result = await runStep(1, "observer-html", [...step05Script(), correction(STEP_05_HTML_JOINED)]);
@@ -662,7 +663,7 @@ test("the calls of observer step 05 leave no budget for the HTML repair when it 
 });
 
 test("alone in its mission, the HTML repair survives the refused edit of step 05 and leaves room to close", async (t) => {
-	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	if (await dockerMissing()) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const { runStep } = await afterStep05();
 	const repaired = await runStep(1, "observer-html", [...step05Script(6), correction(STEP_05_HTML_JOINED), done, correction(STEP_05_HTML_AGENTS, 9_500, 0), done], HTML_MISSION_NEW_TOKENS);
 	assert.equal(repaired.status, "completed", repaired.reasons.join("; "));
@@ -699,7 +700,7 @@ const closingScript = (failing: boolean): PodaBrokerScriptStep[] => {
 };
 
 test("the closing mission pays its reads, a failing test and lost cache with what the HTML repair leaves", async (t) => {
-	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	if (await dockerMissing()) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const html = [...STEP_05_HTML_JOINED, ...STEP_05_HTML_AGENTS].reduce((text, change) => text.replace(change.oldText, () => change.newText), STEP_04_HTML);
 	const { runStep } = await observerProject(STEP_05.model.length, STEP_05.model, STEP_04.renderer, html);
 	const closing = await runStep(1, "observer-tests", closingScript(true), 37_350);
@@ -712,7 +713,7 @@ test("the closing mission pays its reads, a failing test and lost cache with wha
 });
 
 test("the HTML repair alone survives lost cache, useless reads, a partial edit, a cut answer and a refused call", async (t) => {
-	if (await dockerMissing()) return t.skip("Docker daemon unavailable");
+	if (await dockerMissing()) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const [spans, totals, agents, panel] = STEP_05_HTML_JOINED;
 	const overlap = STEP_05.requests[5]!.toolCalls[0]!.arguments.edits as Parameters<typeof htmlEdit>[0];
 	const separate = (groups: readonly (readonly { readonly oldText: string; readonly newText: string }[])[]): PodaBrokerScriptStep => ({

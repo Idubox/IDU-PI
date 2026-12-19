@@ -16,7 +16,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, extname, join, relative, resolve, sep } from "node:path";
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type * as tsNamespace from "typescript";
 import type { DirectResolverSpec } from "../idu-do.js";
 
@@ -218,7 +218,9 @@ function normRelPath(workspaceRoot: string, absPath: string): string {
 
 function isSubpath(parentAbs: string, candidateAbs: string): boolean {
 	const rel = relative(parentAbs, candidateAbs);
-	return rel === "" || (!rel.startsWith("..") && !rel.includes(`..${sep}`) && !resolve(rel).startsWith(sep));
+	// A path on another drive comes back absolute from relative(). Resolving the relative path made every path look absolute
+	// on POSIX, so nothing counted as inside the workspace there.
+	return rel === "" || (!rel.startsWith("..") && !rel.includes(`..${sep}`) && !isAbsolute(rel));
 }
 
 function isForbiddenVerifierPath(relPath: string): boolean {

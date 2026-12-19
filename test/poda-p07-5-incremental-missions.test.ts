@@ -23,6 +23,7 @@ import {
 } from "../src/poda/p07-5-incremental-missions.js";
 import { runDocker } from "../src/lab.js";
 import { OBSERVER_UNIT_FILES } from "./fixtures/poda-observer-units.js";
+import { podaDockerProbe } from "./poda-docker-probe.js";
 
 const AT = "2026-12-16T00:00:00.000Z";
 const usage = (newTokens: number): PodaProjectUsage => ({
@@ -232,7 +233,7 @@ test("a checkpoint carries several files as untrusted work and refuses changed, 
 });
 
 test("the preparation script plans only the pending units, starts from the real spending and leaves the mission inactive", async (t) => {
-	if ((await runDocker(["version", "--format", "{{.Server.Version}}"])).code !== 0) return t.skip("Docker daemon unavailable");
+	if ((await podaDockerProbe()).code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const root = mkdtempSync(join(tmpdir(), "poda-prepare-step-"));
 	const script = (...args: string[]) =>
 		spawnSync(process.execPath, [join(process.cwd(), "scripts/poda-p07-5/prepare-observer-step.mjs"), ...args], { encoding: "utf8" });

@@ -26,6 +26,18 @@ import {
 	verifyP052BaselineExpectedDefect,
 } from "../src/poda/p05-2-continuity-prep.js";
 import { runPodaCli } from "../src/poda/cli-cockpit.js";
+import { unwrapCmdExecutable } from "../src/cmdline.js";
+
+/** These two tests drive the real Pi CLI; where it is not installed (CI) they say so instead of waiting on it. */
+function piMissing(): boolean {
+	try {
+		const resolved = unwrapCmdExecutable("pi", ["--version"]);
+		const probe = spawnSync(resolved.command, resolved.args, { encoding: "utf8", timeout: 20_000, shell: false });
+		return probe.error !== undefined || probe.status !== 0;
+	} catch {
+		return true;
+	}
+}
 
 function makeTempDir(prefix: string): string {
 	return mkdtempSync(join(tmpdir(), prefix));
@@ -37,6 +49,10 @@ async function runPiRpcInteraction(params: {
 	timeoutMs?: number;
 }) {
 	const child = spawnPiCockpitProcess(params.descriptor, { stdio: "pipe" });
+	let spawnError: Error | null = null;
+	child.on("error", (error) => {
+		spawnError = error;
+	});
 	const events: any[] = [];
 	let stdoutBuf = "";
 	let stderrText = "";
@@ -66,10 +82,19 @@ async function runPiRpcInteraction(params: {
 		const id = `rpc-${i}`;
 		const startCount = events.length;
 		await new Promise<void>((resolve, reject) => {
+			// The poll is cleared on every way out, so a missing reply cannot keep the test process alive.
 			const timer = setTimeout(() => {
+				clearInterval(poll);
+				child.kill();
 				reject(new Error(`RPC timeout on command "${params.messages[i]}" (stderr=${stderrText})`));
 			}, timeoutMs);
 			const poll = setInterval(() => {
+				if (spawnError) {
+					clearInterval(poll);
+					clearTimeout(timer);
+					reject(spawnError);
+					return;
+				}
 				const matched = events
 					.slice(startCount)
 					.some((e) => e.type === "response" && e.id === id && e.success === true);
@@ -87,12 +112,21 @@ async function runPiRpcInteraction(params: {
 
 	child.stdin?.end();
 	const exitCode = await new Promise<number>((resolve) => {
-		child.on("close", (code) => resolve(code ?? 1));
+		if (child.exitCode !== null || child.signalCode !== null) return resolve(child.exitCode ?? 1);
+		const timer = setTimeout(() => {
+			child.kill();
+			resolve(1);
+		}, 30_000);
+		child.on("close", (code) => {
+			clearTimeout(timer);
+			resolve(code ?? 1);
+		});
 	});
 	return { events, stderrText, exitCode };
 }
 
-test("P05.2 Interactive Pi v1.10.0 RPC Runtime: multi-turn chat, slash commands, restart recovery, cancellation, and zero cockpit LLM calls", async () => {
+test("P05.2 Interactive Pi v1.10.0 RPC Runtime: multi-turn chat, slash commands, restart recovery, cancellation, and zero cockpit LLM calls", async (t) => {
+	if (piMissing()) return t.skip("Pi CLI not installed");
 	const root = makeTempDir("poda-p052-rpc-");
 	let httpHits = 0;
 	const server = http.createServer((_req, res) => {
@@ -240,7 +274,8 @@ test("P05.2 Interactive Pi v1.10.0 RPC Runtime: multi-turn chat, slash commands,
 	}
 });
 
-test("P05.2 Fail-closed safety in real Pi RPC runtime: controller failure & private D2/D3 without verified ZDR block native LLM", async () => {
+test("P05.2 Fail-closed safety in real Pi RPC runtime: controller failure & private D2/D3 without verified ZDR block native LLM", async (t) => {
+	if (piMissing()) return t.skip("Pi CLI not installed");
 	const root = makeTempDir("poda-p052-failclosed-");
 	try {
 		const ws = join(root, "ws");

@@ -10,6 +10,7 @@ import {
 	runPodaV01Mission,
 	type PodaV01MissionResult,
 } from "../src/poda/p07-5-mission-runtime.js";
+import { podaDockerProbe } from "./poda-docker-probe.js";
 
 const PI_PACKAGE_DIR = "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent";
 
@@ -53,8 +54,8 @@ function asResult(value: PodaV01MissionResult | { status: string }): PodaV01Miss
 }
 
 test("scenario 10: controller checkpoint transition to a fresh session preserves progress and independent verification records verified recovery", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const root = mkdtempSync(join(tmpdir(), "poda-economic-continuity-"));
 	const options = commonOptions(root);
 	const missionId = "poda-economic-continuity-scenario10";

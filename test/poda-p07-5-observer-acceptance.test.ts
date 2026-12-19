@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { runDocker } from "../src/lab.js";
 import { runPodaTwoPhaseVerification, type PodaVerifierCriteria } from "../src/poda/p07-5-two-phase-verifier.js";
 import { PODA_OBSERVER_SIDE_CARD_IDS } from "../src/poda/poda-observer-contract.js";
+import { podaDockerProbe } from "./poda-docker-probe.js";
 
 function sha256(value: string | Buffer): string {
 	return createHash("sha256").update(value).digest("hex");
@@ -337,8 +338,8 @@ function escapeRegExpValue(value: string) {
 }
 
 test("H01/H02 observer evaluator rejects unsafe HTML/CSS and field-value swaps while accepting valid renders", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const root = mkdtempSync(join(tmpdir(), "poda-observer-evaluator-h01-h02-"));
 	const workspace = join(root, "workspace");
 	mkdirSync(workspace, { recursive: true });
@@ -533,8 +534,8 @@ test("H01/H02 observer evaluator rejects unsafe HTML/CSS and field-value swaps w
 });
 
 test("observer acceptance validates content/behavior and rejects adversarial candidates inside Docker", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 
 	const valid = await runObserverCase("valid", VALID_OBSERVER);
 	assert.equal(valid.passed, true, valid.reasons.join("; "));

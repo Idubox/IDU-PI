@@ -1593,7 +1593,7 @@ test("PODA terminal: the orchestrator cannot give itself more authority: agents 
 
 	const files = ["src/a.ts", "./b.md", "carpeta/../c.txt"];
 	assert.equal((await callDelegateTool({ need: "x", agent: "explore-1", files }, base)).isError, undefined);
-	for (const outside of ["../fuera.txt", "src/../../fuera.txt", resolve(base.workingDir, "..", "otro.txt"), "C:\\Windows\\win.ini", "a".repeat(501), "con\ncontrol", "con\u0000nul"]) {
+	for (const outside of ["../fuera.txt", "src/../../fuera.txt", resolve(base.workingDir, "..", "otro.txt"), process.platform === "win32" ? "C:\\Windows\\win.ini" : "/etc/hosts", "a".repeat(501), "con\ncontrol", "con\u0000nul"]) {
 		const before: number = calls.length;
 		const result = await callDelegateTool({ need: "x", agent: "explore-1", files: [outside] }, base);
 		assert.equal(result.isError, true, outside.slice(0, 30));

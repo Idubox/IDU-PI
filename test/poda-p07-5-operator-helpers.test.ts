@@ -126,7 +126,9 @@ test("operator registry helper validates dynamic historical anchors without stal
 	);
 });
 
-test("operator PowerShell helpers reuse verified date, canonical hash and UTC conversion under es-CL and en-US", () => {
+test("operator PowerShell helpers reuse verified date, canonical hash and UTC conversion under es-CL and en-US", (t) => {
+	const pwsh = spawnSync("pwsh", ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.Major"], { encoding: "utf8", timeout: 30_000 });
+	if (pwsh.error !== undefined || pwsh.status !== 0) return t.skip("PowerShell 7 (pwsh) not installed");
 	const helperPath = join(process.cwd(), "scripts", "poda-p07-5", "poda-operator-helpers.ps1");
 	const provider = {
 		provider: "commandcode",

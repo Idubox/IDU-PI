@@ -45,6 +45,7 @@ import { buildPodaCommandCodeReasoningProfile } from "../src/poda/p07-5-reasonin
 import { runPodaV01Mission } from "../src/poda/p07-5-mission-runtime.js";
 import type { QuotaSnapshot } from "../src/types.js";
 import type { P051CommandCodeBillingGateResult } from "../src/poda/p05-1-continuity-pilot.js";
+import { podaDockerProbe } from "./poda-docker-probe.js";
 
 const require = createRequire(import.meta.url);
 
@@ -740,8 +741,8 @@ test("H11 billing cycle reconciles every snapshot interval, separates attributio
 });
 
 test("B2 broker real mode delivers credential via stdin, keeps it out of inspect/env/args/files and separates worker/proxy networks", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const missionDir = mkdtempSync(join(tmpdir(), "poda-b2-broker-"));
 	const secret = "FAKE_CC_BROKER_SECRET_9f3a7c";
 	const activation = {
@@ -1151,9 +1152,12 @@ test("LIVE 001 cleanup classification distinguishes not_created, removed, not_re
 	assert.equal(unknownDockerTop.effective, false);
 });
 
-test("H13 Pi retries are explicitly disabled and effective configuration is verified through Pi SettingsManager", async () => {
+test("H13 Pi retries are explicitly disabled and effective configuration is verified through Pi SettingsManager", async (t) => {
+	// Pi's own SettingsManager is read from the installed package: npm's global folder, wherever this machine keeps it.
+	const npmRoot = spawnSync(process.platform === "win32" ? "npm.cmd" : "npm", ["root", "-g"], { encoding: "utf8", shell: process.platform === "win32", timeout: 30_000 });
+	const piPackageDir = join((npmRoot.stdout ?? "").trim(), "@earendil-works", "pi-coding-agent").replace(/\\/g, "/");
+	if (npmRoot.status !== 0 || !existsSync(join(piPackageDir, "package.json"))) return t.skip("Pi package not installed");
 	const root = mkdtempSync(join(tmpdir(), "poda-h13-retry-"));
-	const piPackageDir = "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent";
 	const executor = new PodaDockerPiExecutor({
 		missionId: "poda-h13-retry-unit",
 		workspacePath: join(root, "workspace"),

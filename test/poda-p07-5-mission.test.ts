@@ -10,6 +10,7 @@ import {
 	buildPodaV01DemoMission,
 } from "../src/poda/p07-5-mission-fixtures.js";
 import { runPodaV01Mission, type PodaV01MissionResult } from "../src/poda/p07-5-mission-runtime.js";
+import { podaDockerProbe } from "./poda-docker-probe.js";
 
 const PI_PACKAGE_DIR = "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent";
 
@@ -58,8 +59,8 @@ function asResult(value: PodaV01MissionResult | { status: string }): PodaV01Miss
 }
 
 test("P07.5 integral mission: two real Pi turns in Docker, broker limits, session recovery, independent verification and clean shutdown", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const root = mkdtempSync(join(tmpdir(), "poda-mission-e2e-"));
 	const options = commonOptions(root);
 	const result = asResult(await runPodaV01Mission({
@@ -150,8 +151,8 @@ test("P07.5 mission rejects an unauthorized mission before any Docker use", asyn
 });
 
 test("P07.5 mission rejects an over-budget request without provider fallback", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const root = mkdtempSync(join(tmpdir(), "poda-mission-budget-"));
 	const options = commonOptions(root);
 	const result = asResult(await runPodaV01Mission({
@@ -172,8 +173,8 @@ test("P07.5 mission rejects an over-budget request without provider fallback", a
 });
 
 test("P07.5 mission cancellation interrupts the broker stream, revokes the token and preserves partial accounting", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const root = mkdtempSync(join(tmpdir(), "poda-mission-cancel-"));
 	const options = commonOptions(root);
 	const result = asResult(await runPodaV01Mission({
@@ -193,8 +194,8 @@ test("P07.5 mission cancellation interrupts the broker stream, revokes the token
 });
 
 test("P07.5 multi-turn mission applies cumulative budget guards between turns and never launches an over-limit process", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const root = mkdtempSync(join(tmpdir(), "poda-mission-multiturn-guard-"));
 	const options = commonOptions(root);
 	const result = asResult(await runPodaV01Mission({
@@ -229,8 +230,8 @@ test("P07.5 multi-turn mission applies cumulative budget guards between turns an
 });
 
 test("P07.5 cancellation between turns stops before the next process, revokes the token and preserves cumulative accounting", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const root = mkdtempSync(join(tmpdir(), "poda-mission-cancel-between-"));
 	const options = commonOptions(root);
 	const abortController = new AbortController();
@@ -266,8 +267,8 @@ test("P07.5 cancellation between turns stops before the next process, revokes th
 });
 
 test("P07.5 mission deadline aborts an in-flight mission and records the deadline reason", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const root = mkdtempSync(join(tmpdir(), "poda-mission-deadline-"));
 	const options = commonOptions(root);
 	const result = asResult(await runPodaV01Mission({
@@ -288,8 +289,8 @@ test("P07.5 mission deadline aborts an in-flight mission and records the deadlin
 });
 
 test("H13 transient upstream error is not retried by Pi and records effective retry config", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const root = mkdtempSync(join(tmpdir(), "poda-mission-transient-error-"));
 	const options = commonOptions(root);
 	const result = asResult(await runPodaV01Mission({
@@ -316,8 +317,8 @@ test("H13 transient upstream error is not retried by Pi and records effective re
 });
 
 test("H13 native activity budget is enforced reactively during a turn, not only between turns", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const root = mkdtempSync(join(tmpdir(), "poda-mission-activity-limit-"));
 	const options = commonOptions(root);
 	const result = asResult(await runPodaV01Mission({
@@ -361,8 +362,8 @@ test("H13 native activity budget is enforced reactively during a turn, not only 
 });
 
 test("H10 supervised cycle rejects a defect, dispatches a corrective turn from sanitized evidence and finishes early on PASS", async (t) => {
-	const version = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (version.code !== 0) return t.skip("Docker daemon unavailable");
+	const version = await podaDockerProbe();
+	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const root = mkdtempSync(join(tmpdir(), "poda-mission-h10-supervised-"));
 	const options = commonOptions(root);
 	const missionId = "poda-h10-supervised-cycle";

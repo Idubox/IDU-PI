@@ -11,6 +11,7 @@ import {
 	buildPodaCommandCodeReasoningProfile,
 	buildPodaSimulatedReasoningProfile,
 } from "../src/poda/p07-5-reasoning-profile.js";
+import { podaDockerProbe } from "./poda-docker-probe.js";
 
 const PI_PACKAGE_DIR = "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent";
 
@@ -166,8 +167,8 @@ async function runWireScenario(params: {
 }
 
 test("Phase A/F real Pi + simulated OpenAI-compatible provider captures explicit off/low reasoning_effort and unsupported parameter omission", async (t) => {
-	const dockerVersion = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (dockerVersion.code !== 0) return t.skip("Docker daemon unavailable");
+	const dockerVersion = await podaDockerProbe();
+	if (dockerVersion.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const scenarios: Array<{
 		effort: "off" | "low";
 		supports: boolean;
@@ -254,8 +255,8 @@ test("Phase A/F real Pi + simulated OpenAI-compatible provider captures explicit
 });
 
 test("Phase E real Pi + simulated provider HTTP 400 is provider_error, not context zero and not functional success", async (t) => {
-	const dockerVersion = await runDocker(["version", "--format", "{{.Server.Version}}"]);
-	if (dockerVersion.code !== 0) return t.skip("Docker daemon unavailable");
+	const dockerVersion = await podaDockerProbe();
+	if (dockerVersion.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
 	const { result, modelsConfig } = await runWireScenario({
 		effort: "off",
 		supportsReasoningEffort: true,
