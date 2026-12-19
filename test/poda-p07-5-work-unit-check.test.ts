@@ -282,6 +282,18 @@ ${[1, 2, 3, 4, 5].map((n) => `test("t${n}", () => { void buildObserverView; });`
 	]);
 });
 
+test("tests whose output passes the limit once the observer does nothing prove nothing", () => {
+	// When the observer does nothing, each test takes a name of one megabyte: far past what the probe reads.
+	const flood = `${tests["test/poda-observer.test.ts"]}
+let view: unknown = null;
+try { view = buildObserverView(input); } catch { view = null; }
+for (let n = 0; n < 40; n++) test(view === undefined ? "x".repeat(1 << 20) + n : \`flood \${n}\`, () => assert.notEqual(view, undefined));
+`;
+	const files = [applyEvent, render, html, index] as const;
+	const [result] = check(workspace(...files, { "test/poda-observer.test.ts": flood }), unit("observer-tests"));
+	assert.deepEqual([result!.conclusive, result!.failures], [false, ["check could not run: the tests without the module did not finish"]]);
+});
+
 test("expected values never reach the container, and a check that could not run proves nothing", () => {
 	const request = JSON.stringify(buildPodaUnitProbeRequest(Object.values(PODA_OBSERVER_UNIT_CHECKS).flat()));
 	assert.equal(request.includes('"expect"'), false);
