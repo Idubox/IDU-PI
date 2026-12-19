@@ -10,6 +10,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { unwrapCmdExecutable } from "../../cmdline.js";
 import { resolveWorkerMcpLaunch, type WorkerMcpLaunch } from "../../worker-capsule.js";
+import { MEMORIA_SERVER, memoriaLaunch } from "../memory/memoria-launch.js";
 import { killProcessTreeAsync } from "./process-kill.js";
 
 export const ARMARIO_SERVER = "poda";
@@ -358,7 +359,8 @@ export class ArmarioBroker {
 
 	public constructor(
 		private readonly spec: ArmarioBrokerSpec,
-		private readonly launchOf: (server: string) => WorkerMcpLaunch | null = (server) => resolveWorkerMcpLaunch(spec.harness, server, { homeDir: spec.homeDir }),
+		// Memoria is PODA's own: started from PODA, never from the user's configuration.
+		private readonly launchOf: (server: string) => WorkerMcpLaunch | null = (server) => (server.toLowerCase() === MEMORIA_SERVER ? memoriaLaunch(spec.workingDir) : resolveWorkerMcpLaunch(spec.harness, server, { homeDir: spec.homeDir })),
 	) {}
 
 	private skills(): ArmarioSkill[] {
