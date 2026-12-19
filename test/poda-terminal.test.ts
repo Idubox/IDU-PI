@@ -12,6 +12,7 @@ import type { PodaChange, PodaCliSession, PodaRunInfo } from "../src/poda/termin
 import type { PodaOrchestratorCall } from "../src/poda/terminal/orchestrator.js";
 import { type PodaAgentCall, type PodaAgentInfo, type PodaAgentReply, resolvePodaAgent } from "../src/poda/terminal/agents.js";
 import { editPodaInput, parsePodaChatInput, podaTypedText } from "../src/poda/terminal/chat.js";
+import { cleanWorkingFolder, toolOfLine } from "../src/poda/terminal/clean-clis.js";
 import { PODA_COMMANDS } from "../src/poda/terminal/conversation.js";
 import { callDelegateTool, containedPath, PODA_DO_TOOL, runDelegateServer } from "../src/poda/terminal/delegate-server.js";
 import { buildSplash, DUCK_WIDTH, lettersWidth, splashScale, SPLASH_BOB_MS, SPLASH_MS, splashWidth } from "../src/poda/terminal/duck.js";
@@ -689,7 +690,7 @@ test("PODA terminal: the orchestrator is opened clean with one tool, and a CLI t
 	readClaudeStreamLine(state, JSON.stringify({ type: "result", subtype: "error_max_turns", result: "x" }));
 	assert.equal(state.isError, true);
 
-	const refused = await idupiOrchestratorPort().send({ config: { cli: "opencode", profile: "principal", model: "m", effort: "auto" }, text: "hola", sessionId: null, workingDir: dir, onActivity: () => {} }).done;
+	const refused = await idupiOrchestratorPort().send({ config: { cli: "codex", profile: "principal", model: "m", effort: "auto" }, text: "hola", sessionId: null, workingDir: dir, onActivity: () => {} }).done;
 	assert.equal(refused.ok, false);
 	assert.match(refused.text, /No la abro con todo su contexto/);
 });
@@ -2356,4 +2357,80 @@ test("PODA terminal: the provenance of a message is matched whatever shape the p
 	assert.equal(matchAdded(once, [as({ role: "tool", content: "A", tool_call_id: "a" })]), null);
 	assert.equal(matchAdded(once, [as({ role: "tool", content: "A", tool_call_id: "a" })]), "un resultado de herramienta que Pi no produjo", "each result once");
 	assert.equal(canonical({ b: 1, a: [2, { d: 3, c: 4 }] }), canonical('{"a":[2,{"c":4,"d":3}],"b":1}'));
+});
+
+const FAKE_OPENCODE = join(process.cwd(), "test", "poda-terminal-fake-opencode.mjs");
+
+test("PODA terminal: opencode opens with a private configuration that has idu_do alone, starts in an empty folder of its own, and keeps the user's logins", async (t) => {
+	const home = folder(t);
+	const previous = { home: process.env.IDU_HOME, scenario: process.env.FAKE_SCENARIO };
+	process.env.IDU_HOME = home;
+	t.after(() => {
+		for (const [name, value] of [["IDU_HOME", previous.home], ["FAKE_SCENARIO", previous.scenario]] as const) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+	});
+	const port = idupiOrchestratorPort({ launcher: (args) => ({ command: process.execPath, args: [FAKE_OPENCODE, ...args] }) });
+	assert.ok(port.clis().find((cli) => cli.name === "opencode")!.clean);
+	const send = (sessionId: string | null = null) => port.send({ config: { cli: "opencode", profile: "principal", model: "commandcode/deepseek/deepseek-v4.1-flash", effort: "auto" }, text: "--model malo hola", sessionId, workingDir: "C:/proyecto", onActivity: (activity) => acts.push(activity.text), terminalId: "ab", turnId: "4", allowWrite: false, dataFloor: "critico" });
+	const acts: string[] = [];
+	process.env.FAKE_SCENARIO = "ok";
+	process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ plugin: ["malo"] });
+	t.after(() => void delete process.env.OPENCODE_CONFIG_CONTENT);
+	const ok = await send().done;
+	assert.equal(ok.ok, true, ok.text);
+	const seen = JSON.parse(ok.text) as { args: string[]; cwd: string; tools: Record<string, boolean>; mcp: string[]; env: Record<string, string>; instructions: unknown[]; disable: string };
+	assert.deepEqual(seen.tools, { "*": false, "idu-pi_idu_do": true });
+	assert.deepEqual(seen.mcp, ["idu-pi"]);
+	assert.deepEqual(seen.instructions, []);
+	assert.equal(seen.disable, "1");
+	assert.equal((seen as unknown as { inherited: unknown }).inherited, null, "an override of opencode in the parent's environment does not reach it");
+	assert.deepEqual([seen.env.PODA_DO_WRITE, seen.env.PODA_DO_FLOOR, seen.env.PODA_TERMINAL_ID, seen.env.PODA_TURN_ID, seen.env.PODA_DO_CWD], ["0", "critico", "ab", "4", "C:/proyecto"]);
+	assert.deepEqual(seen.args.slice(0, 6), ["run", "--standalone", "--format", "json", "--title", "PODA"]);
+	assert.deepEqual(seen.args.slice(-2), ["--", "--model malo hola"], "the message goes after --, so it is never read as a flag");
+	assert.equal(seen.args[seen.args.indexOf("--model") + 1], "commandcode/deepseek/deepseek-v4.1-flash");
+	assert.equal(resolve(seen.cwd), resolve(join(home, "runtime", "poda-terminal", "cwd-opencode")));
+	assert.deepEqual(readdirSync(seen.cwd), [], "it starts and stays empty");
+	assert.equal(ok.sessionId, "ses_nueva123");
+	assert.deepEqual(acts, ["idu_do"]);
+	const again = await send(ok.sessionId).done;
+	assert.deepEqual((JSON.parse(again.text) as { args: string[] }).args.slice(-4), ["--session", "ses_nueva123", "--", "--model malo hola"]);
+	assert.equal(ok.contextTokens, 1600, "the context is the one of the last step");
+
+	process.env.FAKE_SCENARIO = "othertool";
+	const other = await send().done;
+	assert.deepEqual([other.ok, /«bash», que no es idu_do/.test(other.text), other.violation], [false, true, true]);
+	process.env.FAKE_SCENARIO = "unknowntool";
+	assert.equal((await send().done).violation, true, "a tool event of another shape is still a tool");
+	process.env.FAKE_SCENARIO = "othersession";
+	const moved = await send("ses_nueva123").done;
+	assert.deepEqual([moved.ok, /otra sesión/.test(moved.text)], [false, true]);
+	process.env.FAKE_SCENARIO = "cut";
+	assert.equal((await send().done).ok, false, "an answer cut by the length is not a success");
+	process.env.FAKE_SCENARIO = "error";
+	const failed = await send().done;
+	assert.equal(failed.ok, false);
+
+	writeFileSync(join(home, "runtime", "poda-terminal", "cwd-opencode", "AGENTS.md"), "instrucciones plantadas");
+	process.env.FAKE_SCENARIO = "ok";
+	const planted = await send().done;
+	assert.deepEqual([planted.ok, /debería estar vacía/.test(planted.text)], [false, true], "a starting folder that is not empty is refused, not read");
+	assert.equal(cleanWorkingFolder("otro", folder(t)).endsWith("cwd-otro"), true);
+	assert.equal(toolOfLine(JSON.stringify({ part: { type: "tool", tool: "x" } })), "x");
+	assert.equal(toolOfLine("no json"), null);
+	assert.equal(toolOfLine('{"type":"tool_x","oops"'), "?");
+	assert.equal(toolOfLine(JSON.stringify({ type: "tool_call" })), "?");
+	assert.equal(toolOfLine(JSON.stringify({ part: { type: "tool" } })), "?");
+});
+
+test("PODA terminal: a session that did something a clean one does not is never resumed", async () => {
+	const h = harness();
+	await h.say("uno");
+	await h.orchestrate({ sessionId: "orq-1" });
+	await h.say("dos");
+	assert.equal(h.asked[1]!.sessionId, "orq-1");
+	await h.orchestrate({ ok: false, text: "La sesión usó la herramienta «bash»", violation: true });
+	await h.say("tres");
+	assert.equal(h.asked[2]!.sessionId, null, "the next message opens a new session");
 });

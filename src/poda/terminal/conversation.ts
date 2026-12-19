@@ -11,7 +11,7 @@ import { detectDataFloor } from "../../data-tiers.js";
 import { SPLASH_BOB_MS, SPLASH_MS } from "./duck.js";
 import { EMPTY_PODA_EDITOR, editPodaInput, parsePodaChatInput, podaTypedText } from "./chat.js";
 import type { PodaInfoPort } from "./info.js";
-import { PODA_DEFAULT_ORCHESTRATOR, type PodaOrchestratorCall, type PodaOrchestratorPort, podaEffortsFor, podaModelsFor } from "./orchestrator.js";
+import { PODA_CLI_REFUSALS, PODA_DEFAULT_ORCHESTRATOR, type PodaOrchestratorCall, type PodaOrchestratorPort, podaEffortsFor, podaModelsFor } from "./orchestrator.js";
 import type { PodaInsightCall, PodaInsightPort } from "./insight.js";
 import type { PodaMouseEvent } from "./input.js";
 import { selectedText, type PodaChatEntry, type PodaChatState, type PodaHitAction, type PodaLayout, type PodaMenu, type PodaPaneName, type PodaPicker, type PodaPickerItem, type PodaPoint } from "./render.js";
@@ -119,14 +119,16 @@ export class PodaConversation {
 	public loadModels(): void {
 		if (this.modelsAsked || !this.deps.orchestrator.models) return;
 		this.modelsAsked = true;
-		void this.deps.orchestrator.models("pi").then(
-			(models) => {
-				this.listedModels.set("pi", models);
-				const picker = this.chat.picker;
-				if (picker?.kind === "model" && (this.chat.orchestrator.cli === "pi" || this.chat.orchestrator.cli === "gentle-shell")) this.openPicker("model");
-			},
-			() => undefined,
-		);
+		for (const cli of ["pi", "opencode"]) {
+			void this.deps.orchestrator.models(cli).then(
+				(models) => {
+					this.listedModels.set(cli, models);
+					const current = this.chat.orchestrator.cli === "gentle-shell" ? "pi" : this.chat.orchestrator.cli;
+					if (this.chat.picker?.kind === "model" && current === cli) this.openPicker("model");
+				},
+				() => undefined,
+			);
+		}
 	}
 	private insightCall: PodaInsightCall | null = null;
 	private insightAsked = 0;
@@ -559,7 +561,7 @@ export class PodaConversation {
 		let index = 0;
 		if (kind === "cli") {
 			title = "Terminal del orquestador";
-			items = clis.map((cli) => ({ id: cli.name, label: `${cli.available ? "●" : "○"} ${cli.name}`, detail: !cli.available ? "no está instalada" : cli.clean ? "se abre limpia, con una sola herramienta" : "PODA todavía no sabe dejarla limpia", tone: !cli.available ? "dim" : cli.clean ? "good" : "warn" }));
+			items = clis.map((cli) => ({ id: cli.name, label: `${cli.available ? "●" : "○"} ${cli.name}`, detail: !cli.available ? "no está instalada" : cli.clean ? "se abre limpia, con una sola herramienta" : PODA_CLI_REFUSALS[cli.name] ?? "PODA todavía no sabe dejarla limpia", tone: !cli.available ? "dim" : cli.clean ? "good" : "warn" }));
 			index = Math.max(0, clis.findIndex((cli) => cli.name === o.cli));
 		} else if (kind === "model") {
 			title = `Modelo de ${o.cli}`;
@@ -892,6 +894,8 @@ export class PodaConversation {
 			.then((reply) => {
 				this.call = null;
 				if (reply.ok && reply.sessionId && generation === this.generation) this.orchestratorSession = reply.sessionId;
+				// A session that did something a clean one does not is not resumed: the next message opens a new one.
+				if ("violation" in reply && reply.violation && generation === this.generation) this.orchestratorSession = null;
 				if (reply.contextTokens !== null && generation === this.generation) this.host.setChat({ context: reply.contextTokens });
 				if (reply.costUsd) this.host.setChat({ cost: this.chat.cost + reply.costUsd });
 				const tokens = reply.tokens ? ` · ${reply.tokens.input ?? "?"} de entrada, ${reply.tokens.output ?? "?"} de salida` : "";

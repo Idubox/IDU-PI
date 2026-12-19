@@ -12,8 +12,32 @@ The first screen is a conversation with the **orchestrator**: a CLI, a model and
   type. **Shift+Tab** or `/esfuerzo` cycles the effort. `/agentes` takes the CLI, model and effort of a fleet slot (Ctrl+O).
 - Choosing a CLI opens a **clean session**: no MCP server, skill, plugin, hook, slash command, memory or built-in tool of yours, and one
   tool, `idu_do`. A change of model or effort keeps the session.
-- **`claude`, `pi` and `gentle-shell` are opened today.** The other seven are listed and refused with a message, because PODA has not
-  measured how to leave them clean, and opening one with all its context would break the promise.
+- **`claude`, `pi`, `gentle-shell` and `opencode` are opened today.** The others are listed with the reason they are refused, measured
+  with a local fake provider that records what each CLI sends (no key involved):
+
+  | CLI | What it sends when isolated as far as its flags go | Verdict |
+  |---|---|---|
+  | opencode | `idu-pi_idu_do` alone, its own prompt of 1,675 characters | opened |
+  | codex | `view_image` (reads files), `message_user` and 3 MCP resource tools besides idu_do; 17,000 characters of its prompt | refused |
+  | mcode | 20 tools of its own (read, write, bash, web…), 42,000 characters of prompt; no switch in its config | refused |
+  | kimi | with its v2 engine, an agent file of PODA and an isolated home: `idu_do` alone and a 48-character prompt | clean, but its login lives in the real home |
+  | qwen | with an isolated home and `--core-tools none --exclude-tools …`: `idu_do` alone and its 24,000-character prompt | clean, but its login lives in the real home |
+  | commandcode | its requests go to its own gateway with the account; no switch to remove its tools was found | not measured |
+  | antigravity | its requests go to its own service; nothing can point it elsewhere | not measured |
+
+  kimi and qwen would need their login inside PODA's private folder. Linking it is a decision of the user: a refreshed login written
+  there could leave the real one out of date.
+
+**opencode.** Its configuration folder is replaced by a private one (`XDG_CONFIG_HOME`) that declares only the server of idu_do and turns
+every tool off but that one, with `OPENCODE_DISABLE_CLAUDE_CODE` and `OPENCODE_DISABLE_PROJECT_CONFIG`; any `OPENCODE_*` variable of the
+parent is removed so that it cannot be merged back. Its data folder, where the logins are, is left alone, so nothing is copied. The models
+offered are listed by opencode under that same clean configuration (682 here, from the accounts the user logged into); a provider that
+exists only in the user's own opencode configuration is not available. The message goes after `--`, so a text that starts with a dash is
+text. A turn whose session did something a clean one does not (another tool, an answer from another session) is refused and that session
+is not resumed: the next message opens a new one. It starts in an
+empty folder of PODA's own (`<IDU_HOME>/runtime/poda-terminal/cwd-opencode`), the same each time because opencode ties a session to its
+folder; if something appears in it, PODA refuses to start rather than read it. A title is given so that it makes no second call to name
+the session. The check is detective, like Claude's: the stream is read and a session that runs any other tool is stopped.
 
 **Pi and gentle-shell.** They are started with every extension, skill, prompt template, theme, context file, MCP server and built-in tool
 off, project files ignored (`--no-approve`), and one extension of PODA (`pi-idu-do.ts`) loaded with `-e`, which registers `idu_do` in Pi's
