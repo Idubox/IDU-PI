@@ -25,6 +25,7 @@ const server = https.createServer(
 			}
 			const mode = typeof body.podaTestMode === 'string' ? body.podaTestMode : 'success';
 			console.log('REQUEST_MODE ' + mode);
+			console.log('SESSION_HEADER ' + (req.headers['commandcode-session-id'] ? 'present ' + req.headers['commandcode-session-id'] : 'missing'));
 			if (mode === 'close_after_request') {
 				try {
 					req.socket.destroy();

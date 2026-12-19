@@ -95,9 +95,10 @@ export function opencodeCleanLaunch(params: CleanRecipeParams): CleanLaunch {
 	const prepared = opencodeCleanConfig(params);
 	const model = params.model && params.model !== "auto" ? formatModelForOpenCode(params.model, params.effort !== "auto" ? (params.effort as ReasoningEffort) : undefined) : null;
 	const resume = params.sessionId && params.sessionId.startsWith("ses") ? params.sessionId : null;
-	// After `--` the message is text, even if it begins with a dash (measured with opencode 2.6.4).
+	// After `--` the message is text, even if it begins with a dash (measured with opencode 2.6.4). `--thinking` puts the model's
+	// reasoning in the stream, so that the user sees why it delegates.
 	return {
-		args: ["run", "--standalone", "--format", "json", "--title", "PODA", ...(model ? ["--model", model] : []), ...(resume ? ["--session", resume] : []), "--", params.text],
+		args: ["run", "--standalone", "--format", "json", "--thinking", "--title", "PODA", ...(model ? ["--model", model] : []), ...(resume ? ["--session", resume] : []), "--", params.text],
 		env: prepared.env,
 		cwd: prepared.cwd,
 		toolName: "idu-pi_idu_do",
