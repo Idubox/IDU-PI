@@ -15,6 +15,7 @@ import { PODA_CLI_REFUSALS, PODA_DEFAULT_ORCHESTRATOR, type PodaOrchestratorCall
 import type { PodaInsightCall, PodaInsightPort } from "./insight.js";
 import { planPodaUpdate, podaUpdateStateText, type PodaUpdater } from "./updates.js";
 import type { PodaMouseEvent } from "./input.js";
+import type { PodaProjectMemory } from "./project-memory.js";
 import { selectedText, type PodaChatEntry, type PodaChatState, type PodaHitAction, type PodaLayout, type PodaMenu, type PodaPaneName, type PodaPicker, type PodaPickerItem, type PodaPoint } from "./render.js";
 
 export interface PodaConversationKey {
@@ -47,6 +48,8 @@ export interface PodaConversationDeps {
 	/** The summary and the next message: optional, so that the conversation works without it. */
 	readonly insight?: PodaInsightPort;
 	/** Updates of what PODA uses. Optional: without it, /actualizaciones says so. */
+	/** What PODA remembers of this project: its last orchestrator and the sessions it opened. Optional. */
+	readonly memory?: PodaProjectMemory;
 	readonly updates?: Pick<PodaUpdater, "feed" | "auto" | "checking" | "pending" | "state" | "item" | "check" | "setAuto" | "notes" | "preview" | "request" | "cancel" | "queued">;
 }
 
@@ -181,9 +184,29 @@ export class PodaConversation {
 		} catch (err) {
 			entries.push({ kind: "error", who: "PODA", at: now(), text: `No pude ver las CLIs instaladas: ${message(err)}` });
 		}
-		const o = PODA_DEFAULT_ORCHESTRATOR;
+		const o = this.restoredOrchestrator(clis) ?? PODA_DEFAULT_ORCHESTRATOR;
 		entries.unshift(this.welcome(o));
 		return { entries, fresh: true, splashAt: Date.now(), inspector: { visible: true, fleetOpen: false, changesOpen: false, scroll: 0 }, runs: [], changes: [], changesStale: false, cost: 0, allowWrite: false, selection: null, recap: null, suggestion: null, insights: this.deps.insight !== undefined, viewer: null, editor: EMPTY_PODA_EDITOR, agent: null, agents, clean: true, orchestrator: o, secretInput: false, clis, picker: null, menu: null, context: null, workspace: { dir: this.deps.workingDir, branch: this.deps.branch }, pending: null, scroll: 0 };
+	}
+
+	/** The orchestrator of the last opening in this project, if its CLI is still here and PODA can open it clean. */
+	private restoredOrchestrator(clis: PodaChatState["clis"]): PodaChatState["orchestrator"] | null {
+		try {
+			const saved = this.deps.memory?.orchestrator() ?? null;
+			const cli = saved ? clis.find((candidate) => candidate.name === saved.cli) : undefined;
+			return saved && cli?.available && cli.clean ? saved : null;
+		} catch {
+			return null;
+		}
+	}
+
+	/** Kept for the next opening of PODA in this project. */
+	private rememberOrchestrator(): void {
+		try {
+			this.deps.memory?.saveOrchestrator(this.chat.orchestrator);
+		} catch {
+			// Only the next opening loses it.
+		}
 	}
 
 	private welcome(o: PodaChatState["orchestrator"]): PodaChatEntry {
@@ -387,6 +410,18 @@ export class PodaConversation {
 			if (!text) return;
 			void this.deps.info.copy(text).then((ok) => this.host.notify(ok ? `Copiado: ${Array.from(text).length} caracteres. Esc o cualquier tecla quita la selección.` : "No pude copiar al portapapeles."));
 		}
+	}
+
+	/** Ctrl+C on a selection: copies it again and lets it go. False when nothing is selected. */
+	public copySelection(layout: PodaLayout): boolean {
+		const selection = this.chat.selection;
+		if (!selection) return false;
+		const pane = layout.panes.find((candidate) => candidate.name === selection.pane);
+		const text = pane ? selectedText(pane, selection) : "";
+		this.host.setChat({ selection: null });
+		if (!text) return true;
+		void this.deps.info.copy(text).then((ok) => this.host.notify(ok ? `Copiado: ${Array.from(text).length} caracteres.` : "No pude copiar al portapapeles."));
+		return true;
 	}
 
 	/** The rows between two points are the same as when the drag began: a line that changes elsewhere (a clock, a new answer below) does not count. */
@@ -602,11 +637,12 @@ export class PodaConversation {
 		} else if (kind === "sessions") {
 			let found: readonly { id: string; modifiedAt: string; title: string; bytes: number; origin: "sdk" | "cli" }[];
 			try {
-				found = this.deps.info.cliSessions(o.cli, this.deps.workingDir);
+				// Claude keeps its sessions by folder; the others start in PODA's own folder, so PODA keeps their list.
+				found = o.cli === "claude" ? this.deps.info.cliSessions(o.cli, this.deps.workingDir) : (this.deps.memory?.sessions(o.cli) ?? []);
 			} catch (err) {
 				return this.say("error", `No pude leer las sesiones de ${o.cli}: ${message(err)}`);
 			}
-			if (found.length === 0) return this.say("system", o.cli === "claude" ? "Claude no tiene sesiones guardadas para esta carpeta." : `Todavía solo sé leer las sesiones de claude. Con /sesiones ves las de idu-pi.`);
+			if (found.length === 0) return this.say("system", o.cli === "claude" ? "Claude no tiene sesiones guardadas para esta carpeta." : `${o.cli} todavía no tiene sesiones de PODA en esta carpeta: aparecen aquí desde su primera respuesta.`);
 			title = `Sesiones de ${o.cli} en esta carpeta · ${found.length}`;
 			hint = "↑↓ mover   Enter retomar esa sesión   Esc cerrar";
 			this.lastSessions = found.map((session) => ({ id: session.id, origin: session.origin }));
@@ -667,9 +703,11 @@ export class PodaConversation {
 			this.newSession({ cli: id, profile: "principal", model: this.modelsOf(id)[0] ?? "auto", effort: "auto" });
 		} else if (picker.kind === "model") {
 			this.host.setChat({ orchestrator: { ...o, model: id, profile: "principal" } });
+			this.rememberOrchestrator();
 			this.say("system", `Modelo: ${id}. Vale desde el siguiente mensaje; la sesión sigue.`);
 		} else if (picker.kind === "effort") {
 			this.host.setChat({ orchestrator: { ...o, effort: id } });
+			this.rememberOrchestrator();
 			this.say("system", `Esfuerzo: ${id}. Vale desde el siguiente mensaje.`);
 		} else if (picker.kind === "runs") {
 			const run = this.chat.runs.find((candidate) => candidate.runId === id);
@@ -791,7 +829,7 @@ export class PodaConversation {
 		const o = this.chat.orchestrator;
 		let tail: readonly { role: "user" | "assistant"; text: string }[] = [];
 		try {
-			tail = this.deps.info.sessionTail(o.cli, id, this.deps.workingDir);
+			tail = o.cli === "claude" ? this.deps.info.sessionTail(o.cli, id, this.deps.workingDir) : (this.deps.memory?.tail(o.cli, id) ?? []);
 		} catch {
 			// The session still resumes: only the preview is missing.
 		}
@@ -820,6 +858,7 @@ export class PodaConversation {
 		const efforts = podaEffortsFor(this.chat.orchestrator.cli);
 		const next = efforts[(efforts.indexOf(this.chat.orchestrator.effort) + 1) % efforts.length]!;
 		this.host.setChat({ orchestrator: { ...this.chat.orchestrator, effort: next } });
+		this.rememberOrchestrator();
 		this.host.notify(`Esfuerzo: ${next}`);
 	}
 
@@ -842,6 +881,7 @@ export class PodaConversation {
 		this.orchestratorSession = null;
 		// A new session starts from nothing: the conversation of the old one is cleared and the duck swims again.
 		this.host.setChat({ orchestrator: config, context: null, agent: null, entries: [this.welcome(config)], fresh: true, splashAt: Date.now(), scroll: 0, viewer: null, recap: null, suggestion: null, selection: null });
+		this.rememberOrchestrator();
 		const clean = this.chat.clis.find((cli) => cli.name === config.cli)?.clean === true;
 		this.say("system", `Sesión nueva: ${config.cli} · ${config.profile === "principal" ? "" : `${config.profile} · `}${config.model} · esfuerzo ${config.effort}. ${clean ? "Limpia: una sola herramienta, idu_do." : "PODA todavía no sabe dejar esta CLI limpia: no la abrirá."}`);
 	}
@@ -949,7 +989,7 @@ export class PodaConversation {
 			case "salir":
 				return this.host.quit();
 			case "ayuda":
-				return this.say("system", [...PODA_COMMANDS.map(([command, detail]) => `${command.padEnd(11)} ${detail}`), "", "Enter enviar · ↑↓ mensajes anteriores · Alt+T terminal · Alt+M modelo · Shift+Tab esfuerzo · RePág/AvPág desplazar · Ctrl+C cancelar"].join("\n"));
+				return this.say("system", [...PODA_COMMANDS.map(([command, detail]) => `${command.padEnd(11)} ${detail}`), "", "Enter enviar · ↑↓ mensajes anteriores · Alt+T terminal · Alt+M modelo · Shift+Tab esfuerzo · RePág/AvPág desplazar · Ctrl+C copiar lo seleccionado o cancelar · /salir cerrar"].join("\n"));
 			default:
 				return this.say("error", `No existe /${name}. Escribe / para ver los comandos.`);
 		}
@@ -1019,7 +1059,15 @@ export class PodaConversation {
 			.catch((err) => ({ ok: false, text: message(err), slot: config.cli, harness: config.cli, model: config.model, sessionId: null, durationMs: 0, tokens: null, notes: [] as string[], contextTokens: null, costUsd: null as number | null }))
 			.then((reply) => {
 				this.call = null;
-				if (reply.ok && reply.sessionId && generation === this.generation) this.orchestratorSession = reply.sessionId;
+				if (reply.ok && reply.sessionId && generation === this.generation) {
+					this.orchestratorSession = reply.sessionId;
+					// Claude keeps its own sessions by folder: only the others need PODA's list.
+					try {
+						if (config.cli !== "claude") this.deps.memory?.record(config.cli, reply.sessionId, text, reply.text);
+					} catch {
+						// /resumen only misses this exchange.
+					}
+				}
 				// A session that did something a clean one does not is not resumed: the next message opens a new one.
 				if ("violation" in reply && reply.violation && generation === this.generation) this.orchestratorSession = null;
 				if (reply.contextTokens !== null && generation === this.generation) this.host.setChat({ context: reply.contextTokens });
