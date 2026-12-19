@@ -2058,8 +2058,9 @@ test("PODA terminal: each project opens with the orchestrator it used last, and 
 	await first.say("revisa el lanzador");
 	await first.orchestrate({ sessionId: "ses_abc", text: "El lanzador está bien." });
 
-	const again = harness({ memory: filePodaProjectMemory("c:\\PROYECTOS\\uno", path), clis });
-	assert.deepEqual([again.chat().orchestrator.cli, again.chat().orchestrator.model], ["opencode", "vercel/deepseek/deepseek-v4.1-flash-1214"], "the same project, however its path is written, opens as it was left");
+	// On Windows the case of a path does not change the folder.
+	const again = harness({ memory: filePodaProjectMemory(process.platform === "win32" ? "c:\\PROYECTOS\\uno" : "C:\\proyectos\\uno", path), clis });
+	assert.deepEqual([again.chat().orchestrator.cli, again.chat().orchestrator.model], ["opencode", "vercel/deepseek/deepseek-v4.1-flash-1214"], "the same project opens as it was left");
 	await again.say("/resumen");
 	assert.match(again.chat().picker!.title, /Sesiones de opencode en esta carpeta · 1/);
 	assert.equal(again.chat().picker!.items[0]!.detail, "revisa el lanzador");
@@ -2093,7 +2094,7 @@ test("PODA terminal: the memory of a project keeps few messages, no secret, and 
 	memory.saveOrchestrator({ cli: "opencode", profile: "principal", model: "m", effort: "auto" });
 	assert.equal(memory.orchestrator()?.cli, "opencode");
 	// Two terminals of the same project and another project: no write is lost.
-	const twin = filePodaProjectMemory("c:\\P", root);
+	const twin = filePodaProjectMemory(process.platform === "win32" ? "c:\\P" : "C:\\p", root);
 	const elsewhere = filePodaProjectMemory("C:\\q", root);
 	memory.record("opencode", "ses_a", "a", "a");
 	twin.record("opencode", "ses_b", "b", "b");
