@@ -18,6 +18,7 @@ import { idupiOrchestratorPort, type PodaOrchestratorPort } from "./orchestrator
 import { applyPodaMissionEvent, createPodaMissionView, listPodaPreparedMissions, listPodaRecordedMissions, type PodaMissionView, type PodaPreparedMission, type PodaRecordedMission } from "./model.js";
 import { MOUSE_OFF, MOUSE_ON, PodaInputSplitter, type PodaMouseEvent } from "./input.js";
 import { claudeInsightPort, type PodaInsightPort } from "./insight.js";
+import { idupiUpdatesPort, PodaUpdater, type PodaUpdatesPort } from "./updates.js";
 import { newPodaLayout, renderPodaTerminal, type PodaLayout } from "./render.js";
 import { PODA_APPROVAL_WORD, podaTabItems, renderPodaTerminalSafely, type PodaChatState, type PodaHomeTab, type PodaTerminalState } from "./render.js";
 
@@ -39,6 +40,8 @@ export interface PodaTerminalDeps {
 	readonly info: PodaInfoPort;
 	/** The summary and the suggestion of the next message. Without it, the conversation has neither. */
 	readonly insight?: PodaInsightPort;
+	/** Where the updates of what PODA uses are found and applied. Without it, /actualizaciones says so. */
+	readonly updates?: PodaUpdatesPort;
 	readonly branch: string | null;
 	/** How long a mission may take to end after it was told to stop, before PODA says it could not confirm it. */
 	readonly stopDeadlineMs?: number;
@@ -59,6 +62,7 @@ export class PodaTerminalApp {
 	private running: PodaRunningMission | null = null;
 	private confirming: "cancel" | "quit" | null = null;
 	private readonly conversation: PodaConversation;
+	private readonly updater: PodaUpdater | null;
 	/** What the last frame drew, so that a click knows what it touched. The host fills it when it draws. */
 	public readonly layout: PodaLayout = newPodaLayout();
 	/** The launch of a real mission while it is still being authorized: it can be stopped before anything starts. */
@@ -76,6 +80,17 @@ export class PodaTerminalApp {
 	private readonly shutdownWarnings: string[] = [];
 
 	public constructor(private readonly deps: PodaTerminalDeps) {
+		// Its callbacks run later, once the conversation exists.
+		this.updater = deps.updates
+			? new PodaUpdater(
+					deps.updates,
+					(text, kind) => this.conversation.announce(text, kind),
+					() => {
+						this.conversation.refreshUpdates();
+						this.deps.draw();
+					},
+				)
+			: null;
 		this.conversation = new PodaConversation(
 			{
 				chat: () => this.state.chat,
@@ -88,7 +103,7 @@ export class PodaTerminalApp {
 				openKeys: () => this.set({ screen: { name: "keys" }, notice: null }),
 				quit: () => this.quit(),
 			},
-			{ agents: deps.agents, orchestrator: deps.orchestrator, info: deps.info, ...(deps.insight ? { insight: deps.insight } : {}), workingDir: deps.workingDir, branch: deps.branch, isSecret: (text) => this.containsSecret(text), guardOk: () => !this.guardBroken },
+			{ agents: deps.agents, orchestrator: deps.orchestrator, info: deps.info, ...(deps.insight ? { insight: deps.insight } : {}), ...(this.updater ? { updates: this.updater } : {}), workingDir: deps.workingDir, branch: deps.branch, isSecret: (text) => this.containsSecret(text), guardOk: () => !this.guardBroken },
 		);
 		this.refreshKeyDigests();
 		this.conversation.loadModels();
@@ -108,6 +123,7 @@ export class PodaTerminalApp {
 			nowMs: Date.now(),
 		};
 		this.reload();
+		this.updater?.start();
 	}
 
 	private set(change: Partial<PodaTerminalState>): void {
@@ -238,6 +254,11 @@ export class PodaTerminalApp {
 		// Leave only when everything that spends has really ended, or has said that it could not confirm it.
 		const { running, launch } = this;
 		const waiting: Promise<unknown>[] = [this.conversation.cancelAndWait()];
+		// Nothing new is installed from now on, and an install that runs is never cut halfway: it would leave the tool broken.
+		this.updater?.stop();
+		// The whole pass is waited for: it may be between reading the processes and starting the installer.
+		const installing = this.updater?.working ? (this.updater.busyWith ?? "una actualización") : null;
+		if (installing && this.updater) waiting.push(this.updater.idle());
 		// The launch is waited for only while it authorizes. Once the mission runs, the launch is the mission, and that wait has a deadline.
 		if (launch && !running) {
 			launch.abort.abort();
@@ -259,8 +280,8 @@ export class PodaTerminalApp {
 				}),
 			);
 		}
-		if (waiting.length === 1 && !this.state.chat.pending && !this.conversation.busy) return this.deps.quit([...this.shutdownWarnings, ...this.conversation.unconfirmed()]);
-		this.set({ notice: "Cancelando y limpiando antes de salir… (Ctrl+C otra vez para no esperar)" });
+		if (waiting.length === 1 && !installing && !this.state.chat.pending && !this.conversation.busy) return this.deps.quit([...this.shutdownWarnings, ...this.conversation.unconfirmed()]);
+		this.set({ notice: installing ? `Esperando a que termine de instalarse ${installing} antes de salir… (Ctrl+C otra vez para salir sin esperar; el instalador sigue solo)` : "Cancelando y limpiando antes de salir… (Ctrl+C otra vez para no esperar)" });
 		this.shutdown = Promise.all(waiting).then(() => this.deps.quit([...this.shutdownWarnings, ...this.conversation.unconfirmed()]));
 	}
 
@@ -577,6 +598,7 @@ export async function runPodaTerminalCli(args: readonly string[]): Promise<numbe
 			orchestrator: idupiOrchestratorPort(),
 			info: idupiInfoPort(),
 			insight: claudeInsightPort(),
+			updates: idupiUpdatesPort(),
 			branch: podaGitBranch(process.cwd()),
 			workingDir: process.cwd(),
 			draw,

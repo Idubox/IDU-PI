@@ -38,7 +38,7 @@ export interface PodaPickerItem {
 
 /** A list to choose from, drawn in place of the conversation. */
 export interface PodaPicker {
-	readonly kind: "cli" | "model" | "effort" | "fleet" | "runs" | "changes" | "sessions";
+	readonly kind: "cli" | "model" | "effort" | "fleet" | "runs" | "changes" | "sessions" | "updates" | "update";
 	readonly title: string;
 	readonly items: readonly PodaPickerItem[];
 	readonly index: number;

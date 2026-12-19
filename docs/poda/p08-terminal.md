@@ -25,8 +25,12 @@ The first screen is a conversation with the **orchestrator**: a CLI, a model and
   | commandcode | its requests go to its own gateway with the account; no switch to remove its tools was found | not measured |
   | antigravity | its requests go to its own service; nothing can point it elsewhere | not measured |
 
-  kimi and qwen would need their login inside PODA's private folder. Linking it is a decision of the user: a refreshed login written
-  there could leave the real one out of date.
+  kimi and qwen would need their login inside PODA's private folder, and the user approved linking it. Both were tried for real on
+  2026-12-19 and neither has a login that works today, so linking changes nothing yet:
+  - kimi: its OAuth file is empty, and the nan key in its configuration answers 401;
+  - qwen: its only login is Qwen OAuth, whose free tier ended on 2026-04-15.
+  Once the user logs in again (`kimi` login or a new nan key; `qwen auth` with Coding Plan or OpenRouter), the recipe can be added
+  and measured.
 
 **opencode.** Its configuration folder is replaced by a private one (`XDG_CONFIG_HOME`) that declares only the server of idu_do and turns
 every tool off but that one, with `OPENCODE_DISABLE_CLAUDE_CODE` and `OPENCODE_DISABLE_PROJECT_CONFIG`; any `OPENCODE_*` variable of the
@@ -134,6 +138,36 @@ names the agent: PODA does not choose it yet (the probabilistic predictor is the
   it loaded. Sessions that PODA opens are normal sessions of the CLI, so they also appear in its own history.
 - **Cost.** The top bar adds up what the CLIs report, in dollars of the API. It is not what your plan charged, and some CLIs report
   nothing. `/uso` explains it. `/recargar` reads the fleet, the CLIs, the changes and the agents again.
+
+## Updates
+
+`/actualizaciones` (or `/update`) lists the updates of what PODA uses: the idu-pi family, the CLIs and their extensions installed with
+npm, the MCP servers the harnesses declare, and the apps they need (git, node, gh, python…). PODA does not find them itself: it runs the
+installed `idu-pi updates --json`, about 12 s, and keeps the last list in `<IDU_HOME>/runtime/poda-terminal/updates.json`. It checks by
+itself at start when the list is older than 4 h, and again every 4 h while it is open.
+
+Each item opens three actions:
+- **Ver novedades**: `idu-pi updates --notes <id>`.
+- **Comprobar compatibilidad**: `idu-pi updates --preview <id>` installs the new version in a temporary folder and checks every flag
+  idu-pi passes to that CLI. The verdict is compatible, review or unchecked.
+- **Aplicar**: only one of the three exact commands idu-pi emits, each bound to its own item, is run, without a shell. Anything else
+  is done by hand:
+  - `npm install -g <name>@<latest>`, optionally with `--allow-scripts=<name>`, under the same Node;
+  - the fixed `winget upgrade --id <id> …`;
+  - `idu-pi update --<family>`.
+
+Like Windows, an update waits while something uses what it replaces. A process uses it when:
+- for an npm package, its path or command line goes through `node_modules/<name>/`;
+- for idu-pi, it is its CLI or its MCP server;
+- for an app installed with winget, it is that app's program.
+
+Waiting items are looked at again every 2 minutes. One install runs at a time, and leaving PODA waits for it instead of cutting it.
+
+An install counts as applied only when the list, read again, no longer has that version pending. Every install is appended to
+`updates-log.jsonl`.
+
+**Automatic mode** (off by default) applies only what idu-pi checked as compatible, each item when nothing uses it. Everything else
+waits for the user.
 
 ## Typing
 

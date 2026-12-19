@@ -36,8 +36,8 @@ const PI_CLIS: ReadonlySet<string> = new Set(["pi", "gentle-shell"]);
 export const PODA_CLI_REFUSALS: Readonly<Record<string, string>> = Object.freeze({
 	codex: "aun aislada conserva view_image (lee archivos), message_user y 3 herramientas de recursos MCP, sin interruptor para quitarlas",
 	mcode: "manda 20 herramientas propias (leer, escribir, bash, web…) y 42.000 caracteres de prompt, sin interruptor para quitarlas",
-	kimi: "limpia solo con su carpeta aislada (motor v2 y un agente de PODA: idu_do y 48 caracteres de prompt), y tu inicio de sesión vive en la carpeta real",
-	qwen: "limpia solo con su carpeta aislada (idu_do solo, con su propio prompt de 24.000 caracteres), y tu inicio de sesión vive en la carpeta real",
+	kimi: "queda limpia en una carpeta aislada, pero hoy no tiene un inicio de sesión que funcione: su OAuth está vacío y su clave de nan da 401 (medido el 19-12-2026). Inicia sesión en kimi o renueva esa clave y PODA la puede incorporar",
+	qwen: "queda limpia en una carpeta aislada, pero su único inicio de sesión es Qwen OAuth, cuyo plan gratuito terminó el 15-04-2026. Configura Coding Plan u OpenRouter con `qwen auth` y PODA la puede incorporar",
 	commandcode: "no encontré cómo quitarle sus herramientas ni cómo ver qué envía sin usar tu cuenta",
 	antigravity: "habla con su propio servicio: no hay forma de ver qué envía ni de quitarle sus herramientas",
 });

@@ -27,6 +27,7 @@ import { PODA_POWERSHELL_PATH } from "../src/poda/terminal/keys.js";
 import { parsePiModels, piCleanArgs, readPiStreamLine, PODA_PI_EXTENSION, claudeCleanArgs, idupiOrchestratorPort, type PodaOrchestratorReply, podaEffortsFor, readClaudeStreamLine, writeIduDoMcpConfig, newClaudeStreamState, claudeInitViolations, type ClaudeStreamState } from "../src/poda/terminal/orchestrator.js";
 import { authorizePodaMission } from "../src/poda/terminal/launch.js";
 import { applyPodaMissionEvent, createPodaMissionView, listPodaPreparedMissions, listPodaRecordedMissions, type PodaPreparedMission } from "../src/poda/terminal/model.js";
+import { parsePodaProcesses, planPodaUpdate, podaUpdateItems, podaUpdateStateText, podaUpdateUsers, PodaUpdater, type PodaProcess, type PodaUpdateItem, type PodaUpdatePlan, type PodaUpdatesPort } from "../src/poda/terminal/updates.js";
 import { cleanPodaText, newPodaLayout, podaTextWidth, renderPodaTerminal, renderPodaTerminalSafely, selectedText, type PodaChatState, type PodaLayout, type PodaPane, type PodaTerminalState } from "../src/poda/terminal/render.js";
 
 const KEY = "ficticia-0123456789-abcdef";
@@ -68,7 +69,7 @@ interface SentToAgent {
 	readonly clean: boolean;
 }
 
-function harness(options: { readonly registered?: boolean; readonly mission?: PodaPreparedMission; readonly authorize?: PodaTerminalDeps["authorize"]; readonly agents?: readonly PodaAgentInfo[]; readonly revealFails?: boolean; readonly noInsight?: boolean } = {}) {
+function harness(options: { readonly registered?: boolean; readonly mission?: PodaPreparedMission; readonly authorize?: PodaTerminalDeps["authorize"]; readonly agents?: readonly PodaAgentInfo[]; readonly revealFails?: boolean; readonly noInsight?: boolean; readonly updates?: PodaTerminalDeps["updates"] } = {}) {
 	const insightAsks: (readonly { role: "user" | "assistant"; text: string }[])[] = [];
 	const insightAnswers: ((value: PodaInsight | null) => void)[] = [];
 	const fake = {
@@ -137,6 +138,7 @@ function harness(options: { readonly registered?: boolean; readonly mission?: Po
 				},
 			},
 		}),
+		...(options.updates ? { updates: options.updates } : {}),
 		branch: "feat/prueba",
 		info: {
 			status: async () => ["Flota activa: default"],
@@ -2433,4 +2435,349 @@ test("PODA terminal: a session that did something a clean one does not is never 
 	await h.orchestrate({ ok: false, text: "La sesión usó la herramienta «bash»", violation: true });
 	await h.say("tres");
 	assert.equal(h.asked[2]!.sessionId, null, "the next message opens a new session");
+});
+
+// ── updates ────────────────────────────────────────────────────────────────
+
+const UPDATE = (change: Partial<PodaUpdateItem> = {}): PodaUpdateItem => ({
+	id: "npm:@qwen-code/qwen-code",
+	name: "@qwen-code/qwen-code",
+	kind: "cli",
+	source: "npm",
+	installed: "0.14.5",
+	latest: "0.30.6",
+	updateAvailable: true,
+	usedBy: [],
+	update: ["npm", "install", "-g", "@qwen-code/qwen-code@0.30.6"],
+	status: "ok",
+	notesUrl: null,
+	notes: [],
+	...change,
+});
+const PROC = (pid: number, name: string, commandLine = "", exePath = ""): PodaProcess => ({ pid, name, exePath, commandLine });
+
+function fakeUpdates(items: PodaUpdateItem[], options: { readonly verdict?: "compatible" | "review" | "unchecked"; readonly auto?: boolean; readonly checkedAt?: string } = {}) {
+	const state = {
+		items,
+		processes: [] as PodaProcess[],
+		runs: [] as PodaUpdatePlan[],
+		checks: 0,
+		previews: [] as string[],
+		saved: [] as { auto: boolean }[],
+		logged: [] as Record<string, unknown>[],
+		installResult: { ok: true, output: "added 1 package" },
+		/** What the list says after an install: by default the item is no longer pending. */
+		afterInstall: (current: PodaUpdateItem[], plan: PodaUpdatePlan) => current.filter((item) => planPodaUpdate(item)?.kind !== plan.kind || JSON.stringify(planPodaUpdate(item)) !== JSON.stringify(plan)),
+		holdInstall: null as Promise<void> | null,
+		holdProcesses: null as Promise<void> | null,
+	};
+	const port: PodaUpdatesPort = {
+		check: async () => {
+			state.checks += 1;
+			return { items: state.items, tracked: 47, checkedAt: new Date().toISOString() };
+		},
+		notes: async (id) => `## ${id}\n- cambio`,
+		preview: async (id) => {
+			state.previews.push(id);
+			return { verdict: options.verdict ?? "compatible", reason: "todo documentado", to: state.items.find((item) => item.id === id)?.latest ?? null };
+		},
+		// PODA itself is always in the list: a list without it counts as not read.
+		processes: async () => {
+			if (state.holdProcesses) await state.holdProcesses;
+			return [PROC(1, "node.exe", "node poda"), PROC(process.pid, "node.exe", "node pruebas"), ...state.processes];
+		},
+		run: async (plan) => {
+			state.runs.push(plan);
+			if (state.holdInstall) await state.holdInstall;
+			if (state.installResult.ok) state.items = state.afterInstall(state.items, plan);
+			return state.installResult;
+		},
+		load: () => ({ feed: options.checkedAt ? { items, tracked: 47, checkedAt: options.checkedAt } : null, auto: options.auto === true }),
+		save: (saved) => void state.saved.push({ auto: saved.auto }),
+		log: (entry) => void state.logged.push(entry),
+	};
+	return { port, state };
+}
+
+test("PODA terminal: an update runs only the exact command that idu-pi emits for its own item", () => {
+	assert.deepEqual(planPodaUpdate(UPDATE()), { kind: "npm", args: ["install", "-g", "@qwen-code/qwen-code@0.30.6"] });
+	assert.deepEqual(planPodaUpdate(UPDATE({ update: ["npm", "install", "-g", "@qwen-code/qwen-code@0.30.6", "--allow-scripts=@qwen-code/qwen-code"] }))!.kind, "npm");
+	for (const update of [
+		["npm", "install", "-g", "otro@0.30.6"],
+		["npm", "install", "-g", "@qwen-code/qwen-code@9.9.9"],
+		["npm", "install", "-g", "@qwen-code/qwen-code@0.30.6", "--allow-scripts=otro"],
+		["npm", "install", "-g", "@qwen-code/qwen-code@0.30.6", "&&", "calc"],
+		["node", "-e", "x"],
+	]) assert.equal(planPodaUpdate(UPDATE({ update })), null, update.join(" "));
+	const tail = ["--exact", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"];
+	const winget = UPDATE({ id: "winget:Git.Git", name: "Git", source: "winget", update: ["winget", "upgrade", "--id", "Git.Git", ...tail], latest: "2.56.1.2" });
+	assert.deepEqual(planPodaUpdate(winget), { kind: "winget", args: ["upgrade", "--id", "Git.Git", ...tail] });
+	assert.equal(planPodaUpdate({ ...winget, update: ["winget", "upgrade", "--id", "Otro.App", ...tail] }), null);
+	assert.equal(planPodaUpdate({ ...winget, update: ["winget", "install", "--id", "Git.Git", ...tail] }), null);
+	assert.deepEqual(planPodaUpdate(UPDATE({ id: "family:engram", name: "engram", update: ["idu-pi", "update", "--engram"], latest: "3.8.0" })), { kind: "idu-pi", flag: "--engram" });
+	assert.deepEqual(planPodaUpdate(UPDATE({ id: "family:idu-pi", name: "idu-pi", update: ["idu-pi", "update", "--idupi"], latest: "2.5.0" })), { kind: "idu-pi", flag: "--idupi" });
+	assert.equal(planPodaUpdate(UPDATE({ id: "family:engram", name: "engram", update: ["idu-pi", "update", "--all"], latest: "3.8.0" })), null);
+	assert.equal(planPodaUpdate(UPDATE({ id: "npm-pin:@upstash/context7-mcp", name: "@upstash/context7-mcp", update: null })), null, "a pinned MCP server is done by hand");
+});
+
+test("PODA terminal: an update is in use while a process runs what it replaces, and PODA itself does not count", () => {
+	const procs = [
+		PROC(10, "node.exe", "\"C:\\Program Files\\nodejs\\node.exe\" C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@qwen-code\\qwen-code\\cli.js -p x"),
+		PROC(11, "node.exe", "node C:\\Users\\u\\AppData\\Local\\idu-pi\\app\\dist\\src\\mcp-server.js"),
+		PROC(12, "node.exe", "node C:\\w\\poda-terminal\\dist\\src\\cli.js poda terminal"),
+		PROC(13, "node.exe", "node C:\\w\\poda-terminal\\dist\\src\\poda\\terminal\\delegate-server.js"),
+		PROC(14, "engram.exe", "engram mcp"),
+		PROC(15, "gh.exe", "gh pr list"),
+		PROC(16, "claude.exe", "claude -p", "C:\\Users\\u\\.local\\bin\\claude.exe"),
+		PROC(17, "claude.exe", "", "C:\\Users\\u\\AppData\\Local\\AnthropicClaude\\app-1\\claude.exe"),
+	];
+	const ids = (item: PodaUpdateItem, own = 12) => podaUpdateUsers(item, procs, own).map((p) => p.pid);
+	assert.deepEqual(ids(UPDATE()), [10]);
+	assert.deepEqual(ids(UPDATE({ id: "npm:pi-lens", name: "pi-lens" })), []);
+	assert.deepEqual(ids(UPDATE({ id: "family:idu-pi", name: "idu-pi" })), [11], "its MCP server uses it; PODA's own process and PODA's idu_do server do not count");
+	assert.deepEqual(ids(UPDATE({ id: "family:idu-pi", name: "idu-pi" }), 99), [11, 12]);
+	assert.deepEqual(ids(UPDATE({ id: "family:engram", name: "engram" })), [14]);
+	assert.deepEqual(ids(UPDATE({ id: "winget:GitHub.cli", name: "GitHub CLI" })), [15]);
+	assert.deepEqual(ids(UPDATE({ id: "winget:OpenJS.NodeJS.LTS", name: "Node.js LTS" })), [10, 11, 13]);
+	assert.deepEqual(ids(UPDATE({ id: "winget:Anthropic.Claude", name: "Claude" })), [17], "the desktop app, not Claude Code");
+	assert.deepEqual(parsePodaProcesses('{"pid":4,"name":"a.exe","exePath":"","commandLine":""}'), [PROC(4, "a.exe")]);
+	assert.deepEqual(parsePodaProcesses(""), []);
+});
+
+test("PODA terminal: a requested update waits while it is in use, installs once it is free, and is applied only when the list says so", async () => {
+	const { port, state } = fakeUpdates([UPDATE()], { checkedAt: new Date().toISOString() });
+	const events: string[] = [];
+	let clock = Date.now();
+	const updater = new PodaUpdater(port, (text) => void events.push(text), () => undefined, { ownPid: 1, now: () => clock, recheckMs: 60_000 });
+	assert.equal(updater.pending().length, 1, "the saved list is shown before any check");
+	state.processes = [PROC(10, "node.exe", "node C:/npm/node_modules/@qwen-code/qwen-code/cli.js")];
+	const said = await updater.request("npm:@qwen-code/qwen-code");
+	assert.match(said, /está en uso \(node\.exe \(10\)\)\. La aplico en cuanto lo cierres/);
+	assert.equal(state.runs.length, 0);
+	assert.equal(updater.state("npm:@qwen-code/qwen-code")!.kind, "waiting");
+	state.processes = [];
+	await updater.tick();
+	assert.equal(state.runs.length, 0, "looked at again only after the wait");
+	clock += 61_000;
+	await updater.tick();
+	assert.deepEqual(state.runs, [{ kind: "npm", args: ["install", "-g", "@qwen-code/qwen-code@0.30.6"] }]);
+	assert.deepEqual(updater.state("npm:@qwen-code/qwen-code"), { kind: "applied", version: "0.30.6" });
+	assert.equal(updater.pending().length, 0);
+	assert.match(events.join("\n"), /@qwen-code\/qwen-code quedó en 0\.30\.6/);
+	assert.equal(state.logged.length, 1);
+	assert.equal(state.logged[0]!.ok, true);
+});
+
+test("PODA terminal: an install that ends well but leaves the old version is not called applied, and a failed one says why", async () => {
+	const { port, state } = fakeUpdates([UPDATE()], { checkedAt: new Date().toISOString() });
+	state.afterInstall = (current) => current;
+	const events: string[] = [];
+	const updater = new PodaUpdater(port, (text) => void events.push(text), () => undefined, { ownPid: 1 });
+	await updater.request("npm:@qwen-code/qwen-code");
+	assert.equal(updater.state("npm:@qwen-code/qwen-code")!.kind, "failed");
+	assert.match(events.join("\n"), /terminó bien, pero sigue en 0\.14\.5/);
+	state.installResult = { ok: false, output: "npm error\nEBUSY: resource busy" };
+	await updater.request("npm:@qwen-code/qwen-code");
+	assert.match(podaUpdateStateText(updater.state("npm:@qwen-code/qwen-code")), /falló: EBUSY/);
+	const manual = new PodaUpdater(fakeUpdates([UPDATE({ id: "npm-pin:ctx", name: "ctx", update: null, notes: ["sube la versión en el archivo"] })], { checkedAt: new Date().toISOString() }).port, () => undefined, () => undefined);
+	assert.match(await manual.request("npm-pin:ctx"), /se actualiza a mano: sube la versión/);
+});
+
+test("PODA terminal: automatic mode applies only what idu-pi found compatible, and an old list is checked again at the start", async () => {
+	const review = UPDATE({ id: "npm:pi-lens", name: "pi-lens", update: ["npm", "install", "-g", "pi-lens@4.6.2"], latest: "4.6.2" });
+	const compatible = fakeUpdates([UPDATE(), review], { verdict: "compatible", auto: true, checkedAt: new Date(Date.now() - 5 * 3600_000).toISOString() });
+	const updater = new PodaUpdater(compatible.port, () => undefined, () => undefined, { ownPid: 1 });
+	assert.equal(updater.auto, true);
+	await updater.tick();
+	assert.equal(compatible.state.checks >= 1, true, "a list older than 4 h is read again");
+	assert.equal(compatible.state.runs.length, 2);
+
+	const notSure = fakeUpdates([UPDATE()], { verdict: "review", auto: true, checkedAt: new Date(Date.now() - 5 * 3600_000).toISOString() });
+	const cautious = new PodaUpdater(notSure.port, () => undefined, () => undefined, { ownPid: 1 });
+	await cautious.tick();
+	assert.deepEqual(notSure.state.previews, ["npm:@qwen-code/qwen-code"]);
+	assert.equal(notSure.state.runs.length, 0, "review is the user's decision");
+
+	const off = fakeUpdates([UPDATE()], { verdict: "compatible", checkedAt: new Date(Date.now() - 5 * 3600_000).toISOString() });
+	await new PodaUpdater(off.port, () => undefined, () => undefined, { ownPid: 1 }).tick();
+	assert.equal(off.state.runs.length, 0, "manual by default");
+	assert.equal(off.state.previews.length, 0);
+});
+
+test("PODA terminal: /actualizaciones lists what is pending, opens an item's actions, and leaving waits for an install instead of cutting it", async () => {
+	const fake = fakeUpdates([UPDATE({ usedBy: ["mcp engram (claude)"] }), UPDATE({ id: "npm-pin:ctx", name: "ctx", update: null, notes: ["a mano"] })], { checkedAt: new Date().toISOString() });
+	const h = harness({ updates: fake.port });
+	assert.ok(PODA_COMMANDS.some(([command]) => command === "/actualizaciones"));
+	await h.say("/update");
+	const picker = h.chat().picker!;
+	assert.match(picker.title, /Actualizaciones · 2 pendientes de 47/);
+	assert.deepEqual(picker.items.map((item) => item.id), ["__check", "__auto", "npm:@qwen-code/qwen-code", "npm-pin:ctx"]);
+	assert.match(picker.items[2]!.label, /@qwen-code\/qwen-code {2}0\.14\.5 → 0\.30\.6/);
+	assert.match(picker.items[2]!.detail, /lo usa: mcp engram \(claude\)/);
+	assert.match(picker.items[3]!.detail, /a mano/);
+	await h.app.press(undefined, { name: "down" });
+	await h.app.press(undefined, { name: "down" });
+	await h.app.press("\r", { name: "return" });
+	assert.equal(h.chat().picker!.kind, "update");
+	assert.deepEqual(h.chat().picker!.items.map((item) => item.id), ["notes", "preview", "apply", "back"]);
+	await h.app.press("\r", { name: "return" });
+	await h.settle();
+	await h.settle();
+	assert.match(h.chat().viewer!.lines.join("\n"), /- cambio/);
+
+	let release: () => void = () => undefined;
+	fake.state.holdInstall = new Promise<void>((done) => (release = done));
+	await h.app.press(undefined, { name: "escape" });
+	await h.say("/actualizaciones");
+	await h.app.press(undefined, { name: "down" });
+	await h.app.press(undefined, { name: "down" });
+	await h.app.press("\r", { name: "return" });
+	await h.app.press(undefined, { name: "down" });
+	await h.app.press(undefined, { name: "down" });
+	await h.app.press("\r", { name: "return" });
+	for (let i = 0; i < 5; i += 1) await h.settle();
+	assert.equal(fake.state.runs.length, 1, "applied");
+	await h.app.press(undefined, { name: "escape" });
+	await h.say("/salir");
+	assert.match(h.app.state.notice ?? "", /Esperando a que termine de instalarse @qwen-code\/qwen-code/);
+	assert.equal(h.count().quits, 0, "not while it installs");
+	release();
+	for (let i = 0; i < 10; i += 1) await h.settle();
+	assert.equal(h.count().quits, 1);
+});
+
+test("PODA terminal: a newer version does not inherit the verdict of the one that was checked", async () => {
+	const fake = fakeUpdates([UPDATE()], { verdict: "compatible", auto: true, checkedAt: new Date(Date.now() - 5 * 3600_000).toISOString() });
+	fake.state.processes = [PROC(10, "node.exe", "node C:/npm/node_modules/@qwen-code/qwen-code/cli.js")];
+	const updater = new PodaUpdater(fake.port, () => undefined, () => undefined, { ownPid: 1 });
+	await updater.tick();
+	assert.equal(updater.state("npm:@qwen-code/qwen-code")!.kind, "waiting", "compatible, but in use");
+	fake.state.items = [UPDATE({ latest: "0.31.0", update: ["npm", "install", "-g", "@qwen-code/qwen-code@0.31.0"] })];
+	fake.state.processes = [];
+	fake.state.previews.length = 0;
+	await updater.check(true);
+	assert.deepEqual(fake.state.previews, ["npm:@qwen-code/qwen-code"], "the new version is checked again before it is queued");
+	assert.deepEqual(fake.state.runs, [{ kind: "npm", args: ["install", "-g", "@qwen-code/qwen-code@0.31.0"] }]);
+});
+
+test("PODA terminal: two requests never install at the same time, and nothing starts after PODA stops", async () => {
+	const second = UPDATE({ id: "npm:pi-lens", name: "pi-lens", update: ["npm", "install", "-g", "pi-lens@4.6.2"], latest: "4.6.2" });
+	const fake = fakeUpdates([UPDATE(), second], { checkedAt: new Date().toISOString() });
+	let release: () => void = () => undefined;
+	fake.state.holdProcesses = new Promise<void>((done) => (release = done));
+	const updater = new PodaUpdater(fake.port, () => undefined, () => undefined, { ownPid: 1 });
+	const a = updater.request("npm:@qwen-code/qwen-code");
+	const b = updater.request("npm:pi-lens");
+	let running = 0;
+	let most = 0;
+	const run = fake.port.run;
+	fake.port.run = async (plan) => {
+		running += 1;
+		most = Math.max(most, running);
+		await new Promise((done) => setTimeout(done, 5));
+		running -= 1;
+		return run(plan);
+	};
+	release();
+	await Promise.all([a, b]);
+	assert.equal(fake.state.runs.length, 2);
+	assert.equal(most, 1, "one install at a time");
+
+	const late = fakeUpdates([UPDATE()], { checkedAt: new Date().toISOString() });
+	let free: () => void = () => undefined;
+	late.state.holdProcesses = new Promise<void>((done) => (free = done));
+	const stopping = new PodaUpdater(late.port, () => undefined, () => undefined, { ownPid: 1 });
+	const asked = stopping.request("npm:@qwen-code/qwen-code");
+	await new Promise((done) => setImmediate(done));
+	assert.equal(stopping.working, true, "quitting has to wait while the processes are read");
+	stopping.stop();
+	free();
+	await asked;
+	await stopping.idle();
+	assert.equal(late.state.runs.length, 0, "stopped between reading the processes and installing");
+});
+
+test("PODA terminal: a list of processes that cannot be read keeps everything waiting, and a verdict that arrives late is not kept", async () => {
+	const fake = fakeUpdates([UPDATE()], { checkedAt: new Date().toISOString() });
+	fake.port.processes = async () => [];
+	const updater = new PodaUpdater(fake.port, () => undefined, () => undefined, { ownPid: 1 });
+	assert.match(await updater.request("npm:@qwen-code/qwen-code"), /está en uso \(no pude ver los procesos/);
+	assert.equal(fake.state.runs.length, 0);
+
+	const slow = fakeUpdates([UPDATE()], { verdict: "compatible", checkedAt: new Date().toISOString() });
+	let answer: () => void = () => undefined;
+	const preview = slow.port.preview;
+	slow.port.preview = async (id) => {
+		await new Promise<void>((done) => (answer = done));
+		return preview(id);
+	};
+	const checker = new PodaUpdater(slow.port, () => undefined, () => undefined, { ownPid: 1 });
+	const asked = checker.preview("npm:@qwen-code/qwen-code");
+	slow.state.items = [UPDATE({ latest: "0.31.0", update: ["npm", "install", "-g", "@qwen-code/qwen-code@0.31.0"] })];
+	await checker.check(true);
+	answer();
+	await asked;
+	assert.equal(checker.state("npm:@qwen-code/qwen-code"), undefined, "the verdict was about 0.30.6, and the list now says 0.31.0");
+});
+
+test("PODA terminal: an update needs an exact version, a list from idu-pi is taken field by field, and an install that cannot be confirmed is not applied", async () => {
+	for (const latest of ["latest", "next", "1", "1.2", "1.2.x"]) assert.equal(planPodaUpdate(UPDATE({ latest, update: ["npm", "install", "-g", `@qwen-code/qwen-code@${latest}`] })), null, latest);
+	assert.ok(planPodaUpdate(UPDATE({ latest: "0.3.0-rc.4", update: ["npm", "install", "-g", "@qwen-code/qwen-code@0.3.0-rc.4"] })));
+	assert.deepEqual(podaUpdateItems([{ id: "npm:x", name: "x", usedBy: "no es lista", notes: [1, "a"], update: ["npm", 3] }, { id: "mal id con espacios", name: "y" }, null]), [
+		{ id: "npm:x", name: "x", kind: "?", source: "?", installed: null, latest: null, updateAvailable: null, usedBy: [], update: null, status: "ok", notesUrl: null, notes: ["a"] },
+	]);
+	assert.throws(() => podaUpdateItems(undefined), /no devolvió una lista/);
+	const fake = fakeUpdates([UPDATE()], { checkedAt: new Date().toISOString() });
+	const check = fake.port.check;
+	let checks = 0;
+	fake.port.check = async () => {
+		checks += 1;
+		if (fake.state.runs.length > 0) throw new Error("sin red");
+		return check();
+	};
+	const updater = new PodaUpdater(fake.port, () => undefined, () => undefined, { ownPid: 1 });
+	await updater.request("npm:@qwen-code/qwen-code");
+	assert.equal(updater.state("npm:@qwen-code/qwen-code")!.kind, "failed");
+	assert.match(podaUpdateStateText(updater.state("npm:@qwen-code/qwen-code")), /no pude confirmarlo/);
+	assert.equal(checks, 1);
+});
+
+test("PODA terminal: a verdict about another version, an older read of the list, and turning automatic mode off do not install anything", async () => {
+	const fake = fakeUpdates([UPDATE()], { verdict: "compatible", checkedAt: new Date().toISOString() });
+	const preview = fake.port.preview;
+	fake.port.preview = async (id) => ({ ...(await preview(id)), to: "0.31.0" });
+	const updater = new PodaUpdater(fake.port, () => undefined, () => undefined, { ownPid: 1 });
+	assert.match(podaUpdateStateText(await updater.preview("npm:@qwen-code/qwen-code")), /idu-pi comprobó 0\.31\.0, no 0\.30\.6/);
+
+	const lists = fakeUpdates([UPDATE()], { checkedAt: new Date().toISOString() });
+	let slow: () => void = () => undefined;
+	const check = lists.port.check;
+	let calls = 0;
+	lists.port.check = async () => {
+		calls += 1;
+		const snapshot = await check();
+		if (calls === 1) await new Promise<void>((done) => (slow = done));
+		return snapshot;
+	};
+	const reader = new PodaUpdater(lists.port, () => undefined, () => undefined, { ownPid: 1 });
+	const old = reader.check(true);
+	await new Promise((done) => setImmediate(done));
+	await reader.request("npm:@qwen-code/qwen-code");
+	assert.equal(reader.pending().length, 0, "applied and confirmed");
+	slow();
+	await old;
+	assert.equal(reader.pending().length, 0, "the read that started before the install does not bring it back");
+
+	const auto = fakeUpdates([UPDATE()], { verdict: "compatible", auto: true, checkedAt: new Date(Date.now() - 5 * 3600_000).toISOString() });
+	auto.state.processes = [PROC(10, "node.exe", "node C:/npm/node_modules/@qwen-code/qwen-code/cli.js")];
+	const automatic = new PodaUpdater(auto.port, () => undefined, () => undefined, { ownPid: 1, recheckMs: 0 });
+	await automatic.tick();
+	assert.equal(automatic.queued("npm:@qwen-code/qwen-code"), true);
+	automatic.setAuto(false);
+	assert.equal(automatic.queued("npm:@qwen-code/qwen-code"), false, "what automatic mode queued leaves with it");
+	auto.state.processes = [];
+	await automatic.tick();
+	assert.equal(auto.state.runs.length, 0);
+	assert.deepEqual(podaUpdateUsers(UPDATE(), [PROC(20, "node.exe", "")], 1).map((p) => p.pid), [20], "a node that cannot be read may be running it");
+	for (const latest of ["1.2.3-rc..1", "01.02.03", "1.2.3+a+b", "1.2.3-01"]) assert.equal(planPodaUpdate(UPDATE({ latest, update: ["npm", "install", "-g", `@qwen-code/qwen-code@${latest}`] })), null, latest);
 });

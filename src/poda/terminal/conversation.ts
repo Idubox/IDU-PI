@@ -13,6 +13,7 @@ import { EMPTY_PODA_EDITOR, editPodaInput, parsePodaChatInput, podaTypedText } f
 import type { PodaInfoPort } from "./info.js";
 import { PODA_CLI_REFUSALS, PODA_DEFAULT_ORCHESTRATOR, type PodaOrchestratorCall, type PodaOrchestratorPort, podaEffortsFor, podaModelsFor } from "./orchestrator.js";
 import type { PodaInsightCall, PodaInsightPort } from "./insight.js";
+import { planPodaUpdate, podaUpdateStateText, type PodaUpdater } from "./updates.js";
 import type { PodaMouseEvent } from "./input.js";
 import { selectedText, type PodaChatEntry, type PodaChatState, type PodaHitAction, type PodaLayout, type PodaMenu, type PodaPaneName, type PodaPicker, type PodaPickerItem, type PodaPoint } from "./render.js";
 
@@ -45,6 +46,8 @@ export interface PodaConversationDeps {
 	readonly guardOk: () => boolean;
 	/** The summary and the next message: optional, so that the conversation works without it. */
 	readonly insight?: PodaInsightPort;
+	/** Updates of what PODA uses. Optional: without it, /actualizaciones says so. */
+	readonly updates?: Pick<PodaUpdater, "feed" | "auto" | "checking" | "pending" | "state" | "item" | "check" | "setAuto" | "notes" | "preview" | "request" | "cancel" | "queued">;
 }
 
 export const PODA_COMMANDS: readonly (readonly [string, string])[] = [
@@ -68,6 +71,8 @@ export const PODA_COMMANDS: readonly (readonly [string, string])[] = [
 	["/capsula", "Ver la sesión limpia"],
 	["/nueva", "Sesión nueva: limpia la conversación"],
 	["/limpia", "Cápsula limpia de los especialistas"],
+	["/actualizaciones", "Actualizaciones de lo que usa PODA: novedades, comprobar, aplicar, automático"],
+	["/update", "Igual que /actualizaciones"],
 	["/estado", "CLIs y flota de idu-pi"],
 	["/cuota", "Cuota por CLI (sin lectura reciente gasta una llamada pequeña)"],
 	["/sesiones", "Sesiones de idu-pi de todas tus carpetas"],
@@ -87,6 +92,16 @@ const message = (err: unknown): string => (err instanceof Error ? err.message : 
 /** The most that can be typed or pasted. Everything below is compared with the registered keys in full. */
 const MAX_INPUT_CHARS = 200_000;
 const now = (): string => new Date().toISOString();
+/** "hace 5 min", "hace 2 h", "hace 3 días". */
+export function ago(atMs: number, nowMs = Date.now()): string {
+	const minutes = Math.max(0, Math.round((nowMs - atMs) / 60_000));
+	if (!Number.isFinite(minutes)) return "hace un momento";
+	if (minutes < 1) return "hace un momento";
+	if (minutes < 60) return `hace ${minutes} min`;
+	const hours = Math.round(minutes / 60);
+	if (hours < 48) return `hace ${hours} h`;
+	return `hace ${Math.round(hours / 24)} días`;
+}
 const bare = (model: string): string => model.replace(/^[^/]+\//, "");
 
 export class PodaConversation {
@@ -551,8 +566,9 @@ export class PodaConversation {
 
 	// ── lists to choose from ────────────────────────────────────────────────
 
-	private openPicker(kind: PodaPicker["kind"]): void {
-		if (this.chat.pending) return this.host.notify("Espera a que termine lo que está en marcha.");
+	private openPicker(kind: PodaPicker["kind"], keepIndex = false): void {
+		// The updates do not touch the orchestrator: they can be looked at while it works.
+		if (this.chat.pending && kind !== "updates" && kind !== "update") return this.host.notify("Espera a que termine lo que está en marcha.");
 		const { orchestrator: o, clis, agents } = this.chat;
 		let items: PodaPickerItem[];
 		let title: string;
@@ -595,6 +611,12 @@ export class PodaConversation {
 			hint = "↑↓ mover   Enter retomar esa sesión   Esc cerrar";
 			this.lastSessions = found.map((session) => ({ id: session.id, origin: session.origin }));
 			items = found.map((session) => ({ id: session.id, label: `${localStamp(session.modifiedAt)}  ${session.id.slice(0, 8)}`, detail: `${session.origin === "cli" ? "[en la CLI] " : ""}${session.title}`, tone: session.id === this.orchestratorSession ? "good" : "plain" }));
+		} else if (kind === "updates" || kind === "update") {
+			const built = kind === "updates" ? this.updatesList() : this.updateActions();
+			// An item that left the list (applied, or no longer pending) takes its actions with it: back to the list.
+			if (!built) return kind === "update" ? this.openPicker("updates") : undefined;
+			({ title, items, hint } = built);
+			if (keepIndex && this.chat.picker?.kind === kind) index = Math.min(this.chat.picker.index, Math.max(0, items.length - 1));
 		} else {
 			title = `Flota IDU-PI · ${agents.length} perfiles`;
 			filterable = true;
@@ -657,9 +679,106 @@ export class PodaConversation {
 			void this.deps.info.diff(this.deps.workingDir, id).then((text) => this.openViewer(`diff · ${id}`, text), (err) => this.say("error", message(err)));
 		} else if (picker.kind === "sessions") {
 			this.resume(id);
+		} else if (picker.kind === "updates" || picker.kind === "update") {
+			this.chooseUpdate(picker.kind, id);
 		} else {
 			this.sendMessage(id, "");
 		}
+	}
+
+	// ── updates ─────────────────────────────────────────────────────────────
+
+	/** The item whose actions are open. */
+	private updateTarget: string | null = null;
+
+	/** Draws the list of updates again when something in it changed, keeping the place. */
+	public refreshUpdates(): void {
+		const kind = this.chat.picker?.kind;
+		if (kind === "updates" || kind === "update") this.openPicker(kind, true);
+	}
+
+	private updatesList(): { title: string; items: PodaPickerItem[]; hint: string } | null {
+		const updates = this.deps.updates;
+		if (!updates) return null;
+		const pending = updates.pending();
+		const checked = updates.feed ? ago(Date.parse(updates.feed.checkedAt)) : null;
+		const items: PodaPickerItem[] = [
+			{ id: "__check", label: "↻ Buscar actualizaciones", detail: updates.checking ? "buscando…" : checked ? `revisado ${checked}` : "nunca revisado", tone: "plain" },
+			{ id: "__auto", label: `${updates.auto ? "●" : "○"} Actualizar automáticamente (solo compatibles)`, detail: updates.auto ? "sí: cada una cuando nada la use" : "no: tú decides cada una", tone: updates.auto ? "good" : "dim" },
+			...pending.map((item): PodaPickerItem => {
+				const state = updates.state(item.id);
+				const text = podaUpdateStateText(state) || (updates.queued(item.id) ? "en cola" : !planPodaUpdate(item) ? "a mano" : "");
+				return {
+					id: item.id,
+					label: `${item.name}  ${item.installed ?? "?"} → ${item.latest ?? "?"}`,
+					detail: [item.status === "broken" ? "roto" : item.kind, item.usedBy.length ? `lo usa: ${item.usedBy.join(", ")}` : "", text].filter(Boolean).join(" · "),
+					tone: item.status === "broken" || state?.kind === "failed" ? "warn" : state?.kind === "applied" || (state?.kind === "verdict" && state.verdict === "compatible") ? "good" : "plain",
+				};
+			}),
+		];
+		return { title: `Actualizaciones · ${pending.length} pendientes${updates.feed ? ` de ${updates.feed.tracked}` : ""}`, items, hint: "↑↓ mover   Enter elegir   Esc cerrar" };
+	}
+
+	private updateActions(): { title: string; items: PodaPickerItem[]; hint: string } | null {
+		const item = this.updateTarget ? this.deps.updates?.item(this.updateTarget) : undefined;
+		if (!this.deps.updates || !item) return null;
+		const plan = planPodaUpdate(item);
+		const queued = this.deps.updates.queued(item.id);
+		const items: PodaPickerItem[] = [
+			{ id: "notes", label: "Ver novedades", detail: item.notesUrl ?? "notas de la versión entre la instalada y la nueva", tone: "plain" },
+			{ id: "preview", label: "Comprobar compatibilidad", detail: "idu-pi instala la nueva en una carpeta temporal y compara lo que le pasa a la CLI", tone: "plain" },
+			plan
+				? queued
+					? { id: "cancel", label: "Quitar de la cola", detail: podaUpdateStateText(this.deps.updates.state(item.id)) || "en cola", tone: "warn" }
+					: { id: "apply", label: "Aplicar", detail: `${(item.update ?? []).join(" ")} · si está en uso, espera a que lo cierres`, tone: "good" }
+				: { id: "manual", label: "Se actualiza a mano", detail: item.notes.join(" · ") || "idu-pi no tiene un comando para esta", tone: "dim" },
+			{ id: "back", label: "← Volver", detail: "", tone: "dim" },
+		];
+		const state = podaUpdateStateText(this.deps.updates.state(item.id));
+		return { title: `${item.name}  ${item.installed ?? "?"} → ${item.latest ?? "?"}${state ? ` · ${state}` : ""}`, items, hint: "↑↓ mover   Enter elegir   Esc cerrar" };
+	}
+
+	private chooseUpdate(kind: "updates" | "update", id: string): void {
+		const updates = this.deps.updates;
+		if (!updates) return;
+		if (kind === "updates") {
+			if (id === "__check") {
+				void updates.check();
+				return this.openPicker("updates");
+			}
+			if (id === "__auto") {
+				updates.setAuto(!updates.auto);
+				return this.openPicker("updates");
+			}
+			this.updateTarget = id;
+			return this.openPicker("update");
+		}
+		const target = this.updateTarget;
+		const item = target ? updates.item(target) : undefined;
+		if (id === "back" || !target || !item) return this.openPicker("updates");
+		if (id === "notes") {
+			this.openViewer(`novedades · ${item.name}`, "Leyendo…");
+			return void updates.notes(target).then((text) => this.openViewer(`novedades · ${item.name} ${item.installed ?? "?"} → ${item.latest ?? "?"}`, text), (err) => this.say("error", message(err)));
+		}
+		if (id === "preview") {
+			this.host.notify(`Comprobando ${item.name}… puede tardar: instala la nueva en una carpeta temporal.`);
+			void updates.preview(target).then((state) => this.say(state.kind === "failed" ? "error" : "system", `${item.name} ${item.latest ?? ""}: ${podaUpdateStateText(state)}`));
+			return this.openPicker("update");
+		}
+		if (id === "apply") {
+			void updates.request(target).then((text) => this.say("system", text));
+			return this.openPicker("update");
+		}
+		if (id === "cancel") {
+			this.host.notify(updates.cancel(target) ? `${item.name} salió de la cola.` : `${item.name} ya no estaba en la cola.`);
+			return this.openPicker("update");
+		}
+		return this.openPicker("update");
+	}
+
+	/** What the updates say by themselves: an install that ended, a check that found something new. */
+	public announce(text: string, kind: "system" | "error"): void {
+		this.say(kind, text);
 	}
 
 	private openRun(run: PodaChatState["runs"][number]): void {
@@ -820,6 +939,13 @@ export class PodaConversation {
 				return this.host.openMissions();
 			case "claves":
 				return this.host.openKeys();
+			case "actualizaciones":
+			case "actualizacion":
+			case "actualizar":
+			case "update":
+			case "updates":
+				if (!this.deps.updates) return this.say("system", "Este PODA no tiene con qué buscar actualizaciones.");
+				return this.openPicker("updates");
 			case "salir":
 				return this.host.quit();
 			case "ayuda":
