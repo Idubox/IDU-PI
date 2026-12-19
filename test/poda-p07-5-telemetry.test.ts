@@ -57,8 +57,25 @@ async function settle(usage: string | null, cancel = false): Promise<Settled> {
 	return (await run([{ lines: usageLines(usage, !cancel), cancel }])).at(-1)!;
 }
 
-/** Sends one request per answer to one broker, in order, and returns every accounting record. */
+/** The broker could not take its port and ended before it was ready: nothing was sent to it yet. */
+class BrokerDidNotStart extends Error {}
+
+/**
+ * Sends one request per answer to one broker, in order, and returns every accounting record.
+ * The broker's port is found free and then released, so another process may take it first: only a broker that ended
+ * with EADDRINUSE before it was ready is tried again, on a new port. Any other failure to start fails the test.
+ */
 async function run(answers: readonly Answer[], options: RunOptions = {}): Promise<Settled[]> {
+	for (let attempt = 1; ; attempt += 1) {
+		try {
+			return await runOnce(answers, options);
+		} catch (err) {
+			if (!(err instanceof BrokerDidNotStart) || attempt >= 3) throw err;
+		}
+	}
+}
+
+async function runOnce(answers: readonly Answer[], options: RunOptions = {}): Promise<Settled[]> {
 	const dir = mkdtempSync(join(tmpdir(), "poda-telemetry-"));
 	let served = 0;
 	const provider = createHttpServer((req, res) => {
@@ -100,12 +117,17 @@ async function run(answers: readonly Answer[], options: RunOptions = {}): Promis
 			...process.env, PODA_BROKER_CONFIG: paths.config, PODA_BROKER_STATE: paths.state, PODA_BROKER_CONTROL: paths.control,
 			FAKE_PROVIDER_PORT: String((proxy.address() as AddressInfo).port), FAKE_ACTIVATION: ACTIVATION,
 		},
-		stdio: ["pipe", "pipe", "inherit"],
+		stdio: ["pipe", "pipe", "pipe"],
+	});
+	let stderr = "";
+	child.stderr.on("data", (chunk: Buffer) => {
+		stderr += chunk.toString("utf8");
+		process.stderr.write(chunk);
 	});
 	const closed = new Promise((resolve) => child.once("close", resolve));
 	try {
 		child.stdin.write("fake-credential\n");
-		await Promise.race([new Promise((resolve) => child.stdout.once("data", resolve)), closed.then(() => Promise.reject(new Error("the broker did not start")))]);
+		await Promise.race([new Promise((resolve) => child.stdout.once("data", resolve)), closed.then(() => Promise.reject(/\bEADDRINUSE\b/.test(stderr) ? new BrokerDidNotStart("the broker's port was taken") : new Error("the broker did not start")))]);
 		const accounting = join(paths.state, "accounting.jsonl");
 		const records = () => (existsSync(accounting) ? readFileSync(accounting, "utf8").split("\n").slice(0, -1) : []);
 		for (const answer of answers) {

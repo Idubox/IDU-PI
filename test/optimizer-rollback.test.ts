@@ -121,7 +121,8 @@ test("genuine post-promotion regression detects missing backup safely, executes 
 		writeFileSync(backupPath, JSON.stringify(oldProfiles, null, 2), "utf8");
 		writeFileSync(profilesPath, JSON.stringify(promotedProfiles, null, 2), "utf8");
 
-		const promotedAt = Date.parse("2026-12-05T12:00:00.000Z");
+		// Relative to now: the re-promotion check reads the real clock, and a fixed date let the 14-day suppression expire.
+		const promotedAt = Date.now() - 2 * 86_400_000;
 		writeFileSync(
 			join(optDir, "cooldowns.json"),
 			JSON.stringify({
