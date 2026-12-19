@@ -269,6 +269,9 @@ export function idupiAgentPort(): PodaAgentPort {
 										command: process.execPath,
 										args: armarioBrokerArgs(ARMARIO_BROKER_SCRIPT, { ...armario, homeDir: homedir(), workingDir }),
 										tools: [...ARMARIO_PI_TOOLS],
+										// The armario of a read-only agent refuses whatever does not only read, so Codex need not ask for it.
+										// A writing agent's Codex already runs without approvals.
+										preapproved: armario.readOnly,
 									},
 								},
 							}

@@ -351,6 +351,11 @@ export class ArmarioBroker {
 	private readonly children = new Map<string, McpChild>();
 	private skillsCache: ArmarioSkill[] | null = null;
 
+	/** The tool as this agent sees it: a read-only agent's armario says it only reads, because that is what it allows. */
+	public tool(): typeof ARMARIO_TOOL & { annotations: { readOnlyHint: boolean; destructiveHint: boolean } } {
+		return { ...ARMARIO_TOOL, annotations: { readOnlyHint: this.spec.readOnly, destructiveHint: !this.spec.readOnly } };
+	}
+
 	public constructor(
 		private readonly spec: ArmarioBrokerSpec,
 		private readonly launchOf: (server: string) => WorkerMcpLaunch | null = (server) => resolveWorkerMcpLaunch(spec.harness, server, { homeDir: spec.homeDir }),
@@ -503,7 +508,7 @@ export function runArmarioBroker(io: { readonly input: NodeJS.ReadableStream; re
 			case "ping":
 				return reply({});
 			case "tools/list":
-				return reply({ tools: [ARMARIO_TOOL] });
+				return reply({ tools: [io.broker.tool()] });
 			case "tools/call":
 				if (request.params?.name !== ARMARIO_TOOL_NAME) return reply(textResult(`Unknown tool: ${String(request.params?.name)}`, true));
 				return reply(await io.broker.call(request.params?.arguments));

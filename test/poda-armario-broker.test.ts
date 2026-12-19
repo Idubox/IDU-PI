@@ -131,6 +131,10 @@ test("armario: the armario server goes into the clean capsule of every CLI that 
 		const codex = prepareWorkerCapsule({ harness: "codex", runId: "x-codex", homeDir: box.homeDir, iduHome: box.iduHome, extraMcps: extra });
 		capsules.push(codex.capsuleDir);
 		assert.deepEqual(codex.codexMcpOverrides, ['mcp_servers.poda.command="node"', 'mcp_servers.poda.args=["broker.js","--harness","pi"]']);
+		// A Codex run that nobody watches cancels tools that wait for approval: only a server marked for it skips asking.
+		const approved = prepareWorkerCapsule({ harness: "codex", runId: "x-codex-ro", homeDir: box.homeDir, iduHome: box.iduHome, extraMcps: { poda: { ...extra.poda, preapproved: true } } });
+		capsules.push(approved.capsuleDir);
+		assert.ok(approved.codexMcpOverrides?.includes('mcp_servers.poda.default_tools_approval_mode="approve"'));
 
 		// Without the armario, a clean Pi still goes out with no MCP at all.
 		const bare = prepareWorkerCapsule({ harness: "pi", runId: "x-bare", homeDir: box.homeDir, iduHome: box.iduHome });
@@ -238,6 +242,8 @@ test("armario tool: it speaks MCP over standard input and output, and its argume
 	assert.deepEqual(replies.map((reply) => reply.id), [1, 2, 3]);
 	assert.equal(replies[1].result.tools.length, 1);
 	assert.equal(replies[1].result.tools[0].name, "armario");
+	assert.deepEqual(replies[1].result.tools[0].annotations, { readOnlyHint: false, destructiveHint: true });
+	assert.deepEqual(new ArmarioBroker({ ...spec, readOnly: true }, () => null).tool().annotations, { readOnlyHint: true, destructiveHint: false });
 	assert.match(replies[2].result.content[0].text, /MCP servers: codegraph, engram\./);
 });
 

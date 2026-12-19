@@ -157,7 +157,7 @@ export interface DelegateRequest {
 	 * Servers that are not the user's, such as PODA's armario, added to a stock capsule. `tools` stay usable by a
 	 * read-only Pi worker, whose tools are otherwise an allowlist.
 	 */
-	extraMcps?: Record<string, { command: string; args: string[]; tools?: string[] }>;
+	extraMcps?: Record<string, { command: string; args: string[]; tools?: string[]; preapproved?: boolean }>;
 	/**
 	 * When idu-pi moves the run to another CLI that lacks some of `allowedMcps`, start it without them instead of
 	 * refusing. The result's `capsule.resolvedMcps` says what it got.

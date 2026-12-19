@@ -575,6 +575,11 @@ export interface WorkerMcpLaunch {
 	args: string[];
 	env?: Record<string, string>;
 	cwd?: string;
+	/**
+	 * Codex: its tools run without asking. Only for a server that enforces its own limits, such as the armario of a
+	 * read-only agent; a run that nobody watches cancels every call that waits for approval.
+	 */
+	preapproved?: boolean;
 }
 
 /**
@@ -746,6 +751,7 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 				const seg = tomlKeySegment(name);
 				codexMcpOverrides.push(`mcp_servers.${seg}.command=${JSON.stringify(launch.command)}`);
 				codexMcpOverrides.push(`mcp_servers.${seg}.args=${JSON.stringify(launch.args)}`);
+				if (launch.preapproved) codexMcpOverrides.push(`mcp_servers.${seg}.default_tools_approval_mode="approve"`);
 			}
 
 			baseEnv.IDU_WORKER_ALLOWED_MCPS = resolvedMcps.join(",");

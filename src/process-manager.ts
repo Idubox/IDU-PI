@@ -503,7 +503,7 @@ export class CrossCliProcessManager {
 		let capsule: PreparedWorkerCapsule | undefined;
 		if (stockMode) {
 			const extraMcps = request.extraMcps
-				? Object.fromEntries(Object.entries(request.extraMcps).map(([name, launch]) => [name, { command: launch.command, args: launch.args }]))
+				? Object.fromEntries(Object.entries(request.extraMcps).map(([name, launch]) => [name, { command: launch.command, args: launch.args, ...(launch.preapproved ? { preapproved: true } : {}) }]))
 				: undefined;
 			capsule = prepareWorkerCapsule({
 				harness: canonicalHarness,
