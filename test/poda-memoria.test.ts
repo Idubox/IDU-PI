@@ -7,8 +7,8 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { ArmarioBroker } from "../src/poda/terminal/armario-broker.js";
 import { MEMORIA_PI_TOOLS, MEMORIA_SERVER, MEMORIA_TOOL_NAMES, memoriaAvailable, memoriaLaunch, withMemoria } from "../src/poda/memory/memoria-launch.js";
-import { getObservation, importFromEngram, memoriaContext, memoriaStats, openMemoria, searchMemoria, searchPrompts } from "../src/poda/memory/memoria.js";
-import { MEMORIA_TOOLS, MemoriaTools } from "../src/poda/memory/memoria-server.js";
+import { PODA_ID_BASE, getObservation, importFromEngram, memoriaContext, memoriaStats, openMemoria, searchMemoria, searchPrompts } from "../src/poda/memory/memoria.js";
+import { MEMORIA_TOOLS, MEMORIA_WRITE_TOOLS, MemoriaTools, parseMemoriaArgs, runMemoriaCli } from "../src/poda/memory/memoria-server.js";
 
 function sandbox(): { root: string; homeDir: string; iduHome: string; engram: string; project: string; cleanup: () => void } {
 	const root = mkdtempSync(join(tmpdir(), "poda-memoria-"));
@@ -254,6 +254,86 @@ test("the armario starts PODA's memoria itself, never from the user's configurat
 		assert.match(found.content[0]!.text, /Codex cancela herramientas/);
 	} finally {
 		await broker.close();
+		if (previous === undefined) delete process.env.IDU_HOME;
+		else process.env.IDU_HOME = previous;
+		box.cleanup();
+	}
+});
+
+test("an orchestrator's memoria saves, revises by topic, and never touches what came from Engram", () => {
+	const box = sandbox();
+	const engram = fakeEngram(box.engram);
+	const memoria = openMemoria(join(box.iduHome, "poda", "memoria.db"));
+	try {
+		const reader = new MemoriaTools(memoria, box.project, () => void importFromEngram(memoria, box.engram));
+		assert.deepEqual(reader.list().map((tool) => tool.name), [...MEMORIA_TOOL_NAMES], "an agent's memoria has no tool that saves");
+		assert.equal(reader.call("mem_save", { title: "x", content: "y" }).isError, true);
+
+		const writer = new MemoriaTools(memoria, box.project, () => void importFromEngram(memoria, box.engram), true);
+		assert.deepEqual(writer.list().map((tool) => tool.name), [...MEMORIA_TOOL_NAMES, ...MEMORIA_WRITE_TOOLS.map((tool) => tool.name)]);
+		assert.match(writer.call("mem_save", { title: "Memoria propia", content: "PODA guarda sola.", type: "decision", topic_key: "poda/memoria" }).content[0]!.text, new RegExp(`Saved memory ${PODA_ID_BASE} in idu-pi`));
+		assert.match(writer.call("mem_save", { title: "Memoria propia", content: "PODA guarda sola, revisado.", topic_key: "poda/memoria" }).content[0]!.text, new RegExp(`Revised memory ${PODA_ID_BASE}`), "the same topic is revised, not repeated");
+		const saved = getObservation(memoria, PODA_ID_BASE, "idu-pi");
+		assert.equal(saved?.content, "PODA guarda sola, revisado.");
+		assert.equal(saved?.type, "decision", "a revision without a type keeps it");
+		assert.match(writer.call("mem_save", { title: "Otra", content: "Sin tema." }).content[0]!.text, new RegExp(`Saved memory ${PODA_ID_BASE + 1}`));
+		assert.equal(writer.call("mem_save", { title: "x" }).isError, true);
+		assert.equal(writer.call("mem_save", { title: "x", content: "y".repeat(50_001) }).isError, true, "a log is not a memory");
+
+		// Engram's memories are Engram's to change; another project's are not this one's.
+		assert.match(writer.call("mem_update", { id: 1, content: "cambio" }).content[0]!.text, /copied from Engram/);
+		assert.equal(writer.call("mem_delete", { id: 4 }).isError, true);
+		assert.match(writer.call("mem_update", { id: PODA_ID_BASE + 1, title: "Otra, renombrada" }).content[0]!.text, /Updated/);
+		assert.equal(getObservation(memoria, PODA_ID_BASE + 1)?.title, "Otra, renombrada");
+		assert.match(writer.call("mem_update", { id: PODA_ID_BASE + 1, topic_key: "poda/memoria" }).content[0]!.text, /already has the topic/, "a topic names one memory");
+		assert.match(writer.call("mem_delete", { id: PODA_ID_BASE + 1 }).content[0]!.text, /Deleted/);
+		assert.equal(writer.call("mem_update", { id: PODA_ID_BASE + 1, title: "tarde" }).isError, true, "a deleted memory is not changed");
+		assert.equal(getObservation(memoria, PODA_ID_BASE + 1), null);
+
+		assert.match(writer.call("mem_session_summary", { content: "Cerramos el hito dos." }).content[0]!.text, /session summary/);
+		assert.match(writer.call("mem_context", {}).content[0]!.text, /Session summary: idu-pi/);
+		assert.match(writer.call("mem_save_prompt", { content: "guarda esto" }).content[0]!.text, new RegExp(`Kept prompt ${PODA_ID_BASE}`));
+		assert.match(writer.call("mem_search_prompts", { query: "guarda esto" }).content[0]!.text, /guarda esto/);
+
+		// An id in PODA's range found in Engram is not copied over PODA's memory.
+		engram.prepare("insert into observations (id, sync_id, type, title, content, project, created_at, updated_at) values (?, 'obs-big', 'x', 'Intrusa', 'No debe pisar.', 'idu-pi', '2026-12-19 16:00:00', '2026-12-19 16:00:00')").run(PODA_ID_BASE);
+		importFromEngram(memoria, box.engram);
+		assert.equal(getObservation(memoria, PODA_ID_BASE)?.title, "Memoria propia");
+
+		// A copy from Engram, even one that removes, leaves what PODA wrote as it was.
+		engram.prepare("delete from observations where id = 2").run();
+		assert.equal(importFromEngram(memoria, box.engram).removed, 1);
+		assert.equal(getObservation(memoria, PODA_ID_BASE)?.content, "PODA guarda sola, revisado.");
+		assert.equal(searchPrompts(memoria, "guarda esto", "idu-pi").length, 1);
+	} finally {
+		engram.close();
+		memoria.close();
+		box.cleanup();
+	}
+});
+
+test("poda memoria reads its arguments strictly", () => {
+	assert.deepEqual(parseMemoriaArgs(["--cwd", "--write"]), { command: "serve", workingDir: "--write", write: false }, "a folder named --write is a folder");
+	assert.deepEqual(parseMemoriaArgs(["serve", "--write", "--cwd", "C:/p"]), { command: "serve", workingDir: "C:/p", write: true });
+	assert.ok("error" in parseMemoriaArgs(["serve", "--writ"]));
+	assert.ok("error" in parseMemoriaArgs(["--cwd"]));
+	assert.ok("error" in parseMemoriaArgs(["--cwd", "a", "--cwd", "b"]));
+	assert.ok("error" in parseMemoriaArgs(["serve", "extra"]));
+	assert.ok("error" in parseMemoriaArgs(["serve", "--write", "--write"]));
+	assert.equal((parseMemoriaArgs([]) as { command: string }).command, "status", "nothing at all asks what it holds");
+});
+
+test("poda memoria tells what it holds and refuses what it does not know", async () => {
+	const box = sandbox();
+	const previous = process.env.IDU_HOME;
+	process.env.IDU_HOME = box.iduHome;
+	try {
+		const lines: string[] = [];
+		assert.equal(await runMemoriaCli(["status"], (line) => lines.push(line)), 0);
+		assert.equal(JSON.parse(lines[0]!).observations, 0);
+		assert.equal(await runMemoriaCli(["nope"], (line) => lines.push(line)), 2);
+		assert.match(lines[1]!, /Usage: poda memoria/);
+	} finally {
 		if (previous === undefined) delete process.env.IDU_HOME;
 		else process.env.IDU_HOME = previous;
 		box.cleanup();
