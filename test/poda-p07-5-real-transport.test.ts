@@ -202,7 +202,7 @@ test("P07.5 Pi executor labels real-provider mode without simulated/fictitious c
 
 test("P07.5 real transport exercises CONNECT/TLS/HTTP/SSE successfully and isolates failures, usage, timeouts and cancellation offline", async (t) => {
 	const dockerVersion = await podaDockerProbe();
-	if (dockerVersion.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
+	if (dockerVersion.code !== 0) return t.skip(dockerVersion.out);
 	const image = await resolveP07ImmutableLocalImage("node:24");
 	const missionDir = mkdtempSync(join(tmpdir(), "poda-real-transport-"));
 	const workerToken = "transport-worker-token-0123456789abcdef";
@@ -474,7 +474,7 @@ test("P07.5 real transport exercises CONNECT/TLS/HTTP/SSE successfully and isola
 
 test("P07.5 real transport pre-send proxy failure distinguishes attempt from sent request and releases the reservation", async (t) => {
 	const dockerVersion = await podaDockerProbe();
-	if (dockerVersion.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
+	if (dockerVersion.code !== 0) return t.skip(dockerVersion.out);
 	const image = await resolveP07ImmutableLocalImage("node:24");
 	const missionDir = mkdtempSync(join(tmpdir(), "poda-real-transport-presend-"));
 	const workerToken = "transport-worker-token-presend-0123456789";

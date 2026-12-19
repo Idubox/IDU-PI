@@ -68,7 +68,7 @@ function tmp(prefix: string): string {
 
 test("P07.4 Docker isolation helper: hardened create flags, local immutable image identity, and evaluator fail-closed", async (t) => {
 	const version = await podaDockerProbe();
-	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
+	if (version.code !== 0) return t.skip(version.out);
 	let image;
 	try {
 		image = await resolveP07ImmutableLocalImage("node:24");
@@ -102,7 +102,7 @@ test("P07.4 Docker isolation helper: hardened create flags, local immutable imag
 
 test("P07.4 real Docker isolation probe: identity/config, positive controls, negative canaries, network/socket/process limits, termination and cleanup", async (t) => {
 	const version = await podaDockerProbe();
-	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
+	if (version.code !== 0) return t.skip(version.out);
 	let evidence;
 	try {
 		evidence = await runP07DockerIsolationProbe({ rootDir: tmpdir() });
@@ -168,7 +168,7 @@ test("P07.4 real Docker isolation probe: identity/config, positive controls, neg
 
 test("P07.4 real isolated El Pellizco verifier: read-only mounts, no network/socket, valid pass, tampered cases rejected, cleanup", async (t) => {
 	const version = await podaDockerProbe();
-	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
+	if (version.code !== 0) return t.skip(version.out);
 	let evidence;
 	try {
 		evidence = await runP07IsolatedVerifierProbe({ rootDir: tmpdir() });
@@ -274,7 +274,7 @@ test("P07.4 offline fictitious inference transport: identity binding, streaming,
 
 test("P07.4 real Docker two-container fictitious transport: internal network, broker-only secret, streaming/accounting/cancel/cache, no worker internet", async (t) => {
 	const version = await podaDockerProbe();
-	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
+	if (version.code !== 0) return t.skip(version.out);
 	let ev;
 	try {
 		ev = await runP07DockerFakeTransportProbe({ rootDir: tmpdir() });

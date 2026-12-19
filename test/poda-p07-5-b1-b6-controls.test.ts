@@ -46,6 +46,7 @@ import { runPodaV01Mission } from "../src/poda/p07-5-mission-runtime.js";
 import type { QuotaSnapshot } from "../src/types.js";
 import type { P051CommandCodeBillingGateResult } from "../src/poda/p05-1-continuity-pilot.js";
 import { podaDockerProbe } from "./poda-docker-probe.js";
+import { unwrapCmdExecutable } from "../src/cmdline.js";
 
 const require = createRequire(import.meta.url);
 
@@ -742,7 +743,7 @@ test("H11 billing cycle reconciles every snapshot interval, separates attributio
 
 test("B2 broker real mode delivers credential via stdin, keeps it out of inspect/env/args/files and separates worker/proxy networks", async (t) => {
 	const version = await podaDockerProbe();
-	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
+	if (version.code !== 0) return t.skip(version.out);
 	const missionDir = mkdtempSync(join(tmpdir(), "poda-b2-broker-"));
 	const secret = "FAKE_CC_BROKER_SECRET_9f3a7c";
 	const activation = {
@@ -1156,7 +1157,13 @@ test("H13 Pi retries are explicitly disabled and effective configuration is veri
 	// Pi's own SettingsManager is read from the installed package: npm's global folder, wherever this machine keeps it.
 	const npmRoot = spawnSync(process.platform === "win32" ? "npm.cmd" : "npm", ["root", "-g"], { encoding: "utf8", shell: process.platform === "win32", timeout: 30_000 });
 	const piPackageDir = join((npmRoot.stdout ?? "").trim(), "@earendil-works", "pi-coding-agent").replace(/\\/g, "/");
-	if (npmRoot.status !== 0 || !existsSync(join(piPackageDir, "package.json"))) return t.skip("Pi package not installed");
+	if (npmRoot.status !== 0 || !existsSync(join(piPackageDir, "package.json"))) {
+		// Skipped only where Pi itself is absent; an installed Pi whose package cannot be found here fails.
+		const resolved = unwrapCmdExecutable("pi", ["--version"]);
+		const pi = spawnSync(resolved.command, resolved.args, { encoding: "utf8", timeout: 20_000, shell: false });
+		assert.equal((pi.error as NodeJS.ErrnoException | undefined)?.code, "ENOENT", `Pi is installed but its package was not found at ${piPackageDir}`);
+		return t.skip("Pi not installed");
+	}
 	const root = mkdtempSync(join(tmpdir(), "poda-h13-retry-"));
 	const executor = new PodaDockerPiExecutor({
 		missionId: "poda-h13-retry-unit",

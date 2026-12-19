@@ -168,7 +168,7 @@ async function runWireScenario(params: {
 
 test("Phase A/F real Pi + simulated OpenAI-compatible provider captures explicit off/low reasoning_effort and unsupported parameter omission", async (t) => {
 	const dockerVersion = await podaDockerProbe();
-	if (dockerVersion.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
+	if (dockerVersion.code !== 0) return t.skip(dockerVersion.out);
 	const scenarios: Array<{
 		effort: "off" | "low";
 		supports: boolean;
@@ -256,7 +256,7 @@ test("Phase A/F real Pi + simulated OpenAI-compatible provider captures explicit
 
 test("Phase E real Pi + simulated provider HTTP 400 is provider_error, not context zero and not functional success", async (t) => {
 	const dockerVersion = await podaDockerProbe();
-	if (dockerVersion.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
+	if (dockerVersion.code !== 0) return t.skip(dockerVersion.out);
 	const { result, modelsConfig } = await runWireScenario({
 		effort: "off",
 		supportsReasoningEffort: true,

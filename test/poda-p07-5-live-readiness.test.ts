@@ -382,7 +382,7 @@ test("P07.5 cumulative pre-turn budget guard stops exhausted turns/processes/tok
 
 test("P07.5 observer workspace closure builds with read-only dependencies and excludes protected verifiers", async (t) => {
 	const version = await podaDockerProbe();
-	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
+	if (version.code !== 0) return t.skip(version.out);
 	const output = mkdtempSync(join(tmpdir(), "poda-observer-workspace-"));
 	const sanitized = buildPodaSanitizedWorkspace({
 		sourceRepoRoot: process.cwd(),

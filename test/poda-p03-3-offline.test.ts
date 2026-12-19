@@ -648,6 +648,21 @@ test("P03.3 #7: Structural resolver realpath containment blocks symlinks and dir
 				}),
 			/Rejected out-of-bounds targetFileHint outside workspace boundary/i,
 		);
+		// A file that does not exist yet, under the link, is outside too: it is judged by the link it would be created in.
+		assert.throws(
+			() =>
+				resolveStructuralImpact({
+					workspacePath: ws,
+					targetSymbol: "targetFn",
+					targetFileHint: "src/escaped-dir/not-created-yet/new.mjs",
+					mode: "ast_only",
+				}),
+			/Rejected out-of-bounds targetFileHint outside workspace boundary/i,
+		);
+		// While a missing file inside the workspace is still accepted.
+		assert.doesNotThrow(() =>
+			resolveStructuralImpact({ workspacePath: ws, targetSymbol: "targetFn", targetFileHint: "src/not-created-yet.mjs", mode: "ast_only" }),
+		);
 	} finally {
 		safeRm(dir);
 	}

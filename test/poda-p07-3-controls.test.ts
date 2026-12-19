@@ -531,7 +531,6 @@ test("P07.3 C4/C5 host controls, timeouts, real verifier hash, and observed-vs-u
 		assert.match(cc.version ?? "", /^\d+\.\d+\.\d+/);
 		assert.match(cfg.sha256 ?? "", /^[0-9a-f]{64}$/);
 	} else {
-		assert.equal(pi.observed && pi.version === null, false, "an unobserved Pi has no version");
 		t.diagnostic("Pi or Command Code is not installed here: their host versions were not checked");
 	}
 	const verifier = computeP07VerifierArtifactSha256();

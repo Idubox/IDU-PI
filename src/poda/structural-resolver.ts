@@ -248,6 +248,21 @@ export function isWithinWorkspaceRealBoundary(workspaceRealRoot: string, candida
 	}
 }
 
+/**
+ * Whether a target reaches outside the workspace through a link. A target that does not exist yet is judged by its nearest
+ * existing folder: `link/new.ts`, with `link` pointing outside, is outside too.
+ */
+function escapesThroughLinks(rootAbs: string, rootReal: string, targetAbs: string): boolean {
+	if (!existsSync(rootAbs)) return false;
+	let probe = targetAbs;
+	while (!existsSync(probe)) {
+		const up = dirname(probe);
+		if (up === probe) return true;
+		probe = up;
+	}
+	return !isWithinWorkspaceRealBoundary(rootReal, probe);
+}
+
 export function scanAuthorizedWorkspaceSourceFiles(workspacePath: string): {
 	files: string[];
 	blockedOutOfBoundsPaths: string[];
@@ -1364,7 +1379,7 @@ function runCodeGraphCliEngine(
 
 	if (targetFileHint) {
 		const hintAbs = resolve(rootAbs, targetFileHint);
-		if (!isSubpath(rootAbs, hintAbs) || (existsSync(hintAbs) && !isWithinWorkspaceRealBoundary(rootReal, hintAbs))) {
+		if (!isSubpath(rootAbs, hintAbs) || escapesThroughLinks(rootAbs, rootReal, hintAbs)) {
 			return emptyFail(`Rejected out-of-bounds targetFileHint: "${targetFileHint}".`, cgVersion, indexFresh);
 		}
 	}
@@ -2157,7 +2172,7 @@ export function resolveStructuralImpact(request: StructuralImpactRequest): Struc
 		const rootAbs = resolve(request.workspacePath);
 		const rootReal = existsSync(rootAbs) ? realpathSync(rootAbs) : rootAbs;
 		const hintAbs = resolve(rootAbs, targetFileHint);
-		if (!isSubpath(rootAbs, hintAbs) || (existsSync(hintAbs) && !isWithinWorkspaceRealBoundary(rootReal, hintAbs))) {
+		if (!isSubpath(rootAbs, hintAbs) || escapesThroughLinks(rootAbs, rootReal, hintAbs)) {
 			throw new Error(`Rejected out-of-bounds targetFileHint outside workspace boundary: "${targetFileHint}"`);
 		}
 	}

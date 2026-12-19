@@ -339,7 +339,7 @@ function escapeRegExpValue(value: string) {
 
 test("H01/H02 observer evaluator rejects unsafe HTML/CSS and field-value swaps while accepting valid renders", async (t) => {
 	const version = await podaDockerProbe();
-	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
+	if (version.code !== 0) return t.skip(version.out);
 	const root = mkdtempSync(join(tmpdir(), "poda-observer-evaluator-h01-h02-"));
 	const workspace = join(root, "workspace");
 	mkdirSync(workspace, { recursive: true });
@@ -535,7 +535,7 @@ test("H01/H02 observer evaluator rejects unsafe HTML/CSS and field-value swaps w
 
 test("observer acceptance validates content/behavior and rejects adversarial candidates inside Docker", async (t) => {
 	const version = await podaDockerProbe();
-	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
+	if (version.code !== 0) return t.skip(version.out);
 
 	const valid = await runObserverCase("valid", VALID_OBSERVER);
 	assert.equal(valid.passed, true, valid.reasons.join("; "));

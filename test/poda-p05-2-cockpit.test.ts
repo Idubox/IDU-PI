@@ -30,13 +30,10 @@ import { unwrapCmdExecutable } from "../src/cmdline.js";
 
 /** These two tests drive the real Pi CLI; where it is not installed (CI) they say so instead of waiting on it. */
 function piMissing(): boolean {
-	try {
-		const resolved = unwrapCmdExecutable("pi", ["--version"]);
-		const probe = spawnSync(resolved.command, resolved.args, { encoding: "utf8", timeout: 20_000, shell: false });
-		return probe.error !== undefined || probe.status !== 0;
-	} catch {
-		return true;
-	}
+	// Only the system's answer that there is no such program skips: a Pi that is installed but broken fails the test.
+	const resolved = unwrapCmdExecutable("pi", ["--version"]);
+	const probe = spawnSync(resolved.command, resolved.args, { encoding: "utf8", timeout: 20_000, shell: false });
+	return (probe.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
 }
 
 function makeTempDir(prefix: string): string {
@@ -53,6 +50,7 @@ async function runPiRpcInteraction(params: {
 	child.on("error", (error) => {
 		spawnError = error;
 	});
+	child.stdin?.on("error", () => {});
 	const events: any[] = [];
 	let stdoutBuf = "";
 	let stderrText = "";
@@ -85,7 +83,7 @@ async function runPiRpcInteraction(params: {
 			// The poll is cleared on every way out, so a missing reply cannot keep the test process alive.
 			const timer = setTimeout(() => {
 				clearInterval(poll);
-				child.kill();
+				child.kill("SIGKILL");
 				reject(new Error(`RPC timeout on command "${params.messages[i]}" (stderr=${stderrText})`));
 			}, timeoutMs);
 			const poll = setInterval(() => {
@@ -114,7 +112,7 @@ async function runPiRpcInteraction(params: {
 	const exitCode = await new Promise<number>((resolve) => {
 		if (child.exitCode !== null || child.signalCode !== null) return resolve(child.exitCode ?? 1);
 		const timer = setTimeout(() => {
-			child.kill();
+			child.kill("SIGKILL");
 			resolve(1);
 		}, 30_000);
 		child.on("close", (code) => {

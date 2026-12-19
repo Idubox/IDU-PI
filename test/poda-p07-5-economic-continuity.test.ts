@@ -55,7 +55,7 @@ function asResult(value: PodaV01MissionResult | { status: string }): PodaV01Miss
 
 test("scenario 10: controller checkpoint transition to a fresh session preserves progress and independent verification records verified recovery", async (t) => {
 	const version = await podaDockerProbe();
-	if (version.code !== 0) return t.skip("Docker with Linux containers and the local node:24 image unavailable");
+	if (version.code !== 0) return t.skip(version.out);
 	const root = mkdtempSync(join(tmpdir(), "poda-economic-continuity-"));
 	const options = commonOptions(root);
 	const missionId = "poda-economic-continuity-scenario10";
