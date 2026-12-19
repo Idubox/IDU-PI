@@ -500,3 +500,38 @@ test("profiles-init never adds a slot the fleet's tier forbids, and --force keep
 		assert.deepEqual(Object.keys(read().profiles), allowed);
 	});
 });
+
+test("owner-verified exact route permits a custom gateway at normal tier", async () => {
+	await withHome(({ iduHome }) => {
+		writeFileSync(join(iduHome, "config.json"), JSON.stringify({
+			version: "test",
+			oneOrchestratorRule: { enabled: true, allowRecursiveDelegation: false },
+			clis: {},
+			defaultTimeoutMs: 300_000,
+			maxConcurrentWorkers: 1,
+			verifiedModelRoutes: [
+				{
+					route: "open-design-hash/deepseek-v4.1-flash-1214",
+					policy: "paid",
+					source: "owner attestation: private relay, own API key, paid upstream models",
+					verifiedAt: "2026-12-17",
+				},
+				{ route: "open-design-hash/*", policy: "paid", source: "x", verifiedAt: "2026-12-17" },
+				{ route: "open-design-hash/no-source", policy: "paid", source: "", verifiedAt: "2026-12-17" },
+				{ route: "open-design-hash/no-date", policy: "paid", source: "owner attestation", verifiedAt: "never" },
+				{ route: "open-design-hash/bad-day", policy: "paid", source: "owner attestation", verifiedAt: "2026-02-30" },
+				{ route: "open-design-hash/future", policy: "paid", source: "owner attestation", verifiedAt: "2999-01-01" },
+			],
+		}));
+		const policy = (model: string) =>
+			classifyModelDataPolicy({ harness: "opencode", model } as IduProfile);
+
+		assert.equal(policy("open-design-hash/deepseek-v4.1-flash-1214"), "paid");
+		assert.equal(isPolicyAllowed(policy("open-design-hash/deepseek-v4.1-flash-1214"), "normal"), true);
+		assert.equal(policy("open-design-hash/other"), "unverified", "wildcards are not evidence");
+		assert.equal(policy("open-design-hash/no-source"), "unverified", "source is required");
+		assert.equal(policy("open-design-hash/no-date"), "unverified", "a verification date is a real date");
+		assert.equal(policy("open-design-hash/bad-day"), "unverified", "a day that does not exist is not a date");
+		assert.equal(policy("open-design-hash/future"), "unverified", "a verification cannot be in the future");
+	});
+});

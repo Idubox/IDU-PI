@@ -348,6 +348,7 @@ export const DEFAULT_CONFIG: IduConfig = {
 	},
 	defaultTimeoutMs: 300_000,
 	maxConcurrentWorkers: 4,
+	verifiedModelRoutes: [],
 };
 
 /**
