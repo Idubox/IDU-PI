@@ -76,8 +76,10 @@ export async function chooseAvailableSlot(request: {
 	profileName: string;
 	tier?: DataTier;
 	problemOf: (name: string, profile: IduProfile) => Promise<SlotProblem | null>;
+	/** Slots that can do everything the run needs go first, such as a CLI that takes the servers it carries. */
+	prefer?: (profile: IduProfile) => boolean;
 }): Promise<SlotChoice> {
-	const { profiles, profileName, tier, problemOf } = request;
+	const { profiles, profileName, tier, problemOf, prefer } = request;
 	const profile = profiles[profileName];
 	const problem = await problemOf(profileName, profile);
 	if (!problem) return { profileName, profile };
@@ -110,7 +112,9 @@ export async function chooseAvailableSlot(request: {
 				);
 			}),
 		)
-		.sort((a, b) => extractRoleRank(a[1].description, a[0]) - extractRoleRank(b[1].description, b[0]));
+		.sort((a, b) => extractRoleRank(a[1].description, a[0]) - extractRoleRank(b[1].description, b[0]))
+		// Stable: within each group the order of the role stays.
+		.sort((a, b) => (prefer ? Number(usable(() => prefer(b[1]))) - Number(usable(() => prefer(a[1]))) : 0));
 
 	let low: [string, IduProfile] | undefined;
 	for (const [name, other] of candidates) {

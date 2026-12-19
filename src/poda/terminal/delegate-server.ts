@@ -30,6 +30,18 @@ export const PODA_DO_TOOL = Object.freeze({
 	},
 });
 
+/**
+ * The tool as the orchestrator sees it in one conversation: where the user's project is and that this tool is all it has.
+ * A clean orchestrator gets no prompt, so this is the only place where it learns it: without it, it looked for the project in
+ * its own empty folder and told the user it could edit files.
+ */
+export function podaDoTool(context: { readonly workingDir: string }): Omit<typeof PODA_DO_TOOL, "description"> & { readonly description: string } {
+	return {
+		...PODA_DO_TOOL,
+		description: `${PODA_DO_TOOL.description} This tool is all you have: you cannot read, edit or run anything yourself, only the agents can. They work in the user's project, ${context.workingDir}; your own folder is empty on purpose, so never send an agent there. Calling it without \`agent\` costs nothing: it also says this conversation's session.`,
+	};
+}
+
 const MAX_NEED_CHARS = 100_000;
 const MAX_FILES = 20;
 const MAX_PATH_CHARS = 500;
@@ -98,6 +110,8 @@ export interface DelegateToolOptions {
 	readonly started?: { count: number };
 	/** What the armario learned. Without it, the one in the IDU home. */
 	readonly armario?: ArmarioStore;
+	/** This conversation, as the user would name it: the orchestrator's CLI and session, PODA's screen and turn. */
+	readonly conversation?: string;
 }
 
 export interface DelegateToolResult {
@@ -174,7 +188,10 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 	}
 	const allowWrite = options.allowWrite === true;
 	const agentRef = typeof input.agent === "string" ? input.agent.trim() : "";
-	if (!agentRef) return text(agentTable(agents, allowWrite, options.clean ? options.port : undefined));
+	if (!agentRef)
+		return text(
+			[`Project: ${options.workingDir}`, ...(options.conversation ? [`This conversation: ${options.conversation}`] : []), "", agentTable(agents, allowWrite, options.clean ? options.port : undefined)].join("\n"),
+		);
 	const need = typeof input.need === "string" ? input.need.trim() : "";
 	if (!need) return text("`need` is required: say what the agent has to do.", true);
 	if (need.length > MAX_NEED_CHARS) return text(`\`need\` is too long (${MAX_NEED_CHARS} characters at most).`, true);
@@ -327,6 +344,9 @@ function learnFromRun(params: {
 	// Another CLI may have taken the run, one that cannot carry the armario: then it had no tool to ask with.
 	const brokered = params.tool !== null && takesExtraMcps(params.harness);
 	const suggestedSkills = brokered ? (params.tool?.suggested ?? []) : [];
+	// The armario was ready, but the CLI that took the run cannot carry it: the agent worked with its own tools only.
+	if (params.tool !== null && !brokered && requests.length === 0 && delivered.length === 0)
+		return `armario: not available on ${params.harness}, which takes no MCP servers; the agent had only its own tools`;
 	// A run that got nothing, asked nothing and was suggested nothing teaches nothing.
 	if (delivered.length === 0 && requests.length === 0 && suggestedSkills.length === 0) return brokered ? "armario: nothing handed over or asked for" : "";
 	try {
@@ -359,6 +379,13 @@ interface Request {
 	readonly params?: Record<string, unknown>;
 }
 
+/** This conversation as the user sees it, from what PODA put in the environment of the orchestrator. */
+export function podaConversationName(env: NodeJS.ProcessEnv): string {
+	const cli = env.PODA_ORCH_CLI || "the orchestrator";
+	const session = env.PODA_ORCH_SESSION ? `session ${env.PODA_ORCH_SESSION}` : "a new session (its id exists after this answer; the user sees it with /uso)";
+	return `${cli}, ${session}; PODA screen ${env.PODA_TERMINAL_ID ?? "unknown"}, turn ${env.PODA_TURN_ID ?? "unknown"}`;
+}
+
 /** The loop of the server: one JSON object a line, in and out. Resolves when the input ends. */
 export function runDelegateServer(io: { readonly input: NodeJS.ReadableStream; readonly output: NodeJS.WritableStream; readonly options: DelegateToolOptions }): Promise<void> {
 	const active = new Set<PodaAgentCall>();
@@ -373,7 +400,7 @@ export function runDelegateServer(io: { readonly input: NodeJS.ReadableStream; r
 			case "ping":
 				return reply({});
 			case "tools/list":
-				return reply({ tools: [PODA_DO_TOOL] });
+				return reply({ tools: [podaDoTool({ workingDir: options.workingDir })] });
 			case "tools/call": {
 				const name = request.params?.name;
 				if (name !== PODA_DO_TOOL.name) return reply(text(`Unknown tool: ${String(name)}`, true));
@@ -420,6 +447,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 	void runDelegateServer({
 		input: process.stdin,
 		output: process.stdout,
-		options: { port: idupiAgentPort(), workingDir, clean: process.env.PODA_DO_CLEAN !== "0", allowWrite: process.env.PODA_DO_WRITE === "1", parent, floor: process.env.PODA_DO_FLOOR === "critico" ? "critico" : "normal" },
+		options: { port: idupiAgentPort(), workingDir, clean: process.env.PODA_DO_CLEAN !== "0", allowWrite: process.env.PODA_DO_WRITE === "1", parent, floor: process.env.PODA_DO_FLOOR === "critico" ? "critico" : "normal", conversation: podaConversationName(process.env) },
 	}).then(() => process.exit(0));
 }

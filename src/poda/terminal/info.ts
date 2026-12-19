@@ -12,6 +12,9 @@ import { CrossCliProcessManager, isSafeLogPath } from "../../process-manager.js"
 import { readQuotaSnapshots } from "../../quota.js";
 import { redactSecretsInText } from "../../security-scan.js";
 import { extractCleanSummary } from "../../summary.js";
+import { runActivity } from "./activity.js";
+import { canonicalHarnessName } from "../../session-policy.js";
+import type { UsageReport } from "../../types.js";
 import { PODA_POWERSHELL_PATH } from "./keys.js";
 import { killRecordedProcess } from "./process-kill.js";
 
@@ -27,7 +30,30 @@ export interface PodaRunInfo {
 	readonly bytes: number;
 	/** What the CLI reported it cost, when it did. */
 	readonly costUsd: number | null;
+	/** What it read and wrote, as its CLI reported it: `cached` is the part of `input` read again from the provider's cache. */
+	readonly tokens?: { readonly input: number; readonly output: number; readonly cached: number } | null;
 	readonly pids: readonly number[];
+}
+
+/**
+ * What one run read and wrote, counted the same way for every CLI: `input` holds what was read from the cache too, and
+ * `output` the reasoning that a CLI reports apart. Claude, OpenCode and Pi give the cache apart from their input; Codex and
+ * Command Code count it inside. A cache larger than the input can only be apart.
+ */
+export function podaRunTokens(harness: string, usage: UsageReport | undefined): PodaRunInfo["tokens"] {
+	const used = usage?.tokens;
+	if (!used) return null;
+	const count = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0);
+	const input = count(used.inputTokens);
+	const output = count(used.outputTokens);
+	const cached = count(used.cacheReadTokens);
+	if (!input && !output && !cached) return null;
+	const name = canonicalHarnessName(harness.trim().toLowerCase());
+	const apart = ["claude", "opencode", "pi", "gentle-shell"].includes(name) || cached > input;
+	// What idu-pi measured wins over what the CLI usually does.
+	const mode = usage?.reasoningAccountingMode;
+	const reasoningApart = mode === "additive_disjoint" || (name === "opencode" && mode !== "inclusive_in_output");
+	return { input: apart ? input + cached + count(used.cacheWriteTokens) : input, output: output + (reasoningApart ? count(used.reasoningTokens) : 0), cached };
 }
 
 export interface PodaChange {
@@ -62,7 +88,8 @@ export interface PodaInfoPort {
 	/** The runs that this terminal, or its orchestrator, started: the owner is written in the run, not guessed from the time. Newest first. */
 	runs(terminalId: string): readonly PodaRunInfo[];
 	/** What a run has written so far, cleaned. */
-	runOutput(runId: string): { readonly status: string; readonly text: string };
+	/** `activity`: the agent's tool calls and thoughts, oldest first. */
+	runOutput(runId: string): { readonly status: string; readonly text: string; readonly activity?: readonly string[] };
 	/** Stops the runs and returns the ones that could not be confirmed stopped. */
 	stopRuns(runIds: readonly string[]): Promise<readonly string[]>;
 	/** Rejects when git cannot say: an empty list means that nothing changed. */
@@ -226,6 +253,7 @@ export function idupiInfoPort(options: { readonly home?: string } = {}): PodaInf
 					turnId: parent.slice(owner.length) || null,
 					bytes: record.bytesEmitted ?? 0,
 					costUsd: typeof cost === "number" ? cost : null,
+					tokens: podaRunTokens(record.profile.harness, record.usage),
 					pids: [record.pid, record.runnerPid].filter((pid): pid is number => typeof pid === "number"),
 				});
 			}
@@ -238,7 +266,7 @@ export function idupiInfoPort(options: { readonly home?: string } = {}): PodaInf
 			const raw = isSafeLogPath(record.logPath) && /\.log$/.test(record.logPath) && resolve(record.logPath).startsWith(`${resolve(IDU_LOGS_DIR)}${sep}`) ? redactSecretsInText(readBounded(record.logPath, "end", 400_000).text) : "";
 			const text = raw ? extractCleanSummary(raw, record.profile.harness) : "";
 			const done = record.status !== "running" && record.status !== "pending";
-			return { status: record.status, text: text || (done ? redactSecretsInText(record.resultSummary ?? "(sin respuesta)") : `(sin respuesta todavía: ${record.bytesEmitted ?? 0} bytes emitidos)`) };
+			return { status: record.status, activity: raw ? runActivity(raw) : [], text: text || (done ? redactSecretsInText(record.resultSummary ?? "(sin respuesta)") : `(sin respuesta todavía: ${record.bytesEmitted ?? 0} bytes emitidos)`) };
 		},
 		stopRuns: async (runIds) => {
 			const unresolved: string[] = [];

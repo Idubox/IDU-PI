@@ -13,7 +13,7 @@
  */
 import { createHash } from "node:crypto";
 import { idupiAgentPort, type PodaAgentCall } from "./agents.js";
-import { callDelegateTool, PODA_DO_TOOL } from "./delegate-server.js";
+import { callDelegateTool, PODA_DO_TOOL, podaConversationName, podaDoTool } from "./delegate-server.js";
 
 export const PODA_INVENTORY_ENTRY = "poda-inventory";
 export const PODA_VIOLATION_ENTRY = "poda-violation";
@@ -256,11 +256,12 @@ export default function podaIduDoExtension(pi: PiApi): void {
 		floor: env.PODA_DO_FLOOR === "critico" ? ("critico" as const) : ("normal" as const),
 		active,
 		started: { count: 0 },
+		conversation: podaConversationName(env),
 	};
 	pi.registerTool({
 		name: PODA_DO_TOOL.name,
 		label: PODA_DO_TOOL.name,
-		description: PODA_DO_TOOL.description,
+		description: podaDoTool({ workingDir: options.workingDir }).description,
 		parameters: PODA_DO_TOOL.inputSchema,
 		async execute(_id: string, params: unknown, signal?: AbortSignal) {
 			const stop = (): void => {

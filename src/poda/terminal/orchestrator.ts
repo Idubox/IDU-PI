@@ -21,6 +21,8 @@ import type { PodaAgentInfo, PodaAgentReply } from "./agents.js";
 import { PODA_TERMINAL_REPO } from "./launch.js";
 import { killProcessTreeAsync, PodaLineBuffer } from "./process-kill.js";
 import { CLEAN_RECIPES, lastStepTokens, opencodeCleanConfig, toolOfLine } from "./clean-clis.js";
+import { activityOfLine, thoughtLine } from "./activity.js";
+import { redactSecretsInText } from "../../security-scan.js";
 import { extractSummaryOutcome } from "../../summary.js";
 import { extractUsage } from "../../usage.js";
 import { extractNativeSessionId } from "../../session-ids.js";
@@ -196,6 +198,9 @@ export function readPiStreamLine(state: ClaudeStreamState, line: string): string
 		if (text) state.draft = text;
 		if (message.stopReason === "error" || message.stopReason === "aborted") state.lastError = typeof message.errorMessage === "string" ? message.errorMessage : String(message.stopReason);
 		else state.lastError = null;
+		// What it thought before this step, shown as it happens.
+		const thought = Array.isArray(message.content) ? message.content.find((block): block is Record<string, unknown> => isRecord(block) && block.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim() !== "") : undefined;
+		if (thought) return thoughtLine(String(thought.thinking));
 	} else if (event.type === "agent_settled") {
 		if (!state.initSeen) state.violations.push("resultado antes del inventario");
 		state.results += 1;
@@ -218,6 +223,9 @@ export interface IduDoPolicy {
 	readonly allowWrite?: boolean;
 	/** `critico` when something the user said asks for paid models only: a delegation never goes below it. */
 	readonly dataFloor?: "normal" | "critico";
+	/** The orchestrator's CLI and the session it goes on in, so that idu_do can say which conversation this is. */
+	readonly orchestratorCli?: string;
+	readonly orchestratorSession?: string | null;
 }
 
 export function writeIduDoMcpConfig(dir = join(getIduHome(), "runtime", "poda-terminal"), options: IduDoPolicy = {}): string {
@@ -230,6 +238,8 @@ export function writeIduDoMcpConfig(dir = join(getIduHome(), "runtime", "poda-te
 		PODA_DO_FLOOR: options.dataFloor === "critico" ? "critico" : "normal",
 		PODA_TERMINAL_ID: options.terminalId ?? "unknown",
 		PODA_TURN_ID: options.turnId ?? "unknown",
+		PODA_ORCH_CLI: options.orchestratorCli ?? "",
+		PODA_ORCH_SESSION: options.orchestratorSession ?? "",
 		...(process.env.IDU_HOME ? { IDU_HOME: process.env.IDU_HOME } : {}),
 	};
 	writeFileSync(path, `${JSON.stringify({ mcpServers: { "idu-pi": { command: process.execPath, args: [join(PODA_TERMINAL_REPO, "dist", "src", "poda", "terminal", "delegate-server.js")], env } } }, null, 2)}\n`, { encoding: "utf8", flag: "wx" });
@@ -301,6 +311,8 @@ export function readClaudeStreamLine(state: ClaudeStreamState, line: string): st
 			const input = isRecord(call.input) ? Object.entries(call.input).map(([key, value]) => `${key}=${typeof value === "string" ? value : JSON.stringify(value)}`).join(" ") : "";
 			return `${call.name.replace(/^mcp__idu-pi__/, "")} ${input}`.trim().slice(0, MAX_ACTIVITY);
 		}
+		const thought = Array.isArray(message?.content) ? message.content.find((block): block is Record<string, unknown> => isRecord(block) && block.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim() !== "") : undefined;
+		if (thought) return thoughtLine(String(thought.thinking));
 	} else if (event.type === "result") {
 		// Order matters: the inventory comes first, and there is one result. Each result carries its own session.
 		if (!state.initSeen) state.violations.push("resultado antes del inventario");
@@ -361,7 +373,9 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 			}
 			return parsePiModels(table, defaults);
 		},
-		send: ({ config, text, sessionId, workingDir, onActivity, cleanSpecialists, terminalId, turnId, allowWrite, dataFloor }) => {
+		send: ({ config, text, sessionId, workingDir, onActivity: report, cleanSpecialists, terminalId, turnId, allowWrite, dataFloor }) => {
+			// Everything the screen shows of the session goes through here: a key that the model repeats is hidden, whichever CLI it is.
+			const onActivity = (activity: { readonly text: string }): void => report({ text: redactSecretsInText(activity.text) });
 			const startedAt = Date.now();
 			let child: ReturnType<typeof spawn> | null = null;
 			let cancelled = false;
@@ -387,6 +401,8 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					PODA_DO_FLOOR: dataFloor === "critico" ? "critico" : "normal",
 					PODA_TERMINAL_ID: terminalId ?? "unknown",
 					PODA_TURN_ID: turnId ?? "unknown",
+					PODA_ORCH_CLI: config.cli,
+					PODA_ORCH_SESSION: sessionId ?? "",
 					...(process.env.IDU_HOME ? { IDU_HOME: process.env.IDU_HOME } : {}),
 				};
 				let launch: ReturnType<typeof recipe>;
@@ -432,10 +448,14 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 						stdout += `${line}\n`;
 						lastContext = lastStepTokens(line) ?? lastContext;
 						const tool = toolOfLine(line);
-						if (!tool) return;
+						if (!tool) {
+							// What the model thought before it answered or delegated.
+							for (const thought of activityOfLine(line)) onActivity({ text: thought });
+							return;
+						}
 						// A clean session runs idu_do and nothing else.
 						if (tool !== launch.toolName) return stop(`La sesión usó la herramienta «${tool}», que no es idu_do. La detuve.`);
-						onActivity({ text: "idu_do" });
+						onActivity({ text: activityOfLine(line)[0]?.replace(/^→ \S+/, "idu_do") ?? "idu_do" });
 					};
 					child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
 						const { lines: complete, overflow } = lines.push(chunk);
@@ -483,7 +503,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 				const configured = loadIduConfig().clis[config.cli];
 				const isPi = PI_CLIS.has(config.cli);
 				// Claude reaches idu_do through an MCP server; Pi has it in its own process, from the extension.
-				const mcpConfigPath = isPi ? null : writeIduDoMcpConfig(undefined, { workingDir, cleanSpecialists, terminalId, turnId, allowWrite, dataFloor });
+				const mcpConfigPath = isPi ? null : writeIduDoMcpConfig(undefined, { workingDir, cleanSpecialists, terminalId, turnId, allowWrite, dataFloor, orchestratorCli: config.cli, orchestratorSession: id });
 				const policy: Record<string, string> = {
 					PODA_DO_CWD: workingDir,
 					PODA_DO_CLEAN: cleanSpecialists === false ? "0" : "1",
@@ -491,6 +511,9 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					PODA_DO_FLOOR: dataFloor === "critico" ? "critico" : "normal",
 					PODA_TERMINAL_ID: terminalId ?? "unknown",
 					PODA_TURN_ID: turnId ?? "unknown",
+					PODA_ORCH_CLI: config.cli,
+					// Claude and Pi get their session from PODA, so it is known from the first turn.
+					PODA_ORCH_SESSION: id,
 					// The extension checks that the prompt that reached Pi is this one, and whether the conversation is new.
 					PODA_PROMPT_SHA256: createHash("sha256").update(text).digest("hex"),
 					PODA_RESUMED: sessionId !== null ? "1" : "0",

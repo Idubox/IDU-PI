@@ -43,7 +43,7 @@ import {
 	hasCodexEngramServer,
 	WORKER_ENGRAM_READONLY_DIRECTIVE,
 } from "./worker-memory.js";
-import { cleanupWorkerCapsule, prepareWorkerCapsule, type PreparedWorkerCapsule } from "./worker-capsule.js";
+import { cleanupWorkerCapsule, prepareWorkerCapsule, takesExtraMcps, type PreparedWorkerCapsule } from "./worker-capsule.js";
 import { readQuotaSnapshots } from "./quota.js";
 import { fitOpenCodeEffort } from "./opencode-efforts.js";
 import { chooseAvailableSlot, slotProblem } from "./slot-availability.js";
@@ -367,6 +367,8 @@ export class CrossCliProcessManager {
 				profiles: effectiveFleet.config.profiles,
 				profileName,
 				tier: routing.tier,
+				// A run that carries servers of its own, such as PODA's armario, is better on a CLI that can take them.
+				...(request.extraMcps && Object.keys(request.extraMcps).length > 0 ? { prefer: (slot: IduProfile) => takesExtraMcps(slot.harness) } : {}),
 				problemOf: (name, slot) =>
 					slotProblem(name, slot, () => {
 						const built = buildWorkerArgs(slot, "version", [], config, { allowEngramWrite: false });

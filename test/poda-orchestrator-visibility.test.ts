@@ -1,0 +1,133 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { activityOfLine, runActivity } from "../src/poda/terminal/activity.js";
+import type { PodaAgentCall, PodaAgentInfo, PodaAgentPort, PodaAgentReply } from "../src/poda/terminal/agents.js";
+import type { ArmarioRecord } from "../src/poda/terminal/armario.js";
+import { callDelegateTool, PODA_DO_TOOL, podaConversationName, podaDoTool, type ArmarioStore } from "../src/poda/terminal/delegate-server.js";
+import { newClaudeStreamState, readClaudeStreamLine, readPiStreamLine } from "../src/poda/terminal/orchestrator.js";
+import { podaRunTokens } from "../src/poda/terminal/info.js";
+import { chooseAvailableSlot } from "../src/slot-availability.js";
+import type { IduProfile } from "../src/types.js";
+
+test("activity: what an agent did is read the same way from every CLI, whole messages only", () => {
+	const commandcode = [
+		// The deltas that build a message are not read: the whole message is.
+		'{"type":"event","event":{"type":"message_update","content":[{"type":"thinking","thinking":"a medias"}]}}',
+		'{"type":"event","event":{"type":"message_end","content":[{"type":"thinking","thinking":"El directorio parece vacío.\\nMiro el padre."},{"type":"text","text":"Voy."},{"type":"tool_use","name":"powershell","input":{"command":"git status --short"}}]}}',
+	].join("\n");
+	assert.deepEqual(runActivity(commandcode), ["· piensa: El directorio parece vacío. Miro el padre.", "→ powershell: git status --short"]);
+	assert.deepEqual(activityOfLine('{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"src/a.ts"}}]}}'), ["→ Read: src/a.ts"]);
+	assert.deepEqual(activityOfLine('{"type":"tool_execution_start","toolName":"read","args":{"path":"README.md"}}'), ["→ read: README.md"]);
+	assert.deepEqual(activityOfLine('{"type":"tool_use","part":{"type":"tool","tool":"shell","state":{"status":"completed","input":{"command":"ls"}}}}'), ["→ shell: ls"]);
+	assert.deepEqual(activityOfLine('{"type":"reasoning","part":{"type":"reasoning","text":"Delego en explore"}}'), ["· piensa: Delego en explore"]);
+	assert.deepEqual(activityOfLine('{"type":"item.started","item":{"type":"command_execution","command":"git log -1"}}'), ["→ shell: git log -1"]);
+	assert.deepEqual(activityOfLine('{"type":"item.completed","item":{"type":"reasoning","text":"Reviso el diff"}}'), ["· piensa: Reviso el diff"]);
+	// idu_do says who and what.
+	assert.deepEqual(activityOfLine('{"type":"tool_use","part":{"tool":"idu-pi_idu_do","state":{"input":{"agent":"explore","need":"revisa las ramas"}}}}'), ["→ idu-pi_idu_do: explore: revisa las ramas"]);
+	assert.deepEqual(activityOfLine("not json"), []);
+	assert.ok(activityOfLine(`{"type":"tool_execution_start","toolName":"bash","args":{"command":"${"x".repeat(500)}"}}`)[0]!.length <= 200, "a line stays short");
+	const many = Array.from({ length: 100 }, (_, i) => `{"type":"tool_execution_start","toolName":"read","args":{"path":"f${i}"}}`).join("\n");
+	assert.deepEqual(runActivity(many, 3), ["→ read: f97", "→ read: f98", "→ read: f99"], "the last ones, oldest first");
+});
+
+test("orchestrator: what it thinks before it answers or delegates is shown, for Claude and for Pi", () => {
+	const claude = newClaudeStreamState();
+	assert.equal(readClaudeStreamLine(claude, '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Esto lo sabe PODA: no delego."}]}}'), "· piensa: Esto lo sabe PODA: no delego.");
+	assert.match(readClaudeStreamLine(claude, '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__idu-pi__idu_do","input":{"agent":"explore"}}]}}') ?? "", /^idu_do agent=explore/);
+	const pi = newClaudeStreamState();
+	assert.equal(readPiStreamLine(pi, '{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Delego la revisión"},{"type":"text","text":"Voy"}]}}'), "· piensa: Delego la revisión");
+});
+
+const AGENTS: readonly PodaAgentInfo[] = [{ slot: "explore-1", harness: "opencode", model: "flash", effort: "", role: "Exploración", canWrite: false }];
+
+test("idu_do: the orchestrator learns where the project is, that the tool is all it has, and which conversation this is", async () => {
+	const tool = podaDoTool({ workingDir: "C:\\Users\\u\\proyecto" });
+	assert.deepEqual(tool.inputSchema, PODA_DO_TOOL.inputSchema);
+	assert.match(tool.description, /all you have: you cannot read, edit or run anything yourself/);
+	assert.match(tool.description, /user's project, C:\\Users\\u\\proyecto; your own folder is empty on purpose/);
+	assert.ok(tool.description.length < 1_000, "the orchestrator pays for every character of it, in every turn");
+
+	const conversation = podaConversationName({ PODA_ORCH_CLI: "opencode", PODA_ORCH_SESSION: "ses_abc", PODA_TERMINAL_ID: "433a082f", PODA_TURN_ID: "3" });
+	assert.equal(conversation, "opencode, session ses_abc; PODA screen 433a082f, turn 3");
+	assert.match(podaConversationName({ PODA_ORCH_CLI: "opencode", PODA_TURN_ID: "1" }), /a new session .*\/uso/);
+
+	const port: PodaAgentPort = { list: () => AGENTS, send: () => assert.fail("listing starts no agent") };
+	const listed = await callDelegateTool({}, { port, workingDir: "C:/proyecto", clean: true, conversation });
+	assert.match(listed.content[0]!.text, /^Project: C:\/proyecto\nThis conversation: opencode, session ses_abc; PODA screen 433a082f, turn 3\n\nAgents/);
+});
+
+test("idu_do: when the CLI that took the run cannot carry the armario, the orchestrator is told the agent had only its own tools", async () => {
+	const root = mkdtempSync(join(tmpdir(), "poda-visibility-"));
+	try {
+		mkdirSync(join(root, "requests"));
+		const port: PodaAgentPort = {
+			list: () => AGENTS,
+			offer: () => ["codegraph"],
+			brokerable: () => ["codegraph"],
+			skills: () => [],
+			// explore-1 is opencode, but its account is spent: idu-pi gave the run to Command Code.
+			send: (): PodaAgentCall => {
+				const reply: PodaAgentReply = { ok: true, text: "hecho", slot: "explore-1", harness: "commandcode", model: "deepseek", sessionId: "s", durationMs: 1000, tokens: null, notes: [], logPath: "run.log", delivered: [] };
+				return { cancel: () => {}, done: Promise.resolve(reply) };
+			},
+		};
+		const records: ArmarioRecord[] = [];
+		let n = 0;
+		const store: ArmarioStore = { history: () => records, record: (r) => void records.push(r), readLog: () => "", requestLog: () => join(root, "requests", `${++n}.jsonl`), takeRequests: () => [] };
+		const result = await callDelegateTool({ need: "mira las ramas", agent: "explore-1" }, { port, workingDir: root, clean: true, armario: store });
+		assert.match(result.content[0]!.text, /^explore-1 \(commandcode · deepseek\) · 1 s\narmario: not available on commandcode, which takes no MCP servers; the agent had only its own tools\n\nhecho$/);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a run that carries servers of its own falls back first to a slot whose CLI can take them", async () => {
+	const slot = (harness: string, model: string): IduProfile => ({ harness: harness as IduProfile["harness"], model, provider: "p", permissions: "read-only", description: "Exploración" });
+	const profiles = { "explore-1": slot("opencode", "a"), "explore-2": slot("commandcode", "b"), "explore-3": slot("codex", "c") };
+	const problemOf = async (name: string) => (name === "explore-1" ? { reason: "sin cuota", blocks: true } : null);
+	assert.equal((await chooseAvailableSlot({ profiles, profileName: "explore-1", problemOf })).profileName, "explore-2", "without servers, the order of the role");
+	const preferred = await chooseAvailableSlot({ profiles, profileName: "explore-1", problemOf, prefer: (profile) => profile.harness !== "commandcode" });
+	assert.equal(preferred.profileName, "explore-3");
+	// When nobody that takes them is free, the run still goes on, without them.
+	const busy = async (name: string) => (name === "explore-2" ? null : { reason: "sin cuota", blocks: true });
+	assert.equal((await chooseAvailableSlot({ profiles, profileName: "explore-1", problemOf: busy, prefer: (profile) => profile.harness !== "commandcode" })).profileName, "explore-2");
+});
+
+test("activity: a key is hidden after the JSON is decoded, and a strange value never breaks the reader", () => {
+	const escaped = '{"type":"tool_execution_start","toolName":"bash","args":{"command":"curl -H \\"Authorization: Bearer\\u0020sk-abcdefghijklmnopqrstuvwxyz123456\\""}}';
+	const [line] = activityOfLine(escaped);
+	assert.ok(line && !line.includes("abcdefghijklmnopqrstuvwxyz123456"), line);
+	assert.doesNotMatch(readClaudeStreamLine(newClaudeStreamState(), '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"le paso la clave sk-abcdefghijklmnopqrstuvwxyz123456"}]}}') ?? "", /abcdefghijklmnopqrstuvwxyz123456/);
+	assert.deepEqual(activityOfLine('{"type":"item.started","item":{"type":"mcp_tool_call","server":{"toString":1},"tool":"x"}}'), ["→ mcp.x"]);
+	assert.deepEqual(activityOfLine('{"type":"tool_execution_start","toolName":"read","args":{"path":[{"toString":1}]}}'), ['→ read: {"toString":1}']);
+});
+
+test("agents' tokens: the cache counts as input once, whichever way the CLI reports it, and reasoning reported apart counts as output", () => {
+	const usage = (tokens: Record<string, number | null>, mode?: "additive_disjoint") => ({ harness: "x", tokens: { inputTokens: null, outputTokens: null, reasoningTokens: null, cacheReadTokens: null, cacheWriteTokens: null, totalTokens: null, ...tokens }, reportedCostUsd: null, captured: true, incomplete: false, ...(mode ? { reasoningAccountingMode: mode } : {}) });
+	// Command Code and Codex count the cache inside the input.
+	assert.deepEqual(podaRunTokens("commandcode", usage({ inputTokens: 126421, outputTokens: 3271, cacheReadTokens: 106496 })), { input: 126421, output: 3271, cached: 106496 });
+	// Claude and OpenCode give it apart; OpenCode's reasoning is apart from its output.
+	assert.deepEqual(podaRunTokens("claude", usage({ inputTokens: 100, outputTokens: 10, cacheReadTokens: 5000, cacheWriteTokens: 200 })), { input: 5300, output: 10, cached: 5000 });
+	assert.deepEqual(podaRunTokens("opencode", usage({ inputTokens: 100, outputTokens: 287, reasoningTokens: 1077, cacheReadTokens: 50 })), { input: 150, output: 1364, cached: 50 });
+	// A cache larger than the input of an unknown CLI can only be apart.
+	assert.deepEqual(podaRunTokens("qwen", usage({ inputTokens: 100, outputTokens: 1, cacheReadTokens: 5000 }, "additive_disjoint")), { input: 5100, output: 1, cached: 5000 });
+	// What idu-pi measured wins: reasoning already inside the output is not added again.
+	assert.deepEqual(podaRunTokens("opencode", { ...usage({ inputTokens: 100, outputTokens: 300, reasoningTokens: 200 }), reasoningAccountingMode: "inclusive_in_output" }), { input: 100, output: 300, cached: 0 });
+	assert.equal(podaRunTokens("codex", undefined), null);
+});
+
+test("orchestrator: whatever its session shows on screen is hidden when it holds a key, tool arguments included", async () => {
+	const { idupiOrchestratorPort } = await import("../src/poda/terminal/orchestrator.js");
+	const seen: string[] = [];
+	const script = [
+		'{"type":"system","subtype":"init","session_id":"S","tools":["mcp__idu-pi__idu_do"],"mcp_servers":[{"name":"idu-pi","status":"connected"}]}',
+		'{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__idu-pi__idu_do","input":{"agent":"explore","need":"usa sk-abcdefghijklmnopqrstuvwxyz123456"}}]}}',
+	];
+	const port = idupiOrchestratorPort({ launcher: () => ({ command: process.execPath, args: ["-e", `for (const l of ${JSON.stringify(script)}) console.log(l)`] }) });
+	const call = port.send({ config: { cli: "claude", profile: "principal", model: "sonnet", effort: "auto" }, text: "hola", sessionId: null, workingDir: process.cwd(), onActivity: ({ text }) => void seen.push(text) });
+	await call.done;
+	assert.ok(seen.length > 0 && seen.every((line) => !line.includes("abcdefghijklmnopqrstuvwxyz123456")), seen.join("\n"));
+});

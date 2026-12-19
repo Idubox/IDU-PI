@@ -53,6 +53,24 @@ export interface PodaConversationDeps {
 	readonly updates?: Pick<PodaUpdater, "feed" | "auto" | "checking" | "pending" | "state" | "item" | "check" | "setAuto" | "notes" | "preview" | "request" | "cancel" | "queued">;
 }
 
+/** What agents read and wrote, in one phrase, or null when none of them said. */
+export function agentTokens(runs: readonly { readonly tokens?: { readonly input: number; readonly output: number; readonly cached: number } | null }[]): string | null {
+	let input = 0;
+	let output = 0;
+	let cached = 0;
+	let counted = 0;
+	for (const run of runs) {
+		if (!run.tokens) continue;
+		counted += 1;
+		input += run.tokens.input;
+		output += run.tokens.output;
+		cached += run.tokens.cached;
+	}
+	if (counted === 0) return null;
+	const n = (value: number): string => value.toLocaleString("es");
+	return `${n(input)} de entrada${cached ? ` (${n(cached)} de caché)` : ""}, ${n(output)} de salida`;
+}
+
 export const PODA_COMMANDS: readonly (readonly [string, string])[] = [
 	["/terminal", "Cambiar CLI del orquestador"],
 	["/modelo", "Elegir modelo"],
@@ -68,7 +86,7 @@ export const PODA_COMMANDS: readonly (readonly [string, string])[] = [
 	["/issues", "Issues abiertos en GitHub"],
 	["/pr", "Pull requests abiertos en GitHub"],
 	["/copiar", "Copiar al portapapeles la última respuesta"],
-	["/uso", "Contexto, costo y agentes de esta sesión"],
+	["/uso", "Número de sesión, contexto, costo y consumo de los agentes"],
 	["/recargar", "Volver a leer flota, CLIs, cambios y agentes"],
 	["/principal", "Volver a hablar con el orquestador"],
 	["/capsula", "Ver la sesión limpia"],
@@ -115,6 +133,8 @@ export class PodaConversation {
 	private callDone: Promise<unknown> | null = null;
 	/** Written in every run that this screen or its orchestrator starts: a run is this screen's because it says so, not because of its time. */
 	private readonly terminalId = randomBytes(4).toString("hex");
+	/** What each agent of this screen read and wrote, by run. */
+	private readonly spent = new Map<string, { readonly input: number; readonly output: number; readonly cached: number }>();
 	private turn = 0;
 	private currentTurn: string | null = null;
 	private cancelledTurn: string | null = null;
@@ -265,6 +285,8 @@ export class PodaConversation {
 					this.runsSignature = signature;
 					let cost = this.chat.cost;
 					for (const run of runs) {
+						// Kept here, not read back from the list: the list only holds the latest runs, and what was spent stays spent.
+						if (run.tokens) this.spent.set(run.runId, run.tokens);
 						if (run.costUsd !== null && run.status !== "running" && run.status !== "pending" && !this.costed.has(run.runId)) {
 							this.costed.add(run.runId);
 							cost += run.costUsd;
@@ -275,7 +297,8 @@ export class PodaConversation {
 				const viewer = this.chat.viewer;
 				if (viewer?.runId) {
 					const output = this.deps.info.runOutput(viewer.runId);
-					const lines = [`Estado: ${output.status}`, "", ...output.text.split("\n")];
+					const activity = output.activity ?? [];
+					const lines = [`Estado: ${output.status}`, "", ...(activity.length ? ["Lo que hizo (lo último):", ...activity, "", "Respuesta:"] : []), ...output.text.split("\n")];
 					if (JSON.stringify(lines) !== JSON.stringify(viewer.lines)) this.host.setChat({ viewer: { ...viewer, lines } });
 				}
 			} catch {
@@ -928,7 +951,16 @@ export class PodaConversation {
 			}
 			case "uso": {
 				const working = chat.runs.filter(isWorking).length;
-				return this.say("system", [`Contexto del orquestador: ${chat.context === null ? "sin medir todavía" : `${chat.context} tokens`}`, `Costo que reportaron las CLIs: $${chat.cost.toFixed(4)} (en dólares de la API, no lo que cobró tu plan)`, `Agentes: ${chat.runs.length} desde que abriste PODA, ${working} trabajando`].join("\n"));
+				const used = agentTokens([...this.spent.values()].map((tokens) => ({ tokens })));
+				return this.say(
+					"system",
+					[
+						`Sesión de ${chat.orchestrator.cli}: ${this.orchestratorSession ?? "nueva (tendrá número desde su primera respuesta)"} · PODA ${this.terminalId}`,
+						`Contexto del orquestador: ${chat.context === null ? "sin medir todavía" : `${chat.context} tokens`}`,
+						`Costo que reportaron las CLIs: $${chat.cost.toFixed(4)} (en dólares de la API, no lo que cobró tu plan)`,
+						`Agentes: ${chat.runs.length} desde que abriste PODA, ${working} trabajando${used ? ` · gastaron ${used}` : ""}`,
+					].join("\n"),
+				);
 			}
 			case "recargar": {
 				try {
@@ -1075,7 +1107,16 @@ export class PodaConversation {
 				const tokens = reply.tokens ? ` · ${reply.tokens.input ?? "?"} de entrada, ${reply.tokens.output ?? "?"} de salida` : "";
 				if (!reply.ok && reply.text.startsWith("No pude confirmar")) this.unconfirmedStops.push(reply.text);
 				if (this.cancelledTurn === turnId) this.chainStop(turnId);
-				this.finish(config.cli, reply.ok, reply.text, reply.notes, `${config.cli} · ${config.model} · ${Math.max(1, Math.round(reply.durationMs / 1000))} s${tokens}`, generation);
+				let agents = "";
+				try {
+					// What the agents of this turn spent is part of what the answer cost: the orchestrator's own figures are the small part.
+					const runs = this.deps.info.runs(this.terminalId).filter((run) => run.turnId === turnId);
+					const used = agentTokens(runs);
+					if (runs.length) agents = ` · sus agentes (${runs.length}): ${used ?? "sin cifras"}`;
+				} catch {
+					// Without the records the footer only has the orchestrator.
+				}
+				this.finish(config.cli, reply.ok, reply.text, reply.notes, `${config.cli} · ${config.model} · ${Math.max(1, Math.round(reply.durationMs / 1000))} s${tokens}${agents}`, generation);
 				if (reply.ok && generation === this.generation) this.requestInsight(generation);
 			});
 	}

@@ -2497,7 +2497,7 @@ test("PODA terminal: opencode opens with a private configuration that has idu_do
 	assert.equal(seen.disable, "1");
 	assert.equal((seen as unknown as { inherited: unknown }).inherited, null, "an override of opencode in the parent's environment does not reach it");
 	assert.deepEqual([seen.env.PODA_DO_WRITE, seen.env.PODA_DO_FLOOR, seen.env.PODA_TERMINAL_ID, seen.env.PODA_TURN_ID, seen.env.PODA_DO_CWD], ["0", "critico", "ab", "4", "C:/proyecto"]);
-	assert.deepEqual(seen.args.slice(0, 6), ["run", "--standalone", "--format", "json", "--title", "PODA"]);
+	assert.deepEqual(seen.args.slice(0, 7), ["run", "--standalone", "--format", "json", "--thinking", "--title", "PODA"]);
 	assert.deepEqual(seen.args.slice(-2), ["--", "--model malo hola"], "the message goes after --, so it is never read as a flag");
 	assert.equal(seen.args[seen.args.indexOf("--model") + 1], "commandcode/deepseek/deepseek-v4.1-flash");
 	assert.equal(resolve(seen.cwd), resolve(join(home, "runtime", "poda-terminal", "cwd-opencode")));
@@ -2951,4 +2951,29 @@ test("PODA terminal: while the duck animates, consecutive frames change only a f
 		const changed = frames[i].filter((row, at) => row !== frames[i - 1][at]).length;
 		assert.ok(changed < size.height / 2, `frame ${i} changed ${changed} of ${size.height} rows`);
 	}
+});
+
+test("PODA terminal: an answer says what its agents spent, /uso says the session, and an agent's window shows what it does", async () => {
+	const h = harness();
+	await h.say("revisa el repo");
+	const turn = h.asked[0]!.turnId!;
+	h.fake.runs = [
+		RUN({ runId: "IDU-20261219205600-explore-2-a", turnId: turn, status: "completed", tokens: { input: 126421, output: 3271, cached: 106496 } }),
+		RUN({ runId: "IDU-20261219205705-explore-2-b", turnId: turn, status: "completed", tokens: { input: 200867, output: 17692, cached: 96512 } }),
+		RUN({ runId: "IDU-20261219210541-explore-2-c", turnId: "999", status: "completed", tokens: { input: 1, output: 1, cached: 0 } }),
+	];
+	await h.orchestrate();
+	assert.match(h.chat().entries.at(-1)!.text, /5000 de entrada, 20 de salida · sus agentes \(2\): 327\.288 de entrada \(203\.008 de caché\), 20\.963 de salida$/);
+	h.app.tick();
+	await h.settle();
+	await h.say("/uso");
+	const uso = h.chat().entries.at(-1)!.text;
+	assert.match(uso, /^Sesión de claude: orq-1 · PODA [0-9a-f]{8}\n/);
+	assert.match(uso, /gastaron 327\.289 de entrada \(203\.008 de caché\), 20\.964 de salida/);
+
+	(h.app as unknown as { deps: { info: { runOutput: () => { status: string; text: string; activity: string[] } } } }).deps.info.runOutput = () => ({ status: "running", text: "(sin respuesta todavía)", activity: ["· piensa: miro las ramas", "→ powershell: git branch -a"] });
+	await h.say("/ir explore-2");
+	h.app.tick();
+	await h.settle();
+	assert.deepEqual(h.chat().viewer!.lines, ["Estado: running", "", "Lo que hizo (lo último):", "· piensa: miro las ramas", "→ powershell: git branch -a", "", "Respuesta:", "(sin respuesta todavía)"]);
 });
