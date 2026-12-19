@@ -705,7 +705,7 @@ test("P07.3 C6 manifest/skill integrity checks detect drift and tampering; C7 is
 	const docker = actualInventory.dockerDesktop;
 	assert.equal(
 		docker.reusableForEffectiveIsolation,
-		docker.daemonAvailable && docker.osType?.toLowerCase() === "linux" && docker.architecture !== null && (docker.existingImageCount ?? 0) > 0,
+		docker.daemonAvailable && docker.osType?.trim().toLowerCase() === "linux" && docker.architecture !== null && (docker.existingImageCount ?? 0) > 0,
 	);
 
 	const leakedProbe: P07IsolationObservation = {
