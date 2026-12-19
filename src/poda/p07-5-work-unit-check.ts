@@ -14,10 +14,11 @@
  * mission. Final acceptance stays with El Pellizco.
  */
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { runDocker, type Docker } from "../lab.js";
+import { runInPodaSandbox, SANDBOX_NODE_FLAGS } from "./sandbox/windows-sandbox.js";
 import {
 	buildP07HardenedDockerCreateArgs,
 	resolveP07ImmutableLocalImage,
@@ -185,15 +186,58 @@ async function child(modulePath) {
   exit(0);
 }
 
-function run(args, input) {
-  return cp.spawnSync(process.execPath, args, {
-    input,
-    encoding: 'utf8',
-    timeout: 30000,
-    killSignal: 'SIGKILL',
-    maxBuffer: 16 * 1024 * 1024,
-    cwd: path.dirname(args.find((arg) => path.isAbsolute(arg)) || __filename),
-    env: { PATH: process.env.PATH || '', HOME: TMP, TEMP: TMP, TMP: TMP, SystemRoot: process.env.SystemRoot || '' }
+let runs = 0;
+const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+// Input and output go through files, not pipes: inside PODA's Windows sandbox Node cannot create its pipes. A child
+// that writes more than the limit, or runs past 30 s, is stopped: the files never grow far past what is read.
+function run(args, input, cwd) {
+  const base = path.join(TMP, 'poda-run-' + process.pid + '-' + (++runs));
+  fs.writeFileSync(base + '.in', input);
+  const fds = [fs.openSync(base + '.in', 'r'), fs.openSync(base + '.out', 'w'), fs.openSync(base + '.err', 'w')];
+  const read = (file) => {
+    try {
+      const fd = fs.openSync(file, 'r');
+      try { const buffer = Buffer.alloc(Math.min(fs.fstatSync(fd).size, MAX_OUTPUT_BYTES)); fs.readSync(fd, buffer, 0, buffer.length, 0); return buffer.toString('utf8'); }
+      finally { fs.closeSync(fd); }
+    } catch { return ''; }
+  };
+  return new Promise((resolve) => {
+    let stopped = null;
+    let finished = false;
+    let child = null;
+    let watch = null;
+    let timer = null;
+    const done = (status, error) => {
+      if (finished) return;
+      finished = true;
+      clearInterval(watch);
+      clearTimeout(timer);
+      // Output that was not read whole proves nothing, even from a child that ended between two looks.
+      try { if (!stopped && fs.fstatSync(fds[1]).size + fs.fstatSync(fds[2]).size > MAX_OUTPUT_BYTES) stopped = new Error('output past the limit'); } catch {}
+      for (const fd of fds) { try { fs.closeSync(fd); } catch {} }
+      const result = { status: stopped ? null : status, error: stopped || error, stdout: read(base + '.out'), stderr: read(base + '.err') };
+      for (const suffix of ['.in', '.out', '.err']) fs.rmSync(base + suffix, { force: true });
+      resolve(result);
+    };
+    const stop = (reason) => { if (!stopped) { stopped = new Error(reason); try { child.kill('SIGKILL'); } catch {} } };
+    try {
+      child = cp.spawn(process.execPath, args, {
+        stdio: fds,
+        cwd: cwd || path.dirname(args.find((arg) => path.isAbsolute(arg)) || __filename),
+        env: {
+          PATH: process.env.PATH || '', HOME: TMP, TEMP: TMP, TMP: TMP, SystemRoot: process.env.SystemRoot || '',
+          // Windows refuses to start a process in the sandbox without it; the sandbox's Node needs its flags.
+          ...(process.env.LOCALAPPDATA ? { LOCALAPPDATA: process.env.LOCALAPPDATA } : {}),
+          ...(process.env.NODE_OPTIONS ? { NODE_OPTIONS: process.env.NODE_OPTIONS } : {})
+        }
+      });
+    } catch (err) { done(null, err); return; }
+    watch = setInterval(() => {
+      try { if (fs.fstatSync(fds[1]).size + fs.fstatSync(fds[2]).size > MAX_OUTPUT_BYTES) stop('output past the limit'); } catch {}
+    }, 50);
+    timer = setTimeout(() => stop('timed out'), 30000);
+    child.once('error', (err) => done(null, err));
+    child.once('exit', (status) => done(status, null));
   });
 }
 
@@ -245,8 +289,10 @@ function staticFacts(ts, program, file, check) {
   return { suppressed, imports: [...new Set(imports)], globals: [...new Set(globals)], exports: exported, diagnostics: diagnostics.slice(0, 10), diagnosticsCount: diagnostics.length };
 }
 
-function nodeTest(file) {
-  const ran = run(['--test', '--test-reporter=tap', file], '');
+async function nodeTest(file) {
+  // In this process and by its name, from its folder: the sandbox lets no test runner start its own processes, nor
+  // resolve a path through folders it may not read.
+  const ran = await run(['--test', '--test-isolation=none', '--test-reporter=tap', path.basename(file)], '', path.dirname(file));
   const count = (name) => { const match = new RegExp('^# ' + name + ' (\\d+)$', 'm').exec(ran.stdout || ''); return match ? Number(match[1]) : null; };
   // Name and message of the first failing tests. The unit wrote them, so they tell it nothing about the acceptance.
   const failures = (ran.stdout || '').split(/^(?=(?:not )?ok \d+ - |# tests )/m).filter((part) => part.startsWith('not ok ')).slice(0, 5).map((part) => {
@@ -257,7 +303,7 @@ function nodeTest(file) {
   return { exitCode: ran.status, tests: count('tests'), passed: count('pass'), failed: count('fail'), failures };
 }
 
-function probe(ts, check, index) {
+async function probe(ts, check, index) {
   const full = path.resolve(WORKSPACE, check.path);
   if (!full.startsWith(WORKSPACE + path.sep)) return { id: check.id, exists: false };
   if (!fs.existsSync(full) || !fs.lstatSync(full).isFile()) return { id: check.id, exists: false };
@@ -296,19 +342,19 @@ function probe(ts, check, index) {
   const emitted = (source) => path.join(out, path.relative(WORKSPACE, path.resolve(WORKSPACE, source)).replace(/\.ts$/, '.js'));
   if (check.cases.length > 0) {
     const seal = 'PODA_UNIT_CASES:' + randomUUID() + ':';
-    const ran = run([__filename, '--child', emitted(check.path)], JSON.stringify({ seal, cases: check.cases }));
+    const ran = await run([__filename, '--child', emitted(check.path)], JSON.stringify({ seal, cases: check.cases }));
     const lines = String(ran.stdout || '').split('\n').filter((entry) => entry.startsWith(seal));
     try { facts.cases = lines.length === 1 ? JSON.parse(lines[0].slice(seal.length)) : null; } catch { facts.cases = null; }
   }
   if (check.nodeTest) {
     const testFile = emitted(check.path);
-    facts.nodeTest = { real: nodeTest(testFile), withoutModule: null };
+    facts.nodeTest = { real: await nodeTest(testFile), withoutModule: null };
     const covered = emitted(check.nodeTest.mustFailWithout);
     const source = program.getSourceFile(path.resolve(WORKSPACE, check.nodeTest.mustFailWithout));
     if (source && fs.existsSync(covered)) {
       const names = staticFacts(ts, program, source, { forbiddenGlobals: [] }).exports.map((entry) => entry.name).filter((name) => /^[A-Za-z_$][\w$]*$/.test(name));
       fs.writeFileSync(covered, names.map((name) => name === 'default' ? 'export default function () {}' : 'export function ' + name + '() {}').join('\n'));
-      facts.nodeTest.withoutModule = nodeTest(testFile);
+      facts.nodeTest.withoutModule = await nodeTest(testFile);
     }
   }
   fs.rmSync(out, { recursive: true, force: true });
@@ -321,11 +367,14 @@ if (process.argv[2] === '--child') {
   const token = fs.readFileSync(0, 'utf8').split('\n')[0].trim();
   const ts = require(path.join(DEPS, 'typescript'));
   const request = JSON.parse(fs.readFileSync(REQUEST, 'utf8'));
-  const checks = request.checks.map((check, index) => {
-    try { return probe(ts, check, index); }
-    catch (err) { return { id: check.id, probeError: String(err && err.message || err).slice(0, 300) }; }
-  });
-  fs.writeSync(1, '\n${RESULT_MARKER}:' + token + ':' + JSON.stringify({ checks }) + '\n');
+  (async () => {
+    const checks = [];
+    for (const [index, check] of request.checks.entries()) {
+      try { checks.push(await probe(ts, check, index)); }
+      catch (err) { checks.push({ id: check.id, probeError: String(err && err.message || err).slice(0, 300) }); }
+    }
+    fs.writeSync(1, '\n${RESULT_MARKER}:' + token + ':' + JSON.stringify({ checks }) + '\n');
+  })();
 }
 `;
 
@@ -640,6 +689,10 @@ export function evaluatePodaUnitProbe(
 		} else if ((real.passed ?? 0) < check.nodeTest.minimumTests) {
 			failures.push(`only ${real.passed ?? 0} of at least ${check.nodeTest.minimumTests} tests`);
 		}
+		// A run that did not finish proves nothing about the tests: it is not their failure.
+		if (withoutModule && withoutModule.exitCode === null) {
+			return result(false, ["check could not run: the tests without the module did not finish"]);
+		}
 		if (!withoutModule || withoutModule.exitCode === 0) {
 			failures.push(`its tests still pass when ${check.nodeTest.mustFailWithout} does nothing`);
 		}
@@ -669,6 +722,12 @@ export interface PodaWorkUnitCheckOptions {
 	readonly evidenceDir: string;
 	readonly imageTag?: string;
 	readonly docker?: Docker;
+	/**
+	 * Where the check runs: a Docker container (the default), or PODA's own Windows sandbox, which needs no Docker. The
+	 * sandbox gives the same: the workspace and the dependencies only to read, a folder of its own to write, no
+	 * network, limits, and nothing left running.
+	 */
+	readonly isolation?: "docker" | "poda-sandbox";
 	/** Ends the check with the mission: a compilation that never finishes has no limit of its own. */
 	readonly signal?: AbortSignal;
 }
@@ -677,6 +736,7 @@ export async function runPodaWorkUnitModuleChecks(
 	options: PodaWorkUnitCheckOptions,
 ): Promise<PodaWorkUnitModuleCheckResult[]> {
 	if (options.checks.length === 0) return [];
+	if (options.isolation === "poda-sandbox") return runPodaWorkUnitChecksInSandbox(options);
 	const docker = options.docker ?? runDocker;
 	const suffix = randomUUID().slice(0, 8);
 	const name = `poda-unit-check-${suffix}`;
@@ -737,4 +797,62 @@ export async function runPodaWorkUnitModuleChecks(
 	return options.checks.map((check) =>
 		evaluatePodaUnitProbe(check, facts.find((entry) => entry.id === check.id)),
 	);
+}
+
+/** Reads the one sealed result of a probe's output, or says why there is none. */
+function sealedFacts(output: string, token: string): readonly PodaUnitProbeFacts[] | string {
+	const marker = `${RESULT_MARKER}:${token}:`;
+	const lines = output.split(/\r?\n/).filter((line) => line.startsWith(marker));
+	if (lines.length !== 1) return `expected one sealed result, found ${lines.length}`;
+	try {
+		return (JSON.parse(lines[0]!.slice(marker.length)) as { checks: readonly PodaUnitProbeFacts[] }).checks;
+	} catch {
+		return "the sealed result is not valid JSON";
+	}
+}
+
+/** The same probe, in PODA's Windows sandbox instead of a container. */
+async function runPodaWorkUnitChecksInSandbox(options: PodaWorkUnitCheckOptions): Promise<PodaWorkUnitModuleCheckResult[]> {
+	const suffix = randomUUID().slice(0, 8);
+	const probeDir = join(options.evidenceDir, `probe-${suffix}`);
+	const tmp = join(probeDir, "tmp");
+	const inconclusive = (reason: string): PodaWorkUnitModuleCheckResult[] =>
+		options.checks.map((check) => evaluatePodaUnitProbe(check, { id: check.id, probeError: reason }));
+	const token = randomBytes(16).toString("hex");
+	try {
+		mkdirSync(tmp, { recursive: true });
+		// Node looks for the nearest package.json up the folders, and the sandbox may not read the user's: one here
+		// ends the search.
+		writeFileSync(join(probeDir, "package.json"), '{"type":"commonjs"}');
+		writeFileSync(join(probeDir, "probe.cjs"), PODA_UNIT_CHECK_SCRIPT);
+		writeFileSync(join(probeDir, "request.json"), JSON.stringify(buildPodaUnitProbeRequest(options.checks)));
+		const ran = await runInPodaSandbox({
+			args: [join(probeDir, "probe.cjs")],
+			cwd: tmp,
+			env: {
+				PODA_UNIT_WORKSPACE: options.workspacePath,
+				PODA_UNIT_DEPS: options.dependencySourceDir,
+				PODA_UNIT_TMP: tmp,
+				PODA_UNIT_REQUEST: join(probeDir, "request.json"),
+				// The probe's own Node processes need the sandbox's flags too.
+				NODE_OPTIONS: SANDBOX_NODE_FLAGS.join(" "),
+				PATH: "",
+			},
+			readDirs: [options.workspacePath, options.dependencySourceDir, probeDir],
+			writeDirs: [tmp],
+			memoryMb: 1024,
+			maxProcesses: 128,
+			input: `${token}\n`,
+			...(options.signal ? { signal: options.signal } : {}),
+		});
+		if (options.signal?.aborted) return inconclusive("cancelled with the mission");
+		if (!ran.cleaned) return inconclusive("the sandbox did not take back what it granted");
+		const facts = sealedFacts(ran.stdout, token);
+		if (typeof facts === "string") return inconclusive(`${facts}${ran.stderr ? `: ${ran.stderr.slice(0, 600)}` : ""}`);
+		return options.checks.map((check) => evaluatePodaUnitProbe(check, facts.find((entry) => entry.id === check.id)));
+	} catch (err) {
+		return inconclusive(err instanceof Error ? err.message : String(err));
+	} finally {
+		rmSync(tmp, { recursive: true, force: true });
+	}
 }
