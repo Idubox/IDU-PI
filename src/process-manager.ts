@@ -166,6 +166,18 @@ export function isSafeLogPath(logPath: string): boolean {
 	return true;
 }
 
+/**
+ * What to do with requested MCP servers a stock capsule could not inject. They are refused rather than loading the
+ * global collection, except when idu-pi moved the run to another CLI and the caller said they are optional: the capsule
+ * already leaves them out, so the work goes on without them and the caller is told.
+ */
+export function missingMcpsDecision(params: { readonly missing: readonly string[]; readonly harness: string; readonly movedToAnotherCli: boolean; readonly optional: boolean }): { readonly refusal?: string; readonly note?: string } {
+	if (params.missing.length === 0) return {};
+	if (params.movedToAnotherCli && params.optional)
+		return { note: `${params.harness} no tiene ${params.missing.join(", ")}: el agente empieza sin ${params.missing.length === 1 ? "ese servidor" : "esos servidores"}.` };
+	return { refusal: `Stock capsule cannot selectively inject requested MCP(s) for harness "${params.harness}": ${params.missing.join(", ")}. Refusing to fall back to the global MCP collection.` };
+}
+
 export class CrossCliProcessManager {
 	private static instance: CrossCliProcessManager;
 
@@ -490,11 +502,15 @@ export class CrossCliProcessManager {
 		const stockMode = Boolean(request.stock || (request.allowedMcps && request.allowedMcps.length > 0));
 		let capsule: PreparedWorkerCapsule | undefined;
 		if (stockMode) {
+			const extraMcps = request.extraMcps
+				? Object.fromEntries(Object.entries(request.extraMcps).map(([name, launch]) => [name, { command: launch.command, args: launch.args }]))
+				: undefined;
 			capsule = prepareWorkerCapsule({
 				harness: canonicalHarness,
 				runId,
 				allowedMcps: request.allowedMcps,
 				allowEngramWrite,
+				...(extraMcps ? { extraMcps } : {}),
 			});
 			if (capsule.manifest.isolation === "unsupported") {
 				cleanupWorkerCapsule(capsule.capsuleDir);
@@ -502,12 +518,12 @@ export class CrossCliProcessManager {
 					`Stock capsule (--stock) is not supported for harness "${canonicalHarness}". Supported: codex, claude, pi, gentle-shell, opencode, commandcode (partial).`,
 				);
 			}
-			if (capsule.manifest.missingMcps.length > 0) {
+			const missing = missingMcpsDecision({ missing: capsule.manifest.missingMcps, harness: canonicalHarness, movedToAnotherCli: Boolean(fallback), optional: Boolean(request.optionalMcps) });
+			if (missing.refusal) {
 				cleanupWorkerCapsule(capsule.capsuleDir);
-				throw new Error(
-					`Stock capsule cannot selectively inject requested MCP(s) for harness "${canonicalHarness}": ${capsule.manifest.missingMcps.join(", ")}. Refusing to fall back to the global MCP collection.`,
-				);
+				throw new Error(missing.refusal);
 			}
+			if (missing.note) console.error(`[info] ${missing.note}`);
 		}
 
 		let readOnlyEngramMcpPath: string | undefined;
@@ -545,6 +561,7 @@ export class CrossCliProcessManager {
 					stock: stockMode,
 					capsuleMcpConfigPath: capsule?.mcpConfigPath,
 					capsuleCodexMcpOverrides: capsule?.codexMcpOverrides,
+					...(request.extraMcps ? { extraReadOnlyTools: Object.values(request.extraMcps).flatMap((launch) => launch.tools ?? []) } : {}),
 				},
 			);
 			const unwrapped = lab

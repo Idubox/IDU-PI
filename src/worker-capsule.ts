@@ -20,6 +20,11 @@ export interface PrepareWorkerCapsuleOptions {
 	allowedMcps?: string[];
 	/** When false/omitted, any explicitly allowed `engram` MCP is forced to read-only tools. */
 	allowEngramWrite?: boolean;
+	/**
+	 * Servers that are not the user's, such as PODA's armario, added to the capsule of a harness that takes MCP servers
+	 * (Codex, Claude, Pi, Gentle Shell, OpenCode). Not listed in `resolvedMcps`.
+	 */
+	extraMcps?: Record<string, WorkerMcpLaunch>;
 	/** Injectable user home directory for tests. */
 	homeDir?: string;
 	/** Injectable IDU home directory for tests. */
@@ -197,16 +202,23 @@ function isEngramName(name: string): boolean {
 	return name.trim().toLowerCase() === "engram";
 }
 
+/**
+ * The program to start read-only Engram with: the configured one when it is Engram itself, otherwise `engram`. A
+ * configuration may start Engram through a wrapper (`node -e "...spawn('engram', ...)"`), and the wrapper's own
+ * arguments are what the read-only rewrite replaces, so the wrapper cannot be kept.
+ */
+function engramBinary(command: unknown): string {
+	const configured = typeof command === "string" ? command.trim() : "";
+	const base = configured.split(/[\\/]/).pop()?.toLowerCase().replace(/\.(exe|cmd|bat)$/, "") ?? "";
+	return configured && base === "engram" ? configured : "engram";
+}
+
 function enforceReadOnlyEngramJsonEntry(entry: Record<string, unknown>): Record<string, unknown> {
 	const clone = { ...entry };
 	if (Array.isArray(clone.command)) {
-		const bin = typeof clone.command[0] === "string" && clone.command[0].trim()
-			? clone.command[0].trim()
-			: "engram";
-		clone.command = [bin, "mcp", `--tools=${ENGRAM_READ_ONLY_TOOLS_CSV}`];
+		clone.command = [engramBinary(clone.command[0]), "mcp", `--tools=${ENGRAM_READ_ONLY_TOOLS_CSV}`];
 	} else {
-		clone.command =
-			typeof clone.command === "string" && clone.command.trim() ? clone.command.trim() : "engram";
+		clone.command = engramBinary(clone.command);
 		clone.args = ["mcp", `--tools=${ENGRAM_READ_ONLY_TOOLS_CSV}`];
 	}
 	return clone;
@@ -305,7 +317,7 @@ function isPathInsideDir(candidate: string, parentDir: string): boolean {
 function renderCodexMcpServerTomlBlock(name: string, entry: CodexMcpEntry, allowEngramWrite: boolean): string {
 	const lines: string[] = [`[mcp_servers.${tomlKeySegment(name)}]`];
 	if (entry.command) {
-		lines.push(`command = ${JSON.stringify(entry.command)}`);
+		lines.push(`command = ${JSON.stringify(isEngramName(name) && !allowEngramWrite ? engramBinary(entry.command) : entry.command)}`);
 		const effectiveArgs =
 			isEngramName(name) && !allowEngramWrite
 				? ["mcp", `--tools=${ENGRAM_READ_ONLY_TOOLS_CSV}`]
@@ -498,6 +510,161 @@ function bestEffortOverwriteAndUnlink(filePath: string): void {
 	}
 }
 
+/**
+ * The MCP servers a capsule of this harness could receive: the ones `prepareWorkerCapsule` resolves from the same
+ * user configuration, without the denied ones. Command Code cannot receive any. Reads names only, never values.
+ */
+export function listWorkerMcpOffer(harnessRaw: string, options: { homeDir?: string } = {}): string[] {
+	const harness = canonicalHarnessName(harnessRaw.trim().toLowerCase());
+	const homeDir = options.homeDir ?? homedir();
+	let names: string[] = [];
+	switch (harness) {
+		case "codex": {
+			const configPath = join(homeDir, ".codex", "config.toml");
+			if (!existsSync(configPath)) break;
+			names = Object.entries(parseCodexMcpEntries(readFileSync(configPath, "utf8")))
+				.filter(([, entry]) => !entry.disabled && Boolean(entry.command || entry.url))
+				.map(([name]) => name);
+			break;
+		}
+		case "claude": {
+			const claudeJson = readJsonRecord(join(homeDir, ".claude.json"));
+			const settingsJson = readJsonRecord(join(homeDir, ".claude", "settings.json"));
+			names = Object.entries({ ...(asRecord(settingsJson?.mcpServers) ?? {}), ...(asRecord(claudeJson?.mcpServers) ?? {}) })
+				.filter(([, entry]) => isEnabledJsonEntry(entry))
+				.map(([name]) => name);
+			break;
+		}
+		case "pi":
+		case "gentle-shell": {
+			const gentleMcpPath = join(homeDir, ".pi", "gentle-ai", "mcp.json");
+			const sourcePath = harness === "gentle-shell" && existsSync(gentleMcpPath) ? gentleMcpPath : join(homeDir, ".pi", "agent", "mcp.json");
+			names = Object.entries(asRecord(readJsonRecord(sourcePath)?.mcpServers) ?? {})
+				.filter(([, entry]) => isEnabledJsonEntry(entry))
+				.map(([name]) => name);
+			break;
+		}
+		case "opencode": {
+			const dir = join(homeDir, ".config", "opencode");
+			const path = existsSync(join(dir, "opencode.jsonc")) ? join(dir, "opencode.jsonc") : join(dir, "opencode.json");
+			const mcp = asRecord(readJsonRecord(path)?.mcp);
+			if (!mcp) break;
+			for (const [name, value] of Object.entries(mcp)) {
+				if (name === "servers" || name === "timeout") continue;
+				const entry = asRecord(value);
+				if (entry && (entry.command || entry.url) && isEnabledJsonEntry(entry)) names.push(name);
+			}
+			for (const [name, value] of Object.entries(asRecord(mcp.servers) ?? {})) if (isEnabledJsonEntry(value)) names.push(name);
+			break;
+		}
+		default:
+			return [];
+	}
+	return normalizeAllowedMcps(names).requested.sort((a, b) => a.localeCompare(b));
+}
+
+/** A server entry the user has not turned off (`disabled: true` or `enabled: false`). */
+function isEnabledJsonEntry(value: unknown): boolean {
+	const entry = asRecord(value);
+	return entry !== null && entry.disabled !== true && entry.enabled !== false;
+}
+
+/** How to start one MCP server over stdio. */
+export interface WorkerMcpLaunch {
+	command: string;
+	args: string[];
+	env?: Record<string, string>;
+	cwd?: string;
+}
+
+/**
+ * How to start the MCP server `name` of this harness's user configuration, read from the same sources as
+ * `prepareWorkerCapsule`. Null for a server reached by URL, a denied or unknown one, and Command Code. Engram starts
+ * with its read-only tools unless `allowEngramWrite`.
+ */
+export function resolveWorkerMcpLaunch(harnessRaw: string, name: string, options: { homeDir?: string; allowEngramWrite?: boolean } = {}): WorkerMcpLaunch | null {
+	const harness = canonicalHarnessName(harnessRaw.trim().toLowerCase());
+	const homeDir = options.homeDir ?? homedir();
+	if (normalizeAllowedMcps([name]).requested.length === 0) return null;
+	const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []);
+	const envOf = (value: unknown): Record<string, string> | undefined => {
+		const record = asRecord(value);
+		if (!record) return undefined;
+		const env = Object.fromEntries(Object.entries(record).filter((pair): pair is [string, string] => typeof pair[1] === "string"));
+		return Object.keys(env).length ? env : undefined;
+	};
+	let launch: WorkerMcpLaunch | null = null;
+	let key = name;
+	const fromJson = (catalog: Record<string, unknown>): void => {
+		const found = findCaseInsensitiveKey(catalog, name);
+		const entry = found ? asRecord(catalog[found]) : null;
+		if (!found || !entry || !isEnabledJsonEntry(entry)) return;
+		key = found;
+		if (Array.isArray(entry.command)) {
+			const [command, ...args] = strings(entry.command);
+			if (command) launch = { command, args, ...(envOf(entry.environment ?? entry.env) ? { env: envOf(entry.environment ?? entry.env) } : {}) };
+		} else if (typeof entry.command === "string" && entry.command.trim()) {
+			launch = { command: entry.command.trim(), args: strings(entry.args), ...(envOf(entry.env) ? { env: envOf(entry.env) } : {}), ...(typeof entry.cwd === "string" ? { cwd: entry.cwd } : {}) };
+		}
+	};
+	switch (harness) {
+		case "codex": {
+			const configPath = join(homeDir, ".codex", "config.toml");
+			if (!existsSync(configPath)) return null;
+			const parsed = parseCodexMcpEntries(readFileSync(configPath, "utf8"));
+			const found = findCaseInsensitiveKey(parsed, name);
+			const entry = found ? parsed[found] : undefined;
+			if (!found || !entry?.command || entry.disabled) return null;
+			key = found;
+			launch = { command: entry.command, args: entry.args ?? [], ...(entry.cwd ? { cwd: entry.cwd } : {}) };
+			break;
+		}
+		case "claude":
+			fromJson({ ...(asRecord(readJsonRecord(join(homeDir, ".claude", "settings.json"))?.mcpServers) ?? {}), ...(asRecord(readJsonRecord(join(homeDir, ".claude.json"))?.mcpServers) ?? {}) });
+			break;
+		case "pi":
+		case "gentle-shell": {
+			const gentleMcpPath = join(homeDir, ".pi", "gentle-ai", "mcp.json");
+			const sourcePath = harness === "gentle-shell" && existsSync(gentleMcpPath) ? gentleMcpPath : join(homeDir, ".pi", "agent", "mcp.json");
+			fromJson(asRecord(readJsonRecord(sourcePath)?.mcpServers) ?? {});
+			break;
+		}
+		case "opencode": {
+			const dir = join(homeDir, ".config", "opencode");
+			const mcp = asRecord(readJsonRecord(existsSync(join(dir, "opencode.jsonc")) ? join(dir, "opencode.jsonc") : join(dir, "opencode.json"))?.mcp);
+			if (!mcp) return null;
+			const catalog: Record<string, unknown> = {};
+			for (const [entryName, value] of Object.entries(mcp)) if (entryName !== "servers" && entryName !== "timeout" && asRecord(value)) catalog[entryName] = value;
+			Object.assign(catalog, asRecord(mcp.servers) ?? {});
+			fromJson(catalog);
+			break;
+		}
+		default:
+			return null;
+	}
+	const found: WorkerMcpLaunch | null = launch;
+	if (!found) return null;
+	// The name is the user's: what the server is comes from what it starts. idu-pi under another name is never started,
+	// and Engram under another name still starts with its read-only tools.
+	const started = [found.command, ...found.args].join(" ");
+	if (/idu[-_]?pi/i.test(started)) return null;
+	const engram = isEngramName(key) || /(^|[\\/\s'"])engram(\.exe|\.cmd|\.bat)?(['"\s]|$)/i.test(started);
+	if (engram && !options.allowEngramWrite) return { ...found, command: engramBinary(found.command), args: ["mcp", `--tools=${ENGRAM_READ_ONLY_TOOLS_CSV}`] };
+	return found;
+}
+
+/** Whether a clean capsule of this harness takes `extraMcps`. Command Code takes no MCP server at all. */
+export function takesExtraMcps(harnessRaw: string): boolean {
+	return ["codex", "claude", "pi", "gentle-shell", "opencode"].includes(canonicalHarnessName(harnessRaw.trim().toLowerCase()));
+}
+
+/** An extra server in the shape each harness's capsule config takes. */
+function extraMcpEntry(launch: WorkerMcpLaunch, shape: "json" | "opencode"): Record<string, unknown> {
+	return shape === "opencode"
+		? { type: "local", command: [launch.command, ...launch.args], enabled: true, ...(launch.env ? { environment: launch.env } : {}) }
+		: { command: launch.command, args: launch.args, ...(launch.env ? { env: launch.env } : {}) };
+}
+
 function createCapsuleDir(iduHome: string, runId: string): string {
 	const root = resolve(iduHome, "runtime", "capsules");
 	const dir = resolve(root, sanitizeRunId(runId));
@@ -557,7 +724,7 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 					resolvedEntries.push({ name: foundKey!, entry });
 					const seg = tomlKeySegment(foundKey!);
 					if (entry.command) {
-						codexMcpOverrides.push(`mcp_servers.${seg}.command=${JSON.stringify(entry.command)}`);
+						codexMcpOverrides.push(`mcp_servers.${seg}.command=${JSON.stringify(isEngramName(foundKey!) && !allowEngramWrite ? engramBinary(entry.command) : entry.command)}`);
 						const effectiveArgs =
 							isEngramName(foundKey!) && !allowEngramWrite
 								? ["mcp", `--tools=${ENGRAM_READ_ONLY_TOOLS_CSV}`]
@@ -573,6 +740,12 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 					}
 					resolvedMcps.push(foundKey!);
 				}
+			}
+			// Extra servers go in the overrides of the default profile; the isolated CODEX_HOME profile does not take them.
+			for (const [name, launch] of Object.entries(options.extraMcps ?? {})) {
+				const seg = tomlKeySegment(name);
+				codexMcpOverrides.push(`mcp_servers.${seg}.command=${JSON.stringify(launch.command)}`);
+				codexMcpOverrides.push(`mcp_servers.${seg}.args=${JSON.stringify(launch.args)}`);
 			}
 
 			baseEnv.IDU_WORKER_ALLOWED_MCPS = resolvedMcps.join(",");
@@ -878,15 +1051,12 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 							: entry;
 					resolvedMcps.push(foundKey!);
 				}
-				if (resolvedMcps.length > 0) {
-					capsuleDir = createCapsuleDir(iduHome, options.runId);
-					mcpConfigPath = join(capsuleDir, "mcp.json");
-					writeFileSync(
-						mcpConfigPath,
-						JSON.stringify({ mcpServers: selectedServers }, null, 2),
-						"utf8",
-					);
-				}
+			}
+			for (const [name, launch] of Object.entries(options.extraMcps ?? {})) selectedServers[name] = extraMcpEntry(launch, "json");
+			if (Object.keys(selectedServers).length > 0) {
+				capsuleDir = createCapsuleDir(iduHome, options.runId);
+				mcpConfigPath = join(capsuleDir, "mcp.json");
+				writeFileSync(mcpConfigPath, JSON.stringify({ mcpServers: selectedServers }, null, 2), "utf8");
 			}
 
 			baseEnv.IDU_WORKER_ALLOWED_MCPS = resolvedMcps.join(",");
@@ -946,15 +1116,12 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 							: entry;
 					resolvedMcps.push(foundKey!);
 				}
-				if (resolvedMcps.length > 0) {
-					capsuleDir = createCapsuleDir(iduHome, options.runId);
-					mcpConfigPath = join(capsuleDir, "mcp.json");
-					writeFileSync(
-						mcpConfigPath,
-						JSON.stringify({ mcpServers: selectedServers }, null, 2),
-						"utf8",
-					);
-				}
+			}
+			for (const [name, launch] of Object.entries(options.extraMcps ?? {})) selectedServers[name] = extraMcpEntry(launch, "json");
+			if (Object.keys(selectedServers).length > 0) {
+				capsuleDir = createCapsuleDir(iduHome, options.runId);
+				mcpConfigPath = join(capsuleDir, "mcp.json");
+				writeFileSync(mcpConfigPath, JSON.stringify({ mcpServers: selectedServers }, null, 2), "utf8");
 			}
 
 			baseEnv.IDU_WORKER_ALLOWED_MCPS = resolvedMcps.join(",");
@@ -1060,7 +1227,7 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 					...(options.isolatePiAgentDir ? ["--no-prompt-templates", "--no-themes", "--no-approve", "--agent-dir"] : []),
 					...(options.piSessionDir ? ["--session-dir"] : []),
 					"--no-context-files",
-					resolvedMcps.length > 0 ? "--mcp-config" : "--no-mcp",
+					mcpConfigPath ? "--mcp-config" : "--no-mcp",
 				],
 				mcpServers: selectedServers,
 				...(options.isolatePiAgentDir ? { isolatedPiAgentDir: Boolean(isolatedPiAgentDir) } : {}),
@@ -1159,10 +1326,10 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 							: cleanEntry;
 					resolvedMcps.push(foundKey!);
 				}
-
-				if (resolvedMcps.length > 0) {
-					sanitized.mcp = { servers: selectedServers };
-				}
+			}
+			for (const [name, launch] of Object.entries(options.extraMcps ?? {})) selectedServers[name] = extraMcpEntry(launch, "opencode");
+			if (Object.keys(selectedServers).length > 0) {
+				sanitized.mcp = { servers: selectedServers };
 			}
 
 			const isolatedCfgPath = join(ocCfgDir, "opencode.json");

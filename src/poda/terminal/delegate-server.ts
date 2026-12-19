@@ -4,22 +4,28 @@
  * A small MCP server over standard input and output. The orchestrator says what it needs and who should do it; this runs that agent of the
  * idu-pi fleet, waits for it, and gives back only its answer and what it cost. Nothing else of idu-pi is exposed.
  */
+import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import { existsSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { closeSync, existsSync, fstatSync, openSync, readSync, realpathSync, rmSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { getIduHome } from "../../config-defaults.js";
+import { takesExtraMcps } from "../../worker-capsule.js";
 import { PodaLineBuffer } from "./process-kill.js";
-import { idupiAgentPort, type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, resolvePodaAgent } from "./agents.js";
+import { idupiAgentPort, type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, type PodaArmarioTool, resolvePodaAgent } from "./agents.js";
+import { armarioLine, attributeUse, chooseArmario, chooseSkills, needWords, observeTools, predictArmario, predictSkills, readArmario, recordArmario, type ArmarioRecord } from "./armario.js";
+import { readArmarioRequests, type ArmarioRequest } from "./armario-broker.js";
 
 export const PODA_DO_TOOL = Object.freeze({
 	name: "idu_do",
 	description:
-		"Delegate work to an agent of the fleet and get its answer. `need`: the whole task, because the agent sees nothing else. `agent`: a slot (work-1), a role (work, audit, explore, design, arch, consult) or a CLI. Without `agent` it lists the agents.",
+		"Delegate work to an agent of the fleet and get its answer. `need`: the whole task, because the agent sees nothing else. `agent`: a slot (work-1), a role (work, audit, explore, design, arch, consult) or a CLI. Without `agent` it lists the agents and the resources they can get. A clean agent can also ask PODA's armario for servers, skills and the project's instructions while it works.",
 	inputSchema: {
 		type: "object",
 		properties: {
 			need: { type: "string", description: "What the agent has to do, complete." },
 			agent: { type: "string", description: "Slot, role or CLI." },
 			files: { type: "array", items: { type: "string" }, description: "Files the agent should read." },
+			resources: { type: "array", items: { type: "string" }, description: "MCP servers the agent needs that it was not given." },
 		},
 	},
 });
@@ -33,6 +39,47 @@ const MAX_PER_TURN = 12;
 /** An answer is cut here: the rest would only fill the context of the orchestrator. */
 const MAX_REPLY_CHARS = 60_000;
 const MAX_INPUT_CHARS = 2_000_000;
+const MAX_RESOURCES = 8;
+/** A run log is read up to here, from its end, to find the tools the agent called. */
+const MAX_LOG_BYTES = 20_000_000;
+
+/** Where the armario keeps what it learns. Tests give their own. */
+export interface ArmarioStore {
+	history(): readonly ArmarioRecord[];
+	record(record: ArmarioRecord): void;
+	readLog(path: string): string;
+	/** A new file for the requests of one agent. Without it, agents get no armario tool. */
+	requestLog?(): string;
+	/** The requests written there; the file is removed after. */
+	takeRequests?(path: string): readonly ArmarioRequest[];
+}
+
+function readLogTail(path: string): string {
+	const fd = openSync(path, "r");
+	try {
+		const size = fstatSync(fd).size;
+		const length = Math.min(size, MAX_LOG_BYTES);
+		const buffer = Buffer.alloc(length);
+		readSync(fd, buffer, 0, length, size - length);
+		return buffer.toString("utf8");
+	} finally {
+		closeSync(fd);
+	}
+}
+
+const defaultArmarioStore: ArmarioStore = {
+	history: () => readArmario(),
+	record: (record) => recordArmario(record),
+	readLog: readLogTail,
+	requestLog: () => join(getIduHome(), "poda", "requests", `${Date.now()}-${randomUUID()}.jsonl`),
+	takeRequests: (path) => {
+		try {
+			return readArmarioRequests(path);
+		} finally {
+			rmSync(path, { force: true });
+		}
+	},
+};
 
 export interface DelegateToolOptions {
 	readonly port: PodaAgentPort;
@@ -49,6 +96,8 @@ export interface DelegateToolOptions {
 	readonly floor?: "normal" | "critico";
 	/** Delegations started so far by this server: it lives for one turn. */
 	readonly started?: { count: number };
+	/** What the armario learned. Without it, the one in the IDU home. */
+	readonly armario?: ArmarioStore;
 }
 
 export interface DelegateToolResult {
@@ -59,12 +108,31 @@ export interface DelegateToolResult {
 /** Whatever the tool says is cut: the orchestrator pays for every character in its context. */
 const text = (value: string, isError = false): DelegateToolResult => ({ content: [{ type: "text", text: value.length > MAX_REPLY_CHARS ? `${value.slice(0, MAX_REPLY_CHARS)}\n\n[cut: ${value.length - MAX_REPLY_CHARS} characters more]` : value }], ...(isError ? { isError: true } : {}) });
 
-function agentTable(agents: readonly PodaAgentInfo[], allowWrite: boolean): string {
+function offerOf(port: PodaAgentPort, harness: string): readonly string[] {
+	try {
+		return port.offer?.(harness) ?? [];
+	} catch {
+		return [];
+	}
+}
+
+function armarioTable(agents: readonly PodaAgentInfo[], port: PodaAgentPort): string[] {
+	if (!port.offer) return [];
+	const lines: string[] = [];
+	for (const harness of [...new Set(agents.map((agent) => agent.harness))].sort()) {
+		const offer = offerOf(port, harness);
+		lines.push(`${harness.padEnd(12)} ${offer.length ? offer.join(", ") : "none"}`);
+	}
+	return ["", "Resources each CLI can get (MCP servers). PODA hands over what it predicts; ask for more with `resources`:", ...lines];
+}
+
+function agentTable(agents: readonly PodaAgentInfo[], allowWrite: boolean, port?: PodaAgentPort): string {
 	return [
 		"Agents (slot, CLI, model, what it can do):",
 		...agents.map((agent) => `${agent.slot.padEnd(11)} ${agent.harness.padEnd(12)} ${agent.model}${agent.effort ? ` · ${agent.effort}` : ""} · ${agent.canWrite ? (allowWrite ? "writes" : "writes: not allowed now") : "reads"}`),
 		"A role alone (work, audit, explore, design, arch, consult) picks its first slot.",
 		...(allowWrite ? [] : ["The user has not allowed agents that write in the folder: only the ones that read can be used."]),
+		...(port ? armarioTable(agents, port) : []),
 	].join("\n");
 }
 
@@ -106,7 +174,7 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 	}
 	const allowWrite = options.allowWrite === true;
 	const agentRef = typeof input.agent === "string" ? input.agent.trim() : "";
-	if (!agentRef) return text(agentTable(agents, allowWrite));
+	if (!agentRef) return text(agentTable(agents, allowWrite, options.clean ? options.port : undefined));
 	const need = typeof input.need === "string" ? input.need.trim() : "";
 	if (!need) return text("`need` is required: say what the agent has to do.", true);
 	if (need.length > MAX_NEED_CHARS) return text(`\`need\` is too long (${MAX_NEED_CHARS} characters at most).`, true);
@@ -115,6 +183,9 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 	if (files.length > MAX_FILES || files.some((file) => typeof file !== "string" || !file.trim())) return text(`\`files\` must be up to ${MAX_FILES} paths.`, true);
 	const inside = (files as string[]).map((file) => containedPath(options.workingDir, file));
 	if (inside.some((path) => path === null)) return text("`files` must be inside the folder of the project.", true);
+	if (input.resources !== undefined && (!Array.isArray(input.resources) || input.resources.length > MAX_RESOURCES || input.resources.some((name) => typeof name !== "string" || !name.trim())))
+		return text(`\`resources\` must be a list of up to ${MAX_RESOURCES} names.`, true);
+	const asked = [...new Set(((input.resources as string[] | undefined) ?? []).map((name) => name.trim()))];
 	const found = resolvePodaAgent(agentRef, agents, allowWrite);
 	if ("error" in found) return text(`${found.error}\n\n${agentTable(agents, allowWrite)}`, true);
 	// The orchestrator is a model: what it may do is what the user allowed, not what it asks for. The profile that counts is the one that
@@ -127,6 +198,28 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 		canWrite = final.canWrite;
 	}
 	if (canWrite && !allowWrite) return text(`${found.agent.slot} writes in the folder and the user has not allowed that. Use an agent that reads, or ask the user to allow it.\n\n${agentTable(agents, allowWrite)}`, true);
+	// The armario: only a clean agent needs it, the others already carry everything.
+	const armario = options.clean && options.port.offer ? (options.armario ?? defaultArmarioStore) : null;
+	const offer = armario ? offerOf(options.port, found.agent.harness) : [];
+	if (asked.length > 0) {
+		if (!armario) return text("`resources` only works for an agent with a clean capsule: this one already has all of its own.", true);
+		const missing = asked.filter((name) => !offer.some((server) => server.toLowerCase() === name.toLowerCase()));
+		if (missing.length > 0) return text(`${found.agent.slot} (${found.agent.harness}) cannot get ${missing.join(", ")}. It can get: ${offer.length ? offer.join(", ") : "nothing"}.`, true);
+	}
+	const words = armario ? needWords(need) : [];
+	let history: readonly ArmarioRecord[] = [];
+	if (armario) {
+		try {
+			history = armario.history();
+		} catch {
+			history = [];
+		}
+	}
+	const canonicalAsked = asked.map((name) => offer.find((server) => server.toLowerCase() === name.toLowerCase()) ?? name);
+	const choice = armario ? chooseArmario(predictArmario({ words, offer, harness: found.agent.harness, history }), canonicalAsked) : { predicted: [], delivered: [] };
+	// The armario tool: what was not handed over, the agent can still ask for while it works.
+	const tool = armario ? armarioTool({ armario, port: options.port, harness: found.agent.harness, workingDir: options.workingDir, delivered: choice.delivered, words, history, readOnly: !canWrite }) : null;
+
 	const started = options.started ?? { count: 0 };
 	if ((options.active?.size ?? 0) >= MAX_AT_ONCE) return text(`Too many delegations at once (${MAX_AT_ONCE}). Wait for one to finish.`, true);
 	if (started.count >= MAX_PER_TURN) return text(`This turn already started ${MAX_PER_TURN} delegations. Answer with what you have.`, true);
@@ -139,6 +232,8 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 		clean: options.clean,
 		workingDir: options.workingDir,
 		contextFiles: inside as string[],
+		...(choice.delivered.length ? { resources: choice.delivered } : {}),
+		...(tool ? { armario: tool } : {}),
 		onProgress: () => {},
 		...(options.parent ? { parent: options.parent } : {}),
 		...(options.floor === "critico" ? { fleet: "critico" } : {}),
@@ -147,13 +242,115 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 	try {
 		const reply = await call.done;
 		const tokens = reply.tokens ? ` · ${reply.tokens.input ?? "?"} tokens in, ${reply.tokens.output ?? "?"} out` : "";
-		const head = `${found.agent.slot} (${reply.harness || found.agent.harness} · ${reply.model || found.agent.model}) · ${Math.max(1, Math.round(reply.durationMs / 1000))} s${tokens}`;
+		let head = `${found.agent.slot} (${reply.harness || found.agent.harness} · ${reply.model || found.agent.model}) · ${Math.max(1, Math.round(reply.durationMs / 1000))} s${tokens}`;
+		const learned = armario ? learnFromRun({ armario, reply, slot: found.agent.slot, harness: reply.harness || found.agent.harness, words, offer, choice, asked: canonicalAsked, history, tool }) : "";
+		if (learned) head += `\n${learned}`;
 		return text(`${head}\n\n${reply.text}`, !reply.ok);
 	} catch (err) {
 		return text(err instanceof Error ? err.message : String(err), true);
 	} finally {
 		options.active?.delete(call);
 	}
+}
+
+/** The armario tool of one agent, or null when this port or store cannot give it. Never throws. */
+function armarioTool(params: {
+	readonly armario: ArmarioStore;
+	readonly port: PodaAgentPort;
+	readonly harness: string;
+	readonly workingDir: string;
+	readonly delivered: readonly string[];
+	readonly words: readonly string[];
+	readonly history: readonly ArmarioRecord[];
+	readonly readOnly: boolean;
+}): PodaArmarioTool | null {
+	if (!params.port.brokerable || !params.armario.requestLog || !takesExtraMcps(params.harness)) return null;
+	try {
+		// What was handed over stays in the armario too: if another CLI takes the run without it, the agent can still ask.
+		const servers = params.port.brokerable(params.harness);
+		const skills = params.port.skills?.(params.workingDir) ?? [];
+		const suggested = chooseSkills(predictSkills({ words: params.words, skills, harness: params.harness, history: params.history }));
+		return { harness: params.harness, servers, suggested, logPath: params.armario.requestLog(), readOnly: params.readOnly };
+	} catch {
+		return null;
+	}
+}
+
+/** Reads which delivered servers the agent called and what it asked for, keeps the record and says it in one line. Never throws. */
+function learnFromRun(params: {
+	readonly armario: ArmarioStore;
+	readonly reply: { readonly ok: boolean; readonly logPath?: string; readonly delivered?: readonly string[] };
+	readonly slot: string;
+	readonly harness: string;
+	readonly words: readonly string[];
+	readonly offer: readonly string[];
+	readonly choice: { readonly predicted: readonly string[]; readonly delivered: readonly string[] };
+	readonly asked: readonly string[];
+	readonly history: readonly ArmarioRecord[];
+	readonly tool: PodaArmarioTool | null;
+}): string {
+	const { predicted } = params.choice;
+	// Another CLI may have taken the run without some of them: only what the capsule got could be used. A port that does
+	// not say what the capsule got leaves every one of them unknown.
+	const confirmed = params.reply.delivered !== undefined;
+	const got = new Set((params.reply.delivered ?? params.choice.delivered).map((name) => name.toLowerCase()));
+	const delivered = params.choice.delivered.filter((name) => got.has(name.toLowerCase()));
+	let requests: readonly ArmarioRequest[] = [];
+	if (params.tool && params.armario.takeRequests) {
+		try {
+			requests = params.armario.takeRequests(params.tool.logPath);
+		} catch {
+			requests = [];
+		}
+	}
+	const deliveredLower = new Set(delivered.map((name) => name.toLowerCase()));
+	const requested = [...new Set(requests.filter((request) => request.kind === "server" && !deliveredLower.has(request.name.toLowerCase())).map((request) => request.name))];
+	const readSkills = [...new Set(requests.filter((request) => request.kind === "skill").map((request) => request.name))];
+	const instructions = requests.some((request) => request.kind === "instructions");
+	let log = "";
+	if (delivered.length > 0 && params.reply.logPath) {
+		try {
+			log = params.armario.readLog(params.reply.logPath);
+		} catch {
+			log = "";
+		}
+	}
+	const attributed = attributeUse({ delivered, harness: params.harness, observed: observeTools(log), history: params.history });
+	// A server it was given and called through the armario was used too.
+	const viaArmario = new Set(requests.filter((request) => request.kind === "server" && request.tool).map((request) => request.name.toLowerCase()));
+	const used = delivered.filter((server) => attributed.used.includes(server) || viaArmario.has(server.toLowerCase()));
+	const seen = { ...attributed, used, unknown: attributed.unknown.filter((server) => !used.includes(server)) };
+	// A run that failed may have stopped before it needed anything, and one whose capsule is unconfirmed may not have got
+	// them: only what it did call counts.
+	const unknown = params.reply.ok && confirmed ? seen.unknown : delivered.filter((server) => !seen.used.includes(server));
+	const lowerPredicted = new Set(predicted.map((name) => name.toLowerCase()));
+	// Another CLI may have taken the run, one that cannot carry the armario: then it had no tool to ask with.
+	const brokered = params.tool !== null && takesExtraMcps(params.harness);
+	const suggestedSkills = brokered ? (params.tool?.suggested ?? []) : [];
+	// A run that got nothing, asked nothing and was suggested nothing teaches nothing.
+	if (delivered.length === 0 && requests.length === 0 && suggestedSkills.length === 0) return brokered ? "armario: nothing handed over or asked for" : "";
+	try {
+		params.armario.record({
+			at: new Date().toISOString(),
+			slot: params.slot,
+			harness: params.harness,
+			words: params.words,
+			offered: params.offer,
+			predicted,
+			asked: params.asked.filter((name) => !lowerPredicted.has(name.toLowerCase())),
+			delivered,
+			used: seen.used,
+			unknown,
+			tools: seen.tools,
+			ok: params.reply.ok,
+			...(brokered ? { brokered: true, requested, suggestedSkills, readSkills } : {}),
+		});
+	} catch {
+		// Not learning from one run is better than losing its answer.
+	}
+	const dropped = params.choice.delivered.filter((name) => !deliveredLower.has(name.toLowerCase()));
+	const line = armarioLine({ delivered, used: seen.used, unknown, requested, readSkills, instructions });
+	return dropped.length ? `${line}; not available on ${params.harness}: ${dropped.join(", ")}` : line;
 }
 
 interface Request {

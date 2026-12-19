@@ -5,14 +5,18 @@
  * through idu-pi, which here is only a tool: it picks the account, checks the
  * data tier and starts the CLI. The text is sent exactly as it was typed.
  */
+import { homedir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { loadIduConfig } from "../../config.js";
 import { inferProfileRole, resolveEffectiveFleet } from "../../fleets.js";
 import { CrossCliProcessManager } from "../../process-manager.js";
 import { routeFleetByTier } from "../../tier-routing.js";
 import { resolveDelegationSlot } from "../../fleets.js";
+import { listWorkerMcpOffer, resolveWorkerMcpLaunch } from "../../worker-capsule.js";
 import { killRecordedProcess } from "./process-kill.js";
+import { ARMARIO_PI_TOOLS, ARMARIO_SERVER, armarioBrokerArgs, listArmarioSkills } from "./armario-broker.js";
 import { canonicalHarnessName } from "../../session-policy.js";
-import type { DelegateResult } from "../../types.js";
+import type { DelegateResult, UsageReport } from "../../types.js";
 
 export interface PodaAgentInfo {
 	readonly slot: string;
@@ -35,7 +39,24 @@ export interface PodaAgentReply {
 	readonly tokens: { readonly input: number | null; readonly output: number | null } | null;
 	/** What idu-pi decided on the way: data tier, a change of agent or of effort. */
 	readonly notes: readonly string[];
+	/** The log of the run, where its tool calls are. */
+	readonly logPath?: string;
+	/** The MCP servers the capsule really got: fewer than handed over when another CLI took the run. */
+	readonly delivered?: readonly string[];
 }
+
+/** The armario tool a clean agent carries, to ask for more while it works. */
+export interface PodaArmarioTool {
+	/** The harness whose configuration the servers are started from: the one the offer was read for. */
+	readonly harness: string;
+	readonly servers: readonly string[];
+	readonly suggested: readonly string[];
+	/** Where the agent's requests are written. */
+	readonly logPath: string;
+	readonly readOnly: boolean;
+}
+
+const ARMARIO_BROKER_SCRIPT = fileURLToPath(new URL("./armario-broker.js", import.meta.url));
 
 export interface PodaAgentCall {
 	cancel(): void;
@@ -44,6 +65,12 @@ export interface PodaAgentCall {
 
 export interface PodaAgentPort {
 	list(workingDir: string): readonly PodaAgentInfo[];
+	/** The MCP servers a clean capsule of this harness could receive. */
+	offer?(harness: string): readonly string[];
+	/** Of those, the ones the armario tool can start while the agent works: the ones started by a command, not a URL. */
+	brokerable?(harness: string): readonly string[];
+	/** The names of the skills the armario tool can hand over in this folder. */
+	skills?(workingDir: string): readonly string[];
 	/** The profile that idu-pi would really run for this task: it may route it to another fleet, where the same slot has other permissions. */
 	resolveProfile?(params: { readonly slot: string; readonly task: string; readonly files: readonly string[]; readonly fleet?: string; readonly workingDir: string }): { readonly canWrite: boolean; readonly fleet: string } | { readonly error: string };
 	send(params: {
@@ -60,7 +87,23 @@ export interface PodaAgentPort {
 		readonly parent?: string;
 		/** A fleet to go up to, never down: the data floor of what the user said. */
 		readonly fleet?: string;
+		/** MCP servers handed to a clean capsule. */
+		readonly resources?: readonly string[];
+		/** The armario tool for a clean capsule. */
+		readonly armario?: PodaArmarioTool;
 	}): PodaAgentCall;
+}
+
+/**
+ * What a run produced, reasoning included. OpenCode keeps reasoning apart from its output (its own code: output = visible
+ * tokens), and so does any run whose reasoning was measured as separate. Codex and Pi already count it inside the output.
+ */
+export function podaReplyTokens(usage: UsageReport | undefined): PodaAgentReply["tokens"] {
+	if (!usage?.captured) return null;
+	const { inputTokens, outputTokens, reasoningTokens } = usage.tokens;
+	const separate = canonicalHarnessName(usage.harness) === "opencode" || usage.reasoningAccountingMode === "additive_disjoint";
+	const output = outputTokens !== null && separate && reasoningTokens ? outputTokens + reasoningTokens : outputTokens;
+	return { input: inputTokens, output };
 }
 
 const HARNESS_ALIASES: Readonly<Record<string, string>> = {
@@ -157,7 +200,10 @@ export function idupiAgentPort(): PodaAgentPort {
 				canWrite: profile.permissions === "workspace",
 			}));
 		},
-		send: ({ slot, text, sessionId, clean, workingDir, onProgress, contextFiles, parent, fleet }) => {
+		offer: (harness) => listWorkerMcpOffer(harness),
+		brokerable: (harness) => listWorkerMcpOffer(harness).filter((name) => resolveWorkerMcpLaunch(harness, name) !== null),
+		skills: (workingDir) => listArmarioSkills(workingDir).map((skill) => skill.name),
+		send: ({ slot, text, sessionId, clean, workingDir, onProgress, contextFiles, parent, fleet, resources, armario }) => {
 			const manager = CrossCliProcessManager.getInstance();
 			const startedAt = Date.now();
 			let runId: string | null = null;
@@ -174,6 +220,7 @@ export function idupiAgentPort(): PodaAgentPort {
 					return { harness: "", model: "" };
 				}
 			};
+			// A run that failed or was stopped says nothing of what its capsule got: nothing is counted as handed over.
 			const failed = (message: string, notes: readonly string[] = []): PodaAgentReply => ({
 				ok: false,
 				text: message,
@@ -183,6 +230,7 @@ export function idupiAgentPort(): PodaAgentPort {
 				durationMs: Date.now() - startedAt,
 				tokens: null,
 				notes,
+				delivered: [],
 			});
 			const fromResult = (result: DelegateResult, notes: readonly string[]): PodaAgentReply => ({
 				ok: result.status === "completed" && !result.error,
@@ -192,7 +240,10 @@ export function idupiAgentPort(): PodaAgentPort {
 				model: result.model ?? "",
 				sessionId: result.sessionId,
 				durationMs: result.durationMs ?? Date.now() - startedAt,
-				tokens: result.usage?.captured ? { input: result.usage.tokens.inputTokens, output: result.usage.tokens.outputTokens } : null,
+				tokens: podaReplyTokens(result.usage),
+				...(result.logPath ? { logPath: result.logPath } : {}),
+				// Without the capsule's manifest, nothing is confirmed as handed over.
+				delivered: result.capsule?.resolvedMcps ?? [],
 				// idu-pi already said most of this on stderr: only what it did not say is added.
 				notes: [
 					...notes,
@@ -211,8 +262,19 @@ export function idupiAgentPort(): PodaAgentPort {
 					return failed(`No pude confirmar que ${slot} se detuviera (ejecución ${runId}). Puede seguir trabajando y gastando: cancélala con idu-pi.`, notes);
 				};
 				try {
+					const broker = clean && armario
+						? {
+								extraMcps: {
+									[ARMARIO_SERVER]: {
+										command: process.execPath,
+										args: armarioBrokerArgs(ARMARIO_BROKER_SCRIPT, { ...armario, homeDir: homedir(), workingDir }),
+										tools: [...ARMARIO_PI_TOOLS],
+									},
+								},
+							}
+						: {};
 					const first = await manager.delegate(
-						{ task: text, profile: slot, profileExplicit: true, workingDir, sessionId: sessionId ?? undefined, parentOrchestrator: parent ?? "poda-terminal", stock: clean, ...(fleet ? { fleet } : {}), ...(contextFiles?.length ? { contextFiles: [...contextFiles] } : {}) },
+						{ task: text, profile: slot, profileExplicit: true, workingDir, sessionId: sessionId ?? undefined, parentOrchestrator: parent ?? "poda-terminal", stock: clean, ...(clean && resources?.length ? { allowedMcps: [...resources], optionalMcps: true } : {}), ...broker, ...(fleet ? { fleet } : {}), ...(contextFiles?.length ? { contextFiles: [...contextFiles] } : {}) },
 						true,
 					);
 					runId = first.runId;

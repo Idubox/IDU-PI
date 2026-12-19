@@ -153,6 +153,16 @@ export interface DelegateRequest {
 	stock?: boolean;
 	/** Selective MCP server allowlist for S1 stock capsule mode (`idu-pi` is always stripped). */
 	allowedMcps?: string[];
+	/**
+	 * Servers that are not the user's, such as PODA's armario, added to a stock capsule. `tools` stay usable by a
+	 * read-only Pi worker, whose tools are otherwise an allowlist.
+	 */
+	extraMcps?: Record<string, { command: string; args: string[]; tools?: string[] }>;
+	/**
+	 * When idu-pi moves the run to another CLI that lacks some of `allowedMcps`, start it without them instead of
+	 * refusing. The result's `capsule.resolvedMcps` says what it got.
+	 */
+	optionalMcps?: boolean;
 }
 
 export type CapsuleIsolationLevel =
