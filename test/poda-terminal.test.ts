@@ -69,7 +69,7 @@ interface SentToAgent {
 	readonly clean: boolean;
 }
 
-function harness(options: { readonly registered?: boolean; readonly mission?: PodaPreparedMission; readonly authorize?: PodaTerminalDeps["authorize"]; readonly agents?: readonly PodaAgentInfo[]; readonly revealFails?: boolean; readonly noInsight?: boolean; readonly updates?: PodaTerminalDeps["updates"] } = {}) {
+function harness(options: { readonly registered?: boolean; readonly mission?: PodaPreparedMission; readonly authorize?: PodaTerminalDeps["authorize"]; readonly agents?: readonly PodaAgentInfo[]; readonly revealFails?: boolean; readonly noInsight?: boolean; readonly updates?: PodaTerminalDeps["updates"]; readonly deferStartup?: boolean } = {}) {
 	const insightAsks: (readonly { role: "user" | "assistant"; text: string }[])[] = [];
 	const insightAnswers: ((value: PodaInsight | null) => void)[] = [];
 	const fake = {
@@ -88,6 +88,8 @@ function harness(options: { readonly registered?: boolean; readonly mission?: Po
 	let orchestratorCancels = 0;
 	let agentCancels = 0;
 	let stored: string | null = options.registered ? KEY : null;
+	let loads = 0;
+	let reveals = 0;
 	const calls: { credential: string | null; args: readonly string[] }[] = [];
 	const screens: string[] = [];
 	let finish: (value: { status: string; reasons: readonly string[] }) => void = () => {};
@@ -107,11 +109,15 @@ function harness(options: { readonly registered?: boolean; readonly mission?: Po
 				return true;
 			},
 			reveal: () => {
+				reveals += 1;
 				if (options.revealFails) throw new Error("Windows no pudo descifrar la clave");
 				return stored;
 			},
 		},
-		load: () => ({ recorded: [], prepared: [options.mission ?? prepared()] }),
+		load: () => {
+			loads += 1;
+			return { recorded: [], prepared: [options.mission ?? prepared()] };
+		},
 		prepareRehearsal: () => ({ missionId: "ensayo", args: ["--mission", "x"] }),
 		authorize: options.authorize ?? (async () => ({ folder: "f", runId: "r", args: ["--mission", "real"] })),
 		follow: ({ args, credential, onEvent }) => {
@@ -128,6 +134,7 @@ function harness(options: { readonly registered?: boolean; readonly mission?: Po
 		},
 		workingDir: "carpeta",
 		stopDeadlineMs: 60,
+		...(options.deferStartup ? { deferStartup: true } : {}),
 		...(options.noInsight ? {} : {
 			insight: {
 				ask: (history: readonly { role: "user" | "assistant"; text: string }[]) => {
@@ -223,7 +230,7 @@ function harness(options: { readonly registered?: boolean; readonly mission?: Po
 		insightAnswers.shift()!(value);
 		await settle();
 	};
-	return { app, draw, mouse, insight, insightAsks, fake, goHome, say, answer, sent, asked, quitWarnings, orchestrate, chat, orchestratorCancels: () => orchestratorCancels, agentCancels: () => agentCancels, screen, calls, screens, type, settle, finish: () => finish({ status: "completed", reasons: [] }), count: () => ({ cancels, quits }) };
+	return { app, draw, mouse, insight, insightAsks, fake, goHome, say, answer, sent, asked, quitWarnings, orchestrate, chat, orchestratorCancels: () => orchestratorCancels, agentCancels: () => agentCancels, screen, calls, screens, type, settle, finish: () => finish({ status: "completed", reasons: [] }), count: () => ({ cancels, quits }), slow: () => ({ loads, reveals }) };
 }
 
 test("PODA terminal: the registered key is read back, replaced and removed, and never appears in its file", (t) => {
@@ -2798,4 +2805,26 @@ test("PODA terminal: a long model name is shown whole when the window has room, 
 		assert.ok(row, `the row is drawn at ${width}`);
 		assert.ok(row!.includes("-end"), `the end of the name stays at ${width}`);
 	}
+});
+
+test("PODA terminal: a deferred start draws before reading missions or decrypting keys, and still guards a key typed early", async () => {
+	const h = harness({ registered: true, deferStartup: true });
+	assert.deepEqual(h.slow(), { loads: 0, reveals: 0 }, "nothing slow ran before the first screen");
+	assert.equal(h.app.state.prepared.length, 0);
+	assert.equal(h.app.state.keys.some((key) => key.registeredAt), true, "the first screen already knows a key is registered");
+	// A message before the deferred part ran: the key digests are read on demand, so the key is still refused.
+	await h.say(`mi clave es ${KEY}`);
+	assert.equal(h.asked.length + h.sent.length, 0);
+	assert.equal(h.slow().reveals, 1);
+	h.app.loadDeferred();
+	h.app.loadDeferred();
+	assert.equal(h.slow().loads, 1, "the deferred part runs once");
+	assert.equal(h.slow().reveals, 1, "the digests are not decrypted twice");
+	assert.equal(h.app.state.prepared.length, 1);
+});
+
+test("PODA terminal: without a deferred start the missions and key digests are read at once, as before", () => {
+	const h = harness({ registered: true });
+	assert.deepEqual(h.slow(), { loads: 1, reveals: 1 });
+	assert.equal(h.app.state.prepared.length, 1);
 });

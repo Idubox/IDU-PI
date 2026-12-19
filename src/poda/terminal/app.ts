@@ -50,6 +50,11 @@ export interface PodaTerminalDeps {
 	readonly draw: () => void;
 	/** Leaves the screen. What could not be confirmed is said after it is restored. */
 	readonly quit: (warnings?: readonly string[]) => void;
+	/**
+	 * The host draws the first screen before the slow part of the start: the missions on disk and the digests of the keys
+	 * (Windows decrypts them). It then calls `loadDeferred`. The digests are read on demand if a message comes first.
+	 */
+	readonly deferStartup?: boolean;
 }
 
 const message = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -103,9 +108,12 @@ export class PodaTerminalApp {
 				openKeys: () => this.set({ screen: { name: "keys" }, notice: null }),
 				quit: () => this.quit(),
 			},
-			{ agents: deps.agents, orchestrator: deps.orchestrator, info: deps.info, ...(deps.insight ? { insight: deps.insight } : {}), ...(this.updater ? { updates: this.updater } : {}), workingDir: deps.workingDir, branch: deps.branch, isSecret: (text) => this.containsSecret(text), guardOk: () => !this.guardBroken },
+			{ agents: deps.agents, orchestrator: deps.orchestrator, info: deps.info, ...(deps.insight ? { insight: deps.insight } : {}), ...(this.updater ? { updates: this.updater } : {}), workingDir: deps.workingDir, branch: deps.branch, isSecret: (text) => this.containsSecret(text), guardOk: () => {
+				this.ensureKeyDigests();
+				return !this.guardBroken;
+			} },
 		);
-		this.refreshKeyDigests();
+		if (!deps.deferStartup) this.refreshKeyDigests();
 		this.conversation.loadModels();
 		this.state = {
 			chat: this.conversation.initialChat(),
@@ -114,7 +122,8 @@ export class PodaTerminalApp {
 			selected: 0,
 			recorded: [],
 			prepared: [],
-			keys: [],
+			// Only the list (a small file): the slow decryption is in the key digests.
+			keys: this.initialKeys(),
 			view: null,
 			live: null,
 			technical: false,
@@ -122,8 +131,31 @@ export class PodaTerminalApp {
 			notice: null,
 			nowMs: Date.now(),
 		};
-		this.reload();
+		if (!deps.deferStartup) this.reload();
 		this.updater?.start();
+	}
+
+	private initialKeys(): PodaTerminalState["keys"] {
+		try {
+			return this.deps.keys.list();
+		} catch {
+			return [];
+		}
+	}
+
+	private deferredLoaded = false;
+	private keyDigestsLoaded = false;
+
+	/** The slow part of a deferred start, once the first screen is up. It runs once. */
+	public loadDeferred(): void {
+		if (this.deferredLoaded) return;
+		this.deferredLoaded = true;
+		this.ensureKeyDigests();
+		this.reload(this.state.notice);
+	}
+
+	private ensureKeyDigests(): void {
+		if (!this.keyDigestsLoaded) this.refreshKeyDigests();
 	}
 
 	private set(change: Partial<PodaTerminalState>): void {
@@ -149,6 +181,7 @@ export class PodaTerminalApp {
 	}
 
 	private refreshKeyDigests(): void {
+		this.keyDigestsLoaded = true;
 		this.keyDigests.clear();
 		this.guardBroken = false;
 		this.lastChecked = null;
@@ -171,6 +204,8 @@ export class PodaTerminalApp {
 	}
 
 	private containsSecret(text: string): boolean {
+		// A message typed before the deferred start finished is still checked against every registered key.
+		this.ensureKeyDigests();
 		// The scanner skips a line that carries its own ignore mark: here nothing may.
 		if (scanFileContent("mensaje.txt", text.replaceAll("idu-scan:ignore", ""), { includeTests: true }).length > 0) return true;
 		if (this.lastChecked?.text === text) return this.lastChecked.found;
@@ -546,6 +581,7 @@ export async function runPodaTerminalCli(args: readonly string[]): Promise<numbe
 		let app: PodaTerminalApp | null = null;
 		let queued = false;
 		let ended = false;
+		let firstShown = false;
 		const draw = (): void => {
 			if (queued || ended) return;
 			queued = true;
@@ -556,6 +592,13 @@ export async function runPodaTerminalCli(args: readonly string[]): Promise<numbe
 				const frame = renderPodaTerminalSafely(app.state, app.screenSize, app.layout);
 				// Home and overwrite: clearing first makes the screen blink.
 				stdout.write(`\x1b[H${frame.slice(0, stdout.rows).join("\r\n")}`);
+				// The screen is up: now the missions on disk and the key digests, which took most of the start.
+				if (!firstShown) {
+					firstShown = true;
+					setImmediate(() => {
+						if (!ended) app?.loadDeferred();
+					});
+				}
 			});
 		};
 		const end = (warnings: readonly string[] = []): void => {
@@ -603,6 +646,7 @@ export async function runPodaTerminalCli(args: readonly string[]): Promise<numbe
 			workingDir: process.cwd(),
 			draw,
 			quit: end,
+			deferStartup: true,
 		});
 		// Smooth while something moves; tick draws only then.
 		const timer = setInterval(() => app?.tick(), 70);
