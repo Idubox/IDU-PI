@@ -254,8 +254,17 @@ export function isWithinWorkspaceRealBoundary(workspaceRealRoot: string, candida
  */
 function escapesThroughLinks(rootAbs: string, rootReal: string, targetAbs: string): boolean {
 	if (!existsSync(rootAbs)) return false;
+	// lstat, not exists: a dangling link is there even if what it points to is not, and its realpath then fails closed.
+	const present = (path: string): boolean => {
+		try {
+			lstatSync(path);
+			return true;
+		} catch {
+			return false;
+		}
+	};
 	let probe = targetAbs;
-	while (!existsSync(probe)) {
+	while (!present(probe)) {
 		const up = dirname(probe);
 		if (up === probe) return true;
 		probe = up;

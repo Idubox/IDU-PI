@@ -659,6 +659,16 @@ test("P03.3 #7: Structural resolver realpath containment blocks symlinks and dir
 				}),
 			/Rejected out-of-bounds targetFileHint outside workspace boundary/i,
 		);
+		// A dangling link (its target is gone) is refused too, even for a file under it.
+		const dangling = join(ws, "src", "dangling-dir");
+		const goneDir = join(dir, "gone-outside");
+		mkdirSync(goneDir, { recursive: true });
+		symlinkSync(goneDir, dangling, process.platform === "win32" ? "junction" : "dir");
+		rmSync(goneDir, { recursive: true, force: true });
+		assert.throws(
+			() => resolveStructuralImpact({ workspacePath: ws, targetSymbol: "targetFn", targetFileHint: "src/dangling-dir/new.mjs", mode: "ast_only" }),
+			/Rejected out-of-bounds targetFileHint outside workspace boundary/i,
+		);
 		// While a missing file inside the workspace is still accepted.
 		assert.doesNotThrow(() =>
 			resolveStructuralImpact({ workspacePath: ws, targetSymbol: "targetFn", targetFileHint: "src/not-created-yet.mjs", mode: "ast_only" }),
