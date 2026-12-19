@@ -9,10 +9,12 @@
  * rule does not depend on the orchestrator reading its instructions correctly.
  * This module knows nothing about fleets; `tier-routing.ts` joins the two.
  */
+import { existsSync } from "node:fs";
 import { basename } from "node:path";
+import { getIduConfigPath, readSettingsFile } from "./config-defaults.js";
 import { lookupModelPrice } from "./optimizer/plan-economics.js";
 import { canonicalHarnessName } from "./session-policy.js";
-import type { DataTier, IduProfile } from "./types.js";
+import type { DataTier, IduProfile, VerifiedModelRoute } from "./types.js";
 
 export const DATA_TIERS: readonly DataTier[] = ["libre", "normal", "critico"];
 
@@ -43,6 +45,41 @@ const PRIVATE_FREE_MODELS = new Set([
 	"opencode-go/muse-ember-1.1-free", // no training, 30-day retention
 ]);
 
+/**
+ * Owner-verified policy for an exact route absent from public catalogs.
+ * Read from ~/.idu/config.json, never from a fleet file: a delegation worker
+ * can edit fleet slots but the data-policy floor must not be one of them.
+ * Wildcards, blank sources and missing dates are refused so a typo cannot
+ * silently widen the gate.
+ */
+/** A real calendar day (YYYY-MM-DD, optionally with a UTC time), not in the future: "never" or "?" is not a date. */
+function isVerificationDate(value: unknown): boolean {
+	if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?Z)?$/.test(value)) return false;
+	const ms = Date.parse(value.length === 10 ? `${value}T00:00:00Z` : value);
+	return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === value.slice(0, 10) && ms <= Date.now();
+}
+
+function ownerVerifiedPolicy(route: string): Exclude<ModelDataPolicy, "open" | "unverified"> | null {
+	const path = getIduConfigPath();
+	if (!existsSync(path)) return null;
+	let entries: unknown;
+	try {
+		entries = (readSettingsFile(path) as { verifiedModelRoutes?: unknown }).verifiedModelRoutes;
+	} catch {
+		return null;
+	}
+	if (!Array.isArray(entries)) return null;
+	for (const entry of entries as VerifiedModelRoute[]) {
+		if (!entry || typeof entry !== "object") continue;
+		if (entry.route !== route) continue;
+		if (entry.policy !== "paid" && entry.policy !== "free-private") continue;
+		if (typeof entry.source !== "string" || entry.source.trim().length === 0) continue;
+		if (!isVerificationDate(entry.verifiedAt)) continue;
+		return entry.policy;
+	}
+	return null;
+}
+
 /** Free by name, or cheap in exchange for training rights ("contributor"). */
 const OPEN_NAME_RE = /(?:^|[/:_-])(?:free|contributor|stealth|big-pickle)(?=$|[/:_-])/;
 /** CLIs that only run on the account's own paid plan. */
@@ -59,6 +96,8 @@ export function classifyModelDataPolicy(profile: Pick<IduProfile, "harness" | "p
 	const onPaidPlan = PAID_PLAN_HARNESSES.has(canonicalHarnessName(profile.harness));
 	if (!route) return onPaidPlan ? "paid" : "unverified";
 	if (PRIVATE_FREE_MODELS.has(route)) return "free-private";
+	const verified = ownerVerifiedPolicy(route);
+	if (verified) return verified;
 	if (OPEN_NAME_RE.test(route)) return "open";
 	if (onPaidPlan) return "paid";
 	const gateway = route.slice(0, Math.max(0, route.indexOf("/")));

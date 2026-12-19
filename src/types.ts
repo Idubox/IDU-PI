@@ -45,6 +45,17 @@ export interface TypeSafeConfig {
 	endpoint?: string;
 }
 
+/** Exact model route whose data policy the owner verified with a source and date. */
+export interface VerifiedModelRoute {
+	/** Full normalized route, e.g. `provider/model`; never a wildcard. */
+	route: string;
+	policy: "paid" | "free-private";
+	/** Where the owner verified the terms (URL or explicit attestation). */
+	source: string;
+	/** ISO date of the verification; stale evidence must be re-checked. */
+	verifiedAt: string;
+}
+
 export interface IduConfig {
 	version: string;
 	oneOrchestratorRule: OneOrchestratorRule;
@@ -53,6 +64,8 @@ export interface IduConfig {
 	maxConcurrentWorkers: number;
 	typesafe?: TypeSafeConfig;
 	typesafeApiKey?: string;
+	/** Owner-verified data policies for custom gateways absent from public catalogs. */
+	verifiedModelRoutes?: VerifiedModelRoute[];
 }
 
 export interface ProfilesConfig {
