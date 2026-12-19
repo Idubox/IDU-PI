@@ -52,6 +52,13 @@ const PRIVATE_FREE_MODELS = new Set([
  * Wildcards, blank sources and missing dates are refused so a typo cannot
  * silently widen the gate.
  */
+/** A real calendar day (YYYY-MM-DD, optionally with a UTC time), not in the future: "never" or "?" is not a date. */
+function isVerificationDate(value: unknown): boolean {
+	if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?Z)?$/.test(value)) return false;
+	const ms = Date.parse(value.length === 10 ? `${value}T00:00:00Z` : value);
+	return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === value.slice(0, 10) && ms <= Date.now();
+}
+
 function ownerVerifiedPolicy(route: string): Exclude<ModelDataPolicy, "open" | "unverified"> | null {
 	const path = getIduConfigPath();
 	if (!existsSync(path)) return null;
@@ -67,7 +74,7 @@ function ownerVerifiedPolicy(route: string): Exclude<ModelDataPolicy, "open" | "
 		if (entry.route !== route) continue;
 		if (entry.policy !== "paid" && entry.policy !== "free-private") continue;
 		if (typeof entry.source !== "string" || entry.source.trim().length === 0) continue;
-		if (typeof entry.verifiedAt !== "string" || entry.verifiedAt.trim().length === 0) continue;
+		if (!isVerificationDate(entry.verifiedAt)) continue;
 		return entry.policy;
 	}
 	return null;
