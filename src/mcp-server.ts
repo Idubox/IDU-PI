@@ -3,10 +3,27 @@ import { readPackageVersion } from "./version.js";
 import { stdin, stdout } from "node:process";
 import { pathToFileURL } from "node:url";
 import {
+	EXPERIMENTAL_TOOL_HANDLERS,
 	setWorkerNotificationSink,
 	stopAllRunWatchers,
 	TOOL_HANDLERS,
 } from "./mcp-handlers.js";
+import { IDU_DO_MCP_TOOL } from "./idu-do.js";
+
+export type McpSurfaceProfile = "canonical" | "canonical+idu_do" | "idu_do_only";
+
+export function resolveMcpSurfaceProfile(env: NodeJS.ProcessEnv = process.env): McpSurfaceProfile {
+	const raw = env.IDU_MCP_PROFILE?.trim().toLowerCase();
+	if (raw === "idu_do_only") return "idu_do_only";
+	if (raw === "canonical+idu_do" || env.IDU_ENABLE_IDU_DO === "1") return "canonical+idu_do";
+	return "canonical";
+}
+
+export function getActiveMcpTools(profile: McpSurfaceProfile = resolveMcpSurfaceProfile()) {
+	if (profile === "idu_do_only") return [IDU_DO_MCP_TOOL];
+	if (profile === "canonical+idu_do") return [...TOOLS, IDU_DO_MCP_TOOL];
+	return TOOLS;
+}
 
 interface JsonRpcRequest {
 	jsonrpc: "2.0";
@@ -49,35 +66,33 @@ export const TOOLS = [
 	{
 		name: "idu_project",
 		description:
-			"Read-only project inspection & safety checks: workspace status, preflight/postflight blast-radius, CLI capabilities/quotas, and tracked sessions.",
+			"Read-only project checks: status, preflight/postflight, capabilities/quotas, sessions.",
 		inputSchema: {
 			type: "object",
 			properties: {
 				action: {
 					type: "string",
 					enum: ["status", "preflight", "postflight", "capabilities", "sessions"],
-					description: "status | preflight | postflight | capabilities | sessions.",
 				},
-				project_path: { type: "string", description: "Target repo path (default: cwd)." },
-				projectPath: { type: "string", description: "Alias for project_path." },
-				working_dir: { type: "string", description: "Target workspace dir for preflight/postflight." },
-				cwd: { type: "string", description: "Alias for working_dir." },
-				request: { type: "string", description: "Task description (required for preflight)." },
+				project_path: { type: "string", description: "Repo path (default: cwd)." },
+				projectPath: { type: "string", description: "Alias: project_path." },
+				working_dir: { type: "string", description: "Workspace dir (pre/postflight)." },
+				cwd: { type: "string", description: "Alias: working_dir." },
+				request: { type: "string", description: "Task (preflight)." },
 				expected_files: {
 					type: "array",
 					items: { type: "string" },
-					description: "Expected changed files (required for postflight; optional for preflight).",
+					description: "Expected files (pre/postflight).",
 				},
 				change_mode: {
 					type: "string",
 					enum: ["additive", "refactor", "modification", "destructive"],
-					description: "Change mode for preflight.",
 				},
-				task_id: { type: "string", description: "Task ID (required for postflight)." },
-				fleet: { type: "string", description: "Named fleet profile (capabilities)." },
-				include_quota: { type: "boolean", description: "Include CLI quota snapshot (cached 10m)." },
-				only_quota: { type: "boolean", description: "Return quota array only (implies include_quota)." },
-				fresh_quota: { type: "boolean", description: "Bypass 10m quota cache." },
+				task_id: { type: "string", description: "Task ID (postflight)." },
+				fleet: { type: "string", description: "Fleet name." },
+				include_quota: { type: "boolean", description: "Include quota (cached 10m)." },
+				only_quota: { type: "boolean", description: "Quota array only." },
+				fresh_quota: { type: "boolean", description: "Bypass 10m cache." },
 			},
 			required: ["action"],
 		},
@@ -137,6 +152,8 @@ export const TOOLS = [
 							parent_session_id: { type: "string" },
 							fork: { type: "boolean" },
 							allow_engram_write: { type: "boolean" },
+							stock: { type: "boolean" },
+							allowed_mcps: { type: "array", items: { type: "string" } },
 							repo: { type: "string" },
 							tools: { type: "string" },
 						},
@@ -160,6 +177,12 @@ export const TOOLS = [
 				fork: { type: "boolean", description: "Fork from session_id." },
 				force: { type: "boolean", description: "Cross-harness resume." },
 				allow_engram_write: { type: "boolean", description: "Allow Engram writes." },
+				stock: { type: "boolean", description: "Stock capsule (no global MCPs/skills)." },
+				allowed_mcps: {
+					type: "array",
+					items: { type: "string" },
+					description: "Selective MCP allowlist (implies stock).",
+				},
 			},
 			required: ["action"],
 		},
@@ -476,7 +499,7 @@ export async function handleMcpMethod(method: string, params: Record<string, unk
 		case "tools/list":
 			// A worker gets an empty catalogue. Not a filtered subset, and not an
 			// error: the server answers normally, it simply offers nothing.
-			return { tools: isWorkerProcess() ? [] : TOOLS };
+			return { tools: isWorkerProcess() ? [] : getActiveMcpTools() };
 
 		case "tools/call": {
 			const rawName = String(params?.name || "");
@@ -492,6 +515,7 @@ export async function handleMcpMethod(method: string, params: Record<string, unk
 				};
 			}
 
+			const activeTools = getActiveMcpTools();
 			const resolved = resolveToolInvocation(rawName, rawArgs);
 			if (resolved.error) {
 				return {
@@ -500,7 +524,7 @@ export async function handleMcpMethod(method: string, params: Record<string, unk
 				};
 			}
 
-			const tool = TOOLS.find((t) => t.name === resolved.toolName);
+			const tool = activeTools.find((t) => t.name === resolved.toolName);
 			if (!tool) {
 				return {
 					isError: true,
@@ -525,7 +549,7 @@ export async function handleMcpMethod(method: string, params: Record<string, unk
 				};
 			}
 
-			const handler = TOOL_HANDLERS[resolved.toolName];
+			const handler = TOOL_HANDLERS[resolved.toolName] ?? EXPERIMENTAL_TOOL_HANDLERS[resolved.toolName];
 			if (!handler) {
 				return {
 					isError: true,

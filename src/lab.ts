@@ -52,12 +52,20 @@ server.on("connect", (req, client, head) => {
     client.end("HTTP/1.1 403 Forbidden\\r\\n\\r\\n");
     return;
   }
+  let connected = false;
   const upstream = net.connect(443, host, () => {
+    connected = true;
     client.write("HTTP/1.1 200 OK\\r\\n\\r\\n");
     upstream.write(head);
     upstream.pipe(client).pipe(upstream);
   });
-  upstream.on("error", () => client.destroy());
+  upstream.on("error", () => {
+    if (!connected) {
+      try { client.end("HTTP/1.1 502 Bad Gateway\\r\\n\\r\\n"); } catch (_) {}
+    } else {
+      try { client.destroy(); } catch (_) {}
+    }
+  });
   client.on("close", () => upstream.destroy());
 });
 server.on("clientError", (_err, socket) => socket.destroy());
@@ -535,7 +543,7 @@ export interface DockerResult {
 	out: string;
 }
 /** Runs the docker CLI. `stream` sends its stdout to ours instead of returning it; `mask` hides a key in it. */
-export type Docker = (args: string[], opts?: { input?: string | Iterable<string>; stream?: boolean; mask?: string }) => Promise<DockerResult>;
+export type Docker = (args: string[], opts?: { input?: string | Iterable<string>; stream?: boolean; mask?: string; maxOut?: number }) => Promise<DockerResult>;
 
 /** Hides a key in streamed text. It holds each line until it is whole, so a key cut in two is still found. */
 export function maskedLines(secret: string): { push: (chunk: string) => string; end: () => string } {
@@ -557,8 +565,9 @@ export const runDocker: Docker = (args, opts = {}) =>
 	new Promise((done) => {
 		const child = spawn("docker", args, { stdio: ["pipe", opts.stream && !opts.mask ? "inherit" : "pipe", "pipe"], windowsHide: true });
 		let out = "";
+		const maxOut = typeof opts.maxOut === "number" && opts.maxOut > 0 ? Math.floor(opts.maxOut) : 20_000;
 		const add = (chunk: Buffer): void => {
-			out = (out + chunk.toString("utf8")).slice(-20_000);
+			out = (out + chunk.toString("utf8")).slice(-maxOut);
 		};
 		if (opts.stream && opts.mask) {
 			const mask = maskedLines(opts.mask);

@@ -51,6 +51,7 @@ import {
 	ensureReadOnlyEngramShim,
 	mergeOpenCodeReadOnlyEngramConfig,
 } from "./worker-memory.js";
+import { cleanupWorkerCapsule, sweepStaleCapsules } from "./worker-capsule.js";
 
 const ECOSYSTEM_HEARTBEAT_INTERVAL_MS = 60_000;
 
@@ -115,7 +116,13 @@ export function buildWorkerSpawnEnv(
 		if (!merged.GENTLE_PI_AUTONOMOUS_MODE) merged.GENTLE_PI_AUTONOMOUS_MODE = "1";
 	}
 	if (harness === "opencode" && merged.IDU_WORKER_ENGRAM_WRITE === "false") {
-		const detected = detectOpenCodeEngramServer(homeDir);
+		const isStockCapsule = merged.IDU_WORKER_STOCK === "1";
+		const allowedMcps = (merged.IDU_WORKER_ALLOWED_MCPS ?? "")
+			.split(",")
+			.map((s) => s.trim().toLowerCase())
+			.filter(Boolean);
+		const engramExplicitlyAllowed = allowedMcps.includes("engram");
+		const detected = isStockCapsule && !engramExplicitlyAllowed ? { configured: false } : detectOpenCodeEngramServer(homeDir);
 		merged.OPENCODE_CONFIG_CONTENT = mergeOpenCodeReadOnlyEngramConfig(
 			merged.OPENCODE_CONFIG_CONTENT,
 			{
@@ -195,6 +202,7 @@ function sweepStaleRuntimeSpecs(runtimeDir: string, nowMs = Date.now()): void {
 	} catch {
 		// best effort
 	}
+	sweepStaleCapsules(dirname(runtimeDir), nowMs);
 }
 
 function parseArgs(): string {
@@ -777,6 +785,9 @@ export function cleanupFiles(spec: RunnerSpec): void {
 		try {
 			unlinkSync(spec.specPath);
 		} catch {}
+	}
+	if (spec.capsuleDir) {
+		cleanupWorkerCapsule(spec.capsuleDir);
 	}
 }
 

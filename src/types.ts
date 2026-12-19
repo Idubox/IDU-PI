@@ -149,6 +149,29 @@ export interface DelegateRequest {
 	repo?: string;
 	/** Extra Debian packages for the lab, comma-separated. */
 	tools?: string;
+	/** Opt-in stock worker capsule (S0: zero unrequested MCPs, no global skills/plugins/extensions). */
+	stock?: boolean;
+	/** Selective MCP server allowlist for S1 stock capsule mode (`idu-pi` is always stripped). */
+	allowedMcps?: string[];
+}
+
+export type CapsuleIsolationLevel =
+	| "certified"
+	| "stock_with_residuals"
+	| "partial"
+	| "unsupported";
+export type CapsuleMode = "stock" | "stock+mcp";
+
+export interface WorkerCapsuleManifest {
+	mode: CapsuleMode;
+	harness: string;
+	requestedMcps: string[];
+	deniedMcps: string[];
+	resolvedMcps: string[];
+	missingMcps: string[];
+	isolation: CapsuleIsolationLevel;
+	residuals: string[];
+	configHash: string;
 }
 
 export interface MemoryCandidateProvenance {
@@ -195,9 +218,19 @@ export interface TokenUsage {
  * null unless a real price was known; a subscription plan has no per-token
  * price, and inventing one is how a cost figure turns into a lie.
  */
+export type ReasoningAccountingMode =
+	| "inclusive_in_output"
+	| "additive_disjoint"
+	| "unknown";
+
 export interface UsageReport {
 	harness: string;
 	tokens: TokenUsage;
+	/**
+	 * Accounting relationship between `tokens.reasoningTokens` and `tokens.outputTokens`
+	 * inferred from stream structure / provider totals (when `reasoningTokens > 0`).
+	 */
+	reasoningAccountingMode?: ReasoningAccountingMode;
 	/**
 	 * Dollar cost from the harness itself, or null when unknown. Never zero as
 	 * a stand-in for "not reported".
@@ -293,6 +326,8 @@ export interface DelegateResult {
 	resourceFootprint?: ResourceFootprint;
 	/** Advisory machine-admission decision attached at delegate time, when available. */
 	admission?: AdmissionDecision;
+	/** Verified stock capsule manifest when the run launched under `--stock` / `allowed_mcps`. */
+	capsule?: WorkerCapsuleManifest;
 }
 
 /**
@@ -367,6 +402,8 @@ export interface RunRecord {
 	resourceFootprint?: ResourceFootprint;
 	/** Advisory machine-admission decision attached when the delegate started. */
 	admission?: AdmissionDecision;
+	/** Verified stock capsule manifest when the run launched under `--stock` / `allowed_mcps`. */
+	capsule?: WorkerCapsuleManifest;
 }
 
 export interface RunnerSpec {
@@ -396,6 +433,8 @@ export interface RunnerSpec {
 	noRules?: boolean;
 	/** Isolated lab run: the runner removes its containers on every exit. */
 	lab?: boolean;
+	/** Ephemeral stock capsule directory under `<iduHome>/runtime/capsules/` cleaned up on exit. */
+	capsuleDir?: string;
 }
 
 export interface SessionTreeEntry {

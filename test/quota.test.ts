@@ -145,6 +145,37 @@ test("cmdc: used over cap becomes REMAINING, milliseconds stay milliseconds", ()
 	assert.equal(windows["week"].resetsAt, new Date(1791060927610).toISOString());
 });
 
+test("cmdc: observed experimental payload keeps a missing 5h reset unknown while weekly epoch-ms reset parses", () => {
+	// P053 preflight + LIVE 001 baseline observed the experimental account
+	// returning valid 5h percentages (used 0 / cap 14 -> 100%) without a usable
+	// fiveHour resetAt, while weekly carried an epoch-millisecond resetAt with
+	// millisecond precision. The parser must not invent a 5h reset date.
+	const weeklyResetAt = Date.parse("2026-12-20T00:00:00.299Z");
+	for (const fiveHour of [
+		{ used: 0, cap: 14 },
+		{ used: 0, cap: 14, resetAt: null },
+		{ used: 0, cap: 14, resetAt: 0 },
+	]) {
+		const snap = parseCmdcCreditsPayload(
+			{
+				windowLimits: {
+					limited: true,
+					fiveHour,
+					weekly: { used: 1.1007188766, cap: 35, resetAt: weeklyResetAt },
+				},
+			},
+			FIXED_NOW,
+		);
+		const windows = onlyMeterWindows(snap);
+		assert.equal(windows["5h"].remainingPercent, 100);
+		assert.equal(windows["5h"].resetsAt, null);
+		assert.equal(windows["5h"].resetsInSeconds, null);
+		assert.equal(windows.week.remainingPercent, 96.86);
+		assert.equal(windows.week.resetsAt, new Date(weeklyResetAt).toISOString());
+		assert.equal(snap.unknownReason, null);
+	}
+});
+
 test("cmdc: a lone window with used but no cap is unknown, not zero and not a guess", () => {
 	// No denominator means no percentage, and a meter whose every window lacks
 	// one has nothing to say, so it is reported as unknown with a reason rather

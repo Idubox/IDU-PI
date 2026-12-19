@@ -1,0 +1,247 @@
+/**
+ * PODA terminal — the agents it can talk to.
+ *
+ * PODA does not run a model itself. A message goes to one agent of the fleet
+ * through idu-pi, which here is only a tool: it picks the account, checks the
+ * data tier and starts the CLI. The text is sent exactly as it was typed.
+ */
+import { loadIduConfig } from "../../config.js";
+import { inferProfileRole, resolveEffectiveFleet } from "../../fleets.js";
+import { CrossCliProcessManager } from "../../process-manager.js";
+import { routeFleetByTier } from "../../tier-routing.js";
+import { resolveDelegationSlot } from "../../fleets.js";
+import { killRecordedProcess } from "./process-kill.js";
+import { canonicalHarnessName } from "../../session-policy.js";
+import type { DelegateResult } from "../../types.js";
+
+export interface PodaAgentInfo {
+	readonly slot: string;
+	readonly harness: string;
+	readonly model: string;
+	readonly effort: string | null;
+	readonly role: string;
+	/** False: the agent can only read. */
+	readonly canWrite: boolean;
+}
+
+export interface PodaAgentReply {
+	readonly ok: boolean;
+	readonly text: string;
+	readonly slot: string;
+	readonly harness: string;
+	readonly model: string;
+	readonly sessionId: string | null;
+	readonly durationMs: number;
+	readonly tokens: { readonly input: number | null; readonly output: number | null } | null;
+	/** What idu-pi decided on the way: data tier, a change of agent or of effort. */
+	readonly notes: readonly string[];
+}
+
+export interface PodaAgentCall {
+	cancel(): void;
+	readonly done: Promise<PodaAgentReply>;
+}
+
+export interface PodaAgentPort {
+	list(workingDir: string): readonly PodaAgentInfo[];
+	/** The profile that idu-pi would really run for this task: it may route it to another fleet, where the same slot has other permissions. */
+	resolveProfile?(params: { readonly slot: string; readonly task: string; readonly files: readonly string[]; readonly fleet?: string; readonly workingDir: string }): { readonly canWrite: boolean; readonly fleet: string } | { readonly error: string };
+	send(params: {
+		readonly slot: string;
+		readonly text: string;
+		readonly sessionId: string | null;
+		/** A clean capsule: no MCP, skill or extension that the agent was not asked for. */
+		readonly clean: boolean;
+		readonly workingDir: string;
+		readonly onProgress: (progress: { readonly elapsedMs: number; readonly bytes: number }) => void;
+		/** Files the agent is told to read. */
+		readonly contextFiles?: readonly string[];
+		/** Who asked, written in the run: `poda-terminal:<screen>:<turn>`. It is how a run is told to be this screen's. */
+		readonly parent?: string;
+		/** A fleet to go up to, never down: the data floor of what the user said. */
+		readonly fleet?: string;
+	}): PodaAgentCall;
+}
+
+const HARNESS_ALIASES: Readonly<Record<string, string>> = {
+	agy: "antigravity",
+	antigravity: "antigravity",
+	cmdc: "commandcode",
+	commandcode: "commandcode",
+	claude: "claude",
+	opencode: "opencode",
+	mcode: "mcode",
+	kimi: "kimi",
+	pi: "pi",
+	codex: "codex",
+	gentle: "gentle-shell",
+	"gentle-shell": "gentle-shell",
+	qwen: "qwen",
+};
+
+/** What `@name` means: an exact slot, a role (`@audit`), or a CLI (`@claude`). A CLI picks a slot that can write first. */
+export function resolvePodaAgent(ref: string, agents: readonly PodaAgentInfo[], preferWrite = true): { readonly agent: PodaAgentInfo } | { readonly error: string } {
+	const name = ref.trim().toLowerCase();
+	const exact = agents.find((agent) => agent.slot.toLowerCase() === name);
+	if (exact) return { agent: exact };
+	const role = agents.find((agent) => agent.slot.toLowerCase().startsWith(`${name}-`));
+	if (role) return { agent: role };
+	const harness = HARNESS_ALIASES[name];
+	if (harness) {
+		const ofHarness = agents.filter((agent) => canonicalHarnessName(agent.harness) === harness);
+		const pick = ofHarness.find((agent) => agent.canWrite === preferWrite) ?? ofHarness[0];
+		return pick ? { agent: pick } : { error: `Tu flota no tiene ningún agente de ${name}.` };
+	}
+	return { error: `No conozco a @${ref}. Escribe /agentes para ver los que hay.` };
+}
+
+function effortOf(value: unknown): string | null {
+	return typeof value === "string" && value ? value : null;
+}
+
+const consoleSinks = new Set<string[]>();
+let restoreConsole: (() => void) | null = null;
+
+/**
+ * idu-pi reports its decisions on stderr, which would write over a screen in raw mode. The console is replaced once for
+ * everyone that needs it and given back when the last one leaves. What it says cannot be told apart by caller, so each one gets all of it.
+ */
+export function captureConsole(): { readonly notes: string[]; release(): void } {
+	const notes: string[] = [];
+	consoleSinks.add(notes);
+	if (consoleSinks.size === 1) {
+		const original = { error: console.error, warn: console.warn };
+		const capture = (...parts: unknown[]): void => {
+			const line = parts.map(String).join(" ").replace(/^\[(?:info|warn)\]\s*/, "");
+			for (const sink of consoleSinks) sink.push(line);
+		};
+		console.error = capture;
+		console.warn = capture;
+		restoreConsole = () => {
+			console.error = original.error;
+			console.warn = original.warn;
+		};
+	}
+	return {
+		notes,
+		release: () => {
+			consoleSinks.delete(notes);
+			if (consoleSinks.size === 0) {
+				restoreConsole?.();
+				restoreConsole = null;
+			}
+		},
+	};
+}
+
+export function idupiAgentPort(): PodaAgentPort {
+	return {
+		resolveProfile: ({ slot, task, files, fleet, workingDir }) => {
+			try {
+				const routing = routeFleetByTier({ task, profileName: slot, ...(fleet ? { fleet } : {}), workingDir, contextFiles: [...files] });
+				const resolved = resolveDelegationSlot(routing.effective.config.profiles, slot);
+				if (!resolved) return { error: `${slot} does not exist in the fleet "${routing.effective.fleetName}", where this task would run.` };
+				return { canWrite: resolved.profile.permissions === "workspace", fleet: routing.effective.fleetName };
+			} catch (err) {
+				return { error: err instanceof Error ? err.message : String(err) };
+			}
+		},
+		list: (workingDir) => {
+			const { config } = resolveEffectiveFleet({ workingDir });
+			return Object.entries(config.profiles).map(([slot, profile]) => ({
+				slot,
+				harness: profile.harness,
+				model: [profile.provider, profile.model].filter(Boolean).join("/") || "modelo por defecto",
+				effort: effortOf(profile.effort),
+				role: inferProfileRole(slot, profile),
+				canWrite: profile.permissions === "workspace",
+			}));
+		},
+		send: ({ slot, text, sessionId, clean, workingDir, onProgress, contextFiles, parent, fleet }) => {
+			const manager = CrossCliProcessManager.getInstance();
+			const startedAt = Date.now();
+			let runId: string | null = null;
+			let cancelled = false;
+			const stop = (): void => {
+				const record = runId ? manager.getStatus(runId) : null;
+				if (record) for (const pid of new Set([record.pid, record.runnerPid])) if (pid) void killRecordedProcess(pid, record.startedAt);
+			};
+			const known = (): { harness: string; model: string } => {
+				try {
+					const profile = resolveEffectiveFleet({ workingDir }).config.profiles[slot];
+					return { harness: profile?.harness ?? "", model: [profile?.provider, profile?.model].filter(Boolean).join("/") };
+				} catch {
+					return { harness: "", model: "" };
+				}
+			};
+			const failed = (message: string, notes: readonly string[] = []): PodaAgentReply => ({
+				ok: false,
+				text: message,
+				slot,
+				...known(),
+				sessionId,
+				durationMs: Date.now() - startedAt,
+				tokens: null,
+				notes,
+			});
+			const fromResult = (result: DelegateResult, notes: readonly string[]): PodaAgentReply => ({
+				ok: result.status === "completed" && !result.error,
+				text: result.status === "completed" ? result.summary : result.error || result.summary || `La ejecución terminó como ${result.status}.`,
+				slot,
+				harness: result.harness,
+				model: result.model ?? "",
+				sessionId: result.sessionId,
+				durationMs: result.durationMs ?? Date.now() - startedAt,
+				tokens: result.usage?.captured ? { input: result.usage.tokens.inputTokens, output: result.usage.tokens.outputTokens } : null,
+				// idu-pi already said most of this on stderr: only what it did not say is added.
+				notes: [
+					...notes,
+					...[result.fallback, result.effortNote, result.notice].filter((note): note is string => note !== undefined && note !== "" && !notes.some((known) => known.includes(note))),
+				],
+			});
+			const done = (async (): Promise<PodaAgentReply> => {
+				const { notes, release } = captureConsole();
+				// A stop is only reported when the run really ended: killing a process can fail.
+				const stopped = async (): Promise<PodaAgentReply> => {
+					for (let wait = 0; wait < 20; wait++) {
+						const record = runId ? manager.getStatus(runId) : null;
+						if (!runId || (record && record.status !== "running" && record.status !== "pending")) return failed("Cancelado.", notes);
+						await new Promise((resume) => setTimeout(resume, 500));
+					}
+					return failed(`No pude confirmar que ${slot} se detuviera (ejecución ${runId}). Puede seguir trabajando y gastando: cancélala con idu-pi.`, notes);
+				};
+				try {
+					const first = await manager.delegate(
+						{ task: text, profile: slot, profileExplicit: true, workingDir, sessionId: sessionId ?? undefined, parentOrchestrator: parent ?? "poda-terminal", stock: clean, ...(fleet ? { fleet } : {}), ...(contextFiles?.length ? { contextFiles: [...contextFiles] } : {}) },
+						true,
+					);
+					runId = first.runId;
+					if (cancelled) stop();
+					for (;;) {
+						const result = await manager.waitForCompletion(runId, 1500);
+						if (cancelled) return await stopped();
+						if (!result) return failed("idu-pi perdió el registro de esta ejecución.", notes);
+						onProgress({ elapsedMs: Date.now() - startedAt, bytes: result.bytesEmitted ?? 0 });
+						if (!result.stillRunning) return fromResult(result, notes);
+					}
+				} catch (err) {
+					return failed(err instanceof Error ? err.message : String(err), notes);
+				} finally {
+					release();
+				}
+			})();
+			return {
+				cancel: () => {
+					cancelled = true;
+					stop();
+				},
+				done,
+			};
+		},
+	};
+}
+
+/** Whether the CLIs of the fleet are installed is checked by idu-pi when it starts one. */
+export function podaKnownClis(): readonly string[] {
+	return Object.keys(loadIduConfig().clis);
+}

@@ -152,6 +152,12 @@ export interface BuildWorkerArgsOptions {
 	readOnlyEngramMcpPath?: string;
 	/** When true, pass Codex `-c mcp_servers.engram.args=[...]` read-only override. */
 	enforceCodexEngramReadOnly?: boolean;
+	/** Opt-in stock worker capsule mode (S0/S1). */
+	stock?: boolean;
+	/** Ephemeral capsule MCP config path (Pi / Gentle Shell / Claude `--mcp-config`). */
+	capsuleMcpConfigPath?: string;
+	/** Codex `-c` dotted overrides for selective MCP injection under `--ignore-user-config`. */
+	capsuleCodexMcpOverrides?: string[];
 }
 
 function hasWorkspacePermissions(profile: IduProfile): boolean {
@@ -224,6 +230,12 @@ export function buildWorkerArgs(
 			if (!sessionOptions.allowEngramWrite) {
 				args.push("--disallowedTools", buildClaudeDisallowedEngramTools());
 			}
+			if (sessionOptions.stock) {
+				args.push("--strict-mcp-config", "--disable-slash-commands");
+				if (sessionOptions.capsuleMcpConfigPath) {
+					args.push("--mcp-config", sessionOptions.capsuleMcpConfigPath);
+				}
+			}
 
 			// Claude Code Session Handling:
 			// Turn 1 (new): --session-id <uuid>
@@ -249,11 +261,14 @@ export function buildWorkerArgs(
 		case "opencode": {
 			const autoArgs = hasWorkspacePermissions(profile) ? ["--auto"] : [];
 			args.push("run", "--format", "json", ...autoArgs);
-			if (!sessionOptions.allowEngramWrite) {
+			if (!sessionOptions.allowEngramWrite || sessionOptions.stock) {
 				// OpenCode v2 defaults to attaching to the shared background service
-				// (`opencode service`), which ignores worker-scoped OPENCODE_CONFIG_CONTENT
-				// and PATH overrides. `--standalone` isolates the worker's private server.
+				// (`opencode service`), which ignores worker-scoped OPENCODE_CONFIG_CONTENT,
+				// OPENCODE_CONFIG, and PATH overrides. `--standalone` isolates the worker's private server.
 				args.push("--standalone");
+			}
+			if (sessionOptions.stock) {
+				args.push("--agent", "build");
 			}
 			if (profile.model) {
 				const fullModel = profile.provider ? `${profile.provider}/${profile.model}` : profile.model;
@@ -295,7 +310,17 @@ export function buildWorkerArgs(
 			if (effortRes.args.length > 0) {
 				args.push(...effortRes.args);
 			}
-			if (!sessionOptions.allowEngramWrite) {
+			if (sessionOptions.stock) {
+				args.push("--no-extensions", "--no-skills", "--no-context-files");
+				if (sessionOptions.capsuleMcpConfigPath) {
+					args.push("--mcp-config", sessionOptions.capsuleMcpConfigPath);
+				} else {
+					args.push("--no-mcp");
+				}
+				if (!sessionOptions.allowEngramWrite) {
+					args.push("--exclude-tools", buildPiExcludedEngramTools());
+				}
+			} else if (!sessionOptions.allowEngramWrite) {
 				if (sessionOptions.readOnlyEngramMcpPath) {
 					args.push("--mcp-config", sessionOptions.readOnlyEngramMcpPath);
 				}
@@ -346,7 +371,12 @@ export function buildWorkerArgs(
 					'model_provider="nan"',
 				);
 			}
-			if (!sessionOptions.allowEngramWrite && sessionOptions.enforceCodexEngramReadOnly) {
+			if (sessionOptions.stock) {
+				args.push("--ignore-user-config");
+				for (const override of sessionOptions.capsuleCodexMcpOverrides ?? []) {
+					args.push("-c", override);
+				}
+			} else if (!sessionOptions.allowEngramWrite && sessionOptions.enforceCodexEngramReadOnly) {
 				args.push("-c", buildCodexReadOnlyEngramConfigArg());
 			}
 			if (effortRes.args.length > 0) {
@@ -443,6 +473,9 @@ export function buildWorkerArgs(
 			args.push("--yolo");
 			args.push("--skip-onboarding");
 			args.push("--no-auto-update");
+			if (sessionOptions.stock) {
+				args.push("--no-skills", "--no-plugins", "--safe-mode");
+			}
 
 			// Command Code Session Handling:
 			// Turn 1: do not pass --session (starts fresh session)

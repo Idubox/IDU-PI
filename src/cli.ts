@@ -647,6 +647,27 @@ async function main(): Promise<void> {
 		}
 
 		case "delegate": {
+			if (args.includes("--help") || args.includes("-h")) {
+				console.log(
+					[
+						"Uso: idu-pi delegate <task> [opciones]",
+						"",
+						"Opciones:",
+						"  --profile <p>         Rol (explore, audit, work...) o slot exacto (audit-2). Default: explore-1",
+						"  --fleet <name>        Flota nombrada (omitir para auto-tier)",
+						"  --working-dir <dir>   Carpeta de trabajo del worker (alias: --cwd)",
+						"  --timeout <ms>        Timeout en milisegundos (alias: --timeout-ms)",
+						"  --session <id>        Reanudar sesion existente (--fork para ramificar, --force entre CLIs)",
+						"  --parent <id>         ID de sesion padre",
+						"  --stock               Lanzar worker en capsula stock (0 MCPs/skills globales; fail-closed)",
+						"  --mcp <a,b>           Activar capsula stock e inyectar solo los MCPs nombrados (nunca idu-pi)",
+						"  --engram-write        Permitir escritura en Engram (default: solo lectura)",
+						"  --repo <url|.>        Ejecutar en laboratorio Docker aislado (--tools a,b para paquetes Debian)",
+						"  --verbose             Incluir salida cruda",
+					].join("\n"),
+				);
+				break;
+			}
 			const profileIndex = args.indexOf("--profile");
 			const profileExplicit = profileIndex !== -1;
 			const profile = profileExplicit ? args[profileIndex + 1] : "explore-1";
@@ -666,6 +687,20 @@ async function main(): Promise<void> {
 			// Off by default: a cross-harness resume drops the native session.
 			const force = args.includes("--force");
 			const allowEngramWrite = args.includes("--engram-write");
+			const stockFlag = args.includes("--stock");
+			const mcpIndex = args.indexOf("--mcp");
+			if (mcpIndex !== -1 && (!args[mcpIndex + 1] || args[mcpIndex + 1].startsWith("--"))) {
+				console.error("Error: Falta la lista de MCPs después de --mcp. Ejemplo: --mcp codegraph");
+				process.exit(1);
+			}
+			const allowedMcps =
+				mcpIndex !== -1
+					? args[mcpIndex + 1]
+							.split(",")
+							.map((s) => s.trim())
+							.filter(Boolean)
+					: undefined;
+			const stock = stockFlag || Boolean(allowedMcps && allowedMcps.length > 0);
 
 			let workingDirIndex = args.indexOf("--working-dir");
 			if (workingDirIndex === -1) workingDirIndex = args.indexOf("--cwd");
@@ -689,16 +724,18 @@ async function main(): Promise<void> {
 				parentIndex, parentIndex !== -1 ? parentIndex + 1 : -1,
 				workingDirIndex, workingDirIndex !== -1 ? workingDirIndex + 1 : -1,
 				timeoutIndex, timeoutIndex !== -1 ? timeoutIndex + 1 : -1,
+				mcpIndex, mcpIndex !== -1 ? mcpIndex + 1 : -1,
 				args.indexOf("--fork"),
 				args.indexOf("--verbose"),
 				args.indexOf("--force"),
 				args.indexOf("--engram-write"),
+				args.indexOf("--stock"),
 			]);
 
 			const taskArgs = args.slice(1).filter((_, i) => !flagsToFilter.has(i + 1));
 			const task = taskArgs.join(" ") || "Status probe";
 
-			console.log(`Delegating task to profile: ${profile}${fleet ? ` [fleet: ${fleet}]` : ""}${sessionId ? ` (session: ${sessionId})` : ""}${workingDir ? ` in ${workingDir}` : ""}...`);
+			console.log(`Delegating task to profile: ${profile}${fleet ? ` [fleet: ${fleet}]` : ""}${stock ? ` [stock${allowedMcps?.length ? ` +mcp:${allowedMcps.join(",")}` : ""}]` : ""}${sessionId ? ` (session: ${sessionId})` : ""}${workingDir ? ` in ${workingDir}` : ""}...`);
 			const result = await CrossCliProcessManager.getInstance().delegate({
 				task,
 				profile,
@@ -713,10 +750,398 @@ async function main(): Promise<void> {
 				timeoutMs,
 				verbose,
 				allowEngramWrite,
+				...(stock ? { stock } : {}),
+				...(allowedMcps ? { allowedMcps } : {}),
 				...(repo !== undefined ? { repo } : {}),
 				...(tools !== undefined ? { tools } : {}),
 			});
 			console.log(JSON.stringify(result, null, 2));
+			break;
+		}
+
+		case "advise": {
+			if (args.includes("--help") || args.includes("-h")) {
+				console.log(
+					[
+						"Uso: idu-pi advise [--input <file.json> | --scenario <id>] [opciones]",
+						"",
+						"Evaluador determinista opt-in de 4 rutas (R0/R1/R2/R3). Cero llamadas a LLM, sin cambios de flota.",
+						"",
+						"Opciones:",
+						"  --input <file.json>   Payload JSON { task, candidates, accounts, policy? }",
+						"  --scenario <id>       Evaluar un escenario integrado (ej. EXP-T02-contracts-4mod, SYN-01-lookup-r0-direct-tool)",
+						"  --budget-usd <n>      Tope duro de gasto monetario metrado (USD)",
+						"  --reserve-5h <n>      Reserva minima de cuota 5h en pp (default: 20)",
+						"  --reserve-week <n>    Reserva minima de cuota semanal en pp (default: 25)",
+						"  --min-quality <0..1>  Umbral minimo de calidad verificada (default: 0.6)",
+						"  --fail-closed-quota   Bloquear cuentas de suscripcion con cuota desconocida",
+						"  --json                Salida estructurada JSON",
+					].join("\n"),
+				);
+				break;
+			}
+			const { evaluateRouting } = await import("./routing-advisor.js");
+			const {
+				buildExperimentalReplayScenarios,
+				buildSyntheticFixtureScenarios,
+				loadAdviseInputFile,
+			} = await import("./offline-replay.js");
+
+			const getFlag = (name: string): string | undefined => {
+				const idx = args.indexOf(name);
+				return idx !== -1 && args[idx + 1] && !args[idx + 1].startsWith("--") ? args[idx + 1] : undefined;
+			};
+			const parseNum = (name: string): number | undefined => {
+				const raw = getFlag(name);
+				if (raw === undefined) return undefined;
+				const n = Number(raw);
+				if (!Number.isFinite(n)) {
+					console.error(`Error: ${name} requiere un numero valido (recibido: ${raw}).`);
+					process.exit(1);
+				}
+				return n;
+			};
+
+			const inputPath = getFlag("--input");
+			const scenarioId = getFlag("--scenario");
+			const budgetUsd = parseNum("--budget-usd");
+			const reserve5h = parseNum("--reserve-5h");
+			const reserveWeek = parseNum("--reserve-week");
+			const minQuality = parseNum("--min-quality");
+			const failClosedQuota = args.includes("--fail-closed-quota");
+			const asJson = args.includes("--json");
+
+			const policyOverrides: Record<string, unknown> = {};
+			if (budgetUsd !== undefined) policyOverrides.maxMeteredSpendUsd = budgetUsd;
+			if (reserve5h !== undefined) policyOverrides.defaultReserve5hPct = reserve5h;
+			if (reserveWeek !== undefined) policyOverrides.defaultReserveWeeklyPct = reserveWeek;
+			if (minQuality !== undefined) policyOverrides.minQualityBar = minQuality;
+			if (failClosedQuota) policyOverrides.failClosedOnUnknownQuota = true;
+
+			let rec;
+			if (inputPath) {
+				const loaded = loadAdviseInputFile(inputPath);
+				rec = evaluateRouting({
+					task: loaded.task,
+					candidates: loaded.candidates,
+					accounts: loaded.accounts,
+					policy: { ...(loaded.policy ?? {}), ...policyOverrides },
+				});
+			} else {
+				const allScenarios = [
+					...buildExperimentalReplayScenarios(),
+					...buildSyntheticFixtureScenarios(),
+				];
+				const targetId = scenarioId ?? allScenarios[0].scenarioId;
+				const sc = allScenarios.find((s) => s.scenarioId === targetId);
+				if (!sc) {
+					console.error(
+						`Error: Escenario "${targetId}" no encontrado. Disponibles: ${allScenarios.map((s) => s.scenarioId).join(", ")}`,
+					);
+					process.exit(1);
+				}
+				rec = evaluateRouting({
+					task: sc.task,
+					candidates: sc.candidates,
+					accounts: sc.accounts,
+					policy: policyOverrides,
+				});
+			}
+
+			if (asJson) {
+				console.log(JSON.stringify(rec, null, 2));
+			} else {
+				console.log(`Task: ${rec.taskId} (${rec.policyVersion})`);
+				console.log(`Route: ${rec.recommendedRoute} [${rec.recommendedMechanism}]`);
+				console.log(`Selected: ${rec.selectedCandidateId ?? "none (abstain)"}`);
+				console.log(`Rationale: ${rec.rationale}`);
+				if (rec.warnings.length > 0) {
+					console.log(`Warnings:\n${rec.warnings.map((w) => `  - ${w}`).join("\n")}`);
+				}
+				console.log("Alternatives:");
+				for (const alt of rec.alternatives) {
+					const status = alt.eligible
+						? `eligible score=${alt.score}`
+						: `DENIED (${alt.violations.map((v) => v.code).join(", ")})`;
+					console.log(
+						`  - ${alt.candidateId} [${alt.routeClass}/${alt.mechanism}]: ${status} | metered=${alt.effectiveMeteredCostUsd ?? "N/D"} apiEq=${alt.effectiveApiEquivalentUsd ?? "N/D"} n=${alt.qualityStats.sampleSize} (${alt.qualityStats.confidenceGrade})`,
+					);
+				}
+			}
+			break;
+		}
+
+		case "replay": {
+			if (args.includes("--help") || args.includes("-h")) {
+				console.log(
+					[
+						"Uso: idu-pi replay [opciones]",
+						"",
+						"Replay offline reproducible (T01/T02/T02b separados de fixtures sinteticos). Cero llamadas a LLM.",
+						"",
+						"Opciones:",
+						"  --dataset <all|experimental|synthetic>  Subconjunto a evaluar (default: all)",
+						"  --experience <file.jsonl>               Registros externos de experiencia para analisis sustractivo",
+						"  --budget-usd <n>                        Tope duro de gasto monetario metrado (USD)",
+						"  --reserve-5h <n>                        Reserva minima de cuota 5h en pp (default: 20)",
+						"  --reserve-week <n>                      Reserva minima de cuota semanal en pp (default: 25)",
+						"  --min-quality <0..1>                    Umbral minimo de calidad verificada (default: 0.6)",
+						"  --fail-closed-quota                     Bloquear cuentas de suscripcion con cuota desconocida",
+						"  --json                                  Salida estructurada JSON",
+					].join("\n"),
+				);
+				break;
+			}
+			const { formatReplayReportMarkdown, runOfflineReplay } = await import("./offline-replay.js");
+
+			const getFlag = (name: string): string | undefined => {
+				const idx = args.indexOf(name);
+				return idx !== -1 && args[idx + 1] && !args[idx + 1].startsWith("--") ? args[idx + 1] : undefined;
+			};
+			const parseNum = (name: string): number | undefined => {
+				const raw = getFlag(name);
+				if (raw === undefined) return undefined;
+				const n = Number(raw);
+				if (!Number.isFinite(n)) {
+					console.error(`Error: ${name} requiere un numero valido (recibido: ${raw}).`);
+					process.exit(1);
+				}
+				return n;
+			};
+
+			const rawDataset = getFlag("--dataset") ?? "all";
+			if (rawDataset !== "all" && rawDataset !== "experimental" && rawDataset !== "synthetic") {
+				console.error(`Error: --dataset debe ser all | experimental | synthetic (recibido: ${rawDataset}).`);
+				process.exit(1);
+			}
+			const experiencePath = getFlag("--experience");
+			const budgetUsd = parseNum("--budget-usd");
+			const reserve5h = parseNum("--reserve-5h");
+			const reserveWeek = parseNum("--reserve-week");
+			const minQuality = parseNum("--min-quality");
+			const failClosedQuota = args.includes("--fail-closed-quota");
+			const asJson = args.includes("--json");
+
+			const policyOverrides: Record<string, unknown> = {};
+			if (budgetUsd !== undefined) policyOverrides.maxMeteredSpendUsd = budgetUsd;
+			if (reserve5h !== undefined) policyOverrides.defaultReserve5hPct = reserve5h;
+			if (reserveWeek !== undefined) policyOverrides.defaultReserveWeeklyPct = reserveWeek;
+			if (minQuality !== undefined) policyOverrides.minQualityBar = minQuality;
+			if (failClosedQuota) policyOverrides.failClosedOnUnknownQuota = true;
+
+			const report = runOfflineReplay({
+				dataset: rawDataset,
+				policy: policyOverrides,
+				externalExperiencePath: experiencePath,
+			});
+			console.log(asJson ? JSON.stringify(report, null, 2) : formatReplayReportMarkdown(report));
+			break;
+		}
+
+		case "do": {
+			if (args.includes("--help") || args.includes("-h")) {
+				console.log(
+					[
+						"Usage: idu-pi do <discover|resolve_direct|retrieve|invoke|prepare_specialist> [options]",
+						"",
+						"Opt-in capability manager ($0 offline by default; control plane owns authority).",
+						"Options:",
+						"  --catalog <file.json>     Passive capability catalog snapshot",
+						"  --query <text>            Query for discover/resolve_direct/retrieve",
+						"  --capability <id>         Canonical '<provider>::<name>' for invoke/retrieve",
+						"  --deterministic-only      Force L0 deterministic discovery",
+						"  --json                    Print JSON result",
+					].join("\n"),
+				);
+				break;
+			}
+			const { buildPassiveCatalogSnapshot, loadCatalogSnapshot } = await import("./capability-catalog.js");
+			const { createDefaultControlPlaneAuthority, executeIduDo } = await import("./idu-do.js");
+			const { loadTrustLedger, McpSecurityCore } = await import("./mcp-security-core.js");
+			const action = (args[1] ?? "discover") as
+				| "resolve_direct"
+				| "invoke"
+				| "retrieve"
+				| "discover"
+				| "prepare_specialist";
+			const getOpt = (flag: string): string | undefined => {
+				const idx = args.indexOf(flag);
+				return idx >= 0 && args[idx + 1] && !args[idx + 1].startsWith("-") ? args[idx + 1] : undefined;
+			};
+			const catalogPath = getOpt("--catalog");
+			const catalog = catalogPath
+				? loadCatalogSnapshot(catalogPath)
+				: buildPassiveCatalogSnapshot({ providers: [], capabilities: [] });
+			const securityCore = new McpSecurityCore({
+				ledger: loadTrustLedger(),
+				approvalAuthority: null,
+			});
+			const authority = createDefaultControlPlaneAuthority({
+				isWorker: process.env.IDU_WORKER === "true",
+			});
+			const res = await executeIduDo(
+				{
+					action,
+					taskId: getOpt("--task-id") ?? "cli-idu-do",
+					query: getOpt("--query"),
+					capabilityId: getOpt("--capability"),
+					deterministicOnly: args.includes("--deterministic-only"),
+				},
+				{ authority, catalog, securityCore },
+			);
+			console.log(JSON.stringify(res, null, 2));
+			if (!res.ok) process.exitCode = 1;
+			break;
+		}
+
+		case "security": {
+			const {
+				getSecurityLedgerPath,
+				loadTrustLedger,
+				McpSecurityCore,
+				saveTrustLedger,
+			} = await import("./mcp-security-core.js");
+			const sub = args[1] ?? "status";
+			if (sub === "--help" || sub === "-h") {
+				console.log(
+					[
+						"Usage: idu-pi security <status|quarantine|approve> [args]",
+						"",
+						"  status                              Inspect capability trust ledger",
+						"  quarantine <capabilityId> [--reason] Revoke/quarantine a capability",
+						"  approve <capabilityId>              Disabled in live mode until independent out-of-band authority exists",
+					].join("\n"),
+				);
+				break;
+			}
+			const ledgerPath = getSecurityLedgerPath();
+			const ledger = loadTrustLedger(ledgerPath);
+			const core = new McpSecurityCore({ ledger, approvalAuthority: null });
+			if (sub === "status") {
+				console.log(JSON.stringify({ ledgerPath, liveApprovalEnabled: false, ledger }, null, 2));
+				break;
+			}
+			if (sub === "quarantine") {
+				const capId = args[2];
+				if (!capId) {
+					console.error("Usage: idu-pi security quarantine <capabilityId> [--reason <text>]");
+					process.exitCode = 1;
+					break;
+				}
+				const rIdx = args.indexOf("--reason");
+				const reason = rIdx >= 0 && args[rIdx + 1] ? args[rIdx + 1] : "Manual CLI quarantine";
+				const entry = core.quarantineCapability({
+					capabilityId: capId,
+					actor: process.env.IDU_WORKER === "true" ? "worker:cli" : "operator:cli",
+					reason,
+				});
+				saveTrustLedger(core.getLedger(), ledgerPath);
+				console.log(JSON.stringify({ ok: true, entry }, null, 2));
+				break;
+			}
+			if (sub === "approve") {
+				// Condition 3: live approval stays disabled until an agent-independent
+				// authorization authority and out-of-band protected policy store exist.
+				console.log(
+					JSON.stringify(
+						{
+							ok: false,
+							code: "APPROVAL_DISABLED_NO_INDEPENDENT_AUTH",
+							reason:
+								"Live security approval is disabled: neither IDU_WORKER nor interactive CLI alone provides agent-independent authorization or tamper-resistant policy storage.",
+						},
+						null,
+						2,
+					),
+				);
+				process.exitCode = 1;
+				break;
+			}
+			console.error(`Unknown security subcommand "${sub}". Expected: status | quarantine | approve.`);
+			process.exitCode = 1;
+			break;
+		}
+
+		case "poda": {
+			const { runPodaCli } = await import("./poda/cli-cockpit.js");
+			const code = await runPodaCli(args.slice(1));
+			if (code !== 0) process.exitCode = code;
+			break;
+		}
+
+		case "bench3b": {
+			if (args.includes("--help") || args.includes("-h")) {
+				console.log(
+					[
+						"Usage: idu-pi bench3b [--regime <cold_cache|warm_cache>] [--reps <n>] [--json]",
+						"",
+						"Phase 3B.0 dry-run experimental laboratory ($0.00, 0 real model calls).",
+						"Live Phase 3B.1 runs remain explicitly blocked until separate approval.",
+					].join("\n"),
+				);
+				break;
+			}
+			const {
+				buildDefaultPhase3BTaskCorpus,
+				freezeExperimentalBlock,
+				runLivePhase3B1,
+				runPhase3B0DryRun,
+			} = await import("./bench-phase3b.js");
+			if (args.includes("--live")) {
+				try {
+					runLivePhase3B1();
+				} catch (err) {
+					console.error(err instanceof Error ? err.message : String(err));
+					process.exitCode = 1;
+				}
+				break;
+			}
+			const getOpt = (flag: string): string | undefined => {
+				const idx = args.indexOf(flag);
+				return idx >= 0 && args[idx + 1] && !args[idx + 1].startsWith("-") ? args[idx + 1] : undefined;
+			};
+			const regime = getOpt("--regime") === "warm_cache" ? "warm_cache" : "cold_cache";
+			const reps = Number(getOpt("--reps") ?? "2") || 2;
+			const tasks = buildDefaultPhase3BTaskCorpus();
+			const block = freezeExperimentalBlock({
+				blockId: `p3b0-${regime}`,
+				harness: "codex",
+				cliVersion: "frozen-dryrun",
+				model: "frozen-model",
+				effort: "medium",
+				accountKey: "acct-pilot",
+				baseCommitSha: "84cbe29",
+				cacheRegime: regime,
+				tasks,
+			});
+			const report = runPhase3B0DryRun({
+				block,
+				tasks,
+				repetitionsPerTask: reps,
+				budgetCaps: {
+					maxMeteredUsd: 5.0,
+					circuitBreakerFraction: 0.8,
+					accountQuotaLimits: {
+						"acct-pilot": {
+							accountKey: "acct-pilot",
+							max5hDeltaPp: 20,
+							maxWeeklyDeltaPp: 15,
+							reserve5hPct: 20,
+							reserveWeeklyPct: 25,
+						},
+					},
+				},
+				accounts: {
+					"acct-pilot": {
+						accountKey: "acct-pilot",
+						remaining5hPct: 90,
+						remainingWeeklyPct: 85,
+						capturedAt: new Date().toISOString(),
+						stale: false,
+					},
+				},
+			});
+			console.log(JSON.stringify(report, null, 2));
 			break;
 		}
 
@@ -1672,6 +2097,12 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi delegate <task> --session <id> --force Resume across harnesses (drops native continuity)");
 	out("  idu-pi delegate <task> --working-dir <dir> Set target working directory");
 	out("  idu-pi delegate <task> --timeout <ms>      Set timeout in milliseconds");
+	out("  idu-pi delegate <task> --stock [--mcp a,b] Launch worker in a stock capsule (0 MCPs or selective allowlist)");
+	out("  idu-pi advise [--input <json>|--scenario <id>] [--json] Opt-in 4-route deterministic routing advisor ($0, no LLM)");
+	out("  idu-pi replay [--dataset all|experimental|synthetic] [--json] Reproducible offline replay over T01/T02/T02b & synthetic fixtures ($0)");
+	out("  idu-pi poda terminal [--root <folder>]  PODA's own screen: missions, live view, approval and keys");
+	out("  idu-pi poda cockpit [--conversation <id>] [--dry-run]  Launch experimental Pi interactive cockpit ($0 dry-run default)");
+	out("  idu-pi poda mission run|prepare|status            PODA v0.1 operational missions (isolated Docker Pi + fictitious upstream)");
 	out("  idu-pi delegate <task> --repo <url>        Download a public repo and run it in isolated Docker containers (free models, no access to your PC)");
 	out("  idu-pi delegate <task> --repo .            Send a free or Command Code model to attack a disposable copy of this project in that lab (keys and databases stay out)");
 	out("  idu-pi delegate <task> --repo <url> --tools <a,b>   Add Debian packages to that lab (e.g. ffmpeg,chromium)");

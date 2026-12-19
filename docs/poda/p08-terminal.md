@@ -1,0 +1,234 @@
+# PODA terminal
+
+`idu-pi poda terminal [--root <folder>]` opens PODA's own screen. You type to an orchestrator, PODA starts it clean, and the rest of
+idu-pi is a tool at its side.
+
+## The session
+
+The first screen is a conversation with the **orchestrator**: a CLI, a model and an effort that you choose.
+
+- **Alt+T** or `/terminal` picks the CLI of the ten that idu-pi knows (claude, opencode, codex, pi, gentle-shell, kimi, qwen,
+  antigravity, commandcode, mcode), with a mark for those that are installed. **Alt+M** or `/modelo` picks the model, or takes the one you
+  type. **Shift+Tab** or `/esfuerzo` cycles the effort. `/agentes` takes the CLI, model and effort of a fleet slot (Ctrl+O).
+- Choosing a CLI opens a **clean session**: no MCP server, skill, plugin, hook, slash command, memory or built-in tool of yours, and one
+  tool, `idu_do`. A change of model or effort keeps the session.
+- **`claude`, `pi`, `gentle-shell` and `opencode` are opened today.** The others are listed with the reason they are refused, measured
+  with a local fake provider that records what each CLI sends (no key involved):
+
+  | CLI | What it sends when isolated as far as its flags go | Verdict |
+  |---|---|---|
+  | opencode | `idu-pi_idu_do` alone, its own prompt of 1,675 characters | opened |
+  | codex | `view_image` (reads files), `message_user` and 3 MCP resource tools besides idu_do; 17,000 characters of its prompt | refused |
+  | mcode | 20 tools of its own (read, write, bash, web…), 42,000 characters of prompt; no switch in its config | refused |
+  | kimi | with its v2 engine, an agent file of PODA and an isolated home: `idu_do` alone and a 48-character prompt | clean, but its login lives in the real home |
+  | qwen | with an isolated home and `--core-tools none --exclude-tools …`: `idu_do` alone and its 24,000-character prompt | clean, but its login lives in the real home |
+  | commandcode | its requests go to its own gateway with the account; no switch to remove its tools was found | not measured |
+  | antigravity | its requests go to its own service; nothing can point it elsewhere | not measured |
+
+  kimi and qwen would need their login inside PODA's private folder, and the user approved linking it. Both were tried for real on
+  2026-12-19 and neither has a login that works today, so linking changes nothing yet:
+  - kimi: its OAuth file is empty, and the nan key in its configuration answers 401;
+  - qwen: its only login is Qwen OAuth, whose free tier ended on 2026-04-15.
+  Once the user logs in again (`kimi` login or a new nan key; `qwen auth` with Coding Plan or OpenRouter), the recipe can be added
+  and measured.
+
+**opencode.** Its configuration folder is replaced by a private one (`XDG_CONFIG_HOME`) that declares only the server of idu_do and turns
+every tool off but that one, with `OPENCODE_DISABLE_CLAUDE_CODE` and `OPENCODE_DISABLE_PROJECT_CONFIG`; any `OPENCODE_*` variable of the
+parent is removed so that it cannot be merged back. Its data folder, where the logins are, is left alone, so nothing is copied. The models
+offered are listed by opencode under that same clean configuration (682 here, from the accounts the user logged into); a provider that
+exists only in the user's own opencode configuration is not available. The message goes after `--`, so a text that starts with a dash is
+text. A turn whose session did something a clean one does not (another tool, an answer from another session) is refused and that session
+is not resumed: the next message opens a new one. It starts in an
+empty folder of PODA's own (`<IDU_HOME>/runtime/poda-terminal/cwd-opencode`), the same each time because opencode ties a session to its
+folder; if something appears in it, PODA refuses to start rather than read it. A title is given so that it makes no second call to name
+the session. The check is detective, like Claude's: the stream is read and a session that runs any other tool is stopped.
+
+**Pi and gentle-shell.** They are started with every extension, skill, prompt template, theme, context file, MCP server and built-in tool
+off, project files ignored (`--no-approve`), and one extension of PODA (`pi-idu-do.ts`) loaded with `-e`, which registers `idu_do` in Pi's
+own process. That extension checks the run and every request before it leaves:
+- before the run, the options of the prompt must be those of a clean Pi (`idu_do` as the only tool; no prompt of its own, appended text,
+  section, guideline, skill or context file), and the message must be the one that PODA sent (its SHA-256 goes by environment);
+- before each request, the tools must be `idu_do` alone; there must be one system prompt and it must be the one that Pi built for the run
+  (nothing beside it, such as a developer message); the first conversation must be only the message of PODA, text alone (a resumed one
+  may bring its history, which comes from the session that PODA itself opened); and later requests may only add answers and tool results
+  that Pi itself produced in this run, compared by their text with what Pi reported, each once, without changing what came before.
+  A refused request never becomes the reference for the next one. A shape of request that it does not know is refused.
+
+Anything else aborts the run. Measured with Pi 1.10: aborting in that hook stops the request before it leaves (0 tokens, stopped as
+aborted), while throwing an error in it does not (Pi logs the error and sends the request). The payload is also emptied of tools and
+conversation in case it still left. The host refuses the answer too, and refuses a session that runs any tool other than `idu_do`. What
+this cannot cover: a provider of Pi that would not call the hook, or another extension that would change the request after it; with
+`--no-extensions` the only other code is gentle-shell's own package, which `--no-extensions` does not turn off, and which in the
+measured run added nothing to the prompt or the conversation. Measured (DeepSeek V4.1 Flash through Command Code, one short message): Pi 875 tokens and
+gentle-shell 879 in the first request; the only difference in the prompt is the path of the documentation of their own copy of Pi. The
+models of Pi come from `pi --list-models` (596 here), with the default of its settings first.
+
+What was measured with Claude Code (haiku, one short message, real runs):
+
+| | Context of the first request |
+|---|---|
+| This development session, with the usual setup | 50,389 tokens |
+| PODA's clean session, `CLAUDE.md` of the project off | 5,151 tokens |
+| The same with the project's `AGENTS.md` loaded | 6,016 tokens |
+
+The session shows exactly one tool, `mcp__idu-pi__idu_do`, with 0 slash commands, 0 skills and no plugin of yours. It is started with
+`--tools ""`, `--strict-mcp-config`, one `--mcp-config` file, `--disable-slash-commands`, `--setting-sources ""` and
+`CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`. Your login is kept, so this is not `--bare`.
+
+**Prevented and detected.** What keeps the session clean are the flags above, and they were measured. On top of that PODA reads the
+inventory that the CLI prints when it starts, and stops the session if it shows anything else than `idu_do`, a skill, a command, a plugin
+of yours or another MCP server; a CLI that prints no inventory is not trusted. That check is **detective, not preventive**: Claude prints
+its inventory only when it has the first message (measured), so there is no moment to look before it can contact the model. If a future
+version ignored a flag, the first turn would be stopped, but a request may already have left.
+
+**What `idu_do` is.** The one tool of the orchestrator is served by PODA (`delegate-server.ts`), not by idu-pi's own MCP server. Its
+schema is `idu_do(need, agent?, files?)` and its description is under 400 characters. With `agent` it delegates: it runs that agent of the
+fleet (a slot such as `work-1`, a role such as `audit`, or a CLI), waits for it, and returns only its answer plus its CLI, model, time and
+tokens. Without `agent` it returns the table of the fleet, so the list costs context only when the orchestrator asks for it. Several
+delegations can run at once, and when the orchestrator goes away or is cancelled, the agents it started are stopped. The orchestrator
+names the agent: PODA does not choose it yet (the probabilistic predictor is the next step).
+
+**What the orchestrator may do is what you allow, not what it asks for.** It is a model, and it reads text that can steer it.
+- *Writing.* By default it can delegate only to agents that read. An agent that writes in your folder is refused, with the reason, until
+  you type `/escritura` (and again to take it back). It holds from the next message. A CLI named without a slot picks an agent that reads
+  while writing is off. What you type yourself with `@work-1` is yours and is not limited. The check is made on the profile that will really
+  run, after idu-pi routes the task: a slot that only reads in the normal fleet can write in the paid one. Taking the permission back is
+  refused while the orchestrator works, because the one that runs keeps what it started with.
+- *Files.* `files` must lie inside the folder of the project, links followed, with a path of up to 500 characters and no control
+  characters.
+- *Data.* If anything you said asks for paid models only (a password, a key, a customer), every later delegation of the session goes to
+  the paid fleet, however the orchestrator words it. It can go up, never down.
+- *Spend.* Up to 4 delegations at once and 12 attempts in a turn (a refused one counts), and anything returned to the orchestrator, an
+  answer or an error, is cut at 60,000 characters.
+- *Ownership.* Every run is written with the screen and the turn that started it, so the list of agents, the cost and the cancel only touch
+  their own. Cancelling stops the runs of that turn, looks again when the orchestrator has ended, and says what it could not confirm.
+  Before it ends a process it checks that the process began when the run did, since the system reuses numbers.
+
+## The screen
+
+- **Mouse.** The screen takes the mouse, as Pi does in full screen. Dragging selects text inside one window only (the conversation, the
+  terminal of an agent, or the inspector), and releasing copies it to the clipboard. Across rows the hour and the name are left out and a
+  paragraph cut by the width comes back whole. Dragging past the edge of the conversation scrolls it. A click on `▸` unfolds, on an agent
+  of the fleet talks to it, on an agent at work opens its terminal, on a modified file opens its diff, and on the chips (CLI, model,
+  effort, agent) opens their list; a click on a list or on the `/` menu chooses. The wheel scrolls what is under it. In Windows Terminal,
+  Shift and drag still selects the terminal's own way.
+- **Summary and suggestion.** After each answer of the orchestrator, a small separate call to Claude haiku writes one line about the
+  session (shown after `◇` under the conversation) and a guess of the next message (in grey in the empty editor; Tab or → takes it).
+  That call has no tools, no MCP server (an empty config in a private folder of its own, removed after), no settings and no saved session;
+  it reads the last six messages, redacted before they are cut, and leaves out any that holds the registered key or looks like a secret.
+  A suggestion that would be a command (`/...`) is dropped, so Tab never prepares one. It cost
+  about 0.001 dollars and 5 seconds when measured. It is a model, not PODA's probabilistic decider. `/sugerencias` turns it off.
+- **Splash.** Every new session, and every start, shows the duck of the reference swimming in from outside, bobbing and leaving a wake,
+  while the word PODA fades in behind it with its shadow; a few sparkles light up at the end, and after a few seconds the picture stays
+  still. The first message ends it. `/nueva` and a change of CLI clear the old conversation and start again.
+- **Inspector** (right). `Alt+B` hides it, which also lets you select text without taking its columns: `Alt`+drag selects a block in
+  Windows Terminal, and `/copiar` puts the last answer in the clipboard. Sections: the orchestrator and its clean capsule; **TRABAJANDO**,
+  the agents that work now; **CAMBIOS**, the modified files of the project; **FLOTA IDU-PI**, folded at the start, opened with `Alt+F`
+  as a table of agent, CLI and model, and scrolled with `Alt+↑` and `Alt+↓`.
+- **Agents that work.** `/trabajando` or `Alt+A` lists those that this terminal or its orchestrator started, working ones first. Enter
+  opens the terminal of one: its output, refreshed while it runs, and `c` twice stops it. `/ir work-1` goes straight to one, and a click on it in the inspector
+  opens it too.
+- **Changes.** `/cambios` lists the files that git sees as modified and opens the diff of one. Git is run for looking only: without the
+  file system monitor, external diff or text conversion that the project's own configuration may name, without writing to its index, and
+  with names read as they are, so opening a project you do not trust runs none of its programs. `/ramas` shows the branches, and `/issues`
+  and `/pr` read GitHub with `gh`.
+- **Sessions.** `/resumen` lists the sessions that the CLI in use keeps for this folder and takes one up, with its last messages. Only
+  Claude Code is read so far; for the others it says so. A transcript is offered only if it says it belongs to this folder (two folders can
+  share a dashed name). A session opened in the CLI itself is marked `[en la CLI]`, and resuming it warns that it carries all the context
+  it loaded. Sessions that PODA opens are normal sessions of the CLI, so they also appear in its own history.
+- **Cost.** The top bar adds up what the CLIs report, in dollars of the API. It is not what your plan charged, and some CLIs report
+  nothing. `/uso` explains it. `/recargar` reads the fleet, the CLIs, the changes and the agents again.
+
+## Updates
+
+`/actualizaciones` (or `/update`) lists the updates of what PODA uses: the idu-pi family, the CLIs and their extensions installed with
+npm, the MCP servers the harnesses declare, and the apps they need (git, node, gh, python…). PODA does not find them itself: it runs the
+installed `idu-pi updates --json`, about 12 s, and keeps the last list in `<IDU_HOME>/runtime/poda-terminal/updates.json`. It checks by
+itself at start when the list is older than 4 h, and again every 4 h while it is open.
+
+Each item opens three actions:
+- **Ver novedades**: `idu-pi updates --notes <id>`.
+- **Comprobar compatibilidad**: `idu-pi updates --preview <id>` installs the new version in a temporary folder and checks every flag
+  idu-pi passes to that CLI. The verdict is compatible, review or unchecked.
+- **Aplicar**: only one of the three exact commands idu-pi emits, each bound to its own item, is run, without a shell. Anything else
+  is done by hand:
+  - `npm install -g <name>@<latest>`, optionally with `--allow-scripts=<name>`, under the same Node;
+  - the fixed `winget upgrade --id <id> …`;
+  - `idu-pi update --<family>`.
+
+Like Windows, an update waits while something uses what it replaces. A process uses it when:
+- for an npm package, its path or command line goes through `node_modules/<name>/`;
+- for idu-pi, it is its CLI or its MCP server;
+- for an app installed with winget, it is that app's program.
+
+Waiting items are looked at again every 2 minutes. One install runs at a time, and leaving PODA waits for it instead of cutting it.
+
+An install counts as applied only when the list, read again, no longer has that version pending. Every install is appended to
+`updates-log.jsonl`.
+
+**Automatic mode** (off by default) applies only what idu-pi checked as compatible, each item when nothing uses it. Everything else
+waits for the user.
+
+## Typing
+
+- `/` shows every command with its description, and filters as you type. Tab or Enter completes. `@` shows the agents of the fleet.
+- A message goes to the orchestrator. `@work-1 text` talks to that specialist and keeps it until `/principal`. A specialist is one agent
+  of the fleet, started through idu-pi, with its own session. `@claude`, `@agy`, `@opencode`, `@cmdc`, `@mcode`, `@kimi`, `@pi` or `@codex`
+  pick a slot of that CLI that can write, or the first one; PODA says which.
+- Quick access to idu-pi: `/estado` (CLIs and fleet), `/cuota` (reads the 10-minute cache; Claude and Antigravity spend one small call
+  when it is empty), `/sesiones`. Also `/capsula`, `/nueva`, `/limpia` (clean capsule of the specialists), `/misiones`, `/claves`,
+  `/ayuda`, `/salir`.
+- Up and Down go through earlier messages, PageUp and PageDown scroll, Ctrl+C cancels what is running and then leaves. A text can have
+  up to 200,000 characters.
+- Leaving is one way: after `/salir` or the second `q` nothing new starts. PODA waits for the agent, the authorization and the mission
+  to end, up to 10 to 20 seconds, and if it cannot confirm that one stopped it says so after the screen is restored and exits with
+  code 1. Ctrl+C once more gives up waiting.
+
+What the agent receives: for the orchestrator, exactly what you typed. For a specialist, what you typed, plus what idu-pi adds to every
+worker: its read-only memory policy line and, when you mention commits or branches, a few facts from git.
+
+## Missions
+
+`/misiones` lists real, prepared and rehearsal missions, with the detail of the selected one, and replays any of them from its journal.
+`e` runs a rehearsal: real Docker, real Pi and real verification, with a scripted model, no key and no quota.
+
+A real mission needs two things on the screen, typed by hand: the confirmation that auto-reload is off, and the word `APROBAR`. A paste
+never counts. PODA then calls the existing `create-live-authorization.mjs` and `poda mission run`, so revision, clean build, quota,
+budget, account and single-use authorization are checked as before. The authorization has to carry the hash of the file you reviewed.
+A mission approved for another version of PODA is listed but cannot be launched. Closing the screen, or pressing `c` twice, stops the
+authorization and the mission; `poda mission run --cancel-from-stdin` is what makes a dead screen stop a running mission.
+
+## The key
+
+- Written once, in `<IDU_HOME>/poda/keys.json`. On Windows it is encrypted with DPAPI for the current user, through the Windows
+  PowerShell of the system by its full path. Elsewhere only the owner can read the file, and PODA refuses it if others can.
+- Any program that runs as the same user could ask Windows to decrypt it. That is the same trust as the saved login of other tools.
+- The key goes to the standard input of three processes and nowhere else: the PowerShell of DPAPI, the authorization script and the
+  mission. Never an argument, an environment variable, a log line or a file of the mission, and the agent's container never gets it.
+- A message or a command that contains the registered key, or anything that looks like a secret, is dropped before it reaches the
+  history or any agent, and it is shown as dots while it is typed or pasted. The key is found whatever surrounds it (a full stop, a
+  quote, letters), at any length of text. PODA keeps only a digest of the key, by length, for that comparison. If a registered key cannot
+  be read, messages are refused until it is registered again; commands still work.
+
+## Limits
+
+- One mission and one agent message at a time per screen. Two screens open together are not coordinated.
+- Specialists run as idu-pi runs them, on this machine. Only PODA missions run in Docker so far.
+- What idu-pi says while it starts a specialist is collected from the console, which is shared by the process; it cannot be told apart
+  by caller.
+- PODA does not yet predict the agent, the MCP servers or the skills of a message: you choose. The next step is to record what was
+  chosen and how it ended, as the retry decider does, so that a probabilistic model can propose it.
+- The missions it launches use Command Code only.
+- The screen needs 60 × 16 and says so when the window is smaller.
+- Git can still run the `clean` filters that a repository configures, to compare a file with the index: PODA turns off the monitor,
+  the external diff, the text conversion and the pager, not the filters. Do not open a project you do not trust.
+- A process of an agent is stopped only if it began when its run did (within two minutes). A worker that started later than that is
+  reported as not confirmed instead of being stopped.
+- Files are read up to a limit (400 KB of a log, 200 KB of a transcript or of a new file), links are not followed, and the log of a run is
+  read only from the folders where idu-pi keeps them.
+- The mouse works in the conversation screen only; the screens of missions and keys use the keyboard. Inside a bracketed paste nothing is a
+  click. A selection whose rows change while you drag (an answer arrives, the window is resized) is dropped. Only what the screen shows is
+  copied: a row cut by the width is copied with its `…`.
+- Specialists run through idu-pi, so a delegation that the orchestrator starts is subject to the same data tiers and quotas as any other.
+- The text of the model is shown without control characters, so it cannot change the screen. The tokens of each request arrive at the
+  end of the turn, not while the model writes.
