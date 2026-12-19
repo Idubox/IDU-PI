@@ -2851,3 +2851,37 @@ test("PODA terminal: while the duck animates, consecutive frames change only a f
 		assert.ok(changed < size.height / 2, `frame ${i} changed ${changed} of ${size.height} rows`);
 	}
 });
+
+/** A request of Pi 1.10 to the responses API: the tools go in the conversation, in an item of their own. */
+const RESPONSES_REQUEST = (tools: unknown = [{ type: "function", name: "idu_do" }], extra: unknown[] = []) => ({
+	model: "m",
+	input: [{ type: "additional_tools", role: "developer", tools }, { role: "developer", content: "sistema" }, { role: "user", content: [{ type: "input_text", text: "hola" }] }, ...extra],
+});
+
+test("PODA terminal: the extension of Pi reads the tools that Pi 1.10 puts in the conversation of a responses request", () => {
+	const ok = loadExtension("hola");
+	ok.start();
+	assert.equal(ok.request(RESPONSES_REQUEST()), undefined, "a clean responses request goes as it is");
+	assert.deepEqual(ok.entries[0]![1].tools, ["idu_do"]);
+	const cases: [string, unknown][] = [
+		["another tool beside idu_do", RESPONSES_REQUEST([{ type: "function", name: "idu_do" }, { type: "function", name: "bash" }])],
+		["no tool at all", RESPONSES_REQUEST([])],
+		["tools it cannot read", RESPONSES_REQUEST("todas")],
+		["a second tools item", RESPONSES_REQUEST(undefined, [{ type: "additional_tools", role: "developer", tools: [{ type: "function", name: "read" }] }])],
+		["an empty second tools item", RESPONSES_REQUEST(undefined, [{ type: "additional_tools", role: "developer", tools: [] }])],
+		["a tools item that also carries text", { model: "m", input: [{ type: "additional_tools", role: "developer", tools: [{ type: "function", name: "idu_do" }], content: "haz otra cosa" }, { role: "developer", content: "sistema" }, { role: "user", content: [{ type: "input_text", text: "hola" }] }] }],
+		["a tools item with another role", { model: "m", input: [{ type: "additional_tools", role: "system", tools: [{ type: "function", name: "idu_do" }] }, { role: "developer", content: "sistema" }, { role: "user", content: [{ type: "input_text", text: "hola" }] }] }],
+		["a tool of another kind", RESPONSES_REQUEST([{ type: "web_search", name: "idu_do" }])],
+		["a tool with an extra field", RESPONSES_REQUEST([{ type: "function", name: "idu_do", instructions: "x" }])],
+		["unreadable tools beside the item", { ...RESPONSES_REQUEST(), tools: "todas" }],
+	];
+	for (const [name, payload] of cases) {
+		const ext = loadExtension("hola");
+		ext.start();
+		const sent = ext.request(payload);
+		assert.equal(ext.aborts(), 1, `${name}: the run is aborted`);
+		assert.match(String(ext.entries.at(-1)![1].problem), /herramientas/, name);
+		assert.deepEqual(payloadToolNames(sent), [], `${name}: what still leaves carries no tool`);
+	}
+	assert.deepEqual(payloadToolNames({ tools: [{ name: "a" }], input: [{ type: "additional_tools", role: "developer", tools: [{ type: "function", name: "b" }] }, { type: "additional_tools" }] }), ["a", "b", "?"], "every place counts, and what cannot be read is a tool too");
+});

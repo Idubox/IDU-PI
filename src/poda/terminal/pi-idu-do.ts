@@ -27,11 +27,46 @@ interface PiApi {
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const sha = (text: string): string => createHash("sha256").update(text).digest("hex");
 
-/** Names of the tools of a provider request, whatever its shape: OpenAI functions, Anthropic tools, responses. */
+/** An item of the conversation that declares tools instead of saying something: Pi 1.10 sends them so to the responses API. */
+const isToolsItem = (item: unknown): boolean => isRecord(item) && item.type === "additional_tools";
+
+const TOOLS_ITEM_FIELDS = new Set(["type", "role", "tools"]);
+const TOOL_FIELDS = new Set(["type", "name", "description", "parameters", "strict"]);
+
+/**
+ * The tools of an `additional_tools` item when it has exactly the shape Pi builds: the three fields `type`, `role: "developer"` and
+ * `tools`, and tools that are functions with nothing but a function's fields. Null for anything else: an item that also carries a
+ * text, or a tool of another kind, could say something to the model that no other check reads.
+ */
+function toolsOfItem(item: Record<string, unknown>): unknown[] | null {
+	if (item.role !== "developer" || Object.keys(item).some((key) => !TOOLS_ITEM_FIELDS.has(key)) || !Array.isArray(item.tools)) return null;
+	const wellFormed = item.tools.every((tool) => isRecord(tool) && tool.type === "function" && typeof tool.name === "string" && Object.keys(tool).every((key) => TOOL_FIELDS.has(key)));
+	return wellFormed ? item.tools : null;
+}
+
+/**
+ * Names of the tools of a provider request, whatever its shape: OpenAI functions, Anthropic tools, responses, and the
+ * `additional_tools` items that Pi 1.10 puts in the conversation of a responses request. Every place counts: a tool declared in
+ * either one reaches the model.
+ */
 export function payloadToolNames(payload: unknown): string[] {
-	const tools = isRecord(payload) ? payload.tools : undefined;
-	if (!Array.isArray(tools)) return [];
-	return tools.map((tool) => {
+	if (!isRecord(payload)) return [];
+	// Whatever cannot be read counts as a tool that is not idu_do, so the request is refused rather than let through.
+	const unknown = { name: "?" };
+	const declared: unknown[] = Array.isArray(payload.tools) ? [...payload.tools] : payload.tools === undefined ? [] : [unknown];
+	let items = 0;
+	for (const list of [payload.messages, payload.input]) {
+		if (!Array.isArray(list)) continue;
+		for (const item of list) {
+			if (!isToolsItem(item) || !isRecord(item)) continue;
+			items += 1;
+			const tools = toolsOfItem(item);
+			// Pi sends one such item: a second one, or one of another shape, is not Pi's.
+			if (!tools || items > 1) declared.push(unknown);
+			else declared.push(...tools);
+		}
+	}
+	return declared.map((tool) => {
 		const entry = isRecord(tool) ? tool : {};
 		const fn = isRecord(entry.function) ? entry.function : {};
 		return String(entry.name ?? fn.name ?? "?");
@@ -119,7 +154,7 @@ export function singleSystem(payload: unknown): string | null {
 	if (typeof payload.instructions === "string") found.push(payload.instructions);
 	for (const list of [payload.messages, payload.input]) {
 		if (!Array.isArray(list)) continue;
-		for (const message of list) if (isRecord(message) && (message.role === "system" || message.role === "developer")) found.push(textOf(message.content));
+		for (const message of list) if (isRecord(message) && !isToolsItem(message) && (message.role === "system" || message.role === "developer")) found.push(textOf(message.content));
 	}
 	return found.length === 1 ? found[0]! : null;
 }
