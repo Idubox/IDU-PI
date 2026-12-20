@@ -17,7 +17,7 @@ import {
 	validatePodaUntrustedCandidateCheckpoint,
 } from "./p07-5-untrusted-candidate-checkpoint.js";
 import { runPodaV01Mission, type PodaMissionIsolation, type PodaV01MissionSpec } from "./p07-5-mission-runtime.js";
-import { podaSandboxAvailable } from "./sandbox/windows-sandbox.js";
+import { podaMissionSandboxAvailable } from "./sandbox/windows-sandbox.js";
 import { validatePodaMissionContract } from "./poda-mission-contract.js";
 import {
 	buildPodaEconomicContinuityProbeMissionSpec,
@@ -60,15 +60,29 @@ import type { QuotaSnapshot } from "../types.js";
  * available, so that a mission needs no Docker; Docker otherwise.
  */
 function preparedIsolation(args: string[]): PodaMissionIsolation {
+	if (!args.includes("--isolation")) return podaMissionSandboxAvailable() ? "poda-sandbox" : "docker";
 	const asked = getOpt(args, "--isolation");
-	if (asked === undefined) return podaSandboxAvailable() ? "poda-sandbox" : "docker";
-	if (asked !== "docker" && asked !== "poda-sandbox") throw new Error(`--isolation must be docker or poda-sandbox, not ${asked}`);
+	if (asked !== "docker" && asked !== "poda-sandbox") throw new Error(`--isolation must be docker or poda-sandbox, not ${asked ?? "nothing"}`);
 	return asked;
 }
 
-/** A Docker mission keeps the spec it always had, field for field: its hashes do not change. */
+/**
+ * A Docker mission keeps the spec it always had, field for field: its hashes do not change. A sandbox mission's
+ * contract says where it runs, so that what the operator approves is what runs.
+ */
 function withIsolation(isolation: PodaMissionIsolation, spec: PodaV01MissionSpec): PodaV01MissionSpec {
-	return isolation === "docker" ? spec : { ...spec, isolation };
+	if (isolation === "docker") return spec;
+	const where = (text: string): string =>
+		text
+			.replace(/\b([Mm])ission containers are removed\b/g, "$1ission sandbox runs are cleaned")
+			.replace(/\bContainers are removed\b/g, "Sandbox runs are cleaned")
+			.replace(/\bDocker\b/g, "PODA's sandbox");
+	const contract = spec.missionContract;
+	return {
+		...spec,
+		isolation,
+		missionContract: { ...contract, objective: where(contract.objective), acceptanceCriteria: contract.acceptanceCriteria.map(where) },
+	};
 }
 
 function getOpt(args: string[], flag: string): string | undefined {
@@ -512,9 +526,10 @@ function prepareFirstMission(args: string[]): number {
 			unknownModelRevisionAttribution: "none",
 		},
 		workspacePlan: PODA_OBSERVER_WORKSPACE_PLAN,
+		// In PODA's sandbox the tree is copied plain beside the workspace, where Node finds it, and read only.
 		dependencyMount: {
 			source: dependencySourceDir,
-			target: "/workspace/node_modules",
+			target: isolation === "docker" ? "/workspace/node_modules" : "<mission>/node_modules (plain copy)",
 			readOnly: true,
 			present: existsSync(dependencySourceDir),
 		},

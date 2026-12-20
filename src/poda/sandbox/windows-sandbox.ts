@@ -38,6 +38,11 @@ export function podaSandboxAvailable(): boolean {
 	return process.platform === "win32" && podaSandboxHelper() !== null;
 }
 
+/** A whole mission needs both: the helper for every run, and poda-sh for Pi's shell. They are built together. */
+export function podaMissionSandboxAvailable(): boolean {
+	return podaSandboxAvailable() && podaSandboxShell() !== null;
+}
+
 /** poda-sh, the shell an agent gets in the sandbox, if this copy of PODA has one: built with the helper. */
 export function podaSandboxShell(): string | null {
 	const configured = process.env.PODA_SANDBOX_SHELL;

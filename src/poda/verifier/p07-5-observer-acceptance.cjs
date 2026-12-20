@@ -13,9 +13,18 @@
  * incremental update and renderers against the randomized scenario. Candidate
  * declarations, exit codes and stdout are never evidence of approval.
  */
+const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+
+// The workspace is where the commands run (/workspace in Docker, the mission's folder in PODA's sandbox), and this
+// driver's own folder is the verifier's.
+const WORKSPACE = process.cwd();
+const VERIFIER = __dirname;
+// A folder this driver may write: /tmp in Docker; in PODA's sandbox only HOME, which the verifier points at its own.
+const SCRATCH = process.platform === 'win32' && process.env.HOME ? process.env.HOME : os.tmpdir();
 
 function randomBytesHex(bytes = 4) {
 	return crypto.randomBytes(bytes).toString('hex');
@@ -437,8 +446,8 @@ function runScenario(name, scenario, candidatePath, workerPath, observationPath)
 		const args = [
 			'--permission',
 			'--disallow-code-generation-from-strings',
-			'--allow-fs-read=/workspace',
-			'--allow-fs-read=/verifier',
+			'--allow-fs-read=' + WORKSPACE,
+			'--allow-fs-read=' + VERIFIER,
 			'-r',
 			observationPath,
 			workerPath,
@@ -448,9 +457,26 @@ function runScenario(name, scenario, candidatePath, workerPath, observationPath)
 			PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
 			HOME: '/tmp',
 			NODE_NO_WARNINGS: '1',
+			// PODA's sandbox gives its Node the flags it needs there; the worker needs the same.
+			...(process.env.NODE_OPTIONS ? { NODE_OPTIONS: process.env.NODE_OPTIONS } : {}),
+		};
+		// Input and output go through files, not pipes: an AppContainer may not create the named pipe that libuv makes
+		// for a piped child, and waits for it forever. The worker reads its input to the end and writes its result.
+		const io = fs.mkdtempSync(path.join(SCRATCH, 'poda-observer-' + name + '-'));
+		fs.writeFileSync(path.join(io, 'input.json'), payload);
+		const inFd = fs.openSync(path.join(io, 'input.json'), 'r');
+		const outFd = fs.openSync(path.join(io, 'stdout'), 'w');
+		const errFd = fs.openSync(path.join(io, 'stderr'), 'w');
+		const readCapped = (file, limit) => {
+			try {
+				const bytes = fs.readFileSync(path.join(io, file));
+				return bytes.subarray(0, limit).toString('utf8');
+			} catch (_) {
+				return '';
+			}
 		};
 		const child = spawn(process.execPath, args, {
-			stdio: ['pipe', 'pipe', 'pipe'],
+			stdio: [inFd, outFd, errFd],
 			env: childEnv,
 			detached: process.platform !== 'win32',
 			windowsHide: true,
@@ -472,6 +498,11 @@ function runScenario(name, scenario, candidatePath, workerPath, observationPath)
 			settled = true;
 			if (timer) clearTimeout(timer);
 			killGroup();
+			stdout = readCapped('stdout', maxBytes);
+			stderr = readCapped('stderr', 64 * 1024);
+			try {
+				fs.rmSync(io, { recursive: true, force: true });
+			} catch (_) { /* the verifier's scratch folder is removed with it */ }
 			const matching = stdout
 				.split(/\r?\n/)
 				.map((line) => line.trim())
@@ -507,25 +538,20 @@ function runScenario(name, scenario, candidatePath, workerPath, observationPath)
 			killGroup();
 			setTimeout(finish, 200);
 		}, 12_000);
-		child.stdout.on('data', (chunk) => {
-			if (Buffer.byteLength(stdout) < maxBytes) stdout += chunk.toString('utf8');
-		});
-		child.stderr.on('data', (chunk) => {
-			if (Buffer.byteLength(stderr) < 64 * 1024) stderr += chunk.toString('utf8');
-		});
+		// The child holds its own copies of the files.
+		for (const fd of [inFd, outFd, errFd]) {
+			try {
+				fs.closeSync(fd);
+			} catch (_) { /* already closed */ }
+		}
 		child.on('error', () => finish());
 		child.on('close', () => finish());
-		try {
-			child.stdin.end(payload);
-		} catch (_) {
-			finish();
-		}
 	});
 }
 
 async function main() {
 	const tag = argValue('--tag', null) || makeTag();
-	const candidatePath = argValue('--candidate', '/workspace/dist/src/poda/observer/index.js');
+	const candidatePath = argValue('--candidate', path.join(WORKSPACE, 'dist', 'src', 'poda', 'observer', 'index.js'));
 	const workerPath = path.join(__dirname, 'p07-5-observer-candidate-worker.cjs');
 	const observationPath = path.join(__dirname, 'p07-5-observer-observation.cjs');
 	const names = ['full', 'unavailable', 'not_mounted', 'unknown'];

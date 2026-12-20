@@ -429,7 +429,7 @@ test("PODA terminal: a sandbox mission needs PODA's sandbox and no Docker; a Doc
 		throw new Error("Docker no responde");
 	};
 	assert.doesNotThrow(() => checkIsolationReady(spec("poda-sandbox"), () => true, noDocker));
-	assert.throws(() => checkIsolationReady(spec("poda-sandbox"), () => false, noDocker), /aislamiento de PODA/);
+	assert.throws(() => checkIsolationReady(spec("poda-sandbox"), () => false, noDocker), /aislamiento de PODA.*poda-sh/);
 	assert.throws(() => checkIsolationReady(spec(), () => true, noDocker), /Docker no responde/);
 	assert.throws(() => checkIsolationReady(spec("docker"), () => true, () => ["poda-broker-x"]), /poda-broker-x/);
 	assert.doesNotThrow(() => checkIsolationReady(spec("docker"), () => false, () => []));

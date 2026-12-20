@@ -14,7 +14,7 @@ import { killProcessTreeAsync } from "./process-kill.js";
 import { getIduHome } from "../../config-defaults.js";
 import { buildPodaV01DemoMission } from "../p07-5-mission-fixtures.js";
 import type { PodaV01MissionSpec } from "../p07-5-mission-runtime.js";
-import { podaSandboxAvailable } from "../sandbox/windows-sandbox.js";
+import { podaMissionSandboxAvailable } from "../sandbox/windows-sandbox.js";
 import type { PodaPreparedMission, PodaTerminalEvent } from "./model.js";
 
 /** Folder of this copy of PODA: `dist/src/poda/terminal` is four levels below. */
@@ -117,7 +117,7 @@ export function preparePodaRehearsal(home = join(getIduHome(), "poda")): { reado
 		piPackageDir,
 		operatorId: "operator",
 		authorizationReference: missionId,
-		...(podaSandboxAvailable() ? { isolation: "poda-sandbox" as const } : {}),
+		...(podaMissionSandboxAvailable() ? { isolation: "poda-sandbox" as const } : {}),
 	});
 	const missionFile = join(folder, "mission.json");
 	writeFileSync(missionFile, `${JSON.stringify(spec, null, 2)}\n`, "utf8");
@@ -160,9 +160,9 @@ function runNode(args: readonly string[], input: string, signal?: AbortSignal): 
  * The mission's isolation can start here: PODA's sandbox needs no Docker, and Docker must answer with no container of
  * another mission left.
  */
-export function checkIsolationReady(spec: PodaV01MissionSpec, sandboxAvailable = podaSandboxAvailable, containers = leftoverContainers): void {
+export function checkIsolationReady(spec: PodaV01MissionSpec, sandboxAvailable = podaMissionSandboxAvailable, containers = leftoverContainers): void {
 	if (spec.isolation === "poda-sandbox") {
-		if (!sandboxAvailable()) throw new Error("Esta misión corre en el aislamiento de PODA y aquí no está: hace falta Windows y poda-sandbox.exe (pnpm build con Go).");
+		if (!sandboxAvailable()) throw new Error("Esta misión corre en el aislamiento de PODA y aquí no está: hace falta Windows con poda-sandbox.exe y poda-sh.exe (pnpm build con Go).");
 		return;
 	}
 	const leftovers = containers();

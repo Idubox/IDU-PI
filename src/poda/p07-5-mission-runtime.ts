@@ -84,7 +84,7 @@ import { PODA_DOCKER_CLOSE_TIMEOUT_MS, withPodaDockerDeadline } from "./p07-5-do
 import { PodaSandboxPiExecutor, type PodaSandboxPiTurnEvidence } from "./p07-5-sandbox-pi-executor.js";
 import { PODA_BROKER_BASE_URL, PODA_BROKER_RELAY_ENV, writePodaBrokerRoute } from "./sandbox/broker-route.js";
 import { materializePodaPlainDependencyTree } from "./sandbox/dependency-tree.js";
-import { podaSandboxAvailable, runInPodaSandbox } from "./sandbox/windows-sandbox.js";
+import { podaMissionSandboxAvailable, runInPodaSandbox } from "./sandbox/windows-sandbox.js";
 import {
 	derivePodaNegativeProbePassed,
 	runPodaTwoPhaseVerification,
@@ -808,7 +808,7 @@ function validateAuthorization(
 	if (spec.isolation !== undefined && spec.isolation !== "docker" && spec.isolation !== "poda-sandbox") {
 		reasons.push(`mission isolation ${String(spec.isolation)} is not docker or poda-sandbox`);
 	}
-	if (spec.isolation === "poda-sandbox" && !podaSandboxAvailable()) {
+	if (spec.isolation === "poda-sandbox" && !podaMissionSandboxAvailable()) {
 		reasons.push("PODA's sandbox needs Windows and poda-sandbox.exe (pnpm build with Go); there is no fallback to Docker");
 	}
 	if (spec.executor.harness !== "pi") {
