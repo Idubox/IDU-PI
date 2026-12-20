@@ -30,9 +30,15 @@ interface Placed {
 type Manifest = { name?: unknown; version?: unknown; dependencies?: unknown; optionalDependencies?: unknown; peerDependencies?: unknown };
 
 /** A package's package.json; null when it has none. One that cannot be read stops the copy, as it would stop Node. */
-function readManifest(dir: string): Manifest | null {
-	const path = join(dir, "package.json");
+function readManifest(dir: string, tree: string): Manifest | null {
+	return readManifestFile(join(dir, "package.json"), tree);
+}
+
+function readManifestFile(path: string, tree: string): Manifest | null {
 	if (!existsSync(path)) return null;
+	// Read only inside the tree, even through a link.
+	const real = realpathSync(path);
+	if (!inside(tree, real)) throw new Error(`${path} leads outside the dependency tree, to ${real}`);
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(readFileSync(path, "utf8"));
@@ -56,10 +62,13 @@ function validName(name: string): boolean {
 function topLevel(nodeModules: string, tree: string): string[] {
 	const found: string[] = [];
 	if (!existsSync(nodeModules)) return found;
+	if (!inside(tree, realpathSync(nodeModules))) throw new Error(`${nodeModules} leads outside the dependency tree, to ${realpathSync(nodeModules)}`);
 	for (const entry of readdirSync(nodeModules, { withFileTypes: true })) {
 		if (entry.name.startsWith(".")) continue;
 		if (entry.name.startsWith("@")) {
 			const scope = join(nodeModules, entry.name);
+			// A broken link is no scope; Node would find nothing in it either.
+			if (!existsSync(scope)) continue;
 			// A scope folder that is a link is read only inside the tree.
 			if (!inside(tree, realpathSync(scope))) throw new Error(`${scope} leads outside the dependency tree, to ${realpathSync(scope)}`);
 			if (!statSync(scope).isDirectory()) continue;
@@ -96,8 +105,8 @@ function resolveFrom(packageDir: string, name: string, tree: string): string | n
 
 /** Nor this many bytes: the copy is made for each verification. */
 export const PODA_PLAIN_TREE_MAX_BYTES = 2 * 1024 * 1024 * 1024;
-/** Packages nested deeper than this can only be a cycle of versions that never settles. */
-const MAX_NESTING = 24;
+/** A bound on the copy's depth, whatever the tree; cycles are found before it. */
+const MAX_NESTING = 64;
 
 /**
  * Copies `source` (a node_modules) into `destination`, plain. Throws, and leaves nothing behind, when a package or a
@@ -134,7 +143,7 @@ function materialize(source: string, tree: string, destination: string): PodaPla
 		mkdirSync(dirname(to), { recursive: true });
 		// A package's own node_modules is not copied whole: its packages are placed one by one. Without a package.json
 		// there is no list of them, so it is copied as it is.
-		const whole = readManifest(real) === null;
+		const whole = readManifest(real, tree) === null;
 		cpSync(real, to, {
 			recursive: true,
 			dereference: true,
@@ -142,10 +151,12 @@ function materialize(source: string, tree: string, destination: string): PodaPla
 				if (basename(from) === ".bin" && basename(dirname(from)) === "node_modules") return false;
 				if (!whole && relative(real, from).split(sep)[0] === "node_modules") return false;
 				const info = lstatSync(from);
-				// A link is followed only inside the tree.
-				if (info.isSymbolicLink()) within(realpathSync(from), from);
+				// A link is followed only inside the tree, and what it leads to is what gets copied.
+				const target = info.isSymbolicLink() ? (within(realpathSync(from), from), statSync(from)) : info;
 				files += 1;
-				if (!info.isSymbolicLink() && !info.isDirectory()) bytes += info.size;
+				if (!target.isDirectory()) bytes += target.size;
+				// Copied whole, its packages are not read one by one: each package.json is still checked.
+				if (whole && basename(from) === "package.json") readManifestFile(from, tree);
 				if (files > PODA_PLAIN_TREE_MAX_FILES) throw new Error(`the dependency tree has more than ${PODA_PLAIN_TREE_MAX_FILES} entries`);
 				if (bytes > PODA_PLAIN_TREE_MAX_BYTES) throw new Error(`the dependency tree has more than ${PODA_PLAIN_TREE_MAX_BYTES} bytes`);
 				return true;
@@ -175,7 +186,7 @@ function materialize(source: string, tree: string, destination: string): PodaPla
 		seen.add(pkg.at);
 		const parts = pkg.at.split("/node_modules/");
 		if (parts.length > MAX_NESTING) throw new Error(`the dependency tree nests deeper than ${MAX_NESTING} packages at ${pkg.at}`);
-		const manifest = readManifest(pkg.real);
+		const manifest = readManifest(pkg.real, tree);
 		if (manifest === null) continue;
 		// What the package keeps in its own node_modules stays with it, declared or not (bundled, vendored).
 		const ownModules = join(pkg.real, "node_modules");
@@ -199,6 +210,13 @@ function materialize(source: string, tree: string, destination: string): PodaPla
 			const own = `${pkg.at}/node_modules/${name}`;
 			const place = (at: string): void => {
 				if (placed.has(at)) return;
+				// The same package already sits above, hidden by another version: versions that need each other in a cycle.
+				const above = at.split("/node_modules/").slice(0, -1);
+				for (let depth = 1; depth <= above.length; depth += 1) {
+					if (placed.get(above.slice(0, depth).join("/node_modules/")) === real) {
+						throw new Error(`${name} at ${at} needs, in a cycle, a version that another one hides: the tree cannot be laid out plain`);
+					}
+				}
 				copy(real, at);
 				queue.push({ at, real });
 			};
@@ -224,11 +242,12 @@ function materialize(source: string, tree: string, destination: string): PodaPla
 	}
 	// The sandbox counts the granted folder too.
 	if (verifyNoLinks(destination) + 1 > PODA_PLAIN_TREE_MAX_FILES) throw new Error(`the dependency tree has more than ${PODA_PLAIN_TREE_MAX_FILES} entries`);
+	const copied = realpathSync(destination);
 	return {
 		path: destination,
 		packages: [...placed.keys()]
 			.map((at) => {
-				const manifest = readManifest(join(destination, ...at.split("/")));
+				const manifest = readManifest(join(destination, ...at.split("/")), copied);
 				return { path: at, name: typeof manifest?.name === "string" ? manifest.name : at.split("/node_modules/").pop()!, version: typeof manifest?.version === "string" ? manifest.version : null };
 			})
 			.sort((a, b) => a.path.localeCompare(b.path)),

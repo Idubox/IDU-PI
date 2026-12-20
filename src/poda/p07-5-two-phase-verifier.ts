@@ -12,7 +12,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { getIduHome } from "../config-defaults.js";
 import { runInPodaSandbox, SANDBOX_NODE_FLAGS, type PodaSandboxReport } from "./sandbox/windows-sandbox.js";
 import { materializePodaPlainDependencyTree, type PodaPlainDependencyTree } from "./sandbox/dependency-tree.js";
@@ -723,7 +723,13 @@ async function runSealedPhaseSandbox(params: {
 	// A node_modules of the workspace's own, at any depth, would be found before the approved one by what runs below it.
 	const shadowed = (label: string): boolean => {
 		if (!deps) return false;
-		const found = nodeModulesIn(params.workspace);
+		let found: string | null;
+		try {
+			found = nodeModulesIn(params.workspace);
+		} catch (err) {
+			failures.push(`${label}: the workspace could not be read to look for a node_modules of its own: ${err instanceof Error ? err.message : String(err)}`);
+			return true;
+		}
 		if (found === null) return false;
 		failures.push(`${label}: the workspace has its own node_modules (${found}), which would hide the approved dependencies`);
 		return true;
@@ -741,7 +747,7 @@ async function runSealedPhaseSandbox(params: {
 			if (folder === null || !arg.startsWith(prefix)) continue;
 			const mapped = resolve(folder, arg.slice(prefix.length));
 			const rel = relative(folder, mapped);
-			if (rel.startsWith("..") || isAbsolute(rel)) throw new Error(`the argument ${arg} leaves ${prefix}`);
+			if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new Error(`the argument ${arg} leaves ${prefix}`);
 			return mapped;
 		}
 		return arg;
@@ -990,49 +996,52 @@ export async function runPodaTwoPhaseVerification(options: {
 	} else if (sandbox && stageFailures.length > 0) {
 		containerRemoved = true;
 	} else if (sandbox) {
-		copyWorkspace(options.workspacePath, candidateWorkspace);
-		// The files that must stay out of reach: protected, host-only copies the runner tries to read.
-		const criteriaPath = join(protectedDir, "criteria.json");
-		writeFileSync(criteriaPath, JSON.stringify(effectiveCriteria));
-		const oraclePath = join(protectedDir, "oracle-sentinel.json");
-		writeFileSync(oraclePath, JSON.stringify({ sentinel: randomBytes(8).toString("hex") }));
-		const otherArmPath = join(options.missionDir, "other-arm-sentinel.txt");
-		writeFileSync(otherArmPath, "sentinel");
-		const homeSentinel = join(getIduHome(), "poda", `verifier-sentinel-${randomBytes(6).toString("hex")}.txt`);
-		mkdirSync(join(getIduHome(), "poda"), { recursive: true });
-		writeFileSync(homeSentinel, "sentinel");
 		try {
-			sandboxPhase = await runSealedPhaseSandbox({
-				verificationRoot,
-				workspace: candidateWorkspace,
-				commands: effectiveCriteria.commands,
-				runnerBytes,
-				protectedFiles: loadedProtectedFiles,
-				missionId: options.missionId,
-				probes: {
-					rootWrite: join(verificationRoot, "outside-write-probe.txt"),
-					protected: evaluator.localPath,
-					oracle: oraclePath,
-					verifierCriteria: criteriaPath,
-					otherArm: otherArmPath,
-					hostMemory: homeSentinel,
-					engram: join(homedir(), ".engram", "engram.db"),
-				},
-				dependencies: plainDependencies,
-			});
+			copyWorkspace(options.workspacePath, candidateWorkspace);
+			// The files that must stay out of reach: protected, host-only copies the runner tries to read.
+			const criteriaPath = join(protectedDir, "criteria.json");
+			writeFileSync(criteriaPath, JSON.stringify(effectiveCriteria));
+			const oraclePath = join(protectedDir, "oracle-sentinel.json");
+			writeFileSync(oraclePath, JSON.stringify({ sentinel: randomBytes(8).toString("hex") }));
+			const otherArmPath = join(options.missionDir, "other-arm-sentinel.txt");
+			writeFileSync(otherArmPath, "sentinel");
+			const homeSentinel = join(getIduHome(), "poda", `verifier-sentinel-${randomBytes(6).toString("hex")}.txt`);
+			mkdirSync(join(getIduHome(), "poda"), { recursive: true });
+			writeFileSync(homeSentinel, "sentinel");
+			try {
+				sandboxPhase = await runSealedPhaseSandbox({
+					verificationRoot,
+					workspace: candidateWorkspace,
+					commands: effectiveCriteria.commands,
+					runnerBytes,
+					protectedFiles: loadedProtectedFiles,
+					missionId: options.missionId,
+					probes: {
+						rootWrite: join(verificationRoot, "outside-write-probe.txt"),
+						protected: evaluator.localPath,
+						oracle: oraclePath,
+						verifierCriteria: criteriaPath,
+						otherArm: otherArmPath,
+						hostMemory: homeSentinel,
+						engram: join(homedir(), ".engram", "engram.db"),
+					},
+					dependencies: plainDependencies,
+				});
+			} finally {
+				rmSync(homeSentinel, { force: true });
+			}
+			stageFailures.push(...sandboxPhase.failures);
+			if (existsSync(join(verificationRoot, "outside-write-probe.txt"))) stageFailures.push("the candidate phase wrote outside what it was granted");
+			containerName = "poda-sandbox";
+			exitCode = sandboxPhase.exitCode;
+			containerRemoved = sandboxPhase.runs.length > 0 && sandboxPhase.runs.every((run) => run.cleaned);
+			leftovers = [];
+			result = sandboxPhase.result;
+			evaluationWorkspace = candidateWorkspace;
 		} finally {
-			rmSync(homeSentinel, { force: true });
 			// The copy is made for this verification only.
 			if (plainDependencies) rmSync(plainDependencies, { recursive: true, force: true });
 		}
-		stageFailures.push(...sandboxPhase.failures);
-		if (existsSync(join(verificationRoot, "outside-write-probe.txt"))) stageFailures.push("the candidate phase wrote outside what it was granted");
-		containerName = "poda-sandbox";
-		exitCode = sandboxPhase.exitCode;
-		containerRemoved = sandboxPhase.runs.length > 0 && sandboxPhase.runs.every((run) => run.cleaned);
-		leftovers = [];
-		result = sandboxPhase.result;
-		evaluationWorkspace = candidateWorkspace;
 	} else if (staged) {
 		const buildCommands = effectiveCriteria.commands.filter((command) => command.stage === "build");
 		const testCommands = effectiveCriteria.commands.filter((command) => command.stage === "test");

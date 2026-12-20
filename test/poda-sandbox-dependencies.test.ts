@@ -108,6 +108,18 @@ test("a link that leads outside the tree, or a package.json that cannot be read,
 		link(join(root, "outside"), join(inner, "a", "data"));
 		assert.throws(() => materializePodaPlainDependencyTree(inner, destination), /leads outside the dependency tree/);
 		assert.equal(existsSync(destination), false);
+		// A package.json that is a link: it is not read.
+		const manifestLink = join(root, "manifest-link", "node_modules");
+		mkdirSync(join(manifestLink, "a"), { recursive: true });
+		writeFileSync(join(root, "outside", "package.json"), "{}");
+		let fileLinks = true;
+		try {
+			symlinkSync(join(root, "outside", "package.json"), join(manifestLink, "a", "package.json"), "file");
+		} catch {
+			// Windows lets only some accounts link files; junctions cover the folders.
+			fileLinks = false;
+		}
+		if (fileLinks) assert.throws(() => materializePodaPlainDependencyTree(manifestLink, destination), /leads outside the dependency tree/);
 		// A scope folder that is a link.
 		const scoped = join(root, "scoped", "node_modules");
 		mkdirSync(scoped, { recursive: true });
@@ -126,7 +138,7 @@ test("a link that leads outside the tree, or a package.json that cannot be read,
 	}
 });
 
-test("versions that need each other in a cycle that never settles stop at a depth, not at the disk's end", () => {
+test("versions that need each other in a cycle that never settles are refused, not copied until the disk ends", () => {
 	const root = mkdtempSync(join(tmpdir(), "poda-plain-deps-"));
 	try {
 		const store = join(root, "node_modules", ".pnpm");
@@ -143,7 +155,7 @@ test("versions that need each other in a cycle that never settles stop at a dept
 		link(at("a", "2"), join(root, "node_modules", "a"));
 		link(at("b", "2"), join(root, "node_modules", "b"));
 		const destination = join(root, "plain", "node_modules");
-		assert.throws(() => materializePodaPlainDependencyTree(join(root, "node_modules"), destination), /nests deeper than/);
+		assert.throws(() => materializePodaPlainDependencyTree(join(root, "node_modules"), destination), /in a cycle/);
 		assert.equal(existsSync(destination), false);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
