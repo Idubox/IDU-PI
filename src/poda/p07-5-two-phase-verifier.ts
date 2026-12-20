@@ -12,7 +12,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
-import { join, relative } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { getIduHome } from "../config-defaults.js";
 import { runInPodaSandbox, SANDBOX_NODE_FLAGS, type PodaSandboxReport } from "./sandbox/windows-sandbox.js";
 import { materializePodaPlainDependencyTree, type PodaPlainDependencyTree } from "./sandbox/dependency-tree.js";
@@ -230,6 +230,20 @@ export function derivePodaNegativeProbePassed(evidence: PodaTwoPhaseVerification
 }
 
 /** Windows paths compare without case and with either slash. */
+/** The first folder named node_modules inside `root`, as a relative path; links are not followed. */
+function nodeModulesIn(root: string): string | null {
+	const pending = [root];
+	while (pending.length > 0) {
+		const dir = pending.pop()!;
+		for (const entry of readdirSync(dir, { withFileTypes: true })) {
+			const path = join(dir, entry.name);
+			if (entry.name.toLowerCase() === "node_modules") return relative(root, path);
+			if (entry.isDirectory()) pending.push(path);
+		}
+	}
+	return null;
+}
+
 function samePath(a: string, b: string): boolean {
 	const plain = (value: string): string => value.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
 	return plain(a) === plain(b);
@@ -706,17 +720,31 @@ async function runSealedPhaseSandbox(params: {
 	};
 	const deps = params.dependencies;
 	const grants = { readDirs: deps ? [verifierDir, deps] : [verifierDir], writeDirs: [params.workspace, tmp], memoryMb: 1024, maxProcesses: 64 };
-	// The workspace's own node_modules would be found before the approved one: in a container the mount hides it.
+	// A node_modules of the workspace's own, at any depth, would be found before the approved one by what runs below it.
 	const shadowed = (label: string): boolean => {
-		if (!deps || !existsSync(join(params.workspace, "node_modules"))) return false;
-		failures.push(`${label}: the workspace has its own node_modules, which would hide the approved dependencies`);
+		if (!deps) return false;
+		const found = nodeModulesIn(params.workspace);
+		if (found === null) return false;
+		failures.push(`${label}: the workspace has its own node_modules (${found}), which would hide the approved dependencies`);
 		return true;
 	};
-	const dependencyPath = (arg: string): string | null => {
-		for (const prefix of ["/workspace/node_modules/", "./node_modules/", "node_modules/"]) {
-			if (arg.startsWith(prefix)) return join(deps!, arg.slice(prefix.length));
+	// The paths the commands name in a container are these folders here, and never a way out of them.
+	const mapArg = (arg: string): string => {
+		const prefixes: readonly (readonly [string, string | null])[] = [
+			["/workspace/node_modules/", deps],
+			["./node_modules/", deps],
+			["node_modules/", deps],
+			["/verifier/", verifierDir],
+			["/workspace/", params.workspace],
+		];
+		for (const [prefix, folder] of prefixes) {
+			if (folder === null || !arg.startsWith(prefix)) continue;
+			const mapped = resolve(folder, arg.slice(prefix.length));
+			const rel = relative(folder, mapped);
+			if (rel.startsWith("..") || isAbsolute(rel)) throw new Error(`the argument ${arg} leaves ${prefix}`);
+			return mapped;
 		}
-		return null;
+		return arg;
 	};
 	/** A run that did not end clean stops the phase: the next one would share what it left. */
 	const clean = (label: string, facts: PodaSandboxPhaseRun): boolean => {
@@ -780,8 +808,13 @@ async function runSealedPhaseSandbox(params: {
 			break;
 		}
 		if (shadowed(label)) break;
-		// The paths the commands name in a container are these folders here.
-		const args = spec.args.map((arg) => (deps ? dependencyPath(arg) : null) ?? (arg.startsWith("/verifier/") ? join(verifierDir, arg.slice("/verifier/".length)) : arg.startsWith("/workspace/") ? join(params.workspace, arg.slice("/workspace/".length)) : arg));
+		let args: string[];
+		try {
+			args = spec.args.map(mapArg);
+		} catch (err) {
+			failures.push(`${label}: ${err instanceof Error ? err.message : String(err)}`);
+			break;
+		}
 		const stop = new AbortController();
 		let timedOut = false;
 		const timeoutMs = Number(spec.timeoutMs) > 0 ? Number(spec.timeoutMs) : 30_000;
@@ -989,6 +1022,8 @@ export async function runPodaTwoPhaseVerification(options: {
 			});
 		} finally {
 			rmSync(homeSentinel, { force: true });
+			// The copy is made for this verification only.
+			if (plainDependencies) rmSync(plainDependencies, { recursive: true, force: true });
 		}
 		stageFailures.push(...sandboxPhase.failures);
 		if (existsSync(join(verificationRoot, "outside-write-probe.txt"))) stageFailures.push("the candidate phase wrote outside what it was granted");
@@ -1315,6 +1350,7 @@ export async function runPodaTwoPhaseVerification(options: {
 					(run) =>
 						// The verifier folder only to read, the protected folder not at all.
 						run.granted.some((grant) => samePath(grant.path, sandboxPhase!.verifierDir) && !grant.write) &&
+						(sandboxPhase!.dependenciesDir === null || run.granted.some((grant) => samePath(grant.path, sandboxPhase!.dependenciesDir!) && !grant.write)) &&
 						!run.granted.some(
 							(grant) =>
 								isWithin(protectedDir, grant.path) ||

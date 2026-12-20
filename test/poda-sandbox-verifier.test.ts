@@ -166,10 +166,15 @@ test("in PODA's sandbox the commands get the approved dependencies, a pnpm tree 
 		assert.deepEqual(readdirSync(source).sort(), before, "the source tree is not touched");
 
 		// A node_modules that a command leaves in the workspace would be found first: the next command does not run.
-		const plant = "require('fs').mkdirSync('node_modules/typescript',{recursive:true})";
+		const plant = "require('fs').mkdirSync('src/node_modules/typescript',{recursive:true})";
 		const shadowed = await verify(root, "shadow", { "plant.cjs": plant, "candidate.cjs": candidate }, expected, [node("plant", "plant.cjs"), node("candidate", "candidate.cjs")], { dependencySourceDir: source });
 		assert.equal(shadowed.passed, false);
-		assert.ok(shadowed.reasons.some((reason) => /would hide the approved dependencies/.test(reason)), shadowed.reasons.join("; "));
+		assert.ok(shadowed.reasons.some((reason) => /node_modules \(src[\\/]node_modules\), which would hide the approved dependencies/.test(reason)), shadowed.reasons.join("; "));
+
+		// An argument that names the dependencies cannot lead out of them.
+		const escaped = await verify(root, "escape", files, expected, [{ ...tsc, args: ["node_modules/../candidate-workspace/candidate.cjs"] }], { dependencySourceDir: source });
+		assert.equal(escaped.passed, false);
+		assert.ok(escaped.reasons.some((reason) => /leaves node_modules\//.test(reason)), escaped.reasons.join("; "));
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
