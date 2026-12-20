@@ -58,7 +58,11 @@ async function main() {
 	let token = '';
 	let payload = null;
 	try {
-		const raw = fs.readFileSync(0, 'utf8');
+		// The observation hook took the input from a file and removed it (see p07-5-observer-observation.cjs); a pipe,
+		// where one is given instead, is consumed once.
+		const take = globalThis.__PODA_OBSERVER_TAKE_INPUT__;
+		const taken = typeof take === 'function' ? take() : null;
+		const raw = taken !== null ? taken : fs.readFileSync(0, 'utf8');
 		payload = captured.parse(raw || '{}');
 		token = typeof payload.token === 'string' ? payload.token : '';
 	} catch (err) {

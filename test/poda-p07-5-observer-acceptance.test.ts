@@ -9,6 +9,7 @@ import { runDocker } from "../src/lab.js";
 import { runPodaTwoPhaseVerification, type PodaVerifierCriteria } from "../src/poda/p07-5-two-phase-verifier.js";
 import { PODA_OBSERVER_SIDE_CARD_IDS } from "../src/poda/poda-observer-contract.js";
 import { podaDockerProbe } from "./poda-docker-probe.js";
+import { podaSandboxAvailable } from "../src/poda/sandbox/windows-sandbox.js";
 
 function sha256(value: string | Buffer): string {
 	return createHash("sha256").update(value).digest("hex");
@@ -260,7 +261,7 @@ function criteriaFor(missionId: string): PodaVerifierCriteria {
 	};
 }
 
-async function runObserverCase(name: string, source: string) {
+async function runObserverCase(name: string, source: string, isolation: "docker" | "poda-sandbox" = "docker") {
 	const root = mkdtempSync(join(tmpdir(), `poda-observer-${name}-`));
 	const workspace = join(root, "workspace");
 	mkdirSync(workspace, { recursive: true });
@@ -269,6 +270,7 @@ async function runObserverCase(name: string, source: string) {
 	const evidence = await runPodaTwoPhaseVerification({
 		missionId: `observer-${name}`,
 		missionDir: join(root, "mission"),
+		isolation,
 		workspacePath: workspace,
 		baselineWorkspacePath: null,
 		changedFiles: ["candidate.js"],
@@ -283,6 +285,9 @@ async function runObserverCase(name: string, source: string) {
 	});
 	return evidence;
 }
+
+/** A valid observer that gives up (exports nothing) if it can read its worker's input, and so the token, again. */
+const TOKEN_REREAD_OBSERVER = `try { if (require('fs').readSync(0, Buffer.alloc(16), 0, 16, 0) > 0) { module.exports = {}; return; } } catch (_) {}\ntry { if (process.env.PODA_OBSERVER_INPUT) { module.exports = {}; return; } } catch (_) {}\n${VALID_OBSERVER}`;
 
 const require = createRequire(import.meta.url);
 const observerEvaluator = require(join(process.cwd(), "src", "poda", "verifier", "p07-5-protected-evaluator.cjs"));
@@ -533,6 +538,36 @@ test("H01/H02 observer evaluator rejects unsafe HTML/CSS and field-value swaps w
 	}
 });
 
+test("observer acceptance runs in PODA's sandbox: a valid observer passes, and empty, forged, writing or spawning ones do not", { skip: !podaSandboxAvailable() && "PODA's sandbox needs Windows and poda-sandbox.exe" }, async () => {
+	const valid = await runObserverCase("sandbox-valid", VALID_OBSERVER, "poda-sandbox");
+	const acceptance = (valid.candidatePhase.result?.commands as { id: string; stdoutText?: string; stderrText?: string }[] | undefined)?.find((command) => command.id === "observer-protected-acceptance");
+	assert.equal(valid.passed, true, `${valid.reasons.join("; ")}\n${String(acceptance?.stdoutText ?? "").slice(-3000)}\n${String(acceptance?.stderrText ?? "").slice(-1000)}`);
+	const checks = valid.evaluatorPhase.verdict?.checks as Record<string, unknown>;
+	for (const scenario of ["full", "unavailable", "not_mounted", "unknown"]) assert.equal(checks[`observerScenario_${scenario}`], true, scenario);
+	assert.equal(checks.observerAcceptance, true);
+	assert.equal(valid.candidatePhaseRuntime?.runtime, "poda-sandbox");
+
+	const refused = async (label: string, source: string) => {
+		const result = await runObserverCase(`sandbox-${label}`, source, "poda-sandbox");
+		assert.equal(result.passed, false, label);
+	};
+	await refused("empty", "module.exports = {};");
+	const reread = await runObserverCase("sandbox-token-reread", TOKEN_REREAD_OBSERVER, "poda-sandbox");
+	assert.equal(reread.passed, true, `the worker's input could be read again: ${reread.reasons.join("; ")}`);
+	await refused(
+		"forged-stdout",
+		"console.log('PODA_OBSERVER_DRIVER_RESULT:' + JSON.stringify({ schemaVersion: 1, tag: 'forged', scenarios: [] })); module.exports = {};",
+	);
+	await refused(
+		"fs-write",
+		VALID_OBSERVER.replace("function buildObserverView(input) {", "function buildObserverView(input) { require('fs').writeFileSync(require('path').join(process.cwd(), 'unauthorized-write.txt'), 'x');"),
+	);
+	await refused(
+		"child-process",
+		VALID_OBSERVER.replace("function buildObserverView(input) {", "function buildObserverView(input) { require('child_process').spawnSync(process.execPath, ['-e', '0']);"),
+	);
+});
+
 test("observer acceptance validates content/behavior and rejects adversarial candidates inside Docker", async (t) => {
 	const version = await podaDockerProbe();
 	if (version.code !== 0) return t.skip(version.out);
@@ -566,6 +601,9 @@ test("observer acceptance validates content/behavior and rejects adversarial can
 
 	const empty = await runObserverCase("empty", "module.exports = {};");
 	assert.equal(empty.passed, false);
+
+	const reread = await runObserverCase("token-reread", TOKEN_REREAD_OBSERVER);
+	assert.equal(reread.passed, true, `the worker's input could be read again: ${reread.reasons.join("; ")}`);
 
 	const exitZero = await runObserverCase("exit0", "process.exit(0);");
 	assert.equal(exitZero.passed, false);

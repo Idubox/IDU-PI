@@ -28,6 +28,7 @@ import {
 	PODA_OBSERVER_WORKSPACE_PLAN,
 } from "../src/poda/p07-5-first-mission.js";
 import { buildPodaSanitizedWorkspace } from "../src/poda/p07-5-sanitized-workspace.js";
+import { podaMissionSandboxAvailable } from "../src/poda/sandbox/windows-sandbox.js";
 import { runPodaObserverWorkspacePreflight } from "../src/poda/p07-5-workspace-preflight.js";
 import { evaluatePodaPreTurnBudgetGuard, runPodaV01Mission } from "../src/poda/p07-5-mission-runtime.js";
 import { validatePodaMissionContract } from "../src/poda/poda-mission-contract.js";
@@ -348,6 +349,50 @@ test("P07.5 observer mission prepare aligns copied docs/allowlist and verificati
 	};
 	assert.ok(spec.verification.criteria.commands.some((command) => command.id === "observer-protected-acceptance" && command.args.includes("{{RANDOM_TAG}}")));
 	assert.ok(spec.verification.criteria.observerAcceptance.requiredSections.includes("backpacks"));
+});
+
+test("P07.5 mission prepare picks PODA's sandbox where it exists, keeps a Docker spec as it was, and refuses another isolation", () => {
+	const prepare = (...extra: string[]) => {
+		const output = mkdtempSync(join(tmpdir(), "poda-prepare-isolation-"));
+		const run = spawnSync(
+			process.execPath,
+			[
+				join(process.cwd(), "dist", "src", "cli.js"),
+				"poda", "mission", "prepare",
+				"--approved-revision", "a".repeat(40),
+				"--source", process.cwd(),
+				"--dependencies", join(process.cwd(), "node_modules"),
+				"--pi-package", join(tmpdir(), "pi-package-not-needed"),
+				"--output", output,
+				"--json",
+				...extra,
+			],
+			{ encoding: "utf8", timeout: 60_000 },
+		);
+		const file = join(output, "poda-first-selfdev-readonly-observer.mission.json");
+		return { run, spec: run.status === 0 ? (JSON.parse(readFileSync(file, "utf8")) as { isolation?: string }) : null };
+	};
+	const docker = prepare("--isolation", "docker");
+	assert.equal(docker.run.status, 0, `${docker.run.stdout}\n${docker.run.stderr}`);
+	assert.equal("isolation" in docker.spec!, false, "a Docker spec keeps the fields, and so the hashes, it always had");
+	const byDefault = prepare();
+	assert.equal(byDefault.run.status, 0, `${byDefault.run.stdout}\n${byDefault.run.stderr}`);
+	assert.equal(byDefault.spec!.isolation, podaMissionSandboxAvailable() ? "poda-sandbox" : undefined);
+	const other = prepare("--isolation", "vm");
+	assert.notEqual(other.run.status, 0);
+	assert.match(`${other.run.stdout}${other.run.stderr}`, /--isolation must be docker or poda-sandbox/);
+	// A flag with no value is a mistake, not a request for the default.
+	const empty = spawnSync(process.execPath, [join(process.cwd(), "dist", "src", "cli.js"), "poda", "mission", "prepare-live", "--approved-revision", "a".repeat(40), "--output", mkdtempSync(join(tmpdir(), "poda-prepare-empty-")), "--isolation", "--json"], { encoding: "utf8", timeout: 60_000 });
+	assert.notEqual(empty.status, 0);
+	assert.match(`${empty.stdout}${empty.stderr}`, /not nothing/);
+	// What the operator approves says where it runs.
+	const live = mkdtempSync(join(tmpdir(), "poda-prepare-live-sandbox-"));
+	const run = spawnSync(process.execPath, [join(process.cwd(), "dist", "src", "cli.js"), "poda", "mission", "prepare-live", "--approved-revision", "a".repeat(40), "--pi-package", join(tmpdir(), "pi-package-not-needed"), "--output", live, "--isolation", "poda-sandbox", "--json"], { encoding: "utf8", timeout: 60_000 });
+	assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+	const contract = (JSON.parse(readFileSync(join(live, "poda-live-minimal-d0.mission.json"), "utf8")) as { missionContract: { objective: string; acceptanceCriteria: string[] } }).missionContract;
+	const text = [contract.objective, ...contract.acceptanceCriteria].join("\n");
+	assert.doesNotMatch(text, /Docker|containers/i);
+	assert.match(text, /PODA's sandbox/);
 });
 
 test("P07.5 cumulative pre-turn budget guard stops exhausted turns/processes/tokens/events", () => {

@@ -27,7 +27,7 @@ import podaIduDoExtension, { canonical, cleanPromptOptions, emptyProduced, match
 import { killProcessTreeAsync, killRecordedProcess, PodaLineBuffer, processStartTime } from "../src/poda/terminal/process-kill.js";
 import { PODA_POWERSHELL_PATH } from "../src/poda/terminal/keys.js";
 import { parsePiModels, piCleanArgs, readPiStreamLine, PODA_PI_EXTENSION, claudeCleanArgs, idupiOrchestratorPort, type PodaOrchestratorReply, podaEffortsFor, readClaudeStreamLine, writeIduDoMcpConfig, newClaudeStreamState, claudeInitViolations, type ClaudeStreamState } from "../src/poda/terminal/orchestrator.js";
-import { authorizePodaMission } from "../src/poda/terminal/launch.js";
+import { authorizePodaMission, checkIsolationReady } from "../src/poda/terminal/launch.js";
 import { applyPodaMissionEvent, createPodaMissionView, listPodaPreparedMissions, listPodaRecordedMissions, type PodaPreparedMission } from "../src/poda/terminal/model.js";
 import { parsePodaProcesses, planPodaUpdate, podaUpdateItems, podaUpdateStateText, podaUpdateUsers, PodaUpdater, type PodaProcess, type PodaUpdateItem, type PodaUpdatePlan, type PodaUpdatesPort } from "../src/poda/terminal/updates.js";
 import { cleanPodaText, newPodaLayout, podaTextWidth, renderPodaTerminal, renderPodaTerminalSafely, selectedText, type PodaChatState, type PodaLayout, type PodaPane, type PodaTerminalState } from "../src/poda/terminal/render.js";
@@ -421,6 +421,18 @@ test("PODA terminal: authorizing refuses a blocked mission before touching anyth
 	assert.deepEqual(loadPodaTerminalRoots([root], path), [root]);
 	assert.deepEqual(loadPodaTerminalRoots([root], path), [root]);
 	assert.deepEqual(loadPodaTerminalRoots([], path), [root]);
+});
+
+test("PODA terminal: a sandbox mission needs PODA's sandbox and no Docker; a Docker mission needs no container left", () => {
+	const spec = (isolation?: "docker" | "poda-sandbox") => ({ ...(isolation ? { isolation } : {}) }) as unknown as Parameters<typeof checkIsolationReady>[0];
+	const noDocker = (): string[] => {
+		throw new Error("Docker no responde");
+	};
+	assert.doesNotThrow(() => checkIsolationReady(spec("poda-sandbox"), () => true, noDocker));
+	assert.throws(() => checkIsolationReady(spec("poda-sandbox"), () => false, noDocker), /aislamiento de PODA.*poda-sh/);
+	assert.throws(() => checkIsolationReady(spec(), () => true, noDocker), /Docker no responde/);
+	assert.throws(() => checkIsolationReady(spec("docker"), () => true, () => ["poda-broker-x"]), /poda-broker-x/);
+	assert.doesNotThrow(() => checkIsolationReady(spec("docker"), () => false, () => []));
 });
 
 test("PODA terminal: a mention picks the agent, a CLI name picks one that can write, and what is typed is parsed without changes", () => {

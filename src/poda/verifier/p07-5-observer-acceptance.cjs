@@ -13,9 +13,18 @@
  * incremental update and renderers against the randomized scenario. Candidate
  * declarations, exit codes and stdout are never evidence of approval.
  */
+const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+
+// The workspace is where the commands run (/workspace in Docker, the mission's folder in PODA's sandbox), and this
+// driver's own folder is the verifier's.
+const WORKSPACE = process.cwd();
+const VERIFIER = __dirname;
+// A folder this driver may write: /tmp in Docker; in PODA's sandbox only HOME, which the verifier points at its own.
+const SCRATCH = process.platform === 'win32' && process.env.HOME ? process.env.HOME : os.tmpdir();
 
 function randomBytesHex(bytes = 4) {
 	return crypto.randomBytes(bytes).toString('hex');
@@ -434,11 +443,14 @@ function runScenario(name, scenario, candidatePath, workerPath, observationPath)
 		const input = scenario.input;
 		const incrementalEvents = scenario.incrementalEvents;
 		const payload = JSON.stringify({ token, input, incrementalEvents });
-		const args = [
+		const argsFor = (inputPath) => [
 			'--permission',
 			'--disallow-code-generation-from-strings',
-			'--allow-fs-read=/workspace',
-			'--allow-fs-read=/verifier',
+			'--allow-fs-read=' + WORKSPACE,
+			'--allow-fs-read=' + VERIFIER,
+			// The input file alone, read and removed by the observation hook before candidate code loads.
+			'--allow-fs-read=' + inputPath,
+			'--allow-fs-write=' + inputPath,
 			'-r',
 			observationPath,
 			workerPath,
@@ -448,13 +460,92 @@ function runScenario(name, scenario, candidatePath, workerPath, observationPath)
 			PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
 			HOME: '/tmp',
 			NODE_NO_WARNINGS: '1',
+			// PODA's sandbox gives its Node the flags it needs there; the worker needs the same.
+			...(process.env.NODE_OPTIONS ? { NODE_OPTIONS: process.env.NODE_OPTIONS } : {}),
+			// Inside an AppContainer Windows refuses to start a child without these (see windows-sandbox.ts).
+			...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+			...(process.env.LOCALAPPDATA ? { LOCALAPPDATA: process.env.LOCALAPPDATA } : {}),
 		};
-		const child = spawn(process.execPath, args, {
-			stdio: ['pipe', 'pipe', 'pipe'],
-			env: childEnv,
-			detached: process.platform !== 'win32',
-			windowsHide: true,
-		});
+		// Input and output go through files, not pipes: an AppContainer may not create the named pipe that libuv makes
+		// for a piped child, and waits for it forever.
+		let io = null;
+		const fds = [];
+		const closeFds = () => {
+			for (const fd of fds.splice(0)) {
+				try {
+					fs.closeSync(fd);
+				} catch (_) { /* already closed */ }
+			}
+		};
+		const removeIo = () => {
+			if (!io) return;
+			try {
+				fs.rmSync(io, { recursive: true, force: true });
+			} catch (_) { /* the verifier's scratch folder is removed with it */ }
+		};
+		// Never more than the limit is read, whatever the worker wrote.
+		const readCapped = (file, limit) => {
+			let fd = null;
+			try {
+				fd = fs.openSync(path.join(io, file), 'r');
+				const buffer = Buffer.alloc(limit);
+				let length = 0;
+				while (length < limit) {
+					const read = fs.readSync(fd, buffer, length, limit - length, length);
+					if (read === 0) break;
+					length += read;
+				}
+				return buffer.subarray(0, length).toString('utf8');
+			} catch (_) {
+				return '';
+			} finally {
+				if (fd !== null) {
+					try {
+						fs.closeSync(fd);
+					} catch (_) { /* already closed */ }
+				}
+			}
+		};
+		let child;
+		try {
+			io = fs.mkdtempSync(path.join(SCRATCH, 'poda-observer-' + name + '-'));
+			const inputPath = path.join(io, 'input.json');
+			fs.writeFileSync(inputPath, payload);
+			// An empty file, not 'ignore': that opens the NUL device, which an AppContainer may not.
+			fs.writeFileSync(path.join(io, 'stdin'), '');
+			fds.push(fs.openSync(path.join(io, 'stdin'), 'r'));
+			fds.push(fs.openSync(path.join(io, 'stdout'), 'w'));
+			fds.push(fs.openSync(path.join(io, 'stderr'), 'w'));
+			child = spawn(process.execPath, argsFor(inputPath), {
+				stdio: [fds[0], fds[1], fds[2]],
+				env: { ...childEnv, PODA_OBSERVER_INPUT: inputPath },
+				detached: process.platform !== 'win32',
+				windowsHide: true,
+			});
+		} catch (setupError) {
+			closeFds();
+			removeIo();
+			resolve({
+				name,
+				input,
+				incrementalEvents,
+				candidateResult: null,
+				worker: {
+					exitCode: null,
+					signal: null,
+					timedOut: false,
+					stdoutBytes: 0,
+					stderrBytes: 0,
+					structuredResultMarkers: 0,
+					workerTokenMatched: false,
+					// For the operator only: never part of the verdict.
+					stderrTail: 'the worker could not be started: ' + String((setupError && setupError.message) || setupError).slice(0, 300),
+				},
+			});
+			return;
+		}
+		// The child holds its own copies of the files.
+		closeFds();
 		let stdout = '';
 		let stderr = '';
 		let timedOut = false;
@@ -472,6 +563,9 @@ function runScenario(name, scenario, candidatePath, workerPath, observationPath)
 			settled = true;
 			if (timer) clearTimeout(timer);
 			killGroup();
+			stdout = readCapped('stdout', maxBytes);
+			stderr = readCapped('stderr', 64 * 1024);
+			removeIo();
 			const matching = stdout
 				.split(/\r?\n/)
 				.map((line) => line.trim())
@@ -497,6 +591,8 @@ function runScenario(name, scenario, candidatePath, workerPath, observationPath)
 					timedOut,
 					stdoutBytes: Buffer.byteLength(stdout),
 					stderrBytes: Buffer.byteLength(stderr),
+					// For the operator only, when a worker gives no result: never part of the verdict.
+					stderrTail: matching.length === 1 ? '' : stderr.slice(-600),
 					structuredResultMarkers: markerCount,
 					workerTokenMatched: markerCount === 1 && candidateResult !== null,
 				},
@@ -507,25 +603,14 @@ function runScenario(name, scenario, candidatePath, workerPath, observationPath)
 			killGroup();
 			setTimeout(finish, 200);
 		}, 12_000);
-		child.stdout.on('data', (chunk) => {
-			if (Buffer.byteLength(stdout) < maxBytes) stdout += chunk.toString('utf8');
-		});
-		child.stderr.on('data', (chunk) => {
-			if (Buffer.byteLength(stderr) < 64 * 1024) stderr += chunk.toString('utf8');
-		});
 		child.on('error', () => finish());
 		child.on('close', () => finish());
-		try {
-			child.stdin.end(payload);
-		} catch (_) {
-			finish();
-		}
 	});
 }
 
 async function main() {
 	const tag = argValue('--tag', null) || makeTag();
-	const candidatePath = argValue('--candidate', '/workspace/dist/src/poda/observer/index.js');
+	const candidatePath = argValue('--candidate', path.join(WORKSPACE, 'dist', 'src', 'poda', 'observer', 'index.js'));
 	const workerPath = path.join(__dirname, 'p07-5-observer-candidate-worker.cjs');
 	const observationPath = path.join(__dirname, 'p07-5-observer-observation.cjs');
 	const names = ['full', 'unavailable', 'not_mounted', 'unknown'];

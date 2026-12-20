@@ -13,6 +13,8 @@ import { fileURLToPath } from "node:url";
 import { killProcessTreeAsync } from "./process-kill.js";
 import { getIduHome } from "../../config-defaults.js";
 import { buildPodaV01DemoMission } from "../p07-5-mission-fixtures.js";
+import type { PodaV01MissionSpec } from "../p07-5-mission-runtime.js";
+import { podaMissionSandboxAvailable } from "../sandbox/windows-sandbox.js";
 import type { PodaPreparedMission, PodaTerminalEvent } from "./model.js";
 
 /** Folder of this copy of PODA: `dist/src/poda/terminal` is four levels below. */
@@ -85,7 +87,7 @@ export function followPodaMission(params: {
 
 const stamp = (): string => new Date().toISOString().replace(/\D/g, "").slice(0, 14);
 
-/** A scripted mission: real Docker, real Pi and real checks, with no model and no key. */
+/** A scripted mission: real isolation (PODA's sandbox where it exists, Docker otherwise), real Pi and real checks, with no model and no key. */
 export function preparePodaRehearsal(home = join(getIduHome(), "poda")): { readonly missionId: string; readonly args: readonly string[] } {
 	const piPackageDir = process.env.PODA_PI_PACKAGE_DIR ?? join(process.env.APPDATA ?? "", "npm", "node_modules", "@earendil-works", "pi-coding-agent");
 	if (!existsSync(piPackageDir)) throw new Error(`Falta Pi en ${piPackageDir}`);
@@ -115,6 +117,7 @@ export function preparePodaRehearsal(home = join(getIduHome(), "poda")): { reado
 		piPackageDir,
 		operatorId: "operator",
 		authorizationReference: missionId,
+		...(podaMissionSandboxAvailable() ? { isolation: "poda-sandbox" as const } : {}),
 	});
 	const missionFile = join(folder, "mission.json");
 	writeFileSync(missionFile, `${JSON.stringify(spec, null, 2)}\n`, "utf8");
@@ -153,6 +156,19 @@ function runNode(args: readonly string[], input: string, signal?: AbortSignal): 
 	});
 }
 
+/**
+ * The mission's isolation can start here: PODA's sandbox needs no Docker, and Docker must answer with no container of
+ * another mission left.
+ */
+export function checkIsolationReady(spec: PodaV01MissionSpec, sandboxAvailable = podaMissionSandboxAvailable, containers = leftoverContainers): void {
+	if (spec.isolation === "poda-sandbox") {
+		if (!sandboxAvailable()) throw new Error("Esta misión corre en el aislamiento de PODA y aquí no está: hace falta Windows con poda-sandbox.exe y poda-sh.exe (pnpm build con Go).");
+		return;
+	}
+	const leftovers = containers();
+	if (leftovers.length > 0) throw new Error(`Hay contenedores de otra misión: ${leftovers.join(", ")}`);
+}
+
 function leftoverContainers(): string[] {
 	let names: string;
 	try {
@@ -181,8 +197,7 @@ export async function authorizePodaMission(params: {
 	if (mission.blocked) throw new Error(mission.blocked);
 	const bytes = readFileSync(mission.missionPath);
 	if (createHash("sha256").update(bytes).digest("hex") !== mission.specSha256) throw new Error("La misión cambió después de mostrarla. Actualiza la lista y revísala de nuevo.");
-	const leftovers = leftoverContainers();
-	if (leftovers.length > 0) throw new Error(`Hay contenedores de otra misión: ${leftovers.join(", ")}`);
+	checkIsolationReady(mission.spec);
 	const { operatorId, authorizationReference } = mission.spec.authorization;
 	const runId = `${mission.missionId}-${stamp()}`;
 	const folder = join(params.outputRoot ?? join(getIduHome(), "poda", "terminal", "runs"), runId);

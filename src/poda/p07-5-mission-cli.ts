@@ -16,7 +16,8 @@ import {
 	materializePodaUntrustedCandidateCheckpoint,
 	validatePodaUntrustedCandidateCheckpoint,
 } from "./p07-5-untrusted-candidate-checkpoint.js";
-import { runPodaV01Mission, type PodaV01MissionSpec } from "./p07-5-mission-runtime.js";
+import { runPodaV01Mission, type PodaMissionIsolation, type PodaV01MissionSpec } from "./p07-5-mission-runtime.js";
+import { podaMissionSandboxAvailable } from "./sandbox/windows-sandbox.js";
 import { validatePodaMissionContract } from "./poda-mission-contract.js";
 import {
 	buildPodaEconomicContinuityProbeMissionSpec,
@@ -54,6 +55,36 @@ import {
 import type { P051CommandCodeBillingGateResult } from "./p05-1-continuity-pilot.js";
 import type { QuotaSnapshot } from "../types.js";
 
+/**
+ * Where a prepared mission runs: `--isolation docker|poda-sandbox`. By default PODA's own sandbox, wherever it is
+ * available, so that a mission needs no Docker; Docker otherwise.
+ */
+function preparedIsolation(args: string[]): PodaMissionIsolation {
+	if (!args.includes("--isolation")) return podaMissionSandboxAvailable() ? "poda-sandbox" : "docker";
+	const asked = getOpt(args, "--isolation");
+	if (asked !== "docker" && asked !== "poda-sandbox") throw new Error(`--isolation must be docker or poda-sandbox, not ${asked ?? "nothing"}`);
+	return asked;
+}
+
+/**
+ * A Docker mission keeps the spec it always had, field for field: its hashes do not change. A sandbox mission's
+ * contract says where it runs, so that what the operator approves is what runs.
+ */
+function withIsolation(isolation: PodaMissionIsolation, spec: PodaV01MissionSpec): PodaV01MissionSpec {
+	if (isolation === "docker") return spec;
+	const where = (text: string): string =>
+		text
+			.replace(/\b([Mm])ission containers are removed\b/g, "$1ission sandbox runs are cleaned")
+			.replace(/\bContainers are removed\b/g, "Sandbox runs are cleaned")
+			.replace(/\bDocker\b/g, "PODA's sandbox");
+	const contract = spec.missionContract;
+	return {
+		...spec,
+		isolation,
+		missionContract: { ...contract, objective: where(contract.objective), acceptanceCriteria: contract.acceptanceCriteria.map(where) },
+	};
+}
+
 function getOpt(args: string[], flag: string): string | undefined {
 	const index = args.indexOf(flag);
 	return index >= 0 && args[index + 1] && !args[index + 1].startsWith("-")
@@ -85,8 +116,9 @@ function printMissionHelp(): void {
 			"Usage: idu-pi poda mission <run|prepare|prepare-live|prepare-reasoning-probe|prepare-continuity-probe|preflight|watch|status> [options]",
 			"",
 			"  run --mission <file> --authorize <ref> --operator <id> [options]",
-			"      Execute one authorized mission through PodaController, the isolated Docker Pi",
-			"      executor, the operational broker and two-phase El Pellizco verification.",
+			"      Execute one authorized mission through PodaController, the isolated Pi executor",
+			"      (PODA's sandbox or Docker, as the mission says), the operational broker and",
+			"      two-phase El Pellizco verification.",
 			"      --follow streams sanitized journal events while the mission runs.",
 			"      --cancel-from-stdin cancels the mission when its standard input closes.",
 			"      Live path: --authorization-file <file> --credential-stdin [--authorization-registry <file>]",
@@ -108,6 +140,9 @@ function printMissionHelp(): void {
 			"      Prepare the independent minimal D0 reasoning/write probe contract (small programming file,",
 			"      reduced explicit budget, modular reasoning_effort profile off/low) and inactive activation template.",
 			"      Nothing is launched; no real authorization or experimental inference occurs.",
+			"",
+			"  Every prepare command takes --isolation docker|poda-sandbox. By default the mission",
+			"  runs in PODA's sandbox where it exists (Windows with poda-sandbox.exe), in Docker otherwise.",
 			"",
 			"  preflight --workspace <dir> --dependencies <dir> [--json]",
 			"      Prove the sanitized workspace builds with the read-only dependency mount.",
@@ -322,6 +357,7 @@ async function runMissionCommand(args: string[]): Promise<number> {
 function prepareFirstMission(args: string[]): number {
 	const outputDir = resolve(getOpt(args, "--output") ?? join(process.cwd(), "poda-first-mission"));
 	const sourceRepo = resolve(getOpt(args, "--source") ?? process.cwd());
+	const isolation = preparedIsolation(args);
 	const verifierRepo = resolve(getOpt(args, "--verifier-repo") ?? sourceRepo);
 	const approvedRevision = getOpt(args, "--approved-revision")?.trim() ?? "";
 	const r5CheckpointDir = getOpt(args, "--r5-checkpoint")?.trim() ?? "";
@@ -400,7 +436,7 @@ function prepareFirstMission(args: string[]): number {
 	let activationTemplate: ReturnType<typeof buildPodaLiveActivationTemplate> | null = null;
 	let specForPlan: PodaV01MissionSpec | null = null;
 	if (sanitized.valid && approvedRevision) {
-		const spec = buildPodaObserverFirstMissionSpec({
+		const spec = withIsolation(isolation, buildPodaObserverFirstMissionSpec({
 			verifierRepoRoot: verifierRepo,
 			approvedRevisionRef: approvedRevision,
 			approvedRevisionSha: approvedRevision,
@@ -416,7 +452,7 @@ function prepareFirstMission(args: string[]): number {
 			authorizationReference,
 			activation: null,
 			untrustedCandidateCheckpoint,
-		});
+		}));
 		specForPlan = spec;
 		const missionBytes = Buffer.from(`${JSON.stringify(spec, null, 2)}\n`, "utf8");
 		writeFileSync(missionFile, missionBytes, "utf8");
@@ -490,9 +526,10 @@ function prepareFirstMission(args: string[]): number {
 			unknownModelRevisionAttribution: "none",
 		},
 		workspacePlan: PODA_OBSERVER_WORKSPACE_PLAN,
+		// In PODA's sandbox the tree is copied plain beside the workspace, where Node finds it, and read only.
 		dependencyMount: {
 			source: dependencySourceDir,
-			target: "/workspace/node_modules",
+			target: isolation === "docker" ? "/workspace/node_modules" : "<mission>/node_modules (plain copy)",
 			readOnly: true,
 			present: existsSync(dependencySourceDir),
 		},
@@ -599,6 +636,7 @@ function prepareFirstMission(args: string[]): number {
 function prepareMinimalLiveMission(args: string[]): number {
 	const outputDir = resolve(getOpt(args, "--output") ?? join(process.cwd(), "poda-live-minimal"));
 	const sourceRepo = resolve(getOpt(args, "--source") ?? process.cwd());
+	const isolation = preparedIsolation(args);
 	const verifierRepo = resolve(getOpt(args, "--verifier-repo") ?? sourceRepo);
 	const approvedRevision = getOpt(args, "--approved-revision")?.trim() ?? "";
 	const operatorId = getOpt(args, "--operator")?.trim() || "PENDING_OPERATOR";
@@ -623,7 +661,7 @@ function prepareMinimalLiveMission(args: string[]): number {
 		`PODA LIVE MINIMAL D0\nPODA_LIVE_NONCE=${nonce}\nSynthetic data only.\n`,
 		"utf8",
 	);
-	const spec = buildPodaMinimalLiveMissionSpec({
+	const spec = withIsolation(isolation, buildPodaMinimalLiveMissionSpec({
 		verifierRepoRoot: verifierRepo,
 		approvedRevisionRef: "PODA-LIVE-MINIMAL-APPROVED",
 		approvedRevisionSha: approvedRevision,
@@ -635,7 +673,7 @@ function prepareMinimalLiveMission(args: string[]): number {
 		operatorId,
 		authorizationReference,
 		activation: null,
-	});
+	}));
 	const missionFile = join(outputDir, "poda-live-minimal-d0.mission.json");
 	const activationFile = join(outputDir, "poda-live-minimal-d0.activation-template.json");
 	writeJson(missionFile, spec);
@@ -691,6 +729,7 @@ function prepareReasoningProbeMission(args: string[]): number {
 		getOpt(args, "--output") ?? join(process.cwd(), "poda-reasoning-probe"),
 	);
 	const sourceRepo = resolve(getOpt(args, "--source") ?? process.cwd());
+	const isolation = preparedIsolation(args);
 	const verifierRepo = resolve(getOpt(args, "--verifier-repo") ?? sourceRepo);
 	const approvedRevision = getOpt(args, "--approved-revision")?.trim() ?? "";
 	const operatorId = getOpt(args, "--operator")?.trim() || "PENDING_OPERATOR";
@@ -727,7 +766,7 @@ function prepareReasoningProbeMission(args: string[]): number {
 		(detectedPiPackage && existsSync(detectedPiPackage)
 			? detectedPiPackage
 			: "<PI_PACKAGE_DIR>");
-	const spec = buildPodaReasoningWriteProbeMissionSpec({
+	const spec = withIsolation(isolation, buildPodaReasoningWriteProbeMissionSpec({
 		verifierRepoRoot: verifierRepo,
 		approvedRevisionRef: approvedRevision,
 		approvedRevisionSha: approvedRevision,
@@ -739,7 +778,7 @@ function prepareReasoningProbeMission(args: string[]): number {
 		authorizationReference,
 		activation: null,
 		reasoningEffort: requestedEffort,
-	});
+	}));
 	const missionFile = join(outputDir, `${PODA_REASONING_PROBE_MISSION_ID}.mission.json`);
 	const activationFile = join(
 		outputDir,
@@ -776,7 +815,7 @@ function prepareReasoningProbeMission(args: string[]): number {
 		missionId: PODA_REASONING_PROBE_MISSION_ID,
 		status,
 		objective:
-			"Independent minimal D0 reasoning-effort control and small programming write probe through real Pi + CommandCode experimental, Docker and broker, with no model/provider fallback.",
+			`Independent minimal D0 reasoning-effort control and small programming write probe through real Pi + CommandCode experimental, ${isolation === "docker" ? "Docker" : "PODA's sandbox"} and broker, with no model/provider fallback.`,
 		operatorId,
 		authorizationReference,
 		operatorLinked,
@@ -851,6 +890,7 @@ function prepareContinuityProbeMission(args: string[]): number {
 		getOpt(args, "--output") ?? join(process.cwd(), "poda-economic-continuity-probe"),
 	);
 	const sourceRepo = resolve(getOpt(args, "--source") ?? process.cwd());
+	const isolation = preparedIsolation(args);
 	const verifierRepo = resolve(getOpt(args, "--verifier-repo") ?? sourceRepo);
 	const approvedRevision = getOpt(args, "--approved-revision")?.trim() ?? "";
 	const operatorId = getOpt(args, "--operator")?.trim() || "PENDING_OPERATOR";
@@ -875,7 +915,7 @@ function prepareContinuityProbeMission(args: string[]): number {
 		(detectedPiPackage && existsSync(detectedPiPackage)
 			? detectedPiPackage
 			: "<PI_PACKAGE_DIR>");
-	const spec = buildPodaEconomicContinuityProbeMissionSpec({
+	const spec = withIsolation(isolation, buildPodaEconomicContinuityProbeMissionSpec({
 		verifierRepoRoot: verifierRepo,
 		approvedRevisionRef: approvedRevision,
 		approvedRevisionSha: approvedRevision,
@@ -885,7 +925,7 @@ function prepareContinuityProbeMission(args: string[]): number {
 		operatorId,
 		authorizationReference,
 		activation: null,
-	});
+	}));
 	mkdirSync(outputDir, { recursive: true });
 	const missionFile = join(outputDir, `${PODA_ECONOMIC_CONTINUITY_MISSION_ID}.mission.json`);
 	const activationFile = join(
