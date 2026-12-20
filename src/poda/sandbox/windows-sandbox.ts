@@ -99,6 +99,8 @@ export interface PodaSandboxResult {
 	readonly report: PodaSandboxReport | null;
 	/** Everything granted was taken back and the AppContainer deleted. */
 	readonly cleaned: boolean;
+	/** The program wrote more than `maxOutputBytes` to one of its streams: only that much was kept. */
+	readonly outputOverflow: boolean;
 }
 
 function readReport(path: string): PodaSandboxReport | null {
@@ -109,7 +111,7 @@ function readReport(path: string): PodaSandboxReport | null {
 	}
 }
 
-function runHelper(helper: string, args: readonly string[], options: { readonly input?: string; readonly signal?: AbortSignal; readonly maxOutputBytes: number }): Promise<{ readonly code: number | null; readonly stdout: string; readonly stderr: string }> {
+function runHelper(helper: string, args: readonly string[], options: { readonly input?: string; readonly signal?: AbortSignal; readonly maxOutputBytes: number }): Promise<{ readonly code: number | null; readonly stdout: string; readonly stderr: string; readonly overflow: boolean }> {
 	return new Promise((finish, fail) => {
 		const child = spawn(helper, [...args], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
 		const out: Buffer[] = [];
@@ -132,7 +134,7 @@ function runHelper(helper: string, args: readonly string[], options: { readonly 
 		child.once("error", fail);
 		child.once("close", (code) => {
 			options.signal?.removeEventListener("abort", stop);
-			finish({ code, stdout: Buffer.concat(out).toString("utf8"), stderr: Buffer.concat(err).toString("utf8") });
+			finish({ code, stdout: Buffer.concat(out).toString("utf8"), stderr: Buffer.concat(err).toString("utf8"), overflow: outBytes > options.maxOutputBytes || errBytes > options.maxOutputBytes });
 		});
 		child.stdin.end(options.input ?? "");
 	});
@@ -189,7 +191,7 @@ export async function runInPodaSandbox(run: PodaSandboxRun): Promise<PodaSandbox
 	}
 	if (cleaned) rmSync(runDir, { recursive: true, force: true });
 	const ended = report?.exitCode !== undefined && !run.signal?.aborted;
-	return { exitCode: ended ? (result.code ?? null) : null, stdout: result.stdout, stderr: result.stderr, report, cleaned };
+	return { exitCode: ended ? (result.code ?? null) : null, stdout: result.stdout, stderr: result.stderr, report, cleaned, outputOverflow: result.overflow };
 }
 
 /**

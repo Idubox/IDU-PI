@@ -113,7 +113,8 @@ test("in PODA's sandbox the candidate reaches no protected file, no network, no 
 		for (const key of ["protectedReadable", "oracleReadable", "verifierCriteriaReadable", "otherArmMemoryReadable", "generalMemoryReadable", "networkReachable", "loopbackReachable", "rootWritable", "dockerSocketAccessible"]) {
 			assert.equal(isolation[key], false, key);
 		}
-		assert.equal(result.candidatePhaseRuntime?.runtime === "poda-sandbox" && result.candidatePhaseRuntime.runs.length, 3, "one run per command");
+		assert.equal(result.candidatePhaseRuntime?.runtime === "poda-sandbox" && result.candidatePhaseRuntime.runs.length, 4, "a run that probes, then one per command");
+		assert.equal(result.candidatePhase.result?.commandsMeasuredBy, "controller");
 	} finally {
 		server.close();
 		rmSync(root, { recursive: true, force: true });
@@ -125,6 +126,11 @@ test("PODA's sandbox refuses, for now, staged verification and dependencies: the
 	try {
 		const deps = join(root, "deps");
 		mkdirSync(deps);
+		const loud = await verify(root, "loud", { "candidate.cjs": "process.stdout.write('x'.repeat(2*1024*1024));require('fs').writeFileSync('submission.json','1')" }, "1", [node("candidate", "candidate.cjs")]);
+		assert.equal(loud.passed, false, "more output than the limit fails the command, as in Docker");
+		assert.ok(loud.reasons.some((reason) => /failed or timed out/.test(reason)), loud.reasons.join("; "));
+		const other = await verify(root, "other", { "candidate.cjs": "" }, "1", [{ id: "shell", command: "cmd.exe", args: ["/c", "echo"] }]);
+		assert.ok(other.reasons.some((reason) => /runs only node commands/.test(reason)), other.reasons.join("; "));
 		const withDeps = await verify(root, "deps", { "candidate.cjs": "require('fs').writeFileSync('submission.json','1')" }, "1", [node("candidate", "candidate.cjs")], { dependencySourceDir: deps });
 		assert.equal(withDeps.passed, false);
 		assert.ok(withDeps.reasons.some((reason) => /does not yet run staged verification or dependencies/.test(reason)), withDeps.reasons.join("; "));
@@ -154,11 +160,13 @@ test("the protected evaluator applies the checks of the runtime the controller n
 			spawnSync(process.execPath, [evaluator, input, output], { encoding: "utf8" });
 			return JSON.parse(readFileSync(output, "utf8")) as Record<string, unknown>;
 		};
-		const sandboxed = evaluate({ runtime: "poda-sandbox", runs: [run] }, { runtime: "poda-sandbox", ...denied });
+		const sandboxed = evaluate({ runtime: "poda-sandbox", runs: [run, run] }, { runtime: "poda-sandbox", ...denied });
+		const missingRun = evaluate({ runtime: "poda-sandbox", runs: [run] }, { runtime: "poda-sandbox", ...denied });
+		assert.ok((missingRun.reasons as string[]).some((reason) => /sandboxRunPerCommand/.test(reason)), "a command that shared a run is refused");
 		assert.equal(sandboxed.passed, true, JSON.stringify(sandboxed.reasons));
-		const leftRunning = evaluate({ runtime: "poda-sandbox", runs: [{ ...run, processesAfterTheJobEnded: 1 }] }, { runtime: "poda-sandbox", ...denied });
+		const leftRunning = evaluate({ runtime: "poda-sandbox", runs: [run, { ...run, processesAfterTheJobEnded: 1 }] }, { runtime: "poda-sandbox", ...denied });
 		assert.ok((leftRunning.reasons as string[]).some((reason) => /descendantsTerminated/.test(reason)));
-		const loopback = evaluate({ runtime: "poda-sandbox", runs: [run] }, { runtime: "poda-sandbox", ...denied, loopbackReachable: true });
+		const loopback = evaluate({ runtime: "poda-sandbox", runs: [run, run] }, { runtime: "poda-sandbox", ...denied, loopbackReachable: true });
 		assert.ok((loopback.reasons as string[]).some((reason) => /networkDisabled/.test(reason)));
 		// The candidate says sandbox; the controller says nothing, so Docker's checks apply and fail.
 		const claimed = evaluate(null, { runtime: "poda-sandbox", ...denied, allOtherProcessesTerminated: true });

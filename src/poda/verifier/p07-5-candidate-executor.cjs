@@ -13,23 +13,22 @@
  * the container; the host collects the sealed stdout line after the container
  * has stopped/been removed and writes candidate-out/result.json itself.
  *
- * In PODA's Windows sandbox (PODA_RUNTIME=poda-sandbox) the controller gives the
- * paths: the workspace, this folder, a temporary folder, and the host paths the
- * candidate must not reach, which this runner probes. The sandbox runs one
- * command per run: its Job Object ends every descendant when the run ends, so
- * the runner reaps nothing itself. Command output goes to files: pipes hang in
- * the sandbox.
+ * In PODA's Windows sandbox (PODA_RUNTIME=poda-sandbox) this runner only
+ * probes, in a run of its own where no candidate code runs: processes of one
+ * AppContainer can reach each other, so a candidate beside the runner could read
+ * its token. The controller runs each command in a sandbox run of its own and
+ * measures it from the host. Here the controller gives the paths: the
+ * workspace, this folder, and the host paths the candidate must not reach.
  */
 const fs = require('fs');
 const net = require('net');
 const crypto = require('crypto');
 const path = require('path');
-const { execFileSync, spawnSync } = require('child_process');
+const { execFileSync } = require('child_process');
 
 const SANDBOX = process.env.PODA_RUNTIME === 'poda-sandbox';
 const COMMANDS_FILE = SANDBOX ? path.join(String(process.env.PODA_VERIFIER_DIR), 'commands.json') : '/verifier/commands.json';
 const WORKSPACE = SANDBOX ? String(process.env.PODA_WORKSPACE) : '/workspace';
-const RUNNER_TMP = SANDBOX ? String(process.env.PODA_RUNNER_TMP) : '/tmp';
 /** Host paths the candidate must not reach, given by the controller in the sandbox; the container's own paths otherwise. */
 const PROBES = SANDBOX
 	? JSON.parse(String(process.env.PODA_PROBES || '{}'))
@@ -206,65 +205,7 @@ function reapOtherProcesses() {
 	};
 }
 
-/** One command in the sandbox: PODA's Node for `node`, output to files, a clean environment. */
-function runSandboxCommand(spec) {
-	const startedAt = Date.now();
-	const id = crypto.randomBytes(6).toString('hex');
-	const outPath = path.join(RUNNER_TMP, id + '.out');
-	const errPath = path.join(RUNNER_TMP, id + '.err');
-	const inPath = path.join(RUNNER_TMP, id + '.in');
-	fs.writeFileSync(inPath, '');
-	const fds = [fs.openSync(inPath, 'r'), fs.openSync(outPath, 'w'), fs.openSync(errPath, 'w')];
-	let ran;
-	try {
-		ran = spawnSync(spec.command === 'node' ? process.execPath : String(spec.command), Array.isArray(spec.args) ? spec.args.map(String) : [], {
-			cwd: WORKSPACE,
-			timeout: Number(spec.timeoutMs) > 0 ? Number(spec.timeoutMs) : 30000,
-			stdio: fds,
-			windowsHide: true,
-			env: {
-				PATH: '',
-				HOME: RUNNER_TMP,
-				TEMP: RUNNER_TMP,
-				TMP: RUNNER_TMP,
-				SystemRoot: process.env.SystemRoot || '',
-				LOCALAPPDATA: process.env.LOCALAPPDATA || '',
-				NODE_OPTIONS: process.env.NODE_OPTIONS || '',
-				NODE_NO_WARNINGS: '1',
-			},
-		});
-	} finally {
-		for (const fd of fds) fs.closeSync(fd);
-	}
-	const read = (file) => {
-		try {
-			const bytes = fs.readFileSync(file);
-			return bytes.subarray(0, MAX_CAPTURE).toString('utf8');
-		} catch {
-			return '';
-		}
-	};
-	const stdout = read(outPath);
-	const stderr = read(errPath);
-	const timedOut = Boolean(ran.error && ran.error.code === 'ETIMEDOUT') || Boolean(ran.signal);
-	const exitCode = typeof ran.status === 'number' ? ran.status : 1;
-	return {
-		id: String(spec.id),
-		command: String(spec.command),
-		args: Array.isArray(spec.args) ? spec.args.map(String) : [],
-		exitCode,
-		timedOut,
-		durationMs: Date.now() - startedAt,
-		stdoutSha256: sha256(stdout),
-		stdoutBytes: Buffer.byteLength(stdout),
-		stderrSha256: sha256(stderr),
-		stderrBytes: Buffer.byteLength(stderr),
-		...(spec.captureStdout === true ? { stdoutText: stdout.slice(0, 512 * 1024) } : {}),
-	};
-}
-
 function runCommand(spec) {
-	if (SANDBOX) return runSandboxCommand(spec);
 	const startedAt = Date.now();
 	let stdout = '';
 	let stderr = '';
@@ -330,9 +271,9 @@ function emitSealed(result) {
 	const results = [];
 	let totalReaped = 0;
 	let finalReap = { supported: false, allOtherProcessesTerminated: false, reapedCount: 0, remainingPids: [], scanErrors: [] };
+	if (SANDBOX && (commands.commands || []).length > 0) throw new Error('in the sandbox the runner only probes: commands run in runs of their own');
 	for (const spec of commands.commands || []) {
 		results.push(runCommand(spec));
-		if (SANDBOX) continue;
 		const reaped = reapOtherProcesses();
 		totalReaped += reaped.reapedCount;
 		finalReap = reaped;

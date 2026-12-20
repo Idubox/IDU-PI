@@ -1613,6 +1613,8 @@ function main() {
 		const runs = Array.isArray(host.runs) ? host.runs : [];
 		// PODA's Windows sandbox: an AppContainer with no capability inside a Job Object, one run per command.
 		runtimeChecks.runtimeReportedByCandidateMatches = isolation.runtime === 'poda-sandbox';
+		// One run that only probes, then one per command: no trusted code ran beside the candidate's.
+		runtimeChecks.sandboxRunPerCommand = runs.length === (criteria.commands || []).length + 1;
 		runtimeChecks.sandboxAppContainer = runs.length > 0 && runs.every((run) => run && run.appContainer === true);
 		runtimeChecks.readonlyRoot = isolation.rootWritable === false;
 		runtimeChecks.networkDisabled = isolation.networkReachable === false && isolation.loopbackReachable === false;

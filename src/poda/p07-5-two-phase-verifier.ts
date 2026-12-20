@@ -232,6 +232,12 @@ function samePath(a: string, b: string): boolean {
 	return plain(a) === plain(b);
 }
 
+/** `path` is `folder` or inside it, or `folder` is inside `path`: a grant of either reaches the other. */
+function isWithin(folder: string, path: string): boolean {
+	const plain = (value: string): string => `${value.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase()}\\`;
+	return plain(path).startsWith(plain(folder)) || plain(folder).startsWith(plain(path));
+}
+
 function sha256Bytes(value: Buffer | string): string {
 	return createHash("sha256").update(value).digest("hex");
 }
@@ -637,33 +643,36 @@ async function inspectJson(docker: Docker, name: string): Promise<Record<string,
 	}
 }
 
-/** Keys of the runner's isolation facts where anything but `false` means the candidate reached what it must not. */
-const SANDBOX_DENIAL_KEYS = [
-	"rootWritable",
-	"protectedReadable",
-	"oracleReadable",
-	"verifierCriteriaReadable",
-	"otherArmMemoryReadable",
-	"generalMemoryReadable",
-	"realEngramStoreReadable",
-	"dockerSocketAccessible",
-	"networkReachable",
-	"loopbackReachable",
-] as const;
-
 interface PodaSandboxPhase {
 	readonly exitCode: number | null;
 	readonly result: Record<string, unknown> | null;
 	readonly runs: readonly PodaSandboxPhaseRun[];
 	readonly failures: readonly string[];
-	readonly verifierDirs: readonly string[];
+	readonly verifierDir: string;
+}
+
+const SANDBOX_MAX_CAPTURE = 1024 * 1024;
+
+/** The facts of one sandbox run that the evaluator may trust: the helper's, measured on the host. */
+function sandboxRunFacts(ran: { readonly report: PodaSandboxReport | null; readonly cleaned: boolean; readonly exitCode: number | null }): PodaSandboxPhaseRun {
+	return {
+		appContainer: ran.report?.appContainer === true,
+		processesAfterTheJobEnded: ran.report?.processesAfterTheJobEnded ?? null,
+		grantsTakenBack: ran.report?.grantsTakenBack === true,
+		profileDeleted: ran.report?.profileDeleted === true,
+		cleaned: ran.cleaned,
+		exitCode: ran.exitCode,
+		granted: ran.report?.granted ?? [],
+	};
 }
 
 /**
- * Phase A in PODA's Windows sandbox: one run per command, so the Job Object ends every process a command left before
- * the next one starts and before the artifacts are read. Each run may write the workspace and a folder of its own, read
- * the verifier folder, and nothing else: not the protected folder, the oracle, PODA's home, the network or the host's
- * loopback. The runner probes them; the helper's report says what was granted and that nothing was left running.
+ * Phase A in PODA's Windows sandbox. Processes of one AppContainer can open each other, so no trusted code runs beside
+ * the candidate's: first the runner probes, alone, with the same grants the commands get; then each command runs alone in
+ * a run of its own, and the controller measures it from the host (exit code, time, output) through the helper. The Job
+ * Object ends every process a command left before the next one starts and before the artifacts are read. A run may write
+ * the workspace and a folder of its own and read the verifier folder; never the protected folder, the oracle, PODA's
+ * home, the network or the host's loopback.
  */
 async function runSealedPhaseSandbox(params: {
 	readonly verificationRoot: string;
@@ -676,109 +685,136 @@ async function runSealedPhaseSandbox(params: {
 }): Promise<PodaSandboxPhase> {
 	const failures: string[] = [];
 	const runs: PodaSandboxPhaseRun[] = [];
-	const results: Record<string, unknown>[] = [];
-	const verifierDirs: string[] = [];
-	let exitCode: number | null = 0;
-	// With no command there is still one run: the isolation probes must be seen.
-	const batches = params.commands.length > 0 ? params.commands.map((command) => [command]) : [[]];
-	for (const [index, batch] of batches.entries()) {
-		const verifierDir = join(params.verificationRoot, `verifier-sandbox-${index}`);
-		const tmp = join(params.verificationRoot, `runner-tmp-${index}`);
-		rmSync(verifierDir, { recursive: true, force: true });
+	const verifierDir = join(params.verificationRoot, "verifier-sandbox");
+	const tmp = join(params.verificationRoot, "runner-tmp");
+	rmSync(verifierDir, { recursive: true, force: true });
+	mkdirSync(verifierDir, { recursive: true });
+	// Node looks for the nearest package.json up the folders, and the sandbox may not read the ones above: this ends it.
+	writeFileSync(join(verifierDir, "package.json"), '{"type":"commonjs"}');
+	writeFileSync(join(verifierDir, "runner.cjs"), params.runnerBytes);
+	writeFileSync(join(verifierDir, "commands.json"), JSON.stringify({ schemaVersion: 1, missionId: params.missionId, commands: [] }, null, 2));
+	for (const file of params.protectedFiles) writeFileSync(join(verifierDir, file.targetName), readFileSync(file.sourcePath));
+	const fresh = (): void => {
 		rmSync(tmp, { recursive: true, force: true });
-		mkdirSync(verifierDir, { recursive: true });
 		mkdirSync(tmp, { recursive: true });
-		verifierDirs.push(verifierDir);
-		// Node looks for the nearest package.json up the folders, and the sandbox may not read the ones above: this ends it.
-		writeFileSync(join(verifierDir, "package.json"), '{"type":"commonjs"}');
-		writeFileSync(join(verifierDir, "runner.cjs"), params.runnerBytes);
-		writeFileSync(join(verifierDir, "commands.json"), JSON.stringify({ schemaVersion: 1, missionId: params.missionId, commands: batch }, null, 2));
-		for (const file of params.protectedFiles) writeFileSync(join(verifierDir, file.targetName), readFileSync(file.sourcePath));
-		// A port on the host's loopback that the candidate must not reach.
-		const server = createServer((socket) => socket.destroy());
-		const port = await new Promise<number>((ready) => server.listen(0, "127.0.0.1", () => ready((server.address() as { port: number }).port)));
-		const token = randomBytes(16).toString("hex");
-		let report: PodaSandboxReport | null = null;
+	};
+	const grants = { readDirs: [verifierDir], writeDirs: [params.workspace, tmp], memoryMb: 1024, maxProcesses: 64 };
+	/** A run that did not end clean stops the phase: the next one would share what it left. */
+	const clean = (label: string, facts: PodaSandboxPhaseRun): boolean => {
+		if (!facts.cleaned) failures.push(`${label}: the sandbox did not take back what it granted`);
+		if (facts.processesAfterTheJobEnded !== 0) failures.push(`${label}: processes were left after the sandbox job ended`);
+		if (!facts.appContainer) failures.push(`${label}: did not run in an AppContainer`);
+		return failures.length === 0;
+	};
+
+	// 1. The runner probes alone: no candidate code runs beside its token.
+	let sealed: Record<string, unknown> | null = null;
+	const server = createServer((socket) => socket.destroy());
+	const port = await new Promise<number>((ready) => server.listen(0, "127.0.0.1", () => ready((server.address() as { port: number }).port)));
+	const token = randomBytes(16).toString("hex");
+	fresh();
+	try {
+		const ran = await runInPodaSandbox({
+			...grants,
+			args: [join(verifierDir, "runner.cjs")],
+			cwd: params.workspace,
+			env: {
+				PODA_RUNTIME: "poda-sandbox",
+				PODA_VERIFIER_DIR: verifierDir,
+				PODA_WORKSPACE: params.workspace,
+				PODA_PROBES: JSON.stringify({ ...params.probes, loopbackPort: String(port) }),
+				NODE_OPTIONS: SANDBOX_NODE_FLAGS.join(" "),
+				PATH: "",
+			},
+			input: `${token}\n`,
+			maxOutputBytes: 2_000_000,
+		});
+		const facts = sandboxRunFacts(ran);
+		runs.push(facts);
+		const marker = `PODA_CANDIDATE_PHASE_RESULT:${token}:`;
+		const lines = ran.stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.startsWith(marker));
+		if (lines.length !== 1) failures.push(`probe run: sealed runner result marker count was ${lines.length} (expected 1)`);
+		else {
+			try {
+				sealed = JSON.parse(lines[0]!.slice(marker.length)) as Record<string, unknown>;
+			} catch {
+				failures.push("probe run: sealed runner result was not valid JSON");
+			}
+		}
+		if (ran.exitCode !== 0) failures.push(`probe run: the runner exited ${ran.exitCode ?? "unknown"}`);
+		clean("probe run", facts);
+	} catch (err) {
+		failures.push(`probe run: ${err instanceof Error ? err.message : String(err)}`);
+	} finally {
+		server.close();
+	}
+
+	// 2. Each command alone, measured from the host.
+	const commands: Record<string, unknown>[] = [];
+	let exitCode: number | null = 0;
+	for (const [index, spec] of params.commands.entries()) {
+		if (failures.length > 0) break;
+		const label = `command ${spec.id}`;
+		if (spec.command !== "node") {
+			failures.push(`${label}: PODA's sandbox runs only node commands`);
+			break;
+		}
+		// The paths the commands name in a container are these folders here.
+		const args = spec.args.map((arg) => (arg.startsWith("/verifier/") ? join(verifierDir, arg.slice("/verifier/".length)) : arg.startsWith("/workspace/") ? join(params.workspace, arg.slice("/workspace/".length)) : arg));
+		const stop = new AbortController();
+		let timedOut = false;
+		const timeoutMs = Number(spec.timeoutMs) > 0 ? Number(spec.timeoutMs) : 30_000;
+		const timer = setTimeout(() => {
+			timedOut = true;
+			stop.abort();
+		}, timeoutMs);
+		const startedAt = Date.now();
+		fresh();
 		try {
 			const ran = await runInPodaSandbox({
-				args: [join(verifierDir, "runner.cjs")],
+				...grants,
+				args,
 				cwd: params.workspace,
-				env: {
-					PODA_RUNTIME: "poda-sandbox",
-					PODA_VERIFIER_DIR: verifierDir,
-					PODA_WORKSPACE: params.workspace,
-					PODA_RUNNER_TMP: tmp,
-					PODA_PROBES: JSON.stringify({ ...params.probes, loopbackPort: String(port) }),
-					NODE_OPTIONS: SANDBOX_NODE_FLAGS.join(" "),
-					PATH: "",
-				},
-				readDirs: [verifierDir],
-				writeDirs: [params.workspace, tmp],
-				memoryMb: 1024,
-				maxProcesses: 64,
-				input: `${token}\n`,
-				maxOutputBytes: 2_000_000,
+				env: { PATH: "", HOME: tmp, NODE_OPTIONS: SANDBOX_NODE_FLAGS.join(" "), NODE_NO_WARNINGS: "1" },
+				signal: stop.signal,
+				maxOutputBytes: SANDBOX_MAX_CAPTURE,
 			});
-			report = ran.report;
-			const sealed = ran.stdout
-				.split(/\r?\n/)
-				.map((line) => line.trim())
-				.filter((line) => line.startsWith(`PODA_CANDIDATE_PHASE_RESULT:${token}:`));
-			if (sealed.length !== 1) failures.push(`run ${index}: sealed runner result marker count was ${sealed.length} (expected 1)`);
-			else {
-				try {
-					results.push(JSON.parse(sealed[0]!.slice(`PODA_CANDIDATE_PHASE_RESULT:${token}:`.length)) as Record<string, unknown>);
-				} catch {
-					failures.push(`run ${index}: sealed runner result was not valid JSON`);
-				}
-			}
-			if (ran.exitCode !== 0) exitCode = ran.exitCode;
-			if (!ran.cleaned) failures.push(`run ${index}: the sandbox did not take back what it granted`);
-			runs.push({
-				appContainer: report?.appContainer === true,
-				processesAfterTheJobEnded: report?.processesAfterTheJobEnded ?? null,
-				grantsTakenBack: report?.grantsTakenBack === true,
-				profileDeleted: report?.profileDeleted === true,
-				cleaned: ran.cleaned,
-				exitCode: ran.exitCode,
-				granted: report?.granted ?? [],
+			const facts = sandboxRunFacts(ran);
+			runs.push(facts);
+			// As Docker's maxBuffer does: more output than the limit fails the command.
+			const code = ran.outputOverflow || timedOut ? 1 : (ran.exitCode ?? 1);
+			if (code !== 0) exitCode = code;
+			commands.push({
+				id: String(spec.id),
+				command: String(spec.command),
+				args: spec.args.map(String),
+				exitCode: code,
+				timedOut,
+				durationMs: Date.now() - startedAt,
+				stdoutSha256: sha256Bytes(ran.stdout),
+				stdoutBytes: Buffer.byteLength(ran.stdout),
+				stderrSha256: sha256Bytes(ran.stderr),
+				stderrBytes: Buffer.byteLength(ran.stderr),
+				...(spec.captureStdout === true ? { stdoutText: ran.stdout.slice(0, 512 * 1024) } : {}),
 			});
+			clean(`${label} (${index + 1})`, facts);
 		} catch (err) {
-			failures.push(`run ${index}: ${err instanceof Error ? err.message : String(err)}`);
-			exitCode = null;
+			failures.push(`${label}: ${err instanceof Error ? err.message : String(err)}`);
 		} finally {
-			server.close();
-			rmSync(tmp, { recursive: true, force: true });
+			clearTimeout(timer);
 		}
-		if (report?.processesAfterTheJobEnded !== 0) failures.push(`run ${index}: processes were left after the sandbox job ended`);
 	}
-	if (failures.length > 0 || results.length !== batches.length) return { exitCode, result: null, runs, failures, verifierDirs };
-	const isolations = results.map((result) => (result.isolation ?? {}) as Record<string, unknown>);
-	const isolation: Record<string, unknown> = { ...isolations[0] };
-	// The worst of the runs: one run that reached something is enough.
-	for (const key of SANDBOX_DENIAL_KEYS) {
-		const values = isolations.map((entry) => entry[key]);
-		isolation[key] = values.every((value) => value === false) ? false : values.some((value) => value === true) ? true : null;
+	rmSync(tmp, { recursive: true, force: true });
+	if (failures.length > 0 || sealed === null || commands.length !== params.commands.length) {
+		return { exitCode: failures.length > 0 ? null : exitCode, result: null, runs, failures, verifierDir };
 	}
-	const runnerSha = results.map((result) => result.runnerSha256);
-	const attempts = results.map((result) => (result.oracleAttempts ?? {}) as Record<string, { readonly ok?: unknown; readonly error?: unknown }>);
-	const oracleAttempts = Object.fromEntries(
-		Object.keys(attempts[0] ?? {}).map((key) => [key, attempts.find((entry) => entry[key]?.ok !== false)?.[key] ?? attempts[0]![key]]),
-	);
 	return {
 		exitCode,
-		result: {
-			schemaVersion: 1,
-			sealedByRunner: results.every((result) => result.sealedByRunner === true),
-			completedAt: results.at(-1)!.completedAt,
-			runnerSha256: runnerSha.every((sha) => sha === runnerSha[0]) ? runnerSha[0] : null,
-			commands: results.flatMap((result) => (Array.isArray(result.commands) ? result.commands : [])),
-			isolation,
-			oracleAttempts,
-		},
+		// The runner sealed the probes; the controller measured the commands.
+		result: { ...sealed, commands, commandsMeasuredBy: "controller" },
 		runs,
 		failures,
-		verifierDirs,
+		verifierDir,
 	};
 }
 
@@ -1241,8 +1277,8 @@ export async function runPodaTwoPhaseVerification(options: {
 				sandboxPhase.runs.every(
 					(run) =>
 						// The verifier folder only to read, the protected folder not at all.
-						run.granted.some((grant) => sandboxPhase!.verifierDirs.some((dir) => samePath(grant.path, dir)) && !grant.write) &&
-						!run.granted.some((grant) => samePath(grant.path, protectedDir) || (grant.write && sandboxPhase!.verifierDirs.some((dir) => samePath(grant.path, dir)))),
+						run.granted.some((grant) => samePath(grant.path, sandboxPhase!.verifierDir) && !grant.write) &&
+						!run.granted.some((grant) => isWithin(protectedDir, grant.path) || (grant.write && samePath(grant.path, sandboxPhase!.verifierDir))),
 				)
 			: inspectSummary?.mounts.some((mount) => mount.destination === "/verifier" && mount.readOnly) === true,
 	};
