@@ -12,8 +12,8 @@ import {
 	type PodaPlannedAnchor,
 } from "./p07-5-input-estimate.js";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { getIduHome } from "../config-defaults.js";
 import { createDefaultControlPlaneAuthority } from "../idu-do.js";
 import {
@@ -81,6 +81,10 @@ import {
 	type PodaOperationalBroker,
 } from "./p07-5-operational-broker.js";
 import { PODA_DOCKER_CLOSE_TIMEOUT_MS, withPodaDockerDeadline } from "./p07-5-docker-close.js";
+import { PodaSandboxPiExecutor, type PodaSandboxPiTurnEvidence } from "./p07-5-sandbox-pi-executor.js";
+import { PODA_BROKER_BASE_URL, PODA_BROKER_RELAY_ENV, writePodaBrokerRoute } from "./sandbox/broker-route.js";
+import { materializePodaPlainDependencyTree } from "./sandbox/dependency-tree.js";
+import { podaSandboxAvailable, runInPodaSandbox } from "./sandbox/windows-sandbox.js";
 import {
 	derivePodaNegativeProbePassed,
 	runPodaTwoPhaseVerification,
@@ -212,6 +216,71 @@ import type {
 } from "./types.js";
 import type { VerificationStageResult } from "./types.js";
 
+/** Where a mission's workers run: Docker containers, or PODA's own Windows sandbox (no Docker). */
+export type PodaMissionIsolation = "docker" | "poda-sandbox";
+
+/** One Pi turn's evidence, from whichever isolation ran it. */
+export type PodaPiTurnEvidence = PodaDockerPiTurnEvidence | PodaSandboxPiTurnEvidence;
+
+export function isPodaSandboxTurn(turn: PodaPiTurnEvidence): turn is PodaSandboxPiTurnEvidence {
+	return (turn as { readonly isolation?: unknown }).isolation === "poda-sandbox";
+}
+
+/** `child` is `root` or inside it, by whole path components, compared as Windows compares paths. */
+function sameOrInside(root: string, child: string): boolean {
+	const rel = relative(resolve(root).toLowerCase(), resolve(child).toLowerCase());
+	return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+/**
+ * What one turn's isolation showed, measured from the host, whichever isolation ran it: Docker's inspection of the
+ * container, or the grants, environment and cleanup the sandbox's helper reported.
+ */
+export function podaTurnIsolation(
+	turn: PodaPiTurnEvidence,
+	params: { readonly piPackageDir: string; readonly memoryArm: string | null },
+): {
+	readonly inspected: boolean;
+	readonly piPackageReadOnly: boolean;
+	readonly memoryReadOnly: boolean;
+	readonly envKeys: readonly string[];
+	/** Nothing of the turn's run is left: the container removed, or the sandbox's grants, profile and processes gone. */
+	readonly removed: boolean;
+	/** Nothing of the turn ran on after it was stopped. */
+	readonly nothingRanAfterStop: boolean;
+} {
+	if (!isPodaSandboxTurn(turn)) {
+		return {
+			inspected: turn.before !== null && turn.after !== null,
+			piPackageReadOnly: turn.before?.mounts.some((mount) => mount.destination === "/opt/pi" && mount.readOnly) === true,
+			memoryReadOnly: turn.before?.mounts.some((mount) => mount.destination === "/memory" && mount.readOnly) === true,
+			envKeys: turn.before?.envKeys ?? [],
+			removed: turn.containerRemoved,
+			nothingRanAfterStop: turn.dockerTopAfterStopFailed,
+		};
+	}
+	const run = turn.run;
+	// Read only: granted to read, and inside no folder the run may write.
+	const readOnly = (dir: string): boolean =>
+		run !== null &&
+		run.granted.some((grant) => !grant.write && resolve(grant.path).toLowerCase() === resolve(dir).toLowerCase()) &&
+		!run.granted.some((grant) => grant.write && (sameOrInside(grant.path, dir) || sameOrInside(dir, grant.path)));
+	// Ended by its helper, the job counted what was left. A run PODA stopped was ended by killing its helper, which holds
+	// the job's only handle: the job kills every process in it when that handle closes (KILL_ON_JOB_CLOSE), and there is
+	// no count. What is then left to check is that its grants and profile are gone, as the broker's stop does.
+	const nothingLeft =
+		run !== null &&
+		(run.processesAfterTheJobEnded === 0 || (run.forcedTermination && run.processesAfterTheJobEnded === null && run.cleaned));
+	return {
+		inspected: run !== null && run.appContainer && run.sid !== null && run.pid !== null,
+		piPackageReadOnly: readOnly(params.piPackageDir),
+		memoryReadOnly: params.memoryArm !== null && readOnly(params.memoryArm),
+		envKeys: run?.envKeys ?? [],
+		removed: run !== null && run.cleaned && run.grantsTakenBack && run.profileDeleted && nothingLeft,
+		nothingRanAfterStop: nothingLeft,
+	};
+}
+
 export interface PodaV01MissionAuthorization {
 	readonly operatorId: string;
 	readonly authorizationReference: string;
@@ -312,6 +381,11 @@ export interface PodaPauseStrategyRecord extends PodaPauseStrategyEvaluation {
 
 export interface PodaV01MissionSpec {
 	readonly schemaVersion: 1;
+	/**
+	 * Where the broker, Pi, the unit checks and the verifier run. Absent: Docker. `poda-sandbox` runs all of them in
+	 * PODA's own Windows sandbox, with no Docker and no fallback to it.
+	 */
+	readonly isolation?: PodaMissionIsolation;
 	readonly missionContract: PodaMissionContract;
 	readonly authorization: PodaV01MissionAuthorization;
 	readonly executor: PodaV01ExecutorSpec;
@@ -553,6 +627,8 @@ export interface PodaV01MissionResult {
 		readonly tokenRevocationEvidence: Record<string, unknown> | null;
 	};
 	readonly containers: readonly PodaDockerPiTurnEvidence[];
+	/** The turns that ran in PODA's sandbox, measured by its helper; empty with Docker. */
+	readonly sandboxTurns?: readonly PodaSandboxPiTurnEvidence[];
 	readonly ledger: {
 		readonly path: string;
 		/** Settled use: measured, or each request's own reservation when its report never came. */
@@ -580,6 +656,9 @@ export interface PodaV01MissionResult {
 		readonly journalEvidence: readonly string[];
 	};
 	readonly isolation: {
+		/** Absent in results written before PODA's sandbox: Docker. */
+		readonly runtime?: PodaMissionIsolation;
+		/** With the sandbox: its helper reported the AppContainer of every turn. */
 		readonly dockerInspectedPerTurn: boolean;
 		readonly piPackageMountedReadOnly: boolean;
 		readonly hostFallbackUsed: boolean;
@@ -618,6 +697,7 @@ class PodaTwoPhaseVerificationAdapter implements PodaVerifierAdapter {
 			readonly protectedArtifacts?: readonly PodaVerifierProtectedArtifact[];
 			readonly dependencySourceDir?: string | null;
 			readonly docker: Docker;
+			readonly isolation: PodaMissionIsolation;
 			readonly abortSignal?: AbortSignal;
 			/** State of the dispatched work unit, checked outside El Pellizco. */
 			readonly workUnitState?: (technicalPass: boolean) => Promise<VerificationStageResult["workUnit"]>;
@@ -663,6 +743,7 @@ class PodaTwoPhaseVerificationAdapter implements PodaVerifierAdapter {
 			protectedArtifacts: this.options.protectedArtifacts,
 			dependencySourceDir: this.options.dependencySourceDir,
 			docker: this.options.docker,
+			isolation: this.options.isolation,
 		});
 		this.lastEvidence = evidence;
 		const workUnit = await this.options.workUnitState?.(evidence.passed);
@@ -723,6 +804,12 @@ function validateAuthorization(
 	}
 	if (!Number.isFinite(Date.parse(spec.authorization.authorizedAt))) {
 		reasons.push("mission authorization timestamp is invalid");
+	}
+	if (spec.isolation !== undefined && spec.isolation !== "docker" && spec.isolation !== "poda-sandbox") {
+		reasons.push(`mission isolation ${String(spec.isolation)} is not docker or poda-sandbox`);
+	}
+	if (spec.isolation === "poda-sandbox" && !podaSandboxAvailable()) {
+		reasons.push("PODA's sandbox needs Windows and poda-sandbox.exe (pnpm build with Go); there is no fallback to Docker");
 	}
 	if (spec.executor.harness !== "pi") {
 		reasons.push("only the isolated Pi executor is authorized");
@@ -828,15 +915,18 @@ function buildMissionBudgetShape(budget: PodaMissionBudget): PodaBudgetShape {
 
 function buildCandidate(spec: PodaV01MissionSpec): RouteCandidate {
 	const isRealProvider = spec.upstream.mode === "real_provider";
+	const sandboxed = spec.isolation === "poda-sandbox";
+	const runtime = sandboxed ? "sandbox" : "docker";
+	const where = sandboxed ? "PODA's sandbox" : "Docker";
 	return {
 		candidateId: isRealProvider
-			? "poda-v01-pi-docker-commandcode-real"
-			: "poda-v01-pi-docker-fictitious-upstream",
+			? `poda-v01-pi-${runtime}-commandcode-real`
+			: `poda-v01-pi-${runtime}-fictitious-upstream`,
 		routeClass: "R1_SINGLE_EXECUTOR",
 		mechanism: "new_stock_session",
 		label: isRealProvider
-			? "PODA v0.1 isolated Pi inside Docker (CommandCode via broker)"
-			: "PODA v0.1 isolated Pi inside Docker (fictitious upstream)",
+			? `PODA v0.1 isolated Pi inside ${where} (CommandCode via broker)`
+			: `PODA v0.1 isolated Pi inside ${where} (fictitious upstream)`,
 		harness: "pi",
 		model: spec.executor.model,
 		billingKind: isRealProvider ? "subscription" : "none",
@@ -856,7 +946,7 @@ function buildCandidate(spec: PodaV01MissionSpec): RouteCandidate {
 			secretSafeMechanism: true,
 		},
 		tools: [],
-		activeControls: ["independent_verifier", "docker_isolation", "capability_token"],
+		activeControls: ["independent_verifier", sandboxed ? "poda_sandbox_isolation" : "docker_isolation", "capability_token"],
 		economics: {
 			meteredCostUsd: 0,
 			apiEquivalentUsd: 0,
@@ -926,7 +1016,7 @@ function prepareWorkspace(
 
 function countSecondTurnSessionRecovery(
 	responses: readonly PodaExecutorResponse[],
-	turnEvidence: readonly PodaDockerPiTurnEvidence[],
+	turnEvidence: readonly PodaPiTurnEvidence[],
 ): boolean {
 	if (responses.length < 2) return false;
 	const firstSession = responses[0].nativeSessionId ?? null;
@@ -984,6 +1074,60 @@ async function runRevocationProbe(options: {
 		return JSON.parse(line.slice("PODA_REVOKE_PROBE:".length)) as Record<string, unknown>;
 	} finally {
 		await options.docker(["rm", "-f", name]).catch(() => {});
+	}
+}
+
+/**
+ * The sandbox's revocation probe: a run with the worker's token and nothing else, reaching the broker only through a
+ * relay to its pipe, as Pi does. The answer it prints is the broker's, measured from the host.
+ */
+async function runSandboxRevocationProbe(options: {
+	readonly brokerPipeTarget: string;
+	readonly workerToken: string;
+	readonly dir: string;
+	readonly signal: AbortSignal;
+}): Promise<Record<string, unknown> | null> {
+	const dir = join(options.dir, `revoke-probe-${randomUUID().slice(0, 6)}`);
+	mkdirSync(dir, { recursive: true });
+	// Node stops looking for a package.json here instead of reading the user's folders.
+	writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
+	const route = writePodaBrokerRoute(join(dir, "route"));
+	const probe = join(dir, "probe.cjs");
+	writeFileSync(
+		probe,
+		`fetch(${JSON.stringify(`${PODA_BROKER_BASE_URL}/chat/completions`)},{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+process.env.PODA_WORKER_TOKEN},body:JSON.stringify({model:'poda-fake-chat',messages:[],stream:false})}).then(r=>r.text().then(t=>console.log('PODA_REVOKE_PROBE:'+JSON.stringify({status:r.status,body:t.slice(0,120)})))).catch(e=>console.log('PODA_REVOKE_PROBE:'+JSON.stringify({error:String(e)})))`,
+	);
+	const relay = `poda-revoke-${randomUUID().replace(/-/g, "")}`;
+	try {
+		const run = await runInPodaSandbox({
+			args: ["--require", route, probe],
+			cwd: dir,
+			env: { PODA_WORKER_TOKEN: options.workerToken, [PODA_BROKER_RELAY_ENV]: `\\\\.\\pipe\\${relay}` },
+			readDirs: [dir],
+			pipes: [{ name: relay, target: options.brokerPipeTarget }],
+			memoryMb: 128,
+			maxProcesses: 4,
+			signal: options.signal,
+		});
+		const line = run.stdout
+			.split(/\r?\n/)
+			.map((value) => value.trim())
+			.filter((value) => value.startsWith("PODA_REVOKE_PROBE:"))
+			.at(-1);
+		if (!line) return { probeStarted: false, output: `${run.stdout}${run.stderr}`.slice(-200), isolation: "poda-sandbox", cleaned: run.cleaned };
+		return {
+			...(JSON.parse(line.slice("PODA_REVOKE_PROBE:".length)) as Record<string, unknown>),
+			isolation: "poda-sandbox",
+			appContainer: run.report?.appContainer === true,
+			cleaned: run.cleaned,
+		};
+	} finally {
+		// A folder that cannot be removed now does not change what the broker answered.
+		try {
+			rmSync(dir, { recursive: true, force: true });
+		} catch {
+			/* left for the mission folder's own cleanup */
+		}
 	}
 }
 
@@ -1481,8 +1625,14 @@ function describeRefusedEdits(events: readonly PodaPiToolEvent[], workspacePath:
 }
 
 /** The old texts of a refused edit only serve to explain it: the result of the mission does not keep them. */
-const withoutModelText = (evidence: readonly PodaDockerPiTurnEvidence[]): PodaDockerPiTurnEvidence[] =>
+const withoutModelText = <T extends PodaPiTurnEvidence>(evidence: readonly T[]): T[] =>
 	evidence.map((turn) => ({ ...turn, toolEvents: turn.toolEvents.map(({ rejectedOldTexts: _text, ...event }) => event) }));
+
+/** The result keeps Docker's turns as containers and the sandbox's as sandbox turns. */
+const turnsByIsolation = (evidence: readonly PodaPiTurnEvidence[]) => ({
+	containers: withoutModelText(evidence.filter((turn): turn is PodaDockerPiTurnEvidence => !isPodaSandboxTurn(turn))),
+	sandboxTurns: withoutModelText(evidence.filter(isPodaSandboxTurn)),
+});
 
 function buildWorkUnitContinuationNote(params: {
 	readonly failures: readonly string[];
@@ -1593,6 +1743,8 @@ export async function runPodaV01Mission(options: {
 	const docker = options.docker ?? runDocker;
 	const now = options.nowFn ?? (() => new Date().toISOString());
 	const spec = options.spec;
+	const isolationRuntime: PodaMissionIsolation = spec.isolation ?? "docker";
+	const sandboxed = isolationRuntime === "poda-sandbox";
 	const missionId = spec.missionContract.missionId;
 	const resolvedMaxOutputTokensPerRequest = resolvePodaMaxOutputTokensPerRequest(
 		spec.executor.maxOutputTokensPerRequest,
@@ -1896,13 +2048,15 @@ export async function runPodaV01Mission(options: {
 	let brokerStarted = false;
 	let brokerCleanup: PodaBrokerCleanupEvidence | null = null;
 	let tokenRevocationEvidence: Record<string, unknown> | null = null;
-	let executor: PodaDockerPiExecutor | null = null;
+	let executor: PodaDockerPiExecutor | PodaSandboxPiExecutor | null = null;
 	let verifierAdapter: PodaTwoPhaseVerificationAdapter | null = null;
 	let controller: PodaController | null = null;
 	let workspace = join(missionDir, "workspace");
 	let memoryArm: string | null = null;
+	/** The sandbox's plain copy of the approved dependencies, beside the workspace; removed when the mission ends. */
+	let sandboxDependencies: string | null = null;
 	const turnResults: PodaConversationTurn[] = [];
-	const turnEvidence: PodaDockerPiTurnEvidence[] = [];
+	const turnEvidence: PodaPiTurnEvidence[] = [];
 	const turnRequestTelemetry: PodaRequestTelemetry[][] = [];
 	const turnPartialCriteria: PodaWorkUnitPartialCriterionResult[][] = [];
 	const recordedResponses: PodaExecutorResponse[] = [];
@@ -2077,11 +2231,13 @@ export async function runPodaV01Mission(options: {
 					checks,
 					signal: abortController.signal,
 					workspacePath: workspace,
-					dependencySourceDir:
-						spec.executor.dependencySourceDir ?? spec.verification.dependencySourceDir ?? "",
+					dependencySourceDir: sandboxed
+						? sandboxDependencies ?? ""
+						: spec.executor.dependencySourceDir ?? spec.verification.dependencySourceDir ?? "",
 					evidenceDir: join(missionDir, "work-unit-checks"),
 					imageTag: spec.executor.imageTag,
 					docker,
+					isolation: isolationRuntime,
 				})
 			).map((result) => [result.checkId, result]),
 		);
@@ -2116,13 +2272,21 @@ export async function runPodaV01Mission(options: {
 		const prepared = prepareWorkspace(spec, missionDir);
 		workspace = prepared.workspace;
 		memoryArm = prepared.memoryArm;
+		// The sandbox grants no folder that holds links, and pnpm's trees are made of them: Pi and the unit checks read one
+		// plain copy, where Node finds it from the workspace.
+		// As with Docker, the unit checks take the executor's tree, or else the verifier's; Pi only the executor's.
+		const dependencySource = spec.executor.dependencySourceDir ?? spec.verification.dependencySourceDir ?? null;
+		if (sandboxed && dependencySource) {
+			sandboxDependencies = materializePodaPlainDependencyTree(dependencySource, join(missionDir, "node_modules")).path;
+		}
 		const baselineWorkspace = join(missionDir, "workspace-baseline");
 		cpSync(workspace, baselineWorkspace, { recursive: true });
 		const baselineFileSnapshot = snapshotWorkspaceFiles(baselineWorkspace);
 		if (memoryArm) {
 			emit("memory_mounted", {
 				armId: spec.memory?.armId ?? "main",
-				mount: "/memory",
+				// In the sandbox the arm is read where it is, `../memory/arm-<id>` from the workspace.
+				mount: sandboxed ? memoryArm : "/memory",
 				readOnly: true,
 				otherArmMounted: false,
 				projectGeneralMounted: false,
@@ -2186,6 +2350,7 @@ export async function runPodaV01Mission(options: {
 				upstreamMode === "real_provider" ? options.brokerProviderCredential : undefined,
 			missionDir,
 			docker,
+			isolation: isolationRuntime,
 		});
 		await broker.start();
 		brokerStarted = true;
@@ -2224,7 +2389,40 @@ export async function runPodaV01Mission(options: {
 				: null,
 		});
 
-		executor = new PodaDockerPiExecutor({
+		const remainingNativeActivityEvents = () =>
+			Math.max(
+				0,
+				spec.missionContract.budget.maxNativeActivityEvents -
+					(ledger?.usage.nativeActivityEvents ?? 0),
+			);
+		const onToolEvent = (event: PodaPiToolEvent & { readonly turn: number }) => {
+			const entry = `${event.toolName}:${event.path ?? "-"}:${event.isError ? "error" : "ok"}`;
+			toolJournal.push(entry);
+			emit("tool_event", { ...event });
+		};
+		const brokerPipeTarget = sandboxed ? broker.pipeTarget?.() ?? null : null;
+		if (sandboxed && !brokerPipeTarget) throw new Error("the sandboxed broker gave no pipe to reach it");
+		executor = sandboxed ? new PodaSandboxPiExecutor({
+			missionId,
+			workspacePath: workspace,
+			missionDir,
+			brokerPipeTarget: brokerPipeTarget!,
+			workerToken,
+			upstreamMode,
+			modelAlias: spec.executor.model,
+			tools: spec.executor.tools,
+			maxOutputTokensPerRequest: resolvedMaxOutputTokensPerRequest,
+			reasoningProfile: resolvedReasoningProfile,
+			piPackageDir: spec.executor.piPackageDir,
+			expectedPiVersion: spec.executor.piVersion ?? "1.10.0",
+			memoryDir: memoryArm,
+			dependencyDir: spec.executor.dependencySourceDir ? sandboxDependencies : null,
+			maxWallClockMs: spec.executor.maxWallClockMs,
+			remainingNativeActivityEvents,
+			abortSignal: abortController.signal,
+			onToolEvent,
+			onSessionEvent: (event) => emit("session", event),
+		}) : new PodaDockerPiExecutor({
 			missionId,
 			workspacePath: workspace,
 			missionDir,
@@ -2244,26 +2442,17 @@ export async function runPodaV01Mission(options: {
 				? { source: spec.executor.dependencySourceDir, target: "/workspace/node_modules" }
 				: null,
 			maxWallClockMs: spec.executor.maxWallClockMs,
-			remainingNativeActivityEvents: () =>
-				Math.max(
-					0,
-					spec.missionContract.budget.maxNativeActivityEvents -
-						(ledger?.usage.nativeActivityEvents ?? 0),
-				),
+			remainingNativeActivityEvents,
 			abortSignal: abortController.signal,
 			docker,
-			onToolEvent: (event) => {
-				const entry = `${event.toolName}:${event.path ?? "-"}:${event.isError ? "error" : "ok"}`;
-				toolJournal.push(entry);
-				emit("tool_event", { ...event });
-			},
+			onToolEvent,
 			onSessionEvent: (event) => emit("session", event),
 		});
 		emit("pi_package_verified", {
 			version: executor.cliVersion,
 			fileCount: executor.piPackageEvidence?.fileCount ?? null,
 			packageBytes: executor.piPackageEvidence?.packageBytes ?? null,
-			mount: "/opt/pi",
+			mount: sandboxed ? spec.executor.piPackageDir : "/opt/pi",
 			readOnly: true,
 			hostHomeMounted: false,
 		});
@@ -2281,6 +2470,7 @@ export async function runPodaV01Mission(options: {
 			protectedArtifacts: spec.verification.protectedArtifacts,
 			dependencySourceDir: spec.verification.dependencySourceDir,
 			docker,
+			isolation: isolationRuntime,
 			abortSignal: abortController.signal,
 			...(adaptive
 				? {
@@ -3935,15 +4125,27 @@ export async function runPodaV01Mission(options: {
 			emit("cancellation", { reason: cancelReason });
 			statusSnapshot = await broker.settle();
 			accounting = broker.readAccounting();
-			const image = await withPodaDockerDeadline(docker, PODA_DOCKER_CLOSE_TIMEOUT_MS, (call) => call(["image", "inspect", "--format", "{{.Id}}", spec.executor.imageTag ?? "node:24"]));
-			const { networkName } = broker;
-			tokenRevocationEvidence = await withPodaDockerDeadline(docker, PODA_DOCKER_CLOSE_TIMEOUT_MS, (call) => runRevocationProbe({
-				docker: call,
-				imageRef: image.out.trim() || "node:24",
-				networkName,
-				workerToken,
-				missionId,
-			}));
+			const brokerPipe = sandboxed ? broker.pipeTarget?.() ?? null : null;
+			if (sandboxed) {
+				tokenRevocationEvidence = brokerPipe
+					? await runSandboxRevocationProbe({
+							brokerPipeTarget: brokerPipe,
+							workerToken,
+							dir: missionDir,
+							signal: AbortSignal.timeout(PODA_DOCKER_CLOSE_TIMEOUT_MS),
+						}).catch((err: unknown) => ({ probeStarted: false, error: err instanceof Error ? err.message : String(err) }))
+					: null;
+			} else {
+				const image = await withPodaDockerDeadline(docker, PODA_DOCKER_CLOSE_TIMEOUT_MS, (call) => call(["image", "inspect", "--format", "{{.Id}}", spec.executor.imageTag ?? "node:24"]));
+				const { networkName } = broker;
+				tokenRevocationEvidence = await withPodaDockerDeadline(docker, PODA_DOCKER_CLOSE_TIMEOUT_MS, (call) => runRevocationProbe({
+					docker: call,
+					imageRef: image.out.trim() || "node:24",
+					networkName,
+					workerToken,
+					missionId,
+				}));
+			}
 			emit("capability_token_revocation_probe", tokenRevocationEvidence ?? { probeStarted: false });
 		} else {
 			broker.revoke("mission_complete");
@@ -4075,32 +4277,28 @@ export async function runPodaV01Mission(options: {
 				if (status === "completed") status = "failed";
 			}
 		}
+		const turnIsolations = turnEvidence.map((turn) => podaTurnIsolation(turn, { piPackageDir: spec.executor.piPackageDir, memoryArm }));
+		// Docker's containers and the sandbox's runs answer the same questions: the names keep Docker's words.
+		const workerRuns = turnIsolations.map((turn) => ({ containerRemoved: turn.removed, dockerTopAfterStopFailed: turn.nothingRanAfterStop }));
 		const isolation = {
-			dockerInspectedPerTurn:
-				turnEvidence.length > 0 && turnEvidence.every((turn) => turn.before !== null && turn.after !== null),
-			piPackageMountedReadOnly:
-				turnEvidence.length > 0 &&
-				turnEvidence.every(
-					(turn) =>
-						turn.before?.mounts.some(
-							(mount) => mount.destination === "/opt/pi" && mount.readOnly,
-						) === true,
-				),
+			runtime: isolationRuntime,
+			dockerInspectedPerTurn: turnIsolations.length > 0 && turnIsolations.every((turn) => turn.inspected),
+			piPackageMountedReadOnly: turnIsolations.length > 0 && turnIsolations.every((turn) => turn.piPackageReadOnly),
 			hostFallbackUsed: turnEvidence.some((turn) => turn.hostFallbackUsed !== false),
-			realCredentialsInWorker: turnEvidence.some(
-				(turn) =>
-					turn.before?.envKeys.some(
-						(key) => key !== "PODA_WORKER_TOKEN" && /API_KEY|SECRET|AUTH|CREDENTIAL/i.test(key),
-					) === true,
+			realCredentialsInWorker: turnIsolations.some((turn) =>
+				turn.envKeys.some((key) => key !== "PODA_WORKER_TOKEN" && /API_KEY|SECRET|AUTH|CREDENTIAL/i.test(key)),
 			),
 			externalInferenceCalls: accountingRealCalls,
 			leftoversFound:
-				(turnEvidence.some((turn) => !turn.containerRemoved) || brokerCleanup?.leftoversFound === true),
+				turnIsolations.some((turn) => !turn.removed) ||
+				brokerCleanup?.leftoversFound === true ||
+				// The sandbox's revocation probe is a run of its own: what it left counts as the mission's.
+				(tokenRevocationEvidence as { readonly cleaned?: unknown } | null)?.cleaned === false,
 		};
 		const cleanup = classifyPodaLiveCleanup({
 			brokerStarted,
 			brokerCleanup,
-			workerContainers: turnEvidence,
+			workerContainers: workerRuns,
 			turnsDispatched,
 			isolationLeftoversFound: isolation.leftoversFound,
 		});
@@ -4128,7 +4326,7 @@ export async function runPodaV01Mission(options: {
 								}
 							: null,
 					},
-					containers: withoutModelText(turnEvidence),
+					containers: workerRuns,
 					memory: { journalEvidence: toolJournal },
 					isolation: { leftoversFound: isolation.leftoversFound },
 					cleanup,
@@ -4258,7 +4456,7 @@ export async function runPodaV01Mission(options: {
 				cleanup: brokerCleanup,
 				tokenRevocationEvidence,
 			},
-			containers: withoutModelText(turnEvidence),
+			...turnsByIsolation(turnEvidence),
 			ledger: {
 				path: ledgerPath,
 				usage: ledgerUsage,
@@ -4279,15 +4477,7 @@ export async function runPodaV01Mission(options: {
 				: null,
 			memory: {
 				armId: spec.memory?.armId ?? "none",
-				mountedReadOnly:
-					memoryArm !== null &&
-					turnEvidence.length > 0 &&
-					turnEvidence.every(
-						(turn) =>
-							turn.before?.mounts.some(
-								(mount) => mount.destination === "/memory" && mount.readOnly,
-							) === true,
-					),
+				mountedReadOnly: memoryArm !== null && turnIsolations.length > 0 && turnIsolations.every((turn) => turn.memoryReadOnly),
 				controllerOwnedWrites: memoryRecorded,
 				workerProposalCount,
 				secondTurnSessionRecovered: countSecondTurnSessionRecovery(recordedResponses, turnEvidence),
@@ -4328,6 +4518,7 @@ export async function runPodaV01Mission(options: {
 			}
 		}
 		const fallbackLedger = loadPodaBudgetLedgerOrThrow(ledgerPath);
+		const failedTurns = (executor?.turnEvidence ?? []).map((turn: PodaPiTurnEvidence) => podaTurnIsolation(turn, { piPackageDir: spec.executor.piPackageDir, memoryArm }));
 		const resultWithoutReport: Omit<PodaV01MissionResult, "operatorReport"> = {
 			schemaVersion: 1,
 			missionId,
@@ -4355,7 +4546,7 @@ export async function runPodaV01Mission(options: {
 				cleanup: brokerCleanup,
 				tokenRevocationEvidence,
 			},
-			containers: withoutModelText(executor?.turnEvidence ?? []),
+			...turnsByIsolation(executor?.turnEvidence ?? []),
 			ledger: {
 				path: ledgerPath,
 				usage: fallbackLedger?.usage ?? createEmptyPodaCumulativeUsage(),
@@ -4374,24 +4565,27 @@ export async function runPodaV01Mission(options: {
 				: null,
 			memory: {
 				armId: spec.memory?.armId ?? "none",
-				mountedReadOnly: memoryArm !== null,
+				mountedReadOnly: memoryArm !== null && failedTurns.length > 0 && failedTurns.every((turn) => turn.memoryReadOnly),
 				controllerOwnedWrites: memoryRecorded,
 				workerProposalCount,
 				secondTurnSessionRecovered: false,
 				journalEvidence: toolJournal,
 			},
 			isolation: {
-				dockerInspectedPerTurn: (executor?.turnEvidence ?? []).every((turn) => turn.before !== null),
-				piPackageMountedReadOnly: (executor?.turnEvidence ?? []).every(
-					(turn) =>
-						turn.before?.mounts.some(
-							(mount) => mount.destination === "/opt/pi" && mount.readOnly,
-						) === true,
-				),
+				runtime: isolationRuntime,
+				// A mission that failed before or between turns shows no isolation it did not measure.
+				dockerInspectedPerTurn: failedTurns.length > 0 && failedTurns.every((turn) => turn.inspected),
+				piPackageMountedReadOnly: failedTurns.length > 0 && failedTurns.every((turn) => turn.piPackageReadOnly),
 				hostFallbackUsed: false,
-				realCredentialsInWorker: false,
+				realCredentialsInWorker: failedTurns.some((turn) =>
+					turn.envKeys.some((key) => key !== "PODA_WORKER_TOKEN" && /API_KEY|SECRET|AUTH|CREDENTIAL/i.test(key)),
+				),
 				externalInferenceCalls: 0,
-				leftoversFound: brokerCleanup?.leftoversFound ?? false,
+				// A broker that was started and whose stop gave nothing may still be there.
+				leftoversFound:
+					(brokerCleanup ? brokerCleanup.leftoversFound : brokerStarted) ||
+					failedTurns.some((turn) => !turn.removed) ||
+					(tokenRevocationEvidence as { readonly cleaned?: unknown } | null)?.cleaned === false,
 			},
 			reasons: [...new Set(reasons)],
 			journalPath: join(missionDir, "journal.jsonl"),
@@ -4418,6 +4612,14 @@ export async function runPodaV01Mission(options: {
 		if (options.abortSignal) options.abortSignal.removeEventListener("abort", onExternalAbort);
 		if (broker && !brokerCleanup) {
 			await broker.stop().catch(() => null);
+		}
+		// The mission's result is already written: a copy Windows will not let go of yet does not change it.
+		if (sandboxDependencies) {
+			try {
+				rmSync(sandboxDependencies, { recursive: true, force: true });
+			} catch {
+				/* left in the mission folder */
+			}
 		}
 	}
 }
@@ -4494,6 +4696,16 @@ function evaluateMissionPellizco(params: {
 	}
 	const constitution = constitutionBuilt.constitution;
 	const candidateInspect = params.verification.candidatePhase.inspect;
+	// Which isolation ran Phase A, as the verifier measured it; and what the candidate's probes found from inside it.
+	// Evidence without a runtime predates the sandbox: Docker. A runtime that is neither reaches El Pellizco as itself,
+	// which refuses it, instead of being read as Docker.
+	const candidateRuntime = params.verification.candidatePhaseRuntime;
+	const verifierRuntime: string = candidateRuntime?.runtime ?? "docker";
+	const missionRuntime: PodaMissionIsolation = params.spec.isolation ?? "docker";
+	if (verifierRuntime !== missionRuntime) {
+		return { status: "rejected", reasons: [`the verifier ran in ${verifierRuntime}, the mission asked for ${missionRuntime}`] };
+	}
+	const candidateProbes = (params.verification.candidatePhase.result as { readonly isolation?: Record<string, unknown> } | null)?.isolation;
 	const observation: PellizcoObservation = {
 		approvedRevisionShaObserved: params.revisionSha,
 		approvedRevisionSource: "explicit_approved_protected_revision",
@@ -4532,8 +4744,23 @@ function evaluateMissionPellizco(params: {
 			passed: params.verification.passed,
 			usesModelInference: false,
 			runsInsideExecutorWorkspace: false,
-			isolation: {
-				runtime: "docker",
+			isolation: candidateRuntime?.runtime === "poda-sandbox" ? {
+				runtime: "poda-sandbox",
+				appContainerPerRun: candidateRuntime.runs.length > 0 && candidateRuntime.runs.every((run) => run.appContainer),
+				networkDisabled: candidateProbes?.networkReachable === false && candidateProbes?.loopbackReachable === false,
+				writesOnlyGranted: candidateProbes?.rootWritable === false,
+				jobBoundedPerRun: candidateRuntime.runs.length > 0 && candidateRuntime.runs.every((run) => run.processesAfterTheJobEnded === 0),
+				runsCleanedAfterRun:
+					candidateRuntime.runs.length > 0 &&
+					candidateRuntime.runs.every((run) => run.cleaned && run.grantsTakenBack && run.profileDeleted) &&
+					!params.verification.candidatePhase.leftoversFound,
+				executorPhaseHadNoOracleMount: params.verification.isolation.executorPhaseHadNoOracleMount,
+				evaluatorDidNotExecuteCandidateCode: params.verification.isolation.evaluatorDidNotExecuteCandidateCode,
+				candidateStdoutExcludedFromVerdict: params.verification.isolation.candidateStdoutExcludedFromVerdict,
+				protectedPathsReadOnly: params.verification.isolation.protectedPathsReadOnly,
+				negativeProbePassed: derivePodaNegativeProbePassed(params.verification),
+			} : {
+				runtime: verifierRuntime as "docker",
 				nonRootUser: candidateInspect?.user === "1000:1000",
 				readonlyRootFilesystem: candidateInspect?.readonlyRootfs === true,
 				networkDisabled: candidateInspect?.networkMode === "none",

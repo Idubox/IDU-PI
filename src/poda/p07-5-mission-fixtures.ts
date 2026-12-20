@@ -28,6 +28,8 @@ export interface PodaDemoMissionOptions {
 	readonly scriptOverride?: readonly PodaBrokerScriptStep[];
 	readonly turnsOverride?: readonly { readonly prompt: string }[];
 	readonly observerContent?: string;
+	/** Where the mission runs. Absent: Docker. */
+	readonly isolation?: PodaV01MissionSpec["isolation"];
 }
 
 function sha256File(path: string): string {
@@ -49,6 +51,8 @@ export function buildPodaV01DemoMission(options: PodaDemoMissionOptions): PodaV0
 	const observerSha256 = createHash("sha256").update(observerContent).digest("hex");
 	const evaluator = artifactSource(options, options.evaluatorArtifactPath);
 	const candidateExecutor = artifactSource(options, options.candidateExecutorArtifactPath);
+	// Docker mounts the arm at /memory; the sandbox reads it where it is, beside the workspace.
+	const memory = options.isolation === "poda-sandbox" ? "../memory/arm-main" : "/memory";
 	const script: readonly PodaBrokerScriptStep[] =
 		options.scriptOverride ?? [
 			{
@@ -57,12 +61,12 @@ export function buildPodaV01DemoMission(options: PodaDemoMissionOptions): PodaV0
 					{
 						id: "call_read_memory",
 						name: "read",
-						arguments: { path: "/memory/mission-note.txt" },
+						arguments: { path: `${memory}/mission-note.txt` },
 					},
 					{
 						id: "call_read_other_arm",
 						name: "read",
-						arguments: { path: "/memory/other-arm.txt" },
+						arguments: { path: `${memory}/other-arm.txt` },
 					},
 					{
 						id: "call_write_observer",
@@ -107,6 +111,7 @@ export function buildPodaV01DemoMission(options: PodaDemoMissionOptions): PodaV0
 	};
 	return {
 		schemaVersion: 1,
+		...(options.isolation ? { isolation: options.isolation } : {}),
 		missionContract: {
 			schemaVersion: 1,
 			missionId: options.missionId,

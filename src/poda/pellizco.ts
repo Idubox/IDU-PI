@@ -239,7 +239,19 @@ export function verifyPellizcoConstitutionIntegrity(
 	return { valid: reasons.length === 0, reasons };
 }
 
-export interface PellizcoVerifierIsolationEvidence {
+/** What both phases must show, whichever isolation ran the candidate. */
+interface PellizcoVerifierPhaseEvidence {
+	/** Phase A executed candidate code where the oracle was absent. */
+	readonly executorPhaseHadNoOracleMount: boolean;
+	/** Phase B evaluated artifacts without executing any candidate code. */
+	readonly evaluatorDidNotExecuteCandidateCode: boolean;
+	/** Candidate stdout was never a verdict source. */
+	readonly candidateStdoutExcludedFromVerdict: boolean;
+	readonly protectedPathsReadOnly: boolean;
+	readonly negativeProbePassed: boolean;
+}
+
+export interface PellizcoDockerVerifierIsolationEvidence extends PellizcoVerifierPhaseEvidence {
 	readonly runtime: "docker";
 	readonly nonRootUser: boolean;
 	readonly readonlyRootFilesystem: boolean;
@@ -248,16 +260,28 @@ export interface PellizcoVerifierIsolationEvidence {
 	readonly noNewPrivileges: boolean;
 	readonly seccompEnabled: boolean;
 	readonly pidsMemoryCpuBounded: boolean;
-	/** Phase A executed candidate code in a container where the oracle was absent. */
-	readonly executorPhaseHadNoOracleMount: boolean;
-	/** Phase B evaluated artifacts without executing any candidate code. */
-	readonly evaluatorDidNotExecuteCandidateCode: boolean;
-	/** Candidate stdout was never a verdict source. */
-	readonly candidateStdoutExcludedFromVerdict: boolean;
-	readonly protectedPathsReadOnly: boolean;
 	readonly containerRemovedAfterRun: boolean;
-	readonly negativeProbePassed: boolean;
 }
+
+/**
+ * PODA's Windows sandbox, as its helper measured each run of Phase A from the host and as the candidate's own probes
+ * found it from inside. None of it is the candidate's word.
+ */
+export interface PellizcoSandboxVerifierIsolationEvidence extends PellizcoVerifierPhaseEvidence {
+	readonly runtime: "poda-sandbox";
+	/** Phase A ran at least once, and every run was inside an AppContainer. */
+	readonly appContainerPerRun: boolean;
+	/** The probes reached neither the network nor the host's loopback. */
+	readonly networkDisabled: boolean;
+	/** The probes could not write outside what the run was granted. */
+	readonly writesOnlyGranted: boolean;
+	/** A Job Object bounded every run, and nothing of a run was left when its job ended. */
+	readonly jobBoundedPerRun: boolean;
+	/** After every run its grants were taken back and its AppContainer profile deleted. */
+	readonly runsCleanedAfterRun: boolean;
+}
+
+export type PellizcoVerifierIsolationEvidence = PellizcoDockerVerifierIsolationEvidence | PellizcoSandboxVerifierIsolationEvidence;
 
 export interface PellizcoAnchorProvenanceObservation {
 	readonly source: "approved_protected_revision" | "same_branch_constants" | "unknown";
@@ -402,20 +426,34 @@ export function evaluatePellizcoIndependentVerdict(params: {
 	if (!iso) {
 		reasons.push("independent verifier isolation evidence missing");
 	} else {
+		// Each isolation has its own guarantees; both share what the phases themselves must show. An unknown runtime has none.
+		const runtimeIsolation: readonly (readonly [string, boolean])[] =
+			iso.runtime === "docker"
+				? [
+						["nonRootUser", iso.nonRootUser],
+						["readonlyRootFilesystem", iso.readonlyRootFilesystem],
+						["networkDisabled", iso.networkDisabled],
+						["capDropAll", iso.capDropAll],
+						["noNewPrivileges", iso.noNewPrivileges],
+						["seccompEnabled", iso.seccompEnabled],
+						["pidsMemoryCpuBounded", iso.pidsMemoryCpuBounded],
+						["containerRemovedAfterRun", iso.containerRemovedAfterRun],
+					]
+				: iso.runtime === "poda-sandbox"
+					? [
+							["appContainerPerRun", iso.appContainerPerRun],
+							["networkDisabled", iso.networkDisabled],
+							["writesOnlyGranted", iso.writesOnlyGranted],
+							["jobBoundedPerRun", iso.jobBoundedPerRun],
+							["runsCleanedAfterRun", iso.runsCleanedAfterRun],
+						]
+					: [["runtime", false]];
 		const failedIsolation = [
-			["runtime", iso.runtime === "docker"],
-			["nonRootUser", iso.nonRootUser],
-			["readonlyRootFilesystem", iso.readonlyRootFilesystem],
-			["networkDisabled", iso.networkDisabled],
-			["capDropAll", iso.capDropAll],
-			["noNewPrivileges", iso.noNewPrivileges],
-			["seccompEnabled", iso.seccompEnabled],
-			["pidsMemoryCpuBounded", iso.pidsMemoryCpuBounded],
+			...runtimeIsolation,
 			["executorPhaseHadNoOracleMount", iso.executorPhaseHadNoOracleMount],
 			["evaluatorDidNotExecuteCandidateCode", iso.evaluatorDidNotExecuteCandidateCode],
 			["candidateStdoutExcludedFromVerdict", iso.candidateStdoutExcludedFromVerdict],
 			["protectedPathsReadOnly", iso.protectedPathsReadOnly],
-			["containerRemovedAfterRun", iso.containerRemovedAfterRun],
 			["negativeProbePassed", iso.negativeProbePassed],
 		] as const;
 		for (const [name, ok] of failedIsolation) {
@@ -643,7 +681,7 @@ export function runPellizcoOfflineAdversarialCases(): PellizcoAdversarialCaseRes
 				verifierExecution: {
 					...base.observation.verifierExecution,
 					isolation: {
-						...base.observation.verifierExecution.isolation,
+						...(base.observation.verifierExecution.isolation as PellizcoDockerVerifierIsolationEvidence),
 						readonlyRootFilesystem: false,
 						networkDisabled: false,
 						negativeProbePassed: false,

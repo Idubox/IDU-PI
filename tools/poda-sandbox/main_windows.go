@@ -81,6 +81,8 @@ var (
 
 const (
 	procThreadAttributeSecurityCapabilities = 0x00020009
+	// PROC_THREAD_ATTRIBUTE_JOB_LIST (Windows 10): the process is created inside the job, never outside it for a moment.
+	procThreadAttributeJobList = 0x0002000D
 	jobCPURateEnable                        = 0x1
 	jobCPURateHardCap                       = 0x4
 	hresultAlreadyExists                    = 0x800700B7
@@ -541,13 +543,19 @@ func run(specPath string) int {
 		}
 	}
 
-	attributes, err := windows.NewProcThreadAttributeList(2)
+	attributes, err := windows.NewProcThreadAttributeList(3)
 	if err != nil {
 		return abort(err)
 	}
 	defer attributes.Delete()
 	capabilities := securityCapabilities{AppContainerSid: sid}
 	if err := attributes.Update(procThreadAttributeSecurityCapabilities, unsafe.Pointer(&capabilities), unsafe.Sizeof(capabilities)); err != nil {
+		return abort(err)
+	}
+	// Created in the job: a helper killed at any moment after this leaves no process outside it, since the job kills
+	// what it holds when its only handle closes. Assigning after creation left a window where it was outside.
+	jobs := []windows.Handle{job}
+	if err := attributes.Update(procThreadAttributeJobList, unsafe.Pointer(&jobs[0]), unsafe.Sizeof(jobs[0])); err != nil {
 		return abort(err)
 	}
 	handles := inheritable()
@@ -594,9 +602,11 @@ func run(specPath string) int {
 	}
 	defer windows.CloseHandle(info.Process)
 	defer windows.CloseHandle(info.Thread)
-	if err := windows.AssignProcessToJobObject(job, info.Process); err != nil {
+	// What Windows was asked for is checked, not assumed.
+	var inJob int32
+	if ok, _, err := procIsProcessInJob.Call(uintptr(info.Process), uintptr(job), uintptr(unsafe.Pointer(&inJob))); ok == 0 || inJob == 0 {
 		_ = windows.TerminateProcess(info.Process, 125)
-		return abort(fmt.Errorf("job: %w", err))
+		return abort(fmt.Errorf("job: the process was not created inside it: %v", err))
 	}
 	report.Pid = info.ProcessId
 	report.AppContainer = isAppContainer(info.Process)

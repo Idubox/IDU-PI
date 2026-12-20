@@ -60,6 +60,11 @@ export interface PodaSandboxPiExecutorOptions {
 	readonly expectedPiVersion?: string;
 	/** The mission's memory arm, given to read; tool paths inside it are kept as `/memory/...`, as in Docker. */
 	readonly memoryDir?: string | null;
+	/**
+	 * A plain dependency tree (see sandbox/dependency-tree.ts), given to read. Node finds it from the workspace when it
+	 * is the mission folder's `node_modules`, beside the workspace.
+	 */
+	readonly dependencyDir?: string | null;
 	readonly maxWallClockMs: number;
 	/** Remaining native-activity budget for the current turn; enforced while Pi's events stream. */
 	readonly remainingNativeActivityEvents?: () => number;
@@ -98,7 +103,10 @@ export interface PodaSandboxPiRunEvidence {
 	readonly stderrTail: string;
 }
 
-export interface PodaSandboxPiTurnEvidence {
+/** What Pi's events said about a turn: the same fields Docker's evidence keeps. */
+export type PodaSandboxPiTurnTelemetry = Partial<ReturnType<PodaPiTurnReader["telemetry"]>>;
+
+export interface PodaSandboxPiTurnEvidence extends PodaSandboxPiTurnTelemetry {
 	readonly schemaVersion: 1;
 	readonly isolation: "poda-sandbox";
 	readonly launchIsolationFlags: readonly string[];
@@ -326,6 +334,7 @@ export class PodaSandboxPiExecutor implements PodaExecutorAdapter {
 					dirname(shellPath),
 					this.packageBoundary,
 					...(this.options.memoryDir ? [this.options.memoryDir] : []),
+					...(this.options.dependencyDir ? [this.options.dependencyDir] : []),
 				],
 				// Pi locks and writes its own settings folder, as in Docker; PODA rewrites it before every turn.
 				writeDirs: [this.options.workspacePath, this.agentDir, this.sessionDir, this.stdioDir, this.homeDir],
@@ -488,6 +497,7 @@ export class PodaSandboxPiExecutor implements PodaExecutorAdapter {
 				}
 			: null;
 		return {
+			...reader.telemetry(this.reasoningProfile),
 			schemaVersion: 1,
 			isolation: "poda-sandbox",
 			launchIsolationFlags: PODA_PI_LAUNCH_ISOLATION_FLAGS,
