@@ -604,7 +604,11 @@ func run(specPath string) int {
 		_ = windows.TerminateJobObject(job, 125)
 		return abort(errors.New("the program did not start inside the AppContainer"))
 	}
-	_ = writeJSON(spec.Report, report)
+	// PODA learns the run started only from this report: a run it cannot see is not left running.
+	if err := writeJSON(spec.Report, report); err != nil {
+		_ = windows.TerminateJobObject(job, 125)
+		return abort(fmt.Errorf("report: %w", err))
+	}
 
 	// The helper's parent gone, the run ends too: nothing is left running alone. Without that watch it never starts.
 	parent, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(os.Getppid()))

@@ -353,6 +353,7 @@ export class PodaSandboxPiExecutor implements PodaExecutorAdapter {
 			reader.end();
 		} catch (err) {
 			reader.noteAbort("execution_error");
+			if (typeof result?.report?.pid === "number") started = true;
 			const message = err instanceof Error ? err.message : String(err);
 			const usage = reader.usage();
 			const changedFiles = diffSnapshots(workspaceBefore, snapshotWorkspaceFiles(this.options.workspacePath));
