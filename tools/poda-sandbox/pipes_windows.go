@@ -6,11 +6,13 @@ package main
 // still has no network and no loopback.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -130,6 +132,9 @@ type relay struct {
 	handles  map[windows.Handle]bool
 	ends     map[io.Closer]bool
 	done     sync.WaitGroup
+	// ctx ends with the relay: a dial still waiting gives up.
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 // startRelay opens the pipe before the program starts: when it runs, the pipe is there, and nobody else serves it.
@@ -146,6 +151,7 @@ func startRelay(spec PipeRelay, user, app *windows.SID, job windows.Handle) (*re
 		return nil, fmt.Errorf("pipe %s: %w", spec.Name, err)
 	}
 	r := &relay{spec: spec, to: to, job: job, sid: app.String(), handles: map[windows.Handle]bool{}, ends: map[io.Closer]bool{}}
+	r.ctx, r.cancel = context.WithCancel(context.Background())
 	// The descriptor is read by every instance the relay opens: it stays referenced as long as the relay.
 	r.sa = windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(r.sa)), SecurityDescriptor: sd}
 	if r.accept.HEvent, err = windows.CreateEvent(nil, 1, 0, nil); err != nil {
@@ -186,11 +192,31 @@ func (r *relay) track(handle windows.Handle) bool {
 	return true
 }
 
+// release closes a tracked handle under the relay's lock, which stop also holds while it cancels: stop never cancels a
+// handle value that was closed and given to something else.
 func (r *relay) release(handle windows.Handle) {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	delete(r.handles, handle)
-	r.mu.Unlock()
 	_ = windows.CloseHandle(handle)
+}
+
+// connect submits the wait for a client under the relay's lock: stop cancels it, or it is never submitted.
+func (r *relay) connect(listening windows.Handle) error {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return windows.ERROR_OPERATION_ABORTED
+	}
+	_ = windows.ResetEvent(r.accept.HEvent)
+	err := windows.ConnectNamedPipe(listening, &r.accept)
+	r.mu.Unlock()
+	if errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
+		// The client came between the instance and the wait: it is connected.
+		return nil
+	}
+	_, err = wait(listening, &r.accept, err)
+	return err
 }
 
 func (r *relay) isClosed() bool {
@@ -219,12 +245,7 @@ func (r *relay) serve() {
 			_ = windows.CloseHandle(listening)
 			return
 		}
-		_ = windows.ResetEvent(r.accept.HEvent)
-		err := windows.ConnectNamedPipe(listening, &r.accept)
-		if !errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
-			_, err = wait(listening, &r.accept, err)
-		}
-		if err != nil {
+		if err := r.connect(listening); err != nil {
 			// A client gone before it was accepted ends that instance, not the relay.
 			r.release(listening)
 			if r.isClosed() {
@@ -233,9 +254,8 @@ func (r *relay) serve() {
 			listening = r.retryInstance()
 			continue
 		}
-		// The next instance first: the pipe is not left without one of the helper's while it can make one. All of
-		// them in use, it waits for one to end.
-		next := r.retryInstance()
+		// The connection is handled before the next instance is made: with every instance in use, the next one waits
+		// for a connection to end, and this one must not be what it waits for. The connected instance keeps the pipe.
 		if !r.fromRun(listening) {
 			r.refused.Add(1)
 			_ = windows.DisconnectNamedPipe(listening)
@@ -245,15 +265,21 @@ func (r *relay) serve() {
 			r.done.Add(1)
 			go r.relay(listening)
 		}
-		listening = next
+		listening = r.retryInstance()
 	}
 }
 
-// retryInstance makes the next instance; all of them in use, it waits for one to end. Zero once the relay stopped.
+// retryInstance makes the next instance; all of them in use, it waits for one to end. Zero once the relay stopped, or
+// when Windows refuses for another reason: the relay then serves no one else.
 func (r *relay) retryInstance() windows.Handle {
 	for !r.isClosed() {
-		if next, err := r.instance(false); err == nil {
+		next, err := r.instance(false)
+		if err == nil {
 			return next
+		}
+		if !errors.Is(err, windows.ERROR_PIPE_BUSY) {
+			r.failed.Add(1)
+			return 0
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -276,7 +302,10 @@ func appContainerOf(process windows.Handle) string {
 	if sid == nil {
 		return ""
 	}
-	return sid.String()
+	value := sid.String()
+	// The SID lies inside buf.
+	runtime.KeepAlive(buf)
+	return value
 }
 
 func processOfPipe(handle windows.Handle, proc *windows.LazyProc) (windows.Handle, error) {
@@ -322,7 +351,8 @@ func dialPipe(path string, stopped func() bool) (windows.Handle, error) {
 // dial opens the target; a container target must be served by that AppContainer, not by whoever made the name first.
 func (r *relay) dial() (io.ReadWriteCloser, error) {
 	if r.to.tcp != "" {
-		return net.DialTimeout("tcp", r.to.tcp, 15*time.Second)
+		dialer := net.Dialer{Timeout: 15 * time.Second}
+		return dialer.DialContext(r.ctx, "tcp", r.to.tcp)
 	}
 	handle, err := dialPipe(r.to.pipe, r.isClosed)
 	if err != nil {
@@ -352,7 +382,10 @@ type pipeEnd struct {
 	handle windows.Handle
 	read   windows.Overlapped
 	write  windows.Overlapped
-	closed atomic.Bool
+	// mu orders each submission with Close and free: an operation is submitted before Close cancels it, or not at
+	// all, and nothing is cancelled once the handle is closed.
+	mu     sync.Mutex
+	closed bool
 }
 
 func newPipeEnd(handle windows.Handle) (*pipeEnd, error) {
@@ -369,9 +402,15 @@ func newPipeEnd(handle windows.Handle) (*pipeEnd, error) {
 }
 
 func (p *pipeEnd) Read(buf []byte) (int, error) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return 0, io.EOF
+	}
 	_ = windows.ResetEvent(p.read.HEvent)
 	var n uint32
 	err := windows.ReadFile(p.handle, buf, &n, &p.read)
+	p.mu.Unlock()
 	n, err = wait(p.handle, &p.read, err)
 	if err == nil && n == 0 {
 		err = io.EOF
@@ -382,9 +421,15 @@ func (p *pipeEnd) Read(buf []byte) (int, error) {
 func (p *pipeEnd) Write(buf []byte) (int, error) {
 	sent := 0
 	for sent < len(buf) {
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return sent, io.ErrClosedPipe
+		}
 		_ = windows.ResetEvent(p.write.HEvent)
 		var n uint32
 		err := windows.WriteFile(p.handle, buf[sent:], &n, &p.write)
+		p.mu.Unlock()
 		if n, err = wait(p.handle, &p.write, err); err != nil {
 			return sent, err
 		}
@@ -396,15 +441,21 @@ func (p *pipeEnd) Write(buf []byte) (int, error) {
 	return sent, nil
 }
 
-// cancel stops what is pending; the handle is closed by free, once no operation uses it.
+// Close cancels what is pending and refuses what comes after; the handle is closed by free, once no operation uses it.
 func (p *pipeEnd) Close() error {
-	if p.closed.CompareAndSwap(false, true) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.closed {
+		p.closed = true
 		_ = windows.CancelIoEx(p.handle, nil)
 	}
 	return nil
 }
 
 func (p *pipeEnd) free() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.closed = true
 	_ = windows.CloseHandle(p.handle)
 	_ = windows.CloseHandle(p.read.HEvent)
 	_ = windows.CloseHandle(p.write.HEvent)
@@ -477,11 +528,12 @@ func copyEnd(to io.Writer, from io.Reader) {
 
 // stop ends every connection and the pipe itself, and waits a moment for the copies to end.
 func (r *relay) stop() PipeReport {
+	r.cancel()
 	r.mu.Lock()
 	r.closed = true
-	handles := make([]windows.Handle, 0, len(r.handles))
+	// Under the lock, which release holds too: these handles are still the relay's.
 	for handle := range r.handles {
-		handles = append(handles, handle)
+		_ = windows.CancelIoEx(handle, nil)
 	}
 	ends := make([]io.Closer, 0, len(r.ends))
 	for end := range r.ends {
@@ -490,9 +542,7 @@ func (r *relay) stop() PipeReport {
 	pending := r.pending
 	r.pending = 0
 	r.mu.Unlock()
-	for _, handle := range handles {
-		_ = windows.CancelIoEx(handle, nil)
-	}
+	// A pipe end refuses a Close after free; a TCP connection closes once.
 	for _, end := range ends {
 		_ = end.Close()
 	}

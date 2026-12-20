@@ -13,7 +13,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { LAB_LABEL, PROXY_SCRIPT, removeLab, runDocker, type Docker } from "../lab.js";
 import { PODA_DOCKER_CLOSE_TIMEOUT_MS, podaContainerConfirmedGone, withPodaDockerDeadline } from "./p07-5-docker-close.js";
@@ -45,8 +45,9 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const BROKER_DIR = process.env.PODA_BROKER_DIR || '/broker';
-const CONFIG_PATH = process.env.PODA_BROKER_CONFIG || path.join(BROKER_DIR, 'config.json');
+// In Docker the broker's files are at /broker; in PODA's sandbox, in the folder PODA_BROKER_DIR names.
+const brokerFile = (name) => (process.env.PODA_BROKER_DIR ? path.join(process.env.PODA_BROKER_DIR, name) : '/broker/' + name);
+const CONFIG_PATH = process.env.PODA_BROKER_CONFIG || brokerFile('config.json');
 const STATE_DIR = process.env.PODA_BROKER_STATE || '/state';
 const CONTROL_DIR = process.env.PODA_BROKER_CONTROL || '/control';
 const CONFIG = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
@@ -1428,7 +1429,7 @@ const server = http.createServer((req, res) => {
 
 if (CONFIG.upstream.mode === 'real_provider') {
   let activationRaw = null;
-  try { activationRaw = fs.readFileSync(path.join(BROKER_DIR, 'activation.json')); } catch (_) { activationRaw = null; }
+  try { activationRaw = fs.readFileSync(brokerFile('activation.json')); } catch (_) { activationRaw = null; }
   const activationHash = activationRaw ? crypto.createHash('sha256').update(activationRaw).digest('hex') : null;
   let activation = null;
   try { activation = activationRaw ? JSON.parse(activationRaw.toString('utf8')) : null; } catch (_) { activation = null; }
@@ -1733,7 +1734,10 @@ export interface PodaOperationalBrokerOptions {
 	 * it through their pipe relay, and it reaches the provider through a relay of its own to the allowed host's port 443.
 	 */
 	readonly isolation?: "docker" | "poda-sandbox";
-	/** Test-only: where the sandbox's egress relay goes, in place of `tcp:api.commandcode.ai:443`. */
+	/**
+	 * Test-only: where the sandbox's egress relay goes, in place of `tcp:api.commandcode.ai:443`. Only a port of this
+	 * machine (`tcp:127.0.0.1:<port>`), where a test serves its stand-in for the provider.
+	 */
 	readonly egressTarget?: string;
 	readonly imageTag?: string;
 	readonly docker?: Docker;
@@ -1946,6 +1950,9 @@ export async function startPodaOperationalBroker(
 	}
 	const sandboxed = options.isolation === "poda-sandbox";
 	if (sandboxed && !podaSandboxAvailable()) throw new Error("PODA's sandbox needs Windows and poda-sandbox.exe");
+	if (options.egressTarget !== undefined && !/^tcp:127\.0\.0\.1:\d{1,5}$/.test(options.egressTarget)) {
+		throw new Error("egressTarget is for tests: only tcp:127.0.0.1:<port>");
+	}
 	// Names nobody can guess: a pipe is first served by whoever names it first.
 	const pipeName = `poda-broker-${randomBytes(16).toString("hex")}`;
 	const egressName = `poda-egress-${randomBytes(16).toString("hex")}`;
@@ -2222,6 +2229,8 @@ function sandboxBroker(params: {
 	const abort = new AbortController();
 	let running: Promise<PodaSandboxResult> | null = null;
 	let result: PodaSandboxResult | null = null;
+	let failure: unknown = null;
+	let forced = false;
 	let sid: string | null = null;
 	const controls = brokerControls(controlDir, stateDir);
 	const broker: PodaOperationalBroker = {
@@ -2239,6 +2248,8 @@ function sandboxBroker(params: {
 		pipeTarget: () => (sid ? `container:${sid}/${pipeName}` : null),
 		async start() {
 			if (running) throw new Error("the broker was already started");
+			// Ready means a status written by this broker: one left by an earlier one would say so too soon.
+			rmSync(join(stateDir, "status.json"), { force: true });
 			running = runInPodaSandbox({
 				args: [join(brokerDir, "broker.cjs")],
 				cwd: brokerDir,
@@ -2262,17 +2273,22 @@ function sandboxBroker(params: {
 				},
 				maxOutputBytes: 1_000_000,
 			});
-			void running.then((done) => (result = done), () => {});
+			void running.then(
+				(done) => (result = done),
+				(error: unknown) => (failure = error),
+			);
 			const deadline = Date.now() + 15_000;
 			// Ready once it serves its pipe: it writes its status then, and not before.
 			while (Date.now() < deadline) {
-				if (result) break;
+				if (result || failure) break;
 				if (sid && controls.readStatus()) return;
 				await new Promise((resolve) => setTimeout(resolve, 50));
 			}
 			const ended = result as PodaSandboxResult | null;
+			forced = true;
 			abort.abort();
 			await running.catch(() => null);
+			if (failure) throw failure instanceof Error ? failure : new Error(String(failure));
 			throw new Error(
 				ended
 					? `broker exited before ready: ${(ended.stderr || ended.report?.error || "").slice(-800)}`
@@ -2288,9 +2304,15 @@ function sandboxBroker(params: {
 			appendCommand(controlDir, { cmd: "close", at: new Date().toISOString() });
 			const done = running ?? Promise.resolve(null);
 			const ended = await Promise.race([done.catch(() => null), new Promise((resolve) => setTimeout(() => resolve("late"), 3_000))]);
-			if (ended === "late") abort.abort();
+			if (ended === "late") {
+				forced = true;
+				abort.abort();
+			}
 			const final = (await done.catch(() => null)) ?? result;
-			const gone = !running || Boolean(final?.cleaned && final.report?.processesAfterTheJobEnded === 0);
+			// Ended by its helper, the job counted what was left. Ended by killing the helper, Windows ends every process
+			// of the job with it (kill on job close): what is left to check is that its grants were taken back.
+			const ranOut = final?.report?.processesAfterTheJobEnded === 0 || (forced && final?.report?.processesAfterTheJobEnded === undefined);
+			const gone = !running || Boolean(final?.cleaned && ranOut);
 			return {
 				containerRemoved: gone,
 				networkRemoved: true,

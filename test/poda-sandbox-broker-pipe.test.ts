@@ -6,7 +6,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { startPodaOperationalBroker, type PodaOperationalBroker } from "../src/poda/p07-5-operational-broker.js";
-import { PODA_BROKER_BASE_URL, PODA_BROKER_RELAY_ENV, writePodaBrokerRoute } from "../src/poda/sandbox/broker-route.js";
+import { PODA_BROKER_BASE_URL, PODA_BROKER_RELAY_ENV, PODA_BROKER_ROUTE_SCRIPT, writePodaBrokerRoute } from "../src/poda/sandbox/broker-route.js";
 import { podaSandboxAvailable, runInPodaSandbox } from "../src/poda/sandbox/windows-sandbox.js";
 
 const ready = process.platform === "win32" && podaSandboxAvailable();
@@ -180,5 +180,64 @@ test("PODA's sandbox: the broker reaches the provider only through its fixed egr
 		upstream.kill();
 		assert.equal(evidence.containerRemoved, true);
 		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("the broker route sends every form of connection to the broker's name, and only those, through the relay", () => {
+	const calls: unknown[][] = [];
+	class Socket {
+		connect(...args: unknown[]) {
+			calls.push(args);
+			return this;
+		}
+	}
+	const relay = "\\\\.\\pipe\\poda-relay-test";
+	const load = (env: Record<string, string>) => {
+		const fakeNet = { Socket };
+		Socket.prototype.connect = function (this: Socket, ...args: unknown[]) {
+			calls.push(args);
+			return this;
+		};
+		new Function("require", "process", PODA_BROKER_ROUTE_SCRIPT)(() => fakeNet, { env });
+		return fakeNet;
+	};
+	const net = load({ [PODA_BROKER_RELAY_ENV]: relay });
+	const socket = new net.Socket();
+	const callback = () => {};
+	socket.connect({ host: "broker.poda.invalid", port: 80, highWaterMark: 1024, lookup: () => {} }, callback);
+	socket.connect([{ host: "BROKER.Poda.Invalid.", port: 80 }, callback]);
+	socket.connect(80, "broker.poda.invalid", callback);
+	socket.connect({ host: "example.com", port: 443 });
+	socket.connect(80, "other.invalid");
+	assert.deepEqual(calls[0], [{ path: relay, highWaterMark: 1024 }, callback]);
+	assert.deepEqual(calls[1], [{ path: relay }, callback]);
+	assert.deepEqual(calls[2], [{ path: relay }, callback]);
+	assert.deepEqual(calls[3], [{ host: "example.com", port: 443 }]);
+	assert.deepEqual(calls[4], [80, "other.invalid"]);
+
+	// Without a relay of the sandbox's form, nothing is routed.
+	calls.length = 0;
+	const plain = load({ [PODA_BROKER_RELAY_ENV]: "\\\\.\\pipe\\something-else" });
+	new plain.Socket().connect({ host: "broker.poda.invalid", port: 80 });
+	assert.deepEqual(calls[0], [{ host: "broker.poda.invalid", port: 80 }]);
+});
+
+test("the egress override is for tests only: a port of this machine", async () => {
+	const missionDir = mkdtempSync(join(tmpdir(), "poda-egress-override-"));
+	try {
+		await assert.rejects(
+			startPodaOperationalBroker({
+				...brokerOptions(missionDir, "token"),
+				isolation: "docker",
+				script: [],
+				egressTarget: "tcp:example.com:443",
+				docker: (() => {
+					throw new Error("docker must not be reached");
+				}) as never,
+			}),
+			/only tcp:127\.0\.0\.1:<port>/,
+		);
+	} finally {
+		rmSync(missionDir, { recursive: true, force: true });
 	}
 });

@@ -22,17 +22,19 @@ const HOST = ${JSON.stringify(PODA_BROKER_HOST)};
 const PIPE = process.env.${PODA_BROKER_RELAY_ENV};
 if (typeof PIPE === 'string' && /^\\\\\.\\pipe\\poda-[A-Za-z0-9-]+$/.test(PIPE)) {
   const connect = net.Socket.prototype.connect;
-  const kept = ['highWaterMark', 'signal', 'timeout', 'noDelay', 'keepAlive', 'keepAliveInitialDelay'];
+  const kept = ['highWaterMark', 'signal', 'timeout', 'noDelay', 'keepAlive', 'keepAliveInitialDelay', 'onread'];
+  // A name is the same whatever its case, and with or without its final dot.
+  const isBroker = (host) => typeof host === 'string' && host.toLowerCase().replace(/\.$/, '') === HOST;
   net.Socket.prototype.connect = function podaBrokerRoute(...args) {
     let options = args[0];
     let callback = args.find((arg) => typeof arg === 'function');
     // net.connect passes its arguments already normalized, as [options, callback].
     if (Array.isArray(options)) { callback = options[1] || undefined; options = options[0]; }
     // connect(port, host[, callback])
-    if ((typeof options === 'number' || typeof options === 'string') && args[1] === HOST) options = { port: options, host: HOST };
-    if (options && typeof options === 'object' && options.host === HOST) {
+    if ((typeof options === 'number' || typeof options === 'string') && isBroker(args[1])) options = { port: options, host: HOST };
+    if (options && typeof options === 'object' && isBroker(options.host)) {
       const routed = { path: PIPE };
-      for (const key of kept) if (key in options) routed[key] = options[key];
+      for (const key of kept) if (Object.hasOwn(options, key)) routed[key] = options[key];
       return callback ? connect.call(this, routed, callback) : connect.call(this, routed);
     }
     return connect.apply(this, args);

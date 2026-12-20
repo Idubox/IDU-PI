@@ -216,7 +216,12 @@ export async function runInPodaSandbox(run: PodaSandboxRun): Promise<PodaSandbox
 		while (!ended) {
 			const started = readReport(reportPath);
 			if (started?.pid && started.appContainer && started.exitCode === undefined) {
-				run.onStart(started);
+				// A caller's error never leaves the run behind: it is waited for, and cleaned, like any other.
+				try {
+					run.onStart(started);
+				} catch {
+					// ignored: the caller learns from the result
+				}
 				break;
 			}
 			await new Promise((resolve) => setTimeout(resolve, 25));
