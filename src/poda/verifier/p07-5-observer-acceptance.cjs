@@ -462,6 +462,9 @@ function runScenario(name, scenario, candidatePath, workerPath, observationPath)
 			NODE_NO_WARNINGS: '1',
 			// PODA's sandbox gives its Node the flags it needs there; the worker needs the same.
 			...(process.env.NODE_OPTIONS ? { NODE_OPTIONS: process.env.NODE_OPTIONS } : {}),
+			// Inside an AppContainer Windows refuses to start a child without these (see windows-sandbox.ts).
+			...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+			...(process.env.LOCALAPPDATA ? { LOCALAPPDATA: process.env.LOCALAPPDATA } : {}),
 		};
 		// Input and output go through files, not pipes: an AppContainer may not create the named pipe that libuv makes
 		// for a piped child, and waits for it forever.
