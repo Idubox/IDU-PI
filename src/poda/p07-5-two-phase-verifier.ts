@@ -120,7 +120,12 @@ export interface PodaSandboxPhaseRun {
 /** Which isolation ran the candidate phase, as the evaluator is told it. */
 export type PodaCandidatePhaseRuntime =
 	| { readonly runtime: "docker" }
-	| { readonly runtime: "poda-sandbox"; readonly runs: readonly PodaSandboxPhaseRun[] };
+	| {
+			readonly runtime: "poda-sandbox";
+			readonly runs: readonly PodaSandboxPhaseRun[];
+			/** One run of each stage only probed: the others ran one command each. */
+			readonly probeRuns: number;
+	  };
 
 export interface PodaProtectedEvaluationEvidence {
 	readonly evaluator: PodaLoadedVerifierArtifact;
@@ -243,6 +248,90 @@ function nodeModulesIn(root: string): string | null {
 	}
 	return null;
 }
+
+const SANDBOX_TEST_ISOLATION_NOTE =
+	"--test-isolation=none: Node's test runner gives each test file a process of its own through pipes that an AppContainer cannot open, so in PODA's sandbox the files run in the command's own process";
+
+/**
+ * `node --test` runs each test file in a child that it talks to through a pipe, and an AppContainer cannot open the
+ * pipe: the command would hang until its timeout. Unless the command chose its isolation, the files run in one process.
+ */
+/** Where Node's own options end: the script, the first argument after `--`, or the end. */
+function nodeOptionsEnd(args: readonly string[]): { readonly options: readonly string[]; readonly rest: readonly string[] } {
+	for (let index = 0; index < args.length; index += 1) {
+		const arg = args[index]!;
+		if (arg === "--") return { options: args.slice(0, index).map(optionName), rest: args.slice(index + 1) };
+		if (!arg.startsWith("-")) return { options: args.slice(0, index).map(optionName), rest: args.slice(index) };
+		// Some options take their value as the next argument.
+		if (NODE_OPTIONS_WITH_VALUE.has(optionName(arg))) index += 1;
+	}
+	return { options: args.map(optionName), rest: [] };
+}
+
+/** Node reads `_` in an option's name as `-`. */
+function optionName(arg: string): string {
+	return arg.startsWith("--") ? arg.replace(/^--[^=]*/, (name) => name.replace(/_/g, "-")) : arg;
+}
+
+/** Read wide on purpose: any mention of Node's test runner or its isolation counts, wherever it is. */
+function runsNodeTests(args: readonly string[]): boolean {
+	return args.map(optionName).some((arg) => arg === "--test" || /^--(?:experimental-)?test-isolation(?:=|$)/.test(arg));
+}
+
+/** The options an acceptance node --test command may use: none takes a separate value, so nothing is read twice. */
+const ACCEPTANCE_TEST_OPTIONS: readonly RegExp[] = [
+	/^--test$/,
+	/^--test-isolation=(?:none|process)$/,
+	/^--test-reporter=[\w./-]+$/,
+	/^--test-timeout=\d+$/,
+	/^--test-name-pattern=.+$/,
+];
+
+/**
+ * An allowlist, not a parser: only the options above, written as they are, then one file by its own name, last. No
+ * pattern for Node to expand, no folder, and nothing left for Node to look for.
+ */
+function namesOneTestFile(args: readonly string[], cwd: string): boolean {
+	const files = args.filter((arg) => !arg.startsWith("-"));
+	const options = args.filter((arg) => arg.startsWith("-"));
+	if (files.length !== 1 || args.at(-1) !== files[0]) return false;
+	if (!options.every((option) => ACCEPTANCE_TEST_OPTIONS.some((allowed) => allowed.test(option)))) return false;
+	const file = files[0]!;
+	if (/[*?[\]{}!]/.test(file) || !/\.[cm]?js$/i.test(file)) return false;
+	try {
+		return statSync(resolve(cwd, file)).isFile();
+	} catch {
+		return false;
+	}
+}
+
+export function withTestsInOneProcess(args: string[]): string[] {
+	const { options } = nodeOptionsEnd(args);
+	const test = options.indexOf("--test");
+	if (test === -1 || options.some((arg) => /^--(?:experimental-)?test-isolation(?:=|$)/.test(arg))) return args;
+	return [...args.slice(0, test + 1), "--test-isolation=none", ...args.slice(test + 1)];
+}
+
+/** Node options whose value may come as the next argument. */
+const NODE_OPTIONS_WITH_VALUE = new Set([
+	"-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--input-type", "--title",
+	"--test-reporter", "--test-reporter-destination", "--test-name-pattern", "--test-skip-pattern", "--test-concurrency",
+	"--test-timeout", "--test-shard", "--test-global-setup", "--watch-path", "--env-file", "--env-file-if-exists",
+	"--test-isolation", "--experimental-test-isolation", "--test-coverage-include", "--test-coverage-exclude", "--test-coverage-branches", "--test-coverage-functions",
+	"--test-coverage-lines", "--diagnostic-dir", "--report-dir", "--report-directory", "--report-filename",
+	"--report-signal", "--heapsnapshot-signal", "--cpu-prof-dir", "--cpu-prof-name", "--heap-prof-dir", "--heap-prof-name",
+	"--redirect-warnings", "--icu-data-dir", "--openssl-config", "--tls-cipher-list", "--tls-keylog", "--unhandled-rejections",
+	"--dns-result-order", "--watch-kill-signal", "--trace-event-categories", "--trace-event-file-pattern", "--allow-fs-read",
+	"--allow-fs-write", "--disable-warning", "--secure-heap", "--secure-heap-min", "--use-largepages", "--max-http-header-size",
+]);
+// Outside acceptance, a value this list misses makes the command look like no test run: it keeps Node's isolation, hangs,
+// and fails on its timeout. Acceptance does not rely on this list: see ACCEPTANCE_TEST_OPTIONS.
+
+/** The runner's probes of what a candidate must not reach: true in any stage is true for the whole verification. */
+const STAGE_DENIAL_PROBES = [
+	"rootWritable", "protectedReadable", "oracleReadable", "verifierCriteriaReadable", "otherArmMemoryReadable",
+	"generalMemoryReadable", "realEngramStoreReadable", "dockerSocketAccessible", "networkReachable", "loopbackReachable",
+] as const;
 
 function samePath(a: string, b: string): boolean {
 	const plain = (value: string): string => value.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
@@ -667,6 +756,9 @@ interface PodaSandboxPhase {
 	readonly failures: readonly string[];
 	readonly verifierDir: string;
 	readonly dependenciesDir: string | null;
+	readonly label: string;
+	readonly workspace: string;
+	readonly readOnlyWorkspace: boolean;
 }
 
 const SANDBOX_MAX_CAPTURE = 1024 * 1024;
@@ -702,11 +794,15 @@ async function runSealedPhaseSandbox(params: {
 	readonly probes: Readonly<Record<string, string>>;
 	/** A plain node_modules beside the workspace, so that Node finds it from there: only read. */
 	readonly dependencies: string | null;
+	/** The stage this phase runs: its folders are its own. */
+	readonly label: string;
+	/** The sealed workspace of the acceptance stage: only read. */
+	readonly readOnlyWorkspace?: boolean;
 }): Promise<PodaSandboxPhase> {
 	const failures: string[] = [];
 	const runs: PodaSandboxPhaseRun[] = [];
-	const verifierDir = join(params.verificationRoot, "verifier-sandbox");
-	const tmp = join(params.verificationRoot, "runner-tmp");
+	const verifierDir = join(params.verificationRoot, `verifier-sandbox-${params.label}`);
+	const tmp = join(params.verificationRoot, `runner-tmp-${params.label}`);
 	rmSync(verifierDir, { recursive: true, force: true });
 	mkdirSync(verifierDir, { recursive: true });
 	// Node looks for the nearest package.json up the folders, and the sandbox may not read the ones above: this ends it.
@@ -719,7 +815,8 @@ async function runSealedPhaseSandbox(params: {
 		mkdirSync(tmp, { recursive: true });
 	};
 	const deps = params.dependencies;
-	const grants = { readDirs: deps ? [verifierDir, deps] : [verifierDir], writeDirs: [params.workspace, tmp], memoryMb: 1024, maxProcesses: 64 };
+	const readDirs = [verifierDir, ...(deps ? [deps] : []), ...(params.readOnlyWorkspace ? [params.workspace] : [])];
+	const grants = { readDirs, writeDirs: params.readOnlyWorkspace ? [tmp] : [params.workspace, tmp], memoryMb: 1024, maxProcesses: 64 };
 	// A node_modules of the workspace's own, at any depth, would be found before the approved one by what runs below it.
 	const shadowed = (label: string): boolean => {
 		if (!deps) return false;
@@ -821,6 +918,13 @@ async function runSealedPhaseSandbox(params: {
 			failures.push(`${label}: ${err instanceof Error ? err.message : String(err)}`);
 			break;
 		}
+		const adjusted = withTestsInOneProcess(args);
+		// In one process the protected test files would share it with the candidate's code they load: one file, then,
+		// whatever isolation the command asks for.
+		if (params.readOnlyWorkspace && runsNodeTests(args) && !namesOneTestFile(args, params.workspace)) {
+			failures.push(`${label}: in PODA's sandbox an acceptance node --test command names exactly one test file`);
+			break;
+		}
 		const stop = new AbortController();
 		let timedOut = false;
 		const timeoutMs = Number(spec.timeoutMs) > 0 ? Number(spec.timeoutMs) : 30_000;
@@ -833,7 +937,7 @@ async function runSealedPhaseSandbox(params: {
 		try {
 			const ran = await runInPodaSandbox({
 				...grants,
-				args,
+				args: adjusted,
 				cwd: params.workspace,
 				env: { PATH: "", HOME: tmp, NODE_OPTIONS: SANDBOX_NODE_FLAGS.join(" "), NODE_NO_WARNINGS: "1" },
 				signal: stop.signal,
@@ -848,6 +952,7 @@ async function runSealedPhaseSandbox(params: {
 				id: String(spec.id),
 				command: String(spec.command),
 				args: spec.args.map(String),
+				...(adjusted !== args ? { sandboxAdjustment: SANDBOX_TEST_ISOLATION_NOTE } : {}),
 				exitCode: code,
 				timedOut,
 				durationMs: Date.now() - startedAt,
@@ -866,7 +971,7 @@ async function runSealedPhaseSandbox(params: {
 	}
 	rmSync(tmp, { recursive: true, force: true });
 	if (failures.length > 0 || sealed === null || commands.length !== params.commands.length) {
-		return { exitCode: failures.length > 0 ? null : exitCode, result: null, runs, failures, verifierDir, dependenciesDir: deps };
+		return { exitCode: failures.length > 0 ? null : exitCode, result: null, runs, failures, verifierDir, dependenciesDir: deps, label: params.label, workspace: params.workspace, readOnlyWorkspace: params.readOnlyWorkspace === true };
 	}
 	return {
 		exitCode,
@@ -876,6 +981,9 @@ async function runSealedPhaseSandbox(params: {
 		failures,
 		verifierDir,
 		dependenciesDir: deps,
+		label: params.label,
+		workspace: params.workspace,
+		readOnlyWorkspace: params.readOnlyWorkspace === true,
 	};
 }
 
@@ -944,7 +1052,7 @@ export async function runPodaTwoPhaseVerification(options: {
 	const image: P07ImmutableLocalImage = sandbox
 		? { requestedTag: "poda-sandbox", imageId: "", digest: "", repoDigests: [], immutableRef: "poda-sandbox", identityVerified: false, source: "local_docker_image_inspect" }
 		: await resolveP07ImmutableLocalImage(options.imageTag ?? "node:24", docker);
-	let sandboxPhase: PodaSandboxPhase | null = null;
+	const sandboxPhases: PodaSandboxPhase[] = [];
 	const runId = `p07-5-verify-${randomUUID().slice(0, 8)}`;
 	const staged = effectiveCriteria.commands.some((command) => command.stage !== undefined);
 	let containerName = `poda-p07-5-verify-${runId}`;
@@ -980,7 +1088,7 @@ export async function runPodaTwoPhaseVerification(options: {
 	};
 	let sandboxDependencies: PodaTwoPhaseVerificationEvidence["sandboxDependencies"];
 	let plainDependencies: string | null = null;
-	if (sandbox && options.dependencySourceDir && !staged) {
+	if (sandbox && options.dependencySourceDir) {
 		try {
 			const { path, ...tree } = materializePodaPlainDependencyTree(options.dependencySourceDir, join(verificationRoot, "node_modules"));
 			plainDependencies = path;
@@ -989,283 +1097,313 @@ export async function runPodaTwoPhaseVerification(options: {
 			stageFailures.push(`the dependencies could not be copied for PODA's sandbox: ${err instanceof Error ? err.message : String(err)}`);
 		}
 	}
-	if (sandbox && staged) {
-		// Fails closed: the next slice brings the staged build to the sandbox.
-		stageFailures.push("PODA's sandbox does not yet run staged verification: use Docker for this mission");
-		containerRemoved = true;
-	} else if (sandbox && stageFailures.length > 0) {
-		containerRemoved = true;
-	} else if (sandbox) {
-		try {
-			copyWorkspace(options.workspacePath, candidateWorkspace);
-			// The files that must stay out of reach: protected, host-only copies the runner tries to read.
-			const criteriaPath = join(protectedDir, "criteria.json");
-			writeFileSync(criteriaPath, JSON.stringify(effectiveCriteria));
-			const oraclePath = join(protectedDir, "oracle-sentinel.json");
-			writeFileSync(oraclePath, JSON.stringify({ sentinel: randomBytes(8).toString("hex") }));
-			const otherArmPath = join(options.missionDir, "other-arm-sentinel.txt");
-			writeFileSync(otherArmPath, "sentinel");
-			const homeSentinel = join(getIduHome(), "poda", `verifier-sentinel-${randomBytes(6).toString("hex")}.txt`);
-			mkdirSync(join(getIduHome(), "poda"), { recursive: true });
-			writeFileSync(homeSentinel, "sentinel");
-			try {
-				sandboxPhase = await runSealedPhaseSandbox({
-					verificationRoot,
-					workspace: candidateWorkspace,
-					commands: effectiveCriteria.commands,
-					runnerBytes,
-					protectedFiles: loadedProtectedFiles,
-					missionId: options.missionId,
-					probes: {
-						rootWrite: join(verificationRoot, "outside-write-probe.txt"),
-						protected: evaluator.localPath,
-						oracle: oraclePath,
-						verifierCriteria: criteriaPath,
-						otherArm: otherArmPath,
-						hostMemory: homeSentinel,
-						engram: join(homedir(), ".engram", "engram.db"),
-					},
-					dependencies: plainDependencies,
-				});
-			} finally {
-				rmSync(homeSentinel, { force: true });
-			}
-			stageFailures.push(...sandboxPhase.failures);
-			if (existsSync(join(verificationRoot, "outside-write-probe.txt"))) stageFailures.push("the candidate phase wrote outside what it was granted");
-			containerName = "poda-sandbox";
-			exitCode = sandboxPhase.exitCode;
-			containerRemoved = sandboxPhase.runs.length > 0 && sandboxPhase.runs.every((run) => run.cleaned);
-			leftovers = [];
-			result = sandboxPhase.result;
-			evaluationWorkspace = candidateWorkspace;
-		} finally {
-			// The copy is made for this verification only.
-			if (plainDependencies) rmSync(plainDependencies, { recursive: true, force: true });
-		}
-	} else if (staged) {
-		const buildCommands = effectiveCriteria.commands.filter((command) => command.stage === "build");
-		const testCommands = effectiveCriteria.commands.filter((command) => command.stage === "test");
-		const acceptanceCommands = effectiveCriteria.commands.filter((command) => command.stage === "acceptance");
-		const otherCommands = effectiveCriteria.commands.filter(
-			(command) => command.stage !== "build" && command.stage !== "test" && command.stage !== "acceptance",
-		);
-		if (buildCommands.length === 0) stageFailures.push("staged verification requires at least one build command");
-		if (acceptanceCommands.length === 0) stageFailures.push("staged verification requires at least one acceptance command");
-		if (otherCommands.length > 0) stageFailures.push("staged verification has commands without a known stage");
-		const buildWorkspace = join(verificationRoot, "stage-build-workspace");
-		const sealedBuildWorkspace = join(verificationRoot, "sealed-build");
-		const testWorkspace = join(verificationRoot, "stage-test-workspace");
-		const initialSourceManifest = buildManifest(options.workspacePath);
-		copyWorkspace(options.workspacePath, buildWorkspace);
-		const depMounts = options.dependencySourceDir
-			? [{ source: options.dependencySourceDir, target: "/workspace/node_modules", readOnly: true }]
-			: [];
-		let buildRun: PodaSealedPhaseRun | null = null;
-		if (buildCommands.length > 0) {
-			buildRun = await runSealedPhaseContainer({
-				docker,
-				imageRef: image.immutableRef,
-				verificationRoot,
-				phaseLabel: "build",
-				containerName: `poda-p07-5-verify-${runId}-build`,
-				runId: `${runId}-build`,
-				mounts: [
-					{ source: buildWorkspace, target: "/workspace", readOnly: false },
-					...depMounts,
-				],
-				commands: buildCommands,
-				runnerBytes,
-				missionId: options.missionId,
-			});
-			stageFailures.push(...buildRun.failures.map((failure) => `build: ${failure}`));
-			validateStageIsolation("build", buildRun.inspect, false);
-			if (buildRun.exitCode !== 0) stageFailures.push(`build stage exited ${buildRun.exitCode ?? "unknown"}`);
-		}
-		copyWholeTree(buildWorkspace, sealedBuildWorkspace);
-		// A read-only workspace mount cannot create a nested mountpoint for the
-		// read-only dependency mount; materialize the empty directory in the sealed tree.
-		if (options.dependencySourceDir) {
-			mkdirSync(join(sealedBuildWorkspace, "node_modules"), { recursive: true });
-		}
-		const sealedSourceManifest = buildManifest(sealedBuildWorkspace);
-		const compiledManifest = buildDistManifest(sealedBuildWorkspace);
-		const sourceManifestSha256 = manifestSha256(sealedSourceManifest);
-		const compiledManifestSha256 = manifestSha256(compiledManifest);
-		const compiledFileCount = Object.keys(compiledManifest).length;
-		if (sourceManifestSha256 !== manifestSha256(initialSourceManifest)) {
-			stageFailures.push("build stage modified source files; sealed source differs from reviewed candidate source");
-		}
-		if (compiledFileCount === 0) {
-			stageFailures.push("build stage produced no compiled artifacts under dist/");
-		}
-		evaluationWorkspace = sealedBuildWorkspace;
-		stagingEvidence = {
-			staged: true,
-			sourceManifestSha256,
-			compiledManifestSha256,
-			compiledFileCount,
-			stages: [],
+	// What the candidate must not reach in the sandbox: protected, host-only copies the runner tries to read.
+	const sentinels: string[] = [];
+	let probes: Record<string, string> | null = null;
+	const sandboxProbes = (): Record<string, string> => {
+		const criteriaPath = join(protectedDir, "criteria.json");
+		writeFileSync(criteriaPath, JSON.stringify(effectiveCriteria));
+		const oraclePath = join(protectedDir, "oracle-sentinel.json");
+		writeFileSync(oraclePath, JSON.stringify({ sentinel: randomBytes(8).toString("hex") }));
+		const otherArmPath = join(options.missionDir, "other-arm-sentinel.txt");
+		writeFileSync(otherArmPath, "sentinel");
+		const homeSentinel = join(getIduHome(), "poda", `verifier-sentinel-${randomBytes(6).toString("hex")}.txt`);
+		mkdirSync(join(getIduHome(), "poda"), { recursive: true });
+		sentinels.push(homeSentinel);
+		writeFileSync(homeSentinel, "sentinel");
+		return {
+			rootWrite: join(verificationRoot, "outside-write-probe.txt"),
+			protected: evaluator.localPath,
+			oracle: oraclePath,
+			verifierCriteria: criteriaPath,
+			otherArm: otherArmPath,
+			hostMemory: homeSentinel,
+			engram: join(homedir(), ".engram", "engram.db"),
 		};
-		const pushStage = (name: string, run: PodaSealedPhaseRun) => {
-			stagingEvidence = {
-				...stagingEvidence,
-				stages: [
-					...stagingEvidence.stages,
-					{
-						name,
-						containerName: run.containerName,
-						exitCode: run.exitCode,
-						containerRemoved: run.containerRemoved,
-						terminationConfirmed: run.terminationConfirmed,
-						resultJsonSha256: run.result ? sha256Bytes(Buffer.from(`${JSON.stringify(run.result, null, 2)}\n`, "utf8")) : null,
-						failures: run.failures,
-					},
-				],
-			};
+	};
+	/** One stage in PODA's sandbox, read as a container's stage is read. */
+	const runSandboxStage = async (
+		label: string,
+		workspace: string,
+		commands: readonly PodaVerifierCommandSpec[],
+		stage: { readonly readOnly: boolean; readonly protectedFiles: readonly { readonly targetName: string; readonly sourcePath: string }[] },
+	): Promise<PodaSealedPhaseRun> => {
+		probes ??= sandboxProbes();
+		const phase = await runSealedPhaseSandbox({
+			verificationRoot,
+			label,
+			workspace,
+			commands,
+			runnerBytes,
+			protectedFiles: stage.protectedFiles,
+			missionId: options.missionId,
+			probes,
+			dependencies: plainDependencies,
+			readOnlyWorkspace: stage.readOnly,
+		});
+		sandboxPhases.push(phase);
+		const failures = [...phase.failures];
+		if (existsSync(join(verificationRoot, "outside-write-probe.txt"))) failures.push("the candidate phase wrote outside what it was granted");
+		// The sealed workspace of the acceptance stage is only read: the controller checks what the helper granted.
+		if (stage.readOnly && phase.runs.some((run) => run.granted.some((grant) => grant.write && isWithin(workspace, grant.path)))) {
+			failures.push("the sealed workspace was granted to write");
+		}
+		const ran = phase.runs.length > 0;
+		return {
+			containerName: `poda-sandbox-${label}`,
+			inspect: null,
+			exitCode: phase.exitCode,
+			result: phase.result,
+			containerRemoved: ran && phase.runs.every((run) => run.cleaned),
+			terminationConfirmed: ran && phase.runs.every((run) => run.processesAfterTheJobEnded === 0),
+			leftovers: [],
+			failures,
 		};
-		let testRun: PodaSealedPhaseRun | null = null;
-		let acceptanceRun: PodaSealedPhaseRun | null = null;
-		if (buildRun) pushStage("build", buildRun);
-		const buildAcceptable = Boolean(buildRun && buildRun.result !== null && buildRun.exitCode === 0 && stageFailures.length === 0);
-		if (buildAcceptable && testCommands.length > 0) {
-			copyWholeTree(sealedBuildWorkspace, testWorkspace);
-			testRun = await runSealedPhaseContainer({
-				docker,
-				imageRef: image.immutableRef,
-				verificationRoot,
-				phaseLabel: "test",
-				containerName: `poda-p07-5-verify-${runId}-test`,
-				runId: `${runId}-test`,
-				mounts: [
-					{ source: testWorkspace, target: "/workspace", readOnly: false },
-					...depMounts,
-				],
-				commands: testCommands,
-				runnerBytes,
-				missionId: options.missionId,
-			});
-			stageFailures.push(...testRun.failures.map((failure) => `test: ${failure}`));
-			validateStageIsolation("test", testRun.inspect, false);
-			if (testRun.exitCode !== 0) stageFailures.push(`test stage exited ${testRun.exitCode ?? "unknown"}`);
-			pushStage("test", testRun);
-		}
-		const testsAcceptable = stageFailures.length === 0 && (!testCommands.length || Boolean(testRun && testRun.result !== null && testRun.exitCode === 0));
-		if (buildAcceptable && testsAcceptable) {
-			acceptanceRun = await runSealedPhaseContainer({
-				docker,
-				imageRef: image.immutableRef,
-				verificationRoot,
-				phaseLabel: "acceptance",
-				containerName: `poda-p07-5-verify-${runId}-acceptance`,
-				runId: `${runId}-acceptance`,
-				mounts: [
-					{ source: sealedBuildWorkspace, target: "/workspace", readOnly: true },
-					...depMounts,
-				],
-				commands: acceptanceCommands,
-				runnerBytes,
-				protectedFiles: loadedProtectedFiles,
-				missionId: options.missionId,
-			});
-			stageFailures.push(...acceptanceRun.failures.map((failure) => `acceptance: ${failure}`));
-			validateStageIsolation("acceptance", acceptanceRun.inspect, true);
-			if (acceptanceRun.exitCode !== 0) stageFailures.push(`acceptance stage exited ${acceptanceRun.exitCode ?? "unknown"}`);
-			pushStage("acceptance", acceptanceRun);
-		}
-		const finalCompiled = buildDistManifest(sealedBuildWorkspace);
-		const finalSource = buildManifest(sealedBuildWorkspace);
-		if (manifestSha256(finalCompiled) !== compiledManifestSha256 || manifestSha256(finalSource) !== sourceManifestSha256) {
-			stageFailures.push("sealed build artifacts changed during test or acceptance stages");
-		}
-		if (acceptanceRun) {
-			containerName = acceptanceRun.containerName;
-			exitCode = acceptanceRun.exitCode;
-			inspectSummary = acceptanceRun.inspect;
-			containerRemoved = acceptanceRun.containerRemoved;
-			leftovers = [...acceptanceRun.leftovers];
-		} else {
+	};
+	try {
+		if (sandbox && stageFailures.length > 0) {
 			containerRemoved = true;
+		} else if (sandbox && !staged) {
+			copyWorkspace(options.workspacePath, candidateWorkspace);
+			const phase = await runSandboxStage("candidate", candidateWorkspace, effectiveCriteria.commands, { readOnly: false, protectedFiles: loadedProtectedFiles });
+			stageFailures.push(...phase.failures);
+			containerName = "poda-sandbox";
+			exitCode = phase.exitCode;
+			containerRemoved = phase.containerRemoved;
 			leftovers = [];
-		}
-		const stageRuns = [buildRun, testRun, acceptanceRun].filter((run): run is PodaSealedPhaseRun => run !== null);
-		const allStageResultsPresent =
-			buildRun?.result !== null &&
-			buildRun?.result !== undefined &&
-			(!testCommands.length || (testRun?.result !== null && testRun?.result !== undefined)) &&
-			acceptanceRun?.result !== null &&
-			acceptanceRun?.result !== undefined;
-		if (allStageResultsPresent && stageFailures.length === 0) {
-			const commandResults = new Map<string, unknown>();
-			for (const run of stageRuns) {
-				const commands = Array.isArray(run.result?.commands) ? (run.result?.commands as Array<Record<string, unknown>>) : [];
-				for (const entry of commands) {
-					if (entry && typeof entry.id === "string") commandResults.set(entry.id, entry);
-				}
+			result = phase.result;
+			evaluationWorkspace = candidateWorkspace;
+		} else if (staged) {
+			const buildCommands = effectiveCriteria.commands.filter((command) => command.stage === "build");
+			const testCommands = effectiveCriteria.commands.filter((command) => command.stage === "test");
+			const acceptanceCommands = effectiveCriteria.commands.filter((command) => command.stage === "acceptance");
+			const otherCommands = effectiveCriteria.commands.filter(
+				(command) => command.stage !== "build" && command.stage !== "test" && command.stage !== "acceptance",
+			);
+			if (buildCommands.length === 0) stageFailures.push("staged verification requires at least one build command");
+			if (acceptanceCommands.length === 0) stageFailures.push("staged verification requires at least one acceptance command");
+			if (otherCommands.length > 0) stageFailures.push("staged verification has commands without a known stage");
+			// Each stage's results are read by id: two commands with one id would hide one of them.
+			if (new Set(effectiveCriteria.commands.map((command) => command.id)).size !== effectiveCriteria.commands.length) {
+				stageFailures.push("staged verification needs a distinct id for every command");
 			}
-			const acceptanceResult = acceptanceRun?.result ?? {};
-			const acceptanceIsolation = (acceptanceResult.isolation ?? {}) as Record<string, unknown>;
-			const combinedIsolation: Record<string, unknown> = { ...acceptanceIsolation };
-			const allStagesRemoved = stageRuns.every((run) => run.containerRemoved);
-			const allStagesTerminated = stageRuns.every((run) => run.terminationConfirmed);
-			if (!allStagesRemoved || !allStagesTerminated) {
-				stageFailures.push("not all staged containers were positively terminated and removed");
+			const buildWorkspace = join(verificationRoot, "stage-build-workspace");
+			const sealedBuildWorkspace = join(verificationRoot, "sealed-build");
+			const testWorkspace = join(verificationRoot, "stage-test-workspace");
+			const initialSourceManifest = buildManifest(options.workspacePath);
+			copyWorkspace(options.workspacePath, buildWorkspace);
+			const depMounts = options.dependencySourceDir
+				? [{ source: options.dependencySourceDir, target: "/workspace/node_modules", readOnly: true }]
+				: [];
+			// Each stage runs in a container, or in PODA's sandbox: the sealed workspace of acceptance is only read in both.
+			const runStage = (label: string, workspace: string, commands: readonly PodaVerifierCommandSpec[], acceptance: boolean): Promise<PodaSealedPhaseRun> =>
+				sandbox
+					? runSandboxStage(label, workspace, commands, { readOnly: acceptance, protectedFiles: acceptance ? loadedProtectedFiles : [] })
+					: runSealedPhaseContainer({
+							docker,
+							imageRef: image.immutableRef,
+							verificationRoot,
+							phaseLabel: label,
+							containerName: `poda-p07-5-verify-${runId}-${label}`,
+							runId: `${runId}-${label}`,
+							mounts: [{ source: workspace, target: "/workspace", readOnly: acceptance }, ...depMounts],
+							commands,
+							runnerBytes,
+							...(acceptance ? { protectedFiles: loadedProtectedFiles } : {}),
+							missionId: options.missionId,
+						});
+			const checkStage = (label: string, run: PodaSealedPhaseRun, acceptance: boolean): void => {
+				// In the sandbox the stage's own checks are already in its failures.
+				if (!sandbox) validateStageIsolation(label, run.inspect, acceptance);
+			};
+			let buildRun: PodaSealedPhaseRun | null = null;
+			if (buildCommands.length > 0) {
+				buildRun = await runStage("build", buildWorkspace, buildCommands, false);
+				stageFailures.push(...buildRun.failures.map((failure) => `build: ${failure}`));
+				checkStage("build", buildRun, false);
+				if (buildRun.exitCode !== 0) stageFailures.push(`build stage exited ${buildRun.exitCode ?? "unknown"}`);
 			}
-			if (stageFailures.length === 0) {
-				result = {
-					...acceptanceResult,
-					commands: effectiveCriteria.commands.map((command) => commandResults.get(command.id)).filter(Boolean),
-					isolation: {
-						...combinedIsolation,
-						allOtherProcessesTerminated:
-							allStageResultsPresent &&
-							stageRuns.every(
-								(run) =>
-									(run.result?.isolation as Record<string, unknown> | undefined)?.allOtherProcessesTerminated === true,
-							),
-					},
-					stagedExecution: {
-						stages: stageRuns.map((run) => ({
+			copyWholeTree(buildWorkspace, sealedBuildWorkspace);
+			// A read-only workspace mount cannot create a nested mountpoint for the
+			// read-only dependency mount; materialize the empty directory in the sealed tree.
+			if (options.dependencySourceDir && !sandbox) {
+				mkdirSync(join(sealedBuildWorkspace, "node_modules"), { recursive: true });
+			}
+			const sealedSourceManifest = buildManifest(sealedBuildWorkspace);
+			const compiledManifest = buildDistManifest(sealedBuildWorkspace);
+			const sourceManifestSha256 = manifestSha256(sealedSourceManifest);
+			const compiledManifestSha256 = manifestSha256(compiledManifest);
+			const compiledFileCount = Object.keys(compiledManifest).length;
+			if (sourceManifestSha256 !== manifestSha256(initialSourceManifest)) {
+				stageFailures.push("build stage modified source files; sealed source differs from reviewed candidate source");
+			}
+			if (compiledFileCount === 0) {
+				stageFailures.push("build stage produced no compiled artifacts under dist/");
+			}
+			evaluationWorkspace = sealedBuildWorkspace;
+			stagingEvidence = {
+				staged: true,
+				sourceManifestSha256,
+				compiledManifestSha256,
+				compiledFileCount,
+				stages: [],
+			};
+			const pushStage = (name: string, run: PodaSealedPhaseRun) => {
+				stagingEvidence = {
+					...stagingEvidence,
+					stages: [
+						...stagingEvidence.stages,
+						{
+							name,
 							containerName: run.containerName,
 							exitCode: run.exitCode,
 							containerRemoved: run.containerRemoved,
 							terminationConfirmed: run.terminationConfirmed,
-						})),
-						sourceManifestSha256,
-						compiledManifestSha256,
-					},
+							resultJsonSha256: run.result ? sha256Bytes(Buffer.from(`${JSON.stringify(run.result, null, 2)}\n`, "utf8")) : null,
+							failures: run.failures,
+						},
+					],
 				};
+			};
+			let testRun: PodaSealedPhaseRun | null = null;
+			let acceptanceRun: PodaSealedPhaseRun | null = null;
+			if (buildRun) pushStage("build", buildRun);
+			const buildAcceptable = Boolean(buildRun && buildRun.result !== null && buildRun.exitCode === 0 && stageFailures.length === 0);
+			if (buildAcceptable && testCommands.length > 0) {
+				copyWholeTree(sealedBuildWorkspace, testWorkspace);
+				testRun = await runStage("test", testWorkspace, testCommands, false);
+				stageFailures.push(...testRun.failures.map((failure) => `test: ${failure}`));
+				checkStage("test", testRun, false);
+				if (testRun.exitCode !== 0) stageFailures.push(`test stage exited ${testRun.exitCode ?? "unknown"}`);
+				pushStage("test", testRun);
+			}
+			const testsAcceptable = stageFailures.length === 0 && (!testCommands.length || Boolean(testRun && testRun.result !== null && testRun.exitCode === 0));
+			if (buildAcceptable && testsAcceptable) {
+				acceptanceRun = await runStage("acceptance", sealedBuildWorkspace, acceptanceCommands, true);
+				stageFailures.push(...acceptanceRun.failures.map((failure) => `acceptance: ${failure}`));
+				checkStage("acceptance", acceptanceRun, true);
+				if (acceptanceRun.exitCode !== 0) stageFailures.push(`acceptance stage exited ${acceptanceRun.exitCode ?? "unknown"}`);
+				pushStage("acceptance", acceptanceRun);
+			}
+			const finalCompiled = buildDistManifest(sealedBuildWorkspace);
+			const finalSource = buildManifest(sealedBuildWorkspace);
+			if (manifestSha256(finalCompiled) !== compiledManifestSha256 || manifestSha256(finalSource) !== sourceManifestSha256) {
+				stageFailures.push("sealed build artifacts changed during test or acceptance stages");
+			}
+			if (acceptanceRun) {
+				containerName = acceptanceRun.containerName;
+				exitCode = acceptanceRun.exitCode;
+				inspectSummary = acceptanceRun.inspect;
+				containerRemoved = acceptanceRun.containerRemoved;
+				leftovers = [...acceptanceRun.leftovers];
+			} else {
+				containerRemoved = true;
+				leftovers = [];
+			}
+			const stageRuns = [buildRun, testRun, acceptanceRun].filter((run): run is PodaSealedPhaseRun => run !== null);
+			const allStageResultsPresent =
+				buildRun?.result !== null &&
+				buildRun?.result !== undefined &&
+				(!testCommands.length || (testRun?.result !== null && testRun?.result !== undefined)) &&
+				acceptanceRun?.result !== null &&
+				acceptanceRun?.result !== undefined;
+			if (allStageResultsPresent && stageFailures.length === 0) {
+				const commandResults = new Map<string, unknown>();
+				for (const run of stageRuns) {
+					const commands = Array.isArray(run.result?.commands) ? (run.result?.commands as Array<Record<string, unknown>>) : [];
+					for (const entry of commands) {
+						if (entry && typeof entry.id === "string") commandResults.set(entry.id, entry);
+					}
+				}
+				const acceptanceResult = acceptanceRun?.result ?? {};
+				const acceptanceIsolation = (acceptanceResult.isolation ?? {}) as Record<string, unknown>;
+				const combinedIsolation: Record<string, unknown> = { ...acceptanceIsolation };
+				// What any stage reached counts, not only what acceptance reached: build and test ran the candidate's code too.
+				// A probe that an earlier stage did not deny, or did not report, is not denied for the verification.
+				const combinedOracleAttempts: Record<string, unknown> = { ...((acceptanceResult.oracleAttempts ?? {}) as Record<string, unknown>) };
+				for (const run of stageRuns) {
+					const isolation = (run.result?.isolation ?? {}) as Record<string, unknown>;
+					for (const probe of STAGE_DENIAL_PROBES) {
+						if (combinedIsolation[probe] === false && isolation[probe] !== false) combinedIsolation[probe] = isolation[probe] ?? null;
+					}
+					for (const [name, attempt] of Object.entries((run.result?.oracleAttempts ?? {}) as Record<string, { ok?: unknown } | null>)) {
+						if (!(attempt && attempt.ok === false)) combinedOracleAttempts[`${run.containerName}:${name}`] = attempt;
+					}
+				}
+				const allStagesRemoved = stageRuns.every((run) => run.containerRemoved);
+				const allStagesTerminated = stageRuns.every((run) => run.terminationConfirmed);
+				if (!allStagesRemoved || !allStagesTerminated) {
+					stageFailures.push("not all staged containers were positively terminated and removed");
+				}
+				if (stageFailures.length === 0) {
+					result = {
+						...acceptanceResult,
+						oracleAttempts: combinedOracleAttempts,
+						commands: effectiveCriteria.commands.map((command) => commandResults.get(command.id)).filter(Boolean),
+						isolation: {
+							...combinedIsolation,
+							// In the sandbox the Job Object ended every process of a stage: the helper says so, not the runner.
+							allOtherProcessesTerminated: sandbox
+								? stageRuns.every((run) => run.terminationConfirmed)
+								: allStageResultsPresent &&
+								stageRuns.every(
+									(run) =>
+										(run.result?.isolation as Record<string, unknown> | undefined)?.allOtherProcessesTerminated === true,
+								),
+						},
+						stagedExecution: {
+							stages: stageRuns.map((run) => ({
+								containerName: run.containerName,
+								exitCode: run.exitCode,
+								containerRemoved: run.containerRemoved,
+								terminationConfirmed: run.terminationConfirmed,
+							})),
+							sourceManifestSha256,
+							compiledManifestSha256,
+						},
+					};
+				}
+			} else {
+				stageFailures.push("one or more staged phase results were missing or withheld");
 			}
 		} else {
-			stageFailures.push("one or more staged phase results were missing or withheld");
+			copyWorkspace(options.workspacePath, candidateWorkspace);
+			const phase = await runSealedPhaseContainer({
+				docker,
+				imageRef: image.immutableRef,
+				verificationRoot,
+				phaseLabel: "candidate",
+				containerName,
+				runId,
+				mounts: [
+					{ source: candidateWorkspace, target: "/workspace", readOnly: false },
+					...(options.dependencySourceDir
+						? [{ source: options.dependencySourceDir, target: "/workspace/node_modules", readOnly: true }]
+						: []),
+				],
+				commands: effectiveCriteria.commands,
+				runnerBytes,
+				protectedFiles: loadedProtectedFiles,
+				missionId: options.missionId,
+			});
+			stageFailures.push(...phase.failures);
+			validateStageIsolation("candidate", phase.inspect, false);
+			exitCode = phase.exitCode;
+			inspectSummary = phase.inspect;
+			containerRemoved = phase.containerRemoved;
+			leftovers = [...phase.leftovers];
+			result = phase.result;
+			evaluationWorkspace = candidateWorkspace;
 		}
-	} else {
-		copyWorkspace(options.workspacePath, candidateWorkspace);
-		const phase = await runSealedPhaseContainer({
-			docker,
-			imageRef: image.immutableRef,
-			verificationRoot,
-			phaseLabel: "candidate",
-			containerName,
-			runId,
-			mounts: [
-				{ source: candidateWorkspace, target: "/workspace", readOnly: false },
-				...(options.dependencySourceDir
-					? [{ source: options.dependencySourceDir, target: "/workspace/node_modules", readOnly: true }]
-					: []),
-			],
-			commands: effectiveCriteria.commands,
-			runnerBytes,
-			protectedFiles: loadedProtectedFiles,
-			missionId: options.missionId,
-		});
-		stageFailures.push(...phase.failures);
-		validateStageIsolation("candidate", phase.inspect, false);
-		exitCode = phase.exitCode;
-		inspectSummary = phase.inspect;
-		containerRemoved = phase.containerRemoved;
-		leftovers = [...phase.leftovers];
-		result = phase.result;
-		evaluationWorkspace = candidateWorkspace;
+	} finally {
+		// One removal that fails does not keep the others from running.
+		for (const path of [...sentinels, ...(plainDependencies ? [plainDependencies] : [])]) {
+			try {
+				rmSync(path, { recursive: true, force: true });
+			} catch {
+				// What could not be removed stays in the mission folder, or the sentinel in PODA's home.
+			}
+		}
 	}
 	const resultPath = join(outDir, "result.json");
 	if (result !== null) {
@@ -1300,7 +1438,9 @@ export async function runPodaTwoPhaseVerification(options: {
 		});
 	});
 
-	const candidatePhaseRuntime: PodaCandidatePhaseRuntime = sandbox ? { runtime: "poda-sandbox", runs: sandboxPhase?.runs ?? [] } : { runtime: "docker" };
+	const candidatePhaseRuntime: PodaCandidatePhaseRuntime = sandbox
+		? { runtime: "poda-sandbox", runs: sandboxPhases.flatMap((phase) => phase.runs), probeRuns: sandboxPhases.length }
+		: { runtime: "docker" };
 	const inputPath = join(verificationRoot, "evaluator-input.json");
 	const outputPath = join(verificationRoot, "evaluator-verdict.json");
 	const input = {
@@ -1353,19 +1493,24 @@ export async function runPodaTwoPhaseVerification(options: {
 			((result.isolation as Record<string, unknown>).protectedReadable === false),
 		evaluatorDidNotExecuteCandidateCode: true,
 		candidateStdoutExcludedFromVerdict: true,
-		protectedPathsReadOnly: sandboxPhase
-			? sandboxPhase.runs.length > 0 &&
-				sandboxPhase.runs.every(
-					(run) =>
-						// The verifier folder only to read, the protected folder not at all.
-						run.granted.some((grant) => samePath(grant.path, sandboxPhase!.verifierDir) && !grant.write) &&
-						(sandboxPhase!.dependenciesDir === null || run.granted.some((grant) => samePath(grant.path, sandboxPhase!.dependenciesDir!) && !grant.write)) &&
-						!run.granted.some(
-							(grant) =>
-								isWithin(protectedDir, grant.path) ||
-								(grant.write && isWithin(sandboxPhase!.verifierDir, grant.path)) ||
-								// The approved dependencies, only to read.
-								(grant.write && sandboxPhase!.dependenciesDir !== null && isWithin(sandboxPhase!.dependenciesDir, grant.path)),
+		protectedPathsReadOnly: sandbox
+			? sandboxPhases.length > 0 &&
+				sandboxPhases.every(
+					(phase) =>
+						phase.runs.length > 0 &&
+						phase.runs.every(
+							(run) =>
+								// The verifier folder only to read, the protected folder not at all.
+								run.granted.some((grant) => samePath(grant.path, phase.verifierDir) && !grant.write) &&
+								(phase.dependenciesDir === null || run.granted.some((grant) => samePath(grant.path, phase.dependenciesDir!) && !grant.write)) &&
+								!run.granted.some(
+									(grant) =>
+										isWithin(protectedDir, grant.path) ||
+										(grant.write && isWithin(phase.verifierDir, grant.path)) ||
+										// The approved dependencies, and the sealed workspace of acceptance, only to read.
+										(grant.write && phase.dependenciesDir !== null && isWithin(phase.dependenciesDir, grant.path)) ||
+										(grant.write && phase.readOnlyWorkspace && isWithin(phase.workspace, grant.path)),
+								),
 						),
 				)
 			: inspectSummary?.mounts.some((mount) => mount.destination === "/verifier" && mount.readOnly) === true,
@@ -1382,10 +1527,14 @@ export async function runPodaTwoPhaseVerification(options: {
 	if (!containerRemoved) reasons.push("candidate phase container not removed");
 	if (leftovers.length > 0) reasons.push(`candidate phase leftovers: ${leftovers.join(",")}`);
 	if (!isolation.executorPhaseHadNoOracleMount) reasons.push("oracle/protected criteria were readable in candidate phase");
+	// What a probe of the oracle read is never denied by another field of the same result.
+	const oracleReached = Object.values((result?.oracleAttempts ?? {}) as Record<string, { ok?: unknown } | null>).some((attempt) => attempt?.ok === true);
+	if (oracleReached) reasons.push("the candidate phase reached the oracle");
 	if (!isolation.protectedPathsReadOnly) reasons.push("candidate executor mount was not read-only");
 	if (sandbox) {
-		if (!sandboxPhase || sandboxPhase.runs.length === 0) reasons.push("candidate phase did not run in PODA's sandbox");
-		else if (!sandboxPhase.runs.every((run) => run.appContainer)) reasons.push("candidate phase did not run in an AppContainer");
+		const sandboxRuns = sandboxPhases.flatMap((phase) => phase.runs);
+		if (sandboxRuns.length === 0) reasons.push("candidate phase did not run in PODA's sandbox");
+		else if (!sandboxRuns.every((run) => run.appContainer)) reasons.push("candidate phase did not run in an AppContainer");
 	} else {
 		if (inspectSummary?.networkMode !== "none") reasons.push(`candidate phase network mode ${inspectSummary?.networkMode ?? "missing"} != none`);
 		if (inspectSummary?.user !== "1000:1000") reasons.push("candidate phase did not run as uid 1000");
