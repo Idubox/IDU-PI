@@ -1278,7 +1278,7 @@ export async function runPodaTwoPhaseVerification(options: {
 					(run) =>
 						// The verifier folder only to read, the protected folder not at all.
 						run.granted.some((grant) => samePath(grant.path, sandboxPhase!.verifierDir) && !grant.write) &&
-						!run.granted.some((grant) => isWithin(protectedDir, grant.path) || (grant.write && samePath(grant.path, sandboxPhase!.verifierDir))),
+						!run.granted.some((grant) => isWithin(protectedDir, grant.path) || (grant.write && isWithin(sandboxPhase!.verifierDir, grant.path))),
 				)
 			: inspectSummary?.mounts.some((mount) => mount.destination === "/verifier" && mount.readOnly) === true,
 	};
