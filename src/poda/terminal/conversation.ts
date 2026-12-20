@@ -6,8 +6,9 @@
  * exactly as it was typed.
  */
 import { type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, resolvePodaAgent } from "./agents.js";
-import { learningSummary, readPodaDelegations } from "./learning.js";
-import type { PodaDelegationRecord } from "./delegations.js";
+import { correctedRun, learningSummary, readPodaDelegations } from "./learning.js";
+import type { PodaDelegationLedger, PodaDelegationRecord } from "./delegations.js";
+import { isCorrection } from "./intent.js";
 import { randomBytes } from "node:crypto";
 import { detectDataFloor } from "../../data-tiers.js";
 import { SPLASH_BOB_MS, SPLASH_MS } from "./duck.js";
@@ -56,6 +57,8 @@ export interface PodaConversationDeps {
 	readonly memory?: PodaProjectMemory;
 	/** PODA's record of delegations, for /aprendizaje. Optional: without it, the one in the IDU home. */
 	readonly learning?: () => readonly PodaDelegationRecord[];
+	/** Where a correction of the user is written. Optional: without it, corrections are not learned. */
+	readonly delegations?: PodaDelegationLedger;
 	readonly updates?: Pick<PodaUpdater, "feed" | "auto" | "checking" | "pending" | "state" | "item" | "check" | "setAuto" | "notes" | "preview" | "request" | "cancel" | "queued">;
 }
 
@@ -144,6 +147,10 @@ export class PodaConversation {
 	private readonly spent = new Map<string, { readonly input: number; readonly output: number; readonly cached: number }>();
 	private turn = 0;
 	private currentTurn: string | null = null;
+	/** The last turn of the orchestrator, the one a correction of the user is about. */
+	private lastOrchestratorTurn: { readonly parent: string; readonly epoch: number } | null = null;
+	/** Grows when another conversation starts (/nueva, a resumed session); /limpia keeps the conversation. */
+	private conversationEpoch = 0;
 	private cancelledTurn: string | null = null;
 	private stopping: Promise<void> | null = null;
 	/** Runs that could not be confirmed stopped. Each is said once. */
@@ -940,6 +947,7 @@ export class PodaConversation {
 		}
 		this.stopInsight();
 		this.generation += 1;
+		this.conversationEpoch += 1;
 		this.orchestratorSession = id;
 		const at = now();
 		this.host.setChat({
@@ -984,6 +992,7 @@ export class PodaConversation {
 	private newSession(config: PodaChatState["orchestrator"]): void {
 		this.stopInsight();
 		this.generation += 1;
+		this.conversationEpoch += 1;
 		this.orchestratorSession = null;
 		// A new session starts from nothing: the conversation of the old one is cleared and the duck swims again.
 		this.host.setChat({ orchestrator: config, context: null, agent: null, entries: [this.welcome(config)], fresh: true, splashAt: Date.now(), scroll: 0, scrollBase: null, viewer: null, recap: null, suggestion: null, selection: null });
@@ -1152,11 +1161,34 @@ export class PodaConversation {
 		this.host.setChat({ entries: [...this.chat.entries, ...added], pending: null });
 	}
 
+	/**
+	 * When the message says the last turn of the orchestrator went wrong, the record keeps that: it counts against the agent
+	 * whose work it was, when that is clear, also if that agent's record is written later. Only said, never acted on. Never
+	 * throws.
+	 */
+	private noteCorrection(text: string): void {
+		const last = this.lastOrchestratorTurn;
+		const ledger = this.deps.delegations;
+		if (!last || !ledger || last.epoch !== this.conversationEpoch || !isCorrection(text)) return;
+		try {
+			ledger.record({ v: 1, at: new Date().toISOString(), kind: "correction", parent: last.parent, asked: "", slot: null, words: [], needHash: "", files: 0, allowWrite: false, labels: ["corrected"] });
+			const history = this.deps.learning?.() ?? ledger.history?.() ?? readPodaDelegations();
+			// A turn where no agent worked, as far as the record says now, blames nobody: nothing is said.
+			if (!history.some((record) => record.kind === "run" && record.parent === last.parent)) return;
+			const run = correctedRun(history, last.parent);
+			this.say("system", run ? `PODA anotó tu corrección: cuenta contra ${run.ranSlot ?? run.slot}.` : "PODA anotó tu corrección. En ese turno trabajaron varios agentes, así que no cuenta contra ninguno.");
+		} catch {
+			// A correction not learned is better than a message not sent.
+		}
+	}
+
 	private askOrchestrator(text: string): void {
 		const config = this.chat.orchestrator;
 		const generation = this.generation;
+		this.noteCorrection(text);
 		const turnId = String(++this.turn);
 		this.currentTurn = turnId;
+		this.lastOrchestratorTurn = { parent: `poda-terminal:${this.terminalId}:${turnId}`, epoch: this.conversationEpoch };
 		// Anything the user said that asks for paid models only holds for what the orchestrator delegates afterwards.
 		this.host.setChat({ pending: { slot: config.cli, startedAt: Date.now(), bytes: 0 } });
 		const call: PodaOrchestratorCall = this.deps.orchestrator.send({
@@ -1211,6 +1243,8 @@ export class PodaConversation {
 	private askSpecialist(slot: string, text: string): void {
 		const startedAt = Date.now();
 		const generation = this.generation;
+		// What the user says next is about this agent, which PODA does not record: a correction then blames nobody.
+		this.lastOrchestratorTurn = null;
 		this.currentTurn = String(++this.turn);
 		this.host.setChat({ pending: { slot, startedAt, bytes: 0 } });
 		const call: PodaAgentCall = this.deps.agents.send({

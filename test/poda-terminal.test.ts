@@ -14,6 +14,7 @@ import { type PodaAgentCall, type PodaAgentInfo, type PodaAgentReply, resolvePod
 import { editPodaInput, parsePodaChatInput, podaTypedText } from "../src/poda/terminal/chat.js";
 import { cleanWorkingFolder, toolOfLine } from "../src/poda/terminal/clean-clis.js";
 import { PODA_COMMANDS } from "../src/poda/terminal/conversation.js";
+import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
 import { callDelegateTool, containedPath, PODA_DO_TOOL, runDelegateServer } from "../src/poda/terminal/delegate-server.js";
 import { buildSplash, DUCK_WIDTH, lettersWidth, splashScale, SPLASH_BOB_MS, SPLASH_MS, splashWidth } from "../src/poda/terminal/duck.js";
 import { decodeMouse, PodaInputSplitter, type PodaInputItem, type PodaMouseEvent } from "../src/poda/terminal/input.js";
@@ -70,7 +71,7 @@ interface SentToAgent {
 	readonly clean: boolean;
 }
 
-function harness(options: { readonly registered?: boolean; readonly mission?: PodaPreparedMission; readonly authorize?: PodaTerminalDeps["authorize"]; readonly agents?: readonly PodaAgentInfo[]; readonly revealFails?: boolean; readonly noInsight?: boolean; readonly updates?: PodaTerminalDeps["updates"]; readonly deferStartup?: boolean; readonly memory?: PodaTerminalDeps["memory"]; readonly clis?: ReturnType<PodaTerminalDeps["orchestrator"]["clis"]> } = {}) {
+function harness(options: { readonly registered?: boolean; readonly mission?: PodaPreparedMission; readonly authorize?: PodaTerminalDeps["authorize"]; readonly agents?: readonly PodaAgentInfo[]; readonly revealFails?: boolean; readonly noInsight?: boolean; readonly updates?: PodaTerminalDeps["updates"]; readonly deferStartup?: boolean; readonly memory?: PodaTerminalDeps["memory"]; readonly delegations?: PodaTerminalDeps["delegations"]; readonly clis?: ReturnType<PodaTerminalDeps["orchestrator"]["clis"]> } = {}) {
 	const insightAsks: (readonly { role: "user" | "assistant"; text: string }[])[] = [];
 	const insightAnswers: ((value: PodaInsight | null) => void)[] = [];
 	const fake = {
@@ -149,6 +150,7 @@ function harness(options: { readonly registered?: boolean; readonly mission?: Po
 		}),
 		...(options.updates ? { updates: options.updates } : {}),
 		...(options.memory ? { memory: options.memory } : {}),
+		...(options.delegations ? { delegations: options.delegations } : {}),
 		branch: "feat/prueba",
 		info: {
 			status: async () => ["Flota activa: default"],
@@ -3062,4 +3064,65 @@ test("PODA terminal: a session taken up again shows the context it already holds
 	while (h.chat().picker!.items[h.chat().picker!.index]!.id !== "ses_uno") await h.app.press(undefined, { name: "down" });
 	await h.app.press("\r", { name: "return" });
 	assert.equal(h.chat().context, 87_239);
+});
+
+test("PODA terminal: a correction of the user is recorded against the agent of the last turn, and only when it is one", async () => {
+	const records: PodaDelegationRecord[] = [];
+	const h = harness({ delegations: { record: (entry) => void records.push(entry), history: () => records } });
+	const worked = (turn: { terminalId?: string; turnId?: string }, slot: string, wrote: boolean): void =>
+		void records.push({ v: 1, at: new Date().toISOString(), kind: "run", parent: `poda-terminal:${turn.terminalId}:${turn.turnId}`, asked: slot, slot, ranSlot: slot, words: [], needHash: "h", files: 0, allowWrite: true, labels: [], runId: `IDU-${slot}-${records.length}`, ok: true, wrote });
+	const corrections = () => records.filter((record) => record.kind === "correction");
+	const notes = () => h.chat().entries.filter((entry) => entry.who === "PODA" && /corrección/.test(entry.text)).map((entry) => entry.text);
+
+	// The first message corrects nothing: there is no turn before it.
+	await h.say("no funciona el login");
+	worked(h.asked[0]!, "work-1", true);
+	worked(h.asked[0]!, "explore-1", false);
+	await h.orchestrate();
+	await h.say("sigue fallando, lo hiciste mal");
+	assert.equal(h.asked.length, 2, "the message still goes to the orchestrator");
+	assert.deepEqual(corrections().map((record) => [record.parent, record.labels]), [[`poda-terminal:${h.asked[0]!.terminalId}:${h.asked[0]!.turnId}`, ["corrected"]]]);
+	assert.deepEqual(notes(), ["PODA anotó tu corrección: cuenta contra work-1."]);
+
+	// Praise and questions are not corrections; a turn without agents teaches nothing.
+	worked(h.asked[1]!, "work-1", true);
+	await h.orchestrate();
+	await h.say("no está mal, ¿qué está mal en el otro archivo?");
+	worked(h.asked[2]!, "explore-1", false);
+	worked(h.asked[2]!, "consult-3", false);
+	await h.orchestrate();
+	assert.equal(corrections().length, 1);
+	await h.say("eso no era eso que pedí, está mal");
+	assert.equal(corrections().length, 2);
+	assert.match(notes().at(-1)!, /varios agentes, así que no cuenta contra ninguno/);
+	await h.orchestrate();
+	const said = notes().length;
+	await h.say("te equivocaste");
+	// Kept, in case the record of its agent comes later, but nothing is said: no agent is known to have worked.
+	assert.equal(corrections().length, 3);
+	assert.equal(notes().length, said);
+	await h.orchestrate();
+	await h.say("perfecto, ahora el login no funciona");
+	assert.equal(corrections().length, 3, "a message that approves asks for the next thing");
+
+	// /limpia keeps the conversation: a correction after it still counts.
+	await h.orchestrate();
+	worked(h.asked[5]!, "work-2", true);
+	await h.say("/limpia");
+	await h.say("no funciona");
+	assert.equal(corrections().length, 4);
+	assert.equal(notes().at(-1), "PODA anotó tu corrección: cuenta contra work-2.");
+
+	// A new conversation does not correct the old one, and neither does a message to an agent.
+	await h.orchestrate();
+	worked(h.asked[6]!, "work-2", true);
+	await h.say("/nueva");
+	await h.say("no funciona");
+	assert.equal(corrections().length, 4);
+	await h.orchestrate();
+	worked(h.asked[7]!, "work-2", true);
+	await h.say("@work-1 revisa el login");
+	await h.answer();
+	await h.say("está mal");
+	assert.equal(corrections().length, 4);
 });
