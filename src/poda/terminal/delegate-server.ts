@@ -12,8 +12,9 @@ import { getIduHome } from "../../config-defaults.js";
 import { takesExtraMcps } from "../../worker-capsule.js";
 import { filePodaProjectMemory } from "./project-memory.js";
 import { asksAboutConversations, recallText, wantsRecall, type PodaRememberedSession } from "./recall.js";
-import { cleanNotes, filePodaDelegationLedger, needHash, needKey, type PodaDelegationLabel, type PodaDelegationLedger, type PodaDelegationRecord } from "./delegations.js";
+import { cleanNotes, filePodaDelegationLedger, needHash, needKey, wordHashes, type PodaDelegationLabel, type PodaDelegationLedger, type PodaDelegationRecord } from "./delegations.js";
 import { asksForChanges } from "./intent.js";
+import { agentStandings, auditedRun, bestByRole, countDefects, overconsumption, roleOf, shortTokens, spentBy, standingNote, usualSpend, type PodaAgentStanding } from "./learning.js";
 import { PodaLineBuffer } from "./process-kill.js";
 import { idupiAgentPort, type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, type PodaArmarioTool, resolvePodaAgent } from "./agents.js";
 import { armarioLine, attributeUse, chooseArmario, chooseSkills, needWords, observeTools, predictArmario, predictSkills, readArmario, recordArmario, type ArmarioRecord } from "./armario.js";
@@ -132,6 +133,8 @@ export interface DelegateToolOptions {
 	readonly answered?: Map<string, AnsweredRequest>;
 	/** Set when the orchestrator is gone: nothing more is started. */
 	readonly closed?: { value: boolean };
+	/** Runs at work now whose profile, as idu-pi resolved it, can write. */
+	readonly writing?: { count: number };
 	/** Whether the orchestrator was already told this turn that the task needs writing, which is off. */
 	readonly hinted?: { changes: boolean };
 	/** Where every delegation is recorded. Without it, nothing is: PODA's own server and extension pass its file. */
@@ -153,6 +156,17 @@ interface TableStatus {
 	readonly busy?: ReadonlyMap<string, number>;
 	/** Delegations this turn may still start. */
 	readonly left?: number;
+	/** How each agent did lately, from PODA's record. */
+	readonly standings?: ReadonlyMap<string, PodaAgentStanding>;
+}
+
+/** The recent record, or nothing. Never throws. */
+function pastOf(options: DelegateToolOptions): readonly PodaDelegationRecord[] {
+	try {
+		return options.ledger?.history?.() ?? [];
+	} catch {
+		return [];
+	}
 }
 
 const CHANGES_OFF =
@@ -166,7 +180,13 @@ async function statusOf(options: DelegateToolOptions): Promise<TableStatus> {
 	} catch {
 		// Unknown: the listing says nothing about quota.
 	}
-	return { problems, ...(options.busy ? { busy: options.busy } : {}), left: Math.max(0, MAX_PER_TURN - (options.started?.count ?? 0)) };
+	const past = pastOf(options);
+	return {
+		problems,
+		...(options.busy ? { busy: options.busy } : {}),
+		left: Math.max(0, MAX_PER_TURN - (options.started?.count ?? 0)),
+		...(past.length ? { standings: agentStandings(past, Date.now()) } : {}),
+	};
 }
 
 /** Calls of one burst arrive together: those that come this soon after the memory was given were sent without reading it. */
@@ -212,13 +232,15 @@ function agentTable(agents: readonly PodaAgentInfo[], allowWrite: boolean, port?
 	const state = (slot: string): string => {
 		const problem = status.problems?.get(slot);
 		const busy = status.busy?.get(slot) ?? 0;
-		return `${busy > 0 ? " · working now" : ""}${problem ? (problem.blocks ? ` · unavailable: ${problem.reason}` : ` · low quota: ${problem.reason}`) : ""}`;
+		return `${busy > 0 ? " · working now" : ""}${problem ? (problem.blocks ? ` · unavailable: ${problem.reason}` : ` · low quota: ${problem.reason}`) : ""}${standingNote(status.standings?.get(slot))}`;
 	};
+	const best = status.standings ? bestByRole(agents.map((agent) => agent.slot), status.standings) : [];
 	return [
 		...(status.left !== undefined ? [`This turn can still start ${status.left} of ${MAX_PER_TURN} delegations, at most ${MAX_AT_ONCE} at once.`] : []),
 		"Agents (slot, CLI, model, what it can do):",
 		...agents.map((agent) => `${agent.slot.padEnd(11)} ${agent.harness.padEnd(12)} ${agent.model}${agent.effort ? ` · ${agent.effort}` : ""} · ${agent.canWrite ? (allowWrite ? "writes" : "writes: not allowed now") : "reads"}${state(agent.slot)}`),
 		"A role alone (work, audit, explore, design, arch, consult) picks its first slot that is available.",
+		...(best.length ? ["Learned from earlier delegations (yours to weigh, nothing is changed by it):", ...best] : []),
 		...(allowWrite ? [] : ["The user has not allowed agents that write in the folder: only the ones that read can be used. The user turns them on with /escritura."]),
 		...(port ? armarioTable(agents, port) : []),
 	].join("\n");
@@ -280,7 +302,7 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 		parent: options.parent ?? null,
 		asked: agentRef,
 		slot,
-		words: needWords(need),
+		words: wordHashes(needWords(need)),
 		needHash: needHash(need),
 		files: Array.isArray(input.files) ? input.files.length : 0,
 		allowWrite,
@@ -381,6 +403,9 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 		asked: canonicalAsked,
 		history,
 		changesOff,
+		writes: canWrite,
+		// An audit sent while work is still being written cannot say which work it reviewed.
+		writerBusy: (options.writing?.count ?? 0) > 0 || [...(options.busy?.keys() ?? [])].some((slot) => agents.find((agent) => agent.slot === slot)?.canWrite === true),
 		record: (fields) => ledger.record({ ...base(found.agent.slot, fields.labels), ...fields.run, kind: "run" }),
 		// A run that could not start gives back what it took: its place in the turn and the note it did not show.
 		unstarted: () => {
@@ -399,6 +424,53 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 	return run;
 }
 
+/**
+ * What one finished run teaches against the record: whether it spent far more than its kind usually does, and, for an audit,
+ * how many problems it found in the last work done in this screen. Said to the orchestrator and kept. Never throws.
+ */
+function learnFromPast(params: {
+	readonly options: DelegateToolOptions;
+	readonly agent: PodaAgentInfo;
+	readonly reply: { readonly ok: boolean; readonly text: string; readonly harness: string; readonly slot: string; readonly ranSlot?: string; readonly tokens: PodaDelegationRecord["tokens"] };
+	readonly startedMs: number;
+	/** What the audit was asked: it may name the work it reviews. Used here only, never kept. */
+	readonly need: string;
+	readonly writerBusy: boolean;
+}): { labels: PodaDelegationLabel[]; lines: string[]; fields: Partial<PodaDelegationRecord> } {
+	const labels: PodaDelegationLabel[] = [];
+	const lines: string[] = [];
+	const fields: { audited?: string; defects?: number } = {};
+	try {
+		const past = pastOf(params.options);
+		if (past.length === 0) return { labels, lines, fields };
+		const { reply } = params;
+		const ranSlot = reply.ranSlot ?? (reply.slot || params.agent.slot);
+		const harness = reply.harness || params.agent.harness;
+		const role = roleOf(ranSlot);
+		const usual = usualSpend(past, role, harness);
+		const ratio = reply.ok ? overconsumption(spentBy(reply), usual) : null;
+		if (ratio !== null && usual !== null) {
+			labels.push("overconsumed");
+			lines.push(`this run spent ${ratio.toFixed(1)}× what ${role} runs on ${harness} usually spend (${shortTokens(usual)} tokens). It counts against ${ranSlot}; a narrower request or files to read would cost less.`);
+		}
+		if (reply.ok && role === "audit" && !params.writerBusy) {
+			const work = auditedRun(past, params.options.parent, params.startedMs, params.need);
+			if (work?.runId) {
+				const defects = countDefects(reply.text);
+				fields.audited = work.runId;
+				fields.defects = defects;
+				if (defects > 0) {
+					labels.push("defects");
+					lines.push(`${defects} problem${defects === 1 ? "" : "s"} reported in the work of ${work.ranSlot ?? work.slot} (run ${work.runId}); counted against it.`);
+				}
+			}
+		}
+	} catch {
+		// Learning nothing from a run is better than losing its answer.
+	}
+	return { labels, lines, fields };
+}
+
 /** Starts one agent, waits for it and says what it did. Never throws. */
 async function runAgent(params: {
 	readonly options: DelegateToolOptions;
@@ -413,6 +485,9 @@ async function runAgent(params: {
 	readonly asked: readonly string[];
 	readonly history: readonly ArmarioRecord[];
 	readonly changesOff: boolean;
+	/** Whether the profile that runs can write: what idu-pi resolved, not only what the slot says. */
+	readonly writes: boolean;
+	readonly writerBusy: boolean;
 	readonly record: (fields: { readonly labels: PodaDelegationLabel[]; readonly run: Partial<PodaDelegationRecord> }) => void;
 	readonly unstarted: () => void;
 }): Promise<DelegateToolResult> {
@@ -421,9 +496,12 @@ async function runAgent(params: {
 	const inside = params.inside;
 	const canonicalAsked = params.asked;
 	const labels: PodaDelegationLabel[] = params.changesOff ? ["changes_while_write_off"] : [];
+	const startedMs = Date.now();
 	const busy = options.busy;
 	busy?.set(agent.slot, (busy.get(agent.slot) ?? 0) + 1);
+	if (params.writes && options.writing) options.writing.count += 1;
 	const release = (): void => {
+		if (params.writes && options.writing) options.writing.count = Math.max(0, options.writing.count - 1);
 		const left = (busy?.get(agent.slot) ?? 1) - 1;
 		if (left > 0) busy?.set(agent.slot, left);
 		else busy?.delete(agent.slot);
@@ -462,12 +540,27 @@ async function runAgent(params: {
 		if (reply.ranSlot && reply.ranSlot !== found.agent.slot) labels.push("rerouted");
 		let head = `${found.agent.slot} (${reply.harness || found.agent.harness} · ${reply.model || found.agent.model}) · ${Math.max(1, Math.round(reply.durationMs / 1000))} s${tokens}${reply.runId ? ` · run ${reply.runId}` : ""}`;
 		for (const note of notes) head += `\nidu-pi: ${note}`;
+		const learnedHere = learnFromPast({ options, agent, reply, startedMs, need, writerBusy: params.writerBusy });
+		labels.push(...learnedHere.labels);
+		for (const line of learnedHere.lines) head += `\nPODA: ${line}`;
 		const learned = armario ? learnFromRun({ armario, reply, slot: found.agent.slot, harness: reply.harness || found.agent.harness, words, offer, choice, asked: canonicalAsked, history, tool }) : "";
 		if (learned) head += `\n${learned}`;
 		if (params.changesOff) head = `${CHANGES_OFF}\n\n${head}`;
 		params.record({
 			labels,
-			run: { runId: reply.runId ?? null, ranSlot: reply.ranSlot ?? reply.slot, harness: reply.harness, model: reply.model, ok: reply.ok, durationMs: reply.durationMs, tokens: reply.tokens, delivered: reply.delivered ?? [], notes },
+			run: {
+				runId: reply.runId ?? null,
+				ranSlot: reply.ranSlot ?? (reply.slot || agent.slot),
+				harness: reply.harness || agent.harness,
+				model: reply.model,
+				ok: reply.ok,
+				durationMs: reply.durationMs,
+				tokens: reply.tokens,
+				delivered: reply.delivered ?? [],
+				notes,
+				wrote: params.writes,
+				...learnedHere.fields,
+			},
 		});
 		return text(`${head}\n\n${reply.text}`, !reply.ok);
 	} catch (err) {
@@ -598,7 +691,7 @@ export function podaConversationName(env: NodeJS.ProcessEnv): string {
 /** The loop of the server: one JSON object a line, in and out. Resolves when the input ends. */
 export function runDelegateServer(io: { readonly input: NodeJS.ReadableStream; readonly output: NodeJS.WritableStream; readonly options: DelegateToolOptions }): Promise<void> {
 	const active = new Set<PodaAgentCall>();
-	const options: DelegateToolOptions = { ...io.options, active, started: { count: 0 }, recalled: { at: null, needs: new Map<string, number>() }, busy: new Map(), answered: new Map(), hinted: { changes: false }, closed: { value: false } };
+	const options: DelegateToolOptions = { ...io.options, active, started: { count: 0 }, recalled: { at: null, needs: new Map<string, number>() }, busy: new Map(), answered: new Map(), hinted: { changes: false }, closed: { value: false }, writing: { count: 0 } };
 	const send = (message: object): void => void io.output.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
 	const pending = new Set<Promise<void>>();
 	const handle = async (request: Request): Promise<void> => {

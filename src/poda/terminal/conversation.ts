@@ -6,6 +6,8 @@
  * exactly as it was typed.
  */
 import { type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, resolvePodaAgent } from "./agents.js";
+import { learningSummary, readPodaDelegations } from "./learning.js";
+import type { PodaDelegationRecord } from "./delegations.js";
 import { randomBytes } from "node:crypto";
 import { detectDataFloor } from "../../data-tiers.js";
 import { SPLASH_BOB_MS, SPLASH_MS } from "./duck.js";
@@ -52,6 +54,8 @@ export interface PodaConversationDeps {
 	/** Updates of what PODA uses. Optional: without it, /actualizaciones says so. */
 	/** What PODA remembers of this project: its last orchestrator and the sessions it opened. Optional. */
 	readonly memory?: PodaProjectMemory;
+	/** PODA's record of delegations, for /aprendizaje. Optional: without it, the one in the IDU home. */
+	readonly learning?: () => readonly PodaDelegationRecord[];
 	readonly updates?: Pick<PodaUpdater, "feed" | "auto" | "checking" | "pending" | "state" | "item" | "check" | "setAuto" | "notes" | "preview" | "request" | "cancel" | "queued">;
 }
 
@@ -89,6 +93,7 @@ export const PODA_COMMANDS: readonly (readonly [string, string])[] = [
 	["/pr", "Pull requests abiertos en GitHub"],
 	["/copiar", "Copiar al portapapeles la última respuesta"],
 	["/uso", "Número de sesión, contexto, costo y consumo de los agentes"],
+	["/aprendizaje", "Lo que PODA aprendió de las delegaciones: pellizcos, auditorías, repeticiones, cómo le va a cada agente"],
 	["/recargar", "Volver a leer flota, CLIs, cambios y agentes"],
 	["/principal", "Volver a hablar con el orquestador"],
 	["/capsula", "Ver la sesión limpia"],
@@ -1085,6 +1090,9 @@ export class PodaConversation {
 					return this.say("error", message(err));
 				}
 			}
+			case "aprendizaje":
+			case "aprendido":
+				return this.say("system", learningSummary((this.deps.learning ?? readPodaDelegations)(), Date.now()));
 			case "misiones":
 				return this.host.openMissions();
 			case "claves":

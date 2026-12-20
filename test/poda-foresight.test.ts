@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { PodaAgentCall, PodaAgentInfo, PodaAgentPort, PodaAgentReply } from "../src/poda/terminal/agents.js";
 import { callDelegateTool, type DelegateToolOptions } from "../src/poda/terminal/delegate-server.js";
-import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
+import { wordHashes, type PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
 import { asksForChanges } from "../src/poda/terminal/intent.js";
 
 const AGENTS: PodaAgentInfo[] = [
@@ -79,7 +79,7 @@ test("foresight: the answer says the run and what idu-pi changed on the way for 
 	const record = records[0]!;
 	assert.deepEqual(
 		{ kind: record.kind, asked: record.asked, slot: record.slot, runId: record.runId, ranSlot: record.ranSlot, labels: record.labels, parent: record.parent, words: record.words },
-		{ kind: "run", asked: "explore", slot: "explore-1", runId: "IDU-run-1", ranSlot: "explore-3", labels: ["rerouted"], parent: "poda-terminal:t:1", words: ["mira", "ramas", "clave", "password"] },
+		{ kind: "run", asked: "explore", slot: "explore-1", runId: "IDU-run-1", ranSlot: "explore-3", labels: ["rerouted"], parent: "poda-terminal:t:1", words: wordHashes(["mira", "ramas", "clave", "password"]) },
 	);
 	assert.doesNotMatch(JSON.stringify(record), /mira las ramas|hunter22|summer2026/, "neither the request nor what a secret word announces is kept");
 });
