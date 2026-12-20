@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, 
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { derivePodaNegativeProbePassed, runPodaTwoPhaseVerification, type PodaVerifierCriteria } from "../src/poda/p07-5-two-phase-verifier.js";
+import { derivePodaNegativeProbePassed, runPodaTwoPhaseVerification, withTestsInOneProcess, type PodaVerifierCriteria } from "../src/poda/p07-5-two-phase-verifier.js";
 import { podaSandboxAvailable } from "../src/poda/sandbox/windows-sandbox.js";
 
 const skip = podaSandboxAvailable() ? false : "PODA's sandbox needs Windows and poda-sandbox.exe (pnpm build with Go)";
@@ -145,7 +145,8 @@ test("PODA's sandbox runs staged verification: build and tests on copies, accept
 			{ id: "tests", command: "node", args: ["--test", "dist/test/a.test.js"], timeoutMs: 60_000, stage: "test" },
 			{ id: "acceptance", command: "node", args: ["/verifier/accept.cjs"], timeoutMs: 30_000, stage: "acceptance" },
 		];
-		const run = (name: string, body: string) => {
+		const run = (name: string, body: string) => runWith(name, body, commands);
+		function runWith(name: string, body: string, commands: PodaVerifierCriteria["commands"]) {
 			const ws = join(root, name, "workspace");
 			for (const [file, text] of Object.entries(files(body))) {
 				mkdirSync(join(ws, file, ".."), { recursive: true });
@@ -163,7 +164,7 @@ test("PODA's sandbox runs staged verification: build and tests on copies, accept
 				dependencySourceDir: join(process.cwd(), "node_modules"),
 				isolation: "poda-sandbox",
 			});
-		};
+		}
 		const right = await run("right", "a + b");
 		assert.equal(right.passed, true, right.reasons.join("; "));
 		assert.deepEqual(right.staging?.stages.map((stage) => stage.name), ["build", "test", "acceptance"]);
@@ -175,6 +176,11 @@ test("PODA's sandbox runs staged verification: build and tests on copies, accept
 		assert.equal(right.isolation.protectedPathsReadOnly, true);
 		const tests = (right.candidatePhase.result?.commands as Array<Record<string, unknown>>).find((command) => command.id === "tests");
 		assert.match(String(tests?.sandboxAdjustment), /--test-isolation=none/);
+
+		// The protected test files of acceptance do not share a process with each other.
+		const shared = await runWith("shared", "a + b", [...commands.slice(0, 2), { id: "acceptance", command: "node", args: ["--test", "/verifier/accept.cjs", "/verifier/accept.cjs"], timeoutMs: 30_000, stage: "acceptance" }]);
+		assert.equal(shared.passed, false);
+		assert.ok(shared.reasons.some((reason) => /names exactly one test file/.test(reason)), shared.reasons.join("; "));
 
 		const wrong = await run("wrong", "a - b");
 		assert.equal(wrong.passed, false);
@@ -238,6 +244,14 @@ test("in PODA's sandbox the commands get the approved dependencies, a pnpm tree 
 	}
 });
 
+test("in PODA's sandbox node --test runs its files in one process, unless the command chose; script arguments are left alone", () => {
+	assert.deepEqual(withTestsInOneProcess(["--test", "dist/a.test.js"]), ["--test", "--test-isolation=none", "dist/a.test.js"]);
+	assert.deepEqual(withTestsInOneProcess(["--require", "./setup.cjs", "--test", "a.test.js"]), ["--require", "./setup.cjs", "--test", "--test-isolation=none", "a.test.js"]);
+	for (const chosen of [["--test", "--test-isolation=process", "a.js"], ["--experimental-test-isolation=none", "--test", "a.js"], ["script.js", "--test"], ["--", "--test"], ["a.js"]]) {
+		assert.deepEqual(withTestsInOneProcess(chosen), chosen);
+	}
+});
+
 test("the protected evaluator applies the checks of the runtime the controller names, never the one the candidate claims", () => {
 	const root = mkdtempSync(join(tmpdir(), "poda-evaluator-runtime-"));
 	try {
@@ -265,11 +279,10 @@ test("the protected evaluator applies the checks of the runtime the controller n
 		assert.equal(sandboxed.passed, true, JSON.stringify(sandboxed.reasons));
 		const leftRunning = evaluate({ runtime: "poda-sandbox", runs: [run, { ...run, processesAfterTheJobEnded: 1 }] }, { runtime: "poda-sandbox", ...denied });
 		assert.ok((leftRunning.reasons as string[]).some((reason) => /descendantsTerminated/.test(reason)));
-		// Staged: one run of each stage only probes.
-		const staged = evaluate({ runtime: "poda-sandbox", runs: [run, run, run, run], probeRuns: 3 }, { runtime: "poda-sandbox", ...denied });
-		assert.equal(staged.passed, true, JSON.stringify(staged.reasons));
-		const stagedShort = evaluate({ runtime: "poda-sandbox", runs: [run, run], probeRuns: 3 }, { runtime: "poda-sandbox", ...denied });
-		assert.ok((stagedShort.reasons as string[]).some((reason) => /sandboxRunPerCommand/.test(reason)));
+		// Probe runs are one per stage the controller recorded: without stages, a count of three is refused.
+		const inflated = evaluate({ runtime: "poda-sandbox", runs: [run, run, run, run], probeRuns: 3 }, { runtime: "poda-sandbox", ...denied });
+		assert.ok((inflated.reasons as string[]).some((reason) => /sandboxRunPerCommand/.test(reason)));
+		assert.equal(evaluate({ runtime: "poda-sandbox", runs: [run, run], probeRuns: 1 }, { runtime: "poda-sandbox", ...denied }).passed, true);
 		const loopback = evaluate({ runtime: "poda-sandbox", runs: [run, run] }, { runtime: "poda-sandbox", ...denied, loopbackReachable: true });
 		assert.ok((loopback.reasons as string[]).some((reason) => /networkDisabled/.test(reason)));
 		// The candidate says sandbox; the controller says nothing, so Docker's checks apply and fail.

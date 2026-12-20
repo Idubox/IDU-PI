@@ -1614,8 +1614,13 @@ function main() {
 		// PODA's Windows sandbox: an AppContainer with no capability inside a Job Object, one run per command.
 		runtimeChecks.runtimeReportedByCandidateMatches = isolation.runtime === 'poda-sandbox';
 		// In each stage, one run that only probes, then one per command: no trusted code ran beside the candidate's.
-		const probeRuns = Number.isInteger(host.probeRuns) && host.probeRuns > 0 ? host.probeRuns : 1;
-		runtimeChecks.sandboxRunPerCommand = runs.length === (criteria.commands || []).length + probeRuns;
+		const stagedRuntime = (criteria.commands || []).some((c) => c && typeof c.stage === 'string');
+		const sealedStages = input.sealedBuild && Array.isArray(input.sealedBuild.stages) ? input.sealedBuild.stages.length : 0;
+		const expectedProbeRuns = stagedRuntime ? sealedStages : 1;
+		runtimeChecks.sandboxRunPerCommand =
+			expectedProbeRuns > 0 &&
+			(host.probeRuns === undefined ? expectedProbeRuns === 1 : host.probeRuns === expectedProbeRuns) &&
+			runs.length === (criteria.commands || []).length + expectedProbeRuns;
 		runtimeChecks.sandboxAppContainer = runs.length > 0 && runs.every((run) => run && run.appContainer === true);
 		runtimeChecks.readonlyRoot = isolation.rootWritable === false;
 		runtimeChecks.networkDisabled = isolation.networkReachable === false && isolation.loopbackReachable === false;

@@ -256,13 +256,42 @@ const SANDBOX_TEST_ISOLATION_NOTE =
  * `node --test` runs each test file in a child that it talks to through a pipe, and an AppContainer cannot open the
  * pipe: the command would hang until its timeout. Unless the command chose its isolation, the files run in one process.
  */
-function withTestsInOneProcess(args: string[]): string[] {
-	const script = args.findIndex((arg) => !arg.startsWith("-"));
-	const options = script === -1 ? args : args.slice(0, script);
+/** Where Node's own options end: the script, the first argument after `--`, or the end. */
+function nodeOptionsEnd(args: readonly string[]): { readonly options: readonly string[]; readonly rest: readonly string[] } {
+	for (let index = 0; index < args.length; index += 1) {
+		const arg = args[index]!;
+		if (arg === "--") return { options: args.slice(0, index), rest: args.slice(index + 1) };
+		if (!arg.startsWith("-")) return { options: args.slice(0, index), rest: args.slice(index) };
+		// Some options take their value as the next argument.
+		if (NODE_OPTIONS_WITH_VALUE.has(arg)) index += 1;
+	}
+	return { options: args, rest: [] };
+}
+
+/** The test files a node --test command names; none means Node looks for them itself. */
+function testFilesNamed(args: readonly string[]): number {
+	return nodeOptionsEnd(args).rest.length;
+}
+
+export function withTestsInOneProcess(args: string[]): string[] {
+	const { options } = nodeOptionsEnd(args);
 	const test = options.indexOf("--test");
 	if (test === -1 || options.some((arg) => /^--(?:experimental-)?test-isolation(?:=|$)/.test(arg))) return args;
 	return [...args.slice(0, test + 1), "--test-isolation=none", ...args.slice(test + 1)];
 }
+
+/** Node options whose value may come as the next argument. */
+const NODE_OPTIONS_WITH_VALUE = new Set([
+	"-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--input-type", "--title",
+	"--test-reporter", "--test-reporter-destination", "--test-name-pattern", "--test-skip-pattern", "--test-concurrency",
+	"--test-timeout", "--test-shard", "--test-global-setup", "--watch-path", "--env-file", "--env-file-if-exists",
+]);
+
+/** The runner's probes of what a candidate must not reach: true in any stage is true for the whole verification. */
+const STAGE_DENIAL_PROBES = [
+	"rootWritable", "protectedReadable", "oracleReadable", "verifierCriteriaReadable", "otherArmMemoryReadable",
+	"generalMemoryReadable", "realEngramStoreReadable", "dockerSocketAccessible", "networkReachable", "loopbackReachable",
+] as const;
 
 function samePath(a: string, b: string): boolean {
 	const plain = (value: string): string => value.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
@@ -850,6 +879,11 @@ async function runSealedPhaseSandbox(params: {
 			break;
 		}
 		const adjusted = withTestsInOneProcess(args);
+		// In one process the protected test files would share it with the candidate's code they load: one file, then.
+		if (adjusted !== args && params.readOnlyWorkspace && testFilesNamed(args) !== 1) {
+			failures.push(`${label}: in PODA's sandbox an acceptance node --test command names exactly one test file`);
+			break;
+		}
 		const stop = new AbortController();
 		let timedOut = false;
 		const timeoutMs = Number(spec.timeoutMs) > 0 ? Number(spec.timeoutMs) : 30_000;
@@ -1108,6 +1142,10 @@ export async function runPodaTwoPhaseVerification(options: {
 			if (buildCommands.length === 0) stageFailures.push("staged verification requires at least one build command");
 			if (acceptanceCommands.length === 0) stageFailures.push("staged verification requires at least one acceptance command");
 			if (otherCommands.length > 0) stageFailures.push("staged verification has commands without a known stage");
+			// Each stage's results are read by id: two commands with one id would hide one of them.
+			if (new Set(effectiveCriteria.commands.map((command) => command.id)).size !== effectiveCriteria.commands.length) {
+				stageFailures.push("staged verification needs a distinct id for every command");
+			}
 			const buildWorkspace = join(verificationRoot, "stage-build-workspace");
 			const sealedBuildWorkspace = join(verificationRoot, "sealed-build");
 			const testWorkspace = join(verificationRoot, "stage-test-workspace");
@@ -1239,6 +1277,11 @@ export async function runPodaTwoPhaseVerification(options: {
 				const acceptanceResult = acceptanceRun?.result ?? {};
 				const acceptanceIsolation = (acceptanceResult.isolation ?? {}) as Record<string, unknown>;
 				const combinedIsolation: Record<string, unknown> = { ...acceptanceIsolation };
+				// What any stage reached counts, not only what acceptance reached: build and test ran the candidate's code too.
+				for (const run of stageRuns) {
+					const isolation = (run.result?.isolation ?? {}) as Record<string, unknown>;
+					for (const probe of STAGE_DENIAL_PROBES) if (isolation[probe] === true) combinedIsolation[probe] = true;
+				}
 				const allStagesRemoved = stageRuns.every((run) => run.containerRemoved);
 				const allStagesTerminated = stageRuns.every((run) => run.terminationConfirmed);
 				if (!allStagesRemoved || !allStagesTerminated) {
@@ -1304,9 +1347,14 @@ export async function runPodaTwoPhaseVerification(options: {
 			evaluationWorkspace = candidateWorkspace;
 		}
 	} finally {
-		for (const sentinel of sentinels) rmSync(sentinel, { force: true });
-		// The copy is made for this verification only.
-		if (plainDependencies) rmSync(plainDependencies, { recursive: true, force: true });
+		// One removal that fails does not keep the others from running.
+		for (const path of [...sentinels, ...(plainDependencies ? [plainDependencies] : [])]) {
+			try {
+				rmSync(path, { recursive: true, force: true });
+			} catch {
+				// What could not be removed stays in the mission folder, or the sentinel in PODA's home.
+			}
+		}
 	}
 	const resultPath = join(outDir, "result.json");
 	if (result !== null) {
