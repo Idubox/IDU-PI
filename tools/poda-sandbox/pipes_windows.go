@@ -60,9 +60,11 @@ const (
 	pipeClientAccess       = (windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE) &^ fileCreatePipeInstance
 	pipeBuffer             = 64 << 10
 	pipeInstances          = 16
-	securitySqos           = 0x00100000
-	securityIdentify       = 0x00010000
-	tokenAppContainer      = 31
+	// Clients that fail in a row before the relay gives the pipe up: one gone early is normal, a run of them is not.
+	maxConnectFailures = 64
+	securitySqos       = 0x00100000
+	securityIdentify   = 0x00010000
+	tokenAppContainer  = 31
 )
 
 // target is where a relay sends its connections, parsed once.
@@ -240,32 +242,49 @@ func (r *relay) serve() {
 	listening := r.pending
 	r.pending = 0
 	r.mu.Unlock()
+	// A refused or failed client leaves its instance waiting again, disconnected: the pipe's name never goes without
+	// an instance, where a client would find nothing and another process could take the name.
+	failures := 0
 	for listening != 0 {
 		if !r.track(listening) {
 			_ = windows.CloseHandle(listening)
 			return
 		}
 		if err := r.connect(listening); err != nil {
-			// A client gone before it was accepted ends that instance, not the relay.
-			r.release(listening)
 			if r.isClosed() {
+				r.release(listening)
 				return
 			}
-			listening = r.retryInstance()
+			// A client gone before it was accepted ends that connection, not the relay; one that keeps failing does.
+			_ = windows.DisconnectNamedPipe(listening)
+			if failures++; failures > maxConnectFailures {
+				r.failed.Add(1)
+				r.release(listening)
+				return
+			}
 			continue
 		}
-		// The connection is handled before the next instance is made: with every instance in use, the next one waits
-		// for a connection to end, and this one must not be what it waits for. The connected instance keeps the pipe.
+		failures = 0
 		if !r.fromRun(listening) {
 			r.refused.Add(1)
 			_ = windows.DisconnectNamedPipe(listening)
-			r.release(listening)
-		} else {
-			r.accepted.Add(1)
-			r.done.Add(1)
-			go r.relay(listening)
+			continue
 		}
-		listening = r.retryInstance()
+		r.accepted.Add(1)
+		// The next instance is made while this connection still holds the name. With every instance in use it waits for
+		// a connection to end, so the relay of this one starts first: it must not be what the next one waits for.
+		next, err := r.instance(false)
+		r.done.Add(1)
+		go r.relay(listening)
+		switch {
+		case err == nil:
+			listening = next
+		case errors.Is(err, windows.ERROR_PIPE_BUSY):
+			listening = r.retryInstance()
+		default:
+			r.failed.Add(1)
+			listening = 0
+		}
 	}
 }
 

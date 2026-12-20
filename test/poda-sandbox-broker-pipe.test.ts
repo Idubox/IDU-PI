@@ -183,6 +183,29 @@ test("PODA's sandbox: the broker reaches the provider only through its fixed egr
 	}
 });
 
+test("PODA's sandbox: a failing onStart stops a long run, cleans it, and reaches the caller", { skip }, async () => {
+	const dir = mkdtempSync(join(tmpdir(), "poda-onstart-"));
+	try {
+		writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
+		writeFileSync(join(dir, "forever.cjs"), "setInterval(() => {}, 1000);\n");
+		const started = Date.now();
+		await assert.rejects(
+			runInPodaSandbox({
+				args: [join(dir, "forever.cjs")],
+				cwd: dir,
+				readDirs: [dir],
+				onStart: () => {
+					throw new Error("the caller failed at start");
+				},
+			}),
+			/the caller failed at start/,
+		);
+		assert.ok(Date.now() - started < 60_000, "the run outlived its caller's error");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("the broker route sends every form of connection to the broker's name, and only those, through the relay", () => {
 	const calls: unknown[][] = [];
 	class Socket {

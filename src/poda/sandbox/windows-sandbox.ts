@@ -205,7 +205,11 @@ export async function runInPodaSandbox(run: PodaSandboxRun): Promise<PodaSandbox
 		}),
 		{ mode: 0o600 },
 	);
-	const helperRun = runHelper(helper, ["run", specPath], { ...(run.input !== undefined ? { input: run.input } : {}), ...(run.signal ? { signal: run.signal } : {}), maxOutputBytes: run.maxOutputBytes ?? 32_000_000 });
+	// A caller whose onStart fails stops its run here, so a long service never outlives the error.
+	const own = new AbortController();
+	const signal = run.signal ? AbortSignal.any([run.signal, own.signal]) : own.signal;
+	const helperRun = runHelper(helper, ["run", specPath], { ...(run.input !== undefined ? { input: run.input } : {}), signal, maxOutputBytes: run.maxOutputBytes ?? 32_000_000 });
+	let startError: { readonly error: unknown } | undefined;
 	if (run.onStart) {
 		// The helper rewrites the report with the pid once the program is inside its AppContainer.
 		let ended = false;
@@ -216,11 +220,12 @@ export async function runInPodaSandbox(run: PodaSandboxRun): Promise<PodaSandbox
 		while (!ended) {
 			const started = readReport(reportPath);
 			if (started?.pid && started.appContainer && started.exitCode === undefined) {
-				// A caller's error never leaves the run behind: it is waited for, and cleaned, like any other.
+				// A caller's error never leaves the run behind: the run is stopped, waited for and cleaned, then the error is thrown.
 				try {
 					run.onStart(started);
-				} catch {
-					// ignored: the caller learns from the result
+				} catch (error) {
+					startError = { error };
+					own.abort();
 				}
 				break;
 			}
@@ -238,6 +243,7 @@ export async function runInPodaSandbox(run: PodaSandboxRun): Promise<PodaSandbox
 		report = readReport(reportPath) ?? report;
 	}
 	if (cleaned) rmSync(runDir, { recursive: true, force: true });
+	if (startError) throw startError.error;
 	const ended = report?.exitCode !== undefined && !run.signal?.aborted;
 	return { exitCode: ended ? (result.code ?? null) : null, stdout: result.stdout, stderr: result.stderr, report, cleaned, outputOverflow: result.overflow };
 }
