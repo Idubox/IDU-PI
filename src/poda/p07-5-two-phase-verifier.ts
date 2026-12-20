@@ -268,9 +268,19 @@ function nodeOptionsEnd(args: readonly string[]): { readonly options: readonly s
 	return { options: args, rest: [] };
 }
 
-/** The test files a node --test command names; none means Node looks for them itself. */
-function testFilesNamed(args: readonly string[]): number {
-	return nodeOptionsEnd(args).rest.length;
+function runsNodeTests(args: readonly string[]): boolean {
+	return nodeOptionsEnd(args).options.includes("--test");
+}
+
+/** One file, by its own name: no pattern for Node to expand, no folder, and none left for Node to look for. */
+function namesOneTestFile(args: readonly string[], cwd: string): boolean {
+	const { rest } = nodeOptionsEnd(args);
+	if (rest.length !== 1 || /[*?[\]{}!]/.test(rest[0]!) || !/\.[cm]?js$/i.test(rest[0]!)) return false;
+	try {
+		return statSync(resolve(cwd, rest[0]!)).isFile();
+	} catch {
+		return false;
+	}
 }
 
 export function withTestsInOneProcess(args: string[]): string[] {
@@ -285,7 +295,15 @@ const NODE_OPTIONS_WITH_VALUE = new Set([
 	"-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--input-type", "--title",
 	"--test-reporter", "--test-reporter-destination", "--test-name-pattern", "--test-skip-pattern", "--test-concurrency",
 	"--test-timeout", "--test-shard", "--test-global-setup", "--watch-path", "--env-file", "--env-file-if-exists",
+	"--test-coverage-include", "--test-coverage-exclude", "--test-coverage-branches", "--test-coverage-functions",
+	"--test-coverage-lines", "--diagnostic-dir", "--report-dir", "--report-directory", "--report-filename",
+	"--report-signal", "--heapsnapshot-signal", "--cpu-prof-dir", "--cpu-prof-name", "--heap-prof-dir", "--heap-prof-name",
+	"--redirect-warnings", "--icu-data-dir", "--openssl-config", "--tls-cipher-list", "--tls-keylog", "--unhandled-rejections",
+	"--dns-result-order", "--watch-kill-signal", "--trace-event-categories", "--trace-event-file-pattern", "--allow-fs-read",
+	"--allow-fs-write", "--disable-warning", "--secure-heap", "--secure-heap-min", "--use-largepages", "--max-http-header-size",
 ]);
+// A value this list misses makes the command look like no test run: it keeps Node's isolation, hangs, and fails on its
+// timeout. It never passes in its place.
 
 /** The runner's probes of what a candidate must not reach: true in any stage is true for the whole verification. */
 const STAGE_DENIAL_PROBES = [
@@ -879,8 +897,9 @@ async function runSealedPhaseSandbox(params: {
 			break;
 		}
 		const adjusted = withTestsInOneProcess(args);
-		// In one process the protected test files would share it with the candidate's code they load: one file, then.
-		if (adjusted !== args && params.readOnlyWorkspace && testFilesNamed(args) !== 1) {
+		// In one process the protected test files would share it with the candidate's code they load: one file, then,
+		// whatever isolation the command asks for.
+		if (params.readOnlyWorkspace && runsNodeTests(args) && !namesOneTestFile(args, params.workspace)) {
 			failures.push(`${label}: in PODA's sandbox an acceptance node --test command names exactly one test file`);
 			break;
 		}
@@ -1278,9 +1297,16 @@ export async function runPodaTwoPhaseVerification(options: {
 				const acceptanceIsolation = (acceptanceResult.isolation ?? {}) as Record<string, unknown>;
 				const combinedIsolation: Record<string, unknown> = { ...acceptanceIsolation };
 				// What any stage reached counts, not only what acceptance reached: build and test ran the candidate's code too.
+				// A probe that an earlier stage did not deny, or did not report, is not denied for the verification.
+				const combinedOracleAttempts: Record<string, unknown> = { ...((acceptanceResult.oracleAttempts ?? {}) as Record<string, unknown>) };
 				for (const run of stageRuns) {
 					const isolation = (run.result?.isolation ?? {}) as Record<string, unknown>;
-					for (const probe of STAGE_DENIAL_PROBES) if (isolation[probe] === true) combinedIsolation[probe] = true;
+					for (const probe of STAGE_DENIAL_PROBES) {
+						if (combinedIsolation[probe] === false && isolation[probe] !== false) combinedIsolation[probe] = isolation[probe] ?? null;
+					}
+					for (const [name, attempt] of Object.entries((run.result?.oracleAttempts ?? {}) as Record<string, { ok?: unknown } | null>)) {
+						if (!(attempt && attempt.ok === false)) combinedOracleAttempts[`${run.containerName}:${name}`] = attempt;
+					}
 				}
 				const allStagesRemoved = stageRuns.every((run) => run.containerRemoved);
 				const allStagesTerminated = stageRuns.every((run) => run.terminationConfirmed);
@@ -1290,6 +1316,7 @@ export async function runPodaTwoPhaseVerification(options: {
 				if (stageFailures.length === 0) {
 					result = {
 						...acceptanceResult,
+						oracleAttempts: combinedOracleAttempts,
 						commands: effectiveCriteria.commands.map((command) => commandResults.get(command.id)).filter(Boolean),
 						isolation: {
 							...combinedIsolation,

@@ -178,9 +178,15 @@ test("PODA's sandbox runs staged verification: build and tests on copies, accept
 		assert.match(String(tests?.sandboxAdjustment), /--test-isolation=none/);
 
 		// The protected test files of acceptance do not share a process with each other.
-		const shared = await runWith("shared", "a + b", [...commands.slice(0, 2), { id: "acceptance", command: "node", args: ["--test", "/verifier/accept.cjs", "/verifier/accept.cjs"], timeoutMs: 30_000, stage: "acceptance" }]);
-		assert.equal(shared.passed, false);
-		assert.ok(shared.reasons.some((reason) => /names exactly one test file/.test(reason)), shared.reasons.join("; "));
+		for (const [name, args] of [
+			["shared", ["--test", "/verifier/accept.cjs", "/verifier/accept.cjs"]],
+			["chosen", ["--test", "--test-isolation=none", "/verifier/accept.cjs", "/verifier/accept.cjs"]],
+			["pattern", ["--test", "/verifier/*.cjs"]],
+		] as const) {
+			const shared = await runWith(name, "a + b", [...commands.slice(0, 2), { id: "acceptance", command: "node", args: [...args], timeoutMs: 30_000, stage: "acceptance" }]);
+			assert.equal(shared.passed, false, name);
+			assert.ok(shared.reasons.some((reason) => /names exactly one test file/.test(reason)), `${name}: ${shared.reasons.join("; ")}`);
+		}
 
 		const wrong = await run("wrong", "a - b");
 		assert.equal(wrong.passed, false);
@@ -247,6 +253,7 @@ test("in PODA's sandbox the commands get the approved dependencies, a pnpm tree 
 test("in PODA's sandbox node --test runs its files in one process, unless the command chose; script arguments are left alone", () => {
 	assert.deepEqual(withTestsInOneProcess(["--test", "dist/a.test.js"]), ["--test", "--test-isolation=none", "dist/a.test.js"]);
 	assert.deepEqual(withTestsInOneProcess(["--require", "./setup.cjs", "--test", "a.test.js"]), ["--require", "./setup.cjs", "--test", "--test-isolation=none", "a.test.js"]);
+	assert.deepEqual(withTestsInOneProcess(["--diagnostic-dir", ".", "--test", "a.test.js"]), ["--diagnostic-dir", ".", "--test", "--test-isolation=none", "a.test.js"]);
 	for (const chosen of [["--test", "--test-isolation=process", "a.js"], ["--experimental-test-isolation=none", "--test", "a.js"], ["script.js", "--test"], ["--", "--test"], ["a.js"]]) {
 		assert.deepEqual(withTestsInOneProcess(chosen), chosen);
 	}
