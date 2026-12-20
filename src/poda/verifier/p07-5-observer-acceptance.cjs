@@ -583,6 +583,8 @@ function runScenario(name, scenario, candidatePath, workerPath, observationPath)
 					timedOut,
 					stdoutBytes: Buffer.byteLength(stdout),
 					stderrBytes: Buffer.byteLength(stderr),
+					// For the operator only, when a worker gives no result: never part of the verdict.
+					stderrTail: matching.length === 1 ? '' : stderr.slice(-600),
 					structuredResultMarkers: markerCount,
 					workerTokenMatched: markerCount === 1 && candidateResult !== null,
 				},

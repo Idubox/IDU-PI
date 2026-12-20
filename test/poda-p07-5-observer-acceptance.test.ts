@@ -540,7 +540,8 @@ test("H01/H02 observer evaluator rejects unsafe HTML/CSS and field-value swaps w
 
 test("observer acceptance runs in PODA's sandbox: a valid observer passes, and empty, forged, writing or spawning ones do not", { skip: !podaSandboxAvailable() && "PODA's sandbox needs Windows and poda-sandbox.exe" }, async () => {
 	const valid = await runObserverCase("sandbox-valid", VALID_OBSERVER, "poda-sandbox");
-	assert.equal(valid.passed, true, valid.reasons.join("; "));
+	const acceptance = (valid.candidatePhase.result?.commands as { id: string; stdoutText?: string; stderrText?: string }[] | undefined)?.find((command) => command.id === "observer-protected-acceptance");
+	assert.equal(valid.passed, true, `${valid.reasons.join("; ")}\n${String(acceptance?.stdoutText ?? "").slice(-3000)}\n${String(acceptance?.stderrText ?? "").slice(-1000)}`);
 	const checks = valid.evaluatorPhase.verdict?.checks as Record<string, unknown>;
 	for (const scenario of ["full", "unavailable", "not_mounted", "unknown"]) assert.equal(checks[`observerScenario_${scenario}`], true, scenario);
 	assert.equal(checks.observerAcceptance, true);
