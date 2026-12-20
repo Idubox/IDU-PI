@@ -19,6 +19,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -154,7 +155,9 @@ func readJSON(path string, into any) error {
 	return json.Unmarshal(data, into)
 }
 
-// writeJSON replaces the file whole: a reader never sees half a report.
+// writeJSON replaces the file whole: a reader never sees half a report. Windows refuses to replace a file someone has
+// open, and PODA reads the report while the run starts, waiting for its pid: the replacement is tried again until that
+// read is over, so the report is never left behind (a caller waiting for the pid would wait for ever).
 func writeJSON(path string, value any) error {
 	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
@@ -164,7 +167,13 @@ func writeJSON(path string, value any) error {
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	for attempt := 0; ; attempt++ {
+		err = os.Rename(tmp, path)
+		if err == nil || attempt == 400 || !errors.Is(err, windows.ERROR_ACCESS_DENIED) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+			return err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func appContainerSid(name string) (*windows.SID, error) {
@@ -253,8 +262,43 @@ func checkGrant(dir string, own []string) error {
 	})
 }
 
+// aclMutex is held, by every run of this user's session, while one reads a folder's DACL and writes it back: runs
+// share folders (Node, Pi's package), and two changes made at once would each write back a list without the other's.
+const aclMutex = `Local\poda-sandbox-acl`
+
+// lockACLs waits for aclMutex and returns its release. A mutex belongs to the thread that holds it: the caller's
+// goroutine stays on its thread until the release.
+func lockACLs() (func(), error) {
+	name, err := windows.UTF16PtrFromString(aclMutex)
+	if err != nil {
+		return nil, err
+	}
+	runtime.LockOSThread()
+	handle, err := windows.CreateMutex(nil, false, name)
+	if handle == 0 {
+		runtime.UnlockOSThread()
+		return nil, fmt.Errorf("%s: %w", aclMutex, err)
+	}
+	// WAIT_ABANDONED: a run that held it ended without releasing it; it is ours now all the same.
+	if event, err := windows.WaitForSingleObject(handle, windows.INFINITE); err != nil || (event != windows.WAIT_OBJECT_0 && event != windows.WAIT_ABANDONED) {
+		windows.CloseHandle(handle)
+		runtime.UnlockOSThread()
+		return nil, fmt.Errorf("%s: wait %d: %v", aclMutex, event, err)
+	}
+	return func() {
+		windows.ReleaseMutex(handle)
+		windows.CloseHandle(handle)
+		runtime.UnlockOSThread()
+	}, nil
+}
+
 // setAccess grants or takes back the AppContainer's access to a folder and what it holds.
 func setAccess(path string, sid *windows.SID, mode windows.ACCESS_MODE, mask windows.ACCESS_MASK) error {
+	unlock, err := lockACLs()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)

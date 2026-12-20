@@ -118,6 +118,32 @@ test("a run that is stopped ends at once and still takes back what it granted", 
 	}
 });
 
+test("runs that share a folder keep each other's grants: changes to its access list never overwrite one another", { skip }, async () => {
+	const box = sandbox();
+	const shared = join(box.root, "shared");
+	mkdirSync(shared);
+	// Enough files that writing the list down the folder takes a while, as it does for Pi's package.
+	for (let index = 0; index < 400; index++) writeFileSync(join(shared, `f${index}.txt`), "x");
+	writeFileSync(join(shared, "read.cjs"), "setTimeout(() => { require('node:fs').readFileSync(__dirname + '/f0.txt'); console.log('read'); }, 300);");
+	try {
+		const runs = await Promise.all(
+			Array.from({ length: 6 }, (_, index) => {
+				const rw = join(box.root, `rw${index}`);
+				mkdirSync(rw);
+				return runInPodaSandbox({ args: [join(shared, "read.cjs")], cwd: rw, readDirs: [shared], writeDirs: [rw], signal: AbortSignal.timeout(120_000), iduHome: box.iduHome });
+			}),
+		);
+		for (const run of runs) {
+			assert.equal(run.exitCode, 0, run.stderr);
+			assert.equal(run.stdout.trim(), "read");
+			assert.equal(run.cleaned, true);
+			assert.equal(grantedTo(shared, run.report!.sid), false);
+		}
+	} finally {
+		box.cleanup();
+	}
+});
+
 test("a folder with a link or junction in it is never granted, nor one that holds the user's home", { skip }, async () => {
 	const box = sandbox();
 	const given = join(box.root, "given");

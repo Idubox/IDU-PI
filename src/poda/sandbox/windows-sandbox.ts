@@ -8,7 +8,10 @@
  * - Node must be PODA's own copy: an installer's node.exe is not readable by an AppContainer.
  * - Paths are not resolved through their parents (`--preserve-symlinks`): the container may not read `C:\`.
  * - A child process takes files, not pipes, as its standard input and output: Node names its pipes where an
- *   AppContainer may not create them, and waits forever. `node --test` runs with `--test-isolation=none` for that.
+ *   AppContainer may not create them, and waits forever. `node --test` runs with `--test-isolation=none` for that, and
+ *   sandbox-node.ts gives every Node of a run files in place of those pipes.
+ * - Git for Windows' bash and its tools do not start (their runtime fails inside an AppContainer): an agent's shell is
+ *   poda-sh, built from tools/poda-sh.
  * - A child process needs LOCALAPPDATA in its environment, or Windows refuses to start it.
  */
 import { spawn } from "node:child_process";
@@ -22,6 +25,7 @@ import { getIduHome } from "../../config-defaults.js";
 export const SANDBOX_NODE_FLAGS = ["--preserve-symlinks", "--preserve-symlinks-main"] as const;
 
 const HELPER_BUILT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "bin", "poda-sandbox.exe");
+const SHELL_BUILT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "bin", "poda-sh.exe");
 
 /** The helper, if this copy of PODA has one: built by `pnpm build` on Windows where Go is installed. */
 export function podaSandboxHelper(): string | null {
@@ -32,6 +36,13 @@ export function podaSandboxHelper(): string | null {
 
 export function podaSandboxAvailable(): boolean {
 	return process.platform === "win32" && podaSandboxHelper() !== null;
+}
+
+/** poda-sh, the shell an agent gets in the sandbox, if this copy of PODA has one: built with the helper. */
+export function podaSandboxShell(): string | null {
+	const configured = process.env.PODA_SANDBOX_SHELL;
+	if (configured) return existsSync(configured) ? configured : null;
+	return existsSync(SHELL_BUILT) ? SHELL_BUILT : null;
 }
 
 function sandboxHome(iduHome: string): string {
@@ -50,6 +61,24 @@ export function prepareSandboxNode(iduHome: string = getIduHome()): string {
 	mkdirSync(dir, { recursive: true });
 	const partial = `${target}.${process.pid}.partial`;
 	copyFileSync(process.execPath, partial);
+	renameSync(partial, target);
+	return target;
+}
+
+/**
+ * PODA's copy of poda-sh, in a folder of its own that a run is given to read, as its Node is: the run never reads the
+ * folder PODA itself runs from. Copied again when it changes.
+ */
+export function prepareSandboxShell(iduHome: string = getIduHome()): string {
+	const shell = podaSandboxShell();
+	if (!shell) throw new Error("PODA's sandbox shell is missing: poda-sh.exe is built with the helper (pnpm build with Go installed).");
+	const { size, mtimeMs } = statSync(shell);
+	const dir = join(sandboxHome(iduHome), "shell", `${size}-${Math.trunc(mtimeMs)}`);
+	const target = join(dir, "poda-sh.exe");
+	if (existsSync(target) && statSync(target).size === size) return target;
+	mkdirSync(dir, { recursive: true });
+	const partial = `${target}.${process.pid}.partial`;
+	copyFileSync(shell, partial);
 	renameSync(partial, target);
 	return target;
 }
@@ -100,6 +129,8 @@ export interface PodaSandboxRun {
 	readonly onStart?: (report: PodaSandboxReport) => void;
 	/** Output kept, per stream. */
 	readonly maxOutputBytes?: number;
+	/** Each piece of the program's standard output as it comes, besides what is kept for the result. */
+	readonly onStdout?: (chunk: Buffer) => void;
 	readonly iduHome?: string;
 }
 
@@ -136,7 +167,7 @@ function readReport(path: string): PodaSandboxReport | null {
 	}
 }
 
-function runHelper(helper: string, args: readonly string[], options: { readonly input?: string; readonly signal?: AbortSignal; readonly maxOutputBytes: number }): Promise<{ readonly code: number | null; readonly stdout: string; readonly stderr: string; readonly overflow: boolean }> {
+function runHelper(helper: string, args: readonly string[], options: { readonly input?: string; readonly signal?: AbortSignal; readonly maxOutputBytes: number; readonly onStdout?: (chunk: Buffer) => void }): Promise<{ readonly code: number | null; readonly stdout: string; readonly stderr: string; readonly overflow: boolean }> {
 	return new Promise((finish, fail) => {
 		const child = spawn(helper, [...args], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
 		const out: Buffer[] = [];
@@ -146,6 +177,11 @@ function runHelper(helper: string, args: readonly string[], options: { readonly 
 		child.stdout.on("data", (chunk: Buffer) => {
 			if (outBytes < options.maxOutputBytes) out.push(chunk.subarray(0, options.maxOutputBytes - outBytes));
 			outBytes += chunk.length;
+			try {
+				options.onStdout?.(chunk);
+			} catch {
+				// A caller's error never stops the run's output from being read.
+			}
 		});
 		child.stderr.on("data", (chunk: Buffer) => {
 			if (errBytes < options.maxOutputBytes) err.push(chunk.subarray(0, options.maxOutputBytes - errBytes));
@@ -208,7 +244,7 @@ export async function runInPodaSandbox(run: PodaSandboxRun): Promise<PodaSandbox
 	// A caller whose onStart fails stops its run here, so a long service never outlives the error.
 	const own = new AbortController();
 	const signal = run.signal ? AbortSignal.any([run.signal, own.signal]) : own.signal;
-	const helperRun = runHelper(helper, ["run", specPath], { ...(run.input !== undefined ? { input: run.input } : {}), signal, maxOutputBytes: run.maxOutputBytes ?? 32_000_000 });
+	const helperRun = runHelper(helper, ["run", specPath], { ...(run.input !== undefined ? { input: run.input } : {}), signal, maxOutputBytes: run.maxOutputBytes ?? 32_000_000, ...(run.onStdout ? { onStdout: run.onStdout } : {}) });
 	let startError: { readonly error: unknown } | undefined;
 	if (run.onStart) {
 		// The helper rewrites the report with the pid once the program is inside its AppContainer.
