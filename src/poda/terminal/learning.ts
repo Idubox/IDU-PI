@@ -3,7 +3,7 @@
  * how each agent has done lately, and what auditors found in the work of others. Pure views over the record: nothing here
  * starts, moves or allows anything. The orchestrator is told, and decides.
  */
-import type { PodaDelegationLabel, PodaDelegationRecord } from "./delegations.js";
+import type { PodaDelegationLabel, PodaDelegationRecord, PodaShadowChoice } from "./delegations.js";
 
 export { readPodaDelegations } from "./delegations.js";
 
@@ -188,6 +188,35 @@ export interface PodaAgentStanding {
 	readonly defects: number;
 	/** Runs of it the user said were wrong. */
 	readonly corrected: number;
+	/** The Beta behind `chance`: runs that went well and those that did not, recent ones weighing more, from 1 and 1. */
+	readonly alpha: number;
+	readonly beta: number;
+}
+
+/** A run went well: it answered, within what is usual, nothing found by an auditor and not corrected by the user. */
+function wentWell(record: PodaDelegationRecord, defects: ReadonlyMap<string, number>, corrected: ReadonlySet<PodaDelegationRecord>): boolean {
+	const found = record.runId ? (defects.get(record.runId) ?? 0) : 0;
+	return record.ok === true && !record.labels.includes("overconsumed") && found === 0 && !corrected.has(record);
+}
+
+/** What the shadow choice would have done lately, as /aprendizaje says it; nothing when it never had a choice. */
+function shadowLines(history: readonly PodaDelegationRecord[], lately: readonly PodaDelegationRecord[]): string[] {
+	const even = lately.filter((record) => record.kind === "run" && record.shadow);
+	if (even.length === 0) return [];
+	const defects = defectsByRun(history);
+	const corrected = correctedRuns(history);
+	// Where PODA would choose: requests for a role. And judged only where the agent asked for is the one that worked: a run
+	// idu-pi gave to another says nothing of the choice.
+	const decided = even.filter((record) => record.shadow!.byRole && (record.ranSlot ?? record.slot) === record.slot);
+	const agreed = decided.filter((record) => record.shadow!.pick === record.slot);
+	const differed = decided.filter((record) => record.shadow!.pick !== record.slot);
+	const well = (records: readonly PodaDelegationRecord[]): number => records.filter((record) => wentWell(record, defects, corrected)).length;
+	return [
+		"",
+		"Elección en sombra (PODA anota a quién habría elegido entre agentes parejos; todavía no cambia nada):",
+		`· ${even.length} veces había agentes parejos; en ${decided.length} se pidió un rol, donde PODA elegiría. Habría elegido el mismo agente en ${agreed.length}.`,
+		`· Cuando coincidieron salieron bien ${well(agreed)} de ${agreed.length}; cuando no, ${well(differed)} de ${differed.length}.`,
+	];
 }
 
 /** How each agent did lately, by the slot that really ran. */
@@ -203,7 +232,7 @@ export function agentStandings(history: readonly PodaDelegationRecord[], nowMs: 
 		const found = record.runId ? (defects.get(record.runId) ?? 0) : 0;
 		const pinched = record.labels.includes("overconsumed");
 		const wrong = corrected.has(record);
-		const good = record.ok === true && !pinched && found === 0 && !wrong;
+		const good = wentWell(record, defects, corrected);
 		const weight = 0.5 ** (age / HALF_LIFE_DAYS);
 		const entry = tally.get(slot) ?? { runs: 0, good: 0, a: 1, b: 1, spent: [], overconsumed: 0, defects: 0, corrected: 0 };
 		entry.runs += 1;
@@ -228,6 +257,8 @@ export function agentStandings(history: readonly PodaDelegationRecord[], nowMs: 
 			overconsumed: entry.overconsumed,
 			defects: entry.defects,
 			corrected: entry.corrected,
+			alpha: entry.a,
+			beta: entry.b,
 		});
 	}
 	return standings;
@@ -242,6 +273,92 @@ export function shortTokens(value: number): string {
 
 /** Runs an agent needs lately before what it did is said. */
 const MIN_RUNS_TO_SAY = 3;
+/** Agents of a role whose chances are closer than this are even: neither is clearly better. */
+export const TIE_MARGIN = 0.15;
+
+/**
+ * Where the agent asked for and others of its role are even, the one PODA would choose: each one's chance is drawn from what
+ * it did (Thompson sampling), so the better one wins more often and the other still gets some runs, and PODA notices if it
+ * gets better. Only agents of the same role that can do the same (write or only read), that are not blocked and that PODA
+ * knows well enough. Null when nothing is even. Recorded in shadow: it changes nothing.
+ */
+export function shadowChoice(params: {
+	readonly chosen: { readonly slot: string; readonly canWrite: boolean };
+	readonly agents: readonly { readonly slot: string; readonly canWrite: boolean }[];
+	readonly standings: ReadonlyMap<string, PodaAgentStanding>;
+	readonly problems?: ReadonlyMap<string, { readonly blocks: boolean }>;
+	readonly byRole: boolean;
+	readonly random?: () => number;
+}): PodaShadowChoice | null {
+	const role = roleOf(params.chosen.slot);
+	const known = params.agents.filter((agent) => {
+		const standing = params.standings.get(agent.slot);
+		return roleOf(agent.slot) === role && agent.canWrite === params.chosen.canWrite && params.problems?.get(agent.slot)?.blocks !== true && standing !== undefined && standing.runs >= MIN_RUNS_TO_SAY;
+	});
+	const chosen = params.standings.get(params.chosen.slot);
+	if (!chosen || !known.some((agent) => agent.slot === params.chosen.slot)) return null;
+	const best = Math.max(...known.map((agent) => params.standings.get(agent.slot)!.chance));
+	// One clearly better than the agent asked for: that is a choice to say, not a draw.
+	if (best - chosen.chance >= TIE_MARGIN) return null;
+	const even = known.filter((agent) => best - params.standings.get(agent.slot)!.chance < TIE_MARGIN);
+	if (even.length < 2) return null;
+	const random = params.random ?? Math.random;
+	let pick = even[0]!.slot;
+	let top = -1;
+	for (const agent of even) {
+		const standing = params.standings.get(agent.slot)!;
+		const draw = sampleBeta(standing.alpha, standing.beta, random);
+		if (draw > top) {
+			top = draw;
+			pick = agent.slot;
+		}
+	}
+	return { among: even.map((agent) => agent.slot), pick, byRole: params.byRole };
+}
+
+/**
+ * Whether the agent asked for could be even with another of its role, whichever of them turn out blocked: another one PODA
+ * knows, that can do the same, within the margin of it. Without that, nothing is drawn and quota need not be read.
+ */
+export function couldBeEven(params: {
+	readonly chosen: { readonly slot: string; readonly canWrite: boolean };
+	readonly agents: readonly { readonly slot: string; readonly canWrite: boolean }[];
+	readonly standings: ReadonlyMap<string, PodaAgentStanding>;
+}): boolean {
+	const chosen = params.standings.get(params.chosen.slot);
+	if (!chosen || chosen.runs < MIN_RUNS_TO_SAY) return false;
+	const role = roleOf(params.chosen.slot);
+	return params.agents.some((agent) => {
+		const standing = params.standings.get(agent.slot);
+		return agent.slot !== params.chosen.slot && roleOf(agent.slot) === role && agent.canWrite === params.chosen.canWrite && standing !== undefined && standing.runs >= MIN_RUNS_TO_SAY && Math.abs(standing.chance - chosen.chance) < TIE_MARGIN;
+	});
+}
+
+/** A draw from Beta(a, b): two Gamma draws. */
+export function sampleBeta(a: number, b: number, random: () => number = Math.random): number {
+	if (!(a > 0 && b > 0 && Number.isFinite(a) && Number.isFinite(b))) return 0.5;
+	const x = sampleGamma(a, random);
+	const y = sampleGamma(b, random);
+	return x + y > 0 ? x / (x + y) : 0.5;
+}
+
+/** A draw from Gamma(shape, 1), by Marsaglia and Tsang; below 1, from Gamma(shape + 1). */
+function sampleGamma(shape: number, random: () => number): number {
+	if (shape < 1) return sampleGamma(shape + 1, random) * Math.pow(Math.max(random(), Number.MIN_VALUE), 1 / shape);
+	const d = shape - 1 / 3;
+	const c = 1 / Math.sqrt(9 * d);
+	// Bounded: a random source that never gives a usable draw ends at the mean instead of looping.
+	for (let tries = 0; tries < 1000; tries++) {
+		// A normal draw, by Box and Muller.
+		const x = Math.sqrt(-2 * Math.log(Math.max(random(), Number.MIN_VALUE))) * Math.cos(2 * Math.PI * random());
+		let v = 1 + c * x;
+		if (v <= 0) continue;
+		v = v * v * v;
+		const u = Math.max(random(), Number.MIN_VALUE);
+		if (Math.log(u) < 0.5 * x * x + d - d * v + d * Math.log(v)) return d * v;
+	}
+	return shape;
+}
 
 /** What PODA learned of one agent, for the listing, or "" when it knows too little. */
 export function standingNote(standing: PodaAgentStanding | undefined): string {
@@ -266,7 +383,7 @@ export function bestByRole(slots: readonly string[], standings: ReadonlyMap<stri
 		if (known.length < 2) continue;
 		const sorted = [...known].sort((a, b) => b.chance - a.chance);
 		const [best, next] = sorted;
-		if (best!.chance - next!.chance < 0.15) continue;
+		if (best!.chance - next!.chance < TIE_MARGIN) continue;
 		lines.push(`${role}: ${best!.slot} has gone best lately (${best!.good} of ${best!.runs} went well).`);
 	}
 	return lines;
@@ -316,6 +433,7 @@ export function learningSummary(history: readonly PodaDelegationRecord[], nowMs:
 		known,
 	);
 	if (best.length) lines.push("", "Lo que el orquestador ve al elegir:", ...best.map((line) => `· ${line}`));
+	lines.push(...shadowLines(history, lately));
 	lines.push("", "Nada de esto cambia a quién se envía ni qué se permite: el orquestador lo ve y decide.");
 	return lines.join("\n");
 }

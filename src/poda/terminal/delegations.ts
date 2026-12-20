@@ -63,6 +63,17 @@ export interface PodaDelegationRecord {
 	/** For an audit: the run of the work it reviewed, and the problems it reported in it. */
 	readonly audited?: string;
 	readonly defects?: number;
+	/** Where agents of the role were close: the one PODA would have chosen. Recorded only, never acted on (shadow mode). */
+	readonly shadow?: PodaShadowChoice;
+}
+
+export interface PodaShadowChoice {
+	/** The agents of the role close enough to choose between, the one asked for among them. */
+	readonly among: readonly string[];
+	/** The one PODA would have sent the task to. */
+	readonly pick: string;
+	/** The orchestrator asked for a role, not one agent: only then would PODA choose, once it is allowed to. */
+	readonly byRole: boolean;
 }
 
 export interface PodaDelegationLedger {
