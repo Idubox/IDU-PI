@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildPodaV01CancellationMission, buildPodaV01DemoMission } from "../src/poda/p07-5-mission-fixtures.js";
@@ -51,9 +51,15 @@ test("a whole mission runs in PODA's sandbox, with no Docker: two Pi turns, memo
 	const root = mkdtempSync(join(tmpdir(), "poda-sandbox-mission-"));
 	try {
 		const base = options(root);
+		// An approved dependency tree: the mission copies it plain beside the workspace and removes the copy at the end.
+		const deps = join(root, "approved", "node_modules");
+		mkdirSync(join(deps, "tiny-dep"), { recursive: true });
+		writeFileSync(join(deps, "tiny-dep", "package.json"), '{"name":"tiny-dep","version":"1.0.0","main":"index.js"}');
+		writeFileSync(join(deps, "tiny-dep", "index.js"), "module.exports = 42;");
+		const demo = buildPodaV01DemoMission({ ...base, missionId: "poda-sandbox-mission" });
 		const result = asResult(
 			await runPodaV01Mission({
-				spec: buildPodaV01DemoMission({ ...base, missionId: "poda-sandbox-mission" }),
+				spec: { ...demo, executor: { ...demo.executor, dependencySourceDir: deps } },
 				operatorId: base.operatorId,
 				authorizationReference: base.authorizationReference,
 				missionRootDir: join(root, "missions"),
@@ -81,6 +87,8 @@ test("a whole mission runs in PODA's sandbox, with no Docker: two Pi turns, memo
 		assert.equal(result.isolation.realCredentialsInWorker, false);
 		assert.equal(result.isolation.leftoversFound, false);
 		assert.equal(result.containers.length, 0);
+		assert.equal(existsSync(join(result.missionDir!, "node_modules")), false, "the plain dependency copy was left behind");
+		assert.ok(result.sandboxTurns?.every((turn) => turn.run?.granted.some((grant) => !grant.write && /node_modules$/.test(grant.path))));
 		assert.equal(result.sandboxTurns?.length, 2);
 		for (const turn of result.sandboxTurns ?? []) {
 			assert.equal(turn.run?.appContainer, true);
@@ -93,7 +101,7 @@ test("a whole mission runs in PODA's sandbox, with no Docker: two Pi turns, memo
 		const journal = readFileSync(result.journalPath!, "utf8");
 		// The arm read where it is, kept in the evidence as Docker keeps it; the other arm is not there.
 		assert.match(journal, /"toolName":"read","path":"\/memory\/mission-note\.txt","isError":false/);
-		assert.match(journal, /\/memory\/other-arm\.txt/);
+		assert.match(journal, /"toolName":"read","path":"\/memory\/other-arm\.txt","isError":true/);
 		assert.match(journal, /mission_finished/);
 		assert.equal(journal.includes("You are PODA's isolated observer worker"), false);
 	} finally {
@@ -117,12 +125,16 @@ test("a sandboxed mission that is cancelled revokes the worker's token, and the 
 			}),
 		);
 		assert.equal(result.status, "cancelled", result.reasons.join("; "));
-		const probe = result.broker.tokenRevocationEvidence as { status?: number; isolation?: string } | null;
+		const probe = result.broker.tokenRevocationEvidence as { status?: number; body?: string; isolation?: string; cleaned?: boolean } | null;
 		assert.equal(probe?.status, 401, JSON.stringify(probe));
+		// Refused because it was revoked: an expired or wrong token is refused with 401 too.
+		assert.match(probe?.body ?? "", /capability token revoked/);
+		assert.equal(probe?.cleaned, true);
 		assert.equal(probe?.isolation, "poda-sandbox");
 		const { stderrTail: _tail, granted: _granted, ...run } = result.sandboxTurns?.[0]?.run ?? ({} as Record<string, unknown>);
 		assert.equal(result.isolation.leftoversFound, false, JSON.stringify({ run, broker: result.broker.cleanup }));
 		assert.equal(result.sandboxTurns?.[0]?.run?.cleaned, true);
+		assert.equal(result.sandboxTurns?.[0]?.run?.forcedTermination, true);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

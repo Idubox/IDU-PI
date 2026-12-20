@@ -838,7 +838,8 @@ async function runPodaWorkUnitChecksInSandbox(options: PodaWorkUnitCheckOptions)
 				NODE_OPTIONS: SANDBOX_NODE_FLAGS.join(" "),
 				PATH: "",
 			},
-			readDirs: [options.workspacePath, options.dependencySourceDir, probeDir],
+			// No dependencies is no grant: the sandbox refuses an empty folder name.
+			readDirs: [options.workspacePath, ...(options.dependencySourceDir ? [options.dependencySourceDir] : []), probeDir],
 			writeDirs: [tmp],
 			memoryMb: 1024,
 			maxProcesses: 128,

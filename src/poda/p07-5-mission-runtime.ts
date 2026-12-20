@@ -1115,9 +1115,19 @@ async function runSandboxRevocationProbe(options: {
 			.filter((value) => value.startsWith("PODA_REVOKE_PROBE:"))
 			.at(-1);
 		if (!line) return { probeStarted: false, output: `${run.stdout}${run.stderr}`.slice(-200) };
-		return { ...(JSON.parse(line.slice("PODA_REVOKE_PROBE:".length)) as Record<string, unknown>), isolation: "poda-sandbox", cleaned: run.cleaned };
+		return {
+			...(JSON.parse(line.slice("PODA_REVOKE_PROBE:".length)) as Record<string, unknown>),
+			isolation: "poda-sandbox",
+			appContainer: run.report?.appContainer === true,
+			cleaned: run.cleaned,
+		};
 	} finally {
-		rmSync(dir, { recursive: true, force: true });
+		// A folder that cannot be removed now does not change what the broker answered.
+		try {
+			rmSync(dir, { recursive: true, force: true });
+		} catch {
+			/* left for the mission folder's own cleanup */
+		}
 	}
 }
 
@@ -2043,6 +2053,8 @@ export async function runPodaV01Mission(options: {
 	let controller: PodaController | null = null;
 	let workspace = join(missionDir, "workspace");
 	let memoryArm: string | null = null;
+	/** The sandbox's plain copy of the approved dependencies, beside the workspace; removed when the mission ends. */
+	let sandboxDependencies: string | null = null;
 	const turnResults: PodaConversationTurn[] = [];
 	const turnEvidence: PodaPiTurnEvidence[] = [];
 	const turnRequestTelemetry: PodaRequestTelemetry[][] = [];
@@ -2219,8 +2231,9 @@ export async function runPodaV01Mission(options: {
 					checks,
 					signal: abortController.signal,
 					workspacePath: workspace,
-					dependencySourceDir:
-						spec.executor.dependencySourceDir ?? spec.verification.dependencySourceDir ?? "",
+					dependencySourceDir: sandboxed
+						? sandboxDependencies ?? ""
+						: spec.executor.dependencySourceDir ?? spec.verification.dependencySourceDir ?? "",
 					evidenceDir: join(missionDir, "work-unit-checks"),
 					imageTag: spec.executor.imageTag,
 					docker,
@@ -2259,6 +2272,11 @@ export async function runPodaV01Mission(options: {
 		const prepared = prepareWorkspace(spec, missionDir);
 		workspace = prepared.workspace;
 		memoryArm = prepared.memoryArm;
+		// The sandbox grants no folder that holds links, and pnpm's trees are made of them: Pi and the unit checks read one
+		// plain copy, where Node finds it from the workspace.
+		if (sandboxed && spec.executor.dependencySourceDir) {
+			sandboxDependencies = materializePodaPlainDependencyTree(spec.executor.dependencySourceDir, join(missionDir, "node_modules")).path;
+		}
 		const baselineWorkspace = join(missionDir, "workspace-baseline");
 		cpSync(workspace, baselineWorkspace, { recursive: true });
 		const baselineFileSnapshot = snapshotWorkspaceFiles(baselineWorkspace);
@@ -2396,10 +2414,7 @@ export async function runPodaV01Mission(options: {
 			piPackageDir: spec.executor.piPackageDir,
 			expectedPiVersion: spec.executor.piVersion ?? "1.10.0",
 			memoryDir: memoryArm,
-			// The approved tree, copied plain beside the workspace, where Node finds it from the workspace.
-			dependencyDir: spec.executor.dependencySourceDir
-				? materializePodaPlainDependencyTree(spec.executor.dependencySourceDir, join(missionDir, "node_modules")).path
-				: null,
+			dependencyDir: sandboxDependencies,
 			maxWallClockMs: spec.executor.maxWallClockMs,
 			remainingNativeActivityEvents,
 			abortSignal: abortController.signal,
@@ -4272,7 +4287,11 @@ export async function runPodaV01Mission(options: {
 				turn.envKeys.some((key) => key !== "PODA_WORKER_TOKEN" && /API_KEY|SECRET|AUTH|CREDENTIAL/i.test(key)),
 			),
 			externalInferenceCalls: accountingRealCalls,
-			leftoversFound: turnIsolations.some((turn) => !turn.removed) || brokerCleanup?.leftoversFound === true,
+			leftoversFound:
+				turnIsolations.some((turn) => !turn.removed) ||
+				brokerCleanup?.leftoversFound === true ||
+				// The sandbox's revocation probe is a run of its own: what it left counts as the mission's.
+				(tokenRevocationEvidence as { readonly cleaned?: unknown } | null)?.cleaned === false,
 		};
 		const cleanup = classifyPodaLiveCleanup({
 			brokerStarted,
@@ -4497,6 +4516,7 @@ export async function runPodaV01Mission(options: {
 			}
 		}
 		const fallbackLedger = loadPodaBudgetLedgerOrThrow(ledgerPath);
+		const failedTurns = (executor?.turnEvidence ?? []).map((turn: PodaPiTurnEvidence) => podaTurnIsolation(turn, { piPackageDir: spec.executor.piPackageDir, memoryArm }));
 		const resultWithoutReport: Omit<PodaV01MissionResult, "operatorReport"> = {
 			schemaVersion: 1,
 			missionId,
@@ -4543,7 +4563,7 @@ export async function runPodaV01Mission(options: {
 				: null,
 			memory: {
 				armId: spec.memory?.armId ?? "none",
-				mountedReadOnly: memoryArm !== null,
+				mountedReadOnly: memoryArm !== null && failedTurns.length > 0 && failedTurns.every((turn) => turn.memoryReadOnly),
 				controllerOwnedWrites: memoryRecorded,
 				workerProposalCount,
 				secondTurnSessionRecovered: false,
@@ -4551,12 +4571,17 @@ export async function runPodaV01Mission(options: {
 			},
 			isolation: {
 				runtime: isolationRuntime,
-				dockerInspectedPerTurn: (executor?.turnEvidence ?? []).every((turn: PodaPiTurnEvidence) => podaTurnIsolation(turn, { piPackageDir: spec.executor.piPackageDir, memoryArm }).inspected),
-				piPackageMountedReadOnly: (executor?.turnEvidence ?? []).every((turn: PodaPiTurnEvidence) => podaTurnIsolation(turn, { piPackageDir: spec.executor.piPackageDir, memoryArm }).piPackageReadOnly),
+				// A mission that failed before or between turns shows no isolation it did not measure.
+				dockerInspectedPerTurn: failedTurns.length > 0 && failedTurns.every((turn) => turn.inspected),
+				piPackageMountedReadOnly: failedTurns.length > 0 && failedTurns.every((turn) => turn.piPackageReadOnly),
 				hostFallbackUsed: false,
-				realCredentialsInWorker: false,
+				realCredentialsInWorker: failedTurns.some((turn) =>
+					turn.envKeys.some((key) => key !== "PODA_WORKER_TOKEN" && /API_KEY|SECRET|AUTH|CREDENTIAL/i.test(key)),
+				),
 				externalInferenceCalls: 0,
-				leftoversFound: brokerCleanup?.leftoversFound ?? false,
+				// A broker that was started and whose stop gave nothing may still be there.
+				leftoversFound:
+					(brokerCleanup ? brokerCleanup.leftoversFound : brokerStarted) || failedTurns.some((turn) => !turn.removed),
 			},
 			reasons: [...new Set(reasons)],
 			journalPath: join(missionDir, "journal.jsonl"),
@@ -4584,6 +4609,7 @@ export async function runPodaV01Mission(options: {
 		if (broker && !brokerCleanup) {
 			await broker.stop().catch(() => null);
 		}
+		if (sandboxDependencies) rmSync(sandboxDependencies, { recursive: true, force: true });
 	}
 }
 
@@ -4660,7 +4686,14 @@ function evaluateMissionPellizco(params: {
 	const constitution = constitutionBuilt.constitution;
 	const candidateInspect = params.verification.candidatePhase.inspect;
 	// Which isolation ran Phase A, as the verifier measured it; and what the candidate's probes found from inside it.
+	// Evidence without a runtime predates the sandbox: Docker. A runtime that is neither reaches El Pellizco as itself,
+	// which refuses it, instead of being read as Docker.
 	const candidateRuntime = params.verification.candidatePhaseRuntime;
+	const verifierRuntime: string = candidateRuntime?.runtime ?? "docker";
+	const missionRuntime: PodaMissionIsolation = params.spec.isolation ?? "docker";
+	if (verifierRuntime !== missionRuntime) {
+		return { status: "rejected", reasons: [`the verifier ran in ${verifierRuntime}, the mission asked for ${missionRuntime}`] };
+	}
 	const candidateProbes = (params.verification.candidatePhase.result as { readonly isolation?: Record<string, unknown> } | null)?.isolation;
 	const observation: PellizcoObservation = {
 		approvedRevisionShaObserved: params.revisionSha,
@@ -4716,7 +4749,7 @@ function evaluateMissionPellizco(params: {
 				protectedPathsReadOnly: params.verification.isolation.protectedPathsReadOnly,
 				negativeProbePassed: derivePodaNegativeProbePassed(params.verification),
 			} : {
-				runtime: "docker",
+				runtime: verifierRuntime as "docker",
 				nonRootUser: candidateInspect?.user === "1000:1000",
 				readonlyRootFilesystem: candidateInspect?.readonlyRootfs === true,
 				networkDisabled: candidateInspect?.networkMode === "none",
