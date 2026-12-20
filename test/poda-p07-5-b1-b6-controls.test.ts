@@ -41,6 +41,7 @@ import {
 	PodaDockerPiExecutor,
 	resolvePodaMaxOutputTokensPerRequest,
 } from "../src/poda/p07-5-docker-pi-executor.js";
+import { verifyPodaPiRetryDisabled } from "../src/poda/p07-5-pi-turn-core.js";
 import { buildPodaCommandCodeReasoningProfile } from "../src/poda/p07-5-reasoning-profile.js";
 import { runPodaV01Mission } from "../src/poda/p07-5-mission-runtime.js";
 import type { QuotaSnapshot } from "../src/types.js";
@@ -1185,14 +1186,13 @@ test("H13 Pi retries are explicitly disabled and effective configuration is veri
 	assert.equal(settings.retry?.enabled, false);
 	assert.equal(settings.retry?.maxRetries, 0);
 	assert.equal(settings.retry?.provider?.maxRetries, 0);
-	const effective = await (executor as unknown as {
-		effectivePiRetryConfig(): Promise<{
-			enabled: boolean;
-			maxRetries: number;
-			providerMaxRetries: number | null;
-			source: string;
-		}>;
-	}).effectivePiRetryConfig();
+	void executor;
+	// The check every turn runs before Pi starts, on the settings the executor wrote.
+	const effective = await verifyPodaPiRetryDisabled({
+		piPackageDir,
+		workspacePath: join(root, "workspace"),
+		agentDir: join(root, "mission", "pi-agent"),
+	});
 	assert.equal(effective.enabled, false);
 	assert.equal(effective.maxRetries, 0);
 	assert.equal(effective.providerMaxRetries, 0);
