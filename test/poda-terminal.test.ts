@@ -1359,34 +1359,62 @@ test("PODA terminal: the server of idu_do answers the handshake, several calls a
 	release();
 });
 
-test("PODA terminal: the duck swims in from outside, the word fades in behind it with its shadow, and the picture stays still at the end", () => {
-	assert.equal(splashScale(lettersWidth(3) + 3 + DUCK_WIDTH), 3);
-	assert.equal(splashScale(lettersWidth(2) + 3 + DUCK_WIDTH), 2);
-	assert.equal(splashScale(lettersWidth(1) + 3 + DUCK_WIDTH), 1);
+test("PODA terminal: the crest ring sweeps in, the wing lifts, PODA reveals left to right, and the final frame stays still", () => {
+	const gap = 4;
+	assert.equal(splashScale(DUCK_WIDTH + gap + lettersWidth(3)), 3);
+	assert.equal(splashScale(DUCK_WIDTH + gap + lettersWidth(2)), 2);
+	assert.equal(splashScale(DUCK_WIDTH + gap + lettersWidth(1)), 1);
 	assert.equal(splashScale(DUCK_WIDTH), 0);
 	assert.equal(splashScale(DUCK_WIDTH - 1), null);
 	assert.deepEqual(buildSplash(DUCK_WIDTH - 1, 0), []);
-	const lit = (width: number, at: number): number[] => {
-		const rows = buildSplash(width, at);
-		return Array.from({ length: width }, (_, column) => rows.slice(0, -1).filter((row) => row[column]!.char !== " ").length);
-	};
-	for (const width of [DUCK_WIDTH, 70, 100, 130]) for (const at of [0, 500, 1500, SPLASH_MS, SPLASH_MS * 3]) assert.ok(buildSplash(width, at).every((row) => row.length === width));
-	assert.ok(lit(100, 0).every((count) => count === 0), "at the start the duck is still outside the picture");
-	const word = lettersWidth(2);
-	const end = lit(100, SPLASH_MS);
-	assert.ok(end.slice(0, word).filter((count) => count > 0).length > word / 2, "at the end the word is there");
-	assert.ok(end.slice(word + 3).some((count) => count > 0), "and the duck is to its right");
-	const early = lit(100, SPLASH_MS * 0.15);
-	assert.ok(early.slice(0, word).filter((count) => count > 0).length < end.slice(0, word).filter((count) => count > 0).length, "half way only a part of it shows");
-	// The letters brighten from the dark as the duck passes: a column just revealed is darker than one revealed long ago.
-	const brightness = (rows: ReturnType<typeof buildSplash>, column: number): number => Math.max(0, ...rows.map((row) => (row[column]!.fg ? row[column]!.fg![0] + row[column]!.fg![1] + row[column]!.fg![2] : 0)));
-	const midway = buildSplash(100, SPLASH_MS * 0.35);
-	const litColumns = lit(100, SPLASH_MS * 0.35).map((count, column) => [count, column] as const).filter(([count, column]) => count > 0 && column < word).map(([, column]) => column);
-	assert.ok(brightness(midway, litColumns[0]!) >= brightness(midway, litColumns.at(-1)!), "the newest columns are the darkest");
-	const still = SPLASH_MS + SPLASH_BOB_MS + 10;
-	assert.deepEqual(buildSplash(100, still).slice(0, -1), buildSplash(100, still + 5_000).slice(0, -1), "after the bobbing the picture stays");
-	assert.equal(splashWidth(100), lettersWidth(2) + 3 + DUCK_WIDTH);
+	assert.equal(splashWidth(94), DUCK_WIDTH + gap + lettersWidth(3));
+	assert.equal(splashWidth(80), DUCK_WIDTH + gap + lettersWidth(2));
+	assert.equal(splashWidth(62), DUCK_WIDTH + gap + lettersWidth(1));
+	assert.equal(splashWidth(DUCK_WIDTH), DUCK_WIDTH);
 	assert.equal(splashWidth(10), 0);
+
+	const litColumns = (width: number, at: number): number[] => {
+		const rows = buildSplash(width, at);
+		return Array.from({ length: width }, (_, column) => rows.filter((row) => row[column]!.char !== " ").length);
+	};
+	for (const width of [DUCK_WIDTH, 62, 80, 94, 120]) {
+		for (const at of [0, 300, 900, 1500, 2500, SPLASH_MS, SPLASH_MS + SPLASH_BOB_MS, SPLASH_MS + SPLASH_BOB_MS + 5_000]) {
+			const rows = buildSplash(width, at);
+			assert.equal(rows.length, 17);
+			assert.ok(rows.every((row) => row.length === width));
+		}
+	}
+
+	// At t = 0 nothing is drawn and every cell is blank with no color.
+	const start = buildSplash(94, 0);
+	assert.ok(start.every((row) => row.every((cell) => cell.char === " " && cell.fg === undefined && cell.bg === undefined)));
+
+	// At ~300 ms the silver ring is sweeping clockwise (right side lit, far left still blank).
+	const ringCols = litColumns(DUCK_WIDTH, 300);
+	assert.ok(ringCols.slice(DUCK_WIDTH - 6).some((count) => count > 0), "ring sweeps down the right side first");
+	assert.ok(ringCols.slice(0, 4).every((count) => count === 0), "far left ring has not drawn yet");
+
+	// Cells outside the circular emblem stay completely blank and uncolored.
+	const finalEmblem = buildSplash(DUCK_WIDTH, SPLASH_MS + SPLASH_BOB_MS);
+	assert.equal(finalEmblem[0]![0]!.char, " ");
+	assert.equal(finalEmblem[0]![0]!.fg, undefined);
+	assert.equal(finalEmblem[0]![0]!.bg, undefined);
+
+	// At the end both the emblem (left) and PODA wordmark + tagline (right) are complete.
+	const wideWidth = splashWidth(94);
+	const finalCols = litColumns(wideWidth, SPLASH_MS + SPLASH_BOB_MS);
+	const wordStart = DUCK_WIDTH + gap;
+	assert.ok(finalCols.slice(0, DUCK_WIDTH).every((count) => count > 0), "emblem spans its full width");
+	assert.ok(finalCols.slice(wordStart).filter((count) => count > 0).length > lettersWidth(3) / 2, "PODA wordmark is drawn to the right");
+	const finalRows = buildSplash(wideWidth, SPLASH_MS + SPLASH_BOB_MS);
+	const textOf = (rowIndex: number) => finalRows[rowIndex]!.map((cell) => cell.char).join("");
+	assert.ok(textOf(11).includes("─"), "thin rule is drawn beneath PODA");
+	assert.ok(textOf(12).includes("m e t a - h a r n e s s"), "tagline is drawn beneath the rule");
+
+	// After the animation ends, every frame is strictly identical so rendering can stop.
+	const stillAt = SPLASH_MS + SPLASH_BOB_MS;
+	assert.deepEqual(buildSplash(94, stillAt), buildSplash(94, stillAt + 5_000));
+	assert.deepEqual(buildSplash(94, stillAt), buildSplash(94, stillAt + 60_000));
 });
 
 test("PODA terminal: a session that begins shows the duck, the first message ends it, and a new one clears the old conversation", async () => {
