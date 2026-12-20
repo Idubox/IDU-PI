@@ -80,6 +80,11 @@ test("what an npm tree keeps inside a package stays inside it, and a package wit
 		mkdirSync(join(source, "bare", "node_modules", "y"), { recursive: true });
 		writeFileSync(join(source, "bare", "index.js"), "module.exports = require('y');");
 		writeFileSync(join(source, "bare", "node_modules", "y", "index.js"), "module.exports = 'y';");
+		// Test data that only looks like a package is not one.
+		mkdirSync(join(source, "bare", "fixtures", "broken"), { recursive: true });
+		writeFileSync(join(source, "bare", "fixtures", "broken", "package.json"), "{ not json");
+		// A package that links back to the one that holds it.
+		link(join(source, "a"), join(source, "a", "node_modules", "x", "node_modules", "a"));
 		const destination = join(root, "plain", "node_modules");
 		const tree = materializePodaPlainDependencyTree(source, destination);
 		assert.deepEqual(tree.packages.map((entry) => entry.path), ["a", "a/node_modules/vendored", "a/node_modules/x", "b", "bare"]);

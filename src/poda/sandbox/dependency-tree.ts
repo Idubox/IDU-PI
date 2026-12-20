@@ -78,9 +78,15 @@ function topLevel(nodeModules: string, tree: string): string[] {
 	return found.sort();
 }
 
+/** `node_modules/x` or `node_modules/@s/x` at the end of a relative folder: a package Node would load. */
+function isPackageRoot(rel: string): boolean {
+	const parts = rel.split(sep);
+	return parts.at(-2) === "node_modules" || (parts.at(-3) === "node_modules" && (parts.at(-2) ?? "").startsWith("@"));
+}
+
 function inside(folder: string, path: string): boolean {
 	const rel = relative(folder, path);
-	return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+	return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
 /** Node's lookup: the nearest `node_modules/<name>` above a package's own folder, never outside the tree. */
@@ -155,8 +161,8 @@ function materialize(source: string, tree: string, destination: string): PodaPla
 				const target = info.isSymbolicLink() ? (within(realpathSync(from), from), statSync(from)) : info;
 				files += 1;
 				if (!target.isDirectory()) bytes += target.size;
-				// Copied whole, its packages are not read one by one: each package.json is still checked.
-				if (whole && basename(from) === "package.json") readManifestFile(from, tree);
+				// Copied whole, its packages are not read one by one: the package.json of each is still checked.
+				if (whole && !target.isDirectory() && basename(from) === "package.json" && isPackageRoot(relative(real, dirname(from)))) readManifestFile(from, tree);
 				if (files > PODA_PLAIN_TREE_MAX_FILES) throw new Error(`the dependency tree has more than ${PODA_PLAIN_TREE_MAX_FILES} entries`);
 				if (bytes > PODA_PLAIN_TREE_MAX_BYTES) throw new Error(`the dependency tree has more than ${PODA_PLAIN_TREE_MAX_BYTES} bytes`);
 				return true;
@@ -180,6 +186,26 @@ function materialize(source: string, tree: string, destination: string): PodaPla
 	}
 	// Each package's needs, found where Node would find them in the source, placed where Node will find them here.
 	const seen = new Set<string>();
+	const place = (at: string, real: string, name: string): void => {
+		if (placed.has(at)) return;
+		// The same package already sits above, hidden by another version: versions that need each other in a cycle.
+		const above = at.split("/node_modules/").slice(0, -1);
+		for (let depth = 1; depth <= above.length; depth += 1) {
+			if (placed.get(above.slice(0, depth).join("/node_modules/")) === real) {
+				throw new Error(`${name} at ${at} needs, in a cycle, a version that another one hides: the tree cannot be laid out plain`);
+			}
+		}
+		copy(real, at);
+		queue.push({ at, real });
+	};
+	/** Where Node, starting at a package in the copy, finds `name`: its own node_modules, then each one above. */
+	const nearestFrom = (parts: readonly string[], name: string, fromDepth: number): string | null => {
+		for (let depth = fromDepth; depth >= 0; depth -= 1) {
+			const at = [...parts.slice(0, depth), name].join("/node_modules/");
+			if (placed.has(at)) return at;
+		}
+		return null;
+	};
 	for (let next = 0; next < queue.length; next += 1) {
 		const pkg = queue[next]!;
 		if (seen.has(pkg.at)) continue;
@@ -194,10 +220,11 @@ function materialize(source: string, tree: string, destination: string): PodaPla
 			const entry = join(ownModules, ...name.split("/"));
 			if (!existsSync(entry)) continue;
 			const real = within(realpathSync(entry), entry);
-			const at = `${pkg.at}/node_modules/${name}`;
-			if (!statSync(real).isDirectory() || placed.has(at)) continue;
-			copy(real, at);
-			queue.push({ at, real });
+			if (!statSync(real).isDirectory()) continue;
+			// A link back to a package that Node already finds above is that package: nothing to copy.
+			const above = nearestFrom(parts, name, parts.length - 1);
+			if (above !== null && placed.get(above) === real) continue;
+			place(`${pkg.at}/node_modules/${name}`, real, name);
 		}
 		const required = new Set(names(manifest.dependencies));
 		for (const name of [...names(manifest.dependencies), ...names(manifest.optionalDependencies), ...names(manifest.peerDependencies)]) {
@@ -208,35 +235,18 @@ function materialize(source: string, tree: string, destination: string): PodaPla
 				continue;
 			}
 			const own = `${pkg.at}/node_modules/${name}`;
-			const place = (at: string): void => {
-				if (placed.has(at)) return;
-				// The same package already sits above, hidden by another version: versions that need each other in a cycle.
-				const above = at.split("/node_modules/").slice(0, -1);
-				for (let depth = 1; depth <= above.length; depth += 1) {
-					if (placed.get(above.slice(0, depth).join("/node_modules/")) === real) {
-						throw new Error(`${name} at ${at} needs, in a cycle, a version that another one hides: the tree cannot be laid out plain`);
-					}
-				}
-				copy(real, at);
-				queue.push({ at, real });
-			};
 			// What the source keeps inside the package stays inside it: it is not offered to the others.
 			if (inside(join(pkg.real, "node_modules"), real)) {
-				place(own);
+				place(own, real, name);
 				continue;
 			}
-			// Where Node, starting at this package in the copy, would look: its own node_modules, then each one above.
-			let nearest: string | null = null;
-			for (let depth = parts.length; depth >= 0 && nearest === null; depth -= 1) {
-				const at = [...parts.slice(0, depth), name].join("/node_modules/");
-				if (placed.has(at)) nearest = at;
-			}
+			const nearest = nearestFrom(parts, name, parts.length);
 			if (nearest === null) {
-				place(name);
+				place(name, real, name);
 				top.set(name, real);
 			} else if (placed.get(nearest) !== real) {
 				// Another copy of the name is nearer: this one goes in the package's own node_modules.
-				place(own);
+				place(own, real, name);
 			}
 		}
 	}
