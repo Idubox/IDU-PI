@@ -12,13 +12,14 @@
  * never into the execution worker.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { LAB_LABEL, PROXY_SCRIPT, removeLab, runDocker, type Docker } from "../lab.js";
 import { PODA_DOCKER_CLOSE_TIMEOUT_MS, podaContainerConfirmedGone, withPodaDockerDeadline } from "./p07-5-docker-close.js";
 import { buildP07HardenedDockerCreateArgs, resolveP07ImmutableLocalImage } from "./p07-docker-isolation.js";
 import type { PodaLiveActivationEnvelope } from "./p07-5-live-readiness.js";
+import { podaSandboxAvailable, runInPodaSandbox, type PodaSandboxResult } from "./sandbox/windows-sandbox.js";
 import type { PodaBrokerPreventivePauseConfig } from "./p07-5-preventive-pause.js";
 import { readPodaUsageReport, validatePodaCacheProfile, type PodaUsageReading } from "./p07-5-usage-report.js";
 import { podaDurableAppend, podaRecoverReservations, podaRecoveredRowLine, type PodaDurableFs, type PodaReservationRecovery } from "./p07-5-reservation-recovery.js";
@@ -44,7 +45,8 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const CONFIG_PATH = process.env.PODA_BROKER_CONFIG || '/broker/config.json';
+const BROKER_DIR = process.env.PODA_BROKER_DIR || '/broker';
+const CONFIG_PATH = process.env.PODA_BROKER_CONFIG || path.join(BROKER_DIR, 'config.json');
 const STATE_DIR = process.env.PODA_BROKER_STATE || '/state';
 const CONTROL_DIR = process.env.PODA_BROKER_CONTROL || '/control';
 const CONFIG = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
@@ -1076,7 +1078,10 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase, onInp
     const proxy = CONFIG.upstream.proxy;
     const host = CONFIG.upstream.allowedHost;
     const credential = PROVIDER_CREDENTIAL;
-    if (!proxy || proxy.host !== 'egress-proxy') {
+    // In PODA's sandbox the egress is a pipe the sandbox relays to the allowed host's port 443, and nowhere else: the
+    // tunnel is open once the pipe is, with no CONNECT to send.
+    const relayed = Boolean(proxy && typeof proxy.pipe === 'string' && /^\\\\\.\\pipe\\poda-egress-[A-Za-z0-9-]+$/.test(proxy.pipe));
+    if (!proxy || (!relayed && proxy.host !== 'egress-proxy')) {
       fail('proxy_config', 'allowlist egress proxy is not configured');
       return;
     }
@@ -1085,9 +1090,9 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase, onInp
       return;
     }
     currentPhase = 'proxy_tcp_connect';
-    markPhase('proxy_tcp_connecting', { proxyHost: proxy.host, proxyPort: Number(proxy.port) || 8080 });
+    markPhase('proxy_tcp_connecting', relayed ? { proxyPipe: true } : { proxyHost: proxy.host, proxyPort: Number(proxy.port) || 8080 });
     armPhaseTimeout('proxy_tcp', 'proxy_tcp_connect', TRANSPORT_TIMEOUTS.proxyTcpMs);
-    proxySocket = net.connect(Number(proxy.port) || 8080, proxy.host);
+    proxySocket = relayed ? net.connect({ path: proxy.pipe }) : net.connect(Number(proxy.port) || 8080, proxy.host);
     let connectHeader = '';
     const onProxyData = (chunk) => {
       if (finished) return;
@@ -1102,6 +1107,9 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase, onInp
         fail('proxy_connect_response', 'egress proxy refused CONNECT with HTTP ' + statusCode);
         return;
       }
+      startTls();
+    };
+    function startTls() {
       proxyConnectOk = true;
       currentPhase = 'tls_handshake';
       markPhase('tls_handshake_started', { servername: host });
@@ -1119,17 +1127,21 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase, onInp
         startHttpRequest();
       });
       tlsSocket.once('error', (err) => fail('tls_handshake', err));
-    };
+    }
     proxySocket.once('connect', () => {
       if (finished) return;
       clearTimer('proxy_tcp');
       markPhase('proxy_tcp_connected');
+      if (relayed) {
+        startTls();
+        return;
+      }
       currentPhase = 'proxy_connect_response';
       armPhaseTimeout('proxy_connect', 'proxy_connect_response', TRANSPORT_TIMEOUTS.proxyConnectMs);
       proxySocket.write('CONNECT ' + host + ':443 HTTP/1.1\r\nHost: ' + host + ':443\r\n\r\n');
       markPhase('proxy_connect_sent');
     });
-    proxySocket.on('data', onProxyData);
+    if (!relayed) proxySocket.on('data', onProxyData);
     proxySocket.once('error', (err) => fail(currentPhase, err));
     proxySocket.once('close', () => {
       if (!finished) fail(currentPhase, 'transport connection closed unexpectedly');
@@ -1416,7 +1428,7 @@ const server = http.createServer((req, res) => {
 
 if (CONFIG.upstream.mode === 'real_provider') {
   let activationRaw = null;
-  try { activationRaw = fs.readFileSync('/broker/activation.json'); } catch (_) { activationRaw = null; }
+  try { activationRaw = fs.readFileSync(path.join(BROKER_DIR, 'activation.json')); } catch (_) { activationRaw = null; }
   const activationHash = activationRaw ? crypto.createHash('sha256').update(activationRaw).digest('hex') : null;
   let activation = null;
   try { activation = activationRaw ? JSON.parse(activationRaw.toString('utf8')) : null; } catch (_) { activation = null; }
@@ -1462,7 +1474,9 @@ function armDeadline() {
 armDeadline();
 
 function startServer() {
-  server.listen(PORT, '0.0.0.0', () => {
+  // In PODA's sandbox the broker serves its own AppContainer's pipe, which only the sandbox's relays reach.
+  const listenOn = typeof CONFIG.listenPipe === 'string' && /^\\\\\.\\pipe\\LOCAL\\poda-broker-[A-Za-z0-9-]+$/.test(CONFIG.listenPipe) ? [CONFIG.listenPipe] : [PORT, '0.0.0.0'];
+  server.listen(...listenOn, () => {
     writeStatus();
     console.log('PODA_BROKER_READY');
   });
@@ -1714,6 +1728,13 @@ export interface PodaOperationalBrokerOptions {
 	/** Test-only extra broker env (e.g. NODE_EXTRA_CA_CERTS for a controlled local TLS upstream). */
 	readonly brokerExtraEnv?: Readonly<Record<string, string>>;
 	readonly missionDir: string;
+	/**
+	 * Where the broker runs: a Docker container (default), or PODA's sandbox on Windows, with no network: Pi's runs reach
+	 * it through their pipe relay, and it reaches the provider through a relay of its own to the allowed host's port 443.
+	 */
+	readonly isolation?: "docker" | "poda-sandbox";
+	/** Test-only: where the sandbox's egress relay goes, in place of `tcp:api.commandcode.ai:443`. */
+	readonly egressTarget?: string;
 	readonly imageTag?: string;
 	readonly docker?: Docker;
 	/** How long `stop()` waits for Docker in total. */
@@ -1741,6 +1762,12 @@ export interface PodaOperationalBroker {
 	readonly controlDir: string;
 	readonly configPath: string;
 	readonly workerToken: string;
+	readonly isolation: "docker" | "poda-sandbox";
+	/**
+	 * In PODA's sandbox, once started: the target a Pi run's pipe relay gives to reach this broker
+	 * (`container:<SID>/<pipe>`). Null for a container, or before the start.
+	 */
+	pipeTarget(): string | null;
 	start(): Promise<void>;
 	revoke(reason: string): void;
 	cancel(reason: string): void;
@@ -1833,6 +1860,60 @@ export function podaRealUsageReadingRefusal(usageReading: PodaUsageReading | nul
 	return null;
 }
 
+/** What the controller does through the broker's control and state folders, the same in a container or a sandbox. */
+function brokerControls(controlDir: string, stateDir: string): Pick<
+	PodaOperationalBroker,
+	"revoke" | "cancel" | "releasePreventivePolicy" | "requestClose" | "readAccounting" | "readStatus" | "settle"
+> {
+	const readStatus = (): PodaBrokerStatus | null => {
+		const path = join(stateDir, "status.json");
+		if (!existsSync(path)) return null;
+		try {
+			return JSON.parse(readFileSync(path, "utf8")) as PodaBrokerStatus;
+		} catch {
+			return null;
+		}
+	};
+	return {
+		revoke(reason: string) {
+			appendCommand(controlDir, { cmd: "revoke", reason, at: new Date().toISOString() });
+		},
+		cancel(reason: string) {
+			appendCommand(controlDir, { cmd: "cancel", reason, at: new Date().toISOString() });
+		},
+		async releasePreventivePolicy(policyId: string) {
+			const epoch = (readStatus()?.preventivePause?.epoch ?? 0) + 1;
+			appendCommand(controlDir, {
+				cmd: "preventive_release",
+				policyId,
+				epoch,
+				at: new Date().toISOString(),
+			});
+			for (let attempt = 0; attempt < 200; attempt += 1) {
+				const pause = readStatus()?.preventivePause;
+				if (pause?.epoch === epoch && pause.activePolicyId === policyId) return epoch;
+				await new Promise((resolve) => setTimeout(resolve, 25));
+			}
+			const error = readStatus()?.preventivePause?.lastControlError ?? "no confirmation";
+			throw new Error(`broker did not confirm preventive policy ${policyId}: ${error}`);
+		},
+		requestClose() {
+			appendCommand(controlDir, { cmd: "close", at: new Date().toISOString() });
+		},
+		readAccounting() {
+			return readJsonLines<PodaBrokerAccountingRecord>(join(stateDir, "accounting.jsonl"));
+		},
+		readStatus,
+		settle(timeoutMs = 2500) {
+			return settlePodaBroker({
+				send: (command) => appendCommand(controlDir, command),
+				readStatus,
+				timeoutMs,
+			});
+		},
+	};
+}
+
 export async function startPodaOperationalBroker(
 	options: PodaOperationalBrokerOptions,
 ): Promise<PodaOperationalBroker> {
@@ -1863,7 +1944,12 @@ export async function startPodaOperationalBroker(
 		writeFileSync(join(brokerDir, "activation.json"), activationJson, "utf8");
 		activationSha256 = sha256Hex(activationJson);
 	}
-	writeFileSync(join(brokerDir, "proxy.mjs"), PROXY_SCRIPT, "utf8");
+	const sandboxed = options.isolation === "poda-sandbox";
+	if (sandboxed && !podaSandboxAvailable()) throw new Error("PODA's sandbox needs Windows and poda-sandbox.exe");
+	// Names nobody can guess: a pipe is first served by whoever names it first.
+	const pipeName = `poda-broker-${randomBytes(16).toString("hex")}`;
+	const egressName = `poda-egress-${randomBytes(16).toString("hex")}`;
+	if (!sandboxed) writeFileSync(join(brokerDir, "proxy.mjs"), PROXY_SCRIPT, "utf8");
 	const configPath = join(brokerDir, "config.json");
 	const cacheProfileProblems = options.usageReading?.cacheProfile ? validatePodaCacheProfile(options.usageReading.cacheProfile, Date.now()) : [];
 	if (cacheProfileProblems.length > 0) throw new Error(cacheProfileProblems.join("; "));
@@ -1881,6 +1967,7 @@ export async function startPodaOperationalBroker(
 		outputLimitSemantics: "per_request_output_token_ceiling_not_a_verified_model_capability",
 		modelMaxOutputCapabilityVerified: false,
 		port: BROKER_PORT,
+		...(sandboxed ? { listenPipe: `\\\\.\\pipe\\LOCAL\\${pipeName}` } : {}),
 		tokenSha256: sha256Hex(options.workerToken),
 		tokenExpiresAtEpochMs: options.tokenExpiresAtEpochMs,
 		deadlineEpochMs: options.deadlineEpochMs,
@@ -1891,7 +1978,7 @@ export async function startPodaOperationalBroker(
 			allowedHost: "api.commandcode.ai",
 			providerPath: "/provider/v1/chat/completions",
 			activationSha256,
-			proxy: upstreamMode === "real_provider" ? { host: "egress-proxy", port: 8080 } : null,
+			proxy: upstreamMode !== "real_provider" ? null : sandboxed ? { pipe: `\\\\.\\pipe\\${egressName}` } : { host: "egress-proxy", port: 8080 },
 			egress: upstreamMode === "real_provider" ? "allowlist_proxy_only" : "disabled_in_p07_5",
 		},
 		script: options.script,
@@ -1913,6 +2000,9 @@ export async function startPodaOperationalBroker(
 		...(options.transportTimeouts ? { transportTimeouts: options.transportTimeouts } : {}),
 	};
 	writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+	if (sandboxed) {
+		return sandboxBroker({ options, runId, brokerDir, stateDir, controlDir, configPath, pipeName, egressName, real: upstreamMode === "real_provider" });
+	}
 	const image = await resolveP07ImmutableLocalImage(options.imageTag ?? "node:24", docker);
 	const networkName = `poda-p07-5-net-${runId}`;
 	const proxyNetworkName = upstreamMode === "real_provider" ? `poda-p07-5-proxynet-${runId}` : null;
@@ -1929,6 +2019,8 @@ export async function startPodaOperationalBroker(
 		controlDir,
 		configPath,
 		workerToken: options.workerToken,
+		isolation: "docker",
+		pipeTarget: () => null,
 		async start() {
 			const net = await docker([
 				"network",
@@ -2052,50 +2144,7 @@ export async function startPodaOperationalBroker(
 			}
 			throw new Error("broker did not become ready in time");
 		},
-		revoke(reason: string) {
-			appendCommand(controlDir, { cmd: "revoke", reason, at: new Date().toISOString() });
-		},
-		cancel(reason: string) {
-			appendCommand(controlDir, { cmd: "cancel", reason, at: new Date().toISOString() });
-		},
-		async releasePreventivePolicy(policyId: string) {
-			const epoch = (broker.readStatus()?.preventivePause?.epoch ?? 0) + 1;
-			appendCommand(controlDir, {
-				cmd: "preventive_release",
-				policyId,
-				epoch,
-				at: new Date().toISOString(),
-			});
-			for (let attempt = 0; attempt < 200; attempt += 1) {
-				const pause = broker.readStatus()?.preventivePause;
-				if (pause?.epoch === epoch && pause.activePolicyId === policyId) return epoch;
-				await new Promise((resolve) => setTimeout(resolve, 25));
-			}
-			const error = broker.readStatus()?.preventivePause?.lastControlError ?? "no confirmation";
-			throw new Error(`broker did not confirm preventive policy ${policyId}: ${error}`);
-		},
-		requestClose() {
-			appendCommand(controlDir, { cmd: "close", at: new Date().toISOString() });
-		},
-		readAccounting() {
-			return readJsonLines<PodaBrokerAccountingRecord>(join(stateDir, "accounting.jsonl"));
-		},
-		readStatus() {
-			const path = join(stateDir, "status.json");
-			if (!existsSync(path)) return null;
-			try {
-				return JSON.parse(readFileSync(path, "utf8")) as PodaBrokerStatus;
-			} catch {
-				return null;
-			}
-		},
-		settle(timeoutMs = 2500) {
-			return settlePodaBroker({
-				send: (command) => appendCommand(controlDir, command),
-				readStatus: broker.readStatus,
-				timeoutMs,
-			});
-		},
+		...brokerControls(controlDir, stateDir),
 		async inspect() {
 			const res = await docker(["inspect", containerName]);
 			if (res.code !== 0) return null;
@@ -2149,3 +2198,107 @@ export const P07_5_BROKER_CONTRACT = Object.freeze({
 	workerReceives: ["short-lived capability token", "internal broker address"],
 	workerNeverReceives: ["provider credential", "general Internet", "broker control channel", "broker ledger", "egress proxy network"],
 });
+
+/**
+ * The broker in PODA's sandbox: its own AppContainer with no network, only its folders, inside a Job Object that ends
+ * everything it starts. It serves the pipe `\\.\pipe\LOCAL\<pipeName>` of its AppContainer, which only the relays of
+ * Pi's runs reach, and it reaches the provider through a relay the sandbox keeps to one address: it cannot choose
+ * another.
+ */
+function sandboxBroker(params: {
+	readonly options: PodaOperationalBrokerOptions;
+	readonly runId: string;
+	readonly brokerDir: string;
+	readonly stateDir: string;
+	readonly controlDir: string;
+	readonly configPath: string;
+	readonly pipeName: string;
+	readonly egressName: string;
+	readonly real: boolean;
+}): PodaOperationalBroker {
+	const { options, runId, brokerDir, stateDir, controlDir, configPath, pipeName, egressName, real } = params;
+	// Node looks for the nearest package.json up the folders, and the sandbox may not read the user's: one here ends it.
+	writeFileSync(join(brokerDir, "package.json"), '{"type":"commonjs"}');
+	const abort = new AbortController();
+	let running: Promise<PodaSandboxResult> | null = null;
+	let result: PodaSandboxResult | null = null;
+	let sid: string | null = null;
+	const controls = brokerControls(controlDir, stateDir);
+	const broker: PodaOperationalBroker = {
+		brokerId: `poda-operational-broker:${runId}`,
+		containerName: `poda-sandbox-broker-${runId}`,
+		networkName: "",
+		proxyNetworkName: null,
+		runId,
+		brokerDir,
+		stateDir,
+		controlDir,
+		configPath,
+		workerToken: options.workerToken,
+		isolation: "poda-sandbox",
+		pipeTarget: () => (sid ? `container:${sid}/${pipeName}` : null),
+		async start() {
+			if (running) throw new Error("the broker was already started");
+			running = runInPodaSandbox({
+				args: [join(brokerDir, "broker.cjs")],
+				cwd: brokerDir,
+				env: {
+					...(options.brokerExtraEnv ?? {}),
+					PODA_BROKER_DIR: brokerDir,
+					PODA_BROKER_CONFIG: configPath,
+					PODA_BROKER_STATE: stateDir,
+					PODA_BROKER_CONTROL: controlDir,
+				},
+				readDirs: [brokerDir],
+				writeDirs: [stateDir, controlDir],
+				memoryMb: 256,
+				maxProcesses: 8,
+				pipes: real ? [{ name: egressName, target: options.egressTarget ?? "tcp:api.commandcode.ai:443" }] : [],
+				// The credential reaches the broker alone, on its standard input, never in a file or its environment.
+				input: real ? `${options.providerCredential ?? ""}\n` : "",
+				signal: abort.signal,
+				onStart: (report) => {
+					sid = report.sid;
+				},
+				maxOutputBytes: 1_000_000,
+			});
+			void running.then((done) => (result = done), () => {});
+			const deadline = Date.now() + 15_000;
+			// Ready once it serves its pipe: it writes its status then, and not before.
+			while (Date.now() < deadline) {
+				if (result) break;
+				if (sid && controls.readStatus()) return;
+				await new Promise((resolve) => setTimeout(resolve, 50));
+			}
+			const ended = result as PodaSandboxResult | null;
+			abort.abort();
+			await running.catch(() => null);
+			throw new Error(
+				ended
+					? `broker exited before ready: ${(ended.stderr || ended.report?.error || "").slice(-800)}`
+					: "broker did not become ready in time",
+			);
+		},
+		...controls,
+		async inspect() {
+			return null;
+		},
+		async stop() {
+			// The broker closes on its own after a close command; a broker that does not is ended with its job.
+			appendCommand(controlDir, { cmd: "close", at: new Date().toISOString() });
+			const done = running ?? Promise.resolve(null);
+			const ended = await Promise.race([done.catch(() => null), new Promise((resolve) => setTimeout(() => resolve("late"), 3_000))]);
+			if (ended === "late") abort.abort();
+			const final = (await done.catch(() => null)) ?? result;
+			const gone = !running || Boolean(final?.cleaned && final.report?.processesAfterTheJobEnded === 0);
+			return {
+				containerRemoved: gone,
+				networkRemoved: true,
+				leftoversFound: !gone,
+				leftoverIds: gone ? [] : [broker.containerName],
+				accountingRecords: broker.readAccounting().length,
+			};
+		},
+	};
+	return broker;
+}

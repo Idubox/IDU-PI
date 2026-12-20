@@ -1,0 +1,520 @@
+package main
+
+// A pipe relay lets the program reach one service and nothing else. The helper opens a named pipe that only this run's
+// AppContainer can open, and only from a process of its job, and copies each connection to a fixed target the program
+// cannot reach itself: a pipe of the host, the pipe another sandboxed run serves, or one TCP address. The program
+// still has no network and no loopback.
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+// PipeRelay is one pipe the program may open, \\.\pipe\<Name>, and where its connections go:
+//
+//	\\.\pipe\<name>            a pipe of the host
+//	container:<SID>/<name>     the pipe \\.\pipe\LOCAL\<name> that the AppContainer <SID> serves
+//	tcp:<host>:<port>          one TCP address, dialed by the helper
+type PipeRelay struct {
+	Name   string `json:"name"`
+	Target string `json:"target"`
+}
+
+// PipeReport says what a relay let through.
+type PipeReport struct {
+	Name     string `json:"name"`
+	Target   string `json:"target"`
+	Accepted uint32 `json:"accepted"`
+	Refused  uint32 `json:"refused"`
+	Failed   uint32 `json:"failed"`
+}
+
+var (
+	kernel32                        = windows.NewLazySystemDLL("kernel32.dll")
+	procGetNamedPipeClientProcessId = kernel32.NewProc("GetNamedPipeClientProcessId")
+	procGetNamedPipeServerProcessId = kernel32.NewProc("GetNamedPipeServerProcessId")
+	procIsProcessInJob              = kernel32.NewProc("IsProcessInJob")
+	pipeName                        = regexp.MustCompile(`^poda-[A-Za-z0-9-]{1,80}$`)
+	hostName                        = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$`)
+)
+
+const (
+	pipePrefix = `\\.\pipe\`
+	// What the program may do with the pipe: read and write, which a client asks for as GENERIC_READ|GENERIC_WRITE,
+	// without FILE_CREATE_PIPE_INSTANCE (0x4, inside FILE_GENERIC_WRITE): it can never serve the pipe in the helper's
+	// place, nor use up its instances. A client asking for GENERIC_WRITE still connects.
+	fileCreatePipeInstance = 0x4
+	pipeClientAccess       = (windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE) &^ fileCreatePipeInstance
+	pipeBuffer             = 64 << 10
+	pipeInstances          = 16
+	securitySqos           = 0x00100000
+	securityIdentify       = 0x00010000
+	tokenAppContainer      = 31
+)
+
+// target is where a relay sends its connections, parsed once.
+type target struct {
+	pipe string // a pipe path to dial
+	sid  string // for a container target: the AppContainer that must serve it
+	tcp  string // host:port
+}
+
+func parseTarget(raw string) (target, error) {
+	switch {
+	case strings.HasPrefix(raw, pipePrefix):
+		if len(raw) <= len(pipePrefix) || strings.ContainsAny(raw[len(pipePrefix):], `/`) {
+			return target{}, fmt.Errorf("pipe target %q is not a pipe of this machine", raw)
+		}
+		return target{pipe: raw}, nil
+	case strings.HasPrefix(raw, "container:"):
+		sid, name, ok := strings.Cut(strings.TrimPrefix(raw, "container:"), "/")
+		if !ok || !pipeName.MatchString(name) {
+			return target{}, fmt.Errorf("pipe target %q: container:<SID>/poda-<name>", raw)
+		}
+		parsed, err := windows.StringToSid(sid)
+		if err != nil || !strings.HasPrefix(sid, "S-1-15-2-") {
+			return target{}, fmt.Errorf("pipe target %q: %s is not an AppContainer SID", raw, sid)
+		}
+		var session uint32
+		if err := windows.ProcessIdToSessionId(windows.GetCurrentProcessId(), &session); err != nil {
+			return target{}, err
+		}
+		path := fmt.Sprintf(`\\?\GLOBALROOT\Device\NamedPipe\Sessions\%d\AppContainerNamedObjects\%s\%s`, session, parsed.String(), name)
+		return target{pipe: path, sid: parsed.String()}, nil
+	case strings.HasPrefix(raw, "tcp:"):
+		host, port, err := net.SplitHostPort(strings.TrimPrefix(raw, "tcp:"))
+		number, portErr := strconv.Atoi(port)
+		if err != nil || portErr != nil || number < 1 || number > 65535 || !hostName.MatchString(host) {
+			return target{}, fmt.Errorf("pipe target %q: tcp:<host>:<port>", raw)
+		}
+		return target{tcp: net.JoinHostPort(host, port)}, nil
+	}
+	return target{}, fmt.Errorf("pipe target %q: a pipe, container:<SID>/<name> or tcp:<host>:<port>", raw)
+}
+
+func checkPipeRelay(spec PipeRelay) error {
+	if !pipeName.MatchString(spec.Name) {
+		return fmt.Errorf("pipe name %q: poda- and up to 80 letters, digits or dashes", spec.Name)
+	}
+	if strings.EqualFold(spec.Target, pipePrefix+spec.Name) {
+		return fmt.Errorf("pipe %q is relayed to itself", spec.Name)
+	}
+	_, err := parseTarget(spec.Target)
+	return err
+}
+
+type relay struct {
+	spec     PipeRelay
+	to       target
+	job      windows.Handle
+	sid      string
+	sa       windows.SecurityAttributes
+	accepted atomic.Uint32
+	refused  atomic.Uint32
+	failed   atomic.Uint32
+	accept   windows.Overlapped
+	mu       sync.Mutex
+	closed   bool
+	pending  windows.Handle
+	handles  map[windows.Handle]bool
+	ends     map[io.Closer]bool
+	done     sync.WaitGroup
+}
+
+// startRelay opens the pipe before the program starts: when it runs, the pipe is there, and nobody else serves it.
+func startRelay(spec PipeRelay, user, app *windows.SID, job windows.Handle) (*relay, error) {
+	to, err := parseTarget(spec.Target)
+	if err != nil {
+		return nil, err
+	}
+	// The user's own processes reach it as any pipe of theirs; the AppContainer's check also needs its own SID. The
+	// low label lets the AppContainer, which runs at low integrity, write to it.
+	sddl := fmt.Sprintf("D:P(A;;GA;;;%s)(A;;0x%x;;;%s)S:(ML;;NW;;;LW)", user, pipeClientAccess, app)
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return nil, fmt.Errorf("pipe %s: %w", spec.Name, err)
+	}
+	r := &relay{spec: spec, to: to, job: job, sid: app.String(), handles: map[windows.Handle]bool{}, ends: map[io.Closer]bool{}}
+	// The descriptor is read by every instance the relay opens: it stays referenced as long as the relay.
+	r.sa = windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(r.sa)), SecurityDescriptor: sd}
+	if r.accept.HEvent, err = windows.CreateEvent(nil, 1, 0, nil); err != nil {
+		return nil, err
+	}
+	first, err := r.instance(true)
+	if err != nil {
+		windows.CloseHandle(r.accept.HEvent)
+		return nil, fmt.Errorf("pipe %s: %w", spec.Name, err)
+	}
+	r.pending = first
+	r.done.Add(1)
+	go r.serve()
+	return r, nil
+}
+
+func (r *relay) instance(first bool) (windows.Handle, error) {
+	name, err := windows.UTF16PtrFromString(pipePrefix + r.spec.Name)
+	if err != nil {
+		return 0, err
+	}
+	flags := uint32(windows.PIPE_ACCESS_DUPLEX | windows.FILE_FLAG_OVERLAPPED)
+	if first {
+		flags |= windows.FILE_FLAG_FIRST_PIPE_INSTANCE
+	}
+	mode := uint32(windows.PIPE_TYPE_BYTE | windows.PIPE_READMODE_BYTE | windows.PIPE_WAIT | windows.PIPE_REJECT_REMOTE_CLIENTS)
+	return windows.CreateNamedPipe(name, flags, mode, pipeInstances, pipeBuffer, pipeBuffer, 0, &r.sa)
+}
+
+// track keeps a handle the relay must cancel when it stops; false when it has stopped.
+func (r *relay) track(handle windows.Handle) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return false
+	}
+	r.handles[handle] = true
+	return true
+}
+
+func (r *relay) release(handle windows.Handle) {
+	r.mu.Lock()
+	delete(r.handles, handle)
+	r.mu.Unlock()
+	_ = windows.CloseHandle(handle)
+}
+
+func (r *relay) isClosed() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.closed
+}
+
+func wait(handle windows.Handle, op *windows.Overlapped, err error) (uint32, error) {
+	if err != nil && !errors.Is(err, windows.ERROR_IO_PENDING) {
+		return 0, err
+	}
+	var n uint32
+	err = windows.GetOverlappedResult(handle, op, &n, true)
+	return n, err
+}
+
+func (r *relay) serve() {
+	defer r.done.Done()
+	r.mu.Lock()
+	listening := r.pending
+	r.pending = 0
+	r.mu.Unlock()
+	for listening != 0 {
+		if !r.track(listening) {
+			_ = windows.CloseHandle(listening)
+			return
+		}
+		_ = windows.ResetEvent(r.accept.HEvent)
+		err := windows.ConnectNamedPipe(listening, &r.accept)
+		if !errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
+			_, err = wait(listening, &r.accept, err)
+		}
+		if err != nil {
+			// A client gone before it was accepted ends that instance, not the relay.
+			r.release(listening)
+			if r.isClosed() {
+				return
+			}
+			listening = r.retryInstance()
+			continue
+		}
+		// The next instance first: the pipe is not left without one of the helper's while it can make one. All of
+		// them in use, it waits for one to end.
+		next := r.retryInstance()
+		if !r.fromRun(listening) {
+			r.refused.Add(1)
+			_ = windows.DisconnectNamedPipe(listening)
+			r.release(listening)
+		} else {
+			r.accepted.Add(1)
+			r.done.Add(1)
+			go r.relay(listening)
+		}
+		listening = next
+	}
+}
+
+// retryInstance makes the next instance; all of them in use, it waits for one to end. Zero once the relay stopped.
+func (r *relay) retryInstance() windows.Handle {
+	for !r.isClosed() {
+		if next, err := r.instance(false); err == nil {
+			return next
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return 0
+}
+
+// appContainerOf is the AppContainer SID of a process, or "" when it runs outside one.
+func appContainerOf(process windows.Handle) string {
+	var token windows.Token
+	if err := windows.OpenProcessToken(process, windows.TOKEN_QUERY, &token); err != nil {
+		return ""
+	}
+	defer token.Close()
+	buf := make([]byte, 256)
+	var size uint32
+	if err := windows.GetTokenInformation(token, tokenAppContainer, &buf[0], uint32(len(buf)), &size); err != nil {
+		return ""
+	}
+	sid := *(**windows.SID)(unsafe.Pointer(&buf[0]))
+	if sid == nil {
+		return ""
+	}
+	return sid.String()
+}
+
+func processOfPipe(handle windows.Handle, proc *windows.LazyProc) (windows.Handle, error) {
+	var pid uint32
+	if ok, _, err := proc.Call(uintptr(handle), uintptr(unsafe.Pointer(&pid))); ok == 0 {
+		return 0, err
+	}
+	return windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+}
+
+// fromRun is whether the client is a process of the run's job, in the run's own AppContainer.
+func (r *relay) fromRun(client windows.Handle) bool {
+	process, err := processOfPipe(client, procGetNamedPipeClientProcessId)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(process)
+	var in int32
+	if ok, _, _ := procIsProcessInJob.Call(uintptr(process), uintptr(r.job), uintptr(unsafe.Pointer(&in))); ok == 0 {
+		return false
+	}
+	return in != 0 && appContainerOf(process) == r.sid
+}
+
+func dialPipe(path string, stopped func() bool) (windows.Handle, error) {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, err
+	}
+	for attempt := 0; ; attempt++ {
+		// Identification only: the other end can tell who called, never act as the helper.
+		handle, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OVERLAPPED|securitySqos|securityIdentify, 0)
+		if err == nil {
+			return handle, nil
+		}
+		if !errors.Is(err, windows.ERROR_PIPE_BUSY) || attempt >= 100 || stopped() {
+			return 0, err
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// dial opens the target; a container target must be served by that AppContainer, not by whoever made the name first.
+func (r *relay) dial() (io.ReadWriteCloser, error) {
+	if r.to.tcp != "" {
+		return net.DialTimeout("tcp", r.to.tcp, 15*time.Second)
+	}
+	handle, err := dialPipe(r.to.pipe, r.isClosed)
+	if err != nil {
+		return nil, err
+	}
+	if r.to.sid != "" {
+		server, err := processOfPipe(handle, procGetNamedPipeServerProcessId)
+		served := err == nil && appContainerOf(server) == r.to.sid
+		if err == nil {
+			_ = windows.CloseHandle(server)
+		}
+		if !served {
+			_ = windows.CloseHandle(handle)
+			return nil, fmt.Errorf("%s is not served by %s", r.spec.Target, r.to.sid)
+		}
+	}
+	end, err := newPipeEnd(handle)
+	if err != nil {
+		_ = windows.CloseHandle(handle)
+	}
+	return end, err
+}
+
+// pipeEnd reads and writes an overlapped pipe handle. It holds what the kernel uses while an operation is pending, on
+// the heap, referenced by the relay until the connection ends.
+type pipeEnd struct {
+	handle windows.Handle
+	read   windows.Overlapped
+	write  windows.Overlapped
+	closed atomic.Bool
+}
+
+func newPipeEnd(handle windows.Handle) (*pipeEnd, error) {
+	end := &pipeEnd{handle: handle}
+	var err error
+	if end.read.HEvent, err = windows.CreateEvent(nil, 1, 0, nil); err != nil {
+		return nil, err
+	}
+	if end.write.HEvent, err = windows.CreateEvent(nil, 1, 0, nil); err != nil {
+		windows.CloseHandle(end.read.HEvent)
+		return nil, err
+	}
+	return end, nil
+}
+
+func (p *pipeEnd) Read(buf []byte) (int, error) {
+	_ = windows.ResetEvent(p.read.HEvent)
+	var n uint32
+	err := windows.ReadFile(p.handle, buf, &n, &p.read)
+	n, err = wait(p.handle, &p.read, err)
+	if err == nil && n == 0 {
+		err = io.EOF
+	}
+	return int(n), err
+}
+
+func (p *pipeEnd) Write(buf []byte) (int, error) {
+	sent := 0
+	for sent < len(buf) {
+		_ = windows.ResetEvent(p.write.HEvent)
+		var n uint32
+		err := windows.WriteFile(p.handle, buf[sent:], &n, &p.write)
+		if n, err = wait(p.handle, &p.write, err); err != nil {
+			return sent, err
+		}
+		if n == 0 {
+			return sent, io.ErrShortWrite
+		}
+		sent += int(n)
+	}
+	return sent, nil
+}
+
+// cancel stops what is pending; the handle is closed by free, once no operation uses it.
+func (p *pipeEnd) Close() error {
+	if p.closed.CompareAndSwap(false, true) {
+		_ = windows.CancelIoEx(p.handle, nil)
+	}
+	return nil
+}
+
+func (p *pipeEnd) free() {
+	_ = windows.CloseHandle(p.handle)
+	_ = windows.CloseHandle(p.read.HEvent)
+	_ = windows.CloseHandle(p.write.HEvent)
+}
+
+func (r *relay) keep(end io.Closer) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return false
+	}
+	r.ends[end] = true
+	return true
+}
+
+func (r *relay) drop(end io.Closer) {
+	r.mu.Lock()
+	delete(r.ends, end)
+	r.mu.Unlock()
+}
+
+func (r *relay) relay(listening windows.Handle) {
+	defer r.done.Done()
+	// The accepted instance is now the client's end of this connection.
+	r.mu.Lock()
+	delete(r.handles, listening)
+	r.mu.Unlock()
+	client, err := newPipeEnd(listening)
+	if err != nil {
+		_ = windows.CloseHandle(listening)
+		r.failed.Add(1)
+		return
+	}
+	defer client.free()
+	if !r.keep(client) {
+		return
+	}
+	defer r.drop(client)
+	server, err := r.dial()
+	if err != nil {
+		r.failed.Add(1)
+		return
+	}
+	if !r.keep(server) {
+		closeEnd(server)
+		return
+	}
+	defer r.drop(server)
+	stop := func() { _ = client.Close(); _ = server.Close() }
+	var both sync.WaitGroup
+	both.Add(2)
+	go func() { defer both.Done(); copyEnd(server, client); stop() }()
+	go func() { defer both.Done(); copyEnd(client, server); stop() }()
+	both.Wait()
+	closeEnd(server)
+	// Closed, not disconnected: the program still reads what came last.
+}
+
+func closeEnd(end io.ReadWriteCloser) {
+	_ = end.Close()
+	if pipe, ok := end.(*pipeEnd); ok {
+		pipe.free()
+	}
+}
+
+func copyEnd(to io.Writer, from io.Reader) {
+	buf := make([]byte, 32<<10)
+	_, _ = io.CopyBuffer(struct{ io.Writer }{to}, struct{ io.Reader }{from}, buf)
+}
+
+// stop ends every connection and the pipe itself, and waits a moment for the copies to end.
+func (r *relay) stop() PipeReport {
+	r.mu.Lock()
+	r.closed = true
+	handles := make([]windows.Handle, 0, len(r.handles))
+	for handle := range r.handles {
+		handles = append(handles, handle)
+	}
+	ends := make([]io.Closer, 0, len(r.ends))
+	for end := range r.ends {
+		ends = append(ends, end)
+	}
+	pending := r.pending
+	r.pending = 0
+	r.mu.Unlock()
+	for _, handle := range handles {
+		_ = windows.CancelIoEx(handle, nil)
+	}
+	for _, end := range ends {
+		_ = end.Close()
+	}
+	if pending != 0 {
+		_ = windows.CloseHandle(pending)
+	}
+	ended := make(chan struct{})
+	go func() { r.done.Wait(); close(ended) }()
+	select {
+	case <-ended:
+		_ = windows.CloseHandle(r.accept.HEvent)
+	case <-time.After(2 * time.Second):
+		// Something still waits on it: the event is left to the helper's exit.
+	}
+	return PipeReport{Name: r.spec.Name, Target: r.spec.Target, Accepted: r.accepted.Load(), Refused: r.refused.Load(), Failed: r.failed.Load()}
+}
+
+func currentUser() (*windows.SID, error) {
+	token := windows.GetCurrentProcessToken()
+	user, err := token.GetTokenUser()
+	if err != nil {
+		return nil, fmt.Errorf("the helper's user: %w", err)
+	}
+	return user.User.Sid.Copy()
+}

@@ -5,11 +5,15 @@
  */
 const fs = require('fs');
 const https = require('https');
+const path = require('path');
+
+// In a container it reads /app and serves port 443; on the host, a folder and port of its own.
+const dir = process.env.PODA_UPSTREAM_DIR || '/app';
 
 const server = https.createServer(
 	{
-		key: fs.readFileSync('/app/server.key'),
-		cert: fs.readFileSync('/app/server.pem'),
+		key: fs.readFileSync(path.join(dir, 'server.key')),
+		cert: fs.readFileSync(path.join(dir, 'server.pem')),
 	},
 	(req, res) => {
 		let raw = '';
@@ -159,4 +163,6 @@ const server = https.createServer(
 	},
 );
 
-server.listen(443, '0.0.0.0', () => console.log('UPSTREAM_READY'));
+server.listen(Number(process.env.PODA_UPSTREAM_PORT || 443), process.env.PODA_UPSTREAM_HOST || '0.0.0.0', () =>
+	console.log('UPSTREAM_READY ' + server.address().port),
+);
