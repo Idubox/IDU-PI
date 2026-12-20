@@ -6,7 +6,7 @@
  * request asked again can be recognized.
  */
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readSync, renameSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
 import { redactSecretsInText } from "../../security-scan.js";
@@ -20,7 +20,11 @@ export type PodaDelegationLabel =
 	/** The task asks for changes while writing was off. */
 	| "changes_while_write_off"
 	/** idu-pi gave the run to another agent: the one chosen had no quota or was blocked. */
-	| "rerouted";
+	| "rerouted"
+	/** The run spent several times what runs of its role on its CLI usually spend: the pellizco. */
+	| "overconsumed"
+	/** An auditor that found problems in the work of another agent. */
+	| "defects";
 
 export interface PodaDelegationRecord {
 	readonly v: 1;
@@ -32,6 +36,7 @@ export interface PodaDelegationRecord {
 	/** What the orchestrator named, and the slot it became. */
 	readonly asked: string;
 	readonly slot: string | null;
+	/** Hashes of the words that tell tasks apart (`wordHashes`), never the words. */
 	readonly words: readonly string[];
 	readonly needHash: string;
 	readonly files: number;
@@ -48,10 +53,17 @@ export interface PodaDelegationRecord {
 	readonly delivered?: readonly string[];
 	/** What idu-pi said on the way, cut and without secrets. */
 	readonly notes?: readonly string[];
+	/** The agent could write in the folder: its work is what an audit afterwards is about. */
+	readonly wrote?: boolean;
+	/** For an audit: the run of the work it reviewed, and the problems it reported in it. */
+	readonly audited?: string;
+	readonly defects?: number;
 }
 
 export interface PodaDelegationLedger {
 	record(entry: PodaDelegationRecord): void;
+	/** The recent record, oldest first. Without it, nothing is learned from the past. */
+	history?(): readonly PodaDelegationRecord[];
 }
 
 export function podaDelegationsPath(iduHome: string = getIduHome()): string {
@@ -67,8 +79,102 @@ export function needHash(need: string): string {
 	return createHash("sha256").update(needKey(need)).digest("hex").slice(0, 16);
 }
 
+/**
+ * The words of a request as the record keeps them: each one hashed, so that the same words can be recognized across
+ * requests and none of them, a secret that no filter caught included, can be read back.
+ */
+export function wordHashes(words: readonly string[]): string[] {
+	return words.map((word) => createHash("sha256").update(`poda-word:${word}`).digest("hex").slice(0, 10));
+}
+
 export function cleanNotes(notes: readonly string[]): string[] {
 	return notes.slice(0, 6).map((note) => redactSecretsInText(note).replace(/\s+/g, " ").slice(0, 240));
+}
+
+/** How much of the end of the record is read: the recent past is what counts. */
+const TAIL_BYTES = 2 * 1024 * 1024;
+/** Records kept in memory by a cached reader: about what the tail read holds. */
+const MAX_CACHED = 20_000;
+
+/** Bytes of a file from `start` to `size`, read once. */
+function readFrom(path: string, start: number, size: number): string {
+	const buffer = Buffer.alloc(Math.max(0, size - start));
+	const fd = openSync(path, "r");
+	try {
+		readSync(fd, buffer, 0, buffer.length, start);
+	} finally {
+		closeSync(fd);
+	}
+	return buffer.toString("utf8");
+}
+
+/** The records in some lines of the file. A line that is not a record, such as one half written by a run that was cut, is left out. */
+function parseLines(lines: readonly string[]): PodaDelegationRecord[] {
+	const records: PodaDelegationRecord[] = [];
+	for (const line of lines) {
+		if (!line.trim()) continue;
+		try {
+			const record = JSON.parse(line) as PodaDelegationRecord;
+			if (record && record.v === 1 && typeof record.at === "string" && Array.isArray(record.labels)) records.push(record);
+		} catch {
+			// Not a record.
+		}
+	}
+	return records;
+}
+
+/** The end of one file, whole lines only. */
+function tailOf(path: string, bytes: number): PodaDelegationRecord[] {
+	if (bytes <= 0 || !existsSync(path)) return [];
+	const size = statSync(path).size;
+	const start = Math.max(0, size - bytes);
+	// From the byte before: if it ends a line, the first piece is empty; otherwise it is the cut end of a line. Both go.
+	const lines = readFrom(path, Math.max(0, start - 1), size).split("\n");
+	if (start > 0) lines.shift();
+	return parseLines(lines);
+}
+
+/**
+ * The end of the record, oldest first: the file, and the part set aside when it grew too long, so that learning does not
+ * start over then. Never throws.
+ */
+export function readPodaDelegations(path: string = podaDelegationsPath()): PodaDelegationRecord[] {
+	try {
+		const size = existsSync(path) ? statSync(path).size : 0;
+		return [...tailOf(`${path}.1`, TAIL_BYTES - size), ...tailOf(path, TAIL_BYTES)];
+	} catch {
+		return [];
+	}
+}
+
+/**
+ * The record read once and then only what was appended since: a listing or a finished run does not parse megabytes each
+ * time. A file that got shorter was set aside, and is read again whole.
+ */
+export function cachedDelegations(path: string): { read(): readonly PodaDelegationRecord[] } {
+	let known: { size: number; records: PodaDelegationRecord[]; partial: string } | null = null;
+	return {
+		read: () => {
+			try {
+				const size = existsSync(path) ? statSync(path).size : 0;
+				if (!known || size < known.size) {
+					known = { size, records: readPodaDelegations(path), partial: "" };
+					return known.records;
+				}
+				if (size > known.size) {
+					const lines = (known.partial + readFrom(path, known.size, size)).split("\n");
+					const partial = lines.pop() ?? "";
+					known.records.push(...parseLines(lines));
+					if (known.records.length > MAX_CACHED) known.records.splice(0, known.records.length - MAX_CACHED);
+					known.size = size;
+					known.partial = partial;
+				}
+				return known.records;
+			} catch {
+				return known?.records ?? [];
+			}
+		},
+	};
 }
 
 /** A file this long is set aside as `.1`, replacing the one set aside before: the record keeps the recent past only. */
@@ -76,6 +182,7 @@ export const MAX_LEDGER_BYTES = 8 * 1024 * 1024;
 
 /** A ledger in a file. Writing never fails the delegation: a record lost is better than a turn lost. */
 export function filePodaDelegationLedger(path: string = podaDelegationsPath()): PodaDelegationLedger {
+	const cached = cachedDelegations(path);
 	return {
 		record: (entry) => {
 			try {
@@ -90,5 +197,6 @@ export function filePodaDelegationLedger(path: string = podaDelegationsPath()): 
 				// Not learning from one run is better than failing it.
 			}
 		},
+		history: () => cached.read(),
 	};
 }

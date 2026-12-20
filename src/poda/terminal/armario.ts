@@ -70,7 +70,7 @@ const STOP = new Set(
  * they look like, so "clave: hunter22", "\"password\": \"x\"" and "Bearer token x" keep only the label. A word ending in "key"
  * counts only with = or : after it, so that "key points" stays.
  */
-const SECRET_LABEL = /(^|[_.-])(password|passwd|passphrase|pwd|pass|contrasena|clave|token|secret|secreto|bearer|credentials?|credencial(es)?|pin)($|[_.-])/;
+const SECRET_LABEL = /(^|[_.-])(password|passwd|passphrase|pwd|pass|contrasena|clave|token|secret|secreto|bearer|authorization|credentials?|credencial(es)?|pin)($|[_.-])/;
 const KEY_VALUE = /([a-z0-9_.-]*key)\s*["']?\s*[:=]\s*["']?[^\s,;"']*/g;
 const AFTER_LABEL = 2;
 

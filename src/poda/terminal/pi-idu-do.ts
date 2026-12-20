@@ -264,6 +264,7 @@ export default function podaIduDoExtension(pi: PiApi): void {
 		busy: new Map<string, number>(),
 		answered: new Map(),
 		hinted: { changes: false },
+		writing: { count: 0 },
 		ledger: filePodaDelegationLedger(),
 	};
 	pi.registerTool({
