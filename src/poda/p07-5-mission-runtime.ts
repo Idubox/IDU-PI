@@ -1114,7 +1114,7 @@ async function runSandboxRevocationProbe(options: {
 			.map((value) => value.trim())
 			.filter((value) => value.startsWith("PODA_REVOKE_PROBE:"))
 			.at(-1);
-		if (!line) return { probeStarted: false, output: `${run.stdout}${run.stderr}`.slice(-200) };
+		if (!line) return { probeStarted: false, output: `${run.stdout}${run.stderr}`.slice(-200), isolation: "poda-sandbox", cleaned: run.cleaned };
 		return {
 			...(JSON.parse(line.slice("PODA_REVOKE_PROBE:".length)) as Record<string, unknown>),
 			isolation: "poda-sandbox",
@@ -2274,8 +2274,10 @@ export async function runPodaV01Mission(options: {
 		memoryArm = prepared.memoryArm;
 		// The sandbox grants no folder that holds links, and pnpm's trees are made of them: Pi and the unit checks read one
 		// plain copy, where Node finds it from the workspace.
-		if (sandboxed && spec.executor.dependencySourceDir) {
-			sandboxDependencies = materializePodaPlainDependencyTree(spec.executor.dependencySourceDir, join(missionDir, "node_modules")).path;
+		// As with Docker, the unit checks take the executor's tree, or else the verifier's; Pi only the executor's.
+		const dependencySource = spec.executor.dependencySourceDir ?? spec.verification.dependencySourceDir ?? null;
+		if (sandboxed && dependencySource) {
+			sandboxDependencies = materializePodaPlainDependencyTree(dependencySource, join(missionDir, "node_modules")).path;
 		}
 		const baselineWorkspace = join(missionDir, "workspace-baseline");
 		cpSync(workspace, baselineWorkspace, { recursive: true });
@@ -2414,7 +2416,7 @@ export async function runPodaV01Mission(options: {
 			piPackageDir: spec.executor.piPackageDir,
 			expectedPiVersion: spec.executor.piVersion ?? "1.10.0",
 			memoryDir: memoryArm,
-			dependencyDir: sandboxDependencies,
+			dependencyDir: spec.executor.dependencySourceDir ? sandboxDependencies : null,
 			maxWallClockMs: spec.executor.maxWallClockMs,
 			remainingNativeActivityEvents,
 			abortSignal: abortController.signal,
@@ -4581,7 +4583,9 @@ export async function runPodaV01Mission(options: {
 				externalInferenceCalls: 0,
 				// A broker that was started and whose stop gave nothing may still be there.
 				leftoversFound:
-					(brokerCleanup ? brokerCleanup.leftoversFound : brokerStarted) || failedTurns.some((turn) => !turn.removed),
+					(brokerCleanup ? brokerCleanup.leftoversFound : brokerStarted) ||
+					failedTurns.some((turn) => !turn.removed) ||
+					(tokenRevocationEvidence as { readonly cleaned?: unknown } | null)?.cleaned === false,
 			},
 			reasons: [...new Set(reasons)],
 			journalPath: join(missionDir, "journal.jsonl"),
@@ -4609,7 +4613,14 @@ export async function runPodaV01Mission(options: {
 		if (broker && !brokerCleanup) {
 			await broker.stop().catch(() => null);
 		}
-		if (sandboxDependencies) rmSync(sandboxDependencies, { recursive: true, force: true });
+		// The mission's result is already written: a copy Windows will not let go of yet does not change it.
+		if (sandboxDependencies) {
+			try {
+				rmSync(sandboxDependencies, { recursive: true, force: true });
+			} catch {
+				/* left in the mission folder */
+			}
+		}
 	}
 }
 
