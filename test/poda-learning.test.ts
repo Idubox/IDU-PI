@@ -6,7 +6,9 @@ import { tmpdir } from "node:os";
 import type { PodaAgentCall, PodaAgentInfo, PodaAgentPort, PodaAgentReply } from "../src/poda/terminal/agents.js";
 import { callDelegateTool, type DelegateToolOptions } from "../src/poda/terminal/delegate-server.js";
 import { filePodaDelegationLedger, type PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
-import { agentStandings, bestByRole, countDefects, learningSummary, overconsumption, readPodaDelegations, usualSpend } from "../src/poda/terminal/learning.js";
+import { agentStandings, bestByRole, correctedRun, correctedRuns, countDefects, learningSummary, overconsumption, readPodaDelegations, usualSpend } from "../src/poda/terminal/learning.js";
+import { chooseArmario, predictArmario, type ArmarioRecord } from "../src/poda/terminal/armario.js";
+import { isCorrection } from "../src/poda/terminal/intent.js";
 
 const AGENTS: PodaAgentInfo[] = [
 	{ slot: "explore-1", harness: "opencode", model: "m1", effort: null, role: "Exploración", canWrite: false },
@@ -243,4 +245,63 @@ test("learning: a cut that falls right at the start of a line keeps that line", 
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("learning: what the user calls wrong is told apart from praise, questions and new requests", () => {
+	for (const text of ["also build doesn't work", "now changes broke it", "ahora mira tampoco funciona", "ahora creaste algo que esta mal", "also tests are still failing", "now builds are still failing", "ahora mira, no funciona", "lo hiciste mal", "ahora hace tiempo que no funciona", "ahora el login no funciona", "ahora tampoco funciona", "Ahora sí que no funciona", "creo que no funciona", "parece que está mal", "¿por qué no funciona?", "ahora no funciona nada", "no funciona", "Sigue fallando el build", "esto está mal", "te equivocaste de archivo", "no era eso", "rompiste el login", "it doesn't work", "That’s wrong", "you broke the tests", "No, está mal"]) assert.equal(isCorrection(text), true, text);
+	for (const text of ["now update the fallback when the cache doesn't work", "dime qué está mal en el auth", "ahora arregla esta pantalla, no funciona", "ahora revisa esta linea, esta mal", "no lo hiciste mal", "ahora por favor arregla el login, no funciona", "now please fix the login, it doesn't work", "ahora también revisa el login, no funciona", "ahora arregla el login, no funciona", "También revisa el build, está mal configurado", "Qué está mal acá?", "also add tests, the parser is wrong", "no está mal", "Perfecto, ahora revisá el login porque no funciona", "gracias! pero el build no funciona", "¿qué está mal en este archivo?", "what is wrong with the parser?", "no", "mejor hazlo en Rust", "agrega un botón de deshacer", "revert the last commit", "funciona perfecto", "nada está mal"]) assert.equal(isCorrection(text), false, text);
+});
+
+test("learning: a correction counts against the only writer of its turn, or the only agent, and against nobody when unclear", () => {
+	const turn = (n: number) => `poda-terminal:t:${n}`;
+	const correction = (n: number): PodaDelegationRecord => ({ v: 1, at: ago(5), kind: "correction", parent: turn(n), asked: "", slot: null, words: [], needHash: "", files: 0, allowWrite: false, labels: ["corrected"] });
+	const writer = run("work-1", { parent: turn(1), wrote: true });
+	const reader = run("explore-1", { parent: turn(1) });
+	const alone = run("explore-2", { parent: turn(2) });
+	const twoReaders = [run("explore-1", { parent: turn(3) }), run("audit-1", { parent: turn(3) })];
+	// The correction of turn 2 was written before the record of its agent: it still counts. Turn 9 had no agent.
+	const history = [writer, reader, correction(2), alone, ...twoReaders, correction(1), correction(1), correction(3), correction(9)];
+	assert.equal(correctedRun(history, turn(1)), writer);
+	assert.equal(correctedRun(history, turn(2)), alone);
+	assert.equal(correctedRun(history, turn(3)), null);
+	assert.deepEqual([...correctedRuns(history)].map((record) => record.runId).sort(), [writer.runId, alone.runId].sort());
+	// A writer that failed before it got an id is still the one that worked: the reader beside it is not blamed.
+	const lost = run("work-1", { parent: turn(4), wrote: true, ok: false, runId: null });
+	const beside = run("explore-1", { parent: turn(4) });
+	assert.equal(correctedRun([lost, beside, correction(4)], turn(4)), lost);
+	assert.equal(agentStandings([lost, beside, correction(4)], NOW).get("work-1")!.corrected, 1);
+	assert.equal(agentStandings([lost, beside, correction(4)], NOW).get("explore-1")!.good, 1);
+	const standings = agentStandings(history, NOW);
+	assert.equal(standings.get("work-1")!.corrected, 1, "corrected twice, counted once");
+	assert.equal(standings.get("work-1")!.good, 0);
+	assert.equal(standings.get("explore-1")!.good, 2, "the reader beside the writer is not blamed");
+	assert.equal(standings.get("explore-2")!.corrected, 1);
+	assert.equal(standings.get("audit-1")!.good, 1);
+	const summary = learningSummary(history, NOW);
+	assert.match(summary, /3 veces dijiste que el resultado de un turno estaba mal; 2 se pudieron atribuir a un agente/);
+	assert.match(summary, /work-1 .* 1 correcciones/);
+});
+
+test("armario: an agent gets beforehand what agents of its role use, once enough of them did, whatever the need says", () => {
+	const record = (slot: string, used: boolean, words: string[] = ["other"]): ArmarioRecord => ({ at: ago(10), slot, harness: "opencode", words, offered: ["codegraph", "engram"], predicted: [], asked: [], delivered: ["codegraph"], used: used ? ["codegraph"] : [], unknown: [], tools: {}, ok: true });
+	const predict = (history: ArmarioRecord[], slot?: string) => predictArmario({ words: ["login"], offer: ["codegraph", "engram"], harness: "opencode", history, ...(slot ? { slot } : {}) });
+	const audits = [record("audit-1", true), record("audit-2", true), record("audit-3", true)];
+	const codegraph = predict(audits, "audit-4").find((prediction) => prediction.server === "codegraph")!;
+	assert.equal(codegraph.reason, "role");
+	assert.ok(codegraph.p >= 0.5);
+	assert.deepEqual(chooseArmario(predict(audits, "audit-4"), []).delivered, ["codegraph"]);
+	assert.equal(predict(audits, "explore-1").find((prediction) => prediction.server === "codegraph")!.reason, "prior", "another role says nothing");
+	assert.equal(predict(audits).find((prediction) => prediction.server === "codegraph")!.reason, "prior", "without a slot, only words");
+	assert.equal(predict(audits.slice(0, 2), "audit-4").find((prediction) => prediction.server === "codegraph")!.reason, "prior", "two runs are too few");
+	// What the role delivered and did not use counts against it.
+	const unused = [record("audit-1", true), record("audit-2", false), record("audit-3", false), record("audit-1", false)];
+	assert.deepEqual(chooseArmario(predict(unused, "audit-4"), []).delivered, []);
+	// What was seen with the words of the need, used or not, speaks before the role: a server the role uses everywhere
+	// but that went unused with these words is not handed over.
+	const everywhere = [...[1, 2, 3, 4, 5, 6].map((n) => record(`audit-${n}`, true)), record("audit-1", false, ["login"]), record("audit-2", false, ["login"])];
+	assert.notEqual(predict(everywhere, "audit-4").find((prediction) => prediction.server === "codegraph")!.reason, "role");
+	assert.deepEqual(chooseArmario(predict(everywhere, "audit-4"), []).delivered, []);
+	// A word of the need that was seen used still decides when the role says less.
+	const learned = [record("explore-1", true, ["login"]), record("explore-2", true, ["login"]), ...unused];
+	assert.equal(predict(learned, "audit-4").find((prediction) => prediction.server === "codegraph")!.reason, "learned");
 });

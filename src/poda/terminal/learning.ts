@@ -135,6 +135,38 @@ export function auditedRun(history: readonly PodaDelegationRecord[], parent: str
 	return candidates.length === 1 ? candidates[0]! : null;
 }
 
+/**
+ * The run a correction of the user blames, when that is clear: the only agent of the corrected turn that could write, or,
+ * when none could, the only agent of the turn. Several and none named: nobody is blamed.
+ */
+export function correctedRun(history: readonly PodaDelegationRecord[], parent: string | null | undefined): PodaDelegationRecord | null {
+	if (!parent) return null;
+	// Every run of the turn, also one that failed before it got an id: it was still one of the agents that worked.
+	return blamedIn(history.filter((record) => record.kind === "run" && record.parent === parent));
+}
+
+function blamedIn(runs: readonly PodaDelegationRecord[]): PodaDelegationRecord | null {
+	const writers = runs.filter((record) => record.wrote === true);
+	if (writers.length === 1) return writers[0]!;
+	return writers.length === 0 && runs.length === 1 ? runs[0]! : null;
+}
+
+/** The runs the user corrected, as records of this history. A turn corrected twice still counts once. */
+export function correctedRuns(history: readonly PodaDelegationRecord[]): Set<PodaDelegationRecord> {
+	const turns = new Set(history.filter((record) => record.kind === "correction" && record.parent).map((record) => record.parent!));
+	const runs = new Map<string, PodaDelegationRecord[]>();
+	for (const record of history) {
+		if (record.kind !== "run" || !record.parent || !turns.has(record.parent)) continue;
+		runs.set(record.parent, [...(runs.get(record.parent) ?? []), record]);
+	}
+	const blamed = new Set<PodaDelegationRecord>();
+	for (const turn of runs.values()) {
+		const run = blamedIn(turn);
+		if (run) blamed.add(run);
+	}
+	return blamed;
+}
+
 /** Problems auditors found in each run, by its id: several audits of the same work count the most any one found. */
 function defectsByRun(history: readonly PodaDelegationRecord[]): Map<string, number> {
 	const found = new Map<string, number>();
@@ -146,7 +178,7 @@ function defectsByRun(history: readonly PodaDelegationRecord[]): Map<string, num
 
 export interface PodaAgentStanding {
 	readonly slot: string;
-	/** Runs lately, and those that went well: answered, within what is usual, and with nothing found by an auditor. */
+	/** Runs lately, and those that went well: answered, within what is usual, nothing found by an auditor and not corrected by the user. */
 	readonly runs: number;
 	readonly good: number;
 	/** The chance the next one goes well, recent runs weighing more. */
@@ -154,12 +186,15 @@ export interface PodaAgentStanding {
 	readonly usualTokens: number | null;
 	readonly overconsumed: number;
 	readonly defects: number;
+	/** Runs of it the user said were wrong. */
+	readonly corrected: number;
 }
 
 /** How each agent did lately, by the slot that really ran. */
 export function agentStandings(history: readonly PodaDelegationRecord[], nowMs: number): Map<string, PodaAgentStanding> {
 	const defects = defectsByRun(history);
-	const tally = new Map<string, { runs: number; good: number; a: number; b: number; spent: number[]; overconsumed: number; defects: number }>();
+	const corrected = correctedRuns(history);
+	const tally = new Map<string, { runs: number; good: number; a: number; b: number; spent: number[]; overconsumed: number; defects: number; corrected: number }>();
 	for (const record of history) {
 		const slot = ranSlotOf(record);
 		if (record.kind !== "run" || !slot) continue;
@@ -167,15 +202,17 @@ export function agentStandings(history: readonly PodaDelegationRecord[], nowMs: 
 		if (!(age >= 0 && age <= LATELY_DAYS)) continue;
 		const found = record.runId ? (defects.get(record.runId) ?? 0) : 0;
 		const pinched = record.labels.includes("overconsumed");
-		const good = record.ok === true && !pinched && found === 0;
+		const wrong = corrected.has(record);
+		const good = record.ok === true && !pinched && found === 0 && !wrong;
 		const weight = 0.5 ** (age / HALF_LIFE_DAYS);
-		const entry = tally.get(slot) ?? { runs: 0, good: 0, a: 1, b: 1, spent: [], overconsumed: 0, defects: 0 };
+		const entry = tally.get(slot) ?? { runs: 0, good: 0, a: 1, b: 1, spent: [], overconsumed: 0, defects: 0, corrected: 0 };
 		entry.runs += 1;
 		if (good) entry.good += 1;
 		if (good) entry.a += weight;
 		else entry.b += weight;
 		if (pinched) entry.overconsumed += 1;
 		entry.defects += found;
+		if (wrong) entry.corrected += 1;
 		const spent = spentBy(record);
 		if (record.ok === true && spent !== null && spent > 0) entry.spent.push(spent);
 		tally.set(slot, entry);
@@ -190,6 +227,7 @@ export function agentStandings(history: readonly PodaDelegationRecord[], nowMs: 
 			usualTokens: entry.spent.length >= 3 ? median(entry.spent) : null,
 			overconsumed: entry.overconsumed,
 			defects: entry.defects,
+			corrected: entry.corrected,
 		});
 	}
 	return standings;
@@ -249,6 +287,11 @@ export function learningSummary(history: readonly PodaDelegationRecord[], nowMs:
 	const audits = lately.filter((record) => record.audited);
 	// Several audits of the same work count the most any one of them found, as for each agent.
 	const found = [...defectsByRun(audits).values()].reduce((sum, value) => sum + value, 0);
+	// Only turns where agents worked: a correction of an answer the orchestrator gave alone says nothing of them.
+	const worked = new Set(history.filter((record) => record.kind === "run" && record.parent).map((record) => record.parent!));
+	const corrections = new Set(lately.filter((record) => record.kind === "correction" && record.parent && worked.has(record.parent)).map((record) => record.parent!));
+	// Blamed from the whole record: the run of a turn corrected lately may be older than the window, and is still that run.
+	const blamed = [...corrections].filter((turn) => correctedRun(history, turn)).length;
 	const lines = [
 		`Lo que PODA aprendió en los últimos ${LATELY_DAYS} días:`,
 		`· ${runs.length} delegaciones trabajaron; ${held.length} las respondió PODA sin agente (${repeats} repetidas en el mismo turno, ${recalls} con su memoria).`,
@@ -256,14 +299,15 @@ export function learningSummary(history: readonly PodaDelegationRecord[], nowMs:
 		`· ${count("changes_while_write_off")} pedían cambios con la escritura apagada.`,
 		`· ${count("overconsumed")} gastaron ${OVERCONSUMED_RATIO} veces o más de lo usual en su rol (pellizco).`,
 		`· ${audits.length} auditorías revisaron trabajo de agentes y encontraron ${found} problemas.`,
+		`· ${corrections.size} veces dijiste que el resultado de un turno estaba mal; ${blamed} se pudieron atribuir a un agente.`,
 	];
 	const known = agentStandings(history, nowMs);
 	const standings = [...known.values()].sort((a, b) => b.runs - a.runs);
 	if (standings.length) {
-		lines.push("", "Por agente (ejecuciones, bien, gasto usual, pellizcos, problemas que encontraron los auditores):");
+		lines.push("", "Por agente (ejecuciones, bien, gasto usual, pellizcos, problemas que encontraron los auditores, correcciones tuyas):");
 		for (const standing of standings) {
 			lines.push(
-				`${standing.slot.padEnd(11)} ${String(standing.runs).padStart(3)} · ${standing.good} bien · ${standing.usualTokens !== null ? `${shortTokens(standing.usualTokens)} tokens` : "gasto sin datos"} · ${standing.overconsumed} pellizcos · ${standing.defects} problemas`,
+				`${standing.slot.padEnd(11)} ${String(standing.runs).padStart(3)} · ${standing.good} bien · ${standing.usualTokens !== null ? `${shortTokens(standing.usualTokens)} tokens` : "gasto sin datos"} · ${standing.overconsumed} pellizcos · ${standing.defects} problemas · ${standing.corrected} correcciones`,
 			);
 		}
 	}

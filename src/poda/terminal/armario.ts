@@ -11,6 +11,7 @@ import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, 
 import { dirname, join } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
 import { canonicalHarnessName } from "../../session-policy.js";
+import { roleOf } from "./learning.js";
 
 export interface ArmarioRecord {
 	readonly at: string;
@@ -46,7 +47,8 @@ export interface ArmarioPrediction {
 	readonly p: number;
 	/** Records of evidence behind `p`; 0 means only the prior. */
 	readonly evidence: number;
-	readonly reason: "named" | "learned" | "prior";
+	/** `role`: no word of the need decided it, but agents of the same role use it. */
+	readonly reason: "named" | "learned" | "role" | "prior";
 }
 
 /** A server is handed over when the decider gives it at least this. */
@@ -54,6 +56,8 @@ export const DELIVER_AT = 0.5;
 /** A prudent start: one call in four (Beta 1, 3). Nothing is handed over by the prior alone. */
 const PRIOR_USED = 1;
 const PRIOR_UNUSED = 3;
+/** Runs of a role, with evidence about an item, before what that role uses decides alone. */
+const MIN_ROLE_EVIDENCE = 3;
 /** At most this many predicted servers: each one costs context in every request of the worker. */
 const MAX_PREDICTED = 3;
 const MAX_WORDS = 40;
@@ -113,7 +117,7 @@ function lower(names: readonly string[]): Set<string> {
  * Predicts per offered server. A need that names the server gets it. Otherwise each word of the need that was seen
  * before with that server gives a Beta estimate of its use, and the strongest word decides.
  */
-export function predictArmario(params: { readonly words: readonly string[]; readonly offer: readonly string[]; readonly harness: string; readonly history: readonly ArmarioRecord[] }): ArmarioPrediction[] {
+export function predictArmario(params: { readonly words: readonly string[]; readonly offer: readonly string[]; readonly harness: string; readonly history: readonly ArmarioRecord[]; readonly slot?: string }): ArmarioPrediction[] {
 	return params.offer.map((server) => {
 		const name = server.toLowerCase();
 		return predictOne(server, params, (record) => {
@@ -130,7 +134,7 @@ export function predictArmario(params: { readonly words: readonly string[]; read
  * Predicts per skill which ones to suggest. A skill read counts for it; one suggested and not read, against it. Only
  * runs that carried the armario count, because only there could the worker read a skill.
  */
-export function predictSkills(params: { readonly words: readonly string[]; readonly skills: readonly string[]; readonly harness: string; readonly history: readonly ArmarioRecord[] }): ArmarioPrediction[] {
+export function predictSkills(params: { readonly words: readonly string[]; readonly skills: readonly string[]; readonly harness: string; readonly history: readonly ArmarioRecord[]; readonly slot?: string }): ArmarioPrediction[] {
 	return params.skills.map((skill) => {
 		const name = skill.toLowerCase();
 		return predictOne(skill, params, (record) => {
@@ -152,10 +156,14 @@ export function chooseSkills(predictions: readonly ArmarioPrediction[]): string[
 		.map((prediction) => prediction.server);
 }
 
-/** A name the need says gets it. Otherwise each word of the need seen before with it gives a Beta estimate, and the strongest word decides. */
+/**
+ * A name the need says gets it. Otherwise each word of the need seen before with it gives a Beta estimate, and the strongest
+ * word decides. When no word of the need was seen with it, the role of the agent does: what agents of that role used, once
+ * there are enough of them. That is how an agent gets beforehand what its kind of work needs.
+ */
 function predictOne(
 	item: string,
-	params: { readonly words: readonly string[]; readonly harness: string; readonly history: readonly ArmarioRecord[] },
+	params: { readonly words: readonly string[]; readonly harness: string; readonly history: readonly ArmarioRecord[]; readonly slot?: string },
 	signal: (record: ArmarioRecord) => { readonly yes: boolean; readonly no: boolean } | null,
 ): ArmarioPrediction {
 	const words = new Set(params.words);
@@ -164,13 +172,21 @@ function predictOne(
 	if ([...words].some((word) => word === name || word.split(/[._-]/).includes(name))) return { server: item, p: 1, evidence: 0, reason: "named" };
 	let best: ArmarioPrediction = { server: item, p: PRIOR_USED / (PRIOR_USED + PRIOR_UNUSED), evidence: 0, reason: "prior" };
 	const perWord = new Map<string, { yes: number; no: number }>();
+	const role = params.slot ? roleOf(params.slot) : null;
+	const byRole = { yes: 0, no: 0, runs: 0 };
 	for (const record of params.history) {
 		const shared = record.words.filter((word) => words.has(word));
-		if (shared.length === 0) continue;
+		const sameRole = role !== null && roleOf(record.slot) === role;
+		if (shared.length === 0 && !sameRole) continue;
 		const seen = signal(record);
 		if (!seen || (!seen.yes && !seen.no)) continue;
 		// Another harness says less: its weight is half.
 		const weight = canonicalHarnessName(record.harness) === harness ? 1 : 0.5;
+		if (sameRole) {
+			byRole.runs += 1;
+			if (seen.yes) byRole.yes += weight;
+			else byRole.no += weight;
+		}
 		for (const word of shared) {
 			const count = perWord.get(word) ?? { yes: 0, no: 0 };
 			if (seen.yes) count.yes += weight;
@@ -182,6 +198,11 @@ function predictOne(
 		const p = (PRIOR_USED + count.yes) / (PRIOR_USED + PRIOR_UNUSED + count.yes + count.no);
 		const evidence = count.yes + count.no;
 		if (p > best.p || (p === best.p && evidence > best.evidence)) best = { server: item, p, evidence, reason: "learned" };
+	}
+	// The role speaks only where the words of the need said nothing of it: what was seen with these words, used or not, is closer to this need.
+	if (perWord.size === 0 && byRole.runs >= MIN_ROLE_EVIDENCE) {
+		const p = (PRIOR_USED + byRole.yes) / (PRIOR_USED + PRIOR_UNUSED + byRole.yes + byRole.no);
+		if (p > best.p) best = { server: item, p, evidence: byRole.yes + byRole.no, reason: "role" };
 	}
 	return best;
 }

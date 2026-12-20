@@ -365,9 +365,9 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 		}
 	}
 	const canonicalAsked = asked.map((name) => offer.find((server) => server.toLowerCase() === name.toLowerCase()) ?? name);
-	const choice = armario ? chooseArmario(predictArmario({ words, offer, harness: found.agent.harness, history }), canonicalAsked) : { predicted: [], delivered: [] };
+	const choice = armario ? chooseArmario(predictArmario({ words, offer, harness: found.agent.harness, history, slot: found.agent.slot }), canonicalAsked) : { predicted: [], delivered: [] };
 	// The armario tool: what was not handed over, the agent can still ask for while it works.
-	const tool = armario ? armarioTool({ armario, port: options.port, harness: found.agent.harness, workingDir: options.workingDir, delivered: choice.delivered, words, history, readOnly: !canWrite }) : null;
+	const tool = armario ? armarioTool({ armario, port: options.port, harness: found.agent.harness, slot: found.agent.slot, workingDir: options.workingDir, delivered: choice.delivered, words, history, readOnly: !canWrite }) : null;
 
 	// The same request to an agent that reads, sent this turn: its answer, without starting another. Copies sent together all
 	// wait for the one that runs and get its answer; when none did, the first copy sent after the answer gets it too. The copy
@@ -564,7 +564,8 @@ async function runAgent(params: {
 		});
 		return text(`${head}\n\n${reply.text}`, !reply.ok);
 	} catch (err) {
-		params.record({ labels, run: { ok: false } });
+		// It started and may have written before it failed: a correction of this turn must still see it among the writers.
+		params.record({ labels, run: { ok: false, wrote: params.writes } });
 		return text(err instanceof Error ? err.message : String(err), true);
 	} finally {
 		options.active?.delete(call);
@@ -577,6 +578,7 @@ function armarioTool(params: {
 	readonly armario: ArmarioStore;
 	readonly port: PodaAgentPort;
 	readonly harness: string;
+	readonly slot: string;
 	readonly workingDir: string;
 	readonly delivered: readonly string[];
 	readonly words: readonly string[];
@@ -588,7 +590,7 @@ function armarioTool(params: {
 		// What was handed over stays in the armario too: if another CLI takes the run without it, the agent can still ask.
 		const servers = params.port.brokerable(params.harness);
 		const skills = params.port.skills?.(params.workingDir) ?? [];
-		const suggested = chooseSkills(predictSkills({ words: params.words, skills, harness: params.harness, history: params.history }));
+		const suggested = chooseSkills(predictSkills({ words: params.words, skills, harness: params.harness, history: params.history, slot: params.slot }));
 		return { harness: params.harness, servers, suggested, logPath: params.armario.requestLog(), readOnly: params.readOnly };
 	} catch {
 		return null;

@@ -24,14 +24,19 @@ export type PodaDelegationLabel =
 	/** The run spent several times what runs of its role on its CLI usually spend: the pellizco. */
 	| "overconsumed"
 	/** An auditor that found problems in the work of another agent. */
-	| "defects";
+	| "defects"
+	/** The user's next message said the turn's result was wrong. */
+	| "corrected";
 
 export interface PodaDelegationRecord {
 	readonly v: 1;
 	readonly at: string;
-	/** `run`: an agent worked. `held`: PODA answered and no agent started. */
-	readonly kind: "run" | "held";
-	/** The screen and turn of PODA that asked. */
+	/**
+	 * `run`: an agent worked. `held`: PODA answered and no agent started. `correction`: the user said the result of the turn
+	 * in `parent` was wrong; which run that blames is decided when the record is read (`correctedRun`).
+	 */
+	readonly kind: "run" | "held" | "correction";
+	/** The screen and turn of PODA that asked; for a correction, the turn it corrects. */
 	readonly parent: string | null;
 	/** What the orchestrator named, and the slot it became. */
 	readonly asked: string;
