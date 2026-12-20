@@ -92,3 +92,44 @@ test("SHA256 binary change triggers exactly 1 canary and quarantines on malforme
 		rmSync(iduHome, { recursive: true, force: true });
 	}
 });
+
+test("an account out of quota on a new CLI version opens no version quarantine: only the account waits", async () => {
+	const iduHome = mkdtempSync(join(tmpdir(), "idu-canary-home-"));
+	try {
+		const quarantines: string[] = [];
+		const accounts: string[] = [];
+		const run = (sha: string, stdout: string, exitCode: number) =>
+			checkAndRunVersionCanary({
+				harness: "opencode",
+				fingerprint: { cliVersion: "2.6.4", cliBinarySha256: sha },
+				iduHome,
+				probeOnFirstSeen: true,
+				canaryProbe: async () => ({ exitCode, stdout }),
+				onQuarantineNeeded: (ev) => quarantines.push(ev.errorClass),
+				onAccountProblem: (ev) => accounts.push(ev.errorClass),
+			});
+		const limited = await run(
+			"sha-v264",
+			JSON.stringify({ type: "error", error: { name: "APIError", data: { message: "OpenCode Go monthly usage limit reached.", statusCode: 429 } } }),
+			1,
+		);
+		assert.deepEqual(quarantines, [], "no quarantine for an account's limit");
+		assert.equal(limited.quarantineTriggered, false);
+		assert.deepEqual(accounts, ["QUOTA_EXHAUSTED"]);
+		assert.equal(loadFingerprintRegistry(iduHome).harnesses.opencode, undefined, "nothing is known of the version yet: the next run probes it");
+		// A model missing from the plan proves nothing either way: no quarantine, no verification, no account wait.
+		const missing = await run(
+			"sha-v264",
+			JSON.stringify({ type: "error", error: { name: "APIError", data: { message: "403 MODEL_NOT_IN_PLAN: model not available in your plan", statusCode: 403 } } }),
+			1,
+		);
+		assert.equal(missing.errorClass, "MODEL_NOT_IN_PLAN");
+		assert.deepEqual([quarantines.length, accounts.length], [0, 1]);
+		assert.equal(loadFingerprintRegistry(iduHome).harnesses.opencode, undefined);
+				// A CLI that really breaks is still quarantined.
+		await run("sha-v265", "not json at all", 1);
+		assert.equal(quarantines.length, 1);
+	} finally {
+		rmSync(iduHome, { recursive: true, force: true });
+	}
+});

@@ -2,7 +2,7 @@ import { canonicalHarnessName } from "./session-policy.js";
 import { classifyModelDataPolicy, isPolicyAllowed } from "./data-tiers.js";
 import { extractRoleRank, inferProfileRole } from "./fleets.js";
 import { QUOTA_CACHE_TTL_MS, readHarnessQuota } from "./quota.js";
-import { evaluateRemediationsForDispatch, loadRemediations, resolveAccountKey } from "./remediations.js";
+import { ACCOUNT_LIMIT_CLASSES, evaluateRemediationsForDispatch, loadRemediations, resolveAccountKey } from "./remediations.js";
 import type { DataTier, IduProfile, QuotaSnapshot } from "./types.js";
 
 /** Runs on a nearly empty plan died halfway, so below this another account goes first. */
@@ -59,7 +59,7 @@ export async function slotProblem(
 ): Promise<SlotProblem | null> {
 	// Asking a CLI for its version starts it, so only when one of its versions is quarantined.
 	const harness = profile.harness.trim().toLowerCase();
-	const quarantined = Object.values(loadRemediations().doc.versionQuarantines).some((q) => q.harness === harness);
+	const quarantined = Object.values(loadRemediations().doc.versionQuarantines).some((q) => q.harness === harness && !ACCOUNT_LIMIT_CLASSES.has(q.errorClass));
 	const version = quarantined ? cliVersion() : undefined;
 	const blocked = evaluateRemediationsForDispatch({ profileName, profile, cliVersion: version, baseTimeoutMs: 0 }).blockedBy;
 	if (blocked) {

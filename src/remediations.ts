@@ -15,6 +15,16 @@ export const DEFAULT_VERSION_QUARANTINE_TTL_MS = 8 * 60 * 60 * 1000; // 8h (6h-1
 export const DEFAULT_TIMEOUT_OVERRIDE_TTL_MS = 60 * 60 * 60 * 1000; // 60h (48h-72h band)
 export const MIN_TIMEOUT_SAMPLES = 5;
 export const MIN_QUARANTINE_SAMPLES = 3;
+/**
+ * Failures of an account, not of a CLI version: they open an account breaker, never a version quarantine. A provider that is
+ * down or a model that is missing stay out: a broken CLI can report those too.
+ */
+export const ACCOUNT_LIMIT_CLASSES: ReadonlySet<string> = new Set(["QUOTA_EXHAUSTED", "AUTH_EXPIRED"]);
+/**
+ * Failures that may be the provider's or the model's, and may be a broken CLI's: one of them alone neither quarantines a
+ * version nor clears it.
+ */
+export const INCONCLUSIVE_CLASSES: ReadonlySet<string> = new Set(["MODEL_NOT_IN_PLAN", "PROVIDER_UNAVAILABLE"]);
 
 export interface AccountBreakerEntry {
 	id: string;
@@ -570,9 +580,11 @@ export function evaluateRemediationsForDispatch(opts: {
 
 	const harnessKey = (opts.profile.harness || "unknown").trim().toLowerCase();
 	const versionKey = opts.cliVersion ? `${harnessKey}@${opts.cliVersion.trim()}` : undefined;
-	const quarantine =
-		(versionKey && doc.versionQuarantines[versionKey]) ||
-		doc.versionQuarantines[`${harnessKey}@unknown`];
+	// A quarantine opened for an account's limit says nothing of the version: older idu-pi wrote such entries, and they would
+	// stop every other account on the same CLI.
+	const quarantine = [versionKey ? doc.versionQuarantines[versionKey] : undefined, doc.versionQuarantines[`${harnessKey}@unknown`]].find(
+		(entry) => entry !== undefined && !ACCOUNT_LIMIT_CLASSES.has(entry.errorClass),
+	);
 	if (quarantine) {
 		matchedRuleIds.push(quarantine.id);
 		return {
