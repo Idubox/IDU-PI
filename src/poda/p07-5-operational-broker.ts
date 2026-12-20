@@ -1447,14 +1447,18 @@ if (CONFIG.upstream.mode === 'real_provider') {
   process.exit(2);
 }
 
-setTimeout(() => {
-  if (Date.now() >= CONFIG.deadlineEpochMs && !cancelled) {
+// A timer may fire a little before the wall clock reaches the deadline: then it waits again, or the deadline is lost.
+function armDeadline() {
+  setTimeout(() => {
+    if (cancelled) return;
+    if (Date.now() < CONFIG.deadlineEpochMs) { armDeadline(); return; }
     cancelled = true;
     cancelReason = 'deadline';
     stopInFlight('deadline');
     writeStatus();
-  }
-}, Math.max(0, CONFIG.deadlineEpochMs - Date.now())).unref();
+  }, Math.max(0, CONFIG.deadlineEpochMs - Date.now())).unref();
+}
+armDeadline();
 
 function startServer() {
   server.listen(PORT, '0.0.0.0', () => {
