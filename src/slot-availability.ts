@@ -37,15 +37,26 @@ export function quotaProblem(profile: IduProfile, snapshot: QuotaSnapshot | null
 	return { reason: `a ${snapshot.harness} (${meter!.label}) le queda ${worst.left}% de cuota en "${worst.label}"${reset}`, blocks: worst.left <= 0 };
 }
 
-/** The quota reading that meters this profile's account, or null when no CLI reports it. */
-async function accountQuota(profile: IduProfile): Promise<QuotaSnapshot | null> {
+/** The CLI whose quota reading meters this profile's account, or null when none reports it. */
+export function quotaSource(profile: IduProfile): string | null {
 	const harness = canonicalHarnessName(profile.harness);
-	if (resolveAccountKey(profile) === "commandcode:plan") return readHarnessQuota("commandcode");
-	return ["claude", "codex", "antigravity"].includes(harness) ? readHarnessQuota(harness) : null;
+	if (resolveAccountKey(profile) === "commandcode:plan") return "commandcode";
+	return ["claude", "codex", "antigravity"].includes(harness) ? harness : null;
+}
+
+/** The quota reading that meters this profile's account, or null when no CLI reports it. */
+export async function accountQuota(profile: IduProfile): Promise<QuotaSnapshot | null> {
+	const source = quotaSource(profile);
+	return source ? readHarnessQuota(source) : null;
 }
 
 /** Why a slot should not take a run now: its account is blocked, its CLI is quarantined or its quota is gone. */
-export async function slotProblem(profileName: string, profile: IduProfile, cliVersion: () => string | undefined): Promise<SlotProblem | null> {
+export async function slotProblem(
+	profileName: string,
+	profile: IduProfile,
+	cliVersion: () => string | undefined,
+	readQuota: (profile: IduProfile) => Promise<QuotaSnapshot | null> = accountQuota,
+): Promise<SlotProblem | null> {
 	// Asking a CLI for its version starts it, so only when one of its versions is quarantined.
 	const harness = profile.harness.trim().toLowerCase();
 	const quarantined = Object.values(loadRemediations().doc.versionQuarantines).some((q) => q.harness === harness);
@@ -55,7 +66,7 @@ export async function slotProblem(profileName: string, profile: IduProfile, cliV
 		const what = blocked.kind === "account_breaker" ? `la cuenta ${blocked.accountKey}` : `${blocked.harness}@${blocked.cliVersion}`;
 		return { reason: `${what} está bloqueada hasta ${blocked.expiresAt} (${blocked.reason})`, blocks: true };
 	}
-	return quotaProblem(profile, await accountQuota(profile), Date.now());
+	return quotaProblem(profile, await readQuota(profile), Date.now());
 }
 
 export interface SlotChoice {

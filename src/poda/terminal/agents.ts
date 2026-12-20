@@ -13,13 +13,19 @@ import { loadIduConfig } from "../../config.js";
 import { inferProfileRole, resolveEffectiveFleet } from "../../fleets.js";
 import { CrossCliProcessManager } from "../../process-manager.js";
 import { routeFleetByTier } from "../../tier-routing.js";
+import { accountQuota, quotaSource, slotProblem } from "../../slot-availability.js";
 import { resolveDelegationSlot } from "../../fleets.js";
 import { listWorkerMcpOffer, resolveWorkerMcpLaunch, takesExtraMcps } from "../../worker-capsule.js";
 import { MEMORIA_PI_TOOLS, MEMORIA_SERVER, memoriaAvailable, memoriaLaunch, withMemoria } from "../memory/memoria-launch.js";
 import { killRecordedProcess } from "./process-kill.js";
 import { ARMARIO_PI_TOOLS, ARMARIO_SERVER, armarioBrokerArgs, listArmarioSkills } from "./armario-broker.js";
 import { canonicalHarnessName } from "../../session-policy.js";
-import type { DelegateResult, UsageReport } from "../../types.js";
+import type { DelegateResult, IduProfile, QuotaSnapshot, UsageReport } from "../../types.js";
+
+/** How long a listing waits for the quota of the fleet, and how long one reading serves the next listings. */
+const AVAILABILITY_WAIT_MS = 3_000;
+const AVAILABILITY_REUSE_MS = 30_000;
+let availabilityCache: { readonly workingDir: string; readonly at: number; readonly problems: Map<string, { reason: string; blocks: boolean }>; readonly checks: Promise<void> } | null = null;
 
 export interface PodaAgentInfo {
 	readonly slot: string;
@@ -46,6 +52,12 @@ export interface PodaAgentReply {
 	readonly logPath?: string;
 	/** The MCP servers the capsule really got: fewer than handed over when another CLI took the run. */
 	readonly delivered?: readonly string[];
+	/** idu-pi's id of the run, when it started: what joins PODA's record to idu-pi's. */
+	readonly runId?: string | null;
+	/** The slot that really ran: another one when idu-pi moved the run. */
+	readonly ranSlot?: string;
+	/** What idu-pi said about this run itself (a change of agent or effort, a notice). `notes` may also hold what others said at the same time. */
+	readonly own?: readonly string[];
 }
 
 /** The armario tool a clean agent carries, to ask for more while it works. */
@@ -70,6 +82,11 @@ export interface PodaAgentPort {
 	list(workingDir: string): readonly PodaAgentInfo[];
 	/** The MCP servers a clean capsule of this harness could receive. */
 	offer?(harness: string): readonly string[];
+	/**
+	 * Why some slots should not take a run now: no quota left, little left, or an account or CLI blocked. Read from what idu-pi
+	 * already knows (its quota readings and blocks), never by asking a CLI that would spend for it.
+	 */
+	availability?(workingDir: string): Promise<ReadonlyMap<string, { readonly reason: string; readonly blocks: boolean }>>;
 	/** Of those, the ones the armario tool can start while the agent works: the ones started by a command, not a URL. */
 	brokerable?(harness: string): readonly string[];
 	/** The names of the skills the armario tool can hand over in this folder. */
@@ -219,6 +236,48 @@ export function idupiAgentPort(): PodaAgentPort {
 				return { error: err instanceof Error ? err.message : String(err) };
 			}
 		},
+		availability: async (workingDir) => {
+			// One reading at a time, shared by the listings that come while it runs or shortly after.
+			const now = Date.now();
+			if (!availabilityCache || availabilityCache.workingDir !== workingDir || now - availabilityCache.at > AVAILABILITY_REUSE_MS) {
+				const problems = new Map<string, { reason: string; blocks: boolean }>();
+				const checks = (async () => {
+					let profiles: [string, IduProfile][];
+					try {
+						profiles = Object.entries(resolveEffectiveFleet({ workingDir }).config.profiles);
+					} catch {
+						return;
+					}
+					// Each account is read once, one after the other, so that the readings do not overwrite each other in idu-pi's cache,
+					// and a reading that failed is not tried again for every slot of the same account.
+					const readings = new Map<string, Promise<QuotaSnapshot | null>>();
+					const readOnce = (profile: IduProfile): Promise<QuotaSnapshot | null> => {
+						const key = quotaSource(profile);
+						if (!key) return Promise.resolve(null);
+						let reading = readings.get(key);
+						if (!reading) {
+							reading = accountQuota(profile).catch(() => null);
+							readings.set(key, reading);
+						}
+						return reading;
+					};
+					for (const [slot, profile] of profiles) {
+						try {
+							// No CLI version: asking for it starts the CLI. A quarantine by version is then left to the run itself.
+							const problem = await slotProblem(slot, profile, () => undefined, readOnce);
+							if (problem) problems.set(slot, problem);
+						} catch {
+							// Unknown is not a problem: the run will say.
+						}
+					}
+				})();
+				availabilityCache = { workingDir, at: now, problems, checks };
+			}
+			const { problems, checks } = availabilityCache;
+			// A listing never waits long for this: what is known by then is what is said.
+			await Promise.race([checks, new Promise((resume) => setTimeout(resume, AVAILABILITY_WAIT_MS))]);
+			return new Map(problems);
+		},
 		list: (workingDir) => {
 			const { config } = resolveEffectiveFleet({ workingDir });
 			return Object.entries(config.profiles).map(([slot, profile]) => ({
@@ -265,6 +324,7 @@ export function idupiAgentPort(): PodaAgentPort {
 				tokens: null,
 				notes,
 				delivered: [],
+				runId,
 			});
 			const fromResult = (result: DelegateResult, notes: readonly string[]): PodaAgentReply => ({
 				ok: result.status === "completed" && !result.error,
@@ -275,6 +335,9 @@ export function idupiAgentPort(): PodaAgentPort {
 				sessionId: result.sessionId,
 				durationMs: result.durationMs ?? Date.now() - startedAt,
 				tokens: podaReplyTokens(result.usage),
+				runId: result.runId ?? runId,
+				...(result.profile ? { ranSlot: result.profile } : {}),
+				own: [result.fallback, result.effortNote, result.notice].filter((note): note is string => typeof note === "string" && note !== ""),
 				...(result.logPath ? { logPath: result.logPath } : {}),
 				// Without the capsule's manifest, nothing is confirmed as handed over.
 				delivered: [
