@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import type { PodaAgentCall, PodaAgentInfo, PodaAgentPort, PodaAgentReply } from "../src/poda/terminal/agents.js";
 import { callDelegateTool, type DelegateToolOptions } from "../src/poda/terminal/delegate-server.js";
 import { filePodaDelegationLedger, type PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
-import { agentStandings, bestByRole, correctedRun, correctedRuns, countDefects, learningSummary, overconsumption, readPodaDelegations, usualSpend } from "../src/poda/terminal/learning.js";
+import { agentStandings, bestByRole, correctedRun, correctedRuns, countDefects, learningSummary, overconsumption, readPodaDelegations, couldBeEven, sampleBeta, shadowChoice, usualSpend } from "../src/poda/terminal/learning.js";
 import { chooseArmario, predictArmario, type ArmarioRecord } from "../src/poda/terminal/armario.js";
 import { isCorrection } from "../src/poda/terminal/intent.js";
 
@@ -304,4 +304,87 @@ test("armario: an agent gets beforehand what agents of its role use, once enough
 	// A word of the need that was seen used still decides when the role says less.
 	const learned = [record("explore-1", true, ["login"]), record("explore-2", true, ["login"]), ...unused];
 	assert.equal(predict(learned, "audit-4").find((prediction) => prediction.server === "codegraph")!.reason, "learned");
+});
+
+/** A seeded random source, so that draws repeat. */
+function seeded(seed: number): () => number {
+	let state = seed >>> 0;
+	return () => {
+		state = (state * 1664525 + 1013904223) >>> 0;
+		return (state + 0.5) / 4294967296;
+	};
+}
+
+test("shadow: a Beta draw centres on what an agent did", () => {
+	const random = seeded(7);
+	const mean = (a: number, b: number) => Array.from({ length: 4000 }, () => sampleBeta(a, b, random)).reduce((sum, value) => sum + value, 0) / 4000;
+	assert.ok(Math.abs(mean(8, 2) - 0.8) < 0.02);
+	assert.ok(Math.abs(mean(1, 1) - 0.5) < 0.02);
+	assert.ok(Math.abs(mean(0.5, 0.5) - 0.5) < 0.03, "shapes below 1 draw too");
+	assert.equal(sampleBeta(3, 2, () => 1), 0.6, "a random source that never gives a usable draw ends at the mean");
+	assert.equal(sampleBeta(0, 2), 0.5);
+	assert.equal(sampleBeta(Number.NaN, 2), 0.5);
+});
+
+test("shadow: among even agents of a role the better one is drawn more often, and nothing is drawn when one is clearly better", () => {
+	const past = [
+		...Array.from({ length: 7 }, () => run("explore-1")),
+		...Array.from({ length: 2 }, () => run("explore-1", { ok: false })),
+		...Array.from({ length: 6 }, () => run("explore-2")),
+		...Array.from({ length: 2 }, () => run("explore-2", { ok: false })),
+		...Array.from({ length: 5 }, () => run("work-1")),
+	];
+	const standings = agentStandings(past, NOW);
+	const explore1 = AGENTS[0]!;
+	const random = seeded(3);
+	const picks = Array.from({ length: 2000 }, () => shadowChoice({ chosen: explore1, agents: AGENTS, standings, byRole: true, random }));
+	assert.deepEqual(picks[0]!.among, ["explore-1", "explore-2"], "work-1 writes and audit-1 is unknown: neither is among them");
+	const first = picks.filter((pick) => pick!.pick === "explore-1").length;
+	assert.ok(first > 1000 && first < 1900, `explore-1 drawn ${first} of 2000`);
+	assert.equal(shadowChoice({ chosen: explore1, agents: AGENTS, standings, problems: new Map([["explore-2", { blocks: true }]]), byRole: true }), null, "a blocked agent is not a choice");
+	assert.notEqual(shadowChoice({ chosen: explore1, agents: AGENTS, standings, problems: new Map([["explore-2", { blocks: false }]]), byRole: true }), null, "low quota is still a choice");
+	const clear = agentStandings([...Array.from({ length: 9 }, () => run("explore-1")), ...Array.from({ length: 4 }, () => run("explore-2")), ...Array.from({ length: 5 }, () => run("explore-2", { ok: false }))], NOW);
+	assert.equal(shadowChoice({ chosen: AGENTS[1]!, agents: AGENTS, standings: clear, byRole: true }), null, "explore-1 is clearly better: that is said in the listing, not drawn");
+	assert.equal(shadowChoice({ chosen: AGENTS[3]!, agents: AGENTS, standings, byRole: true }), null, "an agent PODA does not know yet");
+	// The best one blocked: the two left are even, and PODA still reads quota to find it out.
+	const three = [{ slot: "explore-1", canWrite: false }, { slot: "explore-2", canWrite: false }, { slot: "explore-3", canWrite: false }];
+	const spread = agentStandings([
+		...Array.from({ length: 12 }, () => run("explore-1")),
+		...Array.from({ length: 6 }, () => run("explore-2")),
+		...Array.from({ length: 3 }, () => run("explore-2", { ok: false })),
+		...Array.from({ length: 5 }, () => run("explore-3")),
+		...Array.from({ length: 3 }, () => run("explore-3", { ok: false })),
+	], NOW);
+	assert.equal(shadowChoice({ chosen: three[1]!, agents: three, standings: spread, byRole: true }), null, "explore-1 is clearly better");
+	assert.equal(couldBeEven({ chosen: three[1]!, agents: three, standings: spread }), true);
+	assert.deepEqual(shadowChoice({ chosen: three[1]!, agents: three, standings: spread, problems: new Map([["explore-1", { blocks: true }]]), byRole: true })!.among, ["explore-2", "explore-3"]);
+	assert.equal(couldBeEven({ chosen: AGENTS[1]!, agents: AGENTS, standings: clear }), false, "nothing near it: quota is not read");
+});
+
+test("shadow: idu_do records the choice it would have made, says nothing of it, and /aprendizaje compares it", async () => {
+	const past = [
+		...Array.from({ length: 4 }, () => run("explore-1")),
+		...Array.from({ length: 4 }, () => run("explore-2")),
+	];
+	const { options, records, finish } = setup(past);
+	const withRandom: DelegateToolOptions = { ...options, random: () => 0.3 };
+	const byRole = callDelegateTool({ agent: "explore", need: "map the parser module" }, withRandom);
+	await finish();
+	const named = callDelegateTool({ agent: "explore-2", need: "map the lexer module" }, withRandom);
+	await finish();
+	const [first, second] = [say(await byRole), say(await named)];
+	assert.doesNotMatch(first + second, /shadow|sombra|would have/i, "the orchestrator is not told");
+	const [a, b] = records;
+	assert.equal(a!.shadow!.byRole, true);
+	assert.deepEqual([...a!.shadow!.among].sort(), ["explore-1", "explore-2"]);
+	assert.equal(b!.shadow!.byRole, false);
+	const summary = learningSummary([...past, ...records], Date.now() + 1000);
+	assert.match(summary, /Elección en sombra/);
+	assert.match(summary, /2 veces había agentes parejos; en 1 se pidió un rol/);
+	// A CLI is not a role.
+	const cli = callDelegateTool({ agent: "commandcode", need: "map the scanner module" }, withRandom);
+	await finish();
+	await cli;
+	assert.equal(records[2]!.shadow!.byRole, false);
+	assert.doesNotMatch(learningSummary(past, NOW), /Elección en sombra/, "nothing to say before any choice");
 });

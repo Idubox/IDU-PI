@@ -12,9 +12,9 @@ import { getIduHome } from "../../config-defaults.js";
 import { takesExtraMcps } from "../../worker-capsule.js";
 import { filePodaProjectMemory } from "./project-memory.js";
 import { asksAboutConversations, recallText, wantsRecall, type PodaRememberedSession } from "./recall.js";
-import { cleanNotes, filePodaDelegationLedger, needHash, needKey, wordHashes, type PodaDelegationLabel, type PodaDelegationLedger, type PodaDelegationRecord } from "./delegations.js";
+import { cleanNotes, filePodaDelegationLedger, needHash, needKey, wordHashes, type PodaDelegationLabel, type PodaDelegationLedger, type PodaDelegationRecord, type PodaShadowChoice } from "./delegations.js";
 import { asksForChanges } from "./intent.js";
-import { agentStandings, auditedRun, bestByRole, countDefects, overconsumption, roleOf, shortTokens, spentBy, standingNote, usualSpend, type PodaAgentStanding } from "./learning.js";
+import { agentStandings, auditedRun, bestByRole, countDefects, overconsumption, couldBeEven, roleOf, shadowChoice, shortTokens, spentBy, standingNote, usualSpend, type PodaAgentStanding } from "./learning.js";
 import { PodaLineBuffer } from "./process-kill.js";
 import { idupiAgentPort, type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, type PodaArmarioTool, resolvePodaAgent } from "./agents.js";
 import { armarioLine, attributeUse, chooseArmario, chooseSkills, needWords, observeTools, predictArmario, predictSkills, readArmario, recordArmario, type ArmarioRecord } from "./armario.js";
@@ -139,6 +139,8 @@ export interface DelegateToolOptions {
 	readonly hinted?: { changes: boolean };
 	/** Where every delegation is recorded. Without it, nothing is: PODA's own server and extension pass its file. */
 	readonly ledger?: PodaDelegationLedger;
+	/** The random source of the shadow choice. Tests pass their own. */
+	readonly random?: () => number;
 }
 
 interface AnsweredRequest {
@@ -404,6 +406,9 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 		history,
 		changesOff,
 		writes: canWrite,
+		agents,
+		// Only a request for a role leaves PODA a choice: one that names an agent or a CLI is the orchestrator's.
+		byRole: !agents.some((agent) => agent.slot.toLowerCase() === agentRef.toLowerCase()) && agents.some((agent) => agent.slot.toLowerCase().startsWith(`${agentRef.toLowerCase()}-`)),
 		// An audit sent while work is still being written cannot say which work it reviewed.
 		writerBusy: (options.writing?.count ?? 0) > 0 || [...(options.busy?.keys() ?? [])].some((slot) => agents.find((agent) => agent.slot === slot)?.canWrite === true),
 		record: (fields) => ledger.record({ ...base(found.agent.slot, fields.labels), ...fields.run, kind: "run" }),
@@ -471,6 +476,43 @@ function learnFromPast(params: {
 	return { labels, lines, fields };
 }
 
+/**
+ * The shadow choice of a run: how each agent stood when it started, and which were blocked, read while it works. It never
+ * waits: when the run ends before PODA knows which agents are blocked, it chooses nothing. Said to nobody: only recorded, for
+ * /aprendizaje. Never throws.
+ */
+function shadowStart(params: { readonly options: DelegateToolOptions; readonly agents: readonly PodaAgentInfo[]; readonly agent: { readonly slot: string; readonly canWrite: boolean }; readonly byRole: boolean }): () => PodaShadowChoice | null {
+	const none = (): null => null;
+	try {
+		const past = pastOf(params.options);
+		if (past.length === 0) return none;
+		const standings = agentStandings(past, Date.now());
+		const choose = (problems?: ReadonlyMap<string, { readonly blocks: boolean }>): PodaShadowChoice | null =>
+			shadowChoice({ chosen: params.agent, agents: params.agents, standings, ...(problems ? { problems } : {}), byRole: params.byRole, ...(params.options.random ? { random: params.options.random } : {}) });
+		// Nothing can be even, whatever is blocked: quota is not read for nothing.
+		if (!couldBeEven({ chosen: params.agent, agents: params.agents, standings })) return none;
+		if (!params.options.port.availability) return () => choose();
+		let problems: ReadonlyMap<string, { readonly blocks: boolean }> | null = null;
+		let known = false;
+		Promise.resolve(params.options.port.availability(params.options.workingDir)).then(
+			(read) => {
+				problems = read;
+				known = true;
+			},
+			() => undefined,
+		);
+		return () => {
+			try {
+				return known && problems ? choose(problems) : null;
+			} catch {
+				return null;
+			}
+		};
+	} catch {
+		return none;
+	}
+}
+
 /** Starts one agent, waits for it and says what it did. Never throws. */
 async function runAgent(params: {
 	readonly options: DelegateToolOptions;
@@ -488,6 +530,8 @@ async function runAgent(params: {
 	/** Whether the profile that runs can write: what idu-pi resolved, not only what the slot says. */
 	readonly writes: boolean;
 	readonly writerBusy: boolean;
+	readonly agents: readonly PodaAgentInfo[];
+	readonly byRole: boolean;
 	readonly record: (fields: { readonly labels: PodaDelegationLabel[]; readonly run: Partial<PodaDelegationRecord> }) => void;
 	readonly unstarted: () => void;
 }): Promise<DelegateToolResult> {
@@ -497,6 +541,8 @@ async function runAgent(params: {
 	const canonicalAsked = params.asked;
 	const labels: PodaDelegationLabel[] = params.changesOff ? ["changes_while_write_off"] : [];
 	const startedMs = Date.now();
+	// As idu-pi resolved it: where the run may write and the slot's own profile may not, no agent of the list is like it.
+	const shadow = shadowStart({ options, agents: params.agents, agent: { slot: agent.slot, canWrite: params.writes }, byRole: params.byRole });
 	const busy = options.busy;
 	busy?.set(agent.slot, (busy.get(agent.slot) ?? 0) + 1);
 	if (params.writes && options.writing) options.writing.count += 1;
@@ -546,6 +592,8 @@ async function runAgent(params: {
 		const learned = armario ? learnFromRun({ armario, reply, slot: found.agent.slot, harness: reply.harness || found.agent.harness, words, offer, choice, asked: canonicalAsked, history, tool }) : "";
 		if (learned) head += `\n${learned}`;
 		if (params.changesOff) head = `${CHANGES_OFF}\n\n${head}`;
+		// A run idu-pi could not start chose nothing.
+		const shadowPick = !reply.ok && !reply.runId ? null : shadow();
 		params.record({
 			labels,
 			run: {
@@ -560,12 +608,14 @@ async function runAgent(params: {
 				notes,
 				wrote: params.writes,
 				...learnedHere.fields,
+				...(shadowPick ? { shadow: shadowPick } : {}),
 			},
 		});
 		return text(`${head}\n\n${reply.text}`, !reply.ok);
 	} catch (err) {
 		// It started and may have written before it failed: a correction of this turn must still see it among the writers.
-		params.record({ labels, run: { ok: false, wrote: params.writes } });
+		const shadowPick = shadow();
+		params.record({ labels, run: { ok: false, wrote: params.writes, ...(shadowPick ? { shadow: shadowPick } : {}) } });
 		return text(err instanceof Error ? err.message : String(err), true);
 	} finally {
 		options.active?.delete(call);
