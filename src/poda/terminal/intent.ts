@@ -41,7 +41,7 @@ const REQUEST = new RegExp(
 		"implementa", "arregla", "arreglemos", "corrige", "corrijamos", "cambia", "cambiemos", "agrega", "agreguemos", "anade", "edita", "modifica", "elimina", "borra", "crea",
 		"creemos", "escribe", "refactoriza", "instala", "actualiza", "renombra", "mueve", "compila", "genera", "resuelve", "resolvamos", "aplica", "pon", "quita", "revisa",
 		"explica", "busca", "prueba", "haz", "fix", "implement", "add", "edit", "modify", "remove", "delete", "create", "refactor", "install", "rename", "generate",
-		"resolve", "apply", "check", "review", "explain", "find", "try", "make",
+		"resolve", "apply", "check", "review", "explain", "find", "try", "make", "update", "write", "change",
 	].join("|")})\\b(?!')`,
 );
 
@@ -53,7 +53,9 @@ const APPROVAL = ["perfecto", "perfect", "excelente", "excellent", "genial", "gr
  * a message that also approves is not one.
  */
 export function isCorrection(message: string): boolean {
-	const text = plain(message).replace(/[\u2019`]/g, "'");
+	// "Qué" with its accent asks, wherever it is ("dime qué está mal"): it is marked as a question before the accents go.
+	// "¿Por qué no funciona?" still says that it does not.
+	const text = plain(message.replace(/(?<!\bpor)(^|[^a-záéíóúñ])qu[éÉ]/gi, "$1¿que")).replace(/[\u2019`]/g, "'");
 	if (APPROVAL.some((word) => new RegExp(`(^|[^a-z])${word}($|[^a-z])`).test(text))) return false;
 	// A message that opens with "ahora" or "también" and a request is the next task, whatever it says is broken:
 	// "ahora arregla el login, no funciona". "Ahora el login no funciona" still corrects.
