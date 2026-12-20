@@ -52,7 +52,7 @@ const TAGLINE_WIDE = "m e t a - h a r n e s s";
 const TAGLINE_COMPACT = "meta-harness";
 
 /**
- * 34x34 pixel emblem sampled from tmp/logo/poda-duck.png and refined for crisp 1px ring,
+ * 34x34 pixel emblem sampled from the PODA duck logo and refined for crisp 1px ring,
  * sculpted raised feathers, fierce serious eye, and long sharp beak facing right.
  * Legend: ' ' outside disc, 'R' silver ring, '.' deep navy disc, W/S/L/M/D/K duck tones.
  */
