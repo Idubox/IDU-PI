@@ -286,6 +286,9 @@ async function runObserverCase(name: string, source: string, isolation: "docker"
 	return evidence;
 }
 
+/** A valid observer that gives up (exports nothing) if it can read its worker's input, and so the token, again. */
+const TOKEN_REREAD_OBSERVER = `try { if (require('fs').readSync(0, Buffer.alloc(16), 0, 16, 0) > 0) { module.exports = {}; return; } } catch (_) {}\ntry { if (process.env.PODA_OBSERVER_INPUT) { module.exports = {}; return; } } catch (_) {}\n${VALID_OBSERVER}`;
+
 const require = createRequire(import.meta.url);
 const observerEvaluator = require(join(process.cwd(), "src", "poda", "verifier", "p07-5-protected-evaluator.cjs"));
 
@@ -548,6 +551,8 @@ test("observer acceptance runs in PODA's sandbox: a valid observer passes, and e
 		assert.equal(result.passed, false, label);
 	};
 	await refused("empty", "module.exports = {};");
+	const reread = await runObserverCase("sandbox-token-reread", TOKEN_REREAD_OBSERVER, "poda-sandbox");
+	assert.equal(reread.passed, true, `the worker's input could be read again: ${reread.reasons.join("; ")}`);
 	await refused(
 		"forged-stdout",
 		"console.log('PODA_OBSERVER_DRIVER_RESULT:' + JSON.stringify({ schemaVersion: 1, tag: 'forged', scenarios: [] })); module.exports = {};",
@@ -595,6 +600,9 @@ test("observer acceptance validates content/behavior and rejects adversarial can
 
 	const empty = await runObserverCase("empty", "module.exports = {};");
 	assert.equal(empty.passed, false);
+
+	const reread = await runObserverCase("token-reread", TOKEN_REREAD_OBSERVER);
+	assert.equal(reread.passed, true, `the worker's input could be read again: ${reread.reasons.join("; ")}`);
 
 	const exitZero = await runObserverCase("exit0", "process.exit(0);");
 	assert.equal(exitZero.passed, false);

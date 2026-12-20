@@ -15,6 +15,30 @@ const observation = {
 	fsWriteCalls: 0,
 	events: [],
 };
+// The worker's input, token included, taken from a file only this process may read and removed before anything is
+// hooked or any candidate code loads: what is gone cannot be read again. The worker takes it once.
+let pendingInput = null;
+try {
+	const inputPath = process.env.PODA_OBSERVER_INPUT;
+	if (inputPath) {
+		delete process.env.PODA_OBSERVER_INPUT;
+		const fs = require('fs');
+		const raw = fs.readFileSync(inputPath, 'utf8');
+		fs.rmSync(inputPath, { force: true });
+		if (!fs.existsSync(inputPath)) pendingInput = raw;
+	}
+} catch (_) {
+	pendingInput = null;
+}
+Object.defineProperty(globalThis, '__PODA_OBSERVER_TAKE_INPUT__', {
+	value: () => {
+		const raw = pendingInput;
+		pendingInput = null;
+		return raw;
+	},
+	configurable: false,
+	writable: false,
+});
 function mark(kind, detail) {
 	if (kind === 'network') observation.networkCalls += 1;
 	if (kind === 'child_process') observation.childProcessCalls += 1;

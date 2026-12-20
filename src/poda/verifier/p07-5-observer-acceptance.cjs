@@ -443,11 +443,14 @@ function runScenario(name, scenario, candidatePath, workerPath, observationPath)
 		const input = scenario.input;
 		const incrementalEvents = scenario.incrementalEvents;
 		const payload = JSON.stringify({ token, input, incrementalEvents });
-		const args = [
+		const argsFor = (inputPath) => [
 			'--permission',
 			'--disallow-code-generation-from-strings',
 			'--allow-fs-read=' + WORKSPACE,
 			'--allow-fs-read=' + VERIFIER,
+			// The input file alone, read and removed by the observation hook before candidate code loads.
+			'--allow-fs-read=' + inputPath,
+			'--allow-fs-write=' + inputPath,
 			'-r',
 			observationPath,
 			workerPath,
@@ -461,26 +464,80 @@ function runScenario(name, scenario, candidatePath, workerPath, observationPath)
 			...(process.env.NODE_OPTIONS ? { NODE_OPTIONS: process.env.NODE_OPTIONS } : {}),
 		};
 		// Input and output go through files, not pipes: an AppContainer may not create the named pipe that libuv makes
-		// for a piped child, and waits for it forever. The worker reads its input to the end and writes its result.
-		const io = fs.mkdtempSync(path.join(SCRATCH, 'poda-observer-' + name + '-'));
-		fs.writeFileSync(path.join(io, 'input.json'), payload);
-		const inFd = fs.openSync(path.join(io, 'input.json'), 'r');
-		const outFd = fs.openSync(path.join(io, 'stdout'), 'w');
-		const errFd = fs.openSync(path.join(io, 'stderr'), 'w');
-		const readCapped = (file, limit) => {
-			try {
-				const bytes = fs.readFileSync(path.join(io, file));
-				return bytes.subarray(0, limit).toString('utf8');
-			} catch (_) {
-				return '';
+		// for a piped child, and waits for it forever.
+		let io = null;
+		const fds = [];
+		const closeFds = () => {
+			for (const fd of fds.splice(0)) {
+				try {
+					fs.closeSync(fd);
+				} catch (_) { /* already closed */ }
 			}
 		};
-		const child = spawn(process.execPath, args, {
-			stdio: [inFd, outFd, errFd],
-			env: childEnv,
-			detached: process.platform !== 'win32',
-			windowsHide: true,
-		});
+		const removeIo = () => {
+			if (!io) return;
+			try {
+				fs.rmSync(io, { recursive: true, force: true });
+			} catch (_) { /* the verifier's scratch folder is removed with it */ }
+		};
+		// Never more than the limit is read, whatever the worker wrote.
+		const readCapped = (file, limit) => {
+			let fd = null;
+			try {
+				fd = fs.openSync(path.join(io, file), 'r');
+				const buffer = Buffer.alloc(limit);
+				let length = 0;
+				while (length < limit) {
+					const read = fs.readSync(fd, buffer, length, limit - length, length);
+					if (read === 0) break;
+					length += read;
+				}
+				return buffer.subarray(0, length).toString('utf8');
+			} catch (_) {
+				return '';
+			} finally {
+				if (fd !== null) {
+					try {
+						fs.closeSync(fd);
+					} catch (_) { /* already closed */ }
+				}
+			}
+		};
+		let child;
+		try {
+			io = fs.mkdtempSync(path.join(SCRATCH, 'poda-observer-' + name + '-'));
+			const inputPath = path.join(io, 'input.json');
+			fs.writeFileSync(inputPath, payload);
+			fds.push(fs.openSync(path.join(io, 'stdout'), 'w'));
+			fds.push(fs.openSync(path.join(io, 'stderr'), 'w'));
+			child = spawn(process.execPath, argsFor(inputPath), {
+				stdio: ['ignore', fds[0], fds[1]],
+				env: { ...childEnv, PODA_OBSERVER_INPUT: inputPath },
+				detached: process.platform !== 'win32',
+				windowsHide: true,
+			});
+		} catch (_) {
+			closeFds();
+			removeIo();
+			resolve({
+				name,
+				input,
+				incrementalEvents,
+				candidateResult: null,
+				worker: {
+					exitCode: null,
+					signal: null,
+					timedOut: false,
+					stdoutBytes: 0,
+					stderrBytes: 0,
+					structuredResultMarkers: 0,
+					workerTokenMatched: false,
+				},
+			});
+			return;
+		}
+		// The child holds its own copies of the files.
+		closeFds();
 		let stdout = '';
 		let stderr = '';
 		let timedOut = false;
@@ -500,9 +557,7 @@ function runScenario(name, scenario, candidatePath, workerPath, observationPath)
 			killGroup();
 			stdout = readCapped('stdout', maxBytes);
 			stderr = readCapped('stderr', 64 * 1024);
-			try {
-				fs.rmSync(io, { recursive: true, force: true });
-			} catch (_) { /* the verifier's scratch folder is removed with it */ }
+			removeIo();
 			const matching = stdout
 				.split(/\r?\n/)
 				.map((line) => line.trim())
@@ -538,12 +593,6 @@ function runScenario(name, scenario, candidatePath, workerPath, observationPath)
 			killGroup();
 			setTimeout(finish, 200);
 		}, 12_000);
-		// The child holds its own copies of the files.
-		for (const fd of [inFd, outFd, errFd]) {
-			try {
-				fs.closeSync(fd);
-			} catch (_) { /* already closed */ }
-		}
 		child.on('error', () => finish());
 		child.on('close', () => finish());
 	});

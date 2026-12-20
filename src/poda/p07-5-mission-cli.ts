@@ -815,7 +815,7 @@ function prepareReasoningProbeMission(args: string[]): number {
 		missionId: PODA_REASONING_PROBE_MISSION_ID,
 		status,
 		objective:
-			"Independent minimal D0 reasoning-effort control and small programming write probe through real Pi + CommandCode experimental, Docker and broker, with no model/provider fallback.",
+			`Independent minimal D0 reasoning-effort control and small programming write probe through real Pi + CommandCode experimental, ${isolation === "docker" ? "Docker" : "PODA's sandbox"} and broker, with no model/provider fallback.`,
 		operatorId,
 		authorizationReference,
 		operatorLinked,
