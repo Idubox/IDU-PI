@@ -183,6 +183,7 @@ test("PODA's sandbox runs staged verification: build and tests on copies, accept
 			["chosen", ["--test", "--test-isolation=none", "/verifier/accept.cjs", "/verifier/accept.cjs"]],
 			["pattern", ["--test", "/verifier/*.cjs"]],
 			["separate", ["--test-isolation", "none", "--test", "/verifier/accept.cjs", "/verifier/accept.cjs"]],
+			["underscore", ["--test", "--test-isolation=none", "--test_skip_pattern", "/verifier/accept.cjs"]],
 		] as const) {
 			const shared = await runWith(name, "a + b", [...commands.slice(0, 2), { id: "acceptance", command: "node", args: [...args], timeoutMs: 30_000, stage: "acceptance" }]);
 			assert.equal(shared.passed, false, name);

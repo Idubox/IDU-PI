@@ -260,25 +260,46 @@ const SANDBOX_TEST_ISOLATION_NOTE =
 function nodeOptionsEnd(args: readonly string[]): { readonly options: readonly string[]; readonly rest: readonly string[] } {
 	for (let index = 0; index < args.length; index += 1) {
 		const arg = args[index]!;
-		if (arg === "--") return { options: args.slice(0, index), rest: args.slice(index + 1) };
-		if (!arg.startsWith("-")) return { options: args.slice(0, index), rest: args.slice(index) };
+		if (arg === "--") return { options: args.slice(0, index).map(optionName), rest: args.slice(index + 1) };
+		if (!arg.startsWith("-")) return { options: args.slice(0, index).map(optionName), rest: args.slice(index) };
 		// Some options take their value as the next argument.
-		if (NODE_OPTIONS_WITH_VALUE.has(arg)) index += 1;
+		if (NODE_OPTIONS_WITH_VALUE.has(optionName(arg))) index += 1;
 	}
-	return { options: args, rest: [] };
+	return { options: args.map(optionName), rest: [] };
+}
+
+/** Node reads `_` in an option's name as `-`. */
+function optionName(arg: string): string {
+	return arg.startsWith("--") ? arg.replace(/^--[^=]*/, (name) => name.replace(/_/g, "-")) : arg;
 }
 
 /** Read wide on purpose: any mention of Node's test runner or its isolation counts, wherever it is. */
 function runsNodeTests(args: readonly string[]): boolean {
-	return args.some((arg) => arg === "--test" || /^--(?:experimental-)?test-isolation(?:=|$)/.test(arg));
+	return args.map(optionName).some((arg) => arg === "--test" || /^--(?:experimental-)?test-isolation(?:=|$)/.test(arg));
 }
 
-/** One file, by its own name: no pattern for Node to expand, no folder, and none left for Node to look for. */
+/** The options an acceptance node --test command may use: none takes a separate value, so nothing is read twice. */
+const ACCEPTANCE_TEST_OPTIONS: readonly RegExp[] = [
+	/^--test$/,
+	/^--test-isolation=(?:none|process)$/,
+	/^--test-reporter=[\w./-]+$/,
+	/^--test-timeout=\d+$/,
+	/^--test-name-pattern=.+$/,
+];
+
+/**
+ * An allowlist, not a parser: only the options above, written as they are, then one file by its own name, last. No
+ * pattern for Node to expand, no folder, and nothing left for Node to look for.
+ */
 function namesOneTestFile(args: readonly string[], cwd: string): boolean {
-	const { rest } = nodeOptionsEnd(args);
-	if (rest.length !== 1 || /[*?[\]{}!]/.test(rest[0]!) || !/\.[cm]?js$/i.test(rest[0]!)) return false;
+	const files = args.filter((arg) => !arg.startsWith("-"));
+	const options = args.filter((arg) => arg.startsWith("-"));
+	if (files.length !== 1 || args.at(-1) !== files[0]) return false;
+	if (!options.every((option) => ACCEPTANCE_TEST_OPTIONS.some((allowed) => allowed.test(option)))) return false;
+	const file = files[0]!;
+	if (/[*?[\]{}!]/.test(file) || !/\.[cm]?js$/i.test(file)) return false;
 	try {
-		return statSync(resolve(cwd, rest[0]!)).isFile();
+		return statSync(resolve(cwd, file)).isFile();
 	} catch {
 		return false;
 	}
@@ -303,8 +324,8 @@ const NODE_OPTIONS_WITH_VALUE = new Set([
 	"--dns-result-order", "--watch-kill-signal", "--trace-event-categories", "--trace-event-file-pattern", "--allow-fs-read",
 	"--allow-fs-write", "--disable-warning", "--secure-heap", "--secure-heap-min", "--use-largepages", "--max-http-header-size",
 ]);
-// A value this list misses makes the command look like no test run: it keeps Node's isolation, hangs, and fails on its
-// timeout. It never passes in its place.
+// Outside acceptance, a value this list misses makes the command look like no test run: it keeps Node's isolation, hangs,
+// and fails on its timeout. Acceptance does not rely on this list: see ACCEPTANCE_TEST_OPTIONS.
 
 /** The runner's probes of what a candidate must not reach: true in any stage is true for the whole verification. */
 const STAGE_DENIAL_PROBES = [
