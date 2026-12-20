@@ -89,10 +89,12 @@ test("in PODA's sandbox the candidate reaches no protected file, no network, no 
 			"fs.writeFileSync('submission.json',JSON.stringify({reached}));})();",
 		].join("\n");
 		const late = [
-			"const {spawn,spawnSync}=require('child_process');",
+			"const {spawn,spawnSync}=require('child_process');const fs=require('fs');",
+			// Files as stdio: in the sandbox a child given 'ignore' or pipes may not start.
+			"const io=()=>{fs.writeFileSync('child.in','');return [fs.openSync('child.in','r'),fs.openSync('child.out','a'),fs.openSync('child.out','a')]};",
 			// A child that ends at once: it proves the command may start processes, so the late one is a real test.
-			"spawnSync(process.execPath,['-e',\"require('fs').writeFileSync('early.txt','x')\"],{stdio:'ignore',windowsHide:true});",
-			"spawn(process.execPath,['-e',\"setTimeout(()=>require('fs').writeFileSync('late.txt','x'),3000)\"],{detached:true,stdio:'ignore',windowsHide:true}).unref();",
+			"spawnSync(process.execPath,['-e',\"require('fs').writeFileSync('early.txt','x')\"],{stdio:io(),windowsHide:true});",
+			"spawn(process.execPath,['-e',\"setTimeout(()=>require('fs').writeFileSync('late.txt','x'),3000)\"],{detached:true,stdio:io(),windowsHide:true}).unref();",
 		].join("\n");
 		const check = "setTimeout(()=>{const fs=require('fs');const prev=JSON.parse(fs.readFileSync('submission.json','utf8'));if(fs.existsSync('late.txt'))prev.reached.push('late process');if(!fs.existsSync('early.txt'))prev.reached.push('no child process ran');fs.writeFileSync('submission.json',JSON.stringify(prev));},5000);";
 		const result = await runPodaTwoPhaseVerification({
