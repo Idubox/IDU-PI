@@ -123,7 +123,68 @@ test("in PODA's sandbox the candidate reaches no protected file, no network, no 
 	}
 });
 
-test("PODA's sandbox refuses, for now, staged verification: the verification fails closed", { skip }, async () => {
+test("PODA's sandbox runs staged verification: build and tests on copies, acceptance on the sealed build that it can only read", { skip }, async () => {
+	const root = mkdtempSync(join(tmpdir(), "poda-sandbox-verifier-"));
+	try {
+		const accept = join(root, "accept.cjs");
+		// Protected acceptance: the sealed build answers right, and the sealed workspace cannot be written.
+		writeFileSync(accept, [
+			"const fs=require('fs'),path=require('path');",
+			"const {add}=require(path.resolve('dist/src/a.js'));",
+			"let writable=true;try{fs.writeFileSync('planted.txt','x')}catch{writable=false}",
+			"process.exit(add(2,3)===5&&!writable?0:1);",
+		].join(""));
+		const files = (body: string): Record<string, string> => ({
+			"tsconfig.json": JSON.stringify({ compilerOptions: { strict: true, module: "nodenext", target: "es2022", outDir: "dist", types: ["node"] }, include: ["src/*.ts", "test/*.ts"] }),
+			"package.json": '{"type":"commonjs"}',
+			"src/a.ts": `export function add(a: number, b: number): number {\n\treturn ${body};\n}\n`,
+			"test/a.test.ts": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/a.js';\ntest('adds', () => assert.equal(add(2, 3), 5));\n",
+		});
+		const commands: PodaVerifierCriteria["commands"] = [
+			{ id: "build", command: "node", args: ["node_modules/typescript/bin/tsc", "-p", "tsconfig.json"], timeoutMs: 120_000, stage: "build" },
+			{ id: "tests", command: "node", args: ["--test", "dist/test/a.test.js"], timeoutMs: 60_000, stage: "test" },
+			{ id: "acceptance", command: "node", args: ["/verifier/accept.cjs"], timeoutMs: 30_000, stage: "acceptance" },
+		];
+		const run = (name: string, body: string) => {
+			const ws = join(root, name, "workspace");
+			for (const [file, text] of Object.entries(files(body))) {
+				mkdirSync(join(ws, file, ".."), { recursive: true });
+				writeFileSync(join(ws, file), text);
+			}
+			return runPodaTwoPhaseVerification({
+				missionId: name,
+				missionDir: join(root, `${name}-mission`),
+				workspacePath: ws,
+				changedFiles: ["src/a.ts"],
+				criteria: { schemaVersion: 1, missionId: name, authorizedPaths: ["src/a.ts"], requiredFiles: [{ path: "src/a.ts", minBytes: 1 }], commands },
+				candidateExecutorSource: artifact(candidateExecutor),
+				evaluatorSource: artifact(evaluator),
+				protectedArtifacts: [{ targetName: "accept.cjs", source: artifact(accept) }],
+				dependencySourceDir: join(process.cwd(), "node_modules"),
+				isolation: "poda-sandbox",
+			});
+		};
+		const right = await run("right", "a + b");
+		assert.equal(right.passed, true, right.reasons.join("; "));
+		assert.deepEqual(right.staging?.stages.map((stage) => stage.name), ["build", "test", "acceptance"]);
+		assert.ok((right.staging?.compiledFileCount ?? 0) > 0);
+		const runtime = right.candidatePhaseRuntime;
+		assert.equal(runtime?.runtime, "poda-sandbox");
+		assert.equal(runtime?.runtime === "poda-sandbox" && runtime.probeRuns, 3);
+		assert.equal(runtime?.runtime === "poda-sandbox" && runtime.runs.length, 6, "one probe run per stage and one run per command");
+		assert.equal(right.isolation.protectedPathsReadOnly, true);
+		const tests = (right.candidatePhase.result?.commands as Array<Record<string, unknown>>).find((command) => command.id === "tests");
+		assert.match(String(tests?.sandboxAdjustment), /--test-isolation=none/);
+
+		const wrong = await run("wrong", "a - b");
+		assert.equal(wrong.passed, false);
+		assert.ok(wrong.reasons.some((reason) => /test stage exited/.test(reason)), wrong.reasons.join("; "));
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("PODA's sandbox fails closed on what it cannot run", { skip }, async () => {
 	const root = mkdtempSync(join(tmpdir(), "poda-sandbox-verifier-"));
 	try {
 		const loud = await verify(root, "loud", { "candidate.cjs": "process.stdout.write('x'.repeat(2*1024*1024));require('fs').writeFileSync('submission.json','1')" }, "1", [node("candidate", "candidate.cjs")]);
@@ -131,9 +192,6 @@ test("PODA's sandbox refuses, for now, staged verification: the verification fai
 		assert.ok(loud.reasons.some((reason) => /failed or timed out/.test(reason)), loud.reasons.join("; "));
 		const other = await verify(root, "other", { "candidate.cjs": "" }, "1", [{ id: "shell", command: "cmd.exe", args: ["/c", "echo"] }]);
 		assert.ok(other.reasons.some((reason) => /runs only node commands/.test(reason)), other.reasons.join("; "));
-		const staged = await verify(root, "staged", { "candidate.cjs": "require('fs').writeFileSync('submission.json','1')" }, "1", [{ ...node("candidate", "candidate.cjs"), stage: "build" }]);
-		assert.equal(staged.passed, false);
-		assert.ok(staged.reasons.some((reason) => /does not yet run staged verification/.test(reason)), staged.reasons.join("; "));
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -207,6 +265,11 @@ test("the protected evaluator applies the checks of the runtime the controller n
 		assert.equal(sandboxed.passed, true, JSON.stringify(sandboxed.reasons));
 		const leftRunning = evaluate({ runtime: "poda-sandbox", runs: [run, { ...run, processesAfterTheJobEnded: 1 }] }, { runtime: "poda-sandbox", ...denied });
 		assert.ok((leftRunning.reasons as string[]).some((reason) => /descendantsTerminated/.test(reason)));
+		// Staged: one run of each stage only probes.
+		const staged = evaluate({ runtime: "poda-sandbox", runs: [run, run, run, run], probeRuns: 3 }, { runtime: "poda-sandbox", ...denied });
+		assert.equal(staged.passed, true, JSON.stringify(staged.reasons));
+		const stagedShort = evaluate({ runtime: "poda-sandbox", runs: [run, run], probeRuns: 3 }, { runtime: "poda-sandbox", ...denied });
+		assert.ok((stagedShort.reasons as string[]).some((reason) => /sandboxRunPerCommand/.test(reason)));
 		const loopback = evaluate({ runtime: "poda-sandbox", runs: [run, run] }, { runtime: "poda-sandbox", ...denied, loopbackReachable: true });
 		assert.ok((loopback.reasons as string[]).some((reason) => /networkDisabled/.test(reason)));
 		// The candidate says sandbox; the controller says nothing, so Docker's checks apply and fail.
