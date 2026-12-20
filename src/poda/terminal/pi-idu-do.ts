@@ -29,21 +29,110 @@ interface PiApi {
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const sha = (text: string): string => createHash("sha256").update(text).digest("hex");
 
-/** Names of the tools of a provider request, whatever its shape: OpenAI functions, Anthropic tools, responses. */
+/** An item of the conversation that declares tools instead of saying something: Pi 1.10 sends them so to the responses API. */
+const isToolsItem = (item: unknown): boolean => isRecord(item) && item.type === "additional_tools";
+
+const TOOLS_ITEM_FIELDS = new Set(["type", "role", "tools"]);
+const TOOL_FIELDS = new Set(["type", "name", "description", "parameters", "strict"]);
+
+/**
+ * The tools of an `additional_tools` item when it has exactly the shape Pi builds: the three fields `type`, `role: "developer"` and
+ * `tools`, and tools that are functions with nothing but a function's fields. Null for anything else: an item that also carries a
+ * text, or a tool of another kind, could say something to the model that no other check reads.
+ */
+function toolsOfItem(item: Record<string, unknown>): unknown[] | null {
+	if (item.role !== "developer" || Object.keys(item).some((key) => !TOOLS_ITEM_FIELDS.has(key)) || !Array.isArray(item.tools)) return null;
+	const wellFormed = item.tools.every((tool) => isRecord(tool) && tool.type === "function" && typeof tool.name === "string" && Object.keys(tool).every((key) => TOOL_FIELDS.has(key)) && (tool.strict === undefined || typeof tool.strict === "boolean"));
+	return wellFormed ? item.tools : null;
+}
+
+/**
+ * Names of the tools of a provider request, whatever its shape: OpenAI functions, Anthropic tools, responses, and the
+ * `additional_tools` items that Pi 1.10 puts in the conversation of a responses request. Every place counts: a tool declared in
+ * either one reaches the model.
+ */
 export function payloadToolNames(payload: unknown): string[] {
-	const tools = isRecord(payload) ? payload.tools : undefined;
-	if (!Array.isArray(tools)) return [];
-	return tools.map((tool) => {
-		const entry = isRecord(tool) ? tool : {};
-		const fn = isRecord(entry.function) ? entry.function : {};
-		return String(entry.name ?? fn.name ?? "?");
-	});
+	return declaredTools(payload).map(toolName);
+}
+
+/** Fields of a tool in the shapes providers use: OpenAI chat (`function`), responses, Anthropic (`input_schema`, `cache_control`). */
+const ENTRY_FIELDS = new Set(["type", "name", "description", "parameters", "strict", "function", "input_schema", "cache_control"]);
+const FUNCTION_FIELDS = new Set(["name", "description", "parameters", "strict"]);
+
+/**
+ * The name of a declared tool, or "?" when it cannot be told for sure: a field no provider shape has, two names that differ
+ * (one for the check, another for the model), or a `strict` that is not a flag. Anything else in a tool could say something to
+ * the model that no check reads.
+ */
+function toolName(tool: unknown): string {
+	if (!isRecord(tool) || Object.keys(tool).some((key) => !ENTRY_FIELDS.has(key))) return "?";
+	// A tool of another kind (a search, a computer, a shell of the provider) is not a function, whatever its name.
+	if (tool.type !== undefined && tool.type !== "function" && tool.type !== "custom") return "?";
+	if (tool.cache_control !== undefined && !plainCacheControl(tool.cache_control)) return "?";
+	const fn = tool.function;
+	if (fn !== undefined && (!isRecord(fn) || Object.keys(fn).some((key) => !FUNCTION_FIELDS.has(key)) || (fn.strict !== undefined && typeof fn.strict !== "boolean"))) return "?";
+	if (tool.strict !== undefined && typeof tool.strict !== "boolean") return "?";
+	// One description and one set of parameters: two of them, in two shapes, would let the check read one and the model the other.
+	const said = (values: unknown[]): number => values.filter((value) => value !== undefined).length;
+	const inner = isRecord(fn) ? fn : {};
+	if (said([tool.description, inner.description]) > 1 || said([tool.parameters, tool.input_schema, inner.parameters]) > 1) return "?";
+	const names = [tool.name, isRecord(fn) ? fn.name : undefined].filter((name) => name !== undefined);
+	if (names.length === 0 || names.some((name) => typeof name !== "string" || name !== names[0])) return "?";
+	return names[0] as string;
+}
+
+/** The cache mark of an Anthropic tool, and nothing else in it. */
+function plainCacheControl(value: unknown): boolean {
+	return isRecord(value) && value.type === "ephemeral" && Object.keys(value).every((key) => key === "type" || (key === "ttl" && typeof value.ttl === "string"));
+}
+
+/**
+ * What a request tells the model of one tool: its description and its parameters, as canonical JSON, or null when the request
+ * declares it other than once. The name alone is not enough: the description and the parameters reach the model too, and words
+ * put there would be instructions that no other check reads.
+ */
+export function payloadToolDeclaration(payload: unknown, name: string): string | null {
+	const found = declaredTools(payload).filter((tool) => toolName(tool) === name);
+	if (found.length !== 1 || !isRecord(found[0])) return null;
+	const entry = found[0];
+	const fn = isRecord(entry.function) ? entry.function : {};
+	return canonicalJson({ description: entry.description ?? fn.description ?? null, parameters: entry.parameters ?? entry.input_schema ?? fn.parameters ?? null });
+}
+
+/** JSON with the keys of every object in order: the same declaration written in another order is the same. */
+export function canonicalJson(value: unknown): string {
+	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+	if (isRecord(value)) return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+	return JSON.stringify(value) ?? "null";
+}
+
+/** Every tool a request declares, in the tools field and in `additional_tools` items. What cannot be read is a tool named "?". */
+function declaredTools(payload: unknown): unknown[] {
+	if (!isRecord(payload)) return [];
+	// Whatever cannot be read counts as a tool that is not idu_do, so the request is refused rather than let through.
+	const unknown = { name: "?" };
+	const declared: unknown[] = Array.isArray(payload.tools) ? [...payload.tools] : payload.tools === undefined ? [] : [unknown];
+	// The older OpenAI field for functions reaches the model too: PODA's requests never carry it.
+	if (payload.functions !== undefined) declared.push(unknown);
+	let items = 0;
+	for (const list of [payload.messages, payload.input]) {
+		if (!Array.isArray(list)) continue;
+		for (const item of list) {
+			if (!isToolsItem(item) || !isRecord(item)) continue;
+			items += 1;
+			const tools = toolsOfItem(item);
+			// Pi sends one such item: a second one, or one of another shape, is not Pi's.
+			if (!tools || items > 1) declared.push(unknown);
+			else declared.push(...tools);
+		}
+	}
+	return declared;
 }
 
 /** The system prompt of a request, to tell whether something changed it between requests. */
 export function payloadSystem(payload: unknown): string {
 	if (!isRecord(payload)) return "";
-	const first = (list: unknown): unknown => (Array.isArray(list) ? list.filter((message) => isRecord(message) && ["system", "developer"].includes(String(message.role))) : null);
+	const first = (list: unknown): unknown => (Array.isArray(list) ? list.filter((message) => isRecord(message) && ["system", "developer"].includes(roleOf(message))) : null);
 	return JSON.stringify([payload.system ?? null, payload.instructions ?? null, first(payload.messages), first(payload.input)]);
 }
 
@@ -76,25 +165,42 @@ interface Message {
 }
 
 /** The conversation of a request, whatever its shape. Null when the shape is unknown: then nothing can be said and it is refused. */
+/**
+ * Fields of a request that bring the model context from somewhere this check cannot read: a conversation kept by the provider, a
+ * stored prompt, servers of tools, documents, or the conversation and system of other providers. Pi's requests, as its
+ * extension sees them, carry none of them: Pi adds `previous_response_id` only after this hook, on a socket it continues.
+ */
+const OUTSIDE_CONTEXT = ["conversation", "previous_response_id", "prompt", "mcp_servers", "tool_resources", "container", "documents", "attachments", "preamble", "system_prompt", "systemPrompt", "developer_instructions", "contents"];
+
+/** The role of an item of the conversation: its role, or its type when it has no role. The same rule for every check. */
+const roleOf = (item: Record<string, unknown>): string => (typeof item.role === "string" ? item.role : typeof item.type === "string" ? item.type : "?");
+
 export function payloadMessages(payload: unknown): Message[] | null {
 	if (!isRecord(payload)) return null;
-	// Two conversations in one request: one of them would go unchecked.
+	if (OUTSIDE_CONTEXT.some((field) => payload[field] !== undefined && payload[field] !== null)) return null;
+	// Two conversations in one request, or one in a shape that is not a list: one of them would go unchecked.
 	if (Array.isArray(payload.messages) && Array.isArray(payload.input)) return null;
+	if ((payload.messages !== undefined && !Array.isArray(payload.messages)) || (payload.input !== undefined && !Array.isArray(payload.input))) return null;
 	const list = Array.isArray(payload.messages) ? payload.messages : Array.isArray(payload.input) ? payload.input : null;
 	if (!list) return null;
 	const messages: Message[] = [];
 	for (const item of list) {
 		if (!isRecord(item)) return null;
-		const role = typeof item.role === "string" ? item.role : typeof item.type === "string" ? item.type : "?";
+		const role = roleOf(item);
 		if (role === "system" || role === "developer") continue;
 		const content = item.content;
 		const blocks = Array.isArray(content) ? content.filter(isRecord) : [];
 		const text = textOf(content) || (typeof item.output === "string" ? item.output : "");
-		const onlyText = typeof content === "string" || (blocks.length === (Array.isArray(content) ? content.length : 0) && blocks.every((block) => block.type === "text" || block.type === "input_text"));
+		const onlyText = typeof content === "string" || (Array.isArray(content) && onlyTextBlocks(content));
 		const onlyToolResults = blocks.length > 0 && blocks.every((block) => block.type === "tool_result");
 		messages.push({ role, text, onlyText, onlyToolResults, raw: JSON.stringify(item), item });
 	}
 	return messages;
+}
+
+/** Blocks that are text and nothing else beside it but a cache mark: what a system prompt or PODA's message is made of. */
+function onlyTextBlocks(blocks: unknown[]): boolean {
+	return blocks.every((block) => isRecord(block) && (block.type === "text" || block.type === "input_text") && typeof block.text === "string" && Object.keys(block).every((key) => key === "type" || key === "text" || (key === "cache_control" && plainCacheControl(block.cache_control))));
 }
 
 /** The text of a content, whatever its shape: a string, or blocks of text, of output or of tool results. */
@@ -116,12 +222,25 @@ export function textOf(content: unknown): string {
 export function singleSystem(payload: unknown): string | null {
 	if (!isRecord(payload)) return null;
 	const found: string[] = [];
+	// A system text in a shape this check cannot read whole, or in a field of another provider, is a second one it did not see.
+	if (payload.systemInstruction !== undefined || payload.system_instruction !== undefined) return null;
 	if (typeof payload.system === "string") found.push(payload.system);
-	else if (Array.isArray(payload.system)) found.push(textOf(payload.system));
+	else if (Array.isArray(payload.system) && onlyTextBlocks(payload.system)) found.push(textOf(payload.system));
+	else if (payload.system !== undefined) return null;
 	if (typeof payload.instructions === "string") found.push(payload.instructions);
+	else if (payload.instructions !== undefined && payload.instructions !== null) return null;
 	for (const list of [payload.messages, payload.input]) {
 		if (!Array.isArray(list)) continue;
-		for (const message of list) if (isRecord(message) && (message.role === "system" || message.role === "developer")) found.push(textOf(message.content));
+		// Only an item that is exactly Pi's declaration of tools is not a system text: anything else that calls itself one is read.
+		for (const message of list) {
+			if (!isRecord(message) || (isToolsItem(message) && toolsOfItem(message) !== null)) continue;
+			const role = roleOf(message);
+			if (role !== "system" && role !== "developer") continue;
+			// A system message says its role, perhaps its type, and its text: any other field could say more.
+			if (Object.keys(message).some((key) => key !== "role" && key !== "type" && key !== "content")) return null;
+			if (typeof message.content !== "string" && !(Array.isArray(message.content) && onlyTextBlocks(message.content))) return null;
+			found.push(textOf(message.content));
+		}
 	}
 	return found.length === 1 ? found[0]! : null;
 }
@@ -267,10 +386,13 @@ export default function podaIduDoExtension(pi: PiApi): void {
 		writing: { count: 0 },
 		ledger: filePodaDelegationLedger(),
 	};
+	const doDescription = podaDoTool({ workingDir: options.workingDir, allowWrite: options.allowWrite }).description;
+	/** idu_do as PODA declares it: what every request must tell the model of it, word for word. */
+	const doDeclaration = canonicalJson({ description: doDescription, parameters: PODA_DO_TOOL.inputSchema });
 	pi.registerTool({
 		name: PODA_DO_TOOL.name,
 		label: PODA_DO_TOOL.name,
-		description: podaDoTool({ workingDir: options.workingDir, allowWrite: options.allowWrite }).description,
+		description: doDescription,
 		parameters: PODA_DO_TOOL.inputSchema,
 		async execute(_id: string, params: unknown, signal?: AbortSignal) {
 			const stop = (): void => {
@@ -313,6 +435,7 @@ export default function podaIduDoExtension(pi: PiApi): void {
 		let problem: string | null = runProblem;
 		if (!problem && (tools.length !== 1 || tools[0] !== "idu_do")) problem = `herramientas: ${tools.join(", ") || "ninguna"}`;
 		if (!problem && !messages) problem = "no reconozco la forma de la petición";
+		if (!problem && payloadToolDeclaration(event.payload, "idu_do") !== doDeclaration) problem = "idu_do no llega como PODA lo declaró (su descripción o sus parámetros cambiaron)";
 		// One system prompt, and it is the one that Pi built: nothing added beside it, nothing changed in it.
 		const single = singleSystem(event.payload);
 		if (!problem && (single === null || builtSystem === null || single !== builtSystem)) problem = single === null ? "la petición no trae un único prompt de sistema" : "el prompt del sistema no es el que construyó Pi";
