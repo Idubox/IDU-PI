@@ -42,7 +42,7 @@ const TOOL_FIELDS = new Set(["type", "name", "description", "parameters", "stric
  */
 function toolsOfItem(item: Record<string, unknown>): unknown[] | null {
 	if (item.role !== "developer" || Object.keys(item).some((key) => !TOOLS_ITEM_FIELDS.has(key)) || !Array.isArray(item.tools)) return null;
-	const wellFormed = item.tools.every((tool) => isRecord(tool) && tool.type === "function" && typeof tool.name === "string" && Object.keys(tool).every((key) => TOOL_FIELDS.has(key)));
+	const wellFormed = item.tools.every((tool) => isRecord(tool) && tool.type === "function" && typeof tool.name === "string" && Object.keys(tool).every((key) => TOOL_FIELDS.has(key)) && (tool.strict === undefined || typeof tool.strict === "boolean"));
 	return wellFormed ? item.tools : null;
 }
 
@@ -52,6 +52,50 @@ function toolsOfItem(item: Record<string, unknown>): unknown[] | null {
  * either one reaches the model.
  */
 export function payloadToolNames(payload: unknown): string[] {
+	return declaredTools(payload).map(toolName);
+}
+
+/** Fields of a tool in the shapes providers use: OpenAI chat (`function`), responses, Anthropic (`input_schema`, `cache_control`). */
+const ENTRY_FIELDS = new Set(["type", "name", "description", "parameters", "strict", "function", "input_schema", "cache_control"]);
+const FUNCTION_FIELDS = new Set(["name", "description", "parameters", "strict"]);
+
+/**
+ * The name of a declared tool, or "?" when it cannot be told for sure: a field no provider shape has, two names that differ
+ * (one for the check, another for the model), or a `strict` that is not a flag. Anything else in a tool could say something to
+ * the model that no check reads.
+ */
+function toolName(tool: unknown): string {
+	if (!isRecord(tool) || Object.keys(tool).some((key) => !ENTRY_FIELDS.has(key))) return "?";
+	const fn = tool.function;
+	if (fn !== undefined && (!isRecord(fn) || Object.keys(fn).some((key) => !FUNCTION_FIELDS.has(key)) || (fn.strict !== undefined && typeof fn.strict !== "boolean"))) return "?";
+	if (tool.strict !== undefined && typeof tool.strict !== "boolean") return "?";
+	const names = [tool.name, isRecord(fn) ? fn.name : undefined].filter((name) => name !== undefined);
+	if (names.length === 0 || names.some((name) => typeof name !== "string" || name !== names[0])) return "?";
+	return names[0] as string;
+}
+
+/**
+ * What a request tells the model of one tool: its description and its parameters, as canonical JSON, or null when the request
+ * declares it other than once. The name alone is not enough: the description and the parameters reach the model too, and words
+ * put there would be instructions that no other check reads.
+ */
+export function payloadToolDeclaration(payload: unknown, name: string): string | null {
+	const found = declaredTools(payload).filter((tool) => toolName(tool) === name);
+	if (found.length !== 1 || !isRecord(found[0])) return null;
+	const entry = found[0];
+	const fn = isRecord(entry.function) ? entry.function : {};
+	return canonicalJson({ description: entry.description ?? fn.description ?? null, parameters: entry.parameters ?? entry.input_schema ?? fn.parameters ?? null });
+}
+
+/** JSON with the keys of every object in order: the same declaration written in another order is the same. */
+export function canonicalJson(value: unknown): string {
+	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+	if (isRecord(value)) return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+	return JSON.stringify(value) ?? "null";
+}
+
+/** Every tool a request declares, in the tools field and in `additional_tools` items. What cannot be read is a tool named "?". */
+function declaredTools(payload: unknown): unknown[] {
 	if (!isRecord(payload)) return [];
 	// Whatever cannot be read counts as a tool that is not idu_do, so the request is refused rather than let through.
 	const unknown = { name: "?" };
@@ -68,11 +112,7 @@ export function payloadToolNames(payload: unknown): string[] {
 			else declared.push(...tools);
 		}
 	}
-	return declared.map((tool) => {
-		const entry = isRecord(tool) ? tool : {};
-		const fn = isRecord(entry.function) ? entry.function : {};
-		return String(entry.name ?? fn.name ?? "?");
-	});
+	return declared;
 }
 
 /** The system prompt of a request, to tell whether something changed it between requests. */
@@ -156,7 +196,8 @@ export function singleSystem(payload: unknown): string | null {
 	if (typeof payload.instructions === "string") found.push(payload.instructions);
 	for (const list of [payload.messages, payload.input]) {
 		if (!Array.isArray(list)) continue;
-		for (const message of list) if (isRecord(message) && !isToolsItem(message) && (message.role === "system" || message.role === "developer")) found.push(textOf(message.content));
+		// Only an item that is exactly Pi's declaration of tools is not a system text: anything else that calls itself one is read.
+		for (const message of list) if (isRecord(message) && !(isToolsItem(message) && toolsOfItem(message) !== null) && (message.role === "system" || message.role === "developer")) found.push(textOf(message.content));
 	}
 	return found.length === 1 ? found[0]! : null;
 }
@@ -302,10 +343,13 @@ export default function podaIduDoExtension(pi: PiApi): void {
 		writing: { count: 0 },
 		ledger: filePodaDelegationLedger(),
 	};
+	const doDescription = podaDoTool({ workingDir: options.workingDir, allowWrite: options.allowWrite }).description;
+	/** idu_do as PODA declares it: what every request must tell the model of it, word for word. */
+	const doDeclaration = canonicalJson({ description: doDescription, parameters: PODA_DO_TOOL.inputSchema });
 	pi.registerTool({
 		name: PODA_DO_TOOL.name,
 		label: PODA_DO_TOOL.name,
-		description: podaDoTool({ workingDir: options.workingDir, allowWrite: options.allowWrite }).description,
+		description: doDescription,
 		parameters: PODA_DO_TOOL.inputSchema,
 		async execute(_id: string, params: unknown, signal?: AbortSignal) {
 			const stop = (): void => {
@@ -348,6 +392,7 @@ export default function podaIduDoExtension(pi: PiApi): void {
 		let problem: string | null = runProblem;
 		if (!problem && (tools.length !== 1 || tools[0] !== "idu_do")) problem = `herramientas: ${tools.join(", ") || "ninguna"}`;
 		if (!problem && !messages) problem = "no reconozco la forma de la petición";
+		if (!problem && payloadToolDeclaration(event.payload, "idu_do") !== doDeclaration) problem = "idu_do no llega como PODA lo declaró (su descripción o sus parámetros cambiaron)";
 		// One system prompt, and it is the one that Pi built: nothing added beside it, nothing changed in it.
 		const single = singleSystem(event.payload);
 		if (!problem && (single === null || builtSystem === null || single !== builtSystem)) problem = single === null ? "la petición no trae un único prompt de sistema" : "el prompt del sistema no es el que construyó Pi";
