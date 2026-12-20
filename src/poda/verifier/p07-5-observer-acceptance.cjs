@@ -511,10 +511,13 @@ function runScenario(name, scenario, candidatePath, workerPath, observationPath)
 			io = fs.mkdtempSync(path.join(SCRATCH, 'poda-observer-' + name + '-'));
 			const inputPath = path.join(io, 'input.json');
 			fs.writeFileSync(inputPath, payload);
+			// An empty file, not 'ignore': that opens the NUL device, which an AppContainer may not.
+			fs.writeFileSync(path.join(io, 'stdin'), '');
+			fds.push(fs.openSync(path.join(io, 'stdin'), 'r'));
 			fds.push(fs.openSync(path.join(io, 'stdout'), 'w'));
 			fds.push(fs.openSync(path.join(io, 'stderr'), 'w'));
 			child = spawn(process.execPath, argsFor(inputPath), {
-				stdio: ['ignore', fds[0], fds[1]],
+				stdio: [fds[0], fds[1], fds[2]],
 				env: { ...childEnv, PODA_OBSERVER_INPUT: inputPath },
 				detached: process.platform !== 'win32',
 				windowsHide: true,
