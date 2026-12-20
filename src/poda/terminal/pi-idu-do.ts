@@ -15,6 +15,7 @@ import { createHash } from "node:crypto";
 import { idupiAgentPort, type PodaAgentCall } from "./agents.js";
 import { callDelegateTool, PODA_DO_TOOL, podaConversationName, podaDoTool } from "./delegate-server.js";
 import { filePodaProjectMemory } from "./project-memory.js";
+import { filePodaDelegationLedger } from "./delegations.js";
 
 export const PODA_INVENTORY_ENTRY = "poda-inventory";
 export const PODA_VIOLATION_ENTRY = "poda-violation";
@@ -260,6 +261,10 @@ export default function podaIduDoExtension(pi: PiApi): void {
 		conversation: podaConversationName(env),
 		memory: { recent: () => filePodaProjectMemory(env.PODA_DO_CWD || process.cwd()).recent?.() ?? [], current: { cli: env.PODA_ORCH_CLI, id: env.PODA_ORCH_SESSION } },
 		recalled: { at: null as number | null, needs: new Map<string, number>() },
+		busy: new Map<string, number>(),
+		answered: new Map(),
+		hinted: { changes: false },
+		ledger: filePodaDelegationLedger(),
 	};
 	pi.registerTool({
 		name: PODA_DO_TOOL.name,

@@ -56,7 +56,7 @@ test("idu_do: the orchestrator learns where the project is, that the tool is all
 
 	const port: PodaAgentPort = { list: () => AGENTS, send: () => assert.fail("listing starts no agent") };
 	const listed = await callDelegateTool({}, { port, workingDir: "C:/proyecto", clean: true, conversation });
-	assert.match(listed.content[0]!.text, /^Project: C:\/proyecto\nThis conversation: opencode, session ses_abc; PODA screen 433a082f, turn 3\n\nAgents/);
+	assert.match(listed.content[0]!.text, /^Project: C:\/proyecto\nThis conversation: opencode, session ses_abc; PODA screen 433a082f, turn 3\n\nThis turn can still start 12 of 12 delegations, at most 4 at once\.\nAgents/);
 });
 
 test("idu_do: when the CLI that took the run cannot carry the armario, the orchestrator is told the agent had only its own tools", async () => {

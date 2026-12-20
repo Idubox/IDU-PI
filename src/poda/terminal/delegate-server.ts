@@ -12,6 +12,8 @@ import { getIduHome } from "../../config-defaults.js";
 import { takesExtraMcps } from "../../worker-capsule.js";
 import { filePodaProjectMemory } from "./project-memory.js";
 import { asksAboutConversations, recallText, wantsRecall, type PodaRememberedSession } from "./recall.js";
+import { cleanNotes, filePodaDelegationLedger, needHash, needKey, type PodaDelegationLabel, type PodaDelegationLedger, type PodaDelegationRecord } from "./delegations.js";
+import { asksForChanges } from "./intent.js";
 import { PodaLineBuffer } from "./process-kill.js";
 import { idupiAgentPort, type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, type PodaArmarioTool, resolvePodaAgent } from "./agents.js";
 import { armarioLine, attributeUse, chooseArmario, chooseSkills, needWords, observeTools, predictArmario, predictSkills, readArmario, recordArmario, type ArmarioRecord } from "./armario.js";
@@ -85,6 +87,8 @@ function readLogTail(path: string): string {
 	}
 }
 
+const NO_LEDGER: PodaDelegationLedger = { record: () => {} };
+
 const defaultArmarioStore: ArmarioStore = {
 	history: () => readArmario(),
 	record: (record) => recordArmario(record),
@@ -122,6 +126,47 @@ export interface DelegateToolOptions {
 	readonly memory?: { readonly recent: () => readonly PodaRememberedSession[]; readonly current?: { readonly cli?: string; readonly id?: string } };
 	/** When this turn was first given the memory, and to which requests: those sent with it, before it could be read, get it too. */
 	readonly recalled?: { at: number | null; readonly needs?: Map<string, number> };
+	/** Slots at work now, started from this server. */
+	readonly busy?: Map<string, number>;
+	/** Requests to agents that read, sent this turn: the same one again gets that answer. */
+	readonly answered?: Map<string, AnsweredRequest>;
+	/** Set when the orchestrator is gone: nothing more is started. */
+	readonly closed?: { value: boolean };
+	/** Whether the orchestrator was already told this turn that the task needs writing, which is off. */
+	readonly hinted?: { changes: boolean };
+	/** Where every delegation is recorded. Without it, nothing is: PODA's own server and extension pass its file. */
+	readonly ledger?: PodaDelegationLedger;
+}
+
+interface AnsweredRequest {
+	readonly slot: string;
+	readonly result: Promise<DelegateToolResult>;
+	/** False while the agent works. */
+	done: boolean;
+	ok: boolean;
+	/** Its answer was already given again once: the next copy was sent on purpose and goes. */
+	servedAgain: boolean;
+}
+
+interface TableStatus {
+	readonly problems?: ReadonlyMap<string, { readonly reason: string; readonly blocks: boolean }>;
+	readonly busy?: ReadonlyMap<string, number>;
+	/** Delegations this turn may still start. */
+	readonly left?: number;
+}
+
+const CHANGES_OFF =
+	"This task asks for changes and agents that write are off: ask the user to type /escritura now. Exploring more will not make the change.";
+
+/** What the fleet can take now, as PODA knows it. Never throws and never waits long. */
+async function statusOf(options: DelegateToolOptions): Promise<TableStatus> {
+	let problems: ReadonlyMap<string, { readonly reason: string; readonly blocks: boolean }> = new Map();
+	try {
+		problems = (await options.port.availability?.(options.workingDir)) ?? new Map();
+	} catch {
+		// Unknown: the listing says nothing about quota.
+	}
+	return { problems, ...(options.busy ? { busy: options.busy } : {}), left: Math.max(0, MAX_PER_TURN - (options.started?.count ?? 0)) };
 }
 
 /** Calls of one burst arrive together: those that come this soon after the memory was given were sent without reading it. */
@@ -163,11 +208,17 @@ function armarioTable(agents: readonly PodaAgentInfo[], port: PodaAgentPort): st
 	return ["", "Resources each CLI can get (MCP servers). PODA hands over what it predicts; ask for more with `resources`:", ...lines];
 }
 
-function agentTable(agents: readonly PodaAgentInfo[], allowWrite: boolean, port?: PodaAgentPort): string {
+function agentTable(agents: readonly PodaAgentInfo[], allowWrite: boolean, port?: PodaAgentPort, status: TableStatus = {}): string {
+	const state = (slot: string): string => {
+		const problem = status.problems?.get(slot);
+		const busy = status.busy?.get(slot) ?? 0;
+		return `${busy > 0 ? " · working now" : ""}${problem ? (problem.blocks ? ` · unavailable: ${problem.reason}` : ` · low quota: ${problem.reason}`) : ""}`;
+	};
 	return [
+		...(status.left !== undefined ? [`This turn can still start ${status.left} of ${MAX_PER_TURN} delegations, at most ${MAX_AT_ONCE} at once.`] : []),
 		"Agents (slot, CLI, model, what it can do):",
-		...agents.map((agent) => `${agent.slot.padEnd(11)} ${agent.harness.padEnd(12)} ${agent.model}${agent.effort ? ` · ${agent.effort}` : ""} · ${agent.canWrite ? (allowWrite ? "writes" : "writes: not allowed now") : "reads"}`),
-		"A role alone (work, audit, explore, design, arch, consult) picks its first slot.",
+		...agents.map((agent) => `${agent.slot.padEnd(11)} ${agent.harness.padEnd(12)} ${agent.model}${agent.effort ? ` · ${agent.effort}` : ""} · ${agent.canWrite ? (allowWrite ? "writes" : "writes: not allowed now") : "reads"}${state(agent.slot)}`),
+		"A role alone (work, audit, explore, design, arch, consult) picks its first slot that is available.",
 		...(allowWrite ? [] : ["The user has not allowed agents that write in the folder: only the ones that read can be used. The user turns them on with /escritura."]),
 		...(port ? armarioTable(agents, port) : []),
 	].join("\n");
@@ -215,10 +266,26 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 	if (!agentRef) {
 		const recall = need ? recallFor(need, options) : null;
 		if (recall && options.recalled) options.recalled.at ??= Date.now();
+		const changes = need && !allowWrite && !options.hinted?.changes && asksForChanges(need) ? ["", CHANGES_OFF] : [];
+		if (changes.length && options.hinted) options.hinted.changes = true;
+		const status = await statusOf(options);
 		return text(
-			[`Project: ${options.workingDir}`, ...(options.conversation ? [`This conversation: ${options.conversation}`] : []), ...(recall ? ["", recall] : []), "", agentTable(agents, allowWrite, options.clean ? options.port : undefined)].join("\n"),
+			[`Project: ${options.workingDir}`, ...(options.conversation ? [`This conversation: ${options.conversation}`] : []), ...changes, ...(recall ? ["", recall] : []), "", agentTable(agents, allowWrite, options.clean ? options.port : undefined, status)].join("\n"),
 		);
 	}
+	const ledger = options.ledger ?? NO_LEDGER;
+	const base = (slot: string | null, labels: PodaDelegationLabel[]): Omit<PodaDelegationRecord, "kind"> => ({
+		v: 1,
+		at: new Date().toISOString(),
+		parent: options.parent ?? null,
+		asked: agentRef,
+		slot,
+		words: needWords(need),
+		needHash: needHash(need),
+		files: Array.isArray(input.files) ? input.files.length : 0,
+		allowWrite,
+		labels,
+	});
 	if (!need) return text("`need` is required: say what the agent has to do.", true);
 	// An agent that reads, sent to find out what was done in earlier conversations: PODA has it already. Given once a turn, and
 	// to the calls sent with it; the same request sent again goes to the agent. One that writes always goes: it has work to do.
@@ -233,6 +300,7 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 		if (recall) {
 			recalled.at ??= now;
 			if (givenAt === undefined) recalled.needs?.set(need, now);
+			ledger.record({ ...base(chosen.agent.slot, ["recall"]), kind: "held" });
 			return text(`${recall}\n\nNo agent was started: this answers what was asked. If ${agentRef} is still needed (to check the project as it is now, for example), send the same request again and it goes.`);
 		}
 	}
@@ -279,12 +347,91 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 	// The armario tool: what was not handed over, the agent can still ask for while it works.
 	const tool = armario ? armarioTool({ armario, port: options.port, harness: found.agent.harness, workingDir: options.workingDir, delivered: choice.delivered, words, history, readOnly: !canWrite }) : null;
 
+	// The same request to an agent that reads, sent this turn: its answer, without starting another. Copies sent together all
+	// wait for the one that runs and get its answer; when none did, the first copy sent after the answer gets it too. The copy
+	// after that was sent on purpose, and goes.
+	const key = [needKey(need), ...[...(inside as string[])].sort(), "", ...[...canonicalAsked].map((name) => name.toLowerCase()).sort()].join("\u0000");
+	const earlier = canWrite ? undefined : options.answered?.get(key);
+	if (earlier && (!earlier.done || (earlier.ok && !earlier.servedAgain))) {
+		const previous = await earlier.result;
+		earlier.servedAgain = true;
+		ledger.record({ ...base(found.agent.slot, ["repeat"]), kind: "held" });
+		const said = (previous.content[0]?.text ?? "").replace(`${CHANGES_OFF}\n\n`, "");
+		return text(`Already asked in this turn: ${earlier.slot} answered it, and no agent was started for this copy. To run it again anyway, send the same request once more.\n\n${said}`, previous.isError === true);
+	}
+	if (options.closed?.value) return text("The orchestrator is gone: nothing was started.", true);
+
 	const started = options.started ?? { count: 0 };
 	if ((options.active?.size ?? 0) >= MAX_AT_ONCE) return text(`Too many delegations at once (${MAX_AT_ONCE}). Wait for one to finish.`, true);
 	if (started.count >= MAX_PER_TURN) return text(`This turn already started ${MAX_PER_TURN} delegations. Answer with what you have.`, true);
 	started.count += 1;
+	// Said once a turn, above the answer: a task that needs changes is not explored again and again with writing off.
+	const changesOff = !canWrite && !allowWrite && asksForChanges(need) && !options.hinted?.changes;
+	if (changesOff && options.hinted) options.hinted.changes = true;
+	const run = runAgent({
+		options,
+		found: found.agent,
+		need,
+		inside: inside as string[],
+		choice,
+		tool,
+		armario,
+		words,
+		offer,
+		asked: canonicalAsked,
+		history,
+		changesOff,
+		record: (fields) => ledger.record({ ...base(found.agent.slot, fields.labels), ...fields.run, kind: "run" }),
+		// A run that could not start gives back what it took: its place in the turn and the note it did not show.
+		unstarted: () => {
+			started.count = Math.max(0, started.count - 1);
+			if (changesOff && options.hinted) options.hinted.changes = false;
+		},
+	});
+	if (!canWrite && options.answered) {
+		const entry: AnsweredRequest = { slot: found.agent.slot, result: run, done: false, ok: false, servedAgain: false };
+		options.answered.set(key, entry);
+		void run.then((result) => {
+			entry.done = true;
+			entry.ok = result.isError !== true;
+		});
+	}
+	return run;
+}
 
-	const call = options.port.send({
+/** Starts one agent, waits for it and says what it did. Never throws. */
+async function runAgent(params: {
+	readonly options: DelegateToolOptions;
+	readonly found: PodaAgentInfo;
+	readonly need: string;
+	readonly inside: readonly string[];
+	readonly choice: { readonly predicted: readonly string[]; readonly delivered: readonly string[] };
+	readonly tool: PodaArmarioTool | null;
+	readonly armario: ArmarioStore | null;
+	readonly words: readonly string[];
+	readonly offer: readonly string[];
+	readonly asked: readonly string[];
+	readonly history: readonly ArmarioRecord[];
+	readonly changesOff: boolean;
+	readonly record: (fields: { readonly labels: PodaDelegationLabel[]; readonly run: Partial<PodaDelegationRecord> }) => void;
+	readonly unstarted: () => void;
+}): Promise<DelegateToolResult> {
+	const { options, found: agent, need, choice, tool, armario, words, offer, history } = params;
+	const found = { agent };
+	const inside = params.inside;
+	const canonicalAsked = params.asked;
+	const labels: PodaDelegationLabel[] = params.changesOff ? ["changes_while_write_off"] : [];
+	const busy = options.busy;
+	busy?.set(agent.slot, (busy.get(agent.slot) ?? 0) + 1);
+	const release = (): void => {
+		const left = (busy?.get(agent.slot) ?? 1) - 1;
+		if (left > 0) busy?.set(agent.slot, left);
+		else busy?.delete(agent.slot);
+	};
+
+	let call: PodaAgentCall;
+	try {
+		call = options.port.send({
 		slot: found.agent.slot,
 		text: need,
 		sessionId: null,
@@ -296,19 +443,39 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 		onProgress: () => {},
 		...(options.parent ? { parent: options.parent } : {}),
 		...(options.floor === "critico" ? { fleet: "critico" } : {}),
-	});
+		});
+	} catch (err) {
+		release();
+		params.unstarted();
+		params.record({ labels, run: { ok: false } });
+		return text(err instanceof Error ? err.message : String(err), true);
+	}
 	options.active?.add(call);
 	try {
 		const reply = await call.done;
+		// idu-pi could not start it: nothing worked, so the turn keeps its place and the note is still to be said.
+		if (!reply.ok && !reply.runId) params.unstarted();
 		const tokens = reply.tokens ? ` · ${reply.tokens.input ?? "?"} tokens in, ${reply.tokens.output ?? "?"} out` : "";
-		let head = `${found.agent.slot} (${reply.harness || found.agent.harness} · ${reply.model || found.agent.model}) · ${Math.max(1, Math.round(reply.durationMs / 1000))} s${tokens}`;
+		// Only what idu-pi said of this run: what it printed may be about another run working at the same time.
+		const notes = cleanNotes(reply.own ?? []);
+		// idu-pi gave the run to another agent: the orchestrator learns it here, and the record says who really worked.
+		if (reply.ranSlot && reply.ranSlot !== found.agent.slot) labels.push("rerouted");
+		let head = `${found.agent.slot} (${reply.harness || found.agent.harness} · ${reply.model || found.agent.model}) · ${Math.max(1, Math.round(reply.durationMs / 1000))} s${tokens}${reply.runId ? ` · run ${reply.runId}` : ""}`;
+		for (const note of notes) head += `\nidu-pi: ${note}`;
 		const learned = armario ? learnFromRun({ armario, reply, slot: found.agent.slot, harness: reply.harness || found.agent.harness, words, offer, choice, asked: canonicalAsked, history, tool }) : "";
 		if (learned) head += `\n${learned}`;
+		if (params.changesOff) head = `${CHANGES_OFF}\n\n${head}`;
+		params.record({
+			labels,
+			run: { runId: reply.runId ?? null, ranSlot: reply.ranSlot ?? reply.slot, harness: reply.harness, model: reply.model, ok: reply.ok, durationMs: reply.durationMs, tokens: reply.tokens, delivered: reply.delivered ?? [], notes },
+		});
 		return text(`${head}\n\n${reply.text}`, !reply.ok);
 	} catch (err) {
+		params.record({ labels, run: { ok: false } });
 		return text(err instanceof Error ? err.message : String(err), true);
 	} finally {
 		options.active?.delete(call);
+		release();
 	}
 }
 
@@ -431,7 +598,7 @@ export function podaConversationName(env: NodeJS.ProcessEnv): string {
 /** The loop of the server: one JSON object a line, in and out. Resolves when the input ends. */
 export function runDelegateServer(io: { readonly input: NodeJS.ReadableStream; readonly output: NodeJS.WritableStream; readonly options: DelegateToolOptions }): Promise<void> {
 	const active = new Set<PodaAgentCall>();
-	const options: DelegateToolOptions = { ...io.options, active, started: { count: 0 }, recalled: { at: null, needs: new Map<string, number>() } };
+	const options: DelegateToolOptions = { ...io.options, active, started: { count: 0 }, recalled: { at: null, needs: new Map<string, number>() }, busy: new Map(), answered: new Map(), hinted: { changes: false }, closed: { value: false } };
 	const send = (message: object): void => void io.output.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
 	const pending = new Set<Promise<void>>();
 	const handle = async (request: Request): Promise<void> => {
@@ -476,7 +643,8 @@ export function runDelegateServer(io: { readonly input: NodeJS.ReadableStream; r
 			if (overflow) send({ id: null, error: { code: -32600, message: "Request too large" } });
 		});
 		io.input.on("end", () => {
-			// The orchestrator is gone: what it started does not keep spending.
+			// The orchestrator is gone: what it started does not keep spending, and nothing more starts.
+			if (options.closed) options.closed.value = true;
 			for (const call of active) call.cancel();
 			void Promise.all(pending).then(() => finish());
 		});
@@ -498,6 +666,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 			floor: process.env.PODA_DO_FLOOR === "critico" ? "critico" : "normal",
 			conversation: podaConversationName(process.env),
 			memory: { recent: () => filePodaProjectMemory(workingDir).recent?.() ?? [], current: { cli: process.env.PODA_ORCH_CLI, id: process.env.PODA_ORCH_SESSION } },
+			ledger: filePodaDelegationLedger(),
 		},
 	}).then(() => process.exit(0));
 }

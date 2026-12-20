@@ -65,10 +65,28 @@ const STOP = new Set(
 	"the and for with that this from into have what when your you are was were will not but all any can its our out use using una uno los las del por para con que como sus esta este esto pero sin sobre entre cuando donde todo toda".split(" "),
 );
 
+/**
+ * A word that announces a secret, also inside another (DB_PASSWORD, x-auth-token): the two words after it are dropped, whatever
+ * they look like, so "clave: hunter22", "\"password\": \"x\"" and "Bearer token x" keep only the label. A word ending in "key"
+ * counts only with = or : after it, so that "key points" stays.
+ */
+const SECRET_LABEL = /(^|[_.-])(password|passwd|passphrase|pwd|pass|contrasena|clave|token|secret|secreto|bearer|credentials?|credencial(es)?|pin)($|[_.-])/;
+const KEY_VALUE = /([a-z0-9_.-]*key)\s*["']?\s*[:=]\s*["']?[^\s,;"']*/g;
+const AFTER_LABEL = 2;
+
 /** The words of a need that can tell one task from another. */
 export function needWords(text: string): string[] {
 	const seen = new Set<string>();
-	for (const raw of text.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").split(/[^a-z0-9_.-]+/)) {
+	const plain = text.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(KEY_VALUE, " $1 ");
+	let drop = 0;
+	for (const raw of plain.split(/[^a-z0-9_.-]+/)) {
+		if (!raw) continue;
+		// Inside the words a label announced nothing is kept, not even one that looks like a label ("secret-hunter22"), and
+		// such a word announces again.
+		const dropping = drop > 0;
+		if (dropping) drop -= 1;
+		if (SECRET_LABEL.test(raw)) drop = AFTER_LABEL;
+		if (dropping) continue;
 		const word = raw.replace(/^[._-]+|[._-]+$/g, "");
 		if (word.length < 3 || word.length > 40 || STOP.has(word) || /^\d+$/.test(word) || secretLike(word)) continue;
 		seen.add(word);
