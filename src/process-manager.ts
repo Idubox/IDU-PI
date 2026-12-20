@@ -52,10 +52,14 @@ import { captureCliFingerprint } from "./cli-fingerprint.js";
 import { checkAndRunVersionCanary } from "./cli-canary.js";
 import { collectBoundedGitContext } from "./brief.js";
 import {
+	ACCOUNT_BREAKER_MAX_MS,
 	evaluateRemediationsForDispatch,
 	isNoRulesActive,
+	loadRemediations,
+	openAccountBreaker,
 	openVersionQuarantine,
 	releaseHarnessQuarantines,
+	resolveAccountKey,
 } from "./remediations.js";
 import type {
 	CapabilitiesResult,
@@ -630,9 +634,17 @@ export class CrossCliProcessManager {
 		const baseTimeoutMs = request.timeoutMs ?? profile.timeoutMs ?? config.defaultTimeoutMs;
 		const cliFp = captureCliFingerprint(command, args, { skipVersionProbe: false });
 
+		// An account already waiting is not asked again: the run is refused below, and a probe would only lengthen its wait.
+		let accountWaiting = false;
+		try {
+			accountWaiting = Boolean(loadRemediations().doc.accountBreakers[resolveAccountKey(profile)]);
+		} catch {
+			/* fail-open */
+		}
 		if (
 			!noRules &&
 			!lab &&
+			!accountWaiting &&
 			cliFp.cliBinarySha256 &&
 			process.env.IDU_SKIP_VERSION_CANARY !== "1" &&
 			process.env.NODE_ENV !== "test"
@@ -705,6 +717,15 @@ export class CrossCliProcessManager {
 					},
 					onCanaryPassed: (ev) => {
 						releaseHarnessQuarantines(ev.harness);
+					},
+					// Out of quota or logged out: the account waits, and the other accounts on this CLI keep working.
+					onAccountProblem: (ev) => {
+						openAccountBreaker({
+							accountKey: resolveAccountKey(profile),
+							errorClass: ev.errorClass,
+							reason: `${ev.errorClass} observed by the version canary of ${ev.harness}: ${ev.reason}`.slice(0, 500),
+							...(ev.errorClass === "QUOTA_EXHAUSTED" && /\b(?:week|month)ly\b/i.test(ev.reason) ? { retryAfterMs: ACCOUNT_BREAKER_MAX_MS } : {}),
+						});
 					},
 				});
 			} catch {

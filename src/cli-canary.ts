@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname, join } from "node:path";
 import { getIduHome } from "./config.js";
 import { extractSummaryOutcome } from "./summary.js";
+import { ACCOUNT_LIMIT_CLASSES, INCONCLUSIVE_CLASSES } from "./remediations.js";
 import type { CliBinaryFingerprint, StructuredErrorClass } from "./types.js";
 
 export interface StoredHarnessFingerprint {
@@ -49,7 +50,13 @@ export interface VersionCanaryOptions {
 		cliBinarySha256: string;
 		previousSha256?: string;
 	}) => void;
+	/**
+	 * The CLI answered, but its account could not: out of quota, logged out, or the model is not in the plan. The CLI works,
+	 * so its version is not quarantined; the account is what waits.
+	 */
+	onAccountProblem?: (event: { harness: string; errorClass: StructuredErrorClass; reason: string }) => void;
 }
+
 
 export interface VersionCanaryOutcome {
 	triggered: boolean;
@@ -215,6 +222,22 @@ export async function checkAndRunVersionCanary(
 		outcome.protocolError ||
 		probe.error ||
 		`Version canary failed for ${harnessKey}@${cliVersion} (exitCode=${String(probe.exitCode)}, errorClass=${errorClass})`;
+
+	// The account answered, not the CLI's work: nothing is known of this version, so it is neither quarantined nor verified. The
+	// account waits, and the next run with another account probes the version again.
+	// A provider that is down or a model that is missing may be the CLI's fault or not: the next run probes again.
+	if (ACCOUNT_LIMIT_CLASSES.has(errorClass) || INCONCLUSIVE_CLASSES.has(errorClass)) {
+		if (ACCOUNT_LIMIT_CLASSES.has(errorClass)) opts.onAccountProblem?.({ harness: harnessKey, errorClass, reason });
+		return {
+			triggered: true,
+			passed: false,
+			quarantineTriggered: false,
+			previousSha256: stored?.cliBinarySha256,
+			currentSha256: currentSha,
+			errorClass,
+			reason,
+		};
+	}
 
 	opts.onQuarantineNeeded?.({
 		harness: harnessKey,
