@@ -458,6 +458,11 @@ test("P07.5 real transport exercises CONNECT/TLS/HTTP/SSE successfully and isola
 
 		const upstreamLogs = await runDocker(["logs", upstreamName]);
 		assert.match(upstreamLogs.out, /REQUEST_MODE success/);
+		assert.match(upstreamLogs.out, /SESSION_HEADER present/, "every request carries the session Command Code requires");
+		assert.doesNotMatch(upstreamLogs.out, /SESSION_HEADER missing/);
+		const sessionValues = new Set([...upstreamLogs.out.matchAll(/SESSION_HEADER present (\S+)/g)].map((match) => match[1]));
+		assert.equal(sessionValues.size, 1, "one session for the whole mission, the same on every request");
+		assert.match([...sessionValues][0]!, /^[\x21-\x7e]{1,256}$/);
 		assert.match(upstreamLogs.out, /REQUEST_MODE usage_missing/);
 		assert.match(upstreamLogs.out, /REQUEST_MODE usage_then_hold/);
 		assert.match(upstreamLogs.out, /REQUEST_MODE http_error/);

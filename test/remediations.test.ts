@@ -485,3 +485,28 @@ test("a weekly limit is remembered for hours; other quota failures keep the shor
 		rmSync(iduHome, { recursive: true, force: true });
 	}
 });
+
+test("a version quarantine opened for an account's limit stops no slot of that CLI", () => {
+	const iduHome = mkdtempSync(join(tmpdir(), "idu-remed-account-"));
+	try {
+		const profile = { harness: "opencode" as const, model: "vercel/deepseek/deepseek-v4.1-flash-1214" };
+		openVersionQuarantine({ harness: "opencode", cliVersion: "opencode v2.6.4", errorClass: "QUOTA_EXHAUSTED", reason: "OpenCode Go monthly usage limit reached.", iduHome });
+		const free = evaluateRemediationsForDispatch({ profileName: "explore-3", profile, cliVersion: "opencode v2.6.4", baseTimeoutMs: 1000, iduHome });
+		assert.equal(free.blockedBy, null);
+		openVersionQuarantine({ harness: "opencode", cliVersion: "opencode v2.6.4", errorClass: "HARNESS_ERROR_ENVELOPE", reason: "broken output", iduHome });
+		const broken = evaluateRemediationsForDispatch({ profileName: "explore-3", profile, cliVersion: "opencode v2.6.4", baseTimeoutMs: 1000, iduHome });
+		assert.equal(broken.blockedBy?.kind, "version_quarantine", "a CLI that really breaks still waits");
+		// An account's entry on the exact version does not hide a real quarantine of an unknown version.
+		const home2 = mkdtempSync(join(tmpdir(), "idu-remed-account-"));
+		try {
+			openVersionQuarantine({ harness: "opencode", cliVersion: "opencode v2.6.4", errorClass: "QUOTA_EXHAUSTED", reason: "limit", iduHome: home2 });
+			openVersionQuarantine({ harness: "opencode", cliVersion: "unknown", errorClass: "HARNESS_ERROR_ENVELOPE", reason: "broken", iduHome: home2 });
+			const shadowed = evaluateRemediationsForDispatch({ profileName: "explore-3", profile, cliVersion: "opencode v2.6.4", baseTimeoutMs: 1000, iduHome: home2 });
+			assert.equal(shadowed.blockedBy?.kind, "version_quarantine");
+		} finally {
+			rmSync(home2, { recursive: true, force: true });
+		}
+	} finally {
+		rmSync(iduHome, { recursive: true, force: true });
+	}
+});

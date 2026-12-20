@@ -129,6 +129,8 @@ function journal(entry) {
 
 function nowIso() { return new Date().toISOString(); }
 function sha256(value) { return crypto.createHash('sha256').update(value).digest('hex'); }
+// The session of the mission, as the provider wants it: printable ASCII up to 256 characters. Anything else is hashed.
+const UPSTREAM_SESSION_ID = /^[\x21-\x7e]{1,256}$/.test(String(CONFIG.sessionId || '')) ? String(CONFIG.sessionId) : 'poda-' + sha256(String(CONFIG.sessionId || CONFIG.missionId || 'mission')).slice(0, 40);
 
 function writeStatus() {
   const status = {
@@ -1152,6 +1154,8 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase, onInp
           host,
           'content-type': 'application/json',
           authorization: 'Bearer ' + credential,
+          // Command Code requires one stable session id per conversation from 2026-12-23 (400 session_id_required).
+          'commandcode-session-id': UPSTREAM_SESSION_ID,
           accept: 'text/event-stream',
           'content-length': Buffer.byteLength(requestBody)
         },

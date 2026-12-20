@@ -38,7 +38,7 @@ export interface PodaPickerItem {
 
 /** A list to choose from, drawn in place of the conversation. */
 export interface PodaPicker {
-	readonly kind: "cli" | "model" | "effort" | "fleet" | "runs" | "changes" | "sessions" | "updates" | "update";
+	readonly kind: "cli" | "model" | "effort" | "fleet" | "agent-model" | "runs" | "changes" | "sessions" | "updates" | "update";
 	readonly title: string;
 	readonly items: readonly PodaPickerItem[];
 	readonly index: number;
@@ -170,8 +170,10 @@ export interface PodaChatState {
 	readonly context: number | null;
 	readonly workspace: { readonly dir: string; readonly branch: string | null };
 	readonly pending: { readonly slot: string; readonly startedAt: number; readonly bytes: number } | null;
-	/** Lines up from the end of the conversation. */
+	/** Lines up from the end of the conversation; with `scrollBase`, from the end it had then (below 0: lines added since). */
 	readonly scroll: number;
+	/** How many lines the conversation had when the user left its end: what comes after does not move what they read. */
+	readonly scrollBase?: number | null;
 }
 
 export interface PodaTerminalState {
@@ -620,7 +622,7 @@ function approveScreen(screen: Extract<PodaScreen, { name: "approve" }>, width: 
 }
 
 const HELP: Readonly<Record<PodaScreen["name"], string>> = {
-	chat: "/ Comandos   @ Flota   Arrastra para copiar   Clic en ▸ despliega   Alt+T Terminal   Alt+M Modelo   Alt+A Agentes   Alt+B Panel   Ctrl+C cancelar",
+	chat: "/ Comandos   @ Flota   Arrastra para copiar   Clic en ▸ despliega   Alt+T Terminal   Alt+M Modelo   Alt+A Agentes   Alt+B Panel   Ctrl+C copiar/cancelar   /salir cerrar",
 	home: "↑↓ elegir   ←→ lista   Enter abrir   e ensayo sin gasto   v ver la que corre   k claves   r actualizar   Esc volver a la conversación   q salir",
 	mission: "↑↓ mover   t eventos técnicos   c cancelar la misión   Esc volver   q salir",
 	keys: "Enter registrar o cambiar   x borrar   Esc volver a la conversación",
@@ -724,6 +726,13 @@ const elapsedShort = (iso: string, nowMs: number): string => {
 	return seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min`;
 };
 
+/** A count of tokens in a few characters: 950, 12k, 1,4M. */
+export function compactTokens(count: number): string {
+	if (count < 1_000) return String(count);
+	if (count < 1_000_000) return `${Math.round(count / 1_000)}k`;
+	return `${(count / 1_000_000).toFixed(1).replace(".", ",")}M`;
+}
+
 function inspector(chat: PodaChatState, nowMs: number, width: number, rows: number, actions: (PodaHitAction | null)[] = []): Line[] {
 	const cli = chat.clis.find((item) => item.name === chat.orchestrator.cli);
 	const clean = cli?.clean === true;
@@ -738,7 +747,7 @@ function inspector(chat: PodaChatState, nowMs: number, width: number, rows: numb
 		[span("Delegar    ", "dim"), span(chat.allowWrite ? "puede escribir" : "solo leer", chat.allowWrite ? "warn" : "good"), span("  /escritura", "dim")],
 		[],
 		[span(`TRABAJANDO  ${working.length}`, "title"), span(working.length > 0 ? "   Alt+A abrir" : "", "dim")],
-		...(working.length === 0 ? [[span("Nadie por ahora.", "dim")] as Line] : working.slice(0, 5).map((run): Line => [span("● ", "good"), span(run.slot.padEnd(10), "agent"), span(cut(run.harness, 12).padEnd(12), "dim"), span(` ${elapsedShort(run.startedAt, nowMs)}`, "dim")])),
+		...(working.length === 0 ? [[span("Nadie por ahora.", "dim")] as Line] : working.slice(0, 5).map((run): Line => [span("● ", "good"), span(run.slot.padEnd(10), "agent"), span(elapsedShort(run.startedAt, nowMs).padEnd(5), "dim"), span(run.tokens ? ` ${compactTokens(run.tokens.input + run.tokens.output)} tok ` : " ", "brain"), span(run.harness, "dim")])),
 		[],
 	];
 	actions.push(null, { kind: "chip", chip: "cli" }, null, { kind: "chip", chip: "model" }, { kind: "chip", chip: "effort" }, null, { kind: "chip", chip: "write" }, null, { kind: "chip", chip: "working" });
@@ -886,9 +895,11 @@ function chatScreen(state: PodaTerminalState, width: number, height: number, lay
 		layout.panes.push({ name: "viewer", top: contentTop, left: 2, width: mainWidth - 4, height: rows, first, rows: shown.meta.map((row) => shownAs(row, mainWidth - 4)) });
 	} else {
 		const all = chatLines(chat, state.nowMs, mainWidth - 4);
-		const end = Math.max(Math.min(rows, all.lines.length), all.lines.length - chat.scroll);
+		const anchored = typeof chat.scrollBase === "number";
+		const fromEnd = anchored ? all.lines.length - chat.scrollBase! + chat.scroll : chat.scroll;
+		const end = Math.max(Math.min(rows, all.lines.length), Math.min(all.lines.length, all.lines.length - fromEnd));
 		const first = Math.max(0, end - rows);
-		main = box(`Terminal lista / ${chat.orchestrator.model}${chat.scroll > 0 ? "  (AvPág para volver al final)" : ""}`, visibleRows(all, first, rows, chat.selection, "chat", mainWidth - 4), mainWidth, bodyHeight);
+		main = box(`Terminal lista / ${chat.orchestrator.model}${anchored || chat.scroll > 0 ? "  (AvPág para volver al final)" : ""}`, visibleRows(all, first, rows, chat.selection, "chat", mainWidth - 4), mainWidth, bodyHeight);
 		layout.panes.push({ name: "chat", top: contentTop, left: 2, width: mainWidth - 4, height: rows, first, rows: all.meta.map((row) => shownAs(row, mainWidth - 4)) });
 	}
 	let side: string[] | null = null;

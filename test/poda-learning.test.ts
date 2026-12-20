@@ -1,0 +1,390 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import type { PodaAgentCall, PodaAgentInfo, PodaAgentPort, PodaAgentReply } from "../src/poda/terminal/agents.js";
+import { callDelegateTool, type DelegateToolOptions } from "../src/poda/terminal/delegate-server.js";
+import { filePodaDelegationLedger, type PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
+import { agentStandings, bestByRole, correctedRun, correctedRuns, countDefects, learningSummary, overconsumption, readPodaDelegations, couldBeEven, sampleBeta, shadowChoice, usualSpend } from "../src/poda/terminal/learning.js";
+import { chooseArmario, predictArmario, type ArmarioRecord } from "../src/poda/terminal/armario.js";
+import { isCorrection } from "../src/poda/terminal/intent.js";
+
+const AGENTS: PodaAgentInfo[] = [
+	{ slot: "explore-1", harness: "opencode", model: "m1", effort: null, role: "Exploración", canWrite: false },
+	{ slot: "explore-2", harness: "commandcode", model: "m2", effort: null, role: "Exploración", canWrite: false },
+	{ slot: "work-1", harness: "opencode", model: "m3", effort: null, role: "Trabajo", canWrite: true },
+	{ slot: "audit-1", harness: "codex", model: "m4", effort: null, role: "Auditoría", canWrite: false },
+];
+
+const NOW = Date.now();
+const ago = (minutes: number): string => new Date(NOW - minutes * 60_000).toISOString();
+
+function run(slot: string, fields: Partial<PodaDelegationRecord> = {}): PodaDelegationRecord {
+	return {
+		v: 1,
+		at: ago(60),
+		kind: "run",
+		parent: "poda-terminal:t:0",
+		asked: slot,
+		slot,
+		words: [],
+		needHash: "h",
+		files: 0,
+		allowWrite: false,
+		labels: [],
+		runId: `IDU-${slot}-${Math.random().toString(36).slice(2, 8)}`,
+		ranSlot: slot,
+		harness: AGENTS.find((agent) => agent.slot === slot)?.harness ?? "opencode",
+		ok: true,
+		tokens: { input: 38_000, output: 2_000 },
+		...fields,
+	};
+}
+
+function setup(past: PodaDelegationRecord[], reply: (slot: string) => Partial<PodaAgentReply> = () => ({})) {
+	const records: PodaDelegationRecord[] = [];
+	const waiting: (() => void)[] = [];
+	let sent = 0;
+	const port: PodaAgentPort = {
+		list: () => AGENTS,
+		send: ({ slot }): PodaAgentCall => {
+			sent += 1;
+			const answer: PodaAgentReply = { ok: true, text: "answer", slot, harness: AGENTS.find((agent) => agent.slot === slot)!.harness, model: "m", sessionId: null, durationMs: 2000, tokens: { input: 38_000, output: 2_000 }, notes: [], runId: `IDU-now-${sent}`, ...reply(slot) };
+			return { cancel: () => {}, done: new Promise<PodaAgentReply>((finish) => void waiting.push(() => finish(answer))) };
+		},
+	};
+	const options: DelegateToolOptions = {
+		port,
+		workingDir: "C:/proyecto",
+		clean: false,
+		allowWrite: true,
+		parent: "poda-terminal:t:1",
+		started: { count: 0 },
+		active: new Set(),
+		busy: new Map(),
+		answered: new Map(),
+		hinted: { changes: false },
+		ledger: { record: (entry) => void records.push(entry), history: () => [...past, ...records] },
+	};
+	/** Lets the agent sent first that is still working answer. */
+	const finish = async (): Promise<void> => {
+		for (let n = 0; n < 50 && waiting.length === 0; n++) await new Promise((resume) => setImmediate(resume));
+		waiting.shift()?.();
+	};
+	return { options, records, finish };
+}
+
+const say = (result: { content: readonly { text: string }[] }) => result.content[0]!.text;
+
+test("learning: an auditor's problems are counted by their severity, and a clean review counts none", () => {
+	const review = [
+		"| # | Verdict | Evidence |",
+		"| 1. Secrets | **Not fixed** | `armario.ts:72` |",
+		"**HIGH — Secrets still reach disk.**",
+		"- **Medium — `src/process-manager.ts:644`**: resumed sessions skip the check.",
+		"2. Critical: the lock is never released",
+		"- Low: a comment is stale",
+		"No new high-severity regression identified.",
+	].join("\n");
+	assert.equal(countDefects(review), 3);
+	assert.equal(countDefects("1. **Fixed** — `src/cli-canary.ts:229`.\n\nNo new serious problems found."), 0);
+	assert.equal(countDefects("- **Alta** — la clave queda en el registro\n- Media: falta una prueba"), 2);
+	assert.equal(countDefects("High: none\n## Critical (0)\nMedium confidence in this reading.\n- Medium: n/a"), 0, "nothing reported");
+	assert.equal(countDefects("[P1] High: the cache is never cleared\n**Severity: High**\n| HIGH | race in save |"), 3);
+	assert.equal(countDefects("0 critical issues\nHigh-level summary first.\n| Critical | 2 |\nMedium-term plan"), 0, "counts, words and tables of counts are not problems");
+	assert.equal(countDefects("· High — the lock leaks\n⚠️ Medium: retry loops\n- **Altos** — dos rutas sin permiso"), 3);
+});
+
+test("learning: what is usual comes from runs of the same role on the same CLI, and only a big run far above it is pinched", () => {
+	const past = [...Array.from({ length: 5 }, () => run("explore-1")), run("explore-2", { tokens: { input: 900_000, output: 0 } })];
+	const usual = usualSpend(past, "explore", "opencode");
+	assert.equal(usual, 40_000, "commandcode's run is another CLI and does not count");
+	assert.equal(usualSpend(past.slice(0, 4), "explore", "opencode"), null, "four runs are too few to say");
+	assert.equal(overconsumption(200_000, usual), 5);
+	assert.equal(overconsumption(100_000, usual), null, "2.5 times is not enough");
+	assert.equal(overconsumption(45_000, 10_000), null, "a small run is not worth a word");
+});
+
+test("learning: a run far above what is usual is pinched in its answer and in the record", async () => {
+	const past = Array.from({ length: 5 }, () => run("explore-1"));
+	const { options, records, finish } = setup(past, () => ({ tokens: { input: 195_000, output: 5_000 } }));
+	const pending = callDelegateTool({ need: "mapea todo el repositorio", agent: "explore-1" }, options);
+	await finish();
+	const answer = say(await pending);
+	assert.match(answer, /\nPODA: this run spent 5\.0× what explore runs on opencode usually spend \(40k tokens\)\. It counts against explore-1/);
+	assert.deepEqual(records.at(-1)!.labels, ["overconsumed"]);
+});
+
+test("learning: an audit after work in the same screen counts its problems against that work", async () => {
+	const { options, records, finish } = setup([], (slot) => (slot === "audit-1" ? { text: "- **High — `a.ts:1`**: race\n- **Medium — `b.ts:2`**: leak" } : {}));
+	const work = callDelegateTool({ need: "implementa el botón", agent: "work-1" }, options);
+	await finish();
+	await work;
+	await new Promise((resume) => setTimeout(resume, 5));
+	const audit = callDelegateTool({ need: "audita el cambio del botón", agent: "audit-1" }, options);
+	await finish();
+	const answer = say(await audit);
+	const worked = records.find((record) => record.slot === "work-1")!;
+	assert.equal(worked.wrote, true);
+	assert.match(answer, new RegExp(`\\nPODA: 2 problems reported in the work of work-1 \\(run ${worked.runId}\\); counted against it\\.`));
+	const audited = records.at(-1)!;
+	assert.deepEqual([audited.audited, audited.defects, audited.labels], [worked.runId, 2, ["defects"]]);
+	// Two pieces of work since the last audit and none named: nobody is blamed. Named, that one is.
+	const two = setup([run("work-1", { parent: "poda-terminal:t:5", wrote: true, runId: "IDU-a" }), run("work-2", { parent: "poda-terminal:t:5", wrote: true, runId: "IDU-b", ranSlot: "work-2", slot: "work-2" })], () => ({ text: "- High: x" }));
+	const unclear = callDelegateTool({ need: "audita lo último", agent: "audit-1" }, { ...two.options, parent: "poda-terminal:t:6" });
+	await two.finish();
+	assert.doesNotMatch(say(await unclear), /problems? reported/);
+	const clear = callDelegateTool({ need: "audita el trabajo de work-2", agent: "audit-1" }, { ...two.options, parent: "poda-terminal:t:7", answered: new Map() });
+	await two.finish();
+	assert.match(say(await clear), /1 problem reported in the work of work-2 \(run IDU-b\)/);
+	// Work in another screen is not what this audit reviewed.
+	const other = setup([run("work-1", { parent: "poda-terminal:otra:3", wrote: true })], () => ({ text: "- High: x" }));
+	const alone = callDelegateTool({ need: "audita", agent: "audit-1" }, other.options);
+	await other.finish();
+	assert.doesNotMatch(say(await alone), /problems reported/);
+});
+
+test("learning: the listing says how each agent did lately and which of a role has gone best, without changing anything", async () => {
+	const past = [
+		...Array.from({ length: 4 }, () => run("explore-1", { ok: false })),
+		run("explore-1"),
+		...Array.from({ length: 5 }, () => run("explore-2")),
+	];
+	const { options } = setup(past);
+	const listed = say(await callDelegateTool({}, options));
+	assert.match(listed, /explore-1 .* · lately 1 of 5 went well\n/, "one run that went well does not say what is usual");
+	assert.match(listed, /explore-2 .* · lately 5 of 5 went well, usually 40k tokens/);
+	assert.match(listed, /Learned from earlier delegations \(yours to weigh, nothing is changed by it\):\nexplore: explore-2 has gone best lately \(5 of 5 went well\)\./);
+	assert.match(listed, /A role alone .* picks its first slot that is available\./, "a role still goes to its first slot: what was learned is only said");
+});
+
+test("learning: work an auditor found problems in, and a pinched run, did not go well", () => {
+	const work = run("work-1", { wrote: true });
+	const standings = agentStandings([work, run("work-1"), run("work-1", { labels: ["overconsumed"] }), run("audit-1", { audited: work.runId!, defects: 3 })], NOW);
+	const standing = standings.get("work-1")!;
+	assert.deepEqual([standing.runs, standing.good, standing.defects, standing.overconsumed], [3, 1, 3, 1]);
+	const twice = agentStandings([work, run("audit-1", { audited: work.runId!, defects: 3 }), run("audit-2", { audited: work.runId!, defects: 2 })], NOW);
+	assert.equal(twice.get("work-1")!.defects, 3, "two audits of the same work do not add up the same problems");
+	assert.deepEqual(bestByRole(["work-1"], standings), [], "one agent of a role is compared with nobody");
+});
+
+test("learning: /aprendizaje sums up the record, and the file is read back with a cut line left out", () => {
+	const dir = mkdtempSync(join(tmpdir(), "poda-learning-"));
+	try {
+		const path = join(dir, "delegations.jsonl");
+		const ledger = filePodaDelegationLedger(path);
+		ledger.record(run("explore-1", { labels: ["rerouted"] }));
+		ledger.record({ ...run("explore-2"), kind: "held", labels: ["repeat"] });
+		ledger.record(run("audit-1", { audited: "IDU-x", defects: 2, labels: ["defects"] }));
+		writeFileSync(path, `${JSON.stringify(run("explore-1")).slice(0, 40)}\n`, { flag: "a" });
+		const history = readPodaDelegations(path);
+		assert.equal(history.length, 3);
+		assert.deepEqual(ledger.history!().length, 3);
+		// Read again only for what was appended; and when the file is set aside, what is in `.1` still counts.
+		ledger.record(run("explore-2"));
+		assert.equal(ledger.history!().length, 4);
+		renameSync(path, `${path}.1`);
+		ledger.record(run("work-1"));
+		assert.equal(ledger.history!().length, 5);
+		const summary = learningSummary(history, NOW);
+		assert.match(summary, /2 delegaciones trabajaron; 1 las respondió PODA sin agente \(1 repetidas en el mismo turno, 0 con su memoria\)/);
+		assert.match(summary, /1 pasaron a otro agente/);
+		assert.match(summary, /1 auditorías revisaron trabajo de agentes y encontraron 2 problemas/);
+		assert.match(summary, /Nada de esto cambia a quién se envía ni qué se permite/);
+		assert.match(learningSummary([], NOW), /todavía no aprendió nada/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("learning: an audit sent while work is still being written blames nobody, and big numbers are said in millions", async () => {
+	const { options, finish } = setup([], (slot) => (slot === "audit-1" ? { text: "- High: x" } : {}));
+	const work = callDelegateTool({ need: "implementa el botón", agent: "work-1" }, options);
+	const audit = callDelegateTool({ need: "audita el botón", agent: "audit-1" }, options);
+	await finish();
+	await finish();
+	const answers = (await Promise.all([work, audit])).map(say);
+	assert.doesNotMatch(answers.join("\n"), /problems? reported/);
+	const { shortTokens } = await import("../src/poda/terminal/learning.js");
+	assert.deepEqual([shortTokens(999_700), shortTokens(85_400), shortTokens(1_250_000)], ["1M", "85k", "1.3M"]);
+});
+
+test("learning: the end of the record keeps its first whole line", () => {
+	const dir = mkdtempSync(join(tmpdir(), "poda-learning-"));
+	try {
+		const path = join(dir, "delegations.jsonl");
+		const line = `${JSON.stringify(run("explore-1"))}\n`;
+		writeFileSync(path, line.repeat(3));
+		assert.equal(readPodaDelegations(path).length, 3);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("learning: an audit that names other work blames nobody, and /aprendizaje counts one work's problems once", async () => {
+	const { options, finish } = setup([run("work-1", { parent: "poda-terminal:t:5", wrote: true, runId: "IDU-a" })], () => ({ text: "- High: x" }));
+	const other = callDelegateTool({ need: "audita lo que hizo work-3 ayer", agent: "audit-1" }, options);
+	await finish();
+	assert.doesNotMatch(say(await other), /problems? reported/);
+	const work = run("work-1", { wrote: true });
+	const summary = learningSummary([work, run("audit-1", { audited: work.runId!, defects: 3 }), run("audit-2", { audited: work.runId!, defects: 2 })], NOW);
+	assert.match(summary, /2 auditorías revisaron trabajo de agentes y encontraron 3 problemas/);
+});
+
+test("learning: a cut that falls right at the start of a line keeps that line", () => {
+	const dir = mkdtempSync(join(tmpdir(), "poda-learning-"));
+	try {
+		const path = join(dir, "delegations.jsonl");
+		// Lines of 512 bytes: the 2 MB read starts exactly where one begins.
+		const bare = JSON.stringify({ ...run("explore-1"), notes: [""] });
+		const line = `${JSON.stringify({ ...run("explore-1"), notes: ["x".repeat(511 - bare.length)] })}\n`;
+		assert.equal(Buffer.byteLength(line), 512);
+		writeFileSync(path, line.repeat(5000));
+		assert.equal(readPodaDelegations(path).length, (2 * 1024 * 1024) / 512);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("learning: what the user calls wrong is told apart from praise, questions and new requests", () => {
+	for (const text of ["also build doesn't work", "now changes broke it", "ahora mira tampoco funciona", "ahora creaste algo que esta mal", "also tests are still failing", "now builds are still failing", "ahora mira, no funciona", "lo hiciste mal", "ahora hace tiempo que no funciona", "ahora el login no funciona", "ahora tampoco funciona", "Ahora sí que no funciona", "creo que no funciona", "parece que está mal", "¿por qué no funciona?", "ahora no funciona nada", "no funciona", "Sigue fallando el build", "esto está mal", "te equivocaste de archivo", "no era eso", "rompiste el login", "it doesn't work", "That’s wrong", "you broke the tests", "No, está mal"]) assert.equal(isCorrection(text), true, text);
+	for (const text of ["now update the fallback when the cache doesn't work", "dime qué está mal en el auth", "ahora arregla esta pantalla, no funciona", "ahora revisa esta linea, esta mal", "no lo hiciste mal", "ahora por favor arregla el login, no funciona", "now please fix the login, it doesn't work", "ahora también revisa el login, no funciona", "ahora arregla el login, no funciona", "También revisa el build, está mal configurado", "Qué está mal acá?", "also add tests, the parser is wrong", "no está mal", "Perfecto, ahora revisá el login porque no funciona", "gracias! pero el build no funciona", "¿qué está mal en este archivo?", "what is wrong with the parser?", "no", "mejor hazlo en Rust", "agrega un botón de deshacer", "revert the last commit", "funciona perfecto", "nada está mal"]) assert.equal(isCorrection(text), false, text);
+});
+
+test("learning: a correction counts against the only writer of its turn, or the only agent, and against nobody when unclear", () => {
+	const turn = (n: number) => `poda-terminal:t:${n}`;
+	const correction = (n: number): PodaDelegationRecord => ({ v: 1, at: ago(5), kind: "correction", parent: turn(n), asked: "", slot: null, words: [], needHash: "", files: 0, allowWrite: false, labels: ["corrected"] });
+	const writer = run("work-1", { parent: turn(1), wrote: true });
+	const reader = run("explore-1", { parent: turn(1) });
+	const alone = run("explore-2", { parent: turn(2) });
+	const twoReaders = [run("explore-1", { parent: turn(3) }), run("audit-1", { parent: turn(3) })];
+	// The correction of turn 2 was written before the record of its agent: it still counts. Turn 9 had no agent.
+	const history = [writer, reader, correction(2), alone, ...twoReaders, correction(1), correction(1), correction(3), correction(9)];
+	assert.equal(correctedRun(history, turn(1)), writer);
+	assert.equal(correctedRun(history, turn(2)), alone);
+	assert.equal(correctedRun(history, turn(3)), null);
+	assert.deepEqual([...correctedRuns(history)].map((record) => record.runId).sort(), [writer.runId, alone.runId].sort());
+	// A writer that failed before it got an id is still the one that worked: the reader beside it is not blamed.
+	const lost = run("work-1", { parent: turn(4), wrote: true, ok: false, runId: null });
+	const beside = run("explore-1", { parent: turn(4) });
+	assert.equal(correctedRun([lost, beside, correction(4)], turn(4)), lost);
+	assert.equal(agentStandings([lost, beside, correction(4)], NOW).get("work-1")!.corrected, 1);
+	assert.equal(agentStandings([lost, beside, correction(4)], NOW).get("explore-1")!.good, 1);
+	const standings = agentStandings(history, NOW);
+	assert.equal(standings.get("work-1")!.corrected, 1, "corrected twice, counted once");
+	assert.equal(standings.get("work-1")!.good, 0);
+	assert.equal(standings.get("explore-1")!.good, 2, "the reader beside the writer is not blamed");
+	assert.equal(standings.get("explore-2")!.corrected, 1);
+	assert.equal(standings.get("audit-1")!.good, 1);
+	const summary = learningSummary(history, NOW);
+	assert.match(summary, /3 veces dijiste que el resultado de un turno estaba mal; 2 se pudieron atribuir a un agente/);
+	assert.match(summary, /work-1 .* 1 correcciones/);
+});
+
+test("armario: an agent gets beforehand what agents of its role use, once enough of them did, whatever the need says", () => {
+	const record = (slot: string, used: boolean, words: string[] = ["other"]): ArmarioRecord => ({ at: ago(10), slot, harness: "opencode", words, offered: ["codegraph", "engram"], predicted: [], asked: [], delivered: ["codegraph"], used: used ? ["codegraph"] : [], unknown: [], tools: {}, ok: true });
+	const predict = (history: ArmarioRecord[], slot?: string) => predictArmario({ words: ["login"], offer: ["codegraph", "engram"], harness: "opencode", history, ...(slot ? { slot } : {}) });
+	const audits = [record("audit-1", true), record("audit-2", true), record("audit-3", true)];
+	const codegraph = predict(audits, "audit-4").find((prediction) => prediction.server === "codegraph")!;
+	assert.equal(codegraph.reason, "role");
+	assert.ok(codegraph.p >= 0.5);
+	assert.deepEqual(chooseArmario(predict(audits, "audit-4"), []).delivered, ["codegraph"]);
+	assert.equal(predict(audits, "explore-1").find((prediction) => prediction.server === "codegraph")!.reason, "prior", "another role says nothing");
+	assert.equal(predict(audits).find((prediction) => prediction.server === "codegraph")!.reason, "prior", "without a slot, only words");
+	assert.equal(predict(audits.slice(0, 2), "audit-4").find((prediction) => prediction.server === "codegraph")!.reason, "prior", "two runs are too few");
+	// What the role delivered and did not use counts against it.
+	const unused = [record("audit-1", true), record("audit-2", false), record("audit-3", false), record("audit-1", false)];
+	assert.deepEqual(chooseArmario(predict(unused, "audit-4"), []).delivered, []);
+	// What was seen with the words of the need, used or not, speaks before the role: a server the role uses everywhere
+	// but that went unused with these words is not handed over.
+	const everywhere = [...[1, 2, 3, 4, 5, 6].map((n) => record(`audit-${n}`, true)), record("audit-1", false, ["login"]), record("audit-2", false, ["login"])];
+	assert.notEqual(predict(everywhere, "audit-4").find((prediction) => prediction.server === "codegraph")!.reason, "role");
+	assert.deepEqual(chooseArmario(predict(everywhere, "audit-4"), []).delivered, []);
+	// A word of the need that was seen used still decides when the role says less.
+	const learned = [record("explore-1", true, ["login"]), record("explore-2", true, ["login"]), ...unused];
+	assert.equal(predict(learned, "audit-4").find((prediction) => prediction.server === "codegraph")!.reason, "learned");
+});
+
+/** A seeded random source, so that draws repeat. */
+function seeded(seed: number): () => number {
+	let state = seed >>> 0;
+	return () => {
+		state = (state * 1664525 + 1013904223) >>> 0;
+		return (state + 0.5) / 4294967296;
+	};
+}
+
+test("shadow: a Beta draw centres on what an agent did", () => {
+	const random = seeded(7);
+	const mean = (a: number, b: number) => Array.from({ length: 4000 }, () => sampleBeta(a, b, random)).reduce((sum, value) => sum + value, 0) / 4000;
+	assert.ok(Math.abs(mean(8, 2) - 0.8) < 0.02);
+	assert.ok(Math.abs(mean(1, 1) - 0.5) < 0.02);
+	assert.ok(Math.abs(mean(0.5, 0.5) - 0.5) < 0.03, "shapes below 1 draw too");
+	assert.equal(sampleBeta(3, 2, () => 1), 0.6, "a random source that never gives a usable draw ends at the mean");
+	assert.equal(sampleBeta(0, 2), 0.5);
+	assert.equal(sampleBeta(Number.NaN, 2), 0.5);
+});
+
+test("shadow: among even agents of a role the better one is drawn more often, and nothing is drawn when one is clearly better", () => {
+	const past = [
+		...Array.from({ length: 7 }, () => run("explore-1")),
+		...Array.from({ length: 2 }, () => run("explore-1", { ok: false })),
+		...Array.from({ length: 6 }, () => run("explore-2")),
+		...Array.from({ length: 2 }, () => run("explore-2", { ok: false })),
+		...Array.from({ length: 5 }, () => run("work-1")),
+	];
+	const standings = agentStandings(past, NOW);
+	const explore1 = AGENTS[0]!;
+	const random = seeded(3);
+	const picks = Array.from({ length: 2000 }, () => shadowChoice({ chosen: explore1, agents: AGENTS, standings, byRole: true, random }));
+	assert.deepEqual(picks[0]!.among, ["explore-1", "explore-2"], "work-1 writes and audit-1 is unknown: neither is among them");
+	const first = picks.filter((pick) => pick!.pick === "explore-1").length;
+	assert.ok(first > 1000 && first < 1900, `explore-1 drawn ${first} of 2000`);
+	assert.equal(shadowChoice({ chosen: explore1, agents: AGENTS, standings, problems: new Map([["explore-2", { blocks: true }]]), byRole: true }), null, "a blocked agent is not a choice");
+	assert.notEqual(shadowChoice({ chosen: explore1, agents: AGENTS, standings, problems: new Map([["explore-2", { blocks: false }]]), byRole: true }), null, "low quota is still a choice");
+	const clear = agentStandings([...Array.from({ length: 9 }, () => run("explore-1")), ...Array.from({ length: 4 }, () => run("explore-2")), ...Array.from({ length: 5 }, () => run("explore-2", { ok: false }))], NOW);
+	assert.equal(shadowChoice({ chosen: AGENTS[1]!, agents: AGENTS, standings: clear, byRole: true }), null, "explore-1 is clearly better: that is said in the listing, not drawn");
+	assert.equal(shadowChoice({ chosen: AGENTS[3]!, agents: AGENTS, standings, byRole: true }), null, "an agent PODA does not know yet");
+	// The best one blocked: the two left are even, and PODA still reads quota to find it out.
+	const three = [{ slot: "explore-1", canWrite: false }, { slot: "explore-2", canWrite: false }, { slot: "explore-3", canWrite: false }];
+	const spread = agentStandings([
+		...Array.from({ length: 12 }, () => run("explore-1")),
+		...Array.from({ length: 6 }, () => run("explore-2")),
+		...Array.from({ length: 3 }, () => run("explore-2", { ok: false })),
+		...Array.from({ length: 5 }, () => run("explore-3")),
+		...Array.from({ length: 3 }, () => run("explore-3", { ok: false })),
+	], NOW);
+	assert.equal(shadowChoice({ chosen: three[1]!, agents: three, standings: spread, byRole: true }), null, "explore-1 is clearly better");
+	assert.equal(couldBeEven({ chosen: three[1]!, agents: three, standings: spread }), true);
+	assert.deepEqual(shadowChoice({ chosen: three[1]!, agents: three, standings: spread, problems: new Map([["explore-1", { blocks: true }]]), byRole: true })!.among, ["explore-2", "explore-3"]);
+	assert.equal(couldBeEven({ chosen: AGENTS[1]!, agents: AGENTS, standings: clear }), false, "nothing near it: quota is not read");
+});
+
+test("shadow: idu_do records the choice it would have made, says nothing of it, and /aprendizaje compares it", async () => {
+	const past = [
+		...Array.from({ length: 4 }, () => run("explore-1")),
+		...Array.from({ length: 4 }, () => run("explore-2")),
+	];
+	const { options, records, finish } = setup(past);
+	const withRandom: DelegateToolOptions = { ...options, random: () => 0.3 };
+	const byRole = callDelegateTool({ agent: "explore", need: "map the parser module" }, withRandom);
+	await finish();
+	const named = callDelegateTool({ agent: "explore-2", need: "map the lexer module" }, withRandom);
+	await finish();
+	const [first, second] = [say(await byRole), say(await named)];
+	assert.doesNotMatch(first + second, /shadow|sombra|would have/i, "the orchestrator is not told");
+	const [a, b] = records;
+	assert.equal(a!.shadow!.byRole, true);
+	assert.deepEqual([...a!.shadow!.among].sort(), ["explore-1", "explore-2"]);
+	assert.equal(b!.shadow!.byRole, false);
+	const summary = learningSummary([...past, ...records], Date.now() + 1000);
+	assert.match(summary, /Elección en sombra/);
+	assert.match(summary, /2 veces había agentes parejos; en 1 se pidió un rol/);
+	// A CLI is not a role.
+	const cli = callDelegateTool({ agent: "commandcode", need: "map the scanner module" }, withRandom);
+	await finish();
+	await cli;
+	assert.equal(records[2]!.shadow!.byRole, false);
+	assert.doesNotMatch(learningSummary(past, NOW), /Elección en sombra/, "nothing to say before any choice");
+});

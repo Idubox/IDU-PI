@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { execFileSync, spawn } from "node:child_process";
@@ -14,12 +14,14 @@ import { type PodaAgentCall, type PodaAgentInfo, type PodaAgentReply, resolvePod
 import { editPodaInput, parsePodaChatInput, podaTypedText } from "../src/poda/terminal/chat.js";
 import { cleanWorkingFolder, toolOfLine } from "../src/poda/terminal/clean-clis.js";
 import { PODA_COMMANDS } from "../src/poda/terminal/conversation.js";
+import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
 import { callDelegateTool, containedPath, PODA_DO_TOOL, runDelegateServer } from "../src/poda/terminal/delegate-server.js";
 import { buildSplash, DUCK_WIDTH, lettersWidth, splashScale, SPLASH_BOB_MS, SPLASH_MS, splashWidth } from "../src/poda/terminal/duck.js";
 import { decodeMouse, PodaInputSplitter, type PodaInputItem, type PodaMouseEvent } from "../src/poda/terminal/input.js";
 import { claudeInsightArgs, insightPrompt, parseInsight, type PodaInsight } from "../src/poda/terminal/insight.js";
 import { claudeProjectDir, idupiInfoPort, readBounded } from "../src/poda/terminal/info.js";
 import { PodaKeyStore } from "../src/poda/terminal/keys.js";
+import { filePodaProjectMemory, podaProjectMemoryFile } from "../src/poda/terminal/project-memory.js";
 import { captureConsole, type PodaAgentPort } from "../src/poda/terminal/agents.js";
 import podaIduDoExtension, { canonical, cleanPromptOptions, emptyProduced, matchAdded, payloadMessages, payloadToolNames, recordProduced, type Produced } from "../src/poda/terminal/pi-idu-do.js";
 import { killProcessTreeAsync, killRecordedProcess, PodaLineBuffer, processStartTime } from "../src/poda/terminal/process-kill.js";
@@ -69,11 +71,12 @@ interface SentToAgent {
 	readonly clean: boolean;
 }
 
-function harness(options: { readonly registered?: boolean; readonly mission?: PodaPreparedMission; readonly authorize?: PodaTerminalDeps["authorize"]; readonly agents?: readonly PodaAgentInfo[]; readonly revealFails?: boolean; readonly noInsight?: boolean; readonly updates?: PodaTerminalDeps["updates"]; readonly deferStartup?: boolean } = {}) {
+function harness(options: { readonly registered?: boolean; readonly mission?: PodaPreparedMission; readonly authorize?: PodaTerminalDeps["authorize"]; readonly agents?: readonly PodaAgentInfo[]; readonly revealFails?: boolean; readonly noInsight?: boolean; readonly updates?: PodaTerminalDeps["updates"]; readonly deferStartup?: boolean; readonly memory?: PodaTerminalDeps["memory"]; readonly delegations?: PodaTerminalDeps["delegations"]; readonly clis?: ReturnType<PodaTerminalDeps["orchestrator"]["clis"]> } = {}) {
 	const insightAsks: (readonly { role: "user" | "assistant"; text: string }[])[] = [];
 	const insightAnswers: ((value: PodaInsight | null) => void)[] = [];
 	const fake = {
 		runs: [] as PodaRunInfo[],
+		setModels: [] as { slot: string; model: string; workingDir: string; previous: string }[],
 		changes: [] as PodaChange[],
 		stopped: [] as string[],
 		unresolved: [] as string[],
@@ -146,6 +149,8 @@ function harness(options: { readonly registered?: boolean; readonly mission?: Po
 			},
 		}),
 		...(options.updates ? { updates: options.updates } : {}),
+		...(options.memory ? { memory: options.memory } : {}),
+		...(options.delegations ? { delegations: options.delegations } : {}),
 		branch: "feat/prueba",
 		info: {
 			status: async () => ["Flota activa: default"],
@@ -168,11 +173,12 @@ function harness(options: { readonly registered?: boolean; readonly mission?: Po
 			sessionTail: () => fake.tail,
 		},
 		orchestrator: {
-			clis: () => [
-				{ name: "claude", available: true, clean: true },
-				{ name: "opencode", available: true, clean: false },
-				{ name: "kimi", available: false, clean: false },
-			],
+			clis: () =>
+				options.clis ?? [
+					{ name: "claude", available: true, clean: true },
+					{ name: "opencode", available: true, clean: false },
+					{ name: "kimi", available: false, clean: false },
+				],
 			send: ({ config, text, sessionId, onActivity, turnId, terminalId, allowWrite, dataFloor }): PodaOrchestratorCall => {
 				asked.push({ config, text, sessionId, turnId, terminalId, allowWrite, dataFloor });
 				const done = new Promise<PodaOrchestratorReply>((finish) =>
@@ -186,6 +192,10 @@ function harness(options: { readonly registered?: boolean; readonly mission?: Po
 		},
 		agents: {
 			list: () => options.agents ?? AGENTS,
+			setModel: async (params) => {
+				fake.setModels.push({ ...params });
+				return { ok: true, message: "" };
+			},
 			send: ({ slot, text, sessionId, clean }): PodaAgentCall => {
 				sent.push({ slot, text, sessionId, clean });
 				const done = new Promise<PodaAgentReply>((finish) =>
@@ -615,7 +625,7 @@ test("PODA terminal: the fleet list filters, directs messages to an agent or tak
 	assert.match(h.chat().entries.at(-1)!.text, /No existe \/nada/);
 });
 
-test("PODA terminal: a key typed into the conversation is not sent to any model, and Ctrl+C cancels what runs before it quits", async () => {
+test("PODA terminal: a key typed into the conversation is not sent to any model, and Ctrl+C cancels what runs but never closes PODA", async () => {
 	const h = harness();
 	const secret = `${"AKIA"}${"IOSFODNN7EXAMPLQ"}`;
 	await h.say(`mi clave es ${secret}`);
@@ -632,6 +642,9 @@ test("PODA terminal: a key typed into the conversation is not sent to any model,
 	assert.equal(h.count().quits, 0);
 	await h.orchestrate({ ok: false, text: "Cancelado." });
 	await h.app.press("c", { name: "c", ctrl: true });
+	assert.deepEqual(h.count(), { cancels: 0, quits: 0 }, "Ctrl+C is the copy key: it never closes PODA");
+	assert.match(h.app.state.notice ?? "", /no cierra PODA.*\/salir/);
+	await h.say("/salir");
 	assert.deepEqual(h.count(), { cancels: 0, quits: 1 });
 });
 
@@ -1127,6 +1140,9 @@ test("PODA terminal: after leaving is chosen nothing new starts, one shutdown se
 	await giveUp.orchestrate({ ok: false, text: "Cancelado." });
 	await giveUp.settle();
 	await giveUp.app.press("c", { name: "c", ctrl: true });
+	assert.equal(giveUp.count().quits, 0, "Ctrl+C never closes PODA");
+	await giveUp.app.press(undefined, { name: "escape" });
+	await giveUp.say("/salir");
 	assert.equal(giveUp.count().quits, 1);
 	assert.deepEqual(giveUp.quitWarnings[0], []);
 });
@@ -1169,6 +1185,9 @@ test("PODA terminal: leaving while a real mission ignores the cancel ends at the
 	const h = harness({ registered: true });
 	await approveReal(h);
 	assert.equal(h.calls.length, 1, "the mission is running");
+	await h.app.press("c", { name: "c", ctrl: true });
+	assert.equal(h.count().cancels, 0, "Ctrl+C does not stop a mission by surprise");
+	assert.match(h.app.state.notice ?? "", /pulsa c dos veces/);
 	await h.app.press("q", { name: "q" });
 	await h.app.press("q", { name: "q" });
 	assert.equal(h.count().cancels, 1);
@@ -1251,7 +1270,7 @@ test("PODA terminal: idu_do lists the agents without one, and with one runs it a
 	const calls: { slot: string; text: string; clean: boolean; contextFiles?: readonly string[] }[] = [];
 	const options = { port: fakePort(calls), workingDir: "C:/proyecto", clean: true, allowWrite: true };
 	assert.equal(PODA_DO_TOOL.name, "idu_do");
-	assert.deepEqual(Object.keys(PODA_DO_TOOL.inputSchema.properties), ["need", "agent", "files"]);
+	assert.deepEqual(Object.keys(PODA_DO_TOOL.inputSchema.properties), ["need", "agent", "files", "resources"]);
 	assert.ok(PODA_DO_TOOL.description.length < 400, "the one tool that the orchestrator carries stays small");
 	const list = await callDelegateTool({}, options);
 	assert.equal(list.isError, undefined);
@@ -1412,7 +1431,7 @@ test("PODA terminal: the agents that work are listed, opened as a terminal of th
 	h.app.tick();
 	await h.settle();
 	assert.equal(h.chat().runs.length, 2);
-	assert.match(plain(renderPodaTerminal(h.app.state, { width: 150, height: 40 })), /TRABAJANDO  1[\s\S]*● explore-2\s+commandcode/);
+	assert.match(plain(renderPodaTerminal(h.app.state, { width: 150, height: 40 })), /TRABAJANDO  1[\s\S]*● explore-2[^\n]*commandcode/);
 	await h.say("/trabajando");
 	assert.equal(h.chat().picker!.items[0]!.id, RUN().runId, "those at work come first");
 	assert.match(h.chat().picker!.title, /1 trabajando de 2/);
@@ -1455,7 +1474,7 @@ test("PODA terminal: cancelling the orchestrator stops the agents that its turn 
 	await h.orchestrate({ ok: false, text: "Cancelado." });
 	await h.settle();
 	assert.ok(h.fake.stopped.includes("IDU-20261218120003-explore-2-tardia"));
-	await h.app.press("c", { name: "c", ctrl: true });
+	await h.say("/salir");
 	assert.match(h.quitWarnings.flat().join(" ") + h.chat().entries.map((entry) => entry.text).join(" "), /No pude confirmar que se detuviera la ejecución IDU-20261218120003-explore-2-tardia|^$/);
 });
 
@@ -1511,7 +1530,7 @@ test("PODA terminal: /resumen lists the sessions that the CLI keeps, takes one u
 	await other.app.press(undefined, { name: "down" });
 	await other.app.press("\r", { name: "return" });
 	await other.say("/resumen");
-	assert.match(other.chat().entries.at(-1)!.text, /solo sé leer las sesiones de claude/);
+	assert.match(other.chat().entries.at(-1)!.text, /todavía no tiene sesiones de PODA en esta carpeta/);
 	const empty = harness();
 	await empty.say("/resumen");
 	assert.match(empty.chat().entries.at(-1)!.text, /no tiene sesiones guardadas/);
@@ -1867,7 +1886,7 @@ test("PODA terminal: a stop is said once however many times it is asked, leaving
 	await h.app.press("c", { name: "c", ctrl: true });
 	await h.orchestrate({ ok: false, text: "Cancelado." });
 	await h.settle();
-	await h.app.press("c", { name: "c", ctrl: true });
+	await h.say("/salir");
 	await h.settle();
 	assert.equal(h.quitWarnings.flat().filter((warning) => warning.includes("terca")).length, 1, "the same run is not said twice");
 
@@ -2014,6 +2033,95 @@ test("PODA terminal: dragging in the conversation selects only there, paints onl
 	await h.mouse("press", screenRow, pane.left + 3);
 	await h.mouse("release", screenRow, pane.left + 3);
 	assert.equal(h.fake.copied.length, 1, "a click without dragging copies nothing");
+	// Ctrl+C on a selection copies it, even while the orchestrator works, and stops nothing.
+	await h.say("otra");
+	await h.mouse("press", screenRow, pane.left + 19);
+	await h.mouse("drag", screenRow, pane.left + 40);
+	await h.app.press("c", { name: "c", ctrl: true });
+	await h.settle();
+	assert.equal(h.fake.copied.length, 2);
+	assert.equal(h.chat().selection, null);
+	assert.equal(h.orchestratorCancels(), 0, "copying stops nothing");
+	assert.equal(h.count().quits, 0);
+});
+
+test("PODA terminal: each project opens with the orchestrator it used last, and /resumen lists and resumes the sessions PODA opened with a CLI other than claude", async (t) => {
+	const path = join(folder(t), "projects");
+	const clis = [
+		{ name: "claude", available: true, clean: true },
+		{ name: "opencode", available: true, clean: true },
+	];
+	const memory = filePodaProjectMemory("C:\\proyectos\\uno", path);
+	const first = harness({ memory, clis });
+	assert.equal(first.chat().orchestrator.cli, "claude", "a project never opened starts with the default");
+	await first.say("/terminal");
+	await first.app.press(undefined, { name: "down" });
+	await first.app.press("\r", { name: "return" });
+	assert.equal(first.chat().orchestrator.cli, "opencode");
+	await first.say("/modelo");
+	await first.type("vercel/deepseek/deepseek-v4.1-flash-1214");
+	await first.app.press("\r", { name: "return" });
+	assert.equal(first.chat().orchestrator.model, "vercel/deepseek/deepseek-v4.1-flash-1214");
+	await first.say("revisa el lanzador");
+	await first.orchestrate({ sessionId: "ses_abc", text: "El lanzador está bien." });
+
+	// On Windows the case of a path does not change the folder.
+	const again = harness({ memory: filePodaProjectMemory(process.platform === "win32" ? "c:\\PROYECTOS\\uno" : "C:\\proyectos\\uno", path), clis });
+	assert.deepEqual([again.chat().orchestrator.cli, again.chat().orchestrator.model], ["opencode", "vercel/deepseek/deepseek-v4.1-flash-1214"], "the same project opens as it was left");
+	await again.say("/resumen");
+	assert.match(again.chat().picker!.title, /Sesiones de opencode en esta carpeta · 1/);
+	assert.equal(again.chat().picker!.items[0]!.detail, "revisa el lanzador");
+	await again.app.press("\r", { name: "return" });
+	assert.deepEqual(again.chat().entries.filter((entry) => entry.kind === "user" || entry.kind === "agent").map((entry) => entry.text), ["revisa el lanzador", "El lanzador está bien."]);
+	await again.say("sigue");
+	assert.equal(again.asked[0]!.sessionId, "ses_abc", "the next message goes on in that session");
+
+	const other = harness({ memory: filePodaProjectMemory("C:\\proyectos\\dos", path), clis });
+	assert.equal(other.chat().orchestrator.cli, "claude", "another project keeps its own");
+	const gone = harness({ memory: filePodaProjectMemory("C:\\proyectos\\uno", path), clis: [{ name: "claude", available: true, clean: true }, { name: "opencode", available: false, clean: true }] });
+	assert.equal(gone.chat().orchestrator.cli, "claude", "a CLI that is no longer installed is not opened");
+});
+
+test("PODA terminal: the memory of a project keeps few messages, no secret, and survives a damaged file", (t) => {
+	const root = join(folder(t), "projects");
+	const memory = filePodaProjectMemory("C:\\p", root);
+	const path = podaProjectMemoryFile("C:\\p", root);
+	const secret = `${"AKIA"}${"IOSFODNN7EXAMPLQ"}`;
+	for (let n = 0; n < 6; n++) memory.record("opencode", "ses_1", `pregunta ${n} ${secret}`, `respuesta ${n}`);
+	const tail = memory.tail("opencode", "ses_1");
+	assert.equal(tail.length, 8);
+	assert.equal(tail[0]!.text.startsWith("pregunta 2"), true);
+	assert.equal(readFileSync(path, "utf8").includes(secret), false);
+	assert.deepEqual(memory.tail("pi", "ses_1"), []);
+	writeFileSync(path, JSON.stringify({ sessions: [{ cli: "opencode", id: "ses_x", title: 3, modifiedAt: null, messages: [null] }, { cli: "opencode", id: "ses_y", title: "t", modifiedAt: "2026-12-19T00:00:00Z", messages: [{ role: "x" }, { role: "user", text: "hola" }] }] }));
+	assert.deepEqual(memory.sessions("opencode").map((session) => session.id), ["ses_y"], "a damaged entry is left out, not a reason to fail");
+	assert.deepEqual(memory.tail("opencode", "ses_y"), [{ role: "user", text: "hola" }]);
+	writeFileSync(path, "{roto");
+	assert.equal(memory.orchestrator(), null);
+	memory.saveOrchestrator({ cli: "opencode", profile: "principal", model: "m", effort: "auto" });
+	assert.equal(memory.orchestrator()?.cli, "opencode");
+	// Two terminals of the same project and another project: no write is lost.
+	const twin = filePodaProjectMemory(process.platform === "win32" ? "c:\\P" : "C:\\p", root);
+	const elsewhere = filePodaProjectMemory("C:\\q", root);
+	memory.record("opencode", "ses_a", "a", "a");
+	twin.record("opencode", "ses_b", "b", "b");
+	elsewhere.saveOrchestrator({ cli: "pi", profile: "principal", model: "m", effort: "auto" });
+	assert.deepEqual(memory.sessions("opencode").map((session) => session.id).sort(), ["ses_a", "ses_b"]);
+	assert.equal(memory.orchestrator()?.cli, "opencode");
+	assert.equal(elsewhere.orchestrator()?.cli, "pi");
+	// A lock left by a terminal that died is taken over once it is old.
+	writeFileSync(`${path}.lock`, "");
+	utimesSync(`${path}.lock`, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
+	memory.record("opencode", "ses_c", "c", "c");
+	assert.ok(memory.sessions("opencode").some((session) => session.id === "ses_c"));
+	assert.equal(existsSync(`${path}.lock`), false);
+	// A live lock of another terminal is waited for briefly and never taken nor removed.
+	writeFileSync(`${path}.lock`, "otra-terminal");
+	const started = Date.now();
+	memory.record("opencode", "ses_d", "d", "d");
+	assert.ok(Date.now() - started < 1_000, "the screen is never held long");
+	assert.equal(memory.sessions("opencode").some((session) => session.id === "ses_d"), false);
+	assert.equal(readFileSync(`${path}.lock`, "utf8"), "otra-terminal");
 });
 
 test("PODA terminal: a click on ▸ unfolds, on an agent at work opens its terminal, on the chips opens their list, and the wheel scrolls where it is", async () => {
@@ -2062,6 +2170,28 @@ test("PODA terminal: a click on ▸ unfolds, on an agent at work opens its termi
 	assert.equal(h.chat().scroll, 3);
 	await h.mouse("wheel-down", chat.top + 2, chat.left + 5);
 	assert.equal(h.chat().scroll, 0);
+	// Read above while the orchestrator works: what it does and answers arrives below, and the lines read stay put.
+	await h.say("uno más");
+	h.draw();
+	await h.mouse("wheel-up", chat.top + 2, chat.left + 5);
+	await h.mouse("wheel-up", chat.top + 2, chat.left + 5);
+	const shown = () => h.draw().slice(chat.top, chat.top + chat.height).map((row) => plain([row]).slice(chat.left, chat.left + chat.width)).join("\n");
+	const before = shown();
+	await h.orchestrate({ text: "respuesta nueva" }, "idu_do explore-1: mira");
+	assert.equal(shown(), before, "nothing that arrives moves what the user reads");
+	assert.equal(h.chat().scroll, 6);
+	await h.mouse("wheel-down", chat.top + 2, chat.left + 5);
+	await h.mouse("wheel-down", chat.top + 2, chat.left + 5);
+	assert.equal(h.chat().scroll, 0, "down to where it was left: still in place, the new lines below");
+	assert.equal(typeof h.chat().scrollBase, "number");
+	assert.doesNotMatch(shown(), /respuesta nueva/);
+	for (let n = 0; n < 6 && typeof h.chat().scrollBase === "number"; n++) await h.app.press(undefined, { name: "pagedown" });
+	assert.equal(h.chat().scrollBase ?? null, null, "back at the end, it follows it again");
+	assert.match(shown(), /respuesta nueva/);
+	for (let n = 0; n < 200; n++) await h.mouse("wheel-up", chat.top + 2, chat.left + 5);
+	const top = h.chat().scroll;
+	await h.mouse("wheel-down", chat.top + 2, chat.left + 5);
+	assert.equal(h.chat().scroll, top - 3, "at the first line it stops: the way down starts at once");
 	const side = h.app.layout.panes.find((candidate) => candidate.name === "side")!;
 	await h.mouse("wheel-down", side.top + 2, side.left + 2);
 	assert.equal(h.chat().inspector.scroll, 3, "over the inspector the wheel scrolls the inspector");
@@ -2396,7 +2526,7 @@ test("PODA terminal: opencode opens with a private configuration that has idu_do
 	assert.equal(seen.disable, "1");
 	assert.equal((seen as unknown as { inherited: unknown }).inherited, null, "an override of opencode in the parent's environment does not reach it");
 	assert.deepEqual([seen.env.PODA_DO_WRITE, seen.env.PODA_DO_FLOOR, seen.env.PODA_TERMINAL_ID, seen.env.PODA_TURN_ID, seen.env.PODA_DO_CWD], ["0", "critico", "ab", "4", "C:/proyecto"]);
-	assert.deepEqual(seen.args.slice(0, 6), ["run", "--standalone", "--format", "json", "--title", "PODA"]);
+	assert.deepEqual(seen.args.slice(0, 7), ["run", "--standalone", "--format", "json", "--thinking", "--title", "PODA"]);
 	assert.deepEqual(seen.args.slice(-2), ["--", "--model malo hola"], "the message goes after --, so it is never read as a flag");
 	assert.equal(seen.args[seen.args.indexOf("--model") + 1], "commandcode/deepseek/deepseek-v4.1-flash");
 	assert.equal(resolve(seen.cwd), resolve(join(home, "runtime", "poda-terminal", "cwd-opencode")));
@@ -2884,4 +3014,149 @@ test("PODA terminal: the extension of Pi reads the tools that Pi 1.10 puts in th
 		assert.deepEqual(payloadToolNames(sent), [], `${name}: what still leaves carries no tool`);
 	}
 	assert.deepEqual(payloadToolNames({ tools: [{ name: "a" }], input: [{ type: "additional_tools", role: "developer", tools: [{ type: "function", name: "b" }] }, { type: "additional_tools" }] }), ["a", "b", "?"], "every place counts, and what cannot be read is a tool too");
+});
+
+test("PODA terminal: an answer says what its agents spent, /uso says the session, and an agent's window shows what it does", async () => {
+	const h = harness();
+	await h.say("revisa el repo");
+	const turn = h.asked[0]!.turnId!;
+	h.fake.runs = [
+		RUN({ runId: "IDU-20261219205600-explore-2-a", turnId: turn, status: "completed", tokens: { input: 126421, output: 3271, cached: 106496 } }),
+		RUN({ runId: "IDU-20261219205705-explore-2-b", turnId: turn, status: "completed", tokens: { input: 200867, output: 17692, cached: 96512 } }),
+		RUN({ runId: "IDU-20261219210541-explore-2-c", turnId: "999", status: "completed", tokens: { input: 1, output: 1, cached: 0 } }),
+	];
+	await h.orchestrate();
+	assert.match(h.chat().entries.at(-1)!.text, /5000 de entrada, 20 de salida · sus agentes \(2\): 327\.288 de entrada \(203\.008 de caché\), 20\.963 de salida$/);
+	h.app.tick();
+	await h.settle();
+	await h.say("/uso");
+	const uso = h.chat().entries.at(-1)!.text;
+	assert.match(uso, /^Sesión de claude: orq-1 · PODA [0-9a-f]{8}\n/);
+	assert.match(uso, /gastaron 327\.289 de entrada \(203\.008 de caché\), 20\.964 de salida/);
+
+	(h.app as unknown as { deps: { info: { runOutput: () => { status: string; text: string; activity: string[] } } } }).deps.info.runOutput = () => ({ status: "running", text: "(sin respuesta todavía)", activity: ["· piensa: miro las ramas", "→ powershell: git branch -a"] });
+	await h.say("/ir explore-2");
+	h.app.tick();
+	await h.settle();
+	assert.deepEqual(h.chat().viewer!.lines, ["Estado: running", "", "Lo que hizo (lo último):", "· piensa: miro las ramas", "→ powershell: git branch -a", "", "Respuesta:", "(sin respuesta todavía)"]);
+});
+
+test("PODA terminal: while the orchestrator works, models, efforts and agents of the fleet can be changed for what comes next", async () => {
+	const h = harness();
+	await h.say("revisa todo");
+	assert.ok(h.chat().pending, "the orchestrator is at work");
+	h.fake.runs = [RUN({ turnId: h.asked[0]!.turnId!, slot: "explore-2", tokens: { input: 1_239_837, output: 19_309, cached: 1_078_528 } })];
+	h.app.tick();
+	await h.settle();
+	// The working panel shows what the agent at work has spent, even on a common terminal.
+	assert.match(plain(renderPodaTerminal(h.app.state, { width: 120, height: 40 })), /● explore-2\s+0 s\s+1,3M tok/);
+
+	// An agent of the fleet: Ctrl+E on it, then its new model.
+	await h.say("/agentes");
+	assert.equal(h.chat().picker!.kind, "fleet");
+	while (h.chat().picker!.items[h.chat().picker!.index]!.id !== "work-2") await h.app.press(undefined, { name: "down" });
+	await h.app.press("e", { name: "e", ctrl: true });
+	assert.equal(h.chat().picker!.kind, "agent-model");
+	assert.match(h.chat().picker!.title, /work-2 \(commandcode\)/);
+	await h.type("xiaomi/mimo-v2.6-pro");
+	await h.app.press("\r", { name: "return" });
+	await h.settle();
+	assert.deepEqual(h.fake.setModels.map(({ slot, model, previous }) => ({ slot, model, previous })), [{ slot: "work-2", model: "xiaomi/mimo-v2.6-pro", previous: "deepseek" }], "the model it had when the list was read goes along");
+	assert.match(h.chat().entries.at(-1)!.text, /work-2 ahora usa xiaomi\/mimo-v2\.6-pro\. Vale desde su próxima delegación\.$/);
+
+	// The orchestrator's own model holds from the next message; what changes the conversation still waits.
+	await h.say("/modelo");
+	assert.equal(h.chat().picker!.kind, "model");
+	await h.app.press(undefined, { name: "escape" });
+	await h.app.press(undefined, { name: "tab", shift: true });
+	assert.match(h.app.state.notice ?? "", /desde el siguiente mensaje/);
+	await h.say("/terminal");
+	assert.equal(h.chat().picker, null);
+	await h.say("/agentes");
+	await h.app.press("o", { name: "o", ctrl: true });
+	assert.ok(h.chat().pending, "using an agent as orchestrator opens another conversation: it waits");
+	await h.app.press(undefined, { name: "escape" });
+	await h.orchestrate();
+});
+
+test("PODA terminal: a session taken up again shows the context it already holds, not zero", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "poda-context-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const memory = filePodaProjectMemory("C:/proyecto", root);
+	memory.record("opencode", "ses_uno", "hola", "listo", 87_239);
+	memory.record("opencode", "ses_uno", "sigue", "hecho");
+	assert.equal(memory.context!("opencode", "ses_uno"), null, "an answer without a measure makes the old one untrue");
+	memory.record("opencode", "ses_uno", "y ahora", "hecho", 87_239);
+	memory.record("opencode", "ses_dos", "otra", "ok", -5);
+	assert.equal(memory.context!("opencode", "ses_dos"), null, "a measure that is not a count is not kept");
+
+	const h = harness({ memory, clis: [{ name: "claude", available: true, clean: true }, { name: "opencode", available: true, clean: true }] });
+	await h.say("/terminal");
+	while (h.chat().picker!.items[h.chat().picker!.index]!.id !== "opencode") await h.app.press(undefined, { name: "down" });
+	await h.app.press("\r", { name: "return" });
+	await h.say("/resumen");
+	while (h.chat().picker!.items[h.chat().picker!.index]!.id !== "ses_uno") await h.app.press(undefined, { name: "down" });
+	await h.app.press("\r", { name: "return" });
+	assert.equal(h.chat().context, 87_239);
+});
+
+test("PODA terminal: a correction of the user is recorded against the agent of the last turn, and only when it is one", async () => {
+	const records: PodaDelegationRecord[] = [];
+	const h = harness({ delegations: { record: (entry) => void records.push(entry), history: () => records } });
+	const worked = (turn: { terminalId?: string; turnId?: string }, slot: string, wrote: boolean): void =>
+		void records.push({ v: 1, at: new Date().toISOString(), kind: "run", parent: `poda-terminal:${turn.terminalId}:${turn.turnId}`, asked: slot, slot, ranSlot: slot, words: [], needHash: "h", files: 0, allowWrite: true, labels: [], runId: `IDU-${slot}-${records.length}`, ok: true, wrote });
+	const corrections = () => records.filter((record) => record.kind === "correction");
+	const notes = () => h.chat().entries.filter((entry) => entry.who === "PODA" && /corrección/.test(entry.text)).map((entry) => entry.text);
+
+	// The first message corrects nothing: there is no turn before it.
+	await h.say("no funciona el login");
+	worked(h.asked[0]!, "work-1", true);
+	worked(h.asked[0]!, "explore-1", false);
+	await h.orchestrate();
+	await h.say("sigue fallando, lo hiciste mal");
+	assert.equal(h.asked.length, 2, "the message still goes to the orchestrator");
+	assert.deepEqual(corrections().map((record) => [record.parent, record.labels]), [[`poda-terminal:${h.asked[0]!.terminalId}:${h.asked[0]!.turnId}`, ["corrected"]]]);
+	assert.deepEqual(notes(), ["PODA anotó tu corrección: cuenta contra work-1."]);
+
+	// Praise and questions are not corrections; a turn without agents teaches nothing.
+	worked(h.asked[1]!, "work-1", true);
+	await h.orchestrate();
+	await h.say("no está mal, ¿qué está mal en el otro archivo?");
+	worked(h.asked[2]!, "explore-1", false);
+	worked(h.asked[2]!, "consult-3", false);
+	await h.orchestrate();
+	assert.equal(corrections().length, 1);
+	await h.say("eso no era eso que pedí, está mal");
+	assert.equal(corrections().length, 2);
+	assert.match(notes().at(-1)!, /varios agentes, así que no cuenta contra ninguno/);
+	await h.orchestrate();
+	const said = notes().length;
+	await h.say("te equivocaste");
+	// Kept, in case the record of its agent comes later, but nothing is said: no agent is known to have worked.
+	assert.equal(corrections().length, 3);
+	assert.equal(notes().length, said);
+	await h.orchestrate();
+	await h.say("perfecto, ahora el login no funciona");
+	assert.equal(corrections().length, 3, "a message that approves asks for the next thing");
+
+	// /limpia keeps the conversation: a correction after it still counts.
+	await h.orchestrate();
+	worked(h.asked[5]!, "work-2", true);
+	await h.say("/limpia");
+	await h.say("no funciona");
+	assert.equal(corrections().length, 4);
+	assert.equal(notes().at(-1), "PODA anotó tu corrección: cuenta contra work-2.");
+
+	// A new conversation does not correct the old one, and neither does a message to an agent.
+	await h.orchestrate();
+	worked(h.asked[6]!, "work-2", true);
+	await h.say("/nueva");
+	await h.say("no funciona");
+	assert.equal(corrections().length, 4);
+	await h.orchestrate();
+	worked(h.asked[7]!, "work-2", true);
+	await h.say("@work-1 revisa el login");
+	await h.answer();
+	await h.say("está mal");
+	assert.equal(corrections().length, 4);
 });

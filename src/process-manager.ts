@@ -43,7 +43,7 @@ import {
 	hasCodexEngramServer,
 	WORKER_ENGRAM_READONLY_DIRECTIVE,
 } from "./worker-memory.js";
-import { cleanupWorkerCapsule, prepareWorkerCapsule, type PreparedWorkerCapsule } from "./worker-capsule.js";
+import { cleanupWorkerCapsule, prepareWorkerCapsule, takesExtraMcps, type PreparedWorkerCapsule } from "./worker-capsule.js";
 import { readQuotaSnapshots } from "./quota.js";
 import { fitOpenCodeEffort } from "./opencode-efforts.js";
 import { chooseAvailableSlot, slotProblem } from "./slot-availability.js";
@@ -52,10 +52,14 @@ import { captureCliFingerprint } from "./cli-fingerprint.js";
 import { checkAndRunVersionCanary } from "./cli-canary.js";
 import { collectBoundedGitContext } from "./brief.js";
 import {
+	ACCOUNT_BREAKER_MAX_MS,
 	evaluateRemediationsForDispatch,
 	isNoRulesActive,
+	loadRemediations,
+	openAccountBreaker,
 	openVersionQuarantine,
 	releaseHarnessQuarantines,
+	resolveAccountKey,
 } from "./remediations.js";
 import type {
 	CapabilitiesResult,
@@ -164,6 +168,18 @@ export function isSafeLogPath(logPath: string): boolean {
 		}
 	}
 	return true;
+}
+
+/**
+ * What to do with requested MCP servers a stock capsule could not inject. They are refused rather than loading the
+ * global collection, except when idu-pi moved the run to another CLI and the caller said they are optional: the capsule
+ * already leaves them out, so the work goes on without them and the caller is told.
+ */
+export function missingMcpsDecision(params: { readonly missing: readonly string[]; readonly harness: string; readonly movedToAnotherCli: boolean; readonly optional: boolean }): { readonly refusal?: string; readonly note?: string } {
+	if (params.missing.length === 0) return {};
+	if (params.movedToAnotherCli && params.optional)
+		return { note: `${params.harness} no tiene ${params.missing.join(", ")}: el agente empieza sin ${params.missing.length === 1 ? "ese servidor" : "esos servidores"}.` };
+	return { refusal: `Stock capsule cannot selectively inject requested MCP(s) for harness "${params.harness}": ${params.missing.join(", ")}. Refusing to fall back to the global MCP collection.` };
 }
 
 export class CrossCliProcessManager {
@@ -355,6 +371,8 @@ export class CrossCliProcessManager {
 				profiles: effectiveFleet.config.profiles,
 				profileName,
 				tier: routing.tier,
+				// A run that carries servers of its own, such as PODA's armario, is better on a CLI that can take them.
+				...(request.extraMcps && Object.keys(request.extraMcps).length > 0 ? { prefer: (slot: IduProfile) => takesExtraMcps(slot.harness) } : {}),
 				problemOf: (name, slot) =>
 					slotProblem(name, slot, () => {
 						const built = buildWorkerArgs(slot, "version", [], config, { allowEngramWrite: false });
@@ -490,11 +508,15 @@ export class CrossCliProcessManager {
 		const stockMode = Boolean(request.stock || (request.allowedMcps && request.allowedMcps.length > 0));
 		let capsule: PreparedWorkerCapsule | undefined;
 		if (stockMode) {
+			const extraMcps = request.extraMcps
+				? Object.fromEntries(Object.entries(request.extraMcps).map(([name, launch]) => [name, { command: launch.command, args: launch.args, ...(launch.preapproved ? { preapproved: true } : {}) }]))
+				: undefined;
 			capsule = prepareWorkerCapsule({
 				harness: canonicalHarness,
 				runId,
 				allowedMcps: request.allowedMcps,
 				allowEngramWrite,
+				...(extraMcps ? { extraMcps } : {}),
 			});
 			if (capsule.manifest.isolation === "unsupported") {
 				cleanupWorkerCapsule(capsule.capsuleDir);
@@ -502,12 +524,12 @@ export class CrossCliProcessManager {
 					`Stock capsule (--stock) is not supported for harness "${canonicalHarness}". Supported: codex, claude, pi, gentle-shell, opencode, commandcode (partial).`,
 				);
 			}
-			if (capsule.manifest.missingMcps.length > 0) {
+			const missing = missingMcpsDecision({ missing: capsule.manifest.missingMcps, harness: canonicalHarness, movedToAnotherCli: Boolean(fallback), optional: Boolean(request.optionalMcps) });
+			if (missing.refusal) {
 				cleanupWorkerCapsule(capsule.capsuleDir);
-				throw new Error(
-					`Stock capsule cannot selectively inject requested MCP(s) for harness "${canonicalHarness}": ${capsule.manifest.missingMcps.join(", ")}. Refusing to fall back to the global MCP collection.`,
-				);
+				throw new Error(missing.refusal);
 			}
+			if (missing.note) console.error(`[info] ${missing.note}`);
 		}
 
 		let readOnlyEngramMcpPath: string | undefined;
@@ -545,6 +567,7 @@ export class CrossCliProcessManager {
 					stock: stockMode,
 					capsuleMcpConfigPath: capsule?.mcpConfigPath,
 					capsuleCodexMcpOverrides: capsule?.codexMcpOverrides,
+					...(request.extraMcps ? { extraReadOnlyTools: Object.values(request.extraMcps).flatMap((launch) => launch.tools ?? []) } : {}),
 				},
 			);
 			const unwrapped = lab
@@ -611,9 +634,17 @@ export class CrossCliProcessManager {
 		const baseTimeoutMs = request.timeoutMs ?? profile.timeoutMs ?? config.defaultTimeoutMs;
 		const cliFp = captureCliFingerprint(command, args, { skipVersionProbe: false });
 
+		// An account already waiting is not asked again: the run is refused below, and a probe would only lengthen its wait.
+		let accountWaiting = false;
+		try {
+			accountWaiting = Boolean(loadRemediations().doc.accountBreakers[resolveAccountKey(profile)]);
+		} catch {
+			/* fail-open */
+		}
 		if (
 			!noRules &&
 			!lab &&
+			!accountWaiting &&
 			cliFp.cliBinarySha256 &&
 			process.env.IDU_SKIP_VERSION_CANARY !== "1" &&
 			process.env.NODE_ENV !== "test"
@@ -686,6 +717,15 @@ export class CrossCliProcessManager {
 					},
 					onCanaryPassed: (ev) => {
 						releaseHarnessQuarantines(ev.harness);
+					},
+					// Out of quota or logged out: the account waits, and the other accounts on this CLI keep working.
+					onAccountProblem: (ev) => {
+						openAccountBreaker({
+							accountKey: resolveAccountKey(profile),
+							errorClass: ev.errorClass,
+							reason: `${ev.errorClass} observed by the version canary of ${ev.harness}: ${ev.reason}`.slice(0, 500),
+							...(ev.errorClass === "QUOTA_EXHAUSTED" && /\b(?:week|month)ly\b/i.test(ev.reason) ? { retryAfterMs: ACCOUNT_BREAKER_MAX_MS } : {}),
+						});
 					},
 				});
 			} catch {

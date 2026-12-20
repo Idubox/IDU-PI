@@ -5,14 +5,27 @@
  * through idu-pi, which here is only a tool: it picks the account, checks the
  * data tier and starts the CLI. The text is sent exactly as it was typed.
  */
+import { execFile } from "node:child_process";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { loadIduConfig } from "../../config.js";
 import { inferProfileRole, resolveEffectiveFleet } from "../../fleets.js";
 import { CrossCliProcessManager } from "../../process-manager.js";
 import { routeFleetByTier } from "../../tier-routing.js";
+import { accountQuota, quotaSource, slotProblem } from "../../slot-availability.js";
 import { resolveDelegationSlot } from "../../fleets.js";
+import { listWorkerMcpOffer, resolveWorkerMcpLaunch, takesExtraMcps } from "../../worker-capsule.js";
+import { MEMORIA_PI_TOOLS, MEMORIA_SERVER, memoriaAvailable, memoriaLaunch, withMemoria } from "../memory/memoria-launch.js";
 import { killRecordedProcess } from "./process-kill.js";
+import { ARMARIO_PI_TOOLS, ARMARIO_SERVER, armarioBrokerArgs, listArmarioSkills } from "./armario-broker.js";
 import { canonicalHarnessName } from "../../session-policy.js";
-import type { DelegateResult } from "../../types.js";
+import type { DelegateResult, IduProfile, QuotaSnapshot, UsageReport } from "../../types.js";
+
+/** How long a listing waits for the quota of the fleet, and how long one reading serves the next listings. */
+const AVAILABILITY_WAIT_MS = 3_000;
+const AVAILABILITY_REUSE_MS = 30_000;
+let availabilityCache: { readonly workingDir: string; readonly at: number; readonly problems: Map<string, { reason: string; blocks: boolean }>; readonly checks: Promise<void> } | null = null;
 
 export interface PodaAgentInfo {
 	readonly slot: string;
@@ -35,7 +48,30 @@ export interface PodaAgentReply {
 	readonly tokens: { readonly input: number | null; readonly output: number | null } | null;
 	/** What idu-pi decided on the way: data tier, a change of agent or of effort. */
 	readonly notes: readonly string[];
+	/** The log of the run, where its tool calls are. */
+	readonly logPath?: string;
+	/** The MCP servers the capsule really got: fewer than handed over when another CLI took the run. */
+	readonly delivered?: readonly string[];
+	/** idu-pi's id of the run, when it started: what joins PODA's record to idu-pi's. */
+	readonly runId?: string | null;
+	/** The slot that really ran: another one when idu-pi moved the run. */
+	readonly ranSlot?: string;
+	/** What idu-pi said about this run itself (a change of agent or effort, a notice). `notes` may also hold what others said at the same time. */
+	readonly own?: readonly string[];
 }
+
+/** The armario tool a clean agent carries, to ask for more while it works. */
+export interface PodaArmarioTool {
+	/** The harness whose configuration the servers are started from: the one the offer was read for. */
+	readonly harness: string;
+	readonly servers: readonly string[];
+	readonly suggested: readonly string[];
+	/** Where the agent's requests are written. */
+	readonly logPath: string;
+	readonly readOnly: boolean;
+}
+
+const ARMARIO_BROKER_SCRIPT = fileURLToPath(new URL("./armario-broker.js", import.meta.url));
 
 export interface PodaAgentCall {
 	cancel(): void;
@@ -44,7 +80,20 @@ export interface PodaAgentCall {
 
 export interface PodaAgentPort {
 	list(workingDir: string): readonly PodaAgentInfo[];
+	/** The MCP servers a clean capsule of this harness could receive. */
+	offer?(harness: string): readonly string[];
+	/**
+	 * Why some slots should not take a run now: no quota left, little left, or an account or CLI blocked. Read from what idu-pi
+	 * already knows (its quota readings and blocks), never by asking a CLI that would spend for it.
+	 */
+	availability?(workingDir: string): Promise<ReadonlyMap<string, { readonly reason: string; readonly blocks: boolean }>>;
+	/** Of those, the ones the armario tool can start while the agent works: the ones started by a command, not a URL. */
+	brokerable?(harness: string): readonly string[];
+	/** The names of the skills the armario tool can hand over in this folder. */
+	skills?(workingDir: string): readonly string[];
 	/** The profile that idu-pi would really run for this task: it may route it to another fleet, where the same slot has other permissions. */
+	/** Gives a slot of the project's fleet another model, the way `idu-pi fleet set-agent` does. Runs already started keep theirs. */
+	setModel?(params: { readonly slot: string; readonly model: string; readonly workingDir: string; readonly previous: string }): Promise<{ readonly ok: boolean; readonly message: string }>;
 	resolveProfile?(params: { readonly slot: string; readonly task: string; readonly files: readonly string[]; readonly fleet?: string; readonly workingDir: string }): { readonly canWrite: boolean; readonly fleet: string } | { readonly error: string };
 	send(params: {
 		readonly slot: string;
@@ -60,7 +109,23 @@ export interface PodaAgentPort {
 		readonly parent?: string;
 		/** A fleet to go up to, never down: the data floor of what the user said. */
 		readonly fleet?: string;
+		/** MCP servers handed to a clean capsule. */
+		readonly resources?: readonly string[];
+		/** The armario tool for a clean capsule. */
+		readonly armario?: PodaArmarioTool;
 	}): PodaAgentCall;
+}
+
+/**
+ * What a run produced, reasoning included. OpenCode keeps reasoning apart from its output (its own code: output = visible
+ * tokens), and so does any run whose reasoning was measured as separate. Codex and Pi already count it inside the output.
+ */
+export function podaReplyTokens(usage: UsageReport | undefined): PodaAgentReply["tokens"] {
+	if (!usage?.captured) return null;
+	const { inputTokens, outputTokens, reasoningTokens } = usage.tokens;
+	const separate = canonicalHarnessName(usage.harness) === "opencode" || usage.reasoningAccountingMode === "additive_disjoint";
+	const output = outputTokens !== null && separate && reasoningTokens ? outputTokens + reasoningTokens : outputTokens;
+	return { input: inputTokens, output };
 }
 
 const HARNESS_ALIASES: Readonly<Record<string, string>> = {
@@ -134,8 +199,33 @@ export function captureConsole(): { readonly notes: string[]; release(): void } 
 	};
 }
 
+/** idu-pi's own command line, from this build: it takes its turn to save the fleet like any other idu-pi command. */
+const IDUPI_CLI = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "cli.js");
+
 export function idupiAgentPort(): PodaAgentPort {
 	return {
+		setModel: ({ slot, model, workingDir, previous }) =>
+			new Promise((done) => {
+				// A slot or model that begins like a flag would be read as one (`--test-terminals` starts paid work).
+				if (!/^\w[\w.-]*$/.test(slot) || !/^\w[\w.:/#@+-]*$/.test(model) || model.length > 200) return done({ ok: false, message: "ese nombre de modelo no es válido" });
+				// The fleet this folder really uses: the command alone would change the active one.
+				let fleet: string;
+				try {
+					const effective = resolveEffectiveFleet({ workingDir });
+					fleet = effective.fleetName;
+					// The slot the user saw: if the fleet changed since the list was read, another slot would be changed.
+					const profile = effective.config.profiles[slot];
+					const now = [profile?.provider, profile?.model].filter(Boolean).join("/") || "modelo por defecto";
+					if (now !== previous) return done({ ok: false, message: `la flota cambió desde que se abrió la lista (${slot} usa ${now}); vuelve a abrir /agentes` });
+				} catch (err) {
+					return done({ ok: false, message: err instanceof Error ? err.message : String(err) });
+				}
+				if (fleet.startsWith("local:")) return done({ ok: false, message: "esta carpeta usa su propia flota (.idu/ del proyecto): cámbiala allí" });
+				execFile(process.execPath, [IDUPI_CLI, "fleet", "set-agent", slot, "--model", model, "--fleet", fleet], { cwd: workingDir, encoding: "utf8", windowsHide: true, timeout: 60_000 }, (error, stdout, stderr) => {
+					const said = `${stderr || ""}\n${stdout || ""}`.trim().split("\n").filter(Boolean).at(-1) ?? "";
+					done(error ? { ok: false, message: said || error.message } : { ok: true, message: said });
+				});
+			}),
 		resolveProfile: ({ slot, task, files, fleet, workingDir }) => {
 			try {
 				const routing = routeFleetByTier({ task, profileName: slot, ...(fleet ? { fleet } : {}), workingDir, contextFiles: [...files] });
@@ -145,6 +235,48 @@ export function idupiAgentPort(): PodaAgentPort {
 			} catch (err) {
 				return { error: err instanceof Error ? err.message : String(err) };
 			}
+		},
+		availability: async (workingDir) => {
+			// One reading at a time, shared by the listings that come while it runs or shortly after.
+			const now = Date.now();
+			if (!availabilityCache || availabilityCache.workingDir !== workingDir || now - availabilityCache.at > AVAILABILITY_REUSE_MS) {
+				const problems = new Map<string, { reason: string; blocks: boolean }>();
+				const checks = (async () => {
+					let profiles: [string, IduProfile][];
+					try {
+						profiles = Object.entries(resolveEffectiveFleet({ workingDir }).config.profiles);
+					} catch {
+						return;
+					}
+					// Each account is read once, one after the other, so that the readings do not overwrite each other in idu-pi's cache,
+					// and a reading that failed is not tried again for every slot of the same account.
+					const readings = new Map<string, Promise<QuotaSnapshot | null>>();
+					const readOnce = (profile: IduProfile): Promise<QuotaSnapshot | null> => {
+						const key = quotaSource(profile);
+						if (!key) return Promise.resolve(null);
+						let reading = readings.get(key);
+						if (!reading) {
+							reading = accountQuota(profile).catch(() => null);
+							readings.set(key, reading);
+						}
+						return reading;
+					};
+					for (const [slot, profile] of profiles) {
+						try {
+							// No CLI version: asking for it starts the CLI. A quarantine by version is then left to the run itself.
+							const problem = await slotProblem(slot, profile, () => undefined, readOnce);
+							if (problem) problems.set(slot, problem);
+						} catch {
+							// Unknown is not a problem: the run will say.
+						}
+					}
+				})();
+				availabilityCache = { workingDir, at: now, problems, checks };
+			}
+			const { problems, checks } = availabilityCache;
+			// A listing never waits long for this: what is known by then is what is said.
+			await Promise.race([checks, new Promise((resume) => setTimeout(resume, AVAILABILITY_WAIT_MS))]);
+			return new Map(problems);
 		},
 		list: (workingDir) => {
 			const { config } = resolveEffectiveFleet({ workingDir });
@@ -157,11 +289,18 @@ export function idupiAgentPort(): PodaAgentPort {
 				canWrite: profile.permissions === "workspace",
 			}));
 		},
-		send: ({ slot, text, sessionId, clean, workingDir, onProgress, contextFiles, parent, fleet }) => {
+		// A CLI that takes PODA's own servers reads PODA's memoria instead of the user's Engram.
+		offer: (harness) => withMemoria(listWorkerMcpOffer(harness), takesExtraMcps(harness) && memoriaAvailable()),
+		brokerable: (harness) => withMemoria(listWorkerMcpOffer(harness).filter((name) => resolveWorkerMcpLaunch(harness, name) !== null), takesExtraMcps(harness) && memoriaAvailable()),
+		skills: (workingDir) => listArmarioSkills(workingDir).map((skill) => skill.name),
+		send: ({ slot, text, sessionId, clean, workingDir, onProgress, contextFiles, parent, fleet, resources, armario }) => {
 			const manager = CrossCliProcessManager.getInstance();
 			const startedAt = Date.now();
 			let runId: string | null = null;
 			let cancelled = false;
+			// Memoria is PODA's, not one of the user's servers: it goes to the capsule as PODA's own, and the rest as the user's.
+			const wantsMemoria = clean && (resources ?? []).some((name) => name.toLowerCase() === MEMORIA_SERVER);
+			const userResources = (resources ?? []).filter((name) => name.toLowerCase() !== MEMORIA_SERVER);
 			const stop = (): void => {
 				const record = runId ? manager.getStatus(runId) : null;
 				if (record) for (const pid of new Set([record.pid, record.runnerPid])) if (pid) void killRecordedProcess(pid, record.startedAt);
@@ -174,6 +313,7 @@ export function idupiAgentPort(): PodaAgentPort {
 					return { harness: "", model: "" };
 				}
 			};
+			// A run that failed or was stopped says nothing of what its capsule got: nothing is counted as handed over.
 			const failed = (message: string, notes: readonly string[] = []): PodaAgentReply => ({
 				ok: false,
 				text: message,
@@ -183,6 +323,8 @@ export function idupiAgentPort(): PodaAgentPort {
 				durationMs: Date.now() - startedAt,
 				tokens: null,
 				notes,
+				delivered: [],
+				runId,
 			});
 			const fromResult = (result: DelegateResult, notes: readonly string[]): PodaAgentReply => ({
 				ok: result.status === "completed" && !result.error,
@@ -192,7 +334,17 @@ export function idupiAgentPort(): PodaAgentPort {
 				model: result.model ?? "",
 				sessionId: result.sessionId,
 				durationMs: result.durationMs ?? Date.now() - startedAt,
-				tokens: result.usage?.captured ? { input: result.usage.tokens.inputTokens, output: result.usage.tokens.outputTokens } : null,
+				tokens: podaReplyTokens(result.usage),
+				runId: result.runId ?? runId,
+				...(result.profile ? { ranSlot: result.profile } : {}),
+				own: [result.fallback, result.effortNote, result.notice].filter((note): note is string => typeof note === "string" && note !== ""),
+				...(result.logPath ? { logPath: result.logPath } : {}),
+				// Without the capsule's manifest, nothing is confirmed as handed over.
+				delivered: [
+					...(result.capsule?.resolvedMcps ?? []),
+					// PODA's own servers are not in the manifest: memoria arrived if the CLI that ran takes them.
+					...(wantsMemoria && result.capsule && takesExtraMcps(canonicalHarnessName(result.harness ?? "")) ? [MEMORIA_SERVER] : []),
+				],
 				// idu-pi already said most of this on stderr: only what it did not say is added.
 				notes: [
 					...notes,
@@ -211,8 +363,25 @@ export function idupiAgentPort(): PodaAgentPort {
 					return failed(`No pude confirmar que ${slot} se detuviera (ejecución ${runId}). Puede seguir trabajando y gastando: cancélala con idu-pi.`, notes);
 				};
 				try {
+					const extraMcps = {
+						...(clean && armario
+							? {
+									[ARMARIO_SERVER]: {
+										command: process.execPath,
+										args: armarioBrokerArgs(ARMARIO_BROKER_SCRIPT, { ...armario, homeDir: homedir(), workingDir }),
+										tools: [...ARMARIO_PI_TOOLS],
+										// The armario of a read-only agent refuses whatever does not only read, so Codex need not ask for it.
+										// A writing agent's Codex already runs without approvals.
+										preapproved: armario.readOnly,
+									},
+								}
+							: {}),
+						// Memoria only reads, so no agent needs to ask before using it.
+						...(wantsMemoria ? { [MEMORIA_SERVER]: { ...memoriaLaunch(workingDir), tools: [...MEMORIA_PI_TOOLS], preapproved: true } } : {}),
+					};
+					const broker = Object.keys(extraMcps).length ? { extraMcps } : {};
 					const first = await manager.delegate(
-						{ task: text, profile: slot, profileExplicit: true, workingDir, sessionId: sessionId ?? undefined, parentOrchestrator: parent ?? "poda-terminal", stock: clean, ...(fleet ? { fleet } : {}), ...(contextFiles?.length ? { contextFiles: [...contextFiles] } : {}) },
+						{ task: text, profile: slot, profileExplicit: true, workingDir, sessionId: sessionId ?? undefined, parentOrchestrator: parent ?? "poda-terminal", stock: clean, ...(clean && userResources.length ? { allowedMcps: [...userResources], optionalMcps: true } : {}), ...broker, ...(fleet ? { fleet } : {}), ...(contextFiles?.length ? { contextFiles: [...contextFiles] } : {}) },
 						true,
 					);
 					runId = first.runId;

@@ -1,0 +1,216 @@
+/**
+ * PODA's own isolation on Windows, in place of a Docker container: the program runs in an AppContainer with no
+ * capability (no network, not even the host's loopback; only the folders it is given) inside a Job Object (memory, CPU
+ * and process limits; every process it starts ends with it). The helper `poda-sandbox.exe`, built from
+ * tools/poda-sandbox, does the Windows part; this module prepares a run, follows it and takes back what it granted.
+ *
+ * What a program inside it has to respect, measured with Node 26 on Windows 11:
+ * - Node must be PODA's own copy: an installer's node.exe is not readable by an AppContainer.
+ * - Paths are not resolved through their parents (`--preserve-symlinks`): the container may not read `C:\`.
+ * - A child process takes files, not pipes, as its standard input and output: Node names its pipes where an
+ *   AppContainer may not create them, and waits forever. `node --test` runs with `--test-isolation=none` for that.
+ * - A child process needs LOCALAPPDATA in its environment, or Windows refuses to start it.
+ */
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { getIduHome } from "../../config-defaults.js";
+
+/** The flags every Node inside the sandbox needs: see the module's notes. */
+export const SANDBOX_NODE_FLAGS = ["--preserve-symlinks", "--preserve-symlinks-main"] as const;
+
+const HELPER_BUILT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "bin", "poda-sandbox.exe");
+
+/** The helper, if this copy of PODA has one: built by `pnpm build` on Windows where Go is installed. */
+export function podaSandboxHelper(): string | null {
+	const configured = process.env.PODA_SANDBOX_HELPER;
+	if (configured) return existsSync(configured) ? configured : null;
+	return existsSync(HELPER_BUILT) ? HELPER_BUILT : null;
+}
+
+export function podaSandboxAvailable(): boolean {
+	return process.platform === "win32" && podaSandboxHelper() !== null;
+}
+
+function sandboxHome(iduHome: string): string {
+	return join(iduHome, "poda", "sandbox");
+}
+
+/**
+ * PODA's copy of the Node that runs it, in a folder of its own that each run is given to read. Copied once per
+ * version; a copy of another size is replaced.
+ */
+export function prepareSandboxNode(iduHome: string = getIduHome()): string {
+	const dir = join(sandboxHome(iduHome), "node", process.version);
+	const target = join(dir, "node.exe");
+	const size = statSync(process.execPath).size;
+	if (existsSync(target) && statSync(target).size === size) return target;
+	mkdirSync(dir, { recursive: true });
+	const partial = `${target}.${process.pid}.partial`;
+	copyFileSync(process.execPath, partial);
+	renameSync(partial, target);
+	return target;
+}
+
+/** What the helper wrote about a run. */
+export interface PodaSandboxReport {
+	readonly name: string;
+	readonly sid: string;
+	readonly granted: readonly { readonly path: string; readonly write: boolean }[];
+	readonly pid?: number;
+	readonly appContainer: boolean;
+	readonly exitCode?: number;
+	readonly processesLeftWhenItEnded?: number;
+	readonly processesAfterTheJobEnded?: number;
+	readonly profileDeleted: boolean;
+	readonly grantsTakenBack: boolean;
+	readonly error?: string;
+	readonly finishedAt?: number;
+}
+
+export interface PodaSandboxRun {
+	/** Arguments for PODA's Node: a script and its arguments. The sandbox flags are added before them. */
+	readonly args: readonly string[];
+	readonly cwd: string;
+	/**
+	 * The program's environment. Of the host's, only SystemRoot and LOCALAPPDATA are added, which Windows needs to start
+	 * it; inside, Windows points LOCALAPPDATA and TEMP at the container's own folder.
+	 */
+	readonly env?: Readonly<Record<string, string>>;
+	readonly readDirs?: readonly string[];
+	readonly writeDirs?: readonly string[];
+	readonly memoryMb?: number;
+	readonly cpuPercent?: number;
+	readonly maxProcesses?: number;
+	readonly input?: string;
+	readonly signal?: AbortSignal;
+	/** Output kept, per stream. */
+	readonly maxOutputBytes?: number;
+	readonly iduHome?: string;
+}
+
+export interface PodaSandboxResult {
+	/** The program's exit code; null if it did not end on its own (stopped, or the helper failed). */
+	readonly exitCode: number | null;
+	readonly stdout: string;
+	readonly stderr: string;
+	readonly report: PodaSandboxReport | null;
+	/** Everything granted was taken back and the AppContainer deleted. */
+	readonly cleaned: boolean;
+}
+
+function readReport(path: string): PodaSandboxReport | null {
+	try {
+		return JSON.parse(readFileSync(path, "utf8")) as PodaSandboxReport;
+	} catch {
+		return null;
+	}
+}
+
+function runHelper(helper: string, args: readonly string[], options: { readonly input?: string; readonly signal?: AbortSignal; readonly maxOutputBytes: number }): Promise<{ readonly code: number | null; readonly stdout: string; readonly stderr: string }> {
+	return new Promise((finish, fail) => {
+		const child = spawn(helper, [...args], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+		const out: Buffer[] = [];
+		const err: Buffer[] = [];
+		let outBytes = 0;
+		let errBytes = 0;
+		child.stdout.on("data", (chunk: Buffer) => {
+			if (outBytes < options.maxOutputBytes) out.push(chunk.subarray(0, options.maxOutputBytes - outBytes));
+			outBytes += chunk.length;
+		});
+		child.stderr.on("data", (chunk: Buffer) => {
+			if (errBytes < options.maxOutputBytes) err.push(chunk.subarray(0, options.maxOutputBytes - errBytes));
+			errBytes += chunk.length;
+		});
+		// Killing the helper closes its job: everything inside ends with it.
+		const stop = (): void => void child.kill();
+		if (options.signal?.aborted) stop();
+		else options.signal?.addEventListener("abort", stop, { once: true });
+		child.stdin.on("error", () => {});
+		child.once("error", fail);
+		child.once("close", (code) => {
+			options.signal?.removeEventListener("abort", stop);
+			finish({ code, stdout: Buffer.concat(out).toString("utf8"), stderr: Buffer.concat(err).toString("utf8") });
+		});
+		child.stdin.end(options.input ?? "");
+	});
+}
+
+/**
+ * Takes back what a run left granted, from its report. The helper refuses while the run's own helper is alive: it
+ * holds a lock beside the report until it ends.
+ */
+export async function cleanupPodaSandboxRun(reportPath: string): Promise<boolean> {
+	const helper = podaSandboxHelper();
+	if (!helper || !existsSync(reportPath)) return false;
+	const result = await runHelper(helper, ["cleanup", reportPath], { maxOutputBytes: 16_384 });
+	return result.code === 0;
+}
+
+/** Runs PODA's Node with `run.args` in the sandbox. Never leaves anything granted it could take back. */
+export async function runInPodaSandbox(run: PodaSandboxRun): Promise<PodaSandboxResult> {
+	const helper = podaSandboxHelper();
+	if (process.platform !== "win32" || !helper) throw new Error("PODA's sandbox needs Windows and poda-sandbox.exe (pnpm build with Go installed).");
+	const iduHome = run.iduHome ?? getIduHome();
+	const node = prepareSandboxNode(iduHome);
+	const name = `poda.${randomBytes(9).toString("hex")}`;
+	const runDir = join(sandboxHome(iduHome), "runs", name);
+	mkdirSync(runDir, { recursive: true });
+	const specPath = join(runDir, "spec.json");
+	const reportPath = join(runDir, "report.json");
+	writeFileSync(
+		specPath,
+		JSON.stringify({
+			name,
+			command: node,
+			args: [...SANDBOX_NODE_FLAGS, ...run.args],
+			cwd: run.cwd,
+			env: { ...run.env },
+			readDirs: [dirname(node), ...(run.readDirs ?? [])],
+			writeDirs: [...(run.writeDirs ?? [])],
+			memoryMB: run.memoryMb ?? 1024,
+			cpuPercent: run.cpuPercent ?? 0,
+			maxProcesses: run.maxProcesses ?? 32,
+			report: reportPath,
+		}),
+		{ mode: 0o600 },
+	);
+	const result = await runHelper(helper, ["run", specPath], { ...(run.input !== undefined ? { input: run.input } : {}), ...(run.signal ? { signal: run.signal } : {}), maxOutputBytes: run.maxOutputBytes ?? 32_000_000 });
+	let report = readReport(reportPath);
+	// The helper writes the report before it grants anything: without one, nothing was granted (a folder it refused).
+	// A report that is there but cannot be read says nothing: the run is kept for a later cleanup.
+	let cleaned = report === null ? !existsSync(reportPath) && !existsSync(`${reportPath}.tmp`) : Boolean(report.grantsTakenBack && report.profileDeleted);
+	// A helper that was stopped could not take back what it granted: its report says what.
+	if (!cleaned && report) {
+		cleaned = await cleanupPodaSandboxRun(reportPath);
+		report = readReport(reportPath) ?? report;
+	}
+	if (cleaned) rmSync(runDir, { recursive: true, force: true });
+	const ended = report?.exitCode !== undefined && !run.signal?.aborted;
+	return { exitCode: ended ? (result.code ?? null) : null, stdout: result.stdout, stderr: result.stderr, report, cleaned };
+}
+
+/**
+ * Takes back what runs that never finished left granted: the AppContainers of a PODA that was killed. A run whose
+ * helper is alive is left alone (its lock says so); reports newer than `olderThanMs` are not even looked at.
+ */
+export async function cleanupPodaSandboxLeftovers(options: { readonly iduHome?: string; readonly olderThanMs?: number } = {}): Promise<{ readonly found: number; readonly cleaned: number }> {
+	const runs = join(sandboxHome(options.iduHome ?? getIduHome()), "runs");
+	if (!existsSync(runs)) return { found: 0, cleaned: 0 };
+	const limit = Date.now() - (options.olderThanMs ?? 6 * 60 * 60 * 1000);
+	let found = 0;
+	let cleaned = 0;
+	for (const entry of readdirSync(runs)) {
+		const dir = join(runs, entry);
+		const report = join(dir, "report.json");
+		if (!existsSync(report) || statSync(report).mtimeMs > limit) continue;
+		found++;
+		if (await cleanupPodaSandboxRun(report)) {
+			cleaned++;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}
+	return { found, cleaned };
+}
