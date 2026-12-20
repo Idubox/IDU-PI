@@ -66,12 +66,24 @@ const FUNCTION_FIELDS = new Set(["name", "description", "parameters", "strict"])
  */
 function toolName(tool: unknown): string {
 	if (!isRecord(tool) || Object.keys(tool).some((key) => !ENTRY_FIELDS.has(key))) return "?";
+	// A tool of another kind (a search, a computer, a shell of the provider) is not a function, whatever its name.
+	if (tool.type !== undefined && tool.type !== "function" && tool.type !== "custom") return "?";
+	if (tool.cache_control !== undefined && !plainCacheControl(tool.cache_control)) return "?";
 	const fn = tool.function;
 	if (fn !== undefined && (!isRecord(fn) || Object.keys(fn).some((key) => !FUNCTION_FIELDS.has(key)) || (fn.strict !== undefined && typeof fn.strict !== "boolean"))) return "?";
 	if (tool.strict !== undefined && typeof tool.strict !== "boolean") return "?";
+	// One description and one set of parameters: two of them, in two shapes, would let the check read one and the model the other.
+	const said = (values: unknown[]): number => values.filter((value) => value !== undefined).length;
+	const inner = isRecord(fn) ? fn : {};
+	if (said([tool.description, inner.description]) > 1 || said([tool.parameters, tool.input_schema, inner.parameters]) > 1) return "?";
 	const names = [tool.name, isRecord(fn) ? fn.name : undefined].filter((name) => name !== undefined);
 	if (names.length === 0 || names.some((name) => typeof name !== "string" || name !== names[0])) return "?";
 	return names[0] as string;
+}
+
+/** The cache mark of an Anthropic tool, and nothing else in it. */
+function plainCacheControl(value: unknown): boolean {
+	return isRecord(value) && value.type === "ephemeral" && Object.keys(value).every((key) => key === "type" || (key === "ttl" && typeof value.ttl === "string"));
 }
 
 /**
@@ -100,6 +112,8 @@ function declaredTools(payload: unknown): unknown[] {
 	// Whatever cannot be read counts as a tool that is not idu_do, so the request is refused rather than let through.
 	const unknown = { name: "?" };
 	const declared: unknown[] = Array.isArray(payload.tools) ? [...payload.tools] : payload.tools === undefined ? [] : [unknown];
+	// The older OpenAI field for functions reaches the model too: PODA's requests never carry it.
+	if (payload.functions !== undefined) declared.push(unknown);
 	let items = 0;
 	for (const list of [payload.messages, payload.input]) {
 		if (!Array.isArray(list)) continue;
@@ -173,6 +187,11 @@ export function payloadMessages(payload: unknown): Message[] | null {
 }
 
 /** The text of a content, whatever its shape: a string, or blocks of text, of output or of tool results. */
+/** Blocks that are text and nothing else beside it but a cache mark: what a system prompt is made of. */
+function onlyTextBlocks(blocks: unknown[]): boolean {
+	return blocks.every((block) => isRecord(block) && (block.type === "text" || block.type === "input_text") && typeof block.text === "string" && Object.keys(block).every((key) => key === "type" || key === "text" || (key === "cache_control" && plainCacheControl(block.cache_control))));
+}
+
 export function textOf(content: unknown): string {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
@@ -191,13 +210,21 @@ export function textOf(content: unknown): string {
 export function singleSystem(payload: unknown): string | null {
 	if (!isRecord(payload)) return null;
 	const found: string[] = [];
+	// A system text in a shape this check cannot read whole, or in a field of another provider, is a second one it did not see.
+	if (payload.systemInstruction !== undefined || payload.system_instruction !== undefined) return null;
 	if (typeof payload.system === "string") found.push(payload.system);
-	else if (Array.isArray(payload.system)) found.push(textOf(payload.system));
+	else if (Array.isArray(payload.system) && onlyTextBlocks(payload.system)) found.push(textOf(payload.system));
+	else if (payload.system !== undefined) return null;
 	if (typeof payload.instructions === "string") found.push(payload.instructions);
+	else if (payload.instructions !== undefined && payload.instructions !== null) return null;
 	for (const list of [payload.messages, payload.input]) {
 		if (!Array.isArray(list)) continue;
 		// Only an item that is exactly Pi's declaration of tools is not a system text: anything else that calls itself one is read.
-		for (const message of list) if (isRecord(message) && !(isToolsItem(message) && toolsOfItem(message) !== null) && (message.role === "system" || message.role === "developer")) found.push(textOf(message.content));
+		for (const message of list) {
+			if (!isRecord(message) || (isToolsItem(message) && toolsOfItem(message) !== null) || (message.role !== "system" && message.role !== "developer")) continue;
+			if (typeof message.content !== "string" && !(Array.isArray(message.content) && onlyTextBlocks(message.content))) return null;
+			found.push(textOf(message.content));
+		}
 	}
 	return found.length === 1 ? found[0]! : null;
 }
