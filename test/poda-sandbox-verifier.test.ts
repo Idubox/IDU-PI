@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -123,19 +123,53 @@ test("in PODA's sandbox the candidate reaches no protected file, no network, no 
 	}
 });
 
-test("PODA's sandbox refuses, for now, staged verification and dependencies: the verification fails closed", { skip }, async () => {
+test("PODA's sandbox refuses, for now, staged verification: the verification fails closed", { skip }, async () => {
 	const root = mkdtempSync(join(tmpdir(), "poda-sandbox-verifier-"));
 	try {
-		const deps = join(root, "deps");
-		mkdirSync(deps);
 		const loud = await verify(root, "loud", { "candidate.cjs": "process.stdout.write('x'.repeat(2*1024*1024));require('fs').writeFileSync('submission.json','1')" }, "1", [node("candidate", "candidate.cjs")]);
 		assert.equal(loud.passed, false, "more output than the limit fails the command, as in Docker");
 		assert.ok(loud.reasons.some((reason) => /failed or timed out/.test(reason)), loud.reasons.join("; "));
 		const other = await verify(root, "other", { "candidate.cjs": "" }, "1", [{ id: "shell", command: "cmd.exe", args: ["/c", "echo"] }]);
 		assert.ok(other.reasons.some((reason) => /runs only node commands/.test(reason)), other.reasons.join("; "));
-		const withDeps = await verify(root, "deps", { "candidate.cjs": "require('fs').writeFileSync('submission.json','1')" }, "1", [node("candidate", "candidate.cjs")], { dependencySourceDir: deps });
-		assert.equal(withDeps.passed, false);
-		assert.ok(withDeps.reasons.some((reason) => /does not yet run staged verification or dependencies/.test(reason)), withDeps.reasons.join("; "));
+		const staged = await verify(root, "staged", { "candidate.cjs": "require('fs').writeFileSync('submission.json','1')" }, "1", [{ ...node("candidate", "candidate.cjs"), stage: "build" }]);
+		assert.equal(staged.passed, false);
+		assert.ok(staged.reasons.some((reason) => /does not yet run staged verification/.test(reason)), staged.reasons.join("; "));
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("in PODA's sandbox the commands get the approved dependencies, a pnpm tree included, only to read and never hidden by the workspace's own", { skip }, async () => {
+	const root = mkdtempSync(join(tmpdir(), "poda-sandbox-verifier-"));
+	const source = join(process.cwd(), "node_modules");
+	const before = readdirSync(source).sort();
+	try {
+		const candidate = [
+			"const fs=require('fs'),path=require('path');",
+			"const ts=require('typescript');",
+			"let writable=true;try{fs.writeFileSync(path.join(path.dirname(require.resolve('typescript/package.json')),'planted.txt'),'x')}catch{writable=false}",
+			"fs.writeFileSync('submission.json',JSON.stringify({typescript:ts.version===require('typescript/package.json').version,compiled:fs.existsSync('out/a.js'),writable}));",
+		].join("");
+		const files = {
+			"tsconfig.json": JSON.stringify({ compilerOptions: { strict: true, module: "nodenext", target: "es2022", outDir: "out", types: ["node"] }, include: ["a.ts"] }),
+			"package.json": '{"type":"commonjs"}',
+			"a.ts": "import { readFileSync } from 'node:fs';\nexport const size: number = readFileSync('a.ts').length;\n",
+			"candidate.cjs": candidate,
+		};
+		const expected = JSON.stringify({ typescript: true, compiled: true, writable: false });
+		const tsc = { id: "build", command: "node", args: ["node_modules/typescript/bin/tsc", "-p", "tsconfig.json"], timeoutMs: 120_000 };
+		const built = await verify(root, "deps", files, expected, [tsc, node("candidate", "candidate.cjs")], { dependencySourceDir: source });
+		assert.equal(built.passed, true, built.reasons.join("; "));
+		assert.deepEqual(built.sandboxDependencies?.packages.map((entry) => entry.path), ["@types/node", "typescript", "undici-types"]);
+		assert.deepEqual(built.sandboxDependencies?.missing, []);
+		assert.equal(built.isolation.protectedPathsReadOnly, true);
+		assert.deepEqual(readdirSync(source).sort(), before, "the source tree is not touched");
+
+		// A node_modules that a command leaves in the workspace would be found first: the next command does not run.
+		const plant = "require('fs').mkdirSync('node_modules/typescript',{recursive:true})";
+		const shadowed = await verify(root, "shadow", { "plant.cjs": plant, "candidate.cjs": candidate }, expected, [node("plant", "plant.cjs"), node("candidate", "candidate.cjs")], { dependencySourceDir: source });
+		assert.equal(shadowed.passed, false);
+		assert.ok(shadowed.reasons.some((reason) => /would hide the approved dependencies/.test(reason)), shadowed.reasons.join("; "));
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

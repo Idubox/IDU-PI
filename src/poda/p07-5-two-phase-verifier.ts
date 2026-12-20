@@ -15,6 +15,7 @@ import { homedir } from "node:os";
 import { join, relative } from "node:path";
 import { getIduHome } from "../config-defaults.js";
 import { runInPodaSandbox, SANDBOX_NODE_FLAGS, type PodaSandboxReport } from "./sandbox/windows-sandbox.js";
+import { materializePodaPlainDependencyTree, type PodaPlainDependencyTree } from "./sandbox/dependency-tree.js";
 import { LAB_LABEL, removeLab, runDocker, type Docker } from "../lab.js";
 import {
 	buildP07HardenedDockerCreateArgs,
@@ -163,6 +164,8 @@ export interface PodaTwoPhaseVerificationEvidence {
 	readonly reasons: readonly string[];
 	/** Where the candidate's code ran. */
 	readonly candidatePhaseRuntime?: PodaCandidatePhaseRuntime;
+	/** In PODA's sandbox, the plain copy of the approved dependencies that the commands could read. */
+	readonly sandboxDependencies?: Omit<PodaPlainDependencyTree, "path"> & { readonly source: string };
 	readonly isolation: {
 		readonly executorPhaseHadNoOracleMount: boolean;
 		readonly evaluatorDidNotExecuteCandidateCode: boolean;
@@ -649,6 +652,7 @@ interface PodaSandboxPhase {
 	readonly runs: readonly PodaSandboxPhaseRun[];
 	readonly failures: readonly string[];
 	readonly verifierDir: string;
+	readonly dependenciesDir: string | null;
 }
 
 const SANDBOX_MAX_CAPTURE = 1024 * 1024;
@@ -682,6 +686,8 @@ async function runSealedPhaseSandbox(params: {
 	readonly protectedFiles: readonly { readonly targetName: string; readonly sourcePath: string }[];
 	readonly missionId: string;
 	readonly probes: Readonly<Record<string, string>>;
+	/** A plain node_modules beside the workspace, so that Node finds it from there: only read. */
+	readonly dependencies: string | null;
 }): Promise<PodaSandboxPhase> {
 	const failures: string[] = [];
 	const runs: PodaSandboxPhaseRun[] = [];
@@ -698,7 +704,20 @@ async function runSealedPhaseSandbox(params: {
 		rmSync(tmp, { recursive: true, force: true });
 		mkdirSync(tmp, { recursive: true });
 	};
-	const grants = { readDirs: [verifierDir], writeDirs: [params.workspace, tmp], memoryMb: 1024, maxProcesses: 64 };
+	const deps = params.dependencies;
+	const grants = { readDirs: deps ? [verifierDir, deps] : [verifierDir], writeDirs: [params.workspace, tmp], memoryMb: 1024, maxProcesses: 64 };
+	// The workspace's own node_modules would be found before the approved one: in a container the mount hides it.
+	const shadowed = (label: string): boolean => {
+		if (!deps || !existsSync(join(params.workspace, "node_modules"))) return false;
+		failures.push(`${label}: the workspace has its own node_modules, which would hide the approved dependencies`);
+		return true;
+	};
+	const dependencyPath = (arg: string): string | null => {
+		for (const prefix of ["/workspace/node_modules/", "./node_modules/", "node_modules/"]) {
+			if (arg.startsWith(prefix)) return join(deps!, arg.slice(prefix.length));
+		}
+		return null;
+	};
 	/** A run that did not end clean stops the phase: the next one would share what it left. */
 	const clean = (label: string, facts: PodaSandboxPhaseRun): boolean => {
 		if (!facts.cleaned) failures.push(`${label}: the sandbox did not take back what it granted`);
@@ -714,6 +733,7 @@ async function runSealedPhaseSandbox(params: {
 	const token = randomBytes(16).toString("hex");
 	fresh();
 	try {
+		if (shadowed("probe run")) throw new Error("not run");
 		const ran = await runInPodaSandbox({
 			...grants,
 			args: [join(verifierDir, "runner.cjs")],
@@ -744,7 +764,7 @@ async function runSealedPhaseSandbox(params: {
 		if (ran.exitCode !== 0) failures.push(`probe run: the runner exited ${ran.exitCode ?? "unknown"}`);
 		clean("probe run", facts);
 	} catch (err) {
-		failures.push(`probe run: ${err instanceof Error ? err.message : String(err)}`);
+		if (!(err instanceof Error && err.message === "not run")) failures.push(`probe run: ${err instanceof Error ? err.message : String(err)}`);
 	} finally {
 		server.close();
 	}
@@ -759,8 +779,9 @@ async function runSealedPhaseSandbox(params: {
 			failures.push(`${label}: PODA's sandbox runs only node commands`);
 			break;
 		}
+		if (shadowed(label)) break;
 		// The paths the commands name in a container are these folders here.
-		const args = spec.args.map((arg) => (arg.startsWith("/verifier/") ? join(verifierDir, arg.slice("/verifier/".length)) : arg.startsWith("/workspace/") ? join(params.workspace, arg.slice("/workspace/".length)) : arg));
+		const args = spec.args.map((arg) => (deps ? dependencyPath(arg) : null) ?? (arg.startsWith("/verifier/") ? join(verifierDir, arg.slice("/verifier/".length)) : arg.startsWith("/workspace/") ? join(params.workspace, arg.slice("/workspace/".length)) : arg));
 		const stop = new AbortController();
 		let timedOut = false;
 		const timeoutMs = Number(spec.timeoutMs) > 0 ? Number(spec.timeoutMs) : 30_000;
@@ -806,7 +827,7 @@ async function runSealedPhaseSandbox(params: {
 	}
 	rmSync(tmp, { recursive: true, force: true });
 	if (failures.length > 0 || sealed === null || commands.length !== params.commands.length) {
-		return { exitCode: failures.length > 0 ? null : exitCode, result: null, runs, failures, verifierDir };
+		return { exitCode: failures.length > 0 ? null : exitCode, result: null, runs, failures, verifierDir, dependenciesDir: deps };
 	}
 	return {
 		exitCode,
@@ -815,6 +836,7 @@ async function runSealedPhaseSandbox(params: {
 		runs,
 		failures,
 		verifierDir,
+		dependenciesDir: deps,
 	};
 }
 
@@ -834,7 +856,8 @@ export async function runPodaTwoPhaseVerification(options: {
 	readonly nowFn?: () => string;
 	/**
 	 * Where Phase A runs: a Docker container (the default), or PODA's own Windows sandbox, which needs no Docker. The
-	 * sandbox runs the plain candidate phase; staged verification and dependencies still need Docker and fail closed.
+	 * sandbox runs the plain candidate phase, with a plain copy of the dependencies; staged verification still needs
+	 * Docker and fails closed.
 	 */
 	readonly isolation?: "docker" | "poda-sandbox";
 }): Promise<PodaTwoPhaseVerificationEvidence> {
@@ -916,9 +939,22 @@ export async function runPodaTwoPhaseVerification(options: {
 			stageFailures.push(`${label}: acceptance workspace was not mounted read-only`);
 		}
 	};
-	if (sandbox && (staged || options.dependencySourceDir)) {
-		// Fails closed: the next slice brings dependencies, and with them the staged build, to the sandbox.
-		stageFailures.push("PODA's sandbox does not yet run staged verification or dependencies: use Docker for this mission");
+	let sandboxDependencies: PodaTwoPhaseVerificationEvidence["sandboxDependencies"];
+	let plainDependencies: string | null = null;
+	if (sandbox && options.dependencySourceDir && !staged) {
+		try {
+			const { path, ...tree } = materializePodaPlainDependencyTree(options.dependencySourceDir, join(verificationRoot, "node_modules"));
+			plainDependencies = path;
+			sandboxDependencies = { source: options.dependencySourceDir, ...tree };
+		} catch (err) {
+			stageFailures.push(`the dependencies could not be copied for PODA's sandbox: ${err instanceof Error ? err.message : String(err)}`);
+		}
+	}
+	if (sandbox && staged) {
+		// Fails closed: the next slice brings the staged build to the sandbox.
+		stageFailures.push("PODA's sandbox does not yet run staged verification: use Docker for this mission");
+		containerRemoved = true;
+	} else if (sandbox && stageFailures.length > 0) {
 		containerRemoved = true;
 	} else if (sandbox) {
 		copyWorkspace(options.workspacePath, candidateWorkspace);
@@ -949,6 +985,7 @@ export async function runPodaTwoPhaseVerification(options: {
 					hostMemory: homeSentinel,
 					engram: join(homedir(), ".engram", "engram.db"),
 				},
+				dependencies: plainDependencies,
 			});
 		} finally {
 			rmSync(homeSentinel, { force: true });
@@ -1278,7 +1315,13 @@ export async function runPodaTwoPhaseVerification(options: {
 					(run) =>
 						// The verifier folder only to read, the protected folder not at all.
 						run.granted.some((grant) => samePath(grant.path, sandboxPhase!.verifierDir) && !grant.write) &&
-						!run.granted.some((grant) => isWithin(protectedDir, grant.path) || (grant.write && isWithin(sandboxPhase!.verifierDir, grant.path))),
+						!run.granted.some(
+							(grant) =>
+								isWithin(protectedDir, grant.path) ||
+								(grant.write && isWithin(sandboxPhase!.verifierDir, grant.path)) ||
+								// The approved dependencies, only to read.
+								(grant.write && sandboxPhase!.dependenciesDir !== null && isWithin(sandboxPhase!.dependenciesDir, grant.path)),
+						),
 				)
 			: inspectSummary?.mounts.some((mount) => mount.destination === "/verifier" && mount.readOnly) === true,
 	};
@@ -1333,6 +1376,7 @@ export async function runPodaTwoPhaseVerification(options: {
 		passed: reasons.length === 0,
 		reasons: [...new Set(reasons)],
 		candidatePhaseRuntime,
+		...(sandboxDependencies ? { sandboxDependencies } : {}),
 		isolation,
 		limitations: [
 			"Candidate code executes only in Phase A; the oracle and protected criteria are not mounted there.",
