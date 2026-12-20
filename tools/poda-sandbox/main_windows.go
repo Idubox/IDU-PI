@@ -43,6 +43,8 @@ type Spec struct {
 	CPUPercent uint32            `json:"cpuPercent"`
 	MaxProcs   uint32            `json:"maxProcesses"`
 	Report     string            `json:"report"`
+	// Pipes the program may open, each relayed to a pipe of the host; nothing else of the host is reachable.
+	Pipes []PipeRelay `json:"pipes"`
 }
 
 // Grant is one folder given to the run.
@@ -54,18 +56,19 @@ type Grant struct {
 // Report is what the run did, written before the program starts and again when it ends, so that a helper killed
 // halfway still says what to take back.
 type Report struct {
-	Name              string  `json:"name"`
-	Sid               string  `json:"sid"`
-	Granted           []Grant `json:"granted"`
-	Pid               uint32  `json:"pid,omitempty"`
-	AppContainer      bool    `json:"appContainer"`
-	ExitCode          *uint32 `json:"exitCode,omitempty"`
-	LeftOver          *uint32 `json:"processesLeftWhenItEnded,omitempty"`
-	ActiveAfterKill   *uint32 `json:"processesAfterTheJobEnded,omitempty"`
-	ProfileDeleted    bool    `json:"profileDeleted"`
-	GrantsTakenBack   bool    `json:"grantsTakenBack"`
-	Error             string  `json:"error,omitempty"`
-	FinishedAtUnixSec int64   `json:"finishedAt,omitempty"`
+	Name              string       `json:"name"`
+	Sid               string       `json:"sid"`
+	Granted           []Grant      `json:"granted"`
+	Pid               uint32       `json:"pid,omitempty"`
+	AppContainer      bool         `json:"appContainer"`
+	ExitCode          *uint32      `json:"exitCode,omitempty"`
+	LeftOver          *uint32      `json:"processesLeftWhenItEnded,omitempty"`
+	ActiveAfterKill   *uint32      `json:"processesAfterTheJobEnded,omitempty"`
+	ProfileDeleted    bool         `json:"profileDeleted"`
+	GrantsTakenBack   bool         `json:"grantsTakenBack"`
+	Error             string       `json:"error,omitempty"`
+	FinishedAtUnixSec int64        `json:"finishedAt,omitempty"`
+	Pipes             []PipeReport `json:"pipes,omitempty"`
 }
 
 var (
@@ -407,10 +410,15 @@ func run(specPath string) int {
 	// The watch of the parent may end the run while it works: the report changes only under mu.
 	var mu sync.Mutex
 	var once sync.Once
+	var relays []*relay
 	finish := func() {
 		once.Do(func() {
 			mu.Lock()
 			defer mu.Unlock()
+			// The pipes close before anything else is taken back: nothing reaches the host after the run.
+			for _, relay := range relays {
+				report.Pipes = append(report.Pipes, relay.stop())
+			}
 			takeBack(report)
 			report.FinishedAtUnixSec = time.Now().Unix()
 			_ = writeJSON(spec.Report, report)
@@ -434,6 +442,11 @@ func run(specPath string) int {
 	own := []string{spec.Report, spec.Report + ".lock", specPath}
 	for _, dir := range append(append([]string{}, spec.ReadDirs...), spec.WriteDirs...) {
 		if err := checkGrant(dir, own); err != nil {
+			fail(err.Error())
+		}
+	}
+	for _, pipe := range spec.Pipes {
+		if err := checkPipeRelay(pipe); err != nil {
 			fail(err.Error())
 		}
 	}
@@ -468,6 +481,21 @@ func run(specPath string) int {
 		return abort(err)
 	}
 	defer windows.CloseHandle(job)
+	if len(spec.Pipes) > 0 {
+		user, err := currentUser()
+		if err != nil {
+			return abort(err)
+		}
+		for _, pipe := range spec.Pipes {
+			relay, err := startRelay(pipe, user, sid, job)
+			if err != nil {
+				return abort(err)
+			}
+			mu.Lock()
+			relays = append(relays, relay)
+			mu.Unlock()
+		}
+	}
 
 	attributes, err := windows.NewProcThreadAttributeList(2)
 	if err != nil {

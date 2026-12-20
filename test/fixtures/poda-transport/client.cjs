@@ -13,7 +13,8 @@ const body = JSON.stringify({
 
 async function main() {
 	const controller = new AbortController();
-	const response = await fetch('http://broker:8787/provider/v1/chat/completions', {
+	const base = process.env.PODA_BROKER_URL || 'http://broker:8787/provider/v1';
+	const response = await fetch(base + '/chat/completions', {
 		method: 'POST',
 		headers: {
 			'content-type': 'application/json',

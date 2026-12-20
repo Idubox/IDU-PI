@@ -68,6 +68,8 @@ export interface PodaSandboxReport {
 	readonly grantsTakenBack: boolean;
 	readonly error?: string;
 	readonly finishedAt?: number;
+	/** What each pipe relay let through: connections from the run's job, and others it refused. */
+	readonly pipes?: readonly { readonly name: string; readonly target: string; readonly accepted: number; readonly refused: number; readonly failed: number }[];
 }
 
 export interface PodaSandboxRun {
@@ -84,11 +86,34 @@ export interface PodaSandboxRun {
 	readonly memoryMb?: number;
 	readonly cpuPercent?: number;
 	readonly maxProcesses?: number;
+	/**
+	 * Pipes the program may open as `\\.\pipe\<name>`, each relayed to `target`, a pipe of the host. Only processes of
+	 * the run reach it, and only through it: the program has no network and no loopback for it.
+	 */
+	readonly pipes?: readonly PodaSandboxPipe[];
 	readonly input?: string;
 	readonly signal?: AbortSignal;
+	/**
+	 * Called once the program runs inside its AppContainer, with the report the helper wrote then (its SID, its
+	 * grants, its pid). Not called when it never started.
+	 */
+	readonly onStart?: (report: PodaSandboxReport) => void;
 	/** Output kept, per stream. */
 	readonly maxOutputBytes?: number;
 	readonly iduHome?: string;
+}
+
+export interface PodaSandboxPipe {
+	/** `poda-` and up to 80 letters, digits or dashes. */
+	readonly name: string;
+	/**
+	 * Where its connections go, fixed for the run:
+	 * - a pipe of the host, `\\.\pipe\...`;
+	 * - `container:<SID>/<name>`, the pipe `\\.\pipe\LOCAL\<name>` that another sandboxed run serves (the helper checks
+	 *   that this run serves it);
+	 * - `tcp:<host>:<port>`, dialed by the helper.
+	 */
+	readonly target: string;
 }
 
 export interface PodaSandboxResult {
@@ -175,11 +200,39 @@ export async function runInPodaSandbox(run: PodaSandboxRun): Promise<PodaSandbox
 			memoryMB: run.memoryMb ?? 1024,
 			cpuPercent: run.cpuPercent ?? 0,
 			maxProcesses: run.maxProcesses ?? 32,
+			pipes: [...(run.pipes ?? [])],
 			report: reportPath,
 		}),
 		{ mode: 0o600 },
 	);
-	const result = await runHelper(helper, ["run", specPath], { ...(run.input !== undefined ? { input: run.input } : {}), ...(run.signal ? { signal: run.signal } : {}), maxOutputBytes: run.maxOutputBytes ?? 32_000_000 });
+	// A caller whose onStart fails stops its run here, so a long service never outlives the error.
+	const own = new AbortController();
+	const signal = run.signal ? AbortSignal.any([run.signal, own.signal]) : own.signal;
+	const helperRun = runHelper(helper, ["run", specPath], { ...(run.input !== undefined ? { input: run.input } : {}), signal, maxOutputBytes: run.maxOutputBytes ?? 32_000_000 });
+	let startError: { readonly error: unknown } | undefined;
+	if (run.onStart) {
+		// The helper rewrites the report with the pid once the program is inside its AppContainer.
+		let ended = false;
+		void helperRun.then(
+			() => (ended = true),
+			() => (ended = true),
+		);
+		while (!ended) {
+			const started = readReport(reportPath);
+			if (started?.pid && started.appContainer && started.exitCode === undefined) {
+				// A caller's error never leaves the run behind: the run is stopped, waited for and cleaned, then the error is thrown.
+				try {
+					run.onStart(started);
+				} catch (error) {
+					startError = { error };
+					own.abort();
+				}
+				break;
+			}
+			await new Promise((resolve) => setTimeout(resolve, 25));
+		}
+	}
+	const result = await helperRun;
 	let report = readReport(reportPath);
 	// The helper writes the report before it grants anything: without one, nothing was granted (a folder it refused).
 	// A report that is there but cannot be read says nothing: the run is kept for a later cleanup.
@@ -190,6 +243,7 @@ export async function runInPodaSandbox(run: PodaSandboxRun): Promise<PodaSandbox
 		report = readReport(reportPath) ?? report;
 	}
 	if (cleaned) rmSync(runDir, { recursive: true, force: true });
+	if (startError) throw startError.error;
 	const ended = report?.exitCode !== undefined && !run.signal?.aborted;
 	return { exitCode: ended ? (result.code ?? null) : null, stdout: result.stdout, stderr: result.stderr, report, cleaned, outputOverflow: result.overflow };
 }
