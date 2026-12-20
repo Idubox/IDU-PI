@@ -81,7 +81,8 @@ function topLevel(nodeModules: string, tree: string): string[] {
 /** `node_modules/x` or `node_modules/@s/x` at the end of a relative folder: a package Node would load. */
 function isPackageRoot(rel: string): boolean {
 	const parts = rel.split(sep);
-	return parts.at(-2) === "node_modules" || (parts.at(-3) === "node_modules" && (parts.at(-2) ?? "").startsWith("@"));
+	// A scope folder itself is a namespace, not a package.
+	return (parts.at(-2) === "node_modules" && !(parts.at(-1) ?? "").startsWith("@")) || (parts.at(-3) === "node_modules" && (parts.at(-2) ?? "").startsWith("@"));
 }
 
 function inside(folder: string, path: string): boolean {
