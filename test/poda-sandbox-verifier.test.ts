@@ -182,6 +182,7 @@ test("PODA's sandbox runs staged verification: build and tests on copies, accept
 			["shared", ["--test", "/verifier/accept.cjs", "/verifier/accept.cjs"]],
 			["chosen", ["--test", "--test-isolation=none", "/verifier/accept.cjs", "/verifier/accept.cjs"]],
 			["pattern", ["--test", "/verifier/*.cjs"]],
+			["separate", ["--test-isolation", "none", "--test", "/verifier/accept.cjs", "/verifier/accept.cjs"]],
 		] as const) {
 			const shared = await runWith(name, "a + b", [...commands.slice(0, 2), { id: "acceptance", command: "node", args: [...args], timeoutMs: 30_000, stage: "acceptance" }]);
 			assert.equal(shared.passed, false, name);
@@ -254,6 +255,7 @@ test("in PODA's sandbox node --test runs its files in one process, unless the co
 	assert.deepEqual(withTestsInOneProcess(["--test", "dist/a.test.js"]), ["--test", "--test-isolation=none", "dist/a.test.js"]);
 	assert.deepEqual(withTestsInOneProcess(["--require", "./setup.cjs", "--test", "a.test.js"]), ["--require", "./setup.cjs", "--test", "--test-isolation=none", "a.test.js"]);
 	assert.deepEqual(withTestsInOneProcess(["--diagnostic-dir", ".", "--test", "a.test.js"]), ["--diagnostic-dir", ".", "--test", "--test-isolation=none", "a.test.js"]);
+	assert.deepEqual(withTestsInOneProcess(["--test-isolation", "process", "--test", "a.js"]), ["--test-isolation", "process", "--test", "a.js"]);
 	for (const chosen of [["--test", "--test-isolation=process", "a.js"], ["--experimental-test-isolation=none", "--test", "a.js"], ["script.js", "--test"], ["--", "--test"], ["a.js"]]) {
 		assert.deepEqual(withTestsInOneProcess(chosen), chosen);
 	}

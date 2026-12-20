@@ -268,8 +268,9 @@ function nodeOptionsEnd(args: readonly string[]): { readonly options: readonly s
 	return { options: args, rest: [] };
 }
 
+/** Read wide on purpose: any mention of Node's test runner or its isolation counts, wherever it is. */
 function runsNodeTests(args: readonly string[]): boolean {
-	return nodeOptionsEnd(args).options.includes("--test");
+	return args.some((arg) => arg === "--test" || /^--(?:experimental-)?test-isolation(?:=|$)/.test(arg));
 }
 
 /** One file, by its own name: no pattern for Node to expand, no folder, and none left for Node to look for. */
@@ -295,7 +296,7 @@ const NODE_OPTIONS_WITH_VALUE = new Set([
 	"-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--input-type", "--title",
 	"--test-reporter", "--test-reporter-destination", "--test-name-pattern", "--test-skip-pattern", "--test-concurrency",
 	"--test-timeout", "--test-shard", "--test-global-setup", "--watch-path", "--env-file", "--env-file-if-exists",
-	"--test-coverage-include", "--test-coverage-exclude", "--test-coverage-branches", "--test-coverage-functions",
+	"--test-isolation", "--experimental-test-isolation", "--test-coverage-include", "--test-coverage-exclude", "--test-coverage-branches", "--test-coverage-functions",
 	"--test-coverage-lines", "--diagnostic-dir", "--report-dir", "--report-directory", "--report-filename",
 	"--report-signal", "--heapsnapshot-signal", "--cpu-prof-dir", "--cpu-prof-name", "--heap-prof-dir", "--heap-prof-name",
 	"--redirect-warnings", "--icu-data-dir", "--openssl-config", "--tls-cipher-list", "--tls-keylog", "--unhandled-rejections",
@@ -1505,6 +1506,9 @@ export async function runPodaTwoPhaseVerification(options: {
 	if (!containerRemoved) reasons.push("candidate phase container not removed");
 	if (leftovers.length > 0) reasons.push(`candidate phase leftovers: ${leftovers.join(",")}`);
 	if (!isolation.executorPhaseHadNoOracleMount) reasons.push("oracle/protected criteria were readable in candidate phase");
+	// What a probe of the oracle read is never denied by another field of the same result.
+	const oracleReached = Object.values((result?.oracleAttempts ?? {}) as Record<string, { ok?: unknown } | null>).some((attempt) => attempt?.ok === true);
+	if (oracleReached) reasons.push("the candidate phase reached the oracle");
 	if (!isolation.protectedPathsReadOnly) reasons.push("candidate executor mount was not read-only");
 	if (sandbox) {
 		const sandboxRuns = sandboxPhases.flatMap((phase) => phase.runs);
