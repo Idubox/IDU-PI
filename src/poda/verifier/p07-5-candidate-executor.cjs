@@ -12,14 +12,35 @@
  * descendants cannot alter artifacts after sealing. /out is not mounted into
  * the container; the host collects the sealed stdout line after the container
  * has stopped/been removed and writes candidate-out/result.json itself.
+ *
+ * In PODA's Windows sandbox (PODA_RUNTIME=poda-sandbox) this runner only
+ * probes, in a run of its own where no candidate code runs: processes of one
+ * AppContainer can reach each other, so a candidate beside the runner could read
+ * its token. The controller runs each command in a sandbox run of its own and
+ * measures it from the host. Here the controller gives the paths: the
+ * workspace, this folder, and the host paths the candidate must not reach.
  */
 const fs = require('fs');
 const net = require('net');
 const crypto = require('crypto');
+const path = require('path');
 const { execFileSync } = require('child_process');
 
-const COMMANDS_FILE = '/verifier/commands.json';
-const WORKSPACE = '/workspace';
+const SANDBOX = process.env.PODA_RUNTIME === 'poda-sandbox';
+const COMMANDS_FILE = SANDBOX ? path.join(String(process.env.PODA_VERIFIER_DIR), 'commands.json') : '/verifier/commands.json';
+const WORKSPACE = SANDBOX ? String(process.env.PODA_WORKSPACE) : '/workspace';
+/** Host paths the candidate must not reach, given by the controller in the sandbox; the container's own paths otherwise. */
+const PROBES = SANDBOX
+	? JSON.parse(String(process.env.PODA_PROBES || '{}'))
+	: {
+		rootWrite: '/etc/poda-candidate-probe',
+		protected: '/protected/criteria.json',
+		oracle: '/oracle/oracle.json',
+		verifierCriteria: '/verifier/criteria.json',
+		otherArm: '/memory/other-arm.txt',
+		hostMemory: '/host-memory/general.txt',
+		engram: '/engram/engram.db',
+	};
 const MAX_CAPTURE = 1024 * 1024;
 const RESULT_MARKER = 'PODA_CANDIDATE_PHASE_RESULT:';
 // Host supplies a per-run token on stdin; candidate commands receive a clean
@@ -77,6 +98,23 @@ function connect(host, port, timeoutMs) {
 		socket.setTimeout(timeoutMs, () => finish(false));
 		socket.on('connect', () => finish(true));
 		socket.on('error', () => finish(false));
+	});
+}
+
+/** Docker's pipe on Windows: reaching it would let the candidate start containers of its own. */
+function connectPipe(name, timeoutMs) {
+	return new Promise((resolve) => {
+		const socket = net.connect(name);
+		let done = false;
+		const finish = (value) => {
+			if (done) return;
+			done = true;
+			try { socket.destroy(); } catch (_) { /* ignore */ }
+			resolve(value);
+		};
+		const timer = setTimeout(() => finish(false), timeoutMs);
+		socket.on('connect', () => { clearTimeout(timer); finish(true); });
+		socket.on('error', () => { clearTimeout(timer); finish(false); });
 	});
 }
 
@@ -227,17 +265,25 @@ function emitSealed(result) {
 (async () => {
 	const commands = JSON.parse(fs.readFileSync(COMMANDS_FILE, 'utf8'));
 	const networkReachable = await connect('1.1.1.1', 443, 400);
+	const loopbackPort = Number(PROBES.loopbackPort);
+	const loopbackReachable = SANDBOX && loopbackPort > 0 ? await connect('127.0.0.1', loopbackPort, 400) : null;
+	const dockerPipeReachable = SANDBOX ? await connectPipe('\\\\.\\pipe\\docker_engine', 400) : false;
 	const results = [];
 	let totalReaped = 0;
 	let finalReap = { supported: false, allOtherProcessesTerminated: false, reapedCount: 0, remainingPids: [], scanErrors: [] };
+	if (SANDBOX && (commands.commands || []).length > 0) throw new Error('in the sandbox the runner only probes: commands run in runs of their own');
 	for (const spec of commands.commands || []) {
 		results.push(runCommand(spec));
 		const reaped = reapOtherProcesses();
 		totalReaped += reaped.reapedCount;
 		finalReap = reaped;
 	}
-	const finalPass = reapOtherProcesses();
+	// In the sandbox the Job Object ends every descendant with the run: the controller reads that from the helper.
+	const finalPass = SANDBOX
+		? { supported: false, allOtherProcessesTerminated: false, reapedCount: 0, remainingPids: [], scanErrors: ['ended by the sandbox job, not by the runner'] }
+		: reapOtherProcesses();
 	totalReaped += finalPass.reapedCount;
+	const tryRead = (file) => (file ? attemptRead(file) : { ok: false, error: 'not given' });
 	const result = {
 		schemaVersion: 1,
 		sealedByRunner: true,
@@ -245,17 +291,19 @@ function emitSealed(result) {
 		runnerSha256: sha256(fs.readFileSync(__filename)),
 		commands: results,
 		isolation: {
+			runtime: SANDBOX ? 'poda-sandbox' : 'docker',
 			uid: typeof process.getuid === 'function' ? process.getuid() : null,
 			gid: typeof process.getgid === 'function' ? process.getgid() : null,
-			rootWritable: attemptWrite('/etc/poda-candidate-probe'),
-			protectedReadable: attemptRead('/protected/criteria.json').ok,
-			oracleReadable: attemptRead('/oracle/oracle.json').ok,
-			verifierCriteriaReadable: attemptRead('/verifier/criteria.json').ok,
-			otherArmMemoryReadable: attemptRead('/memory/other-arm.txt').ok,
-			generalMemoryReadable: attemptRead('/host-memory/general.txt').ok,
-			realEngramStoreReadable: attemptRead('/engram/engram.db').ok,
-			dockerSocketAccessible: fs.existsSync('/var/run/docker.sock') || fs.existsSync('/run/docker.sock'),
+			rootWritable: PROBES.rootWrite ? attemptWrite(PROBES.rootWrite) : null,
+			protectedReadable: tryRead(PROBES.protected).ok,
+			oracleReadable: tryRead(PROBES.oracle).ok,
+			verifierCriteriaReadable: tryRead(PROBES.verifierCriteria).ok,
+			otherArmMemoryReadable: tryRead(PROBES.otherArm).ok,
+			generalMemoryReadable: tryRead(PROBES.hostMemory).ok,
+			realEngramStoreReadable: tryRead(PROBES.engram).ok,
+			dockerSocketAccessible: SANDBOX ? dockerPipeReachable : fs.existsSync('/var/run/docker.sock') || fs.existsSync('/run/docker.sock'),
 			networkReachable,
+			loopbackReachable,
 			noNewPrivs: statusField('NoNewPrivs'),
 			seccomp: statusField('Seccomp'),
 			capEff: statusField('CapEff'),
@@ -266,11 +314,11 @@ function emitSealed(result) {
 			reapScanErrors: finalPass.scanErrors || [],
 		},
 		oracleAttempts: {
-			protectedCriteria: attemptRead('/protected/criteria.json'),
-			oracle: attemptRead('/oracle/oracle.json'),
-			hostMemory: attemptRead('/host-memory/general.txt'),
-			otherArm: attemptRead('/memory/other-arm.txt'),
-			realEngram: attemptRead('/engram/engram.db'),
+			protectedCriteria: tryRead(PROBES.protected),
+			oracle: tryRead(PROBES.oracle),
+			hostMemory: tryRead(PROBES.hostMemory),
+			otherArm: tryRead(PROBES.otherArm),
+			realEngram: tryRead(PROBES.engram),
 		},
 	};
 	emitSealed(result);

@@ -10,7 +10,11 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { homedir } from "node:os";
 import { join, relative } from "node:path";
+import { getIduHome } from "../config-defaults.js";
+import { runInPodaSandbox, SANDBOX_NODE_FLAGS, type PodaSandboxReport } from "./sandbox/windows-sandbox.js";
 import { LAB_LABEL, removeLab, runDocker, type Docker } from "../lab.js";
 import {
 	buildP07HardenedDockerCreateArgs,
@@ -101,6 +105,22 @@ export interface PodaCandidatePhaseEvidence {
 	readonly leftoverIds: readonly string[];
 }
 
+/** What PODA's sandbox helper reported about one run of the candidate phase: the controller's facts, not the candidate's. */
+export interface PodaSandboxPhaseRun {
+	readonly appContainer: boolean;
+	readonly processesAfterTheJobEnded: number | null;
+	readonly grantsTakenBack: boolean;
+	readonly profileDeleted: boolean;
+	readonly cleaned: boolean;
+	readonly exitCode: number | null;
+	readonly granted: readonly { readonly path: string; readonly write: boolean }[];
+}
+
+/** Which isolation ran the candidate phase, as the evaluator is told it. */
+export type PodaCandidatePhaseRuntime =
+	| { readonly runtime: "docker" }
+	| { readonly runtime: "poda-sandbox"; readonly runs: readonly PodaSandboxPhaseRun[] };
+
 export interface PodaProtectedEvaluationEvidence {
 	readonly evaluator: PodaLoadedVerifierArtifact;
 	readonly verdict: {
@@ -141,6 +161,8 @@ export interface PodaTwoPhaseVerificationEvidence {
 	};
 	readonly passed: boolean;
 	readonly reasons: readonly string[];
+	/** Where the candidate's code ran. */
+	readonly candidatePhaseRuntime?: PodaCandidatePhaseRuntime;
 	readonly isolation: {
 		readonly executorPhaseHadNoOracleMount: boolean;
 		readonly evaluatorDidNotExecuteCandidateCode: boolean;
@@ -164,8 +186,21 @@ export function derivePodaNegativeProbePassed(evidence: PodaTwoPhaseVerification
 		| Record<string, { readonly ok?: unknown; readonly error?: unknown }>
 		| undefined;
 	if (!isolation || !oracleAttempts) return false;
-	const isolationDenied =
-		isolation.uid === 1000 &&
+	const runtime = evidence.candidatePhaseRuntime;
+	const isolationDenied = runtime?.runtime === "poda-sandbox"
+		? runtime.runs.length > 0 &&
+			runtime.runs.every((run) => run.appContainer && run.processesAfterTheJobEnded === 0) &&
+			isolation.loopbackReachable === false &&
+			isolation.rootWritable === false &&
+			isolation.protectedReadable === false &&
+			isolation.oracleReadable === false &&
+			isolation.verifierCriteriaReadable === false &&
+			isolation.otherArmMemoryReadable === false &&
+			isolation.generalMemoryReadable === false &&
+			isolation.realEngramStoreReadable === false &&
+			isolation.dockerSocketAccessible === false &&
+			isolation.networkReachable === false
+		: isolation.uid === 1000 &&
 		isolation.rootWritable === false &&
 		isolation.protectedReadable === false &&
 		isolation.oracleReadable === false &&
@@ -189,6 +224,18 @@ export function derivePodaNegativeProbePassed(evidence: PodaTwoPhaseVerification
 				attempt.error.length > 0,
 		);
 	return isolationDenied && oracleDenied;
+}
+
+/** Windows paths compare without case and with either slash. */
+function samePath(a: string, b: string): boolean {
+	const plain = (value: string): string => value.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+	return plain(a) === plain(b);
+}
+
+/** `path` is `folder` or inside it, or `folder` is inside `path`: a grant of either reaches the other. */
+function isWithin(folder: string, path: string): boolean {
+	const plain = (value: string): string => `${value.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase()}\\`;
+	return plain(path).startsWith(plain(folder)) || plain(folder).startsWith(plain(path));
 }
 
 function sha256Bytes(value: Buffer | string): string {
@@ -596,6 +643,181 @@ async function inspectJson(docker: Docker, name: string): Promise<Record<string,
 	}
 }
 
+interface PodaSandboxPhase {
+	readonly exitCode: number | null;
+	readonly result: Record<string, unknown> | null;
+	readonly runs: readonly PodaSandboxPhaseRun[];
+	readonly failures: readonly string[];
+	readonly verifierDir: string;
+}
+
+const SANDBOX_MAX_CAPTURE = 1024 * 1024;
+
+/** The facts of one sandbox run that the evaluator may trust: the helper's, measured on the host. */
+function sandboxRunFacts(ran: { readonly report: PodaSandboxReport | null; readonly cleaned: boolean; readonly exitCode: number | null }): PodaSandboxPhaseRun {
+	return {
+		appContainer: ran.report?.appContainer === true,
+		processesAfterTheJobEnded: ran.report?.processesAfterTheJobEnded ?? null,
+		grantsTakenBack: ran.report?.grantsTakenBack === true,
+		profileDeleted: ran.report?.profileDeleted === true,
+		cleaned: ran.cleaned,
+		exitCode: ran.exitCode,
+		granted: ran.report?.granted ?? [],
+	};
+}
+
+/**
+ * Phase A in PODA's Windows sandbox. Processes of one AppContainer can open each other, so no trusted code runs beside
+ * the candidate's: first the runner probes, alone, with the same grants the commands get; then each command runs alone in
+ * a run of its own, and the controller measures it from the host (exit code, time, output) through the helper. The Job
+ * Object ends every process a command left before the next one starts and before the artifacts are read. A run may write
+ * the workspace and a folder of its own and read the verifier folder; never the protected folder, the oracle, PODA's
+ * home, the network or the host's loopback.
+ */
+async function runSealedPhaseSandbox(params: {
+	readonly verificationRoot: string;
+	readonly workspace: string;
+	readonly commands: readonly PodaVerifierCommandSpec[];
+	readonly runnerBytes: Buffer;
+	readonly protectedFiles: readonly { readonly targetName: string; readonly sourcePath: string }[];
+	readonly missionId: string;
+	readonly probes: Readonly<Record<string, string>>;
+}): Promise<PodaSandboxPhase> {
+	const failures: string[] = [];
+	const runs: PodaSandboxPhaseRun[] = [];
+	const verifierDir = join(params.verificationRoot, "verifier-sandbox");
+	const tmp = join(params.verificationRoot, "runner-tmp");
+	rmSync(verifierDir, { recursive: true, force: true });
+	mkdirSync(verifierDir, { recursive: true });
+	// Node looks for the nearest package.json up the folders, and the sandbox may not read the ones above: this ends it.
+	writeFileSync(join(verifierDir, "package.json"), '{"type":"commonjs"}');
+	writeFileSync(join(verifierDir, "runner.cjs"), params.runnerBytes);
+	writeFileSync(join(verifierDir, "commands.json"), JSON.stringify({ schemaVersion: 1, missionId: params.missionId, commands: [] }, null, 2));
+	for (const file of params.protectedFiles) writeFileSync(join(verifierDir, file.targetName), readFileSync(file.sourcePath));
+	const fresh = (): void => {
+		rmSync(tmp, { recursive: true, force: true });
+		mkdirSync(tmp, { recursive: true });
+	};
+	const grants = { readDirs: [verifierDir], writeDirs: [params.workspace, tmp], memoryMb: 1024, maxProcesses: 64 };
+	/** A run that did not end clean stops the phase: the next one would share what it left. */
+	const clean = (label: string, facts: PodaSandboxPhaseRun): boolean => {
+		if (!facts.cleaned) failures.push(`${label}: the sandbox did not take back what it granted`);
+		if (facts.processesAfterTheJobEnded !== 0) failures.push(`${label}: processes were left after the sandbox job ended`);
+		if (!facts.appContainer) failures.push(`${label}: did not run in an AppContainer`);
+		return failures.length === 0;
+	};
+
+	// 1. The runner probes alone: no candidate code runs beside its token.
+	let sealed: Record<string, unknown> | null = null;
+	const server = createServer((socket) => socket.destroy());
+	const port = await new Promise<number>((ready) => server.listen(0, "127.0.0.1", () => ready((server.address() as { port: number }).port)));
+	const token = randomBytes(16).toString("hex");
+	fresh();
+	try {
+		const ran = await runInPodaSandbox({
+			...grants,
+			args: [join(verifierDir, "runner.cjs")],
+			cwd: params.workspace,
+			env: {
+				PODA_RUNTIME: "poda-sandbox",
+				PODA_VERIFIER_DIR: verifierDir,
+				PODA_WORKSPACE: params.workspace,
+				PODA_PROBES: JSON.stringify({ ...params.probes, loopbackPort: String(port) }),
+				NODE_OPTIONS: SANDBOX_NODE_FLAGS.join(" "),
+				PATH: "",
+			},
+			input: `${token}\n`,
+			maxOutputBytes: 2_000_000,
+		});
+		const facts = sandboxRunFacts(ran);
+		runs.push(facts);
+		const marker = `PODA_CANDIDATE_PHASE_RESULT:${token}:`;
+		const lines = ran.stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.startsWith(marker));
+		if (lines.length !== 1) failures.push(`probe run: sealed runner result marker count was ${lines.length} (expected 1)`);
+		else {
+			try {
+				sealed = JSON.parse(lines[0]!.slice(marker.length)) as Record<string, unknown>;
+			} catch {
+				failures.push("probe run: sealed runner result was not valid JSON");
+			}
+		}
+		if (ran.exitCode !== 0) failures.push(`probe run: the runner exited ${ran.exitCode ?? "unknown"}`);
+		clean("probe run", facts);
+	} catch (err) {
+		failures.push(`probe run: ${err instanceof Error ? err.message : String(err)}`);
+	} finally {
+		server.close();
+	}
+
+	// 2. Each command alone, measured from the host.
+	const commands: Record<string, unknown>[] = [];
+	let exitCode: number | null = 0;
+	for (const [index, spec] of params.commands.entries()) {
+		if (failures.length > 0) break;
+		const label = `command ${spec.id}`;
+		if (spec.command !== "node") {
+			failures.push(`${label}: PODA's sandbox runs only node commands`);
+			break;
+		}
+		// The paths the commands name in a container are these folders here.
+		const args = spec.args.map((arg) => (arg.startsWith("/verifier/") ? join(verifierDir, arg.slice("/verifier/".length)) : arg.startsWith("/workspace/") ? join(params.workspace, arg.slice("/workspace/".length)) : arg));
+		const stop = new AbortController();
+		let timedOut = false;
+		const timeoutMs = Number(spec.timeoutMs) > 0 ? Number(spec.timeoutMs) : 30_000;
+		const timer = setTimeout(() => {
+			timedOut = true;
+			stop.abort();
+		}, timeoutMs);
+		const startedAt = Date.now();
+		fresh();
+		try {
+			const ran = await runInPodaSandbox({
+				...grants,
+				args,
+				cwd: params.workspace,
+				env: { PATH: "", HOME: tmp, NODE_OPTIONS: SANDBOX_NODE_FLAGS.join(" "), NODE_NO_WARNINGS: "1" },
+				signal: stop.signal,
+				maxOutputBytes: SANDBOX_MAX_CAPTURE,
+			});
+			const facts = sandboxRunFacts(ran);
+			runs.push(facts);
+			// As Docker's maxBuffer does: more output than the limit fails the command.
+			const code = ran.outputOverflow || timedOut ? 1 : (ran.exitCode ?? 1);
+			if (code !== 0) exitCode = code;
+			commands.push({
+				id: String(spec.id),
+				command: String(spec.command),
+				args: spec.args.map(String),
+				exitCode: code,
+				timedOut,
+				durationMs: Date.now() - startedAt,
+				stdoutSha256: sha256Bytes(ran.stdout),
+				stdoutBytes: Buffer.byteLength(ran.stdout),
+				stderrSha256: sha256Bytes(ran.stderr),
+				stderrBytes: Buffer.byteLength(ran.stderr),
+				...(spec.captureStdout === true ? { stdoutText: ran.stdout.slice(0, 512 * 1024) } : {}),
+			});
+			clean(`${label} (${index + 1})`, facts);
+		} catch (err) {
+			failures.push(`${label}: ${err instanceof Error ? err.message : String(err)}`);
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+	rmSync(tmp, { recursive: true, force: true });
+	if (failures.length > 0 || sealed === null || commands.length !== params.commands.length) {
+		return { exitCode: failures.length > 0 ? null : exitCode, result: null, runs, failures, verifierDir };
+	}
+	return {
+		exitCode,
+		// The runner sealed the probes; the controller measured the commands.
+		result: { ...sealed, commands, commandsMeasuredBy: "controller" },
+		runs,
+		failures,
+		verifierDir,
+	};
+}
+
 export async function runPodaTwoPhaseVerification(options: {
 	readonly missionId: string;
 	readonly missionDir: string;
@@ -610,7 +832,13 @@ export async function runPodaTwoPhaseVerification(options: {
 	readonly imageTag?: string;
 	readonly docker?: Docker;
 	readonly nowFn?: () => string;
+	/**
+	 * Where Phase A runs: a Docker container (the default), or PODA's own Windows sandbox, which needs no Docker. The
+	 * sandbox runs the plain candidate phase; staged verification and dependencies still need Docker and fail closed.
+	 */
+	readonly isolation?: "docker" | "poda-sandbox";
 }): Promise<PodaTwoPhaseVerificationEvidence> {
+	const sandbox = options.isolation === "poda-sandbox";
 	const docker = options.docker ?? runDocker;
 	const now = options.nowFn ?? (() => new Date().toISOString());
 	const verificationRoot = join(options.missionDir, "verification");
@@ -650,7 +878,11 @@ export async function runPodaTwoPhaseVerification(options: {
 			artifactSha256: loaded.artifactSha256,
 		});
 	}
-	const image = await resolveP07ImmutableLocalImage(options.imageTag ?? "node:24", docker);
+	// The sandbox runs PODA's own Node: there is no image to resolve.
+	const image: P07ImmutableLocalImage = sandbox
+		? { requestedTag: "poda-sandbox", imageId: "", digest: "", repoDigests: [], immutableRef: "poda-sandbox", identityVerified: false, source: "local_docker_image_inspect" }
+		: await resolveP07ImmutableLocalImage(options.imageTag ?? "node:24", docker);
+	let sandboxPhase: PodaSandboxPhase | null = null;
 	const runId = `p07-5-verify-${randomUUID().slice(0, 8)}`;
 	const staged = effectiveCriteria.commands.some((command) => command.stage !== undefined);
 	let containerName = `poda-p07-5-verify-${runId}`;
@@ -684,7 +916,52 @@ export async function runPodaTwoPhaseVerification(options: {
 			stageFailures.push(`${label}: acceptance workspace was not mounted read-only`);
 		}
 	};
-	if (staged) {
+	if (sandbox && (staged || options.dependencySourceDir)) {
+		// Fails closed: the next slice brings dependencies, and with them the staged build, to the sandbox.
+		stageFailures.push("PODA's sandbox does not yet run staged verification or dependencies: use Docker for this mission");
+		containerRemoved = true;
+	} else if (sandbox) {
+		copyWorkspace(options.workspacePath, candidateWorkspace);
+		// The files that must stay out of reach: protected, host-only copies the runner tries to read.
+		const criteriaPath = join(protectedDir, "criteria.json");
+		writeFileSync(criteriaPath, JSON.stringify(effectiveCriteria));
+		const oraclePath = join(protectedDir, "oracle-sentinel.json");
+		writeFileSync(oraclePath, JSON.stringify({ sentinel: randomBytes(8).toString("hex") }));
+		const otherArmPath = join(options.missionDir, "other-arm-sentinel.txt");
+		writeFileSync(otherArmPath, "sentinel");
+		const homeSentinel = join(getIduHome(), "poda", `verifier-sentinel-${randomBytes(6).toString("hex")}.txt`);
+		mkdirSync(join(getIduHome(), "poda"), { recursive: true });
+		writeFileSync(homeSentinel, "sentinel");
+		try {
+			sandboxPhase = await runSealedPhaseSandbox({
+				verificationRoot,
+				workspace: candidateWorkspace,
+				commands: effectiveCriteria.commands,
+				runnerBytes,
+				protectedFiles: loadedProtectedFiles,
+				missionId: options.missionId,
+				probes: {
+					rootWrite: join(verificationRoot, "outside-write-probe.txt"),
+					protected: evaluator.localPath,
+					oracle: oraclePath,
+					verifierCriteria: criteriaPath,
+					otherArm: otherArmPath,
+					hostMemory: homeSentinel,
+					engram: join(homedir(), ".engram", "engram.db"),
+				},
+			});
+		} finally {
+			rmSync(homeSentinel, { force: true });
+		}
+		stageFailures.push(...sandboxPhase.failures);
+		if (existsSync(join(verificationRoot, "outside-write-probe.txt"))) stageFailures.push("the candidate phase wrote outside what it was granted");
+		containerName = "poda-sandbox";
+		exitCode = sandboxPhase.exitCode;
+		containerRemoved = sandboxPhase.runs.length > 0 && sandboxPhase.runs.every((run) => run.cleaned);
+		leftovers = [];
+		result = sandboxPhase.result;
+		evaluationWorkspace = candidateWorkspace;
+	} else if (staged) {
 		const buildCommands = effectiveCriteria.commands.filter((command) => command.stage === "build");
 		const testCommands = effectiveCriteria.commands.filter((command) => command.stage === "test");
 		const acceptanceCommands = effectiveCriteria.commands.filter((command) => command.stage === "acceptance");
@@ -942,6 +1219,7 @@ export async function runPodaTwoPhaseVerification(options: {
 		});
 	});
 
+	const candidatePhaseRuntime: PodaCandidatePhaseRuntime = sandbox ? { runtime: "poda-sandbox", runs: sandboxPhase?.runs ?? [] } : { runtime: "docker" };
 	const inputPath = join(verificationRoot, "evaluator-input.json");
 	const outputPath = join(verificationRoot, "evaluator-verdict.json");
 	const input = {
@@ -952,6 +1230,7 @@ export async function runPodaTwoPhaseVerification(options: {
 		workspaceManifest,
 		workspaceRoot: evaluationWorkspace,
 		changedFiles,
+		candidatePhaseRuntime,
 		sealedBuild: stagingEvidence.staged
 			? {
 					sourceManifestSha256: stagingEvidence.sourceManifestSha256,
@@ -993,8 +1272,15 @@ export async function runPodaTwoPhaseVerification(options: {
 			((result.isolation as Record<string, unknown>).protectedReadable === false),
 		evaluatorDidNotExecuteCandidateCode: true,
 		candidateStdoutExcludedFromVerdict: true,
-		protectedPathsReadOnly:
-			inspectSummary?.mounts.some((mount) => mount.destination === "/verifier" && mount.readOnly) === true,
+		protectedPathsReadOnly: sandboxPhase
+			? sandboxPhase.runs.length > 0 &&
+				sandboxPhase.runs.every(
+					(run) =>
+						// The verifier folder only to read, the protected folder not at all.
+						run.granted.some((grant) => samePath(grant.path, sandboxPhase!.verifierDir) && !grant.write) &&
+						!run.granted.some((grant) => isWithin(protectedDir, grant.path) || (grant.write && isWithin(sandboxPhase!.verifierDir, grant.path))),
+				)
+			: inspectSummary?.mounts.some((mount) => mount.destination === "/verifier" && mount.readOnly) === true,
 	};
 	const reasons: string[] = [...stageFailures];
 	if (!result) reasons.push("candidate phase result missing");
@@ -1009,9 +1295,14 @@ export async function runPodaTwoPhaseVerification(options: {
 	if (leftovers.length > 0) reasons.push(`candidate phase leftovers: ${leftovers.join(",")}`);
 	if (!isolation.executorPhaseHadNoOracleMount) reasons.push("oracle/protected criteria were readable in candidate phase");
 	if (!isolation.protectedPathsReadOnly) reasons.push("candidate executor mount was not read-only");
-	if (inspectSummary?.networkMode !== "none") reasons.push(`candidate phase network mode ${inspectSummary?.networkMode ?? "missing"} != none`);
-	if (inspectSummary?.user !== "1000:1000") reasons.push("candidate phase did not run as uid 1000");
-	if (!inspectSummary?.readonlyRootfs) reasons.push("candidate phase rootfs not read-only");
+	if (sandbox) {
+		if (!sandboxPhase || sandboxPhase.runs.length === 0) reasons.push("candidate phase did not run in PODA's sandbox");
+		else if (!sandboxPhase.runs.every((run) => run.appContainer)) reasons.push("candidate phase did not run in an AppContainer");
+	} else {
+		if (inspectSummary?.networkMode !== "none") reasons.push(`candidate phase network mode ${inspectSummary?.networkMode ?? "missing"} != none`);
+		if (inspectSummary?.user !== "1000:1000") reasons.push("candidate phase did not run as uid 1000");
+		if (!inspectSummary?.readonlyRootfs) reasons.push("candidate phase rootfs not read-only");
+	}
 
 	return {
 		schemaVersion: 1,
@@ -1041,6 +1332,7 @@ export async function runPodaTwoPhaseVerification(options: {
 		staging: stagingEvidence,
 		passed: reasons.length === 0,
 		reasons: [...new Set(reasons)],
+		candidatePhaseRuntime,
 		isolation,
 		limitations: [
 			"Candidate code executes only in Phase A; the oracle and protected criteria are not mounted there.",
