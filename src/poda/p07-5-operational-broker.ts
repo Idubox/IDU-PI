@@ -1456,7 +1456,8 @@ function armDeadline() {
     cancelReason = 'deadline';
     stopInFlight('deadline');
     writeStatus();
-  }, Math.max(0, CONFIG.deadlineEpochMs - Date.now())).unref();
+    // Node waits at most 2^31-1 ms; a longer wait would fire at once, again and again.
+  }, Math.min(2147483647, Math.max(0, CONFIG.deadlineEpochMs - Date.now()))).unref();
 }
 armDeadline();
 
