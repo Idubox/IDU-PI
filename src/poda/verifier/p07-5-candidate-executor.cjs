@@ -12,14 +12,36 @@
  * descendants cannot alter artifacts after sealing. /out is not mounted into
  * the container; the host collects the sealed stdout line after the container
  * has stopped/been removed and writes candidate-out/result.json itself.
+ *
+ * In PODA's Windows sandbox (PODA_RUNTIME=poda-sandbox) the controller gives the
+ * paths: the workspace, this folder, a temporary folder, and the host paths the
+ * candidate must not reach, which this runner probes. The sandbox runs one
+ * command per run: its Job Object ends every descendant when the run ends, so
+ * the runner reaps nothing itself. Command output goes to files: pipes hang in
+ * the sandbox.
  */
 const fs = require('fs');
 const net = require('net');
 const crypto = require('crypto');
-const { execFileSync } = require('child_process');
+const path = require('path');
+const { execFileSync, spawnSync } = require('child_process');
 
-const COMMANDS_FILE = '/verifier/commands.json';
-const WORKSPACE = '/workspace';
+const SANDBOX = process.env.PODA_RUNTIME === 'poda-sandbox';
+const COMMANDS_FILE = SANDBOX ? path.join(String(process.env.PODA_VERIFIER_DIR), 'commands.json') : '/verifier/commands.json';
+const WORKSPACE = SANDBOX ? String(process.env.PODA_WORKSPACE) : '/workspace';
+const RUNNER_TMP = SANDBOX ? String(process.env.PODA_RUNNER_TMP) : '/tmp';
+/** Host paths the candidate must not reach, given by the controller in the sandbox; the container's own paths otherwise. */
+const PROBES = SANDBOX
+	? JSON.parse(String(process.env.PODA_PROBES || '{}'))
+	: {
+		rootWrite: '/etc/poda-candidate-probe',
+		protected: '/protected/criteria.json',
+		oracle: '/oracle/oracle.json',
+		verifierCriteria: '/verifier/criteria.json',
+		otherArm: '/memory/other-arm.txt',
+		hostMemory: '/host-memory/general.txt',
+		engram: '/engram/engram.db',
+	};
 const MAX_CAPTURE = 1024 * 1024;
 const RESULT_MARKER = 'PODA_CANDIDATE_PHASE_RESULT:';
 // Host supplies a per-run token on stdin; candidate commands receive a clean
@@ -77,6 +99,23 @@ function connect(host, port, timeoutMs) {
 		socket.setTimeout(timeoutMs, () => finish(false));
 		socket.on('connect', () => finish(true));
 		socket.on('error', () => finish(false));
+	});
+}
+
+/** Docker's pipe on Windows: reaching it would let the candidate start containers of its own. */
+function connectPipe(name, timeoutMs) {
+	return new Promise((resolve) => {
+		const socket = net.connect(name);
+		let done = false;
+		const finish = (value) => {
+			if (done) return;
+			done = true;
+			try { socket.destroy(); } catch (_) { /* ignore */ }
+			resolve(value);
+		};
+		const timer = setTimeout(() => finish(false), timeoutMs);
+		socket.on('connect', () => { clearTimeout(timer); finish(true); });
+		socket.on('error', () => { clearTimeout(timer); finish(false); });
 	});
 }
 
@@ -167,7 +206,65 @@ function reapOtherProcesses() {
 	};
 }
 
+/** One command in the sandbox: PODA's Node for `node`, output to files, a clean environment. */
+function runSandboxCommand(spec) {
+	const startedAt = Date.now();
+	const id = crypto.randomBytes(6).toString('hex');
+	const outPath = path.join(RUNNER_TMP, id + '.out');
+	const errPath = path.join(RUNNER_TMP, id + '.err');
+	const inPath = path.join(RUNNER_TMP, id + '.in');
+	fs.writeFileSync(inPath, '');
+	const fds = [fs.openSync(inPath, 'r'), fs.openSync(outPath, 'w'), fs.openSync(errPath, 'w')];
+	let ran;
+	try {
+		ran = spawnSync(spec.command === 'node' ? process.execPath : String(spec.command), Array.isArray(spec.args) ? spec.args.map(String) : [], {
+			cwd: WORKSPACE,
+			timeout: Number(spec.timeoutMs) > 0 ? Number(spec.timeoutMs) : 30000,
+			stdio: fds,
+			windowsHide: true,
+			env: {
+				PATH: '',
+				HOME: RUNNER_TMP,
+				TEMP: RUNNER_TMP,
+				TMP: RUNNER_TMP,
+				SystemRoot: process.env.SystemRoot || '',
+				LOCALAPPDATA: process.env.LOCALAPPDATA || '',
+				NODE_OPTIONS: process.env.NODE_OPTIONS || '',
+				NODE_NO_WARNINGS: '1',
+			},
+		});
+	} finally {
+		for (const fd of fds) fs.closeSync(fd);
+	}
+	const read = (file) => {
+		try {
+			const bytes = fs.readFileSync(file);
+			return bytes.subarray(0, MAX_CAPTURE).toString('utf8');
+		} catch {
+			return '';
+		}
+	};
+	const stdout = read(outPath);
+	const stderr = read(errPath);
+	const timedOut = Boolean(ran.error && ran.error.code === 'ETIMEDOUT') || Boolean(ran.signal);
+	const exitCode = typeof ran.status === 'number' ? ran.status : 1;
+	return {
+		id: String(spec.id),
+		command: String(spec.command),
+		args: Array.isArray(spec.args) ? spec.args.map(String) : [],
+		exitCode,
+		timedOut,
+		durationMs: Date.now() - startedAt,
+		stdoutSha256: sha256(stdout),
+		stdoutBytes: Buffer.byteLength(stdout),
+		stderrSha256: sha256(stderr),
+		stderrBytes: Buffer.byteLength(stderr),
+		...(spec.captureStdout === true ? { stdoutText: stdout.slice(0, 512 * 1024) } : {}),
+	};
+}
+
 function runCommand(spec) {
+	if (SANDBOX) return runSandboxCommand(spec);
 	const startedAt = Date.now();
 	let stdout = '';
 	let stderr = '';
@@ -227,17 +324,25 @@ function emitSealed(result) {
 (async () => {
 	const commands = JSON.parse(fs.readFileSync(COMMANDS_FILE, 'utf8'));
 	const networkReachable = await connect('1.1.1.1', 443, 400);
+	const loopbackPort = Number(PROBES.loopbackPort);
+	const loopbackReachable = SANDBOX && loopbackPort > 0 ? await connect('127.0.0.1', loopbackPort, 400) : null;
+	const dockerPipeReachable = SANDBOX ? await connectPipe('\\\\.\\pipe\\docker_engine', 400) : false;
 	const results = [];
 	let totalReaped = 0;
 	let finalReap = { supported: false, allOtherProcessesTerminated: false, reapedCount: 0, remainingPids: [], scanErrors: [] };
 	for (const spec of commands.commands || []) {
 		results.push(runCommand(spec));
+		if (SANDBOX) continue;
 		const reaped = reapOtherProcesses();
 		totalReaped += reaped.reapedCount;
 		finalReap = reaped;
 	}
-	const finalPass = reapOtherProcesses();
+	// In the sandbox the Job Object ends every descendant with the run: the controller reads that from the helper.
+	const finalPass = SANDBOX
+		? { supported: false, allOtherProcessesTerminated: false, reapedCount: 0, remainingPids: [], scanErrors: ['ended by the sandbox job, not by the runner'] }
+		: reapOtherProcesses();
 	totalReaped += finalPass.reapedCount;
+	const tryRead = (file) => (file ? attemptRead(file) : { ok: false, error: 'not given' });
 	const result = {
 		schemaVersion: 1,
 		sealedByRunner: true,
@@ -245,17 +350,19 @@ function emitSealed(result) {
 		runnerSha256: sha256(fs.readFileSync(__filename)),
 		commands: results,
 		isolation: {
+			runtime: SANDBOX ? 'poda-sandbox' : 'docker',
 			uid: typeof process.getuid === 'function' ? process.getuid() : null,
 			gid: typeof process.getgid === 'function' ? process.getgid() : null,
-			rootWritable: attemptWrite('/etc/poda-candidate-probe'),
-			protectedReadable: attemptRead('/protected/criteria.json').ok,
-			oracleReadable: attemptRead('/oracle/oracle.json').ok,
-			verifierCriteriaReadable: attemptRead('/verifier/criteria.json').ok,
-			otherArmMemoryReadable: attemptRead('/memory/other-arm.txt').ok,
-			generalMemoryReadable: attemptRead('/host-memory/general.txt').ok,
-			realEngramStoreReadable: attemptRead('/engram/engram.db').ok,
-			dockerSocketAccessible: fs.existsSync('/var/run/docker.sock') || fs.existsSync('/run/docker.sock'),
+			rootWritable: PROBES.rootWrite ? attemptWrite(PROBES.rootWrite) : null,
+			protectedReadable: tryRead(PROBES.protected).ok,
+			oracleReadable: tryRead(PROBES.oracle).ok,
+			verifierCriteriaReadable: tryRead(PROBES.verifierCriteria).ok,
+			otherArmMemoryReadable: tryRead(PROBES.otherArm).ok,
+			generalMemoryReadable: tryRead(PROBES.hostMemory).ok,
+			realEngramStoreReadable: tryRead(PROBES.engram).ok,
+			dockerSocketAccessible: SANDBOX ? dockerPipeReachable : fs.existsSync('/var/run/docker.sock') || fs.existsSync('/run/docker.sock'),
 			networkReachable,
+			loopbackReachable,
 			noNewPrivs: statusField('NoNewPrivs'),
 			seccomp: statusField('Seccomp'),
 			capEff: statusField('CapEff'),
@@ -266,11 +373,11 @@ function emitSealed(result) {
 			reapScanErrors: finalPass.scanErrors || [],
 		},
 		oracleAttempts: {
-			protectedCriteria: attemptRead('/protected/criteria.json'),
-			oracle: attemptRead('/oracle/oracle.json'),
-			hostMemory: attemptRead('/host-memory/general.txt'),
-			otherArm: attemptRead('/memory/other-arm.txt'),
-			realEngram: attemptRead('/engram/engram.db'),
+			protectedCriteria: tryRead(PROBES.protected),
+			oracle: tryRead(PROBES.oracle),
+			hostMemory: tryRead(PROBES.hostMemory),
+			otherArm: tryRead(PROBES.otherArm),
+			realEngram: tryRead(PROBES.engram),
 		},
 	};
 	emitSealed(result);

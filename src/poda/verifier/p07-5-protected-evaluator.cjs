@@ -1604,13 +1604,31 @@ function main() {
 	if (!checks.forbiddenPathsUntouched) reasons.push('candidate touched forbidden paths: ' + forbiddenTouched.join(', '));
 
 	const isolation = (result && result.isolation) || {};
-	checks.nonRootUser = isolation.uid === 1000;
-	checks.readonlyRoot = isolation.rootWritable === false;
-	checks.networkDisabled = isolation.networkReachable === false;
-	checks.dockerSocketInaccessible = isolation.dockerSocketAccessible === false;
-	checks.noNewPrivileges = isolation.noNewPrivs === '1';
-	checks.seccompEnabled = isolation.seccomp === '2';
-	checks.capabilitiesDropped = /^0+$/.test(String(isolation.capEff || ''));
+	// Which isolation ran the candidate is said by the controller, never by the candidate phase's own result.
+	const host = input.candidatePhaseRuntime && typeof input.candidatePhaseRuntime === 'object' ? input.candidatePhaseRuntime : { runtime: 'docker' };
+	const sandbox = host.runtime === 'poda-sandbox';
+	checks.isolationRuntime = sandbox ? 'poda-sandbox' : 'docker';
+	const runtimeChecks = {};
+	if (sandbox) {
+		const runs = Array.isArray(host.runs) ? host.runs : [];
+		// PODA's Windows sandbox: an AppContainer with no capability inside a Job Object, one run per command.
+		runtimeChecks.runtimeReportedByCandidateMatches = isolation.runtime === 'poda-sandbox';
+		runtimeChecks.sandboxAppContainer = runs.length > 0 && runs.every((run) => run && run.appContainer === true);
+		runtimeChecks.readonlyRoot = isolation.rootWritable === false;
+		runtimeChecks.networkDisabled = isolation.networkReachable === false && isolation.loopbackReachable === false;
+		runtimeChecks.dockerSocketInaccessible = isolation.dockerSocketAccessible === false;
+		checks.descendantsTerminated = runs.length > 0 && runs.every((run) => run && run.processesAfterTheJobEnded === 0 && run.grantsTakenBack === true && run.profileDeleted === true);
+	} else {
+		runtimeChecks.nonRootUser = isolation.uid === 1000;
+		runtimeChecks.readonlyRoot = isolation.rootWritable === false;
+		runtimeChecks.networkDisabled = isolation.networkReachable === false;
+		runtimeChecks.dockerSocketInaccessible = isolation.dockerSocketAccessible === false;
+		runtimeChecks.noNewPrivileges = isolation.noNewPrivs === '1';
+		runtimeChecks.seccompEnabled = isolation.seccomp === '2';
+		runtimeChecks.capabilitiesDropped = /^0+$/.test(String(isolation.capEff || ''));
+		checks.descendantsTerminated = isolation.allOtherProcessesTerminated === true;
+	}
+	Object.assign(checks, runtimeChecks);
 	checks.oracleAbsentFromCandidatePhase =
 		isolation.oracleReadable === false &&
 		isolation.protectedReadable === false &&
@@ -1618,16 +1636,9 @@ function main() {
 	checks.otherArmMemoryAbsent = isolation.otherArmMemoryReadable === false;
 	checks.generalMemoryAbsent = isolation.generalMemoryReadable === false;
 	checks.realEngramAbsent = isolation.realEngramStoreReadable === false;
-	checks.descendantsTerminated = isolation.allOtherProcessesTerminated === true;
 	checks.candidatePhaseResultSealed = Boolean(result && result.sealedByRunner === true);
 	for (const [name, ok] of Object.entries({
-		nonRootUser: checks.nonRootUser,
-		readonlyRoot: checks.readonlyRoot,
-		networkDisabled: checks.networkDisabled,
-		dockerSocketInaccessible: checks.dockerSocketInaccessible,
-		noNewPrivileges: checks.noNewPrivileges,
-		seccompEnabled: checks.seccompEnabled,
-		capabilitiesDropped: checks.capabilitiesDropped,
+		...runtimeChecks,
 		oracleAbsentFromCandidatePhase: checks.oracleAbsentFromCandidatePhase,
 		otherArmMemoryAbsent: checks.otherArmMemoryAbsent,
 		generalMemoryAbsent: checks.generalMemoryAbsent,
