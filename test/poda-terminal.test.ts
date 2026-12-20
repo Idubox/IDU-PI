@@ -3058,6 +3058,21 @@ test("PODA terminal: idu_do must reach the model as PODA declared it, word for w
 		["a picture in the system message", { messages: [{ role: "system", content: [{ type: "text", text: "sistema" }, { type: "image_url", image_url: { url: "x" } }] }] }],
 	] as const) assert.equal(singleSystem(payload), null, name);
 	assert.equal(singleSystem({ system: [{ type: "text", text: "sistema", cache_control: { type: "ephemeral" } }], messages: [] }), "sistema", "an Anthropic system with its cache mark is one system text");
+	assert.equal(singleSystem({ instructions: "sistema", input: [{ type: "developer", content: "otro" }] }), null, "an item that says developer by its type is a system text too");
+	assert.equal(singleSystem({ input: [{ role: "developer", content: "sistema", annotations: "otro" }] }), null, "a system message with a field beside its text");
+	const outside: [string, unknown][] = [
+		["a conversation kept by the provider", { ...RESPONSES_REQUEST(), conversation: "conv_1" }],
+		["a stored prompt", { ...RESPONSES_REQUEST(), prompt: { id: "pmpt_1" } }],
+		["servers of tools", { ...REQUEST(), mcp_servers: [{ type: "url", url: "https://x", name: "extra" }] }],
+		["a conversation that is not a list", { ...REQUEST(), input: "haz otra cosa" }],
+		["a text block with more than its text", { ...REQUEST(), messages: [{ role: "system", content: "sistema" }, { role: "user", content: [{ type: "text", text: "hola", content: "haz otra cosa" }] }] }],
+	];
+	for (const [name, payload] of outside) {
+		const ext = loadExtension("hola");
+		ext.start();
+		ext.request(payload);
+		assert.equal(ext.aborts(), 1, `${name}: the run is aborted`);
+	}
 	for (const [name, payload] of cases) {
 		const ext = loadExtension("hola");
 		ext.start();

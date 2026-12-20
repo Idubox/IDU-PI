@@ -132,7 +132,7 @@ function declaredTools(payload: unknown): unknown[] {
 /** The system prompt of a request, to tell whether something changed it between requests. */
 export function payloadSystem(payload: unknown): string {
 	if (!isRecord(payload)) return "";
-	const first = (list: unknown): unknown => (Array.isArray(list) ? list.filter((message) => isRecord(message) && ["system", "developer"].includes(String(message.role))) : null);
+	const first = (list: unknown): unknown => (Array.isArray(list) ? list.filter((message) => isRecord(message) && ["system", "developer"].includes(roleOf(message))) : null);
 	return JSON.stringify([payload.system ?? null, payload.instructions ?? null, first(payload.messages), first(payload.input)]);
 }
 
@@ -165,33 +165,45 @@ interface Message {
 }
 
 /** The conversation of a request, whatever its shape. Null when the shape is unknown: then nothing can be said and it is refused. */
+/**
+ * Fields of a request that bring the model context from somewhere this check cannot read: a conversation kept by the provider, a
+ * stored prompt, servers of tools, documents, or the conversation and system of other providers. Pi's requests, as its
+ * extension sees them, carry none of them: Pi adds `previous_response_id` only after this hook, on a socket it continues.
+ */
+const OUTSIDE_CONTEXT = ["conversation", "previous_response_id", "prompt", "mcp_servers", "tool_resources", "container", "documents", "attachments", "preamble", "system_prompt", "systemPrompt", "developer_instructions", "contents"];
+
+/** The role of an item of the conversation: its role, or its type when it has no role. The same rule for every check. */
+const roleOf = (item: Record<string, unknown>): string => (typeof item.role === "string" ? item.role : typeof item.type === "string" ? item.type : "?");
+
 export function payloadMessages(payload: unknown): Message[] | null {
 	if (!isRecord(payload)) return null;
-	// Two conversations in one request: one of them would go unchecked.
+	if (OUTSIDE_CONTEXT.some((field) => payload[field] !== undefined && payload[field] !== null)) return null;
+	// Two conversations in one request, or one in a shape that is not a list: one of them would go unchecked.
 	if (Array.isArray(payload.messages) && Array.isArray(payload.input)) return null;
+	if ((payload.messages !== undefined && !Array.isArray(payload.messages)) || (payload.input !== undefined && !Array.isArray(payload.input))) return null;
 	const list = Array.isArray(payload.messages) ? payload.messages : Array.isArray(payload.input) ? payload.input : null;
 	if (!list) return null;
 	const messages: Message[] = [];
 	for (const item of list) {
 		if (!isRecord(item)) return null;
-		const role = typeof item.role === "string" ? item.role : typeof item.type === "string" ? item.type : "?";
+		const role = roleOf(item);
 		if (role === "system" || role === "developer") continue;
 		const content = item.content;
 		const blocks = Array.isArray(content) ? content.filter(isRecord) : [];
 		const text = textOf(content) || (typeof item.output === "string" ? item.output : "");
-		const onlyText = typeof content === "string" || (blocks.length === (Array.isArray(content) ? content.length : 0) && blocks.every((block) => block.type === "text" || block.type === "input_text"));
+		const onlyText = typeof content === "string" || (Array.isArray(content) && onlyTextBlocks(content));
 		const onlyToolResults = blocks.length > 0 && blocks.every((block) => block.type === "tool_result");
 		messages.push({ role, text, onlyText, onlyToolResults, raw: JSON.stringify(item), item });
 	}
 	return messages;
 }
 
-/** The text of a content, whatever its shape: a string, or blocks of text, of output or of tool results. */
-/** Blocks that are text and nothing else beside it but a cache mark: what a system prompt is made of. */
+/** Blocks that are text and nothing else beside it but a cache mark: what a system prompt or PODA's message is made of. */
 function onlyTextBlocks(blocks: unknown[]): boolean {
 	return blocks.every((block) => isRecord(block) && (block.type === "text" || block.type === "input_text") && typeof block.text === "string" && Object.keys(block).every((key) => key === "type" || key === "text" || (key === "cache_control" && plainCacheControl(block.cache_control))));
 }
 
+/** The text of a content, whatever its shape: a string, or blocks of text, of output or of tool results. */
 export function textOf(content: unknown): string {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
@@ -221,7 +233,11 @@ export function singleSystem(payload: unknown): string | null {
 		if (!Array.isArray(list)) continue;
 		// Only an item that is exactly Pi's declaration of tools is not a system text: anything else that calls itself one is read.
 		for (const message of list) {
-			if (!isRecord(message) || (isToolsItem(message) && toolsOfItem(message) !== null) || (message.role !== "system" && message.role !== "developer")) continue;
+			if (!isRecord(message) || (isToolsItem(message) && toolsOfItem(message) !== null)) continue;
+			const role = roleOf(message);
+			if (role !== "system" && role !== "developer") continue;
+			// A system message says its role, perhaps its type, and its text: any other field could say more.
+			if (Object.keys(message).some((key) => key !== "role" && key !== "type" && key !== "content")) return null;
 			if (typeof message.content !== "string" && !(Array.isArray(message.content) && onlyTextBlocks(message.content))) return null;
 			found.push(textOf(message.content));
 		}
