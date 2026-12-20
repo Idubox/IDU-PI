@@ -444,7 +444,9 @@ interface TextOverlay {
 }
 
 /** One frame of the PODA splash, exactly `width` columns wide and `DUCK_ROWS` rows tall. */
-export function buildSplash(width: number, elapsedMs: number): readonly (readonly DuckCell[])[] {
+export function buildSplash(columns: number, elapsedMs: number): readonly (readonly DuckCell[])[] {
+	// Whole columns only: a terminal has no half column.
+	const width = Number.isFinite(columns) ? Math.max(0, Math.floor(columns)) : 0;
 	const scale = splashScale(width);
 	if (scale === null) return [];
 

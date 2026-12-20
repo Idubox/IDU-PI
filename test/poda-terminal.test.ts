@@ -1367,6 +1367,7 @@ test("PODA terminal: the crest ring sweeps in, the wing lifts, PODA reveals left
 	assert.equal(splashScale(DUCK_WIDTH), 0);
 	assert.equal(splashScale(DUCK_WIDTH - 1), null);
 	assert.deepEqual(buildSplash(DUCK_WIDTH - 1, 0), []);
+	assert.ok(buildSplash(DUCK_WIDTH + 0.5, 1000).every((row) => row.length === DUCK_WIDTH), "a fractional width is a whole one");
 	assert.equal(splashWidth(94), DUCK_WIDTH + gap + lettersWidth(3));
 	assert.equal(splashWidth(80), DUCK_WIDTH + gap + lettersWidth(2));
 	assert.equal(splashWidth(62), DUCK_WIDTH + gap + lettersWidth(1));
