@@ -516,7 +516,7 @@ function runScenario(name, scenario, candidatePath, workerPath, observationPath)
 				detached: process.platform !== 'win32',
 				windowsHide: true,
 			});
-		} catch (_) {
+		} catch (setupError) {
 			closeFds();
 			removeIo();
 			resolve({
@@ -532,6 +532,8 @@ function runScenario(name, scenario, candidatePath, workerPath, observationPath)
 					stderrBytes: 0,
 					structuredResultMarkers: 0,
 					workerTokenMatched: false,
+					// For the operator only: never part of the verdict.
+					stderrTail: 'the worker could not be started: ' + String((setupError && setupError.message) || setupError).slice(0, 300),
 				},
 			});
 			return;
