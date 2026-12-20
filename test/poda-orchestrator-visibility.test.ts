@@ -128,8 +128,9 @@ test("orchestrator: whatever its session shows on screen is hidden when it holds
 	];
 	const port = idupiOrchestratorPort({ launcher: () => ({ command: process.execPath, args: ["-e", `for (const l of ${JSON.stringify(script)}) console.log(l)`] }) });
 	const call = port.send({ config: { cli: "claude", profile: "principal", model: "sonnet", effort: "auto" }, text: "hola", sessionId: null, workingDir: process.cwd(), onActivity: ({ text }) => void seen.push(text) });
-	await call.done;
-	assert.ok(seen.length > 0 && seen.every((line) => !line.includes("abcdefghijklmnopqrstuvwxyz123456")), seen.join("\n"));
+	const reply = await call.done;
+	// When nothing was seen, the reply says why: the CLI may not have started at all.
+	assert.ok(seen.length > 0 && seen.every((line) => !line.includes("abcdefghijklmnopqrstuvwxyz123456")), seen.join("\n") || `nothing seen: ${reply.text}`);
 });
 
 test("idu_do: the orchestrator knows from the start whether agents may write, and how the user allows it", async () => {
