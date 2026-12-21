@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -365,6 +366,85 @@ test("minimax, kimi, zai, and vercel: parse active quotas and inactive plans cle
 	assert.equal(vercel.balance?.unit, "usd");
 	assert.equal(vercel.balance?.remaining, 12.5);
 	assert.equal(vercel.spend?.total, 3.25);
+
+	const vercelPass = parseVercelCreditsPayload(
+		{
+			balance: "5",
+			total_used: "0.0745",
+			token_pass: {
+				granted: "5",
+				remaining: "4.9255",
+				resets_at: "2027-01-19T08:00:00.000Z",
+				window: { limit: "1", used: "0.25", resets_at: "2026-12-21T23:00:00.000Z" },
+			},
+		},
+		NOW,
+		"opencode-db",
+	);
+	assert.equal(vercelPass.source, "opencode-db");
+	assert.equal(vercelPass.balance?.remaining, 4.9255);
+	assert.equal(vercelPass.balance?.limit, 5);
+	assert.equal(vercelPass.windows[0]?.id, "5h");
+	assert.equal(vercelPass.windows[0]?.remainingPercent, 75);
+});
+
+test("readProviderQuotaReadings: prefers active opencode.db SQLite credentials over stale auth.json", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "idu-prov-sqlite-"));
+	try {
+		const opencodeDir = join(dir, ".local", "share", "opencode");
+		mkdirSync(opencodeDir, { recursive: true });
+		const req = createRequire(import.meta.url);
+		const { DatabaseSync } = req("node:sqlite") as {
+			DatabaseSync: new (p: string) => { exec: (sql: string) => void; prepare: (sql: string) => { run: (...args: unknown[]) => void }; close: () => void };
+		};
+		const db = new DatabaseSync(join(opencodeDir, "opencode.db"));
+		db.exec("CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, label TEXT, value TEXT, active INTEGER, time_updated INTEGER)");
+		const ins = db.prepare("INSERT INTO credential (id, integration_id, label, value, active, time_updated) VALUES (?, ?, ?, ?, ?, ?)");
+		ins.run("c1", "opencode-go", "Expired", JSON.stringify({ type: "api", key: "expired-db-key-0000" }), 0, 100);
+		ins.run("c2", "opencode-go", "Active", JSON.stringify({ type: "api", key: "active-db-go-key-11" }), 1, 200);
+		ins.run("c3", "vercel", "Vercel", JSON.stringify({ type: "key", key: "active-db-vc-key-22" }), 1, 200);
+		ins.run("c4", "opencode", "Default", JSON.stringify({ type: "oauth", access: "st_skip_me_333333" }), 1, 200);
+		db.close();
+		writeFileSync(join(opencodeDir, "auth.json"), JSON.stringify({ "opencode-go": { type: "api", key: "stale-json-key-9999" } }));
+
+		const auths: string[] = [];
+		const readings = await readProviderQuotaReadings({
+			homeDir: dir,
+			xdgDataHome: join(dir, ".local", "share"),
+			xdgConfigHome: join(dir, ".config"),
+			cachePath: join(dir, "cache.json"),
+			fresh: true,
+			now: NOW,
+			fetchImpl: async (url, init) => {
+				const headers = (init?.headers as Record<string, string>) ?? {};
+				auths.push(`${String(url)}|${headers.Authorization ?? ""}|${headers["User-Agent"] ?? ""}`);
+				if (String(url).includes("opencode.ai/zen/go/v1/usage")) {
+					if (headers.Authorization?.includes("active-db-go-key-11")) {
+						return new Response(JSON.stringify({ usage: { rolling: { status: "ok", percent: 0 }, monthly: { status: "rate-limited", percent: 100 } } }), { status: 200 });
+					}
+					return new Response(JSON.stringify({ error: { code: "api_key_expired" } }), { status: 401 });
+				}
+				if (String(url).includes("ai-gateway.vercel.sh/v1/credits")) {
+					return new Response(JSON.stringify({ balance: "5", total_used: "0.1", token_pass: { granted: "5", remaining: "4.9", window: { limit: "1", used: "0.1" } } }), { status: 200 });
+				}
+				return new Response("not found", { status: 404 });
+			},
+		});
+		const go = readings.find((r) => r.provider === "opencode-go")!;
+		assert.equal(go.source, "opencode-db");
+		assert.equal(go.unknownReason, null);
+		assert.equal(go.windows.find((w) => w.id === "month")?.remainingPercent, 0);
+		assert.equal(go.windows.find((w) => w.id === "month")?.status, "rate-limited");
+		const vc = readings.find((r) => r.provider === "vercel")!;
+		assert.equal(vc.source, "opencode-db");
+		assert.equal(vc.balance?.remaining, 4.9);
+		assert.equal(vc.windows[0]?.remainingPercent, 90);
+		assert.ok(auths.some((a) => a.includes("active-db-go-key-11") && a.endsWith("|opencode/1.0")));
+		assert.ok(!JSON.stringify(readings).includes("active-db-go-key-11"));
+		assert.ok(!readings.some((r) => r.provider === "opencode"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 test("idupiInfoPort().quota combines CLI quotas, provider readings, and PODA token totals", async () => {

@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { IDU_RUNTIME_DIR } from "./config-defaults.js";
@@ -29,7 +30,7 @@ const REASON_NO_QUOTA_DATA = "la respuesta no trajo datos de cuota";
 const REASON_NO_READER = "sin lector de cuota público para este proveedor";
 const REASON_NO_KEY = "sin clave utilizable";
 
-export type ProviderAuthSource = "poda-keys" | "opencode-auth" | "opencode-config" | "pi-auth" | "commandcode-auth" | "env";
+export type ProviderAuthSource = "poda-keys" | "opencode-db" | "opencode-auth" | "opencode-config" | "pi-auth" | "commandcode-auth" | "env";
 
 export interface ProviderQuotaWindow {
 	readonly id: string;
@@ -215,6 +216,62 @@ function readAuthObject(filePath: string): Record<string, unknown> | null {
 	}
 }
 
+interface SqliteCredentialRow {
+	readonly integration_id?: unknown;
+	readonly value?: unknown;
+	readonly active?: unknown;
+	readonly time_updated?: unknown;
+}
+
+const requireFromHere = createRequire(import.meta.url);
+
+/**
+ * Reads OpenCode v2's `credential` table read-only from `opencode.db`.
+ * OpenCode v2 keeps newly added/rotated keys (e.g. `opencode-go`, `vercel`) in
+ * SQLite and does not mirror them back into legacy `auth.json`.
+ */
+function readOpenCodeDbCredentials(dbPath: string): Array<{ provider: string; key: string }> {
+	if (!existsSync(dbPath)) return [];
+	let db: { prepare: (sql: string) => { all: () => SqliteCredentialRow[] }; close: () => void } | null = null;
+	try {
+		const sqlite = requireFromHere("node:sqlite") as {
+			DatabaseSync?: new (path: string, opts?: { readOnly?: boolean }) => {
+				prepare: (sql: string) => { all: () => SqliteCredentialRow[] };
+				close: () => void;
+			};
+		};
+		if (!sqlite.DatabaseSync) return [];
+		db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+		const rows = db
+			.prepare("SELECT integration_id, value, active, time_updated FROM credential WHERE integration_id IS NOT NULL ORDER BY COALESCE(active, 0) DESC, COALESCE(time_updated, 0) DESC")
+			.all();
+		const results: Array<{ provider: string; key: string }> = [];
+		for (const row of rows) {
+			if (typeof row.integration_id !== "string" || typeof row.value !== "string") continue;
+			const provider = row.integration_id.trim();
+			if (!provider || provider === "opencode") continue;
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(row.value);
+			} catch {
+				continue;
+			}
+			const key = extractSecretFromEntry(parsed);
+			if (key) results.push({ provider, key });
+		}
+		return results;
+	} catch {
+		// Older Node runtimes without node:sqlite or locked/older DB schemas fall back to auth.json.
+		return [];
+	} finally {
+		try {
+			db?.close();
+		} catch {
+			// Ignore close errors on read-only handle.
+		}
+	}
+}
+
 function discoverInternalKeys(options: ProviderQuotaDiscoveryOptions = {}): InternalProviderKey[] {
 	const home = options.homeDir ?? homedir();
 	const xdgData = options.xdgDataHome ?? (process.env.XDG_DATA_HOME || join(home, ".local", "share"));
@@ -287,6 +344,11 @@ function discoverInternalKeys(options: ProviderQuotaDiscoveryOptions = {}): Inte
 	const vercelKey = process.env.AI_GATEWAY_API_KEY?.trim();
 	if (vercelKey && vercelKey.length >= 8) {
 		add("vercel", "env", vercelKey);
+	}
+
+	// OpenCode v2 stores active/rotated credentials in SQLite `opencode.db` before legacy `auth.json`.
+	for (const cred of readOpenCodeDbCredentials(join(xdgData, "opencode", "opencode.db"))) {
+		add(cred.provider, "opencode-db", cred.key);
 	}
 
 	// OpenCode stores provider keys under XDG_DATA_HOME (or XDG_CONFIG_HOME on older builds).
@@ -662,23 +724,52 @@ export function parseZaiQuotaPayload(payload: unknown, now: number, provider = "
 
 // --------------------------------------------------------- Vercel AI Gateway
 
+function parseMoney(value: unknown): number | null {
+	const parsed = typeof value === "string" ? Number.parseFloat(value) : num(value);
+	return parsed !== null && Number.isFinite(parsed) ? parsed : null;
+}
+
 /** Parses `GET https://ai-gateway.vercel.sh/v1/credits`. */
 export function parseVercelCreditsPayload(payload: unknown, now: number, source: ProviderAuthSource = "env"): ProviderQuotaReading {
 	const ref: RegisteredProviderRef = { provider: "vercel", label: providerLabel("vercel"), source, hasLiveReader: true };
 	const root = asRecord(payload);
 	if (!root) return unknownReading(ref, REASON_NO_QUOTA_DATA, now);
-	const rawBal = typeof root.balance === "string" ? Number.parseFloat(root.balance) : num(root.balance);
-	const rawUsed = typeof root.total_used === "string" ? Number.parseFloat(root.total_used) : num(root.total_used);
-	const remaining = rawBal !== null && Number.isFinite(rawBal) ? roundMoney(rawBal) : null;
-	const used = rawUsed !== null && Number.isFinite(rawUsed) ? roundMoney(rawUsed) : null;
-	if (remaining === null && used === null) return unknownReading(ref, REASON_NO_QUOTA_DATA, now);
+	const tokenPass = asRecord(root.token_pass);
+	const rawBal = parseMoney(root.balance);
+	const rawUsed = parseMoney(root.total_used);
+	const passRemaining = parseMoney(tokenPass?.remaining);
+	const passGranted = parseMoney(tokenPass?.granted);
+	const remaining = passRemaining !== null ? roundMoney(passRemaining) : rawBal !== null ? roundMoney(rawBal) : null;
+	const used = rawUsed !== null ? roundMoney(rawUsed) : null;
+	const limit = passGranted !== null && passGranted > 0 ? roundMoney(passGranted) : null;
+	const windows: ProviderQuotaWindow[] = [];
+	const passWindow = asRecord(tokenPass?.window);
+	const winLimit = parseMoney(passWindow?.limit);
+	const winUsed = parseMoney(passWindow?.used);
+	if (winLimit !== null && winLimit > 0 && winUsed !== null && winUsed >= 0) {
+		const usedPercent = clampPercent((winUsed / winLimit) * 100);
+		windows.push({
+			id: "5h",
+			label: "5h",
+			remainingPercent: clampPercent(100 - usedPercent),
+			usedPercent,
+			resetsAt: resetIsoFromValue(passWindow?.resets_at ?? passWindow?.resetAt, now),
+		});
+	}
+	if (remaining === null && used === null && windows.length === 0) return unknownReading(ref, REASON_NO_QUOTA_DATA, now);
 	return {
 		provider: "vercel",
 		label: ref.label,
 		source,
 		billingModel: "api",
-		windows: [],
-		balance: { unit: "usd", remaining, used, limit: null },
+		windows,
+		balance: {
+			unit: "usd",
+			remaining,
+			used,
+			limit,
+			reset: resetIsoFromValue(tokenPass?.resets_at, now),
+		},
 		spend: used !== null ? { unit: "usd", daily: null, weekly: null, monthly: null, total: used } : null,
 		capturedAt: new Date(now).toISOString(),
 		stale: false,
@@ -728,8 +819,11 @@ function writeProviderQuotaCache(cachePath: string, readings: ProviderQuotaReadi
 	}
 }
 
-function httpErrorReason(status: number): string {
-	if (status === 401 || status === 403) return `${REASON_UNAUTHORIZED} (HTTP ${status})`;
+function httpErrorReason(status: number, body?: string): string {
+	if (status === 401 || status === 403) {
+		if (body && /api_key_expired/i.test(body)) return `clave expirada (HTTP ${status})`;
+		return `${REASON_UNAUTHORIZED} (HTTP ${status})`;
+	}
 	if (status === 404) return `${REASON_NOT_FOUND} (HTTP ${status})`;
 	return `${REASON_ENDPOINT} (HTTP ${status})`;
 }
@@ -783,11 +877,16 @@ async function fetchProviderReading(entry: InternalProviderKey, now: number, fet
 
 	let lastFailure: ProviderQuotaReading | null = null;
 	for (const candidate of entry.candidates) {
-		const headers = { Authorization: `Bearer ${candidate.key}`, Accept: "application/json" };
+		const headers: Record<string, string> = {
+			Authorization: `Bearer ${candidate.key}`,
+			Accept: "application/json",
+			...(entry.provider === "opencode-go" ? { "User-Agent": "opencode/1.0" } : {}),
+		};
 		try {
 			const res = await fetchImpl(endpoint, { headers, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
 			if (!res.ok) {
-				lastFailure = unknownReading({ ...entry, source: candidate.source }, httpErrorReason(res.status), now);
+				const errBody = res.status === 401 || res.status === 403 ? await res.text().catch(() => "") : "";
+				lastFailure = unknownReading({ ...entry, source: candidate.source }, httpErrorReason(res.status, errBody), now);
 				// Try another registered store when this copy of the key is stale or revoked.
 				if (res.status === 401 || res.status === 403) continue;
 				return lastFailure;
