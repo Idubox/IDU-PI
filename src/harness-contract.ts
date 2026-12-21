@@ -101,7 +101,7 @@ export const HARNESS_CLI_CONTRACTS: HarnessCliContract[] = [
 		bin: "qwen",
 		help: [["--help"]],
 		subcommands: [],
-		flags: ["--approval-mode", "--auth-type", "--exclude-tools", "--openai-base-url", "--session-id", "-m", "-o", "-p", "-r", "-y"],
+		flags: ["--allowed-mcp-server-names", "--approval-mode", "--auth-type", "--exclude-tools", "--extensions", "--openai-base-url", "--session-id", "-m", "-o", "-p", "-r", "-y"],
 	},
 	{
 		cases: ["mcode", "minimax-code"],
@@ -109,7 +109,7 @@ export const HARNESS_CLI_CONTRACTS: HarnessCliContract[] = [
 		bin: "mcode",
 		help: [["exec", "--help"]],
 		subcommands: ["exec"],
-		flags: ["--model", "--output-format", "--permission", "--session"],
+		flags: ["--config", "--model", "--output-format", "--permission", "--session"],
 	},
 	{
 		cases: ["antigravity", "agy"],
@@ -119,7 +119,7 @@ export const HARNESS_CLI_CONTRACTS: HarnessCliContract[] = [
 		subcommands: [],
 		flags: ["--conversation", "--dangerously-skip-permissions", "--model", "--output-format", "-p"],
 	},
-	{ cases: ["kimi", "kimi-code"], npm: null, bin: "kimi", help: [["--help"]], subcommands: [], flags: ["--output-format", "-S", "-m", "-p"] },
+	{ cases: ["kimi", "kimi-code"], npm: null, bin: "kimi", help: [["--help"]], subcommands: [], flags: ["--output-format", "--skills-dir", "-S", "-m", "-p"] },
 ];
 
 export function contractForPackage(npm: string): HarnessCliContract | undefined {

@@ -5,6 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { getIduHome } from "./config-defaults.js";
 import { canonicalHarnessName } from "./session-policy.js";
+import { linkDirWithoutReading, linkFileWithoutReading } from "./poda/terminal/clean-clis.js";
 import { ENGRAM_READ_ONLY_TOOLS_CSV } from "./worker-memory.js";
 import type { WorkerCapsuleManifest } from "./types.js";
 
@@ -82,8 +83,16 @@ export interface PrepareWorkerCapsuleOptions {
 export interface PreparedWorkerCapsule {
 	/** Ephemeral or session-scoped capsule directory under `<iduHome>/runtime/capsules/<id>`, when created. */
 	capsuleDir?: string;
-	/** Generated MCP config path for Pi / Gentle Shell / Claude (`--mcp-config`). */
+	/** Generated MCP config path for Pi / Gentle Shell / Claude / Antigravity (`--mcp-config`). */
 	mcpConfigPath?: string;
+	/** Generated harness config file path (e.g. mcode `--config`). */
+	capsuleConfigPath?: string;
+	/** Generated empty skills directory path (e.g. kimi `--skills-dir`). */
+	capsuleSkillsDir?: string;
+	/** Isolated Gemini auth/config dir for Antigravity ACP workers (`--gemini-dir`). */
+	capsuleAgyGeminiDir?: string;
+	/** Exact MCP server names written into the stock capsule (e.g. qwen `--allowed-mcp-server-names`). */
+	capsuleAllowedMcps?: string[];
 	/** Codex `-c` dotted overrides for selective MCP injection (`--ignore-user-config`). */
 	codexMcpOverrides?: string[];
 	/** Active Codex capsule profile when `harness === "codex"`. */
@@ -557,6 +566,26 @@ export function listWorkerMcpOffer(harnessRaw: string, options: { homeDir?: stri
 			for (const [name, value] of Object.entries(asRecord(mcp.servers) ?? {})) if (isEnabledJsonEntry(value)) names.push(name);
 			break;
 		}
+		case "antigravity":
+			names = Object.entries(asRecord(readJsonRecord(join(homeDir, ".gemini", "antigravity", "mcp_config.json"))?.mcpServers) ?? {})
+				.filter(([, entry]) => isEnabledJsonEntry(entry))
+				.map(([name]) => name);
+			break;
+		case "mcode":
+			names = Object.entries(asRecord(readJsonRecord(join(homeDir, ".minimax", "mcp.json"))?.mcpServers) ?? {})
+				.filter(([, entry]) => isEnabledJsonEntry(entry))
+				.map(([name]) => name);
+			break;
+		case "kimi":
+			names = Object.entries(asRecord(readJsonRecord(join(homeDir, ".kimi-code", "mcp.json"))?.mcpServers) ?? {})
+				.filter(([, entry]) => isEnabledJsonEntry(entry))
+				.map(([name]) => name);
+			break;
+		case "qwen":
+			names = Object.entries(asRecord(readJsonRecord(join(homeDir, ".qwen", "settings.json"))?.mcpServers) ?? {})
+				.filter(([, entry]) => isEnabledJsonEntry(entry))
+				.map(([name]) => name);
+			break;
 		default:
 			return [];
 	}
@@ -644,6 +673,18 @@ export function resolveWorkerMcpLaunch(harnessRaw: string, name: string, options
 			fromJson(catalog);
 			break;
 		}
+		case "antigravity":
+			fromJson(asRecord(readJsonRecord(join(homeDir, ".gemini", "antigravity", "mcp_config.json"))?.mcpServers) ?? {});
+			break;
+		case "mcode":
+			fromJson(asRecord(readJsonRecord(join(homeDir, ".minimax", "mcp.json"))?.mcpServers) ?? {});
+			break;
+		case "kimi":
+			fromJson(asRecord(readJsonRecord(join(homeDir, ".kimi-code", "mcp.json"))?.mcpServers) ?? {});
+			break;
+		case "qwen":
+			fromJson(asRecord(readJsonRecord(join(homeDir, ".qwen", "settings.json"))?.mcpServers) ?? {});
+			break;
 		default:
 			return null;
 	}
@@ -660,7 +701,41 @@ export function resolveWorkerMcpLaunch(harnessRaw: string, name: string, options
 
 /** Whether a clean capsule of this harness takes `extraMcps`. Command Code takes no MCP server at all. */
 export function takesExtraMcps(harnessRaw: string): boolean {
-	return ["codex", "claude", "pi", "gentle-shell", "opencode"].includes(canonicalHarnessName(harnessRaw.trim().toLowerCase()));
+	return ["codex", "claude", "pi", "gentle-shell", "opencode", "antigravity", "mcode", "kimi", "qwen"].includes(
+		canonicalHarnessName(harnessRaw.trim().toLowerCase()),
+	);
+}
+
+function selectJsonMcpServers(params: {
+	requested: readonly string[];
+	catalog: Record<string, unknown>;
+	allowEngramWrite: boolean;
+	extraMcps?: Record<string, WorkerMcpLaunch>;
+}): {
+	resolvedMcps: string[];
+	missingMcps: string[];
+	selectedServers: Record<string, unknown>;
+} {
+	const resolvedMcps: string[] = [];
+	const missingMcps: string[] = [];
+	const selectedServers: Record<string, unknown> = {};
+	for (const name of params.requested) {
+		const foundKey = findCaseInsensitiveKey(params.catalog, name);
+		const entry = foundKey ? asRecord(params.catalog[foundKey]) : null;
+		if (!entry || !isEnabledJsonEntry(entry)) {
+			missingMcps.push(name);
+			continue;
+		}
+		selectedServers[foundKey!] =
+			isEngramName(foundKey!) && !params.allowEngramWrite
+				? enforceReadOnlyEngramJsonEntry(entry)
+				: entry;
+		resolvedMcps.push(foundKey!);
+	}
+	for (const [name, launch] of Object.entries(params.extraMcps ?? {})) {
+		selectedServers[name] = extraMcpEntry(launch, "json");
+	}
+	return { resolvedMcps, missingMcps, selectedServers };
 }
 
 /** An extra server in the shape each harness's capsule config takes. */
@@ -668,6 +743,30 @@ function extraMcpEntry(launch: WorkerMcpLaunch, shape: "json" | "opencode"): Rec
 	return shape === "opencode"
 		? { type: "local", command: [launch.command, ...launch.args], enabled: true, ...(launch.env ? { environment: launch.env } : {}) }
 		: { command: launch.command, args: launch.args, ...(launch.env ? { env: launch.env } : {}) };
+}
+
+/**
+ * Preserves user-level `gh` and `git` configuration paths before an isolated capsule
+ * overrides `HOME`, `USERPROFILE`, or `XDG_CONFIG_HOME` (especially on Windows, where `gh`
+ * prioritizes `XDG_CONFIG_HOME` over `%APPDATA%\\GitHub CLI` and `git` reads `HOME\\.gitconfig`).
+ */
+function preserveHostGitAndGhEnv(homeDir: string, useHostAppData: boolean): Record<string, string> {
+	const out: Record<string, string> = {};
+	if (!process.env.GH_CONFIG_DIR) {
+		const appData = useHostAppData && process.env.APPDATA ? process.env.APPDATA : join(homeDir, "AppData", "Roaming");
+		const ghDir = process.platform === "win32" ? join(appData, "GitHub CLI") : join(homeDir, ".config", "gh");
+		if (existsSync(ghDir)) out.GH_CONFIG_DIR = ghDir;
+	}
+	if (!process.env.GIT_CONFIG_GLOBAL) {
+		const gitCfg = existsSync(join(homeDir, ".gitconfig"))
+			? join(homeDir, ".gitconfig")
+			: existsSync(join(homeDir, ".config", "git", "config"))
+				? join(homeDir, ".config", "git", "config")
+				: null;
+		if (gitCfg) out.GIT_CONFIG_GLOBAL = gitCfg;
+	}
+	if (!process.env.GIT_TERMINAL_PROMPT) out.GIT_TERMINAL_PROMPT = "0";
+	return out;
 }
 
 function createCapsuleDir(iduHome: string, runId: string): string {
@@ -704,6 +803,7 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 	const baseEnv: Record<string, string> = {
 		IDU_WORKER_STOCK: "1",
 		IDU_WORKER_ALLOWED_MCPS: "",
+		...preserveHostGitAndGhEnv(homeDir, options.homeDir === undefined),
 	};
 
 	switch (harness) {
@@ -1415,6 +1515,222 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 			};
 		}
 
+		case "antigravity": {
+			const capsuleDir = createCapsuleDir(iduHome, options.runId);
+			const geminiDir = join(capsuleDir, "gemini");
+			mkdirSync(geminiDir, { recursive: true });
+			for (const authFile of ["antigravity-unified-session", "oauth_creds.json", "google_accounts.json"]) {
+				linkFileWithoutReading(join(homeDir, ".gemini", authFile), join(geminiDir, authFile));
+			}
+			const catalog = asRecord(readJsonRecord(join(homeDir, ".gemini", "antigravity", "mcp_config.json"))?.mcpServers) ?? {};
+			const { resolvedMcps, missingMcps, selectedServers } = selectJsonMcpServers({
+				requested,
+				catalog,
+				allowEngramWrite,
+				extraMcps: options.extraMcps,
+			});
+			let mcpConfigPath: string | undefined;
+			if (Object.keys(selectedServers).length > 0) {
+				mcpConfigPath = join(capsuleDir, "mcp.json");
+				writeFileSync(mcpConfigPath, JSON.stringify({ mcpServers: selectedServers }, null, 2), "utf8");
+			}
+			baseEnv.IDU_WORKER_ALLOWED_MCPS = resolvedMcps.join(",");
+			const residuals = [
+				"ACP stock worker keeps Antigravity workspace tools; global GEMINI.md, skills, hooks and user MCPs are excluded",
+			];
+			const configHash = computeConfigHash({
+				harness,
+				mode,
+				flags: ["acp", "--include-default-customizations=false"],
+				mcpServers: selectedServers,
+			});
+			return {
+				capsuleDir,
+				mcpConfigPath,
+				capsuleAgyGeminiDir: geminiDir,
+				envOverrides: baseEnv,
+				manifest: {
+					mode,
+					harness,
+					requestedMcps: requested,
+					deniedMcps: denied,
+					resolvedMcps,
+					missingMcps,
+					isolation: "stock_with_residuals",
+					residuals,
+					configHash,
+				},
+			};
+		}
+
+		case "mcode": {
+			const capsuleDir = createCapsuleDir(iduHome, options.runId);
+			const mcodeDataDir = join(capsuleDir, "mcode-data");
+			mkdirSync(mcodeDataDir, { recursive: true });
+			linkDirWithoutReading(join(homeDir, ".minimax", "auth"), join(mcodeDataDir, "auth"));
+			const catalog = asRecord(readJsonRecord(join(homeDir, ".minimax", "mcp.json"))?.mcpServers) ?? {};
+			const { resolvedMcps, missingMcps, selectedServers } = selectJsonMcpServers({
+				requested,
+				catalog,
+				allowEngramWrite,
+				extraMcps: options.extraMcps,
+			});
+			const mcpConfigPath = join(mcodeDataDir, "mcp.json");
+			writeFileSync(mcpConfigPath, JSON.stringify({ mcpServers: selectedServers }, null, 2), "utf8");
+			const capsuleConfigPath = join(capsuleDir, "mcode-capsule.yaml");
+			const capsuleYaml = [
+				"agents:",
+				"  default:",
+				"    persona:",
+				"      enabled: false",
+				"    builtinTools: []",
+				"    skills: []",
+				"    features:",
+				"      mavis: false",
+				"      delegation: false",
+				"      webSearch: false",
+				"memory:",
+				"  enabled: false",
+				"  proactive: false",
+				"askUser:",
+				"  enabled: false",
+				"skills:",
+				"  external:",
+				"    enabled: false",
+				"skillEvolve:",
+				"  enabled: false",
+				"beta:",
+				"  autoMemory: false",
+				"  skillEvolve: false",
+				"  threadGoal: false",
+				"  mcodeTools: false",
+				"  ptc: false",
+				"  ptcScripts: false",
+				"  ptcStore: false",
+				"  pluginMarketplaces: false",
+			].join("\n");
+			writeFileSync(capsuleConfigPath, `${capsuleYaml}\n`, "utf8");
+			baseEnv.IDU_WORKER_ALLOWED_MCPS = resolvedMcps.join(",");
+			const residuals = [
+				"Isolated MINIMAX_DATA_DIR with minimal YAML keeps built-in workspace tools; user skills, persona, memory and foreign MCPs are excluded",
+			];
+			const configHash = computeConfigHash({ harness, mode, mcpServers: selectedServers });
+			return {
+				capsuleDir,
+				mcpConfigPath,
+				capsuleConfigPath,
+				envOverrides: { ...baseEnv, MINIMAX_DATA_DIR: mcodeDataDir },
+				manifest: {
+					mode,
+					harness,
+					requestedMcps: requested,
+					deniedMcps: denied,
+					resolvedMcps,
+					missingMcps,
+					isolation: "stock_with_residuals",
+					residuals,
+					configHash,
+				},
+			};
+		}
+
+		case "kimi": {
+			const capsuleDir = createCapsuleDir(iduHome, options.runId);
+			const kimiHome = join(capsuleDir, "kimi-home");
+			const skillsDir = join(capsuleDir, "empty-skills");
+			mkdirSync(kimiHome, { recursive: true });
+			mkdirSync(skillsDir, { recursive: true });
+			linkDirWithoutReading(join(homeDir, ".kimi-code", "credentials"), join(kimiHome, "credentials"));
+			linkFileWithoutReading(join(homeDir, ".kimi-code", "config.toml"), join(kimiHome, "config.toml"));
+			const catalog = asRecord(readJsonRecord(join(homeDir, ".kimi-code", "mcp.json"))?.mcpServers) ?? {};
+			const { resolvedMcps, missingMcps, selectedServers } = selectJsonMcpServers({
+				requested,
+				catalog,
+				allowEngramWrite,
+				extraMcps: options.extraMcps,
+			});
+			const mcpConfigPath = join(kimiHome, "mcp.json");
+			writeFileSync(mcpConfigPath, JSON.stringify({ mcpServers: selectedServers }, null, 2), "utf8");
+			baseEnv.IDU_WORKER_ALLOWED_MCPS = resolvedMcps.join(",");
+			const residuals = [
+				"Isolated KIMI_CODE_HOME with empty --skills-dir and selective mcp.json; built-in workspace tools remain active",
+			];
+			const configHash = computeConfigHash({ harness, mode, mcpServers: selectedServers });
+			return {
+				capsuleDir,
+				mcpConfigPath,
+				capsuleSkillsDir: skillsDir,
+				envOverrides: {
+					...baseEnv,
+					KIMI_CODE_HOME: kimiHome,
+					KIMI_DISABLE_CRON: "1",
+					KIMI_DISABLE_TELEMETRY: "1",
+				},
+				manifest: {
+					mode,
+					harness,
+					requestedMcps: requested,
+					deniedMcps: denied,
+					resolvedMcps,
+					missingMcps,
+					isolation: "stock_with_residuals",
+					residuals,
+					configHash,
+				},
+			};
+		}
+
+		case "qwen": {
+			const capsuleDir = createCapsuleDir(iduHome, options.runId);
+			const qwenHome = join(capsuleDir, "qwen-home");
+			const qwenDir = join(qwenHome, ".qwen");
+			const qwenRuntime = join(capsuleDir, "qwen-runtime");
+			mkdirSync(qwenDir, { recursive: true });
+			mkdirSync(qwenRuntime, { recursive: true });
+			const hasOauth = linkFileWithoutReading(join(homeDir, ".qwen", "oauth_creds.json"), join(qwenDir, "oauth_creds.json"));
+			linkFileWithoutReading(join(homeDir, ".qwen", "google_accounts.json"), join(qwenDir, "google_accounts.json"));
+			const catalog = asRecord(readJsonRecord(join(homeDir, ".qwen", "settings.json"))?.mcpServers) ?? {};
+			const { resolvedMcps, missingMcps, selectedServers } = selectJsonMcpServers({
+				requested,
+				catalog,
+				allowEngramWrite,
+				extraMcps: options.extraMcps,
+			});
+			const settings: Record<string, unknown> = { mcpServers: selectedServers };
+			if (hasOauth && !process.env.OPENAI_API_KEY && !process.env.DASHSCOPE_API_KEY && !process.env.GEMINI_API_KEY) {
+				settings.security = { auth: { selectedType: "qwen-oauth" } };
+			}
+			const mcpConfigPath = join(qwenDir, "settings.json");
+			writeFileSync(mcpConfigPath, JSON.stringify(settings, null, 2), "utf8");
+			baseEnv.IDU_WORKER_ALLOWED_MCPS = resolvedMcps.join(",");
+			const residuals = [
+				"Isolated Qwen HOME with --extensions __none__ and selective mcpServers; built-in workspace tools remain active",
+			];
+			const configHash = computeConfigHash({ harness, mode, mcpServers: selectedServers });
+			return {
+				capsuleDir,
+				mcpConfigPath,
+				capsuleAllowedMcps: Object.keys(selectedServers),
+				envOverrides: {
+					...baseEnv,
+					HOME: qwenHome,
+					USERPROFILE: qwenHome,
+					QWEN_RUNTIME_DIR: qwenRuntime,
+				},
+				manifest: {
+					mode,
+					harness,
+					requestedMcps: requested,
+					deniedMcps: denied,
+					resolvedMcps,
+					missingMcps,
+					isolation: "stock_with_residuals",
+					residuals,
+					configHash,
+				},
+			};
+		}
+
 		default: {
 			const configHash = computeConfigHash({ harness, mode, isolation: "unsupported" });
 			return {
@@ -1466,6 +1782,25 @@ export function cleanupWorkerCapsule(capsuleDir?: string, iduHome?: string): boo
 		}
 		// Unlock NTFS/POSIX read-only ACL and perform best-effort logical overwrite + unlink
 		// (not an absolute physical erasure guarantee on SSD/NTFS) before directory removal.
+		// Unlink nested directory junctions first so rmSync never walks outside capsuleDir.
+		const unlinkNestedJunctions = (dir: string, depth: number): void => {
+			if (depth > 3) return;
+			try {
+				for (const entry of readdirSync(dir)) {
+					const full = join(dir, entry);
+					try {
+						const st = lstatSync(full);
+						if (st.isSymbolicLink()) unlinkSync(full);
+						else if (st.isDirectory()) unlinkNestedJunctions(full, depth + 1);
+					} catch {
+						// best effort
+					}
+				}
+			} catch {
+				// best effort
+			}
+		};
+		unlinkNestedJunctions(target, 0);
 		bestEffortOverwriteAndUnlink(join(target, "auth.json"));
 		rmSync(target, { recursive: true, force: true, maxRetries: 20, retryDelay: 150 });
 		return true;

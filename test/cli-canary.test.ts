@@ -117,15 +117,22 @@ test("an account out of quota on a new CLI version opens no version quarantine: 
 		assert.equal(limited.quarantineTriggered, false);
 		assert.deepEqual(accounts, ["QUOTA_EXHAUSTED"]);
 		assert.equal(loadFingerprintRegistry(iduHome).harnesses.opencode, undefined, "nothing is known of the version yet: the next run probes it");
-		// A model missing from the plan proves nothing either way: no quarantine, no verification, no account wait.
+		// A model missing from the plan says nothing of the CLI: no quarantine and no verification; that model of the account waits.
 		const missing = await run(
 			"sha-v264",
 			JSON.stringify({ type: "error", error: { name: "APIError", data: { message: "403 MODEL_NOT_IN_PLAN: model not available in your plan", statusCode: 403 } } }),
 			1,
 		);
 		assert.equal(missing.errorClass, "MODEL_NOT_IN_PLAN");
-		assert.deepEqual([quarantines.length, accounts.length], [0, 1]);
+		assert.deepEqual([quarantines.length, accounts], [0, ["QUOTA_EXHAUSTED", "MODEL_NOT_IN_PLAN"]]);
 		assert.equal(loadFingerprintRegistry(iduHome).harnesses.opencode, undefined);
+		// What OpenCode said when a provider ran out: it stopped every model of OpenCode for 8 hours.
+		const unavailable = await run(
+			"sha-v264",
+			JSON.stringify({ type: "error", error: { name: "UnknownError", data: { message: "Model unavailable: open-design-4be6/deepseek-v4.1-flash-1214" } } }),
+			1,
+		);
+		assert.deepEqual([unavailable.errorClass, unavailable.quarantineTriggered, quarantines.length, accounts.at(-1)], ["MODEL_NOT_IN_PLAN", false, 0, "MODEL_NOT_IN_PLAN"]);
 				// A CLI that really breaks is still quarantined.
 		await run("sha-v265", "not json at all", 1);
 		assert.equal(quarantines.length, 1);

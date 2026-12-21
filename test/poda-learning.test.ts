@@ -31,7 +31,6 @@ function run(slot: string, fields: Partial<PodaDelegationRecord> = {}): PodaDele
 		words: [],
 		needHash: "h",
 		files: 0,
-		allowWrite: false,
 		labels: [],
 		runId: `IDU-${slot}-${Math.random().toString(36).slice(2, 8)}`,
 		ranSlot: slot,
@@ -58,13 +57,11 @@ function setup(past: PodaDelegationRecord[], reply: (slot: string) => Partial<Po
 		port,
 		workingDir: "C:/proyecto",
 		clean: false,
-		allowWrite: true,
 		parent: "poda-terminal:t:1",
 		started: { count: 0 },
 		active: new Set(),
 		busy: new Map(),
 		answered: new Map(),
-		hinted: { changes: false },
 		ledger: { record: (entry) => void records.push(entry), history: () => [...past, ...records] },
 	};
 	/** Lets the agent sent first that is still working answer. */
@@ -254,7 +251,7 @@ test("learning: what the user calls wrong is told apart from praise, questions a
 
 test("learning: a correction counts against the only writer of its turn, or the only agent, and against nobody when unclear", () => {
 	const turn = (n: number) => `poda-terminal:t:${n}`;
-	const correction = (n: number): PodaDelegationRecord => ({ v: 1, at: ago(5), kind: "correction", parent: turn(n), asked: "", slot: null, words: [], needHash: "", files: 0, allowWrite: false, labels: ["corrected"] });
+	const correction = (n: number): PodaDelegationRecord => ({ v: 1, at: ago(5), kind: "correction", parent: turn(n), asked: "", slot: null, words: [], needHash: "", files: 0, labels: ["corrected"] });
 	const writer = run("work-1", { parent: turn(1), wrote: true });
 	const reader = run("explore-1", { parent: turn(1) });
 	const alone = run("explore-2", { parent: turn(2) });

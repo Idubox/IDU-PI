@@ -10,7 +10,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadIduConfig } from "../../config.js";
-import { inferProfileRole, resolveEffectiveFleet } from "../../fleets.js";
+import { inferProfileRole, listFleets, resolveEffectiveFleet } from "../../fleets.js";
 import { CrossCliProcessManager } from "../../process-manager.js";
 import { routeFleetByTier } from "../../tier-routing.js";
 import { accountQuota, quotaSource, slotProblem } from "../../slot-availability.js";
@@ -94,6 +94,16 @@ export interface PodaAgentPort {
 	/** The profile that idu-pi would really run for this task: it may route it to another fleet, where the same slot has other permissions. */
 	/** Gives a slot of the project's fleet another model, the way `idu-pi fleet set-agent` does. Runs already started keep theirs. */
 	setModel?(params: { readonly slot: string; readonly model: string; readonly workingDir: string; readonly previous: string }): Promise<{ readonly ok: boolean; readonly message: string }>;
+	/** Updates any configurable field of a slot through `idu-pi fleet set-agent` (model, effort, harness, permissions). */
+	configureAgent?(params: { readonly slot: string; readonly workingDir: string; readonly model?: string; readonly effort?: string; readonly harness?: string; readonly permissions?: string }): Promise<{ readonly ok: boolean; readonly message: string }>;
+	/** Lists named fleets and which one is active in this folder. */
+	fleets?(workingDir: string): { readonly active: string; readonly source: string; readonly items: readonly { readonly name: string; readonly count: number; readonly tier: string | null; readonly active: boolean }[] };
+	/** Switches the active fleet globally, binds one to this project, or unbinds the project. */
+	useFleet?(params: { readonly name: string; readonly scope: "global" | "bind" | "unbind"; readonly workingDir: string }): Promise<{ readonly ok: boolean; readonly message: string }>;
+	/** Updates a fleet's data tier (`critico`, `normal`, `libre`, or `none`). */
+	setFleetTier?(params: { readonly name: string; readonly tier: "critico" | "normal" | "libre" | "none"; readonly workingDir: string }): Promise<{ readonly ok: boolean; readonly message: string }>;
+	/** Runs one real ping turn via `idu-pi fleet ping` to test model/CLI compatibility. */
+	pingModel?(params: { readonly model: string; readonly harness?: string; readonly workingDir: string }): Promise<{ readonly ok: boolean; readonly message: string }>;
 	resolveProfile?(params: { readonly slot: string; readonly task: string; readonly files: readonly string[]; readonly fleet?: string; readonly workingDir: string }): { readonly canWrite: boolean; readonly fleet: string } | { readonly error: string };
 	send(params: {
 		readonly slot: string;
@@ -224,6 +234,77 @@ export function idupiAgentPort(): PodaAgentPort {
 				execFile(process.execPath, [IDUPI_CLI, "fleet", "set-agent", slot, "--model", model, "--fleet", fleet], { cwd: workingDir, encoding: "utf8", windowsHide: true, timeout: 60_000 }, (error, stdout, stderr) => {
 					const said = `${stderr || ""}\n${stdout || ""}`.trim().split("\n").filter(Boolean).at(-1) ?? "";
 					done(error ? { ok: false, message: said || error.message } : { ok: true, message: said });
+				});
+			}),
+		configureAgent: ({ slot, workingDir, model, effort, harness, permissions }) =>
+			new Promise((done) => {
+				if (!/^\w[\w.-]*$/.test(slot)) return done({ ok: false, message: "nombre de agente inválido" });
+				if (model && (!/^\w[\w.:/#@+-]*$/.test(model) || model.length > 200)) return done({ ok: false, message: "ese nombre de modelo no es válido" });
+				if (effort && !/^(off|minimal|low|medium|high|xhigh|max|default)$/.test(effort)) return done({ ok: false, message: "nivel de esfuerzo inválido" });
+				if (harness && !/^[a-z][\w-]*$/i.test(harness)) return done({ ok: false, message: "CLI inválida" });
+				if (permissions && permissions !== "read-only" && permissions !== "workspace") return done({ ok: false, message: "permisos inválidos" });
+				let fleet: string;
+				try {
+					fleet = resolveEffectiveFleet({ workingDir }).fleetName;
+				} catch (err) {
+					return done({ ok: false, message: err instanceof Error ? err.message : String(err) });
+				}
+				if (fleet.startsWith("local:")) return done({ ok: false, message: "esta carpeta usa su propia flota (.idu/ del proyecto): cámbiala allí" });
+				const args = [IDUPI_CLI, "fleet", "set-agent", slot, "--fleet", fleet];
+				if (model) args.push("--model", model);
+				if (effort) args.push("--effort", effort);
+				if (harness) args.push("--harness", harness);
+				if (permissions) args.push("--permissions", permissions);
+				execFile(process.execPath, args, { cwd: workingDir, encoding: "utf8", windowsHide: true, timeout: 60_000 }, (error, stdout, stderr) => {
+					const said = `${stderr || ""}\n${stdout || ""}`.trim().split("\n").filter(Boolean).at(-1) ?? "";
+					done(error ? { ok: false, message: said || error.message } : { ok: true, message: said });
+				});
+			}),
+		fleets: (workingDir) => {
+			const effective = resolveEffectiveFleet({ workingDir });
+			const all = listFleets();
+			return {
+				active: effective.fleetName,
+				source: effective.source,
+				items: all.map((entry) => ({
+					name: entry.name,
+					count: entry.agentCount,
+					tier: entry.tier ?? null,
+					active: entry.name === effective.fleetName,
+				})),
+			};
+		},
+		useFleet: ({ name, scope, workingDir }) =>
+			new Promise((done) => {
+				if (scope !== "unbind" && (!/^[a-zA-Z0-9][\w.-]*$/.test(name) || name.length > 80)) return done({ ok: false, message: "nombre de flota inválido" });
+				const args =
+					scope === "unbind"
+						? [IDUPI_CLI, "fleet", "unbind", "--cwd", workingDir]
+						: scope === "bind"
+							? [IDUPI_CLI, "fleet", "bind", name, "--cwd", workingDir]
+							: [IDUPI_CLI, "fleet", "use", name];
+				execFile(process.execPath, args, { cwd: workingDir, encoding: "utf8", windowsHide: true, timeout: 30_000 }, (error, stdout, stderr) => {
+					const said = `${stderr || ""}\n${stdout || ""}`.trim().split("\n").filter(Boolean).at(-1) ?? "";
+					done(error ? { ok: false, message: said || error.message } : { ok: true, message: said });
+				});
+			}),
+		setFleetTier: ({ name, tier, workingDir }) =>
+			new Promise((done) => {
+				if (!/^[a-zA-Z0-9][\w.-]*$/.test(name) || name.length > 80) return done({ ok: false, message: "nombre de flota inválido" });
+				if (!["critico", "normal", "libre", "none"].includes(tier)) return done({ ok: false, message: "nivel de datos inválido" });
+				execFile(process.execPath, [IDUPI_CLI, "fleet", "tier", name, tier], { cwd: workingDir, encoding: "utf8", windowsHide: true, timeout: 30_000 }, (error, stdout, stderr) => {
+					const said = `${stderr || ""}\n${stdout || ""}`.trim().split("\n").filter(Boolean).join(" · ");
+					done(error ? { ok: false, message: said || error.message } : { ok: true, message: said });
+				});
+			}),
+		pingModel: ({ model, harness, workingDir }) =>
+			new Promise((done) => {
+				if (!/^\w[\w.:/#@+-]*$/.test(model) || model.length > 200) return done({ ok: false, message: "modelo inválido" });
+				const args = [IDUPI_CLI, "fleet", "ping", "--model", model, "--refresh"];
+				if (harness && /^[a-z][\w-]*$/i.test(harness)) args.push("--harnesses", harness);
+				execFile(process.execPath, args, { cwd: workingDir, encoding: "utf8", windowsHide: true, timeout: 120_000 }, (error, stdout, stderr) => {
+					const out = `${stdout || ""}\n${stderr || ""}`.trim();
+					done(error ? { ok: false, message: out || error.message } : { ok: true, message: out || "ok" });
 				});
 			}),
 		resolveProfile: ({ slot, task, files, fleet, workingDir }) => {

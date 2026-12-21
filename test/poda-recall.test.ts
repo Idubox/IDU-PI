@@ -59,7 +59,7 @@ function setup(): { dir: string; options: DelegateToolOptions; sent: string[] } 
 			return { cancel: () => {}, done: Promise.resolve(reply) };
 		},
 	};
-	const options: DelegateToolOptions = { port, workingDir: join(dir, "proyecto"), clean: false, memory: { recent: () => memory.recent!(), current: { cli: "opencode", id: "ses_new" } }, recalled: { at: null, needs: new Map<string, number>() }, allowWrite: true };
+	const options: DelegateToolOptions = { port, workingDir: join(dir, "proyecto"), clean: false, memory: { recent: () => memory.recent!(), current: { cli: "opencode", id: "ses_new" } }, recalled: { at: null, needs: new Map<string, number>() } };
 	return { dir, options, sent };
 }
 
@@ -71,7 +71,7 @@ test("idu_do: asked without an agent about earlier work, it gives what PODA reme
 		const plain = (await callDelegateTool({}, options)).content[0]!.text;
 		assert.doesNotMatch(plain, /remembers/, "a listing without a request about the past stays short");
 		assert.deepEqual(sent, []);
-		assert.match(podaDoTool({ workingDir: "C:/p" }).description, /Without `agent`[\s\S]*what PODA remembers/);
+		assert.match(podaDoTool({ workingDir: "C:/p" }).description, /the listing gives what PODA remembers/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

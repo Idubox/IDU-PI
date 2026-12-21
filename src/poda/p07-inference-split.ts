@@ -520,7 +520,10 @@ export async function runP07FakeInferenceTransportDemo(): Promise<P07FakeTranspo
 		});
 		setTimeout(() => ac.abort(), 35);
 		const cancelled = await cancelledPromise;
-		await new Promise((r) => setTimeout(r, 80));
+		const cancelDeadline = Date.now() + 2_000;
+		while (!broker.accounting.some((r) => r.status === "cancelled") && Date.now() < cancelDeadline) {
+			await new Promise((r) => setTimeout(r, 10));
+		}
 		const accounting = [...broker.accounting];
 		const cancelledRecord = accounting.find((r) => r.status === "cancelled") ?? null;
 		const allWorkerOutput = JSON.stringify([wrongToken, wrongModel, cold, warm, cancelled]);

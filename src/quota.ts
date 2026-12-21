@@ -414,11 +414,83 @@ export function parseClaudeUsageText(text: string, now: number): QuotaSnapshot {
 	};
 }
 
+/**
+ * Parses `GET https://api.anthropic.com/api/oauth/usage`.
+ * Reports `utilization` as USED percent (0-100) and ISO 8601 `resets_at`.
+ */
+export function parseClaudeOAuthUsagePayload(payload: unknown, now: number, plan: string | null = null): QuotaSnapshot {
+	const root = asRecord(payload);
+	if (!root) return unknownSnapshot("claude", "claude", REASON_NO_QUOTA_LINES, now);
+	const windows: Record<string, QuotaWindow> = {};
+	for (const [label, key] of [
+		["5h", "five_hour"],
+		["week", "seven_day"],
+	] as const) {
+		const raw = asRecord(root[key]);
+		if (!raw) continue;
+		const used = num(raw.utilization_precise) ?? num(raw.utilization);
+		if (used === null) continue;
+		const resetMs = typeof raw.resets_at === "string" ? Date.parse(raw.resets_at) : Number.NaN;
+		windows[label] = windowOf(clampPercent(100 - used), Number.isFinite(resetMs) ? resetMs : null, null, now);
+	}
+	if (Object.keys(windows).length === 0) return unknownSnapshot("claude", "claude", REASON_NO_QUOTA_LINES, now);
+	return {
+		source: "claude",
+		harness: "claude",
+		billingModel: "subscription",
+		plan,
+		meters: { plan: { id: "plan", label: "Claude Code subscription", windows } },
+		capturedAt: new Date(now).toISOString(),
+		stale: false,
+		unknownReason: null,
+	};
+}
+
+function readClaudeOAuthToken(now: number): { token: string; plan: string | null } | null {
+	const path = join(homedir(), ".claude", ".credentials.json");
+	if (!existsSync(path)) return null;
+	try {
+		const root = asRecord(JSON.parse(readFileSync(path, "utf8")));
+		const oauth = asRecord(root?.claudeAiOauth);
+		const token = oauth?.accessToken;
+		if (typeof token !== "string" || token.length === 0) return null;
+		const expiresAt = num(oauth?.expiresAt);
+		if (expiresAt !== null && expiresAt <= now) return null;
+		const plan = typeof oauth?.subscriptionType === "string" && oauth.subscriptionType.trim() ? oauth.subscriptionType.trim() : null;
+		return { token, plan };
+	} catch {
+		return null;
+	}
+}
+
+/** Free HTTPS-only quota read for Claude Code OAuth subscriptions (never spawns the CLI or spends quota). */
+export async function readClaudeOAuthQuota(now = Date.now(), fetchImpl: typeof fetch = fetch): Promise<QuotaSnapshot | null> {
+	const auth = readClaudeOAuthToken(now);
+	if (!auth) return null;
+	try {
+		const res = await fetchImpl("https://api.anthropic.com/api/oauth/usage", {
+			headers: {
+				Authorization: `Bearer ${auth.token}`,
+				"anthropic-beta": "oauth-2025-04-20",
+				Accept: "application/json",
+			},
+			signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+		});
+		if (!res.ok) return null;
+		const snap = parseClaudeOAuthUsagePayload(await res.json(), now, auth.plan);
+		return snap.unknownReason ? null : snap;
+	} catch {
+		return null;
+	}
+}
+
 export const claudeQuotaSource: QuotaSource = {
 	id: "claude",
 	harness: "claude",
 	available: () => existsSync(join(homedir(), ".claude")),
 	async read(now = Date.now()) {
+		const oauth = await readClaudeOAuthQuota(now);
+		if (oauth) return oauth;
 		const text = await runProbe("claude", ["-p", "/usage"]);
 		return text === null ? unknownSnapshot("claude", "claude", REASON_NO_QUOTA_LINES, now) : parseClaudeUsageText(text, now);
 	},

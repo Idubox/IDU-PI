@@ -17,8 +17,6 @@ export type PodaDelegationLabel =
 	| "repeat"
 	/** Answered from PODA's memory: no agent was needed. */
 	| "recall"
-	/** The task asks for changes while writing was off. */
-	| "changes_while_write_off"
 	/** idu-pi gave the run to another agent: the one chosen had no quota or was blocked. */
 	| "rerouted"
 	/** The run spent several times what runs of its role on its CLI usually spend: the pellizco. */
@@ -45,7 +43,6 @@ export interface PodaDelegationRecord {
 	readonly words: readonly string[];
 	readonly needHash: string;
 	readonly files: number;
-	readonly allowWrite: boolean;
 	readonly labels: readonly PodaDelegationLabel[];
 	/** Only for runs. */
 	readonly runId?: string | null;

@@ -89,12 +89,30 @@ function readActivity(event: unknown): string[] {
 		if (part.type === "reasoning" && typeof part.text === "string" && part.text.trim()) return [thoughtLine(part.text)];
 		return [];
 	}
-	// Codex: {"type":"item.started","item":{"type":"command_execution","command":...}}; reasoning when it is complete.
+	// Codex & mcode: {"type":"item.started","item":{"type":"command_execution",...}} and {"type":"item.completed","item":{"type":"tool_call",...}}.
 	if (isRecord(event.item)) {
 		const item = event.item;
 		if (event.type === "item.started" && item.type === "command_execution") return [toolLine("shell", item.command)];
 		if (event.type === "item.started" && item.type === "mcp_tool_call") return [toolLine(`${plain(item.server, "mcp")}.${plain(item.tool, "?")}`, item.arguments)];
+		if ((event.type === "item.started" || event.type === "item.completed") && item.type === "tool_call" && isRecord(item.toolCall)) {
+			const call = item.toolCall;
+			const fn = isRecord(call.function) ? call.function : null;
+			const name = typeof call.name === "string" ? call.name : typeof fn?.name === "string" ? fn.name : "tool";
+			return [toolLine(name, call.arguments ?? call.input ?? fn?.arguments)];
+		}
 		if (event.type === "item.completed" && item.type === "reasoning" && typeof item.text === "string" && item.text.trim()) return [thoughtLine(item.text)];
+	}
+	// Kimi stream-json: {"role":"assistant","content":[...]} or {"role":"assistant","tool_calls":[...]}
+	if (event.role === "assistant") {
+		if (Array.isArray(event.content)) return fromBlocks(event.content);
+		if (Array.isArray(event.tool_calls)) {
+			return event.tool_calls.flatMap((tc) => {
+				if (!isRecord(tc)) return [];
+				const fn = isRecord(tc.function) ? tc.function : null;
+				const name = typeof fn?.name === "string" ? fn.name : typeof tc.name === "string" ? tc.name : null;
+				return name ? [toolLine(name, fn?.arguments ?? tc.arguments)] : [];
+			});
+		}
 	}
 	return [];
 }

@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, resolve, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { formatModelForOpenCode, resolveHarnessEffortArg, stripEffortVariantSuffix } from "./effort.js";
 import { NAN_BASE_URL } from "./nan-auth.js";
 import type { CliDefinition, IduConfig, IduProfile } from "./types.js";
@@ -154,8 +155,18 @@ export interface BuildWorkerArgsOptions {
 	enforceCodexEngramReadOnly?: boolean;
 	/** Opt-in stock worker capsule mode (S0/S1). */
 	stock?: boolean;
-	/** Ephemeral capsule MCP config path (Pi / Gentle Shell / Claude `--mcp-config`). */
+	/** Ephemeral capsule MCP config path (Pi / Gentle Shell / Claude / Antigravity `--mcp-config`). */
 	capsuleMcpConfigPath?: string;
+	/** Generated harness config path for mcode (`--config`). */
+	capsuleConfigPath?: string;
+	/** Generated empty skills dir for kimi (`--skills-dir`). */
+	capsuleSkillsDir?: string;
+	/** Isolated Gemini dir for Antigravity ACP workers (`--gemini-dir`). */
+	capsuleAgyGeminiDir?: string;
+	/** Allowed MCP server names resolved for Qwen (`--allowed-mcp-server-names`). */
+	capsuleAllowedMcps?: string[];
+	/** Worker workspace directory passed to bridge wrappers (e.g. Antigravity ACP `--cwd`). */
+	workingDir?: string;
 	/** Codex `-c` dotted overrides for selective MCP injection under `--ignore-user-config`. */
 	capsuleCodexMcpOverrides?: string[];
 	/** Tools of extra capsule servers that a read-only Pi worker may also use. */
@@ -397,6 +408,9 @@ export function buildWorkerArgs(
 			if (profile.model) {
 				args.push("-m", normalizeNonOpenCodeModel(profile.model));
 			}
+			if (sessionOptions.stock && sessionOptions.capsuleSkillsDir) {
+				args.push("--skills-dir", sessionOptions.capsuleSkillsDir);
+			}
 			// `kimi 0.29.x` rejects combining `-p` with `--auto`, `--plan`, or `--yolo`.
 			args.push("--output-format", "stream-json");
 			// `-S <id>` fails on Turn 1 if the session does not already exist; only
@@ -411,6 +425,10 @@ export function buildWorkerArgs(
 
 		case "qwen":
 		case "qwen-code": {
+			if (sessionOptions.stock) {
+				// Place `-p` before yargs array flags (`--exclude-tools`, `--extensions`, `--allowed-mcp-server-names`) so prompts are never swallowed.
+				args.push("-p", fullMessage);
+			}
 			args.push("-o", "stream-json");
 			if (profile.provider === "nan") {
 				args.push("--auth-type", "openai", "--openai-base-url", "https://api.nan.builders/v1");
@@ -423,6 +441,12 @@ export function buildWorkerArgs(
 			} else {
 				args.push("--approval-mode", "plan");
 			}
+			if (sessionOptions.stock) {
+				args.push("--extensions", "__none__");
+				if (sessionOptions.capsuleAllowedMcps && sessionOptions.capsuleAllowedMcps.length > 0) {
+					args.push("--allowed-mcp-server-names", ...sessionOptions.capsuleAllowedMcps);
+				}
+			}
 			if (!sessionOptions.allowEngramWrite) {
 				args.push("--exclude-tools", ...ENGRAM_WRITE_TOOLS);
 			}
@@ -432,17 +456,39 @@ export function buildWorkerArgs(
 			} else if (sessionId && isUuid(sessionId)) {
 				args.push("--session-id", sessionId);
 			}
-			args.push("-p", fullMessage);
+			if (!sessionOptions.stock) {
+				args.push("-p", fullMessage);
+			}
 			break;
 		}
 
 		case "antigravity":
 		case "agy": {
-			if (profile.model) {
-				let model = normalizeNonOpenCodeModel(profile.model);
-				if (model === "flash") model = "gemini-3.8-flash-high";
-				else if (model === "pro" || model === "argon" || model === "gemini-3.1-pro-high") model = "gemini-4-argon-high";
-				args.push("--model", model);
+			let mappedModel = profile.model ? normalizeNonOpenCodeModel(profile.model) : "";
+			if (mappedModel === "flash") mappedModel = "gemini-3.8-flash-high";
+			else if (mappedModel === "pro" || mappedModel === "argon" || mappedModel === "gemini-3.1-pro-high") mappedModel = "gemini-4-argon-high";
+			const targetSession = sessionOptions.nativeSessionId || sessionId;
+			if (sessionOptions.stock) {
+				const agyCommand = command;
+				const bridgePath = join(dirname(fileURLToPath(import.meta.url)), "poda", "terminal", "agy-acp-bridge.js");
+				command = process.execPath;
+				args.push(
+					bridgePath,
+					"--worker",
+					"--agy", agyCommand,
+					"--app-data-dir", ".poda-agy-w",
+					...(sessionOptions.capsuleAgyGeminiDir ? ["--gemini-dir", sessionOptions.capsuleAgyGeminiDir] : []),
+					"--cwd", sessionOptions.workingDir || process.cwd(),
+					"--mode", hasWorkspacePermissions(profile) ? "accept-edits" : "plan",
+					...(sessionOptions.capsuleMcpConfigPath ? ["--mcp-config", sessionOptions.capsuleMcpConfigPath] : []),
+					...(mappedModel ? ["--model", mappedModel] : []),
+					...(sessionOptions.isResumed && targetSession ? ["--session", targetSession] : []),
+					"--prompt", fullMessage,
+				);
+				break;
+			}
+			if (mappedModel) {
+				args.push("--model", mappedModel);
 			}
 			if (effortRes.args.length > 0) {
 				args.push(...effortRes.args);
@@ -451,7 +497,6 @@ export function buildWorkerArgs(
 			if (hasWorkspacePermissions(profile)) {
 				args.push("--dangerously-skip-permissions");
 			}
-			const targetSession = sessionOptions.nativeSessionId || sessionId;
 			if (sessionOptions.isResumed && targetSession) {
 				args.push("--conversation", targetSession);
 			}
@@ -508,6 +553,9 @@ export function buildWorkerArgs(
 			// HANGS a detached worker until the harness kills it. Always pass
 			// the policy explicitly: full for implementers, off for readers.
 			args.push("--permission", hasWorkspacePermissions(profile) ? "full" : "off");
+			if (sessionOptions.stock && sessionOptions.capsuleConfigPath) {
+				args.push("--config", sessionOptions.capsuleConfigPath);
+			}
 
 			if (profile.model) {
 				const cleanModel = normalizeNonOpenCodeModel(profile.model);

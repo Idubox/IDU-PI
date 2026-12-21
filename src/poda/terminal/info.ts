@@ -9,7 +9,15 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { IDU_LOGS_DIR, IDU_SESSIONS_DIR } from "../../config.js";
 import { CrossCliProcessManager, isSafeLogPath } from "../../process-manager.js";
-import { readQuotaSnapshots } from "../../quota.js";
+import { readClaudeOAuthQuota, readHarnessQuota, readQuotaSnapshots } from "../../quota.js";
+import {
+	formatProviderQuotaReport,
+	readProviderQuotaReadings,
+	summarizeDelegationTokens,
+	type ProviderQuotaReading,
+} from "../../provider-quota.js";
+import { readPodaDelegations, type PodaDelegationRecord } from "./delegations.js";
+import { PodaKeyStore, PODA_KEY_PROVIDERS } from "./keys.js";
 import { redactSecretsInText } from "../../security-scan.js";
 import { extractCleanSummary } from "../../summary.js";
 import { runActivity } from "./activity.js";
@@ -84,11 +92,19 @@ export interface PodaSessionMessage {
 	readonly text: string;
 }
 
+export interface PodaProviderQuotaSummary {
+	readonly label: string;
+	readonly detail: string;
+	readonly tone: "good" | "warn" | "bad";
+}
+
 export interface PodaInfoPort {
 	status(workingDir: string): Promise<readonly string[]>;
 	sessions(): readonly string[];
 	/** Reads the cache of 10 minutes: Claude and Antigravity spend one small call when it is empty. */
 	quota(): Promise<readonly string[]>;
+	/** Active providers that report live quota/balance (cached 5 min, free HTTP GET only). */
+	providerQuotas?(): Promise<readonly PodaProviderQuotaSummary[]>;
 	/** The runs that this terminal, or its orchestrator, started: the owner is written in the run, not guessed from the time. Newest first. */
 	runs(terminalId: string): readonly PodaRunInfo[];
 	/** What a run has written so far, cleaned. */
@@ -204,7 +220,12 @@ function runStart(name: string): number | null {
 
 const MAX_DIFF_LINES = 600;
 
-export function idupiInfoPort(options: { readonly home?: string } = {}): PodaInfoPort {
+export function idupiInfoPort(options: {
+	readonly home?: string;
+	readonly readCliQuotas?: typeof readQuotaSnapshots;
+	readonly readProviderQuotas?: () => Promise<ProviderQuotaReading[]>;
+	readonly readDelegations?: () => readonly PodaDelegationRecord[];
+} = {}): PodaInfoPort {
 	const home = options.home ?? homedir();
 	const manager = (): CrossCliProcessManager => CrossCliProcessManager.getInstance();
 	/** What an agent at work has spent so far, read from its log: idu-pi writes the figures only when the run ends. */
@@ -246,11 +267,108 @@ export function idupiInfoPort(options: { readonly home?: string } = {}): PodaInf
 				.slice(0, 12)
 				.map((entry) => `${entry.profile.padEnd(10)} ${entry.harness.padEnd(12)} ${String(entry.turnCount).padStart(3)} turnos · hace ${ago(entry.lastActiveAt)} · ${entry.workingDir.replace(homedir(), "~")}`),
 		quota: async () => {
-			const snapshots = await readQuotaSnapshots({ fresh: false });
-			return snapshots.map((snapshot) => {
-				const windows = Object.values(snapshot.meters).flatMap((meter) => Object.entries(meter.windows).map(([name, window]) => `${name} ${window.remainingPercent === null || window.remainingPercent === undefined ? "?" : `${Math.round(window.remainingPercent)} %`}`));
-				return `${snapshot.harness.padEnd(12)} ${windows.join(" · ") || snapshot.unknownReason || "sin lectura"}${snapshot.stale ? "  (de caché)" : ""}`;
+			const readCli = options.readCliQuotas ?? ((opts) => readQuotaSnapshots(opts));
+			const readProviders = options.readProviderQuotas ?? (() => {
+				const keyStore = options.home ? new PodaKeyStore({ filePath: join(options.home, ".idu", "poda", "keys.json") }) : new PodaKeyStore();
+				return readProviderQuotaReadings({
+					homeDir: home,
+					fresh: false,
+					podaKeyProviders: PODA_KEY_PROVIDERS.map((entry) => entry.id),
+					readPodaKey: (provider) => {
+						const match = PODA_KEY_PROVIDERS.find((entry) => entry.id === provider);
+						return match ? keyStore.reveal(match.id) : null;
+					},
+				});
 			});
+			const readDelegations = options.readDelegations ?? (() => readPodaDelegations());
+			const [snapshots, providerReadings] = await Promise.all([
+				readCli({ fresh: false }),
+				readProviders().catch(() => [] as ProviderQuotaReading[]),
+			]);
+			const cliLines = snapshots.map((snapshot) => {
+				const windows = Object.values(snapshot.meters).flatMap((meter) => Object.entries(meter.windows).map(([name, window]) => `${name} ${window.remainingPercent === null || window.remainingPercent === undefined ? "?" : `${Math.round(window.remainingPercent)} %`}`));
+				return `  ${snapshot.harness.padEnd(14)} ${windows.join(" · ") || snapshot.unknownReason || "sin lectura"}${snapshot.stale ? "  (de caché)" : ""}`;
+			});
+			const summary = summarizeDelegationTokens(readDelegations(), Date.now());
+			return ["CUOTAS POR CLI", ...cliLines, ...formatProviderQuotaReport(providerReadings, summary, Date.now())];
+		},
+		providerQuotas: async () => {
+			const readProviders = options.readProviderQuotas ?? (() => {
+				const keyStore = options.home ? new PodaKeyStore({ filePath: join(options.home, ".idu", "poda", "keys.json") }) : new PodaKeyStore();
+				return readProviderQuotaReadings({
+					homeDir: home,
+					fresh: false,
+					podaKeyProviders: PODA_KEY_PROVIDERS.map((entry) => entry.id),
+					readPodaKey: (provider) => {
+						const match = PODA_KEY_PROVIDERS.find((entry) => entry.id === provider);
+						return match ? keyStore.reveal(match.id) : null;
+					},
+				});
+			});
+			const summaries: PodaProviderQuotaSummary[] = [];
+			// 1. CLI account quotas — NEVER calls a model from the sidebar (uses cached/free HTTP only).
+			const cliLabels: Readonly<Record<string, string>> = {
+				codex: "OpenAI (codex)",
+				claude: "Claude",
+				antigravity: "Antigravity",
+			};
+			for (const harness of ["codex", "antigravity", "claude"] as const) {
+				let snap = await readHarnessQuota(harness).catch(() => null);
+				if (harness === "claude" && (!snap || snap.unknownReason) && !process.env.NODE_TEST_CONTEXT) {
+					snap = await readClaudeOAuthQuota().catch(() => null);
+				}
+				if (!snap || snap.unknownReason) continue;
+				const meters = Object.values(snap.meters);
+				let minPct: number | null = null;
+				const parts: string[] = [];
+				for (const meter of meters) {
+					const wParts: string[] = [];
+					for (const [name, w] of Object.entries(meter.windows)) {
+						if (w.remainingPercent === null || w.remainingPercent === undefined) continue;
+						if (minPct === null || w.remainingPercent < minPct) minPct = w.remainingPercent;
+						wParts.push(`${name === "week" ? "sem" : name} ${Math.round(w.remainingPercent)}%`);
+					}
+					if (wParts.length > 0) {
+						parts.push(meters.length > 1 ? `${meter.id.startsWith("gemini") ? "Gem" : "Cl"} ${wParts[0]}` : wParts.join(" · "));
+					}
+				}
+				if (parts.length > 0) {
+					const tone: PodaProviderQuotaSummary["tone"] = minPct === null ? "good" : minPct <= 10 ? "bad" : minPct <= 25 ? "warn" : "good";
+					summaries.push({ label: cliLabels[harness] ?? harness, detail: parts.join(" · "), tone });
+				}
+			}
+
+			// 2. Registered provider-key quotas (Command Code, OpenRouter, OpenCode Go, MiniMax, Kimi, Z.ai, Vercel).
+			const readings = await readProviders().catch(() => [] as ProviderQuotaReading[]);
+			for (const reading of readings) {
+				if (reading.unknownReason === null) {
+					let minPct: number | null = null;
+					const parts: string[] = [];
+					for (const w of reading.windows) {
+						if (w.remainingPercent !== null) {
+							if (minPct === null || w.remainingPercent < minPct) minPct = w.remainingPercent;
+							const short = w.id === "week" ? "sem" : w.id === "month" ? "mes" : w.id === "free-day" ? "gratis" : w.id;
+							parts.push(`${short} ${Math.round(w.remainingPercent)}%`);
+						}
+					}
+					if (reading.balance?.remaining !== null && reading.balance?.remaining !== undefined) {
+						parts.push(reading.balance.unit === "usd" ? `$${reading.balance.remaining.toFixed(2)}` : `${Math.round(reading.balance.remaining * 10) / 10} cr`);
+					} else if (reading.spend?.monthly !== null && reading.spend?.monthly !== undefined) {
+						parts.push(`$${reading.spend.monthly.toFixed(2)}/m`);
+					}
+					const tone: PodaProviderQuotaSummary["tone"] = minPct === null ? "good" : minPct <= 10 ? "bad" : minPct <= 25 ? "warn" : "good";
+					summaries.push({
+						label: reading.label,
+						detail: parts.join(" · ") || (reading.provider === "opendesign" ? "activo (sin API cuota)" : "activo"),
+						tone,
+					});
+				} else if (/HTTP 401|HTTP 403/i.test(reading.unknownReason)) {
+					summaries.push({ label: reading.label, detail: "401 (renovar clave)", tone: "bad" });
+				} else if (/sin plan activo/i.test(reading.unknownReason)) {
+					summaries.push({ label: reading.label, detail: "sin plan activo", tone: "warn" });
+				}
+			}
+			return summaries;
 		},
 		runs: (terminalId) => {
 			let names: string[];

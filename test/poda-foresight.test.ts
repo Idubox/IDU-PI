@@ -3,7 +3,6 @@ import test from "node:test";
 import type { PodaAgentCall, PodaAgentInfo, PodaAgentPort, PodaAgentReply } from "../src/poda/terminal/agents.js";
 import { callDelegateTool, type DelegateToolOptions } from "../src/poda/terminal/delegate-server.js";
 import { wordHashes, type PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
-import { asksForChanges } from "../src/poda/terminal/intent.js";
 
 const AGENTS: PodaAgentInfo[] = [
 	{ slot: "explore-1", harness: "opencode", model: "m1", effort: null, role: "Exploración", canWrite: false },
@@ -11,7 +10,7 @@ const AGENTS: PodaAgentInfo[] = [
 	{ slot: "work-1", harness: "opencode", model: "m3", effort: null, role: "Trabajo", canWrite: true },
 ];
 
-function setup(params: { reply?: Partial<PodaAgentReply>; blocked?: string[]; allowWrite?: boolean } = {}) {
+function setup(params: { reply?: Partial<PodaAgentReply>; blocked?: string[] } = {}) {
 	const sent: { slot: string; text: string }[] = [];
 	const records: PodaDelegationRecord[] = [];
 	let release: (() => void) | null = null;
@@ -29,13 +28,11 @@ function setup(params: { reply?: Partial<PodaAgentReply>; blocked?: string[]; al
 		port,
 		workingDir: "C:/proyecto",
 		clean: false,
-		allowWrite: params.allowWrite ?? false,
 		parent: "poda-terminal:t:1",
 		started: { count: 0 },
 		active: new Set(),
 		busy: new Map(),
 		answered: new Map(),
-		hinted: { changes: false },
 		ledger: { record: (entry) => void records.push(entry) },
 	};
 	const finish = async (): Promise<void> => {
@@ -49,16 +46,11 @@ function setup(params: { reply?: Partial<PodaAgentReply>; blocked?: string[]; al
 
 const say = (result: { content: readonly { text: string }[] }) => result.content[0]!.text;
 
-test("foresight: words that ask for changes are told apart from questions about the code", () => {
-	for (const request of ["resolvamos lo pendiente y el basurero", "Implementa el botón", "fix the login bug", "agrega un test", "crea una rama"]) assert.ok(asksForChanges(request), request);
-	for (const request of ["¿qué hace este módulo?", "explica la arquitectura", "busca dónde se usa la cuota", "lista los archivos"]) assert.equal(asksForChanges(request), false, request);
-});
-
 test("foresight: the listing says which agents have no quota, which work now and how many delegations the turn has left", async () => {
 	const { options, finish } = setup({ blocked: ["explore-2"] });
 	const running = callDelegateTool({ need: "mira el README", agent: "explore-1" }, options);
 	const listed = say(await callDelegateTool({ need: "arregla el basurero de la burbuja" }, options));
-	assert.match(listed, /This task asks for changes and agents that write are off: ask the user to type \/escritura now/);
+	assert.doesNotMatch(listed, /escritura|not allowed/, "agents that write are there to be used: nobody is asked first");
 	assert.match(listed, /This turn can still start 11 of 12 delegations, at most 4 at once\./);
 	assert.match(listed, /explore-1 .* · reads · working now/);
 	assert.match(listed, /explore-2 .* · reads · unavailable: explore-2 has 0% left/);
@@ -147,17 +139,3 @@ test("foresight: a request that failed is not held back when sent again", async 
 	assert.equal(sent.length, 2);
 });
 
-test("foresight: a task that needs changes, sent to a reader while writing is off, is said once above the answer", async () => {
-	const { options, records, finish } = setup();
-	const first = callDelegateTool({ need: "Solo lectura: entiende el basurero para luego implementar el cambio", agent: "explore-1" }, options);
-	await finish();
-	assert.match(say(await first), /^This task asks for changes and agents that write are off: ask the user to type \/escritura now\. Exploring more will not make the change\.\n\nexplore-1/);
-	const second = callDelegateTool({ need: "y ahora corrige el header", agent: "explore-2" }, options);
-	await finish();
-	assert.doesNotMatch(say(await second), /asks for changes/, "once a turn is enough");
-	assert.deepEqual(records[0]!.labels, ["changes_while_write_off"]);
-	const writing = setup({ allowWrite: true });
-	const go = callDelegateTool({ need: "implementa el basurero", agent: "work-1" }, writing.options);
-	await writing.finish();
-	assert.doesNotMatch(say(await go), /asks for changes/, "with writing on, nothing to say");
-});

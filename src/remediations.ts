@@ -145,6 +145,42 @@ export function resolveAccountKey(profile: Pick<IduProfile, "harness" | "provide
 	return `${harness}:default`;
 }
 
+/**
+ * The key of one model at one provider: what waits when the provider says that model is not there for this account. Other
+ * models of the same provider, and the same CLI with other providers, keep working.
+ */
+export function resolveModelKey(profile: Pick<IduProfile, "harness" | "provider" | "model">): string {
+	const harness = (profile.harness || "").trim().toLowerCase();
+	const provider = (profile.provider || "").trim().toLowerCase();
+	let id = (profile.model || "").trim().toLowerCase().replace(/#.*$/, "");
+	// The provider is already in the account key: only its own prefix is taken off, the rest of the path names the model.
+	// `openrouter/vendor-a/foo` and `openrouter/vendor-b/foo` are two models.
+	if (provider && id.startsWith(`${provider}/`)) id = id.slice(provider.length + 1);
+	else if (!provider && harness === "opencode" && id.includes("/")) id = id.slice(id.indexOf("/") + 1);
+	return `${resolveAccountKey(profile)}|model:${id || "unknown"}`;
+}
+
+/**
+ * Whether what an error says is about one model: that it is not there, not in the plan or not available. A bare 403 or a
+ * permission denied may be the profile's own setup, and does not make a model wait for everyone.
+ */
+export function namesModelProblem(text: string | undefined): boolean {
+	return /\b(?:model[ _](?:is )?(?:unavailable|not[ _]available)|model[ _]not[ _]found|no such model|unknown model|unsupported[ _]model|model[^\n]{0,60}\bnot in your plan|model_not_in_plan)\b/i.test(text ?? "");
+}
+
+/** The text of an error, read again: a quarantine written before idu-pi knew it was the provider's says so in its reason. */
+const PROVIDER_REASON = /\b(?:model (?:is )?(?:unavailable|not available)|no such model|unknown model|model not found|not in your plan|quota|rate limit|insufficient credit|credit balance|service unavailable|overloaded|unauthorized|invalid api key)\b/i;
+
+/**
+ * Whether a version quarantine stands. One opened for an account's limit, or for what the provider said of a model, says
+ * nothing of the CLI: older idu-pi wrote such entries, and each one stopped every account and model on that CLI.
+ */
+export function quarantineStands(entry: Pick<VersionQuarantineEntry, "errorClass" | "reason">): boolean {
+	if (ACCOUNT_LIMIT_CLASSES.has(entry.errorClass) || INCONCLUSIVE_CLASSES.has(entry.errorClass)) return false;
+	// Only an envelope the CLI could not name is read again: a spawn failure or a timeout is the CLI's, whatever its text says.
+	return !(entry.errorClass === "HARNESS_ERROR_ENVELOPE" && PROVIDER_REASON.test(entry.reason));
+}
+
 export function getRemediationsPath(iduHome?: string): string {
 	return join(iduHome ?? getIduHome(), "remediations.json");
 }
@@ -557,7 +593,8 @@ export function evaluateRemediationsForDispatch(opts: {
 	const activeRuleSetHash = computeActiveRuleSetHash(doc);
 	const matchedRuleIds: string[] = [];
 
-	const breaker = doc.accountBreakers[accountKey];
+	// The account waits, or only this model of it.
+	const breaker = doc.accountBreakers[accountKey] ?? doc.accountBreakers[resolveModelKey(opts.profile)];
 	if (breaker) {
 		matchedRuleIds.push(breaker.id);
 		return {
@@ -580,10 +617,8 @@ export function evaluateRemediationsForDispatch(opts: {
 
 	const harnessKey = (opts.profile.harness || "unknown").trim().toLowerCase();
 	const versionKey = opts.cliVersion ? `${harnessKey}@${opts.cliVersion.trim()}` : undefined;
-	// A quarantine opened for an account's limit says nothing of the version: older idu-pi wrote such entries, and they would
-	// stop every other account on the same CLI.
 	const quarantine = [versionKey ? doc.versionQuarantines[versionKey] : undefined, doc.versionQuarantines[`${harnessKey}@unknown`]].find(
-		(entry) => entry !== undefined && !ACCOUNT_LIMIT_CLASSES.has(entry.errorClass),
+		(entry) => entry !== undefined && quarantineStands(entry),
 	);
 	if (quarantine) {
 		matchedRuleIds.push(quarantine.id);
@@ -690,7 +725,20 @@ export function recordRunOutcomeForRemediations(
 	const nowMs = opts?.nowMs ?? Date.now();
 	const actions: PostRunRemediationOutcome["actions"] = [];
 
-	// 1. Account-wide breaker strictly on QUOTA_EXHAUSTED / AUTH_EXPIRED (never on model-specific 403)
+	// 1a. A model the provider says is not there for this account: that model waits, on every CLI; the rest of the account works.
+	if (record.status !== "completed" && record.errorClass === "MODEL_NOT_IN_PLAN" && record.profile && namesModelProblem(record.error)) {
+		const accountKey = resolveModelKey(record.profile);
+		const entry = openAccountBreaker({
+			accountKey,
+			errorClass: record.errorClass,
+			reason: `${record.errorClass} observed on run ${record.runId}: ${(record.error ?? "").slice(0, 300)}`,
+			iduHome,
+			nowMs,
+		});
+		actions.push({ kind: "account_breaker_opened", accountKey, expiresAt: entry.expiresAt });
+	}
+
+	// 1b. Account-wide breaker strictly on QUOTA_EXHAUSTED / AUTH_EXPIRED (never on model-specific 403)
 	if (
 		record.status !== "completed" &&
 		(record.errorClass === "QUOTA_EXHAUSTED" || record.errorClass === "AUTH_EXPIRED")
