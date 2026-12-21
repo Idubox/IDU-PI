@@ -79,7 +79,7 @@ export function classifyStructuredEnvelopeError(signal: EnvelopeErrorSignal): {
 	}
 	if (
 		status === 403 ||
-		/model_not_in_plan|permission_denied|forbidden|unsupported_model|model_not_found/.test(code)
+		/model_not_in_plan|permission_denied|forbidden|unsupported_model|model_not_found|model_unavailable|model_not_available/.test(code)
 	) {
 		return { errorClass: "MODEL_NOT_IN_PLAN", failureOrigin: "provider_or_account" };
 	}
@@ -100,7 +100,9 @@ export function classifyStructuredEnvelopeError(signal: EnvelopeErrorSignal): {
 	if (/\b(?:unauthorized|authentication failed|invalid api key|token expired|re-?authenticate|oauth.*expired|401)\b/i.test(msg)) {
 		return { errorClass: "AUTH_EXPIRED", failureOrigin: "provider_or_account" };
 	}
-	if (/\b(?:model_not_in_plan|not in your plan|model not found|unsupported model|403)\b/i.test(msg)) {
+	// "Model unavailable" is the provider's answer about one of its models, not a broken CLI: OpenCode reports a provider that
+	// ran out this way, and taking it for the CLI's fault blocked every model of that CLI.
+	if (/\b(?:model_not_in_plan|not in your plan|model not found|unsupported model|model (?:is )?(?:unavailable|not available)|no such model|unknown model|403)\b/i.test(msg)) {
 		return { errorClass: "MODEL_NOT_IN_PLAN", failureOrigin: "provider_or_account" };
 	}
 	if (/\b(?:service unavailable|overloaded|bad gateway|gateway timeout|provider not available|502|503|504|529)\b/i.test(msg)) {

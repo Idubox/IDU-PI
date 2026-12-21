@@ -4,6 +4,7 @@
  * Look kept from the decisions of the observer: very dark navy background, thin
  * violet borders, about 70 % for the work and 30 % for the side panel.
  */
+import { markdownRows, type PodaMarkSegment, type PodaMarkStyle } from "./markdown.js";
 import { homedir } from "node:os";
 import type { PodaAgentInfo } from "./agents.js";
 import type { PodaEditor } from "./chat.js";
@@ -110,6 +111,8 @@ export interface PodaPaneRow {
 	readonly gutter: number;
 	/** The row goes on the line above: the same paragraph, cut by the width. */
 	readonly continues: boolean;
+	/** Cut inside a word: copied with nothing between, leaving out this many columns of indent after the gutter. */
+	readonly hard?: number;
 }
 
 /** A window of the screen: where it is, and all the rows that it can show. */
@@ -217,6 +220,8 @@ interface Span {
 	/** A color of its own, for the picture. */
 	readonly rgb?: Rgb;
 	readonly bg?: Rgb;
+	readonly bold?: boolean;
+	readonly italic?: boolean;
 }
 type Line = readonly Span[];
 
@@ -286,6 +291,8 @@ function paint(line: Line, width: number, background = BACKGROUND): string {
 	// duck's cells, one span each, used to repeat both codes per cell.
 	let bg = background;
 	let fg = "";
+	let bold = false;
+	let italic = false;
 	for (const part of line) {
 		if (left <= 0) break;
 		const value = cut(cleanPodaText(part.text), left);
@@ -293,6 +300,8 @@ function paint(line: Line, width: number, background = BACKGROUND): string {
 		const wantFg = part.rgb ? `\x1b[38;2;${part.rgb.join(";")}m` : COLORS[part.color];
 		if (wantBg !== bg) out += bg = wantBg;
 		if (wantFg !== fg) out += fg = wantFg;
+		if ((part.bold === true) !== bold) out += (bold = part.bold === true) ? "\x1b[1m" : "\x1b[22m";
+		if ((part.italic === true) !== italic) out += (italic = part.italic === true) ? "\x1b[3m" : "\x1b[23m";
 		out += value;
 		left -= podaTextWidth(value);
 	}
@@ -354,8 +363,15 @@ export function selectedText(pane: PodaPane, selection: PodaSelection): string {
 		let from = row === start.row ? start.col : 0;
 		const to = row === end.row ? end.col + 1 : Infinity;
 		if (many) from = Math.max(from, meta.gutter);
-		const piece = sliceColumns(meta.text, from, to).replace(/\s+$/, "");
+		// A row cut inside a word keeps its last spaces: they were in the text, not added by the cut.
+		const next = row < end.row ? pane.rows[row + 1] : undefined;
+		const keep = next?.continues === true && next.hard !== undefined;
+		const piece = keep ? sliceColumns(meta.text, from, to) : sliceColumns(meta.text, from, to).replace(/\s+$/, "");
 		if (row === start.row) out = piece;
+		else if (meta.continues && meta.hard !== undefined) {
+			const rest = sliceColumns(meta.text, Math.max(from, meta.gutter + meta.hard), to);
+			out += keep ? rest : rest.replace(/\s+$/, "");
+		}
 		else if (meta.continues) out += ` ${piece.trimStart()}`;
 		else out += `\n${piece}`;
 	}
@@ -629,6 +645,24 @@ const HELP: Readonly<Record<PodaScreen["name"], string>> = {
 };
 
 
+/** How each style of Markdown is drawn: what stands out is bright and bold, what frames it is quiet. */
+const MARK_STYLES: Readonly<Record<PodaMarkStyle, Omit<Span, "text">>> = {
+	plain: { color: "plain" },
+	strong: { color: "warn", bold: true },
+	em: { color: "plain", italic: true },
+	code: { color: "agent" },
+	heading: { color: "title", bold: true },
+	link: { color: "agent" },
+	url: { color: "dim" },
+	quote: { color: "dim", italic: true },
+	bar: { color: "border" },
+	bullet: { color: "title" },
+	border: { color: "border" },
+	head: { color: "title", bold: true },
+};
+
+const markSpan = (segment: PodaMarkSegment): Span => ({ text: segment.text, ...MARK_STYLES[segment.style] });
+
 const CHAT_KINDS: Readonly<Record<PodaChatEntry["kind"], { readonly who: Color; readonly text: Color }>> = {
 	user: { who: "title", text: "plain" },
 	agent: { who: "agent", text: "plain" },
@@ -661,9 +695,9 @@ function chatLines(chat: PodaChatState, nowMs: number, width: number): Rows {
 	const textWidth = Math.max(10, width - 20);
 	const lines: Line[] = [];
 	const meta: PodaPaneRow[] = [];
-	const add = (line: Line, gutter: number, continues: boolean): void => {
+	const add = (line: Line, gutter: number, continues: boolean, hard?: number): void => {
 		lines.push(line);
-		meta.push({ text: plainLine(line), gutter, continues });
+		meta.push({ text: plainLine(line), gutter, continues, ...(hard !== undefined ? { hard } : {}) });
 	};
 	if (chat.fresh) {
 		for (const line of splashLines(width, nowMs, chat.splashAt)) add(line, 0, false);
@@ -672,6 +706,14 @@ function chatLines(chat: PodaChatState, nowMs: number, width: number): Rows {
 	for (const entry of chat.entries) {
 		const colors = CHAT_KINDS[entry.kind];
 		let first = true;
+		// What the orchestrator and the agents answer is Markdown: drawn as a document, not as its marks.
+		if (entry.kind === "agent") {
+			for (const row of markdownRows(entry.text, textWidth, podaTextWidth)) {
+				add([span(first ? `${localTime(entry.at)} ` : " ".repeat(9), "dim"), span((first ? entry.who : "").padEnd(10), colors.who), ...row.segments.map(markSpan)], GUTTER, row.continues, row.hard);
+				first = false;
+			}
+			continue;
+		}
 		for (const paragraph of entry.text.split(/\r?\n/)) {
 			wrap(paragraph, textWidth).forEach((piece, index) => {
 				add([span(first ? `${localTime(entry.at)} ` : " ".repeat(9), "dim"), span((first ? (entry.kind === "tool" ? "↳" : entry.who) : "").padEnd(10), colors.who), span(piece, colors.text)], GUTTER, index > 0);

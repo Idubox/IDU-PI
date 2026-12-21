@@ -3253,3 +3253,16 @@ test("PODA terminal: a correction of the user is recorded against the agent of t
 	await h.say("está mal");
 	assert.equal(corrections().length, 4);
 });
+
+test("PODA terminal: an answer is drawn as Markdown, bold and colored; what the user writes is shown as it was written", async () => {
+	const h = harness();
+	await h.say("deja **esto** igual");
+	await h.orchestrate({ text: "## Hecho\n\n**Listo:** el sitio quedó en `main`.\n\n| Agente | Estado |\n|---|---|\n| work-3 | ok |" });
+	const raw = renderPodaTerminal(h.app.state, { width: 140, height: 40 }).join("\n");
+	const screen = plain(renderPodaTerminal(h.app.state, { width: 140, height: 40 }));
+	assert.match(screen, /deja \*\*esto\*\* igual/, "the user's own words are not read");
+	assert.match(screen, /Hecho/);
+	assert.doesNotMatch(screen, /## Hecho|\*\*Listo|`main`|\|---/);
+	assert.match(screen, /┌─+┬─+┐[\s\S]*│ Agente\s+│ Estado\s+│[\s\S]*│ work-3\s+│ ok\s+│[\s\S]*└─+┴─+┘/);
+	assert.match(raw, /\x1b\[1m(?:\x1b\[[0-9;]*m)*Listo:/, "what stands out is bold");
+});

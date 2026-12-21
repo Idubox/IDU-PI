@@ -10,11 +10,14 @@ import {
 	evaluateRemediationsForDispatch,
 	loadRemediations,
 	maybeQuarantineVersionByProtocolRate,
+	namesModelProblem,
 	openAccountBreaker,
 	openVersionQuarantine,
+	quarantineStands,
 	recordRunOutcomeForRemediations,
 	releaseHarnessQuarantines,
 	resolveAccountKey,
+	resolveModelKey,
 	upsertTimeoutOverride,
 } from "../src/remediations.js";
 import { checkAndRunVersionCanary } from "../src/cli-canary.js";
@@ -506,6 +509,102 @@ test("a version quarantine opened for an account's limit stops no slot of that C
 		} finally {
 			rmSync(home2, { recursive: true, force: true });
 		}
+	} finally {
+		rmSync(iduHome, { recursive: true, force: true });
+	}
+});
+
+test("a model the provider does not give waits alone: the rest of the provider, and the CLI with other providers, keep working", () => {
+	const iduHome = mkdtempSync(join(tmpdir(), "idu-rem-model-"));
+	try {
+		const t0 = Date.parse("2026-12-21T08:46:08.808Z");
+		const dead = { harness: "opencode", model: "open-design-4be6/deepseek-v4.1-flash-1214" };
+		const sibling = { harness: "opencode", model: "open-design-4be6/qwen-3.6-plus" };
+		const otherProvider = { harness: "opencode", model: "vercel/deepseek/deepseek-v4.1-flash-1214" };
+		assert.equal(resolveModelKey(dead), "opencode/open-design-4be6:default|model:deepseek-v4.1-flash-1214");
+		assert.equal(resolveModelKey({ ...dead, model: `${dead.model}#max` }), resolveModelKey(dead), "the effort is not another model");
+		const outcome = recordRunOutcomeForRemediations(
+			{
+				runId: "r-model",
+				sessionId: "s-model",
+				request: { task: "t", profile: "work-2" },
+				profile: dead,
+				command: "opencode",
+				args: [],
+				status: "failed",
+				exitCode: 1,
+				errorClass: "MODEL_NOT_IN_PLAN",
+				failureOrigin: "provider_or_account",
+				error: "OpenCode error: Model unavailable: open-design-4be6/deepseek-v4.1-flash-1214",
+				cliVersion: "opencode v2.6.6",
+				startedAt: new Date(t0).toISOString(),
+				completedAt: new Date(t0).toISOString(),
+				logPath: join(iduHome, "logs", "r-model.log"),
+			},
+			{ iduHome, nowMs: t0 },
+		);
+		assert.deepEqual(outcome.actions.map((action) => action.kind), ["account_breaker_opened"]);
+		assert.deepEqual(Object.keys(loadRemediations({ iduHome, nowMs: t0 }).doc.versionQuarantines), [], "the CLI is not quarantined");
+		const verdict = (profile: { harness: string; model: string }) =>
+			evaluateRemediationsForDispatch({ profileName: "work-x", profile, cliVersion: "opencode v2.6.6", baseTimeoutMs: 1, iduHome, nowMs: t0 + 1000 }).blockedBy;
+		assert.equal(verdict(dead)?.kind, "account_breaker");
+		assert.equal(verdict(sibling), null, "another model of the same provider works");
+		assert.equal(verdict(otherProvider), null, "the same CLI with another provider works");
+	} finally {
+		rmSync(iduHome, { recursive: true, force: true });
+	}
+});
+
+test("a quarantine written for what the provider said of a model no longer stops the CLI; one for a real CLI failure still does", () => {
+	const iduHome = mkdtempSync(join(tmpdir(), "idu-rem-old-quarantine-"));
+	try {
+		const t0 = Date.parse("2026-12-21T08:46:08.808Z");
+		const wrong = openVersionQuarantine({ harness: "opencode", cliVersion: "opencode v2.6.6", errorClass: "HARNESS_ERROR_ENVELOPE", reason: "OpenCode error: Model unavailable: open-design-4be6/deepseek-v4.1-flash-1214", iduHome, nowMs: t0 });
+		assert.equal(quarantineStands(wrong), false);
+		const profile = { harness: "opencode", model: "vercel/deepseek/deepseek-v4.1-flash-1214" };
+		const verdict = () => evaluateRemediationsForDispatch({ profileName: "work-3", profile, cliVersion: "opencode v2.6.6", baseTimeoutMs: 1, iduHome, nowMs: t0 + 1000 }).blockedBy;
+		assert.equal(verdict(), null);
+		openVersionQuarantine({ harness: "opencode", cliVersion: "opencode v2.6.6", errorClass: "HARNESS_ERROR_ENVELOPE", reason: "Protocol error rate 100% (3/3) on opencode@opencode v2.6.6", iduHome, nowMs: t0 });
+		assert.equal(verdict()?.kind, "version_quarantine");
+	} finally {
+		rmSync(iduHome, { recursive: true, force: true });
+	}
+});
+
+test("a model's key keeps its whole path, an explicit CLI failure stands whatever its text, and a bare 403 makes no model wait", () => {
+	assert.notEqual(resolveModelKey({ harness: "pi", provider: "openrouter", model: "vendor-a/foo" }), resolveModelKey({ harness: "pi", provider: "openrouter", model: "vendor-b/foo" }));
+	assert.equal(resolveModelKey({ harness: "pi", provider: "openrouter", model: "openrouter/vendor-a/foo#high" }), "openrouter:default|model:vendor-a/foo");
+	assert.equal(resolveModelKey({ harness: "opencode", model: "vercel/deepseek/deepseek-v4.1-flash-1214" }), "opencode/vercel:default|model:deepseek/deepseek-v4.1-flash-1214");
+	assert.equal(resolveModelKey({ harness: "claude", model: "opus" }), "anthropic:claude-subscription|model:opus");
+	assert.equal(quarantineStands({ errorClass: "SPAWN_FAILED", reason: "spawn C:\\tools\\quota\\opencode.exe ENOENT" }), true);
+	assert.equal(quarantineStands({ errorClass: "HARNESS_ERROR_ENVELOPE", reason: "OpenCode error: Model unavailable: x/y" }), false);
+	assert.equal(namesModelProblem("OpenCode error: Model unavailable: x/y"), true);
+	assert.equal(namesModelProblem("403 Forbidden: permission denied for this project"), false);
+	assert.equal(namesModelProblem("403: feature not in your plan"), false, "a plan that lacks a feature is not a model");
+	assert.equal(namesModelProblem("The model glm-5 is not in your plan"), true);
+	const iduHome = mkdtempSync(join(tmpdir(), "idu-rem-bare-403-"));
+	try {
+		const t0 = Date.parse("2026-12-21T08:46:08.808Z");
+		const outcome = recordRunOutcomeForRemediations(
+			{
+				runId: "r-403",
+				sessionId: "s-403",
+				request: { task: "t", profile: "work-1" },
+				profile: { harness: "opencode", model: "opencode-go/glm-5" },
+				command: "opencode",
+				args: [],
+				status: "failed",
+				exitCode: 1,
+				errorClass: "MODEL_NOT_IN_PLAN",
+				failureOrigin: "provider_or_account",
+				error: "403 Forbidden: permission denied for this project",
+				startedAt: new Date(t0).toISOString(),
+				completedAt: new Date(t0).toISOString(),
+				logPath: join(iduHome, "logs", "r-403.log"),
+			},
+			{ iduHome, nowMs: t0 },
+		);
+		assert.deepEqual(outcome.actions, []);
 	} finally {
 		rmSync(iduHome, { recursive: true, force: true });
 	}

@@ -60,6 +60,8 @@ import {
 	openVersionQuarantine,
 	releaseHarnessQuarantines,
 	resolveAccountKey,
+	resolveModelKey,
+	namesModelProblem,
 } from "./remediations.js";
 import type {
 	CapabilitiesResult,
@@ -637,7 +639,8 @@ export class CrossCliProcessManager {
 		// An account already waiting is not asked again: the run is refused below, and a probe would only lengthen its wait.
 		let accountWaiting = false;
 		try {
-			accountWaiting = Boolean(loadRemediations().doc.accountBreakers[resolveAccountKey(profile)]);
+			const breakers = loadRemediations().doc.accountBreakers;
+			accountWaiting = Boolean(breakers[resolveAccountKey(profile)] ?? breakers[resolveModelKey(profile)]);
 		} catch {
 			/* fail-open */
 		}
@@ -720,8 +723,10 @@ export class CrossCliProcessManager {
 					},
 					// Out of quota or logged out: the account waits, and the other accounts on this CLI keep working.
 					onAccountProblem: (ev) => {
+						// A bare 403 may be this profile's own setup: only an error that names the model makes that model wait.
+						if (ev.errorClass === "MODEL_NOT_IN_PLAN" && !namesModelProblem(ev.reason)) return;
 						openAccountBreaker({
-							accountKey: resolveAccountKey(profile),
+							accountKey: ev.errorClass === "MODEL_NOT_IN_PLAN" ? resolveModelKey(profile) : resolveAccountKey(profile),
 							errorClass: ev.errorClass,
 							reason: `${ev.errorClass} observed by the version canary of ${ev.harness}: ${ev.reason}`.slice(0, 500),
 							...(ev.errorClass === "QUOTA_EXHAUSTED" && /\b(?:week|month)ly\b/i.test(ev.reason) ? { retryAfterMs: ACCOUNT_BREAKER_MAX_MS } : {}),

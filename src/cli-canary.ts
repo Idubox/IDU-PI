@@ -227,7 +227,8 @@ export async function checkAndRunVersionCanary(
 	// account waits, and the next run with another account probes the version again.
 	// A provider that is down or a model that is missing may be the CLI's fault or not: the next run probes again.
 	if (ACCOUNT_LIMIT_CLASSES.has(errorClass) || INCONCLUSIVE_CLASSES.has(errorClass)) {
-		if (ACCOUNT_LIMIT_CLASSES.has(errorClass)) opts.onAccountProblem?.({ harness: harnessKey, errorClass, reason });
+		// A model the provider does not give this account is the account's too: that model waits.
+		if (ACCOUNT_LIMIT_CLASSES.has(errorClass) || errorClass === "MODEL_NOT_IN_PLAN") opts.onAccountProblem?.({ harness: harnessKey, errorClass, reason });
 		return {
 			triggered: true,
 			passed: false,
