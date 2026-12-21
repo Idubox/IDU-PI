@@ -192,7 +192,8 @@ test("P07.5 operational broker enforces route, token, identity, size, concurrenc
 			accounting = await waitFor(() => {
 				const records = broker.readAccounting();
 				return records.some((record) => record.status === "rejected" && record.reason === "request_too_large") &&
-					records.some((record) => record.status === "rejected" && record.reason === "budget_exceeded")
+					records.some((record) => record.status === "rejected" && record.reason === "budget_exceeded") &&
+					records.some((record) => record.status === "completed")
 					? records
 					: null;
 			});
