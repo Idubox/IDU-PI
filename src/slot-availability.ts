@@ -65,7 +65,7 @@ export async function slotProblem(
 	if (blocked) {
 		const model = blocked.kind === "account_breaker" ? /^(.*)\|model:(.*)$/.exec(blocked.accountKey) : null;
 		const what = model ? `el modelo ${model[2]} de ${model[1]}` : blocked.kind === "account_breaker" ? `la cuenta ${blocked.accountKey}` : `${blocked.harness}@${blocked.cliVersion}`;
-		return { reason: `${what} está bloqueada hasta ${blocked.expiresAt} (${blocked.reason})`, blocks: true };
+		return { reason: `${what} está ${model ? "bloqueado" : "bloqueada"} hasta ${blocked.expiresAt} (${blocked.reason})`, blocks: true };
 	}
 	return quotaProblem(profile, await readQuota(profile), Date.now());
 }

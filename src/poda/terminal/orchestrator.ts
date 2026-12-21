@@ -26,6 +26,7 @@ import { redactSecretsInText } from "../../security-scan.js";
 import { extractSummaryOutcome } from "../../summary.js";
 import { extractUsage } from "../../usage.js";
 import { extractNativeSessionId } from "../../session-ids.js";
+import { PODA_PARENT_ENV, parentEnvNote } from "./parent-env.js";
 
 export const PODA_CLIS = Object.freeze(["claude", "opencode", "codex", "pi", "gentle-shell", "kimi", "qwen", "antigravity", "commandcode", "mcode"] as const);
 
@@ -225,6 +226,9 @@ export interface IduDoPolicy {
 	readonly orchestratorSession?: string | null;
 }
 
+/** What PODA changes in Claude's environment so that it reads none of the user's CLAUDE.md. */
+const CLAUDE_CLEAN_ENV: Readonly<Record<string, string>> = { CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" };
+
 export function writeIduDoMcpConfig(dir = join(getIduHome(), "runtime", "poda-terminal"), options: IduDoPolicy = {}): string {
 	mkdirSync(dir, { recursive: true });
 	const path = join(dir, `mcp-idu-do-${randomBytes(6).toString("hex")}.json`);
@@ -237,6 +241,8 @@ export function writeIduDoMcpConfig(dir = join(getIduHome(), "runtime", "poda-te
 		PODA_ORCH_CLI: options.orchestratorCli ?? "",
 		PODA_ORCH_SESSION: options.orchestratorSession ?? "",
 		...(process.env.IDU_HOME ? { IDU_HOME: process.env.IDU_HOME } : {}),
+		// idu_do runs in the clean Claude's environment; it puts the user's back, so that its Claude agents read the user's CLAUDE.md.
+		[PODA_PARENT_ENV]: parentEnvNote(Object.keys(CLAUDE_CLEAN_ENV), null),
 	};
 	writeFileSync(path, `${JSON.stringify({ mcpServers: { "idu-pi": { command: process.execPath, args: [join(PODA_TERMINAL_REPO, "dist", "src", "poda", "terminal", "delegate-server.js")], env } } }, null, 2)}\n`, { encoding: "utf8", flag: "wx" });
 	return path;
@@ -536,7 +542,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 						terminate();
 					};
 					try {
-						child = spawn(cli.command, cli.args, { cwd: workingDir, env: isPi ? { ...inherited, ...policy, PI_SKIP_VERSION_CHECK: "1" } : { ...inherited, CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: cli.isShell, detached: process.platform !== "win32" });
+						child = spawn(cli.command, cli.args, { cwd: workingDir, env: isPi ? { ...inherited, ...policy, PI_SKIP_VERSION_CHECK: "1" } : { ...inherited, ...CLAUDE_CLEAN_ENV }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: cli.isShell, detached: process.platform !== "win32" });
 					} catch (err) {
 						return end(fail(err instanceof Error ? err.message : String(err)));
 					}

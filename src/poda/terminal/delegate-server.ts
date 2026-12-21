@@ -20,6 +20,7 @@ import { PodaLineBuffer } from "./process-kill.js";
 import { idupiAgentPort, type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, type PodaArmarioTool, resolvePodaAgent } from "./agents.js";
 import { armarioLine, attributeUse, chooseArmario, chooseSkills, needWords, observeTools, predictArmario, predictSkills, readArmario, recordArmario, type ArmarioRecord } from "./armario.js";
 import { readArmarioRequests, type ArmarioRequest } from "./armario-broker.js";
+import { restoreParentEnv } from "./parent-env.js";
 
 export const PODA_DO_TOOL = Object.freeze({
 	name: "idu_do",
@@ -900,6 +901,8 @@ export function runDelegateServer(io: { readonly input: NodeJS.ReadableStream; r
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+	// Before anything starts: the agents get the user's environment, not the clean orchestrator's.
+	restoreParentEnv();
 	const workingDir = process.env.PODA_DO_CWD || process.cwd();
 	const parent = `poda-terminal:${process.env.PODA_TERMINAL_ID ?? "unknown"}:${process.env.PODA_TURN_ID ?? "unknown"}`;
 	void runDelegateServer({

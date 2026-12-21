@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { formatModelForOpenCode } from "../../effort.js";
 import type { ReasoningEffort } from "../../types.js";
+import { PODA_PARENT_ENV, parentEnvNote } from "./parent-env.js";
 
 export interface CleanLaunch {
 	readonly args: string[];
@@ -62,29 +63,28 @@ export function opencodeCleanConfig(params: Pick<CleanRecipeParams, "serverPath"
 		try {
 			rmSync(root, { recursive: true, force: true, maxRetries: 3 });
 		} catch {
-			// A process still closing can hold the folder on Windows; it holds only the list of the one server.
+			// A process still closing can hold the folder on Windows; it holds the list of the one server and the user's OpenCode variables, if any.
 		}
 	};
 	try {
 		const configHome = join(root, "config");
 		mkdirSync(join(configHome, "opencode"), { recursive: true });
 		const cwd = cleanWorkingFolder("opencode", params.cwdRoot);
+		const env = { XDG_CONFIG_HOME: configHome, OPENCODE_DISABLE_CLAUDE_CODE: "1", OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_DISABLE_AUTOUPDATE: "1" };
+		// The parent's own overrides of opencode would be merged over the private configuration.
+		const dropEnv = /^OPENCODE_/i;
+		// idu_do runs in this environment; it puts the user's back, so that its agents see every provider of the user's OpenCode.
+		const environment = { ...params.policy, [PODA_PARENT_ENV]: parentEnvNote(Object.keys(env), "opencode") };
 		const config = {
 			$schema: "https://opencode.ai/config.json",
-			mcp: { "idu-pi": { type: "local", command: [params.nodePath, params.serverPath], enabled: true, environment: params.policy } },
+			mcp: { "idu-pi": { type: "local", command: [params.nodePath, params.serverPath], enabled: true, environment } },
 			tools: { "*": false, "idu-pi_idu_do": true },
 			instructions: [],
 			share: "disabled",
 			autoupdate: false,
 		};
 		writeFileSync(join(configHome, "opencode", "opencode.json"), `${JSON.stringify(config, null, 2)}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
-		return {
-			env: { XDG_CONFIG_HOME: configHome, OPENCODE_DISABLE_CLAUDE_CODE: "1", OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_DISABLE_AUTOUPDATE: "1" },
-			cwd,
-			// The parent's own overrides of opencode would be merged over the private configuration.
-			dropEnv: /^OPENCODE_/i,
-			cleanup,
-		};
+		return { env, cwd, dropEnv, cleanup };
 	} catch (err) {
 		cleanup();
 		throw err;
