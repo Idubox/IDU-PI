@@ -9,7 +9,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { IDU_LOGS_DIR, IDU_SESSIONS_DIR } from "../../config.js";
 import { CrossCliProcessManager, isSafeLogPath } from "../../process-manager.js";
-import { readHarnessQuota, readQuotaSnapshots } from "../../quota.js";
+import { readClaudeOAuthQuota, readHarnessQuota, readQuotaSnapshots } from "../../quota.js";
 import {
 	formatProviderQuotaReport,
 	readProviderQuotaReadings,
@@ -313,7 +313,10 @@ export function idupiInfoPort(options: {
 				antigravity: "Antigravity",
 			};
 			for (const harness of ["codex", "antigravity", "claude"] as const) {
-				const snap = await readHarnessQuota(harness).catch(() => null);
+				let snap = await readHarnessQuota(harness).catch(() => null);
+				if (harness === "claude" && (!snap || snap.unknownReason) && !process.env.NODE_TEST_CONTEXT) {
+					snap = await readClaudeOAuthQuota().catch(() => null);
+				}
 				if (!snap || snap.unknownReason) continue;
 				const meters = Object.values(snap.meters);
 				let minPct: number | null = null;
@@ -354,7 +357,11 @@ export function idupiInfoPort(options: {
 						parts.push(`$${reading.spend.monthly.toFixed(2)}/m`);
 					}
 					const tone: PodaProviderQuotaSummary["tone"] = minPct === null ? "good" : minPct <= 10 ? "bad" : minPct <= 25 ? "warn" : "good";
-					summaries.push({ label: reading.label, detail: parts.join(" · ") || "activo", tone });
+					summaries.push({
+						label: reading.label,
+						detail: parts.join(" · ") || (reading.provider === "opendesign" ? "activo (sin API cuota)" : "activo"),
+						tone,
+					});
 				} else if (/HTTP 401|HTTP 403/i.test(reading.unknownReason)) {
 					summaries.push({ label: reading.label, detail: "401 (renovar clave)", tone: "bad" });
 				} else if (/sin plan activo/i.test(reading.unknownReason)) {

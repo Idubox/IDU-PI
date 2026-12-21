@@ -29,7 +29,7 @@ const REASON_NO_QUOTA_DATA = "la respuesta no trajo datos de cuota";
 const REASON_NO_READER = "sin lector de cuota público para este proveedor";
 const REASON_NO_KEY = "sin clave utilizable";
 
-export type ProviderAuthSource = "poda-keys" | "opencode-auth" | "pi-auth" | "commandcode-auth" | "env";
+export type ProviderAuthSource = "poda-keys" | "opencode-auth" | "opencode-config" | "pi-auth" | "commandcode-auth" | "env";
 
 export interface ProviderQuotaWindow {
 	readonly id: string;
@@ -82,6 +82,7 @@ export interface RegisteredProviderRef {
 interface KeyCandidate {
 	readonly source: ProviderAuthSource;
 	readonly key: string;
+	readonly baseUrl?: string;
 }
 
 interface InternalProviderKey extends RegisteredProviderRef {
@@ -117,6 +118,7 @@ const PROVIDER_LABELS: Readonly<Record<string, string>> = {
 	kimi: "Kimi",
 	"kimi-coding": "Kimi Coding",
 	vercel: "Vercel AI",
+	opendesign: "OpenDesign",
 	moonshotai: "Moonshot",
 	alibaba: "Alibaba",
 	"alibaba-token-plan": "Alibaba Coding",
@@ -137,6 +139,7 @@ const LIVE_READER_PROVIDERS = new Set([
 	"zai-coding",
 	"zai",
 	"vercel",
+	"opendesign",
 ]);
 
 function canonicalProviderId(raw: string): string {
@@ -225,7 +228,7 @@ function discoverInternalKeys(options: ProviderQuotaDiscoveryOptions = {}): Inte
 		seenKeys: Set<string>;
 	}>();
 
-	const add = (rawId: string, source: ProviderAuthSource, key: string | null): void => {
+	const add = (rawId: string, source: ProviderAuthSource, key: string | null, baseUrl?: string): void => {
 		if (!key) return;
 		const id = canonicalProviderId(rawId);
 		if (!id || id === "nan") return;
@@ -243,7 +246,7 @@ function discoverInternalKeys(options: ProviderQuotaDiscoveryOptions = {}): Inte
 		}
 		if (!entry.seenKeys.has(key)) {
 			entry.seenKeys.add(key);
-			entry.candidates.push({ source, key });
+			entry.candidates.push({ source, key, ...(baseUrl ? { baseUrl } : {}) });
 		}
 	};
 
@@ -264,6 +267,20 @@ function discoverInternalKeys(options: ProviderQuotaDiscoveryOptions = {}): Inte
 		add("commandcode", "commandcode-auth", apiKey);
 		const mmKey = extractSecretFromEntry(cmdcObj["minimax-coding-plan"]);
 		add("minimax-coding-plan", "commandcode-auth", mmKey);
+	}
+
+	// OpenCode config may define custom providers (e.g. OpenDesign) with options.baseURL + options.apiKey.
+	for (const cfgPath of [join(xdgConfig, "opencode", "opencode.jsonc"), join(xdgConfig, "opencode", "opencode.json")]) {
+		const cfg = readAuthObject(cfgPath);
+		const providers = asRecord(cfg?.provider);
+		if (!providers) continue;
+		for (const [rawId, pRaw] of Object.entries(providers)) {
+			if (!/open[-_]?design/i.test(rawId)) continue;
+			const opts = asRecord(asRecord(pRaw)?.options);
+			const key = extractSecretFromEntry(opts);
+			const baseUrl = typeof opts?.baseURL === "string" && /^https:\/\//i.test(opts.baseURL.trim()) ? opts.baseURL.trim().replace(/\/+$/, "") : undefined;
+			if (key && baseUrl) add("opendesign", "opencode-config", key, baseUrl);
+		}
 	}
 
 	// Optional env key for Vercel AI Gateway (never logged or returned).
@@ -719,6 +736,32 @@ function httpErrorReason(status: number): string {
 
 async function fetchProviderReading(entry: InternalProviderKey, now: number, fetchImpl: typeof fetch): Promise<ProviderQuotaReading> {
 	if (entry.candidates.length === 0) return unknownReading(entry, REASON_NO_KEY, now);
+
+	if (entry.provider === "opendesign") {
+		const candidate = entry.candidates.find((c) => c.baseUrl);
+		if (!candidate?.baseUrl) return unknownReading(entry, REASON_NO_KEY, now);
+		try {
+			const res = await fetchImpl(`${candidate.baseUrl}/models`, {
+				headers: { Authorization: `Bearer ${candidate.key}`, Accept: "application/json" },
+				signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+			});
+			if (!res.ok) return unknownReading({ ...entry, source: candidate.source }, httpErrorReason(res.status), now);
+			return {
+				provider: "opendesign",
+				label: entry.label,
+				source: candidate.source,
+				billingModel: null,
+				windows: [],
+				balance: null,
+				spend: null,
+				capturedAt: new Date(now).toISOString(),
+				stale: false,
+				unknownReason: null,
+			};
+		} catch {
+			return unknownReading({ ...entry, source: candidate.source }, REASON_NETWORK, now);
+		}
+	}
 
 	const endpoint =
 		entry.provider === "opencode-go"

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
 	parseCodexUsagePayload,
 	parseCmdcCreditsPayload,
+	parseClaudeOAuthUsagePayload,
 	parseClaudeUsageText,
 	parseClaudeResetStamp,
 	parseAgyUsageTsv,
@@ -429,6 +430,23 @@ test("claude: twelve am and pm are not confused", () => {
 	assert.ok(noon && midnight);
 	assert.notEqual(noon, midnight);
 	assert.ok(new Date(noon).getTime() < new Date(midnight).getTime());
+});
+
+test("claude oauth: parses five_hour and seven_day utilization into remaining percent", () => {
+	const snap = parseClaudeOAuthUsagePayload(
+		{
+			five_hour: { utilization: 0, utilization_precise: 0, resets_at: "2026-12-21T23:20:00+00:00" },
+			seven_day: { utilization: 93, utilization_precise: 92.9, resets_at: "2026-12-23T16:00:00+00:00" },
+		},
+		Date.parse("2026-12-21T20:20:00Z"),
+		"pro",
+	);
+	assert.equal(snap.unknownReason, null);
+	assert.equal(snap.billingModel, "subscription");
+	assert.equal(snap.plan, "pro");
+	const windows = onlyMeterWindows(snap);
+	assert.equal(windows["5h"].remainingPercent, 100);
+	assert.equal(windows["week"].remainingPercent, 7.1);
 });
 
 test("claude: output without quota lines is unknown", () => {
