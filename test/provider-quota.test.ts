@@ -7,8 +7,12 @@ import {
 	discoverRegisteredProviders,
 	formatProviderQuotaReport,
 	parseCommandCodeCreditsDetail,
+	parseKimiUsagePayload,
+	parseMinimaxRemainsPayload,
 	parseOpenCodeGoUsagePayload,
 	parseOpenRouterKeyPayload,
+	parseVercelCreditsPayload,
+	parseZaiQuotaPayload,
 	PROVIDER_QUOTA_CACHE_TTL_MS,
 	readProviderQuotaCacheIfFresh,
 	readProviderQuotaReadings,
@@ -163,8 +167,9 @@ test("discoverRegisteredProviders: deduplicates across auth stores and never ret
 			xdgConfigHome: join(dir, ".config"),
 		});
 		const ids = found.map((p) => p.provider);
-		assert.deepEqual(ids, ["commandcode", "opencode-go", "openrouter", "groq", "kimi-coding"]);
+		assert.deepEqual(ids, ["commandcode", "kimi-coding", "opencode-go", "openrouter", "groq"]);
 		assert.equal(found.find((p) => p.provider === "opencode-go")?.hasLiveReader, true);
+		assert.equal(found.find((p) => p.provider === "kimi-coding")?.hasLiveReader, true);
 		assert.equal(found.find((p) => p.provider === "groq")?.hasLiveReader, false);
 		const serialized = JSON.stringify(found);
 		for (const s of secrets) assert.ok(!serialized.includes(s), `secret leaked: ${s}`);
@@ -183,7 +188,7 @@ test("readProviderQuotaReadings: queries live endpoints, keeps unsupported provi
 			JSON.stringify({
 				"opencode-go": { type: "api", key: "sk-go-test-key-12345" },
 				openrouter: { type: "api", key: "sk-or-test-key-12345" },
-				minimax: { type: "api", key: "sk-mm-test-key-12345" },
+				groq: { type: "api", key: "sk-groq-test-key-12345" },
 			}),
 		);
 		const cachePath = join(dir, "cache.json");
@@ -212,7 +217,7 @@ test("readProviderQuotaReadings: queries live endpoints, keeps unsupported provi
 		assert.equal(first.length, 3);
 		assert.equal(first.find((r) => r.provider === "opencode-go")?.windows[0]?.remainingPercent, 80);
 		assert.equal(first.find((r) => r.provider === "openrouter")?.balance?.remaining, 15);
-		assert.match(first.find((r) => r.provider === "minimax")?.unknownReason ?? "", /sin lector/);
+		assert.match(first.find((r) => r.provider === "groq")?.unknownReason ?? "", /sin lector/);
 		assert.ok(!JSON.stringify(first).includes("sk-or-prefix-leak"));
 
 		// Second call within TTL uses cache without touching fetchImpl.
@@ -321,6 +326,45 @@ test("readProviderQuotaReadings: falls back to next auth store key on HTTP 401 a
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("minimax, kimi, zai, and vercel: parse active quotas and inactive plans cleanly", () => {
+	const mmActive = parseMinimaxRemainsPayload(
+		{ base_resp: { status_code: 0 }, model_remains: [{ model_name: "MiniMax-M2", current_interval_total_count: 100, current_interval_usage_count: 65, end_time: NOW + 3_600_000 }] },
+		NOW,
+		"minimax-coding-plan",
+	);
+	assert.equal(mmActive.unknownReason, null);
+	assert.equal(mmActive.windows[0]?.remainingPercent, 65);
+	const mmInactive = parseMinimaxRemainsPayload(
+		{ base_resp: { status_code: 2062, status_msg: "no active token plan subscription" }, model_remains: [] },
+		NOW,
+	);
+	assert.equal(mmInactive.unknownReason, "sin plan activo");
+
+	const kimiActive = parseKimiUsagePayload(
+		{ usage: { limit: 1000, remaining: 750, resetTime: "2026-12-28T00:00:00Z" }, limits: [{ detail: { limit: 100, remaining: 80, resetTime: "2026-12-21T22:00:00Z" } }] },
+		NOW,
+	);
+	assert.equal(kimiActive.unknownReason, null);
+	assert.equal(kimiActive.windows.find((w) => w.id === "week")?.remainingPercent, 75);
+	assert.equal(kimiActive.windows.find((w) => w.id === "5h")?.remainingPercent, 80);
+	assert.equal(parseKimiUsagePayload({}, NOW).unknownReason, "sin plan activo");
+
+	const zaiActive = parseZaiQuotaPayload(
+		{ success: true, data: { limits: [{ type: "TOKENS_LIMIT", percentage: 25, nextResetTime: NOW + 7_200_000 }, { type: "TIME_LIMIT", percentage: 10 }] } },
+		NOW,
+	);
+	assert.equal(zaiActive.unknownReason, null);
+	assert.equal(zaiActive.windows.find((w) => w.id === "5h")?.remainingPercent, 75);
+	assert.equal(zaiActive.windows.find((w) => w.id === "week")?.remainingPercent, 90);
+	assert.equal(parseZaiQuotaPayload({ success: false, msg: "no active coding plan" }, NOW).unknownReason, "no active coding plan");
+
+	const vercel = parseVercelCreditsPayload({ balance: "12.50", total_used: "3.25" }, NOW);
+	assert.equal(vercel.unknownReason, null);
+	assert.equal(vercel.balance?.unit, "usd");
+	assert.equal(vercel.balance?.remaining, 12.5);
+	assert.equal(vercel.spend?.total, 3.25);
 });
 
 test("idupiInfoPort().quota combines CLI quotas, provider readings, and PODA token totals", async () => {

@@ -9,7 +9,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { IDU_LOGS_DIR, IDU_SESSIONS_DIR } from "../../config.js";
 import { CrossCliProcessManager, isSafeLogPath } from "../../process-manager.js";
-import { readQuotaSnapshots } from "../../quota.js";
+import { readHarnessQuota, readQuotaSnapshots } from "../../quota.js";
 import {
 	formatProviderQuotaReport,
 	readProviderQuotaReadings,
@@ -305,10 +305,40 @@ export function idupiInfoPort(options: {
 					},
 				});
 			});
+			const summaries: PodaProviderQuotaSummary[] = [];
+			// 1. CLI account quotas — NEVER calls a model from the sidebar (uses cached/free HTTP only).
+			const cliLabels: Readonly<Record<string, string>> = {
+				codex: "OpenAI (codex)",
+				claude: "Claude",
+				antigravity: "Antigravity",
+			};
+			for (const harness of ["codex", "antigravity", "claude"] as const) {
+				const snap = await readHarnessQuota(harness).catch(() => null);
+				if (!snap || snap.unknownReason) continue;
+				const meters = Object.values(snap.meters);
+				let minPct: number | null = null;
+				const parts: string[] = [];
+				for (const meter of meters) {
+					const wParts: string[] = [];
+					for (const [name, w] of Object.entries(meter.windows)) {
+						if (w.remainingPercent === null || w.remainingPercent === undefined) continue;
+						if (minPct === null || w.remainingPercent < minPct) minPct = w.remainingPercent;
+						wParts.push(`${name === "week" ? "sem" : name} ${Math.round(w.remainingPercent)}%`);
+					}
+					if (wParts.length > 0) {
+						parts.push(meters.length > 1 ? `${meter.id.startsWith("gemini") ? "Gem" : "Cl"} ${wParts[0]}` : wParts.join(" · "));
+					}
+				}
+				if (parts.length > 0) {
+					const tone: PodaProviderQuotaSummary["tone"] = minPct === null ? "good" : minPct <= 10 ? "bad" : minPct <= 25 ? "warn" : "good";
+					summaries.push({ label: cliLabels[harness] ?? harness, detail: parts.join(" · "), tone });
+				}
+			}
+
+			// 2. Registered provider-key quotas (Command Code, OpenRouter, OpenCode Go, MiniMax, Kimi, Z.ai, Vercel).
 			const readings = await readProviders().catch(() => [] as ProviderQuotaReading[]);
-			return readings
-				.filter((reading) => reading.unknownReason === null)
-				.map((reading): PodaProviderQuotaSummary => {
+			for (const reading of readings) {
+				if (reading.unknownReason === null) {
 					let minPct: number | null = null;
 					const parts: string[] = [];
 					for (const w of reading.windows) {
@@ -324,8 +354,14 @@ export function idupiInfoPort(options: {
 						parts.push(`$${reading.spend.monthly.toFixed(2)}/m`);
 					}
 					const tone: PodaProviderQuotaSummary["tone"] = minPct === null ? "good" : minPct <= 10 ? "bad" : minPct <= 25 ? "warn" : "good";
-					return { label: reading.label, detail: parts.join(" · ") || "activo", tone };
-				});
+					summaries.push({ label: reading.label, detail: parts.join(" · ") || "activo", tone });
+				} else if (/HTTP 401|HTTP 403/i.test(reading.unknownReason)) {
+					summaries.push({ label: reading.label, detail: "401 (renovar clave)", tone: "bad" });
+				} else if (/sin plan activo/i.test(reading.unknownReason)) {
+					summaries.push({ label: reading.label, detail: "sin plan activo", tone: "warn" });
+				}
+			}
+			return summaries;
 		},
 		runs: (terminalId) => {
 			let names: string[];

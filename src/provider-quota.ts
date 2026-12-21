@@ -29,7 +29,7 @@ const REASON_NO_QUOTA_DATA = "la respuesta no trajo datos de cuota";
 const REASON_NO_READER = "sin lector de cuota público para este proveedor";
 const REASON_NO_KEY = "sin clave utilizable";
 
-export type ProviderAuthSource = "poda-keys" | "opencode-auth" | "pi-auth" | "commandcode-auth";
+export type ProviderAuthSource = "poda-keys" | "opencode-auth" | "pi-auth" | "commandcode-auth" | "env";
 
 export interface ProviderQuotaWindow {
 	readonly id: string;
@@ -116,6 +116,7 @@ const PROVIDER_LABELS: Readonly<Record<string, string>> = {
 	"zai-coding": "Z.ai Coding",
 	kimi: "Kimi",
 	"kimi-coding": "Kimi Coding",
+	vercel: "Vercel AI",
 	moonshotai: "Moonshot",
 	alibaba: "Alibaba",
 	"alibaba-token-plan": "Alibaba Coding",
@@ -126,13 +127,24 @@ const PROVIDER_LABELS: Readonly<Record<string, string>> = {
 	gmicloud: "GMICloud",
 };
 
-const LIVE_READER_PROVIDERS = new Set(["opencode-go", "openrouter", "commandcode"]);
+const LIVE_READER_PROVIDERS = new Set([
+	"opencode-go",
+	"openrouter",
+	"commandcode",
+	"minimax",
+	"minimax-coding-plan",
+	"kimi-coding",
+	"zai-coding",
+	"zai",
+	"vercel",
+]);
 
 function canonicalProviderId(raw: string): string {
 	const id = raw.trim().toLowerCase();
 	if (id === "cmdc") return "commandcode";
 	if (id === "kimi-for-coding" || id === "kimi-coding") return "kimi-coding";
 	if (id === "zai-coding-plan" || id === "zai-coding-cn") return "zai-coding";
+	if (id === "vercel-ai-gateway" || id === "ai-gateway") return "vercel";
 	return id;
 }
 
@@ -245,11 +257,19 @@ function discoverInternalKeys(options: ProviderQuotaDiscoveryOptions = {}): Inte
 		}
 	}
 
-	// Native CLI store for CommandCode before shared multi-provider auth files.
+	// CommandCode stores its primary API key at top level `apiKey` (and may hold coding-plan keys beside it).
 	const cmdcObj = readAuthObject(join(home, ".commandcode", "auth.json"));
 	if (cmdcObj) {
 		const apiKey = typeof cmdcObj.apiKey === "string" && cmdcObj.apiKey.trim().length >= 8 ? cmdcObj.apiKey.trim() : null;
 		add("commandcode", "commandcode-auth", apiKey);
+		const mmKey = extractSecretFromEntry(cmdcObj["minimax-coding-plan"]);
+		add("minimax-coding-plan", "commandcode-auth", mmKey);
+	}
+
+	// Optional env key for Vercel AI Gateway (never logged or returned).
+	const vercelKey = process.env.AI_GATEWAY_API_KEY?.trim();
+	if (vercelKey && vercelKey.length >= 8) {
+		add("vercel", "env", vercelKey);
 	}
 
 	// OpenCode stores provider keys under XDG_DATA_HOME (or XDG_CONFIG_HOME on older builds).
@@ -526,6 +546,129 @@ export function parseCommandCodeCreditsDetail(payload: unknown, now: number, sou
 	};
 }
 
+// ------------------------------------------------------------- MiniMax
+
+/** Parses `GET https://www.minimax.io/v1/api/openplatform/coding_plan/remains`. */
+export function parseMinimaxRemainsPayload(payload: unknown, now: number, provider = "minimax", source: ProviderAuthSource = "commandcode-auth"): ProviderQuotaReading {
+	const ref: RegisteredProviderRef = { provider, label: providerLabel(provider), source, hasLiveReader: true };
+	const root = asRecord(payload);
+	const baseResp = asRecord(root?.base_resp);
+	const code = num(baseResp?.status_code);
+	if (code !== null && code !== 0) {
+		const msg = typeof baseResp?.status_msg === "string" && baseResp.status_msg.trim() ? baseResp.status_msg.trim() : `código ${code}`;
+		return unknownReading(ref, /no active/i.test(msg) ? "sin plan activo" : msg, now);
+	}
+	const list = Array.isArray(root?.model_remains) ? root.model_remains : [];
+	const windows: ProviderQuotaWindow[] = [];
+	for (const item of list) {
+		const rec = asRecord(item);
+		if (!rec) continue;
+		const total = nonNegNum(rec.current_interval_total_count);
+		// MiniMax reports REMAINING count under `current_interval_usage_count` on this endpoint.
+		const remaining = nonNegNum(rec.current_interval_usage_count);
+		if (total === null || total <= 0 || remaining === null) continue;
+		const remainingPercent = clampPercent((remaining / total) * 100);
+		const modelName = typeof rec.model_name === "string" && rec.model_name.trim() ? rec.model_name.trim() : "plan";
+		windows.push({
+			id: modelName.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+			label: modelName,
+			remainingPercent,
+			usedPercent: clampPercent(100 - remainingPercent),
+			resetsAt: resetIsoFromValue(rec.end_time, now),
+		});
+		if (windows.length >= 3) break;
+	}
+	if (windows.length === 0) return unknownReading(ref, "sin plan activo", now);
+	return { provider, label: ref.label, source, billingModel: "subscription", windows, balance: null, spend: null, capturedAt: new Date(now).toISOString(), stale: false, unknownReason: null };
+}
+
+// ------------------------------------------------------------ Kimi Coding
+
+/** Parses `GET https://api.kimi.com/coding/v1/usages`. */
+export function parseKimiUsagePayload(payload: unknown, now: number, source: ProviderAuthSource = "opencode-auth"): ProviderQuotaReading {
+	const ref: RegisteredProviderRef = { provider: "kimi-coding", label: providerLabel("kimi-coding"), source, hasLiveReader: true };
+	const root = asRecord(payload);
+	if (!root || Object.keys(root).length === 0) return unknownReading(ref, "sin plan activo", now);
+	const windows: ProviderQuotaWindow[] = [];
+	const usage = asRecord(root.usage);
+	if (usage) {
+		const limit = nonNegNum(usage.limit);
+		const remaining = nonNegNum(usage.remaining);
+		if (limit !== null && limit > 0 && remaining !== null) {
+			const remainingPercent = clampPercent((remaining / limit) * 100);
+			windows.push({ id: "week", label: "semana", remainingPercent, usedPercent: clampPercent(100 - remainingPercent), resetsAt: resetIsoFromValue(usage.resetTime ?? usage.reset_time, now) });
+		}
+	}
+	const limits = Array.isArray(root.limits) ? root.limits : [];
+	for (const item of limits) {
+		const detail = asRecord(asRecord(item)?.detail);
+		if (!detail) continue;
+		const limit = nonNegNum(detail.limit);
+		const remaining = nonNegNum(detail.remaining);
+		if (limit === null || limit <= 0 || remaining === null) continue;
+		const remainingPercent = clampPercent((remaining / limit) * 100);
+		windows.push({ id: "5h", label: "5h", remainingPercent, usedPercent: clampPercent(100 - remainingPercent), resetsAt: resetIsoFromValue(detail.resetTime ?? detail.reset_time, now) });
+	}
+	if (windows.length === 0) return unknownReading(ref, "sin plan activo", now);
+	return { provider: "kimi-coding", label: ref.label, source, billingModel: "subscription", windows, balance: null, spend: null, capturedAt: new Date(now).toISOString(), stale: false, unknownReason: null };
+}
+
+// ------------------------------------------------------------ Z.ai / GLM
+
+/** Parses `GET https://api.z.ai/api/monitor/usage/quota/limit`. */
+export function parseZaiQuotaPayload(payload: unknown, now: number, provider = "zai-coding", source: ProviderAuthSource = "opencode-auth"): ProviderQuotaReading {
+	const ref: RegisteredProviderRef = { provider, label: providerLabel(provider), source, hasLiveReader: true };
+	const root = asRecord(payload);
+	if (!root) return unknownReading(ref, REASON_NO_QUOTA_DATA, now);
+	if (root.success === false) {
+		const msg = typeof root.msg === "string" && root.msg.trim() ? root.msg.trim() : "sin plan activo";
+		return unknownReading(ref, msg, now);
+	}
+	const data = asRecord(root.data);
+	const limits = Array.isArray(data?.limits) ? data.limits : [];
+	const windows: ProviderQuotaWindow[] = [];
+	for (const item of limits) {
+		const rec = asRecord(item);
+		if (!rec) continue;
+		const pct = num(rec.percentage);
+		if (pct === null) continue;
+		const usedPercent = clampPercent(pct);
+		const remainingPercent = clampPercent(100 - usedPercent);
+		const kind = typeof rec.type === "string" ? rec.type : "plan";
+		const id = /TIME/i.test(kind) ? "week" : "5h";
+		const label = id === "week" ? "semana" : "5h";
+		windows.push({ id, label, remainingPercent, usedPercent, resetsAt: resetIsoFromValue(rec.nextResetTime ?? rec.resetTime, now) });
+	}
+	if (windows.length === 0) return unknownReading(ref, "sin plan activo", now);
+	return { provider, label: ref.label, source, billingModel: "subscription", windows, balance: null, spend: null, capturedAt: new Date(now).toISOString(), stale: false, unknownReason: null };
+}
+
+// --------------------------------------------------------- Vercel AI Gateway
+
+/** Parses `GET https://ai-gateway.vercel.sh/v1/credits`. */
+export function parseVercelCreditsPayload(payload: unknown, now: number, source: ProviderAuthSource = "env"): ProviderQuotaReading {
+	const ref: RegisteredProviderRef = { provider: "vercel", label: providerLabel("vercel"), source, hasLiveReader: true };
+	const root = asRecord(payload);
+	if (!root) return unknownReading(ref, REASON_NO_QUOTA_DATA, now);
+	const rawBal = typeof root.balance === "string" ? Number.parseFloat(root.balance) : num(root.balance);
+	const rawUsed = typeof root.total_used === "string" ? Number.parseFloat(root.total_used) : num(root.total_used);
+	const remaining = rawBal !== null && Number.isFinite(rawBal) ? roundMoney(rawBal) : null;
+	const used = rawUsed !== null && Number.isFinite(rawUsed) ? roundMoney(rawUsed) : null;
+	if (remaining === null && used === null) return unknownReading(ref, REASON_NO_QUOTA_DATA, now);
+	return {
+		provider: "vercel",
+		label: ref.label,
+		source,
+		billingModel: "api",
+		windows: [],
+		balance: { unit: "usd", remaining, used, limit: null },
+		spend: used !== null ? { unit: "usd", daily: null, weekly: null, monthly: null, total: used } : null,
+		capturedAt: new Date(now).toISOString(),
+		stale: false,
+		unknownReason: null,
+	};
+}
+
 // ------------------------------------------------------------ HTTP + cache
 
 interface ProviderQuotaCacheFile {
@@ -584,12 +727,20 @@ async function fetchProviderReading(entry: InternalProviderKey, now: number, fet
 				? "https://openrouter.ai/api/v1/key"
 				: entry.provider === "commandcode"
 					? "https://api.commandcode.ai/alpha/billing/credits"
-					: null;
+					: entry.provider === "minimax" || entry.provider === "minimax-coding-plan"
+						? "https://www.minimax.io/v1/api/openplatform/coding_plan/remains"
+						: entry.provider === "kimi-coding"
+							? "https://api.kimi.com/coding/v1/usages"
+							: entry.provider === "zai-coding" || entry.provider === "zai"
+								? "https://api.z.ai/api/monitor/usage/quota/limit"
+								: entry.provider === "vercel"
+									? "https://ai-gateway.vercel.sh/v1/credits"
+									: null;
 	if (!endpoint) return unknownReading(entry, REASON_NO_READER, now);
 
 	let lastFailure: ProviderQuotaReading | null = null;
 	for (const candidate of entry.candidates) {
-		const headers = { Authorization: `Bearer ${candidate.key}` };
+		const headers = { Authorization: `Bearer ${candidate.key}`, Accept: "application/json" };
 		try {
 			const res = await fetchImpl(endpoint, { headers, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
 			if (!res.ok) {
@@ -601,6 +752,10 @@ async function fetchProviderReading(entry: InternalProviderKey, now: number, fet
 			const payload = await res.json();
 			if (entry.provider === "opencode-go") return parseOpenCodeGoUsagePayload(payload, now, candidate.source);
 			if (entry.provider === "openrouter") return parseOpenRouterKeyPayload(payload, now, candidate.source);
+			if (entry.provider === "minimax" || entry.provider === "minimax-coding-plan") return parseMinimaxRemainsPayload(payload, now, entry.provider, candidate.source);
+			if (entry.provider === "kimi-coding") return parseKimiUsagePayload(payload, now, candidate.source);
+			if (entry.provider === "zai-coding" || entry.provider === "zai") return parseZaiQuotaPayload(payload, now, entry.provider, candidate.source);
+			if (entry.provider === "vercel") return parseVercelCreditsPayload(payload, now, candidate.source);
 			return parseCommandCodeCreditsDetail(payload, now, candidate.source);
 		} catch {
 			return unknownReading({ ...entry, source: candidate.source }, REASON_NETWORK, now);

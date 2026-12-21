@@ -901,9 +901,10 @@ function inspector(chat: PodaChatState, nowMs: number, width: number, rows: numb
 		const room = Math.max(1, rows - lines.length);
 		const labelWidth = Math.min(14, Math.max(10, ...quotas.map((q) => podaTextWidth(q.label))));
 		for (const quota of quotas.slice(0, room)) {
+			const icon = quota.tone === "bad" ? "○ " : "● ";
 			lines.push([
-				span("● ", quota.tone),
-				span(padColumns(cut(quota.label, labelWidth), labelWidth + 1), "plain"),
+				span(icon, quota.tone),
+				span(padColumns(cut(quota.label, labelWidth), labelWidth + 1), quota.tone === "bad" ? "dim" : "plain"),
 				span(cut(quota.detail, Math.max(6, width - labelWidth - 4)), quota.tone === "good" ? "dim" : quota.tone),
 			]);
 			actions.push(null);
