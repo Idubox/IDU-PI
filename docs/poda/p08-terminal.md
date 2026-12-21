@@ -82,18 +82,19 @@ its inventory only when it has the first message (measured), so there is no mome
 version ignored a flag, the first turn would be stopped, but a request may already have left.
 
 **What `idu_do` is.** The one tool of the orchestrator is served by PODA (`delegate-server.ts`), not by idu-pi's own MCP server. Its
-schema is `idu_do(need, agent?, files?)` and its description is under 400 characters. With `agent` it delegates: it runs that agent of the
-fleet (a slot such as `work-1`, a role such as `audit`, or a CLI), waits for it, and returns only its answer plus its CLI, model, time and
-tokens. Without `agent` it returns the table of the fleet, so the list costs context only when the orchestrator asks for it. Several
+schema is `idu_do(look?, need, agent?, files?, resources?)` and its description is under 400 characters. With `agent` it delegates: it
+runs that agent of the fleet (a slot such as `work-1`, a role such as `audit`, or a CLI), waits for it, and returns only its answer plus
+its CLI, model, time and tokens. With `look` PODA itself shows a file or folder of the project (inside it, links followed): no agent
+starts and nothing is spent, so a small check does not cost a delegation. With neither it returns the project as it is (its top entries,
+or that it is empty or missing; git branch, changes and remotes, or that there is no repository) and the table of the fleet, so the list
+costs context only when the orchestrator asks for it. Several
 delegations can run at once, and when the orchestrator goes away or is cancelled, the agents it started are stopped. The orchestrator
 names the agent: PODA does not choose it yet (the probabilistic predictor is the next step).
 
 **What the orchestrator may do is what you allow, not what it asks for.** It is a model, and it reads text that can steer it.
-- *Writing.* By default it can delegate only to agents that read. An agent that writes in your folder is refused, with the reason, until
-  you type `/escritura` (and again to take it back). It holds from the next message. A CLI named without a slot picks an agent that reads
-  while writing is off. What you type yourself with `@work-1` is yours and is not limited. The check is made on the profile that will really
-  run, after idu-pi routes the task: a slot that only reads in the normal fleet can write in the paid one. Taking the permission back is
-  refused while the orchestrator works, because the one that runs keeps what it started with.
+- *Writing.* Agents that write are part of the fleet and the orchestrator uses them directly: there is no switch and nobody is asked
+  first (`/escritura` was removed on 2026-12-21, because it stopped every task that needed changes). A CLI named without a slot picks its
+  agent that writes. What an agent may touch is still its profile's, as idu-pi resolves it.
 - *Files.* `files` must lie inside the folder of the project, links followed, with a path of up to 500 characters and no control
   characters.
 - *Data.* If anything you said asks for paid models only (a password, a key, a customer), every later delegation of the session goes to

@@ -117,7 +117,6 @@ export interface PodaOrchestratorPort {
 		readonly cleanSpecialists?: boolean;
 		readonly terminalId?: string;
 		readonly turnId?: string;
-		readonly allowWrite?: boolean;
 		readonly dataFloor?: "normal" | "critico";
 	}): PodaOrchestratorCall;
 }
@@ -219,8 +218,6 @@ export interface IduDoPolicy {
 	/** Who owns the runs that this turn starts. */
 	readonly terminalId?: string;
 	readonly turnId?: string;
-	/** The orchestrator may delegate to agents that write in the folder. Off unless the user says so. */
-	readonly allowWrite?: boolean;
 	/** `critico` when something the user said asks for paid models only: a delegation never goes below it. */
 	readonly dataFloor?: "normal" | "critico";
 	/** The orchestrator's CLI and the session it goes on in, so that idu_do can say which conversation this is. */
@@ -234,7 +231,6 @@ export function writeIduDoMcpConfig(dir = join(getIduHome(), "runtime", "poda-te
 	const env: Record<string, string> = {
 		PODA_DO_CWD: options.workingDir ?? process.cwd(),
 		PODA_DO_CLEAN: options.cleanSpecialists === false ? "0" : "1",
-		PODA_DO_WRITE: options.allowWrite === true ? "1" : "0",
 		PODA_DO_FLOOR: options.dataFloor === "critico" ? "critico" : "normal",
 		PODA_TERMINAL_ID: options.terminalId ?? "unknown",
 		PODA_TURN_ID: options.turnId ?? "unknown",
@@ -373,7 +369,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 			}
 			return parsePiModels(table, defaults);
 		},
-		send: ({ config, text, sessionId, workingDir, onActivity: report, cleanSpecialists, terminalId, turnId, allowWrite, dataFloor }) => {
+		send: ({ config, text, sessionId, workingDir, onActivity: report, cleanSpecialists, terminalId, turnId, dataFloor }) => {
 			// Everything the screen shows of the session goes through here: a key that the model repeats is hidden, whichever CLI it is.
 			const onActivity = (activity: { readonly text: string }): void => report({ text: redactSecretsInText(activity.text) });
 			const startedAt = Date.now();
@@ -397,7 +393,6 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 				const policy: Record<string, string> = {
 					PODA_DO_CWD: workingDir,
 					PODA_DO_CLEAN: cleanSpecialists === false ? "0" : "1",
-					PODA_DO_WRITE: allowWrite === true ? "1" : "0",
 					PODA_DO_FLOOR: dataFloor === "critico" ? "critico" : "normal",
 					PODA_TERMINAL_ID: terminalId ?? "unknown",
 					PODA_TURN_ID: turnId ?? "unknown",
@@ -503,11 +498,10 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 				const configured = loadIduConfig().clis[config.cli];
 				const isPi = PI_CLIS.has(config.cli);
 				// Claude reaches idu_do through an MCP server; Pi has it in its own process, from the extension.
-				const mcpConfigPath = isPi ? null : writeIduDoMcpConfig(undefined, { workingDir, cleanSpecialists, terminalId, turnId, allowWrite, dataFloor, orchestratorCli: config.cli, orchestratorSession: id });
+				const mcpConfigPath = isPi ? null : writeIduDoMcpConfig(undefined, { workingDir, cleanSpecialists, terminalId, turnId, dataFloor, orchestratorCli: config.cli, orchestratorSession: id });
 				const policy: Record<string, string> = {
 					PODA_DO_CWD: workingDir,
 					PODA_DO_CLEAN: cleanSpecialists === false ? "0" : "1",
-					PODA_DO_WRITE: allowWrite === true ? "1" : "0",
 					PODA_DO_FLOOR: dataFloor === "critico" ? "critico" : "normal",
 					PODA_TERMINAL_ID: terminalId ?? "unknown",
 					PODA_TURN_ID: turnId ?? "unknown",

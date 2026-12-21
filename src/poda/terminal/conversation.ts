@@ -86,7 +86,6 @@ export const PODA_COMMANDS: readonly (readonly [string, string])[] = [
 	["/esfuerzo", "Ajustar esfuerzo"],
 	["/agentes", "Explorar la flota y elegir un agente"],
 	["/trabajando", "Agentes que trabajan ahora: abrir su terminal"],
-	["/escritura", "Permitir o no que el orquestador delegue en agentes que escriben"],
 	["/sugerencias", "Resumen de la sesión y sugerencia de lo próximo (llamada pequeña a haiku)"],
 	["/ir", "Ir a la terminal de un agente: /ir work-1"],
 	["/resumen", "Sesiones anteriores de esta CLI: retomar una"],
@@ -220,7 +219,7 @@ export class PodaConversation {
 		}
 		const o = this.restoredOrchestrator(clis) ?? PODA_DEFAULT_ORCHESTRATOR;
 		entries.unshift(this.welcome(o));
-		return { entries, fresh: true, splashAt: Date.now(), inspector: { visible: true, fleetOpen: false, changesOpen: false, scroll: 0 }, runs: [], changes: [], changesStale: false, cost: 0, allowWrite: false, selection: null, recap: null, suggestion: null, insights: this.deps.insight !== undefined, viewer: null, editor: EMPTY_PODA_EDITOR, agent: null, agents, clean: true, orchestrator: o, secretInput: false, clis, picker: null, menu: null, context: null, workspace: { dir: this.deps.workingDir, branch: this.deps.branch }, pending: null, scroll: 0 };
+		return { entries, fresh: true, splashAt: Date.now(), inspector: { visible: true, fleetOpen: false, changesOpen: false, scroll: 0 }, runs: [], changes: [], changesStale: false, cost: 0, selection: null, recap: null, suggestion: null, insights: this.deps.insight !== undefined, viewer: null, editor: EMPTY_PODA_EDITOR, agent: null, agents, clean: true, orchestrator: o, secretInput: false, clis, picker: null, menu: null, context: null, workspace: { dir: this.deps.workingDir, branch: this.deps.branch }, pending: null, scroll: 0 };
 	}
 
 	/** The orchestrator of the last opening in this project, if its CLI is still here and PODA can open it clean. */
@@ -521,8 +520,7 @@ export class PodaConversation {
 				if (action.chip === "model") return this.openPicker("model");
 				if (action.chip === "effort") return this.openPicker("effort");
 				if (action.chip === "agent") return this.openPicker("fleet");
-				if (action.chip === "working") return this.openPicker("runs");
-				return this.runCommand("escritura");
+				return this.openPicker("runs");
 		}
 	}
 
@@ -1011,11 +1009,6 @@ export class PodaConversation {
 				this.stopInsight();
 				this.host.setChat({ insights: !chat.insights, ...(chat.insights ? { recap: null, suggestion: null } : {}) });
 				return this.say("system", chat.insights ? "Resumen y sugerencia apagados." : "Resumen y sugerencia encendidos: tras cada respuesta, una llamada pequeña a haiku, sin guardar sesión.");
-			case "escritura":
-				// The orchestrator that is running keeps the permission it started with: taking it back has to wait for it, or stop it.
-				if (chat.allowWrite && chat.pending) return this.host.notify("No puedo quitar el permiso mientras el orquestador trabaja: espera a que termine o pulsa Ctrl+C.");
-				this.host.setChat({ allowWrite: !chat.allowWrite });
-				return this.say("system", chat.allowWrite ? "El orquestador ya no puede delegar en agentes que escriben en tu carpeta. Los que solo leen siguen disponibles." : "El orquestador puede delegar en agentes que escriben en tu carpeta, desde su siguiente mensaje. Vuelve a escribir /escritura para quitarlo.");
 			case "trabajando":
 				return this.openPicker("runs");
 			case "ir": {
@@ -1171,7 +1164,7 @@ export class PodaConversation {
 		const ledger = this.deps.delegations;
 		if (!last || !ledger || last.epoch !== this.conversationEpoch || !isCorrection(text)) return;
 		try {
-			ledger.record({ v: 1, at: new Date().toISOString(), kind: "correction", parent: last.parent, asked: "", slot: null, words: [], needHash: "", files: 0, allowWrite: false, labels: ["corrected"] });
+			ledger.record({ v: 1, at: new Date().toISOString(), kind: "correction", parent: last.parent, asked: "", slot: null, words: [], needHash: "", files: 0, labels: ["corrected"] });
 			const history = this.deps.learning?.() ?? ledger.history?.() ?? readPodaDelegations();
 			// A turn where no agent worked, as far as the record says now, blames nobody: nothing is said.
 			if (!history.some((record) => record.kind === "run" && record.parent === last.parent)) return;
@@ -1199,7 +1192,6 @@ export class PodaConversation {
 			cleanSpecialists: this.chat.clean,
 			terminalId: this.terminalId,
 			turnId,
-			allowWrite: this.chat.allowWrite,
 			dataFloor: this.dataFloor,
 			onActivity: ({ text: activity }) => (generation === this.generation ? this.say("tool", activity) : undefined),
 		});

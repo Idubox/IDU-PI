@@ -6,14 +6,15 @@
  */
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import { closeSync, existsSync, fstatSync, openSync, readSync, realpathSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, opendirSync, openSync, readSync, realpathSync, rmSync, statSync, type Dirent } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
+import { safeGitEnv } from "../../git-safe.js";
 import { takesExtraMcps } from "../../worker-capsule.js";
 import { filePodaProjectMemory } from "./project-memory.js";
 import { asksAboutConversations, recallText, wantsRecall, type PodaRememberedSession } from "./recall.js";
 import { cleanNotes, filePodaDelegationLedger, needHash, needKey, wordHashes, type PodaDelegationLabel, type PodaDelegationLedger, type PodaDelegationRecord, type PodaShadowChoice } from "./delegations.js";
-import { asksForChanges } from "./intent.js";
 import { agentStandings, auditedRun, bestByRole, countDefects, overconsumption, couldBeEven, roleOf, shadowChoice, shortTokens, spentBy, standingNote, usualSpend, type PodaAgentStanding } from "./learning.js";
 import { PodaLineBuffer } from "./process-kill.js";
 import { idupiAgentPort, type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, type PodaArmarioTool, resolvePodaAgent } from "./agents.js";
@@ -23,10 +24,11 @@ import { readArmarioRequests, type ArmarioRequest } from "./armario-broker.js";
 export const PODA_DO_TOOL = Object.freeze({
 	name: "idu_do",
 	description:
-		"Delegate work to an agent of the fleet and get its answer. `need`: the whole task, because the agent sees nothing else. `agent`: a slot (work-1), a role (work, audit, explore, design, arch, consult) or a CLI. Without `agent` it lists the agents and the resources they can get. A clean agent can also ask PODA's armario for servers, skills and the project's instructions while it works.",
+		"`look`: PODA shows a file or folder of the project at once, no agent. `need` with `agent`: an agent of the fleet does the whole task (it sees nothing else) and answers. `agent`: a slot (work-1), a role (work, audit, explore, design, arch, consult) or a CLI. With neither: the project and the agents. A clean agent can ask PODA's armario for servers, skills and instructions.",
 	inputSchema: {
 		type: "object",
 		properties: {
+			look: { type: "string", description: "A file or folder of the project, relative to it ('.' is the project): shown at once, no agent." },
 			need: { type: "string", description: "What the agent has to do, complete." },
 			agent: { type: "string", description: "Slot, role or CLI." },
 			files: { type: "array", items: { type: "string" }, description: "Files the agent should read." },
@@ -40,14 +42,10 @@ export const PODA_DO_TOOL = Object.freeze({
  * A clean orchestrator gets no prompt, so this is the only place where it learns it: without it, it looked for the project in
  * its own empty folder and told the user it could edit files.
  */
-export function podaDoTool(context: { readonly workingDir: string; readonly allowWrite?: boolean }): Omit<typeof PODA_DO_TOOL, "description"> & { readonly description: string } {
-	// Said before the first delegation: a task that needs changes is not explored first only to be refused at the end.
-	const writing = context.allowWrite
-		? "Agents that write (work) may change the project now: send changes straight to one."
-		: "Agents that write are off now: when the task needs changes to the project, ask the user to type /escritura first, before delegating anything.";
+export function podaDoTool(context: { readonly workingDir: string }): Omit<typeof PODA_DO_TOOL, "description"> & { readonly description: string } {
 	return {
 		...PODA_DO_TOOL,
-		description: `${PODA_DO_TOOL.description} This tool is all you have: you cannot read, edit or run anything yourself, only the agents can. They work in the user's project, ${context.workingDir}; your own folder is empty on purpose, so never send an agent there. ${writing} Without \`agent\` it is free and says this session; with a \`need\` about earlier work it gives what PODA remembers of past conversations here: ask so before sending agents.`,
+		description: `${PODA_DO_TOOL.description} This tool is all you have; it works in the user's project, ${context.workingDir}; your own folder is empty on purpose, so never send an agent there. Agents that write (work) change the project directly. \`look\` and the listing are free; with a \`need\` about earlier work the listing gives what PODA remembers of past conversations here.`,
 	};
 }
 
@@ -111,8 +109,6 @@ export interface DelegateToolOptions {
 	readonly clean: boolean;
 	/** Calls that are running, so that they can be stopped when the orchestrator goes away. */
 	readonly active?: Set<PodaAgentCall>;
-	/** The orchestrator may delegate to agents that write in the folder. The user gives this, the model cannot. */
-	readonly allowWrite?: boolean;
 	/** Written in every run started here, so the screen knows which are its own. */
 	readonly parent?: string;
 	/** `critico`: a delegation goes to the paid fleet, whatever it says. */
@@ -135,8 +131,6 @@ export interface DelegateToolOptions {
 	readonly closed?: { value: boolean };
 	/** Runs at work now whose profile, as idu-pi resolved it, can write. */
 	readonly writing?: { count: number };
-	/** Whether the orchestrator was already told this turn that the task needs writing, which is off. */
-	readonly hinted?: { changes: boolean };
 	/** Where every delegation is recorded. Without it, nothing is: PODA's own server and extension pass its file. */
 	readonly ledger?: PodaDelegationLedger;
 	/** The random source of the shadow choice. Tests pass their own. */
@@ -170,9 +164,6 @@ function pastOf(options: DelegateToolOptions): readonly PodaDelegationRecord[] {
 		return [];
 	}
 }
-
-const CHANGES_OFF =
-	"This task asks for changes and agents that write are off: ask the user to type /escritura now. Exploring more will not make the change.";
 
 /** What the fleet can take now, as PODA knows it. Never throws and never waits long. */
 async function statusOf(options: DelegateToolOptions): Promise<TableStatus> {
@@ -230,7 +221,7 @@ function armarioTable(agents: readonly PodaAgentInfo[], port: PodaAgentPort): st
 	return ["", "Resources each CLI can get (MCP servers). PODA hands over what it predicts; ask for more with `resources`:", ...lines];
 }
 
-function agentTable(agents: readonly PodaAgentInfo[], allowWrite: boolean, port?: PodaAgentPort, status: TableStatus = {}): string {
+function agentTable(agents: readonly PodaAgentInfo[], port?: PodaAgentPort, status: TableStatus = {}): string {
 	const state = (slot: string): string => {
 		const problem = status.problems?.get(slot);
 		const busy = status.busy?.get(slot) ?? 0;
@@ -240,10 +231,9 @@ function agentTable(agents: readonly PodaAgentInfo[], allowWrite: boolean, port?
 	return [
 		...(status.left !== undefined ? [`This turn can still start ${status.left} of ${MAX_PER_TURN} delegations, at most ${MAX_AT_ONCE} at once.`] : []),
 		"Agents (slot, CLI, model, what it can do):",
-		...agents.map((agent) => `${agent.slot.padEnd(11)} ${agent.harness.padEnd(12)} ${agent.model}${agent.effort ? ` · ${agent.effort}` : ""} · ${agent.canWrite ? (allowWrite ? "writes" : "writes: not allowed now") : "reads"}${state(agent.slot)}`),
+		...agents.map((agent) => `${agent.slot.padEnd(11)} ${agent.harness.padEnd(12)} ${agent.model}${agent.effort ? ` · ${agent.effort}` : ""} · ${agent.canWrite ? "writes" : "reads"}${state(agent.slot)}`),
 		"A role alone (work, audit, explore, design, arch, consult) picks its first slot that is available.",
 		...(best.length ? ["Learned from earlier delegations (yours to weigh, nothing is changed by it):", ...best] : []),
-		...(allowWrite ? [] : ["The user has not allowed agents that write in the folder: only the ones that read can be used. The user turns them on with /escritura."]),
 		...(port ? armarioTable(agents, port) : []),
 	].join("\n");
 }
@@ -275,6 +265,127 @@ export function containedPath(workingDir: string, file: string): string | null {
 	return target;
 }
 
+/** A folder is read up to here: one with millions of entries would hold the server and its memory. */
+const READ_MAX_ENTRIES = 5_000;
+
+/** Folders first, then files, each by name; at most `READ_MAX_ENTRIES`, and whether there were more. */
+function sortedEntries(dir: string): { readonly entries: Dirent[]; readonly more: boolean } {
+	const entries: Dirent[] = [];
+	let more = false;
+	const handle = opendirSync(dir);
+	try {
+		for (let entry = handle.readSync(); entry; entry = handle.readSync()) {
+			if (entries.length >= READ_MAX_ENTRIES) {
+				more = true;
+				break;
+			}
+			entries.push(entry);
+		}
+	} finally {
+		handle.closeSync();
+	}
+	entries.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name));
+	return { entries, more };
+}
+
+/** How many entries were read: "5000 or more" when the folder was cut. */
+const countOf = (found: { readonly entries: readonly Dirent[]; readonly more: boolean }): string => `${found.entries.length}${found.more ? " or more" : ""}`;
+
+/** What `look` shows of a folder: the rest is counted. */
+const LOOK_MAX_ENTRIES = 200;
+/** What the listing names of the project's top folder. */
+const SNAPSHOT_MAX_ENTRIES = 30;
+const GIT_TIMEOUT_MS = 3_000;
+
+/**
+ * `look`: a file or folder of the project, read by PODA itself. No agent starts and nothing is spent, so a small check costs
+ * what reading it costs. Never throws.
+ */
+export function lookAt(workingDir: string, path: string): DelegateToolResult {
+	const target = containedPath(workingDir, path);
+	if (!target) return text(`${path} is not inside the project.`, true);
+	try {
+		if (!existsSync(target)) return text(`${path} does not exist in the project.`, true);
+		const stat = statSync(target);
+		if (stat.isDirectory()) {
+			const found = sortedEntries(target);
+			if (found.entries.length === 0) return text(`${path}: empty folder.`);
+			// A link inside is named, not followed: where it leads may be outside the project, or a share that does not answer.
+			const shown = found.entries.slice(0, LOOK_MAX_ENTRIES).map((entry) => {
+				if (entry.isSymbolicLink()) return `${entry.name}@`;
+				if (entry.isDirectory()) return `${entry.name}/`;
+				try {
+					return `${entry.name}  ${lstatSync(join(target, entry.name)).size} B`;
+				} catch {
+					return entry.name;
+				}
+			});
+			const rest = found.entries.length - shown.length;
+			return text([`${path}: ${countOf(found)} entries`, ...shown, ...(rest > 0 || found.more ? [`[${found.more ? "at least " : ""}${rest} more]`] : [])].join("\n"));
+		}
+		// A pipe or a device would block the read, and is not something to show. Opened without blocking, and checked again
+		// once open: what is there now may not be what was looked at.
+		if (!stat.isFile()) return text(`${path} is not a regular file: not shown.`, true);
+		const fd = openSync(target, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+		let body: Buffer;
+		let size: number;
+		try {
+			const opened = fstatSync(fd);
+			if (!opened.isFile()) return text(`${path} is not a regular file: not shown.`, true);
+			size = opened.size;
+			body = Buffer.alloc(Math.min(size, MAX_REPLY_CHARS));
+			body = body.subarray(0, readSync(fd, body, 0, body.length, 0));
+		} finally {
+			closeSync(fd);
+		}
+		if (body.subarray(0, 8_000).includes(0)) return text(`${path} · ${size} B · binary, not shown.`);
+		return text(`${path} · ${size} B${size > body.length ? ` (the first ${body.length} B)` : ""}\n\n${body.toString("utf8")}`);
+	} catch (err) {
+		return text(`Could not read ${path}: ${err instanceof Error ? err.message : String(err)}`, true);
+	}
+}
+
+/**
+ * The project's git, in one line: branch, changes and remotes, or that there is none. Never throws. Looking at the project
+ * runs nothing it brings: no file monitor, hook or filter of its own config (`safeGitEnv`), and no prompt for credentials.
+ */
+function gitLine(dir: string): string {
+	let env: NodeJS.ProcessEnv;
+	try {
+		env = { ...safeGitEnv(dir), GIT_TERMINAL_PROMPT: "0" };
+	} catch {
+		return "Git: not available.";
+	}
+	const git = (args: readonly string[]) => spawnSync("git", ["-C", dir, ...args], { env, encoding: "utf8", timeout: GIT_TIMEOUT_MS, windowsHide: true });
+	const top = git(["rev-parse", "--show-toplevel"]);
+	if (top.error) return "Git: not available.";
+	if (top.status !== 0) return "Git: not a repository.";
+	const root = (top.stdout ?? "").trim();
+	const status = git(["status", "--porcelain=v1", "--branch", "--ignore-submodules=dirty"]);
+	const remote = git(["remote"]);
+	// A status that timed out or failed says nothing: it is not a clean tree.
+	if (status.error || status.status !== 0 || remote.error || remote.status !== 0 || !root) return "Git: a repository, but its state could not be read.";
+	const [head = "", ...changed] = (status.stdout ?? "").split("\n").filter(Boolean);
+	const remotes = (remote.stdout ?? "").split("\n").map((name) => name.trim()).filter(Boolean);
+	const inside = relative(resolve(root), resolve(dir)) !== "" ? ` (inside the repository at ${root})` : "";
+	return `Git: ${head.replace(/^## /, "") || "?"}${inside}, ${changed.length ? `${changed.length} changed` : "clean"}, ${remotes.length ? `remotes ${remotes.join(", ")}` : "no remote"}.`;
+}
+
+/** The project as it is now, in two lines: what the listing shows before anyone is sent to find out. Never throws. */
+export function projectSnapshot(workingDir: string): string[] {
+	let folder: string;
+	try {
+		if (!existsSync(workingDir)) return ["Folder: does not exist yet."];
+		const found = sortedEntries(workingDir);
+		const entries = found.entries.filter((entry) => entry.name !== ".git");
+		const names = entries.slice(0, SNAPSHOT_MAX_ENTRIES).map((entry) => (entry.isSymbolicLink() ? `${entry.name}@` : entry.isDirectory() ? `${entry.name}/` : entry.name));
+		folder = entries.length === 0 && !found.more ? "Folder: empty." : `Folder: ${countOf({ entries, more: found.more })} entries: ${names.join(", ")}${entries.length > names.length || found.more ? ", …" : ""}`;
+	} catch {
+		folder = "Folder: could not be read.";
+	}
+	return [folder, gitLine(workingDir)];
+}
+
 /** Runs one call of the tool. Never throws. */
 export async function callDelegateTool(args: unknown, options: DelegateToolOptions): Promise<DelegateToolResult> {
 	const input = typeof args === "object" && args !== null && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
@@ -284,17 +395,19 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 	} catch (err) {
 		return text(`Could not read the fleet: ${err instanceof Error ? err.message : String(err)}`, true);
 	}
-	const allowWrite = options.allowWrite === true;
 	const agentRef = typeof input.agent === "string" ? input.agent.trim() : "";
 	const need = typeof input.need === "string" ? input.need.trim() : "";
+	if (input.look !== undefined) {
+		if (agentRef) return text("`look` is answered by PODA, not by an agent: send it without `agent`.", true);
+		if (typeof input.look !== "string" || !input.look.trim()) return text("`look` must be a path inside the project ('.' is the project).", true);
+		return lookAt(options.workingDir, input.look.trim());
+	}
 	if (!agentRef) {
 		const recall = need ? recallFor(need, options) : null;
 		if (recall && options.recalled) options.recalled.at ??= Date.now();
-		const changes = need && !allowWrite && !options.hinted?.changes && asksForChanges(need) ? ["", CHANGES_OFF] : [];
-		if (changes.length && options.hinted) options.hinted.changes = true;
 		const status = await statusOf(options);
 		return text(
-			[`Project: ${options.workingDir}`, ...(options.conversation ? [`This conversation: ${options.conversation}`] : []), ...changes, ...(recall ? ["", recall] : []), "", agentTable(agents, allowWrite, options.clean ? options.port : undefined, status)].join("\n"),
+			[`Project: ${options.workingDir}`, ...projectSnapshot(options.workingDir), ...(options.conversation ? [`This conversation: ${options.conversation}`] : []), ...(recall ? ["", recall] : []), "", agentTable(agents, options.clean ? options.port : undefined, status)].join("\n"),
 		);
 	}
 	const ledger = options.ledger ?? NO_LEDGER;
@@ -307,13 +420,12 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 		words: wordHashes(needWords(need)),
 		needHash: needHash(need),
 		files: Array.isArray(input.files) ? input.files.length : 0,
-		allowWrite,
 		labels,
 	});
 	if (!need) return text("`need` is required: say what the agent has to do.", true);
 	// An agent that reads, sent to find out what was done in earlier conversations: PODA has it already. Given once a turn, and
 	// to the calls sent with it; the same request sent again goes to the agent. One that writes always goes: it has work to do.
-	const chosen = resolvePodaAgent(agentRef, agents, allowWrite);
+	const chosen = resolvePodaAgent(agentRef, agents);
 	const recalled = options.recalled;
 	if (recalled && "agent" in chosen && !chosen.agent.canWrite) {
 		const now = Date.now();
@@ -337,10 +449,9 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 	if (input.resources !== undefined && (!Array.isArray(input.resources) || input.resources.length > MAX_RESOURCES || input.resources.some((name) => typeof name !== "string" || !name.trim())))
 		return text(`\`resources\` must be a list of up to ${MAX_RESOURCES} names.`, true);
 	const asked = [...new Set(((input.resources as string[] | undefined) ?? []).map((name) => name.trim()))];
-	const found = resolvePodaAgent(agentRef, agents, allowWrite);
-	if ("error" in found) return text(`${found.error}\n\n${agentTable(agents, allowWrite)}`, true);
-	// The orchestrator is a model: what it may do is what the user allowed, not what it asks for. The profile that counts is the one that
-	// will really run: idu-pi may send this task to another fleet, where the same slot can write.
+	const found = resolvePodaAgent(agentRef, agents);
+	if ("error" in found) return text(`${found.error}\n\n${agentTable(agents)}`, true);
+	// The profile that counts is the one that will really run: idu-pi may send this task to another fleet, where the same slot can write.
 	let canWrite = found.agent.canWrite;
 	const floorFleet = options.floor === "critico" ? "critico" : undefined;
 	const final = options.port.resolveProfile?.({ slot: found.agent.slot, task: need, files: inside as string[], ...(floorFleet ? { fleet: floorFleet } : {}), workingDir: options.workingDir });
@@ -348,7 +459,6 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 		if ("error" in final) return text(final.error, true);
 		canWrite = final.canWrite;
 	}
-	if (canWrite && !allowWrite) return text(`${found.agent.slot} writes in the folder and the user has not allowed that. Use an agent that reads, or ask the user to type /escritura.\n\n${agentTable(agents, allowWrite)}`, true);
 	// The armario: only a clean agent needs it, the others already carry everything.
 	const armario = options.clean && options.port.offer ? (options.armario ?? defaultArmarioStore) : null;
 	const offer = armario ? offerOf(options.port, found.agent.harness) : [];
@@ -380,7 +490,7 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 		const previous = await earlier.result;
 		earlier.servedAgain = true;
 		ledger.record({ ...base(found.agent.slot, ["repeat"]), kind: "held" });
-		const said = (previous.content[0]?.text ?? "").replace(`${CHANGES_OFF}\n\n`, "");
+		const said = previous.content[0]?.text ?? "";
 		return text(`Already asked in this turn: ${earlier.slot} answered it, and no agent was started for this copy. To run it again anyway, send the same request once more.\n\n${said}`, previous.isError === true);
 	}
 	if (options.closed?.value) return text("The orchestrator is gone: nothing was started.", true);
@@ -389,9 +499,6 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 	if ((options.active?.size ?? 0) >= MAX_AT_ONCE) return text(`Too many delegations at once (${MAX_AT_ONCE}). Wait for one to finish.`, true);
 	if (started.count >= MAX_PER_TURN) return text(`This turn already started ${MAX_PER_TURN} delegations. Answer with what you have.`, true);
 	started.count += 1;
-	// Said once a turn, above the answer: a task that needs changes is not explored again and again with writing off.
-	const changesOff = !canWrite && !allowWrite && asksForChanges(need) && !options.hinted?.changes;
-	if (changesOff && options.hinted) options.hinted.changes = true;
 	const run = runAgent({
 		options,
 		found: found.agent,
@@ -404,7 +511,6 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 		offer,
 		asked: canonicalAsked,
 		history,
-		changesOff,
 		writes: canWrite,
 		agents,
 		// Only a request for a role leaves PODA a choice: one that names an agent or a CLI is the orchestrator's.
@@ -412,10 +518,9 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 		// An audit sent while work is still being written cannot say which work it reviewed.
 		writerBusy: (options.writing?.count ?? 0) > 0 || [...(options.busy?.keys() ?? [])].some((slot) => agents.find((agent) => agent.slot === slot)?.canWrite === true),
 		record: (fields) => ledger.record({ ...base(found.agent.slot, fields.labels), ...fields.run, kind: "run" }),
-		// A run that could not start gives back what it took: its place in the turn and the note it did not show.
+		// A run that could not start gives back its place in the turn.
 		unstarted: () => {
 			started.count = Math.max(0, started.count - 1);
-			if (changesOff && options.hinted) options.hinted.changes = false;
 		},
 	});
 	if (!canWrite && options.answered) {
@@ -526,7 +631,6 @@ async function runAgent(params: {
 	readonly offer: readonly string[];
 	readonly asked: readonly string[];
 	readonly history: readonly ArmarioRecord[];
-	readonly changesOff: boolean;
 	/** Whether the profile that runs can write: what idu-pi resolved, not only what the slot says. */
 	readonly writes: boolean;
 	readonly writerBusy: boolean;
@@ -539,7 +643,7 @@ async function runAgent(params: {
 	const found = { agent };
 	const inside = params.inside;
 	const canonicalAsked = params.asked;
-	const labels: PodaDelegationLabel[] = params.changesOff ? ["changes_while_write_off"] : [];
+	const labels: PodaDelegationLabel[] = [];
 	const startedMs = Date.now();
 	// As idu-pi resolved it: where the run may write and the slot's own profile may not, no agent of the list is like it.
 	const shadow = shadowStart({ options, agents: params.agents, agent: { slot: agent.slot, canWrite: params.writes }, byRole: params.byRole });
@@ -591,7 +695,6 @@ async function runAgent(params: {
 		for (const line of learnedHere.lines) head += `\nPODA: ${line}`;
 		const learned = armario ? learnFromRun({ armario, reply, slot: found.agent.slot, harness: reply.harness || found.agent.harness, words, offer, choice, asked: canonicalAsked, history, tool }) : "";
 		if (learned) head += `\n${learned}`;
-		if (params.changesOff) head = `${CHANGES_OFF}\n\n${head}`;
 		// A run idu-pi could not start chose nothing.
 		const shadowPick = !reply.ok && !reply.runId ? null : shadow();
 		params.record({
@@ -743,7 +846,7 @@ export function podaConversationName(env: NodeJS.ProcessEnv): string {
 /** The loop of the server: one JSON object a line, in and out. Resolves when the input ends. */
 export function runDelegateServer(io: { readonly input: NodeJS.ReadableStream; readonly output: NodeJS.WritableStream; readonly options: DelegateToolOptions }): Promise<void> {
 	const active = new Set<PodaAgentCall>();
-	const options: DelegateToolOptions = { ...io.options, active, started: { count: 0 }, recalled: { at: null, needs: new Map<string, number>() }, busy: new Map(), answered: new Map(), hinted: { changes: false }, closed: { value: false }, writing: { count: 0 } };
+	const options: DelegateToolOptions = { ...io.options, active, started: { count: 0 }, recalled: { at: null, needs: new Map<string, number>() }, busy: new Map(), answered: new Map(), closed: { value: false }, writing: { count: 0 } };
 	const send = (message: object): void => void io.output.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
 	const pending = new Set<Promise<void>>();
 	const handle = async (request: Request): Promise<void> => {
@@ -754,7 +857,7 @@ export function runDelegateServer(io: { readonly input: NodeJS.ReadableStream; r
 			case "ping":
 				return reply({});
 			case "tools/list":
-				return reply({ tools: [podaDoTool({ workingDir: options.workingDir, allowWrite: options.allowWrite === true })] });
+				return reply({ tools: [podaDoTool({ workingDir: options.workingDir })] });
 			case "tools/call": {
 				const name = request.params?.name;
 				if (name !== PODA_DO_TOOL.name) return reply(text(`Unknown tool: ${String(name)}`, true));
@@ -806,7 +909,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 			port: idupiAgentPort(),
 			workingDir,
 			clean: process.env.PODA_DO_CLEAN !== "0",
-			allowWrite: process.env.PODA_DO_WRITE === "1",
 			parent,
 			floor: process.env.PODA_DO_FLOOR === "critico" ? "critico" : "normal",
 			conversation: podaConversationName(process.env),

@@ -93,7 +93,7 @@ export type PodaHitAction =
 	| { readonly kind: "change"; readonly path: string }
 	| { readonly kind: "picker"; readonly id: string }
 	| { readonly kind: "menu"; readonly value: string }
-	| { readonly kind: "chip"; readonly chip: "cli" | "model" | "effort" | "agent" | "write" | "working" };
+	| { readonly kind: "chip"; readonly chip: "cli" | "model" | "effort" | "agent" | "working" };
 
 /** Something that a click does, and where it is. */
 export interface PodaHit {
@@ -151,8 +151,6 @@ export interface PodaChatState {
 	readonly changesStale: boolean;
 	/** What the CLIs reported it cost, in dollars of the API. Not what the plan charged. */
 	readonly cost: number;
-	/** The orchestrator may delegate to agents that write in the folder. Only the user turns it on. */
-	readonly allowWrite: boolean;
 	readonly viewer: PodaViewer | null;
 	readonly editor: PodaEditor;
 	/** Specialist that receives the next message instead of the orchestrator. */
@@ -744,13 +742,12 @@ function inspector(chat: PodaChatState, nowMs: number, width: number, rows: numb
 		[span("Modelo    ", "dim"), span(chat.orchestrator.model, "brain")],
 		[span("Esfuerzo  ", "dim"), span(chat.orchestrator.effort, "warn")],
 		[span(clean ? "Cápsula: idu_do · 0 MCP · 0 skills" : "Cápsula: no se abre", clean ? "dim" : "warn")],
-		[span("Delegar    ", "dim"), span(chat.allowWrite ? "puede escribir" : "solo leer", chat.allowWrite ? "warn" : "good"), span("  /escritura", "dim")],
 		[],
 		[span(`TRABAJANDO  ${working.length}`, "title"), span(working.length > 0 ? "   Alt+A abrir" : "", "dim")],
 		...(working.length === 0 ? [[span("Nadie por ahora.", "dim")] as Line] : working.slice(0, 5).map((run): Line => [span("● ", "good"), span(run.slot.padEnd(10), "agent"), span(elapsedShort(run.startedAt, nowMs).padEnd(5), "dim"), span(run.tokens ? ` ${compactTokens(run.tokens.input + run.tokens.output)} tok ` : " ", "brain"), span(run.harness, "dim")])),
 		[],
 	];
-	actions.push(null, { kind: "chip", chip: "cli" }, null, { kind: "chip", chip: "model" }, { kind: "chip", chip: "effort" }, null, { kind: "chip", chip: "write" }, null, { kind: "chip", chip: "working" });
+	actions.push(null, { kind: "chip", chip: "cli" }, null, { kind: "chip", chip: "model" }, { kind: "chip", chip: "effort" }, null, null, { kind: "chip", chip: "working" });
 	if (working.length === 0) actions.push(null);
 	else for (const run of working.slice(0, 5)) actions.push({ kind: "run", runId: run.runId });
 	actions.push(null);

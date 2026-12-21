@@ -413,7 +413,6 @@ export function learningSummary(history: readonly PodaDelegationRecord[], nowMs:
 		`Lo que PODA aprendió en los últimos ${LATELY_DAYS} días:`,
 		`· ${runs.length} delegaciones trabajaron; ${held.length} las respondió PODA sin agente (${repeats} repetidas en el mismo turno, ${recalls} con su memoria).`,
 		`· ${count("rerouted")} pasaron a otro agente porque el elegido no tenía cuota o estaba bloqueado.`,
-		`· ${count("changes_while_write_off")} pedían cambios con la escritura apagada.`,
 		`· ${count("overconsumed")} gastaron ${OVERCONSUMED_RATIO} veces o más de lo usual en su rol (pellizco).`,
 		`· ${audits.length} auditorías revisaron trabajo de agentes y encontraron ${found} problemas.`,
 		`· ${corrections.size} veces dijiste que el resultado de un turno estaba mal; ${blamed} se pudieron atribuir a un agente.`,

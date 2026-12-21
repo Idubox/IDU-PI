@@ -372,7 +372,6 @@ export default function podaIduDoExtension(pi: PiApi): void {
 		port: idupiAgentPort(),
 		workingDir: env.PODA_DO_CWD || process.cwd(),
 		clean: env.PODA_DO_CLEAN !== "0",
-		allowWrite: env.PODA_DO_WRITE === "1",
 		parent: `poda-terminal:${env.PODA_TERMINAL_ID ?? "unknown"}:${env.PODA_TURN_ID ?? "unknown"}`,
 		floor: env.PODA_DO_FLOOR === "critico" ? ("critico" as const) : ("normal" as const),
 		active,
@@ -382,11 +381,10 @@ export default function podaIduDoExtension(pi: PiApi): void {
 		recalled: { at: null as number | null, needs: new Map<string, number>() },
 		busy: new Map<string, number>(),
 		answered: new Map(),
-		hinted: { changes: false },
 		writing: { count: 0 },
 		ledger: filePodaDelegationLedger(),
 	};
-	const doDescription = podaDoTool({ workingDir: options.workingDir, allowWrite: options.allowWrite }).description;
+	const doDescription = podaDoTool({ workingDir: options.workingDir }).description;
 	/** idu_do as PODA declares it: what every request must tell the model of it, word for word. */
 	const doDeclaration = canonicalJson({ description: doDescription, parameters: PODA_DO_TOOL.inputSchema });
 	pi.registerTool({

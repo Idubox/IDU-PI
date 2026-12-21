@@ -297,7 +297,7 @@ test("armario in idu_do: the clean agent carries the armario tool, and what it a
 			requestLog: () => join(box.iduHome, "requests", `${++n}.jsonl`),
 			takeRequests: (path) => readArmarioRequests(path),
 		};
-		const options = { port, workingDir: box.project, clean: true, allowWrite: true, armario: store };
+		const options = { port, workingDir: box.project, clean: true, armario: store };
 
 		const result = await callDelegateTool({ need: "usa codegraph y prepara la release", agent: "work-1" }, options);
 		assert.equal(result.isError, undefined);
@@ -412,7 +412,7 @@ test("armario in idu_do: a server it was given and called only through the armar
 		};
 		const records: ArmarioRecord[] = [];
 		const store: ArmarioStore = { history: () => records, record: (r) => void records.push(r), readLog: () => '{"tool":"bash"}', requestLog: () => join(box.iduHome, "requests", "1.jsonl"), takeRequests: (path) => readArmarioRequests(path) };
-		const result = await callDelegateTool({ need: "usa codegraph", agent: "work-1" }, { port, workingDir: box.project, clean: true, allowWrite: true, armario: store });
+		const result = await callDelegateTool({ need: "usa codegraph", agent: "work-1" }, { port, workingDir: box.project, clean: true, armario: store });
 		assert.match(result.content[0]!.text, /armario: codegraph \(used\)\n/);
 		assert.deepEqual([records[0]!.used, records[0]!.requested], [["codegraph"], []]);
 	} finally {

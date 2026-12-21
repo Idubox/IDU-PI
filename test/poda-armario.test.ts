@@ -145,11 +145,11 @@ function armarioPort(sent: { slot: string; resources?: readonly string[] }[], lo
 }
 
 test("armario in idu_do: it hands over what it predicts, takes what the orchestrator asks for, says what was used and learns", async () => {
-	assert.deepEqual(Object.keys(PODA_DO_TOOL.inputSchema.properties), ["need", "agent", "files", "resources"]);
+	assert.deepEqual(Object.keys(PODA_DO_TOOL.inputSchema.properties), ["look", "need", "agent", "files", "resources"]);
 	assert.ok(PODA_DO_TOOL.description.length < 400);
 	const sent: { slot: string; resources?: readonly string[] }[] = [];
 	const { port, store } = armarioPort(sent, `{"type":"tool_use","part":{"tool":"codegraph_codegraph_explore"}}`);
-	const options = { port, workingDir: "C:/proyecto", clean: true, allowWrite: true, armario: store };
+	const options = { port, workingDir: "C:/proyecto", clean: true, armario: store };
 
 	const list = await callDelegateTool({}, options);
 	assert.match(list.content[0]!.text, /Resources each CLI can get[\s\S]*commandcode\s+none\nopencode\s+codegraph, engram/);
@@ -197,7 +197,7 @@ test("armario in idu_do: a run that failed only teaches what it did call", async
 			return { cancel: call.cancel, done: call.done.then((reply) => ({ ...reply, ok: false, text: "se cortó" })) };
 		},
 	};
-	const result = await callDelegateTool({ need: "x", agent: "work-1", resources: ["engram"] }, { port: failing, workingDir: "C:/p", clean: true, allowWrite: true, armario: store });
+	const result = await callDelegateTool({ need: "x", agent: "work-1", resources: ["engram"] }, { port: failing, workingDir: "C:/p", clean: true, armario: store });
 	assert.equal(result.isError, true);
 	assert.deepEqual([store.records[0]!.unknown, store.records[0]!.used, store.records[0]!.ok], [["engram"], [], false]);
 	assert.match(result.content[0]!.text, /armario: engram \(use unknown\)/);

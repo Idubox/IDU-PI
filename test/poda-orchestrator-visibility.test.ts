@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { activityOfLine, runActivity } from "../src/poda/terminal/activity.js";
 import type { PodaAgentCall, PodaAgentInfo, PodaAgentPort, PodaAgentReply } from "../src/poda/terminal/agents.js";
 import type { ArmarioRecord } from "../src/poda/terminal/armario.js";
-import { callDelegateTool, PODA_DO_TOOL, podaConversationName, podaDoTool, type ArmarioStore } from "../src/poda/terminal/delegate-server.js";
+import { callDelegateTool, PODA_DO_TOOL, podaConversationName, podaDoTool, projectSnapshot, type ArmarioStore } from "../src/poda/terminal/delegate-server.js";
 import { newClaudeStreamState, readClaudeStreamLine, readPiStreamLine } from "../src/poda/terminal/orchestrator.js";
 import { podaRunTokens } from "../src/poda/terminal/info.js";
 import { chooseAvailableSlot } from "../src/slot-availability.js";
@@ -46,8 +46,7 @@ const AGENTS: readonly PodaAgentInfo[] = [{ slot: "explore-1", harness: "opencod
 test("idu_do: the orchestrator learns where the project is, that the tool is all it has, and which conversation this is", async () => {
 	const tool = podaDoTool({ workingDir: "C:\\Users\\u\\proyecto" });
 	assert.deepEqual(tool.inputSchema, PODA_DO_TOOL.inputSchema);
-	assert.match(tool.description, /all you have: you cannot read, edit or run anything yourself/);
-	assert.match(tool.description, /user's project, C:\\Users\\u\\proyecto; your own folder is empty on purpose/);
+	assert.match(tool.description, /This tool is all you have; it works in the user's project, C:\\Users\\u\\proyecto; your own folder is empty on purpose/);
 	assert.ok(tool.description.length < 1_000, "the orchestrator pays for every character of it, in every turn");
 
 	const conversation = podaConversationName({ PODA_ORCH_CLI: "opencode", PODA_ORCH_SESSION: "ses_abc", PODA_TERMINAL_ID: "433a082f", PODA_TURN_ID: "3" });
@@ -56,7 +55,7 @@ test("idu_do: the orchestrator learns where the project is, that the tool is all
 
 	const port: PodaAgentPort = { list: () => AGENTS, send: () => assert.fail("listing starts no agent") };
 	const listed = await callDelegateTool({}, { port, workingDir: "C:/proyecto", clean: true, conversation });
-	assert.match(listed.content[0]!.text, /^Project: C:\/proyecto\nThis conversation: opencode, session ses_abc; PODA screen 433a082f, turn 3\n\nThis turn can still start 12 of 12 delegations, at most 4 at once\.\nAgents/);
+	assert.match(listed.content[0]!.text, /^Project: C:\/proyecto\nFolder: does not exist yet\.\nThis conversation: opencode, session ses_abc; PODA screen 433a082f, turn 3\n\nThis turn can still start 12 of 12 delegations, at most 4 at once\.\nAgents/);
 });
 
 test("idu_do: when the CLI that took the run cannot carry the armario, the orchestrator is told the agent had only its own tools", async () => {
@@ -133,12 +132,21 @@ test("orchestrator: whatever its session shows on screen is hidden when it holds
 	assert.ok(seen.length > 0 && seen.every((line) => !line.includes("abcdefghijklmnopqrstuvwxyz123456")), seen.join("\n") || `nothing seen: ${reply.text}`);
 });
 
-test("idu_do: the orchestrator knows from the start whether agents may write, and how the user allows it", async () => {
-	assert.match(podaDoTool({ workingDir: "C:/p", allowWrite: false }).description, /Agents that write are off now: .*ask the user to type \/escritura first, before delegating anything/);
-	assert.match(podaDoTool({ workingDir: "C:/p", allowWrite: true }).description, /may change the project now: send changes straight to one/);
-	const port: PodaAgentPort = { list: () => [{ slot: "work-1", harness: "opencode", model: "m", effort: "", role: "Trabajo", canWrite: true }], send: () => assert.fail("refused before it starts") };
-	const refused = await callDelegateTool({ need: "arregla", agent: "work-1" }, { port, workingDir: "C:/p", clean: true, allowWrite: false });
-	assert.match(refused.content[0]!.text, /ask the user to type \/escritura/);
+test("idu_do: the orchestrator knows from the start that agents that write change the project, and no one has to allow them", async () => {
+	const description = podaDoTool({ workingDir: "C:/p" }).description;
+	assert.match(description, /Agents that write \(work\) change the project directly/);
+	assert.doesNotMatch(description, /escritura|ask the user|you cannot read/);
+	let sent = 0;
+	const port: PodaAgentPort = {
+		list: () => [{ slot: "work-1", harness: "opencode", model: "m", effort: "", role: "Trabajo", canWrite: true }],
+		send: (params) => {
+			sent += 1;
+			return { cancel: () => {}, done: Promise.resolve({ ok: true, text: "hecho", slot: params.slot, harness: "opencode", model: "m", sessionId: null, durationMs: 1000, tokens: null, notes: [] }) };
+		},
+	};
+	const done = await callDelegateTool({ need: "arregla", agent: "work-1" }, { port, workingDir: "C:/p", clean: false });
+	assert.equal(done.isError, undefined);
+	assert.equal(sent, 1);
 });
 
 test("working panel: tokens are short enough for its column", async () => {
@@ -153,4 +161,80 @@ test("fleet: a model or slot that begins like a flag is refused before idu-pi is
 		const result = await port.setModel!({ slot, model, workingDir: process.cwd(), previous: "m" });
 		assert.deepEqual(result, { ok: false, message: "ese nombre de modelo no es válido" }, `${slot} ${model}`);
 	}
+});
+
+test("idu_do: `look` shows a folder or a file of the project at once, starts no agent, and stays inside the project", async (t) => {
+	const project = mkdtempSync(join(tmpdir(), "poda-look-"));
+	t.after(() => rmSync(project, { recursive: true, force: true }));
+	const port: PodaAgentPort = { list: () => [], send: () => assert.fail("look never starts an agent") };
+	const options = { port, workingDir: project, clean: true };
+	const say = async (args: unknown) => (await callDelegateTool(args, options)).content[0]!.text;
+	assert.equal(await say({ look: "." }), ".: empty folder.");
+	mkdirSync(join(project, "src"));
+	writeFileSync(join(project, "README.md"), "# Hola\n");
+	writeFileSync(join(project, "logo.png"), Buffer.from([0x89, 0x50, 0, 0, 1]));
+	assert.equal(await say({ look: "." }), ".: 3 entries\nsrc/\nlogo.png  5 B\nREADME.md  7 B");
+	assert.equal(await say({ look: "README.md" }), "README.md · 7 B\n\n# Hola\n");
+	assert.match(await say({ look: "logo.png" }), /binary, not shown/);
+	for (const outside of ["..", "../otro", process.platform === "win32" ? "C:\\Windows\\win.ini" : "/etc/hosts"]) {
+		const result = await callDelegateTool({ look: outside }, options);
+		assert.deepEqual([result.isError, /not inside the project/.test(result.content[0]!.text)], [true, true], outside);
+	}
+	assert.equal((await callDelegateTool({ look: "no-esta.txt" }, options)).isError, true);
+	assert.equal((await callDelegateTool({ look: ".", agent: "work-1" }, options)).isError, true, "look is PODA's own: an agent is not sent for it");
+});
+
+test("idu_do: the free listing shows the project as it is, so an empty folder is not sent to an agent to find out", async (t) => {
+	const project = mkdtempSync(join(tmpdir(), "poda-snapshot-"));
+	t.after(() => rmSync(project, { recursive: true, force: true }));
+	const [folder, git] = projectSnapshot(project);
+	assert.equal(folder, "Folder: empty.");
+	// A folder under the system's temp is not inside a repository on any runner, unless git is missing.
+	assert.match(git!, /^Git: (not a repository|not available)\.$/);
+	writeFileSync(join(project, "index.html"), "<p>x</p>");
+	mkdirSync(join(project, "app"));
+	assert.equal(projectSnapshot(project)[0], "Folder: 2 entries: app/, index.html");
+	assert.deepEqual(projectSnapshot(join(project, "no-existe")), ["Folder: does not exist yet."]);
+	const port: PodaAgentPort = { list: () => [], send: () => assert.fail("the listing starts nothing") };
+	const listed = (await callDelegateTool({}, { port, workingDir: project, clean: false })).content[0]!.text;
+	assert.match(listed, new RegExp(`^Project: .*\\nFolder: 2 entries: app/, index\\.html\\nGit: `));
+});
+
+test("idu_do: the snapshot reads git: branch, changes and remotes", async (t) => {
+	const { spawnSync } = await import("node:child_process");
+	if (spawnSync("git", ["--version"]).error) return t.skip("git is not installed");
+	const project = mkdtempSync(join(tmpdir(), "poda-git-"));
+	t.after(() => rmSync(project, { recursive: true, force: true }));
+	spawnSync("git", ["-C", project, "init", "-q", "-b", "main"]);
+	writeFileSync(join(project, "a.txt"), "a");
+	assert.equal(projectSnapshot(project)[1], "Git: No commits yet on main, 1 changed, no remote.");
+	spawnSync("git", ["-C", project, "remote", "add", "origin", "https://example.invalid/x.git"]);
+	assert.match(projectSnapshot(project)[1]!, /remotes origin\.$/);
+	mkdirSync(join(project, "sub"));
+	assert.match(projectSnapshot(join(project, "sub"))[1]!, /inside the repository at /);
+	// A plain `git status` runs the file monitor the repository names in its own config: looking must not.
+	const marker = join(project, "ran-marker");
+	spawnSync("git", ["-C", project, "config", "core.fsmonitor", `touch "${marker.replace(/\\/g, "/")}"`]);
+	projectSnapshot(project);
+	assert.equal(existsSync(marker), false, "the project's file monitor was run");
+});
+
+test("idu_do: `look` names a link inside a folder without following it, and never blocks on a pipe", async (t) => {
+	const project = mkdtempSync(join(tmpdir(), "poda-look-links-"));
+	const outside = mkdtempSync(join(tmpdir(), "poda-look-outside-"));
+	t.after(() => {
+		rmSync(project, { recursive: true, force: true });
+		rmSync(outside, { recursive: true, force: true });
+	});
+	writeFileSync(join(outside, "secreto.txt"), "no");
+	symlinkSync(outside, join(project, "salida"), "junction");
+	const port: PodaAgentPort = { list: () => [], send: () => assert.fail("look never starts an agent") };
+	const options = { port, workingDir: project, clean: true };
+	assert.equal((await callDelegateTool({ look: "." }, options)).content[0]!.text, ".: 1 entries\nsalida@");
+	assert.equal((await callDelegateTool({ look: "salida/secreto.txt" }, options)).isError, true, "what the link leads to is outside");
+	if (process.platform === "win32") return;
+	const { spawnSync } = await import("node:child_process");
+	if (spawnSync("mkfifo", [join(project, "tubo")]).status !== 0) return t.skip("mkfifo is not available");
+	const piped = await callDelegateTool({ look: "tubo" }, options);
+	assert.deepEqual([piped.isError, /not a regular file/.test(piped.content[0]!.text)], [true, true]);
 });
