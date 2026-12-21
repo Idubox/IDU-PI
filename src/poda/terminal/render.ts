@@ -4,12 +4,13 @@
  * Look kept from the decisions of the observer: very dark navy background, thin
  * violet borders, about 70 % for the work and 30 % for the side panel.
  */
+import { formatContextLimit, lookupModelInfo } from "./model-catalog.js";
 import { markdownRows, type PodaMarkSegment, type PodaMarkStyle } from "./markdown.js";
 import { homedir } from "node:os";
 import type { PodaAgentInfo } from "./agents.js";
 import type { PodaEditor } from "./chat.js";
 import { buildSplash, splashWidth, type Rgb } from "./duck.js";
-import type { PodaChange, PodaRunInfo } from "./info.js";
+import type { PodaChange, PodaProviderQuotaSummary, PodaRunInfo } from "./info.js";
 import type { PodaCliInfo, PodaOrchestratorConfig } from "./orchestrator.js";
 import { formatPodaNumber, type PodaMissionStatus, type PodaMissionView, type PodaPreparedMission, type PodaRecordedMission, type PodaTone } from "./model.js";
 
@@ -39,7 +40,24 @@ export interface PodaPickerItem {
 
 /** A list to choose from, drawn in place of the conversation. */
 export interface PodaPicker {
-	readonly kind: "cli" | "model" | "effort" | "fleet" | "agent-model" | "runs" | "changes" | "sessions" | "updates" | "update";
+	readonly kind:
+		| "cli"
+		| "model"
+		| "effort"
+		| "fleet"
+		| "agent-model"
+		| "agent-actions"
+		| "agent-effort"
+		| "agent-harness"
+		| "agent-permissions"
+		| "fleet-list"
+		| "fleet-actions"
+		| "fleet-tier"
+		| "runs"
+		| "changes"
+		| "sessions"
+		| "updates"
+		| "update";
 	readonly title: string;
 	readonly items: readonly PodaPickerItem[];
 	readonly index: number;
@@ -153,6 +171,8 @@ export interface PodaChatState {
 	readonly changes: readonly PodaChange[];
 	/** The last reading of the changes failed: what is shown may be old. */
 	readonly changesStale: boolean;
+	/** Active providers with live quota/balance shown in the right inspector. */
+	readonly providerQuotas?: readonly PodaProviderQuotaSummary[];
 	/** What the CLIs reported it cost, in dollars of the API. Not what the plan charged. */
 	readonly cost: number;
 	readonly viewer: PodaViewer | null;
@@ -170,6 +190,8 @@ export interface PodaChatState {
 	readonly menu: PodaMenu | null;
 	/** Context carried by the last request of the orchestrator. */
 	readonly context: number | null;
+	/** Cache-read tokens in the last request of the orchestrator, when reported. */
+	readonly cacheTokens?: number | null;
 	readonly workspace: { readonly dir: string; readonly branch: string | null };
 	readonly pending: { readonly slot: string; readonly startedAt: number; readonly bytes: number } | null;
 	/** Lines up from the end of the conversation; with `scrollBase`, from the end it had then (below 0: lines added since). */
@@ -201,6 +223,8 @@ export const PODA_APPROVAL_WORD = "APROBAR";
 const RESET = "\x1b[0m";
 const BACKGROUND = "\x1b[48;2;9;11;28m";
 const SELECTED = "\x1b[48;2;44;32;92m";
+const USER_BG: Rgb = [42, 24, 46];
+const ERROR_BG: Rgb = [52, 20, 30];
 const ink = (r: number, g: number, b: number): string => `\x1b[38;2;${r};${g};${b}m`;
 const COLORS = {
 	plain: ink(214, 218, 240),
@@ -657,7 +681,7 @@ const MARK_STYLES: Readonly<Record<PodaMarkStyle, Omit<Span, "text">>> = {
 	url: { color: "dim" },
 	quote: { color: "dim", italic: true },
 	bar: { color: "border" },
-	bullet: { color: "title" },
+	bullet: { color: "brain", bold: true },
 	border: { color: "border" },
 	head: { color: "title", bold: true },
 };
@@ -690,42 +714,102 @@ interface Rows {
 	readonly meta: PodaPaneRow[];
 }
 
-const GUTTER = 19;
+function tintedRow(bar: Color, bg: Rgb, content: readonly Span[], width: number): Line {
+	const prefix: Span = { text: "┃ ", color: bar, bg };
+	const body: Span[] = content.map((part) => ({ ...part, bg }));
+	const used = 2 + body.reduce((sum, part) => sum + podaTextWidth(part.text), 0);
+	const pad = Math.max(0, width - used);
+	return pad > 0 ? [prefix, ...body, { text: " ".repeat(pad), color: "plain", bg }] : [prefix, ...body];
+}
 
 function chatLines(chat: PodaChatState, nowMs: number, width: number): Rows {
-	const textWidth = Math.max(10, width - 20);
 	const lines: Line[] = [];
 	const meta: PodaPaneRow[] = [];
 	const add = (line: Line, gutter: number, continues: boolean, hard?: number): void => {
 		lines.push(line);
 		meta.push({ text: plainLine(line), gutter, continues, ...(hard !== undefined ? { hard } : {}) });
 	};
+	const blank = (): void => {
+		if (lines.length > 0 && plainLine(lines[lines.length - 1]!).trim() !== "") add([], 0, false);
+	};
 	if (chat.fresh) {
 		for (const line of splashLines(width, nowMs, chat.splashAt)) add(line, 0, false);
 		add([], 0, false);
 	}
+	const cardWidth = Math.max(10, width - 4);
+	const proseWidth = Math.max(10, width - 2);
+	let prevKind: PodaChatEntry["kind"] | null = null;
 	for (const entry of chat.entries) {
 		const colors = CHAT_KINDS[entry.kind];
-		let first = true;
-		// What the orchestrator and the agents answer is Markdown: drawn as a document, not as its marks.
-		if (entry.kind === "agent") {
-			for (const row of markdownRows(entry.text, textWidth, podaTextWidth)) {
-				add([span(first ? `${localTime(entry.at)} ` : " ".repeat(9), "dim"), span((first ? entry.who : "").padEnd(10), colors.who), ...row.segments.map(markSpan)], GUTTER, row.continues, row.hard);
-				first = false;
+		if (entry.kind === "user") {
+			blank();
+			add(tintedRow("title", USER_BG, [], width), 2, false);
+			for (const paragraph of entry.text.split(/\r?\n/)) {
+				wrap(paragraph, cardWidth).forEach((piece, index) => {
+					add(tintedRow("title", USER_BG, [{ text: piece, color: "plain", bold: true }], width), 2, index > 0);
+				});
 			}
+			add(tintedRow("title", USER_BG, [], width), 2, false);
+			prevKind = "user";
 			continue;
 		}
+		if (entry.kind === "error") {
+			blank();
+			for (const paragraph of entry.text.split(/\r?\n/)) {
+				wrap(paragraph, cardWidth).forEach((piece, index) => {
+					add(tintedRow("bad", ERROR_BG, [{ text: piece, color: "bad" }], width), 2, index > 0);
+				});
+			}
+			prevKind = "error";
+			continue;
+		}
+		if (entry.kind === "tool") {
+			if (prevKind !== "tool") blank();
+			let first = true;
+			for (const paragraph of entry.text.split(/\r?\n/)) {
+				wrap(paragraph, Math.max(10, width - 4)).forEach((piece, index) => {
+					add([span(first ? "  ↳ " : "    ", first ? "brain" : "dim"), span(piece, "dim")], 4, index > 0);
+					first = false;
+				});
+			}
+			prevKind = "tool";
+			continue;
+		}
+		if (entry.kind === "agent") {
+			blank();
+			add([{ text: "● ", color: colors.who }, { text: entry.who, color: colors.who, bold: true }, span(`  ${localTime(entry.at)}`, "dim")], 0, false);
+			for (const row of markdownRows(entry.text, proseWidth, podaTextWidth)) {
+				add([span("  ", "plain"), ...row.segments.map(markSpan)], 2, row.continues, row.hard);
+			}
+			prevKind = "agent";
+			continue;
+		}
+		// Metadata footer appended directly after an agent reply (empty `who`).
+		if (entry.who === "" && prevKind === "agent") {
+			for (const paragraph of entry.text.split(/\r?\n/)) {
+				wrap(paragraph, proseWidth).forEach((piece, index) => {
+					add([span("  ", "dim"), span(piece, "dim")], 2, index > 0);
+				});
+			}
+			prevKind = "system";
+			continue;
+		}
+		if (prevKind !== "system") blank();
+		let first = true;
+		const head = entry.who ? `${entry.who}  ` : "";
 		for (const paragraph of entry.text.split(/\r?\n/)) {
-			wrap(paragraph, textWidth).forEach((piece, index) => {
-				add([span(first ? `${localTime(entry.at)} ` : " ".repeat(9), "dim"), span((first ? (entry.kind === "tool" ? "↳" : entry.who) : "").padEnd(10), colors.who), span(piece, colors.text)], GUTTER, index > 0);
+			wrap(paragraph, Math.max(10, width - 2 - (first ? podaTextWidth(head) : 0))).forEach((piece, index) => {
+				add(first && head ? [span("  ", "dim"), span(head, "title"), span(piece, colors.text)] : [span("  ", "dim"), span(piece, colors.text)], 2, index > 0);
 				first = false;
 			});
 		}
+		prevKind = "system";
 	}
 	if (chat.pending) {
+		blank();
 		const seconds = Math.max(0, Math.round((nowMs - chat.pending.startedAt) / 1000));
 		const size = chat.pending.bytes > 0 ? ` · ${(chat.pending.bytes / 1024).toFixed(1)} KB` : "";
-		add([span(`${localTime(new Date(nowMs).toISOString())} `, "dim"), span(chat.pending.slot.padEnd(10), "agent"), span(`trabajando… ${seconds} s${size}`, "dim")], GUTTER, false);
+		add([span("  ● ", "agent"), span(chat.pending.slot, "agent"), span(`  trabajando… ${seconds} s${size}`, "dim")], 2, false);
 	}
 	return { lines, meta };
 }
@@ -807,22 +891,21 @@ function inspector(chat: PodaChatState, nowMs: number, width: number, rows: numb
 			actions.push({ kind: "change", path: change.path });
 		}
 	}
-	lines.push([], fold(chat.inspector.fleetOpen, "FLOTA IDU-PI", chat.agents.length, "Alt+F"));
-	actions.push(null, { kind: "fold", section: "fleet" });
-	if (chat.inspector.fleetOpen) {
-		const room = Math.max(1, rows - lines.length - 1);
-		const scroll = Math.max(0, Math.min(chat.inspector.scroll, chat.agents.length - room));
-		const slotWidth = 10;
-		const cliWidth = 12;
-		lines.push([span(`${"agente".padEnd(slotWidth)} ${"CLI".padEnd(cliWidth)} modelo`, "dim")]);
+	const quotas = chat.providerQuotas ?? [];
+	lines.push([], [span("CUOTAS ACTIVAS", "title"), span("   /cuota", "dim")]);
+	actions.push(null, null);
+	if (quotas.length === 0) {
+		lines.push([span("Sin cuotas activas (/cuota).", "dim")]);
 		actions.push(null);
-		for (const agent of chat.agents.slice(scroll, scroll + room - 1)) {
-			const here = agent.slot === chat.agent;
-			actions.push({ kind: "agent", slot: agent.slot });
-			lines.push([span(here ? "●" : " ", here ? "agent" : "dim"), span(agent.slot.slice(0, slotWidth - 1).padEnd(slotWidth - 1), here ? "agent" : "plain"), span(` ${cut(agent.harness, cliWidth).padEnd(cliWidth)} `, "dim"), span(cut(agent.model, Math.max(6, width - slotWidth - cliWidth - 4)), "brain"), span(agent.canWrite ? " +" : "", "warn")]);
-		}
-		if (chat.agents.length > room - 1) {
-			lines.push([span(`${scroll + 1}-${Math.min(chat.agents.length, scroll + room - 1)} de ${chat.agents.length}   rueda o Alt+↑↓`, "dim")]);
+	} else {
+		const room = Math.max(1, rows - lines.length);
+		const labelWidth = Math.min(14, Math.max(10, ...quotas.map((q) => podaTextWidth(q.label))));
+		for (const quota of quotas.slice(0, room)) {
+			lines.push([
+				span("● ", quota.tone),
+				span(padColumns(cut(quota.label, labelWidth), labelWidth + 1), "plain"),
+				span(cut(quota.detail, Math.max(6, width - labelWidth - 4)), quota.tone === "good" ? "dim" : quota.tone),
+			]);
 			actions.push(null);
 		}
 	}
@@ -895,28 +978,59 @@ function chatScreen(state: PodaTerminalState, width: number, height: number, lay
 	const typed = inputRows(chat.editor, width - 8, Math.min(4, Math.max(1, height - 12)), chat.secretInput, chat.insights ? chat.suggestion : null);
 	const cli = chat.clis.find((item) => item.name === chat.orchestrator.cli);
 	const scrolled = !chat.picker && !chat.viewer && (typeof chat.scrollBase === "number" || chat.scroll > 0);
-	const chipParts: readonly (readonly [string, Color, PodaHitAction | null])[] = [
+	const leftChips: readonly (readonly [string, Color, PodaHitAction | null])[] = [
 		["[ ", "dim", null], [chat.orchestrator.model, "brain", { kind: "chip", chip: "model" }], [" ▾ ]  ", "dim", null],
 		["[ ⚡", "dim", { kind: "chip", chip: "effort" }], [chat.orchestrator.effort, "warn", { kind: "chip", chip: "effort" }], [" ▾ ]  ", "dim", null],
 		[chat.agent ? `@${chat.agent}` : "@ Agente", chat.agent ? "agent" : "dim", { kind: "chip", chip: "agent" }],
-		...(scrolled ? ([["  [ ↓ Al final ]", "agent", { kind: "scroll_bottom" }]] as const) : []),
 	];
-	const chips: Line = chipParts.map(([text, color]) => span(text, color));
+	const rightChips: readonly (readonly [string, Color, PodaHitAction | null])[] = scrolled
+		? [["[ ↓ Al final ]", "agent", { kind: "scroll_bottom" }]]
+		: [["/ comandos", "dim", null]];
+	const innerEditorWidth = Math.max(20, width - 4);
+	const leftChipWidth = leftChips.reduce((sum, [text]) => sum + podaTextWidth(text), 0);
+	const rightChipWidth = rightChips.reduce((sum, [text]) => sum + podaTextWidth(text), 0);
+	const chipGap = Math.max(2, innerEditorWidth - leftChipWidth - rightChipWidth);
+	const showRightChips = leftChipWidth + 2 + rightChipWidth <= innerEditorWidth;
+	const chips: Line = [
+		...leftChips.map(([text, color]) => span(text, color)),
+		...(showRightChips ? [span(" ".repeat(chipGap), "dim"), ...rightChips.map(([text, color]) => span(text, color))] : []),
+	];
 	const title = chat.secretInput ? "Eso parece una clave: no se enviará. Bórralo y registra la clave con /claves" : chat.agent ? `Mensaje para @${chat.agent} · /principal para volver` : "Escribe una tarea, / para comandos o @ para elegir agente…";
 	const editor = box(title, [...typed, chips], width, typed.length + 3);
-	const context = chat.context === null ? "" : `  ≈ ${compact(chat.context)} tok · ${Math.max(1, Math.ceil((chat.context / PODA_CONTEXT_LIMIT) * 100))} %`;
-	const stripParts: Line = [
+	const modelLimit = lookupModelInfo(chat.orchestrator.model).contextLimit;
+	const contextLimit = modelLimit ?? PODA_CONTEXT_LIMIT;
+	const ctxPct = chat.context === null ? null : Math.max(1, Math.ceil((chat.context / contextLimit) * 100));
+	const ctxColor: Color = ctxPct === null ? "dim" : ctxPct >= 85 ? "bad" : ctxPct >= 65 ? "warn" : "dim";
+	const cachePct = chat.context && chat.context > 0 && typeof chat.cacheTokens === "number" && chat.cacheTokens >= 0
+		? Math.min(100, Math.round((chat.cacheTokens / chat.context) * 100))
+		: null;
+	const stripLeft: Line = [
 		span(" ▸ ", "title"), span(chat.orchestrator.cli, "agent"), span(" ▾ ", "dim"), span("│ ", "dim"),
 		span(cli?.clean ? "● Stock" : "○ sin cápsula", cli?.clean ? "good" : "warn"), span(" │ ", "dim"), span("▣ idu_do", "brain"),
-		span(context, "dim"),
-		span(chat.insights && chat.recap ? `   ◇ ${chat.recap}` : "", "plain"),
 	];
-	const strip = paint(stripParts, width);
-	// The menu takes what is left after the editor, the strip and a conversation box of at least four rows.
-	const roomForMenu = height - editor.length - 1 - 4 - 2;
+	const limitText = modelLimit ? ` / ${formatContextLimit(modelLimit)}` : "";
+	const stripRight: Line = chat.context === null
+		? []
+		: [
+				span(`≈ ${compact(chat.context)}${limitText} tok · ${ctxPct} %`, ctxColor),
+				...(cachePct !== null ? [span(" · ", "dim"), span(`${cachePct}% cache`, cachePct >= 50 ? "good" : "dim")] : []),
+				span(" ", "dim"),
+			];
+	const stripLeftW = stripLeft.reduce((sum, part) => sum + podaTextWidth(part.text), 0);
+	const stripRightW = stripRight.reduce((sum, part) => sum + podaTextWidth(part.text), 0);
+	const stripGap = Math.max(2, width - stripLeftW - stripRightW);
+	const strip = paint(
+		stripRight.length > 0 && stripLeftW + 2 + stripRightW <= width
+			? [...stripLeft, span(" ".repeat(stripGap), "dim"), ...stripRight]
+			: [...stripLeft, ...(stripRight.length > 0 ? [span("  ", "dim"), ...stripRight] : [])],
+		width,
+	);
+	const recapLine = chat.insights && chat.recap ? [paint([span(" ◇ ", "brain"), span(cut(cleanPodaText(chat.recap), Math.max(10, width - 4)), "dim")], width)] : [];
+	// The menu takes what is left after the editor, the strip, optional recap and a conversation box of at least four rows.
+	const roomForMenu = height - editor.length - 1 - recapLine.length - 4 - 2;
 	const menuActions: (PodaHitAction | null)[] = [];
 	const popup = chat.menu && chat.menu.items.length > 0 && roomForMenu >= 1 ? menuBox(chat.menu, width, Math.min(7, chat.menu.items.length, roomForMenu), menuActions) : [];
-	const bodyHeight = height - editor.length - 1 - popup.length;
+	const bodyHeight = height - editor.length - 1 - recapLine.length - popup.length;
 	const rows = bodyHeight - 2;
 	const contentTop = BODY_TOP + 1;
 	const addHits = (actions: readonly (PodaHitAction | null)[], top: number, left: number, hitWidth: number): void => {
@@ -966,13 +1080,21 @@ function chatScreen(state: PodaTerminalState, width: number, height: number, lay
 	const stripRow = BODY_TOP + bodyHeight + popup.length;
 	layout.hits.push({ row: stripRow, col: 0, width: 3 + podaTextWidth(chat.orchestrator.cli) + 3, action: { kind: "chip", chip: "cli" } });
 	let col = 2;
-	const chipsRow = stripRow + 1 + 1 + typed.length;
-	for (const [text, , action] of chipParts) {
+	const chipsRow = stripRow + 1 + recapLine.length + 1 + typed.length;
+	for (const [text, , action] of leftChips) {
 		const w = podaTextWidth(text);
 		if (action) layout.hits.push({ row: chipsRow, col, width: w, action });
 		col += w;
 	}
-	return [...(side ? main.map((line, row) => line + side![row]!) : main), ...popup, strip, ...editor];
+	if (showRightChips) {
+		let rCol = 2 + leftChipWidth + chipGap;
+		for (const [text, , action] of rightChips) {
+			const w = podaTextWidth(text);
+			if (action) layout.hits.push({ row: chipsRow, col: rCol, width: w, action });
+			rCol += w;
+		}
+	}
+	return [...(side ? main.map((line, row) => line + side![row]!) : main), ...popup, strip, ...recapLine, ...editor];
 }
 
 export const PODA_MIN_SIZE = Object.freeze({ width: 60, height: 16 });
@@ -998,7 +1120,8 @@ export function renderPodaTerminal(state: PodaTerminalState, size: { readonly wi
 	const missing = state.keys.filter((key) => !key.registeredAt).length;
 	const place = state.chat.workspace;
 	const context = state.chat.context ?? 0;
-	const cells = context > 0 ? Math.max(1, Math.min(8, Math.round((context / PODA_CONTEXT_LIMIT) * 8))) : 0;
+	const topLimit = lookupModelInfo(state.chat.orchestrator.model).contextLimit ?? PODA_CONTEXT_LIMIT;
+	const cells = context > 0 ? Math.max(1, Math.min(8, Math.round((context / topLimit) * 8))) : 0;
 	const top = paint([
 		span(" ◆ PODA ", "title"),
 		span(`/ ${place.dir.replace(homedir(), "~")}`, "dim"),

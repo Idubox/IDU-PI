@@ -36,6 +36,7 @@ export const PODA_DO_TOOL = Object.freeze({
 			files: { type: "array", items: { type: "string" }, description: "Files the agent should read." },
 			resources: { type: "array", items: { type: "string" }, description: "MCP servers the agent needs that it was not given." },
 			skills: { type: "array", items: { type: "string" }, description: "Skills from PODA's armario to pass to the agent." },
+			context: { type: "string", description: "Optional short handoff context (repo state, prior decisions, constraints) sent separately from `need`." },
 			maxSeconds: { type: "number", description: "Optional time budget in seconds; cancels the delegation if exceeded." },
 		},
 	},
@@ -53,6 +54,7 @@ export function podaDoTool(context: { readonly workingDir: string }): Omit<typeo
 	};
 }
 
+const MAX_CONTEXT_CHARS = 8_000;
 const MAX_NEED_CHARS = 100_000;
 const MAX_FILES = 20;
 const MAX_PATH_CHARS = 500;
@@ -232,7 +234,16 @@ function agentTable(agents: readonly PodaAgentInfo[], port?: PodaAgentPort, stat
 	const state = (slot: string): string => {
 		const problem = status.problems?.get(slot);
 		const busy = status.busy?.get(slot) ?? 0;
-		return `${busy > 0 ? " · working now" : ""}${problem ? (problem.blocks ? ` · unavailable: ${problem.reason}` : ` · low quota: ${problem.reason}`) : ""}${standingNote(status.standings?.get(slot))}`;
+		const live = busy > 0
+			? " · working now"
+			: problem
+				? problem.blocks
+					? ` · unavailable: ${problem.reason}`
+					: ` · low quota: ${problem.reason}`
+				: status.problems
+					? " · ready"
+					: "";
+		return `${live}${standingNote(status.standings?.get(slot))}`;
 	};
 	const best = status.standings ? bestByRole(agents.map((agent) => agent.slot), status.standings) : [];
 	return [
@@ -374,7 +385,19 @@ function gitLine(dir: string): string {
 	if (status.error || status.status !== 0 || remote.error || remote.status !== 0 || !root) return "Git: a repository, but its state could not be read.";
 	const [head = "", ...changed] = (status.stdout ?? "").split("\n").filter(Boolean);
 	const remotes = (remote.stdout ?? "").split("\n").map((name) => name.trim()).filter(Boolean);
-	const inside = relative(resolve(root), resolve(dir)) !== "" ? ` (inside the repository at ${root})` : "";
+	const samePath = (a: string, b: string): boolean => {
+		const norm = (p: string): string => {
+			let full = resolve(p);
+			try {
+				full = typeof realpathSync.native === "function" ? realpathSync.native(full) : realpathSync(full);
+			} catch {
+				// Leave lexical resolve when the path cannot be canonicalized.
+			}
+			return process.platform === "win32" ? full.toLowerCase() : full;
+		};
+		return relative(norm(a), norm(b)) === "";
+	};
+	const inside = !samePath(root, dir) ? ` (inside the repository at ${root})` : "";
 	return `Git: ${head.replace(/^## /, "") || "?"}${inside}, ${changed.length ? `${changed.length} changed` : "clean"}, ${remotes.length ? `remotes ${remotes.join(", ")}` : "no remote"}.`;
 }
 
@@ -457,6 +480,14 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 		return text(`\`resources\` must be a list of up to ${MAX_RESOURCES} names.`, true);
 	if (input.skills !== undefined && (!Array.isArray(input.skills) || input.skills.length > MAX_SKILLS || input.skills.some((name) => typeof name !== "string" || !name.trim())))
 		return text(`\`skills\` must be a list of up to ${MAX_SKILLS} names.`, true);
+	let handoffContext = "";
+	if (input.context !== undefined) {
+		if (typeof input.context !== "string") return text("`context` must be a string.", true);
+		handoffContext = input.context.trim();
+		if (handoffContext.length > MAX_CONTEXT_CHARS) {
+			return text(`\`context\` is too long (${MAX_CONTEXT_CHARS} characters at most).`, true);
+		}
+	}
 	let maxSeconds: number | undefined;
 	if (input.maxSeconds !== undefined) {
 		if (typeof input.maxSeconds !== "number" || !Number.isFinite(input.maxSeconds) || input.maxSeconds < MIN_BUDGET_SECONDS) {
@@ -528,7 +559,7 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 	const run = runAgent({
 		options,
 		found: found.agent,
-		need,
+		need: handoffContext ? `[Context]\n${handoffContext}\n\n[Task]\n${need}` : need,
 		inside: inside as string[],
 		choice,
 		tool,

@@ -700,3 +700,32 @@ export function lastStepTokens(line: string): number | null {
 		return null;
 	}
 }
+
+/** Cache-read tokens from the last step of a run, or null when the CLI line does not report cache usage. */
+export function lastStepCacheTokens(line: string): number | null {
+	try {
+		const record = JSON.parse(line) as {
+			type?: unknown;
+			part?: { type?: unknown; tokens?: { input?: unknown; cache?: { read?: unknown } } };
+			message?: { usage?: { input_tokens?: unknown; cache_read_input_tokens?: unknown } };
+			usage?: { input_tokens?: unknown; cached_input_tokens?: unknown; cache_read_input_tokens?: unknown };
+		};
+		const n = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0);
+		if (record.part?.type === "step-finish" && record.part.tokens) {
+			return record.part.tokens.cache?.read !== undefined ? n(record.part.tokens.cache.read) : null;
+		}
+		if (record.type === "assistant" && record.message?.usage) {
+			const u = record.message.usage;
+			return u.cache_read_input_tokens !== undefined ? n(u.cache_read_input_tokens) : null;
+		}
+		if (record.type === "turn.completed" && record.usage) {
+			const u = record.usage;
+			if (u.cached_input_tokens !== undefined || u.cache_read_input_tokens !== undefined) {
+				return n(u.cached_input_tokens) + n(u.cache_read_input_tokens);
+			}
+		}
+		return null;
+	} catch {
+		return null;
+	}
+}

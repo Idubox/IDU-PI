@@ -92,11 +92,19 @@ export interface PodaSessionMessage {
 	readonly text: string;
 }
 
+export interface PodaProviderQuotaSummary {
+	readonly label: string;
+	readonly detail: string;
+	readonly tone: "good" | "warn" | "bad";
+}
+
 export interface PodaInfoPort {
 	status(workingDir: string): Promise<readonly string[]>;
 	sessions(): readonly string[];
 	/** Reads the cache of 10 minutes: Claude and Antigravity spend one small call when it is empty. */
 	quota(): Promise<readonly string[]>;
+	/** Active providers that report live quota/balance (cached 5 min, free HTTP GET only). */
+	providerQuotas?(): Promise<readonly PodaProviderQuotaSummary[]>;
 	/** The runs that this terminal, or its orchestrator, started: the owner is written in the run, not guessed from the time. Newest first. */
 	runs(terminalId: string): readonly PodaRunInfo[];
 	/** What a run has written so far, cleaned. */
@@ -283,6 +291,41 @@ export function idupiInfoPort(options: {
 			});
 			const summary = summarizeDelegationTokens(readDelegations(), Date.now());
 			return ["CUOTAS POR CLI", ...cliLines, ...formatProviderQuotaReport(providerReadings, summary, Date.now())];
+		},
+		providerQuotas: async () => {
+			const readProviders = options.readProviderQuotas ?? (() => {
+				const keyStore = options.home ? new PodaKeyStore({ filePath: join(options.home, ".idu", "poda", "keys.json") }) : new PodaKeyStore();
+				return readProviderQuotaReadings({
+					homeDir: home,
+					fresh: false,
+					podaKeyProviders: PODA_KEY_PROVIDERS.map((entry) => entry.id),
+					readPodaKey: (provider) => {
+						const match = PODA_KEY_PROVIDERS.find((entry) => entry.id === provider);
+						return match ? keyStore.reveal(match.id) : null;
+					},
+				});
+			});
+			const readings = await readProviders().catch(() => [] as ProviderQuotaReading[]);
+			return readings
+				.filter((reading) => reading.unknownReason === null)
+				.map((reading): PodaProviderQuotaSummary => {
+					let minPct: number | null = null;
+					const parts: string[] = [];
+					for (const w of reading.windows) {
+						if (w.remainingPercent !== null) {
+							if (minPct === null || w.remainingPercent < minPct) minPct = w.remainingPercent;
+							const short = w.id === "week" ? "sem" : w.id === "month" ? "mes" : w.id === "free-day" ? "gratis" : w.id;
+							parts.push(`${short} ${Math.round(w.remainingPercent)}%`);
+						}
+					}
+					if (reading.balance?.remaining !== null && reading.balance?.remaining !== undefined) {
+						parts.push(reading.balance.unit === "usd" ? `$${reading.balance.remaining.toFixed(2)}` : `${Math.round(reading.balance.remaining * 10) / 10} cr`);
+					} else if (reading.spend?.monthly !== null && reading.spend?.monthly !== undefined) {
+						parts.push(`$${reading.spend.monthly.toFixed(2)}/m`);
+					}
+					const tone: PodaProviderQuotaSummary["tone"] = minPct === null ? "good" : minPct <= 10 ? "bad" : minPct <= 25 ? "warn" : "good";
+					return { label: reading.label, detail: parts.join(" · ") || "activo", tone };
+				});
 		},
 		runs: (terminalId) => {
 			let names: string[];

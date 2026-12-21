@@ -20,7 +20,7 @@ import { loadIduConfig } from "../../config.js";
 import type { PodaAgentInfo, PodaAgentReply } from "./agents.js";
 import { PODA_TERMINAL_REPO } from "./launch.js";
 import { killProcessTreeAsync, PodaLineBuffer } from "./process-kill.js";
-import { CLEAN_RECIPES, initToolsOfLine, lastStepTokens, opencodeCleanConfig, toolOfLine } from "./clean-clis.js";
+import { CLEAN_RECIPES, initToolsOfLine, lastStepCacheTokens, lastStepTokens, opencodeCleanConfig, toolOfLine } from "./clean-clis.js";
 import { activityOfLine, thoughtLine } from "./activity.js";
 import { redactSecretsInText } from "../../security-scan.js";
 import { extractSummaryOutcome } from "../../summary.js";
@@ -86,6 +86,8 @@ export const PODA_DEFAULT_ORCHESTRATOR: PodaOrchestratorConfig = Object.freeze({
 export interface PodaOrchestratorReply extends PodaAgentReply {
 	/** Size of the context that the last request of the turn carried. */
 	readonly contextTokens: number | null;
+	/** Cache-read tokens in the last request of the turn, when the CLI reported them. */
+	readonly cacheTokens?: number | null;
 	/** What the CLI reported for the turn, in dollars of the API. Null when it did not say. */
 	readonly costUsd?: number | null;
 	/** The session did something a clean one does not: its history must not be resumed. */
@@ -183,6 +185,7 @@ export function readPiStreamLine(state: ClaudeStreamState, line: string): string
 		if (usage) {
 			const input = num(usage.input) + num(usage.cacheRead) + num(usage.cacheWrite);
 			state.contextTokens = input;
+			if (usage.cacheRead !== undefined) state.cacheTokens = num(usage.cacheRead);
 			state.tokens = { input: (state.tokens?.input ?? 0) + input, output: (state.tokens?.output ?? 0) + num(usage.output) };
 			const cost = isRecord(usage.cost) ? usage.cost : null;
 			if (cost && cost.totalFromProvider === true && num(cost.total) > 0) state.costUsd = (state.costUsd ?? 0) + num(cost.total);
@@ -246,6 +249,7 @@ export interface ClaudeStreamState {
 	isError: boolean;
 	sessionId: string | null;
 	contextTokens: number | null;
+	cacheTokens: number | null;
 	tokens: { input: number | null; output: number | null } | null;
 	/** What the session reported about itself that breaks the promise of one tool and nothing else. */
 	violations: string[];
@@ -260,7 +264,7 @@ export interface ClaudeStreamState {
 }
 
 export function newClaudeStreamState(): ClaudeStreamState {
-	return { text: null, isError: false, sessionId: null, contextTokens: null, tokens: null, violations: [], errors: [], initSeen: false, results: 0, costUsd: null, draft: null, lastError: null };
+	return { text: null, isError: false, sessionId: null, contextTokens: null, cacheTokens: null, tokens: null, violations: [], errors: [], initSeen: false, results: 0, costUsd: null, draft: null, lastError: null };
 }
 
 const num = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
@@ -300,7 +304,10 @@ export function readClaudeStreamLine(state: ClaudeStreamState, line: string): st
 	} else if (event.type === "assistant") {
 		const message = isRecord(event.message) ? event.message : null;
 		const usage = message && isRecord(message.usage) ? message.usage : null;
-		if (usage) state.contextTokens = num(usage.input_tokens) + num(usage.cache_creation_input_tokens) + num(usage.cache_read_input_tokens);
+		if (usage) {
+			state.contextTokens = num(usage.input_tokens) + num(usage.cache_creation_input_tokens) + num(usage.cache_read_input_tokens);
+			if (usage.cache_read_input_tokens !== undefined) state.cacheTokens = num(usage.cache_read_input_tokens);
+		}
 		const call = Array.isArray(message?.content) ? message.content.find((block): block is Record<string, unknown> => isRecord(block) && block.type === "tool_use") : undefined;
 		if (call && typeof call.name === "string") {
 			const input = isRecord(call.input) ? Object.entries(call.input).map(([key, value]) => `${key}=${typeof value === "string" ? value : JSON.stringify(value)}`).join(" ") : "";
@@ -462,9 +469,11 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					let stdout = "";
 					let errors = "";
 					let lastContext: number | null = null;
+					let lastCache: number | null = null;
 					const readLine = (line: string): void => {
 						stdout += `${line}\n`;
 						lastContext = lastStepTokens(line) ?? lastContext;
+						lastCache = lastStepCacheTokens(line) ?? lastCache;
 						const initTools = initToolsOfLine(line);
 						if (initTools) {
 							const bad = initTools.find((name) => !allowedTools.has(name));
@@ -511,6 +520,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 							tokens: input === null ? null : { input, output: usage.tokens.outputTokens ?? 0 },
 							notes: [],
 							contextTokens: lastContext ?? input,
+							cacheTokens: lastCache ?? (usage.captured && usage.tokens.cacheReadTokens !== undefined ? usage.tokens.cacheReadTokens : null),
 							costUsd: usage.reportedCostUsd ?? null,
 						});
 					});
@@ -597,7 +607,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 						if (state.text === null && !state.isError) return end(fail(`${config.cli} terminó sin respuesta (código ${code}). ${detail}`.trim()));
 						if (code !== 0) return end(fail(`${config.cli} terminó con código ${code}. ${detail}`.trim()));
 						if (!state.isError && state.sessionId !== id) return end(fail(`${config.cli} ${state.sessionId === null ? "no confirmó la sesión" : `contestó desde otra sesión (${state.sessionId})`}: no la uso.`));
-						end({ ok: !state.isError, text: state.isError ? [state.text, detail].filter(Boolean).join(" · ") || "La respuesta fue un error." : state.text!, slot: config.cli, harness: config.cli, model: config.model, sessionId: id, durationMs: Date.now() - startedAt, tokens: state.tokens, notes: [], contextTokens: state.contextTokens, costUsd: state.costUsd });
+						end({ ok: !state.isError, text: state.isError ? [state.text, detail].filter(Boolean).join(" · ") || "La respuesta fue un error." : state.text!, slot: config.cli, harness: config.cli, model: config.model, sessionId: id, durationMs: Date.now() - startedAt, tokens: state.tokens, notes: [], contextTokens: state.contextTokens, cacheTokens: state.cacheTokens, costUsd: state.costUsd });
 					});
 				});
 			})();

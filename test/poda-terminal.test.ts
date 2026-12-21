@@ -16,6 +16,7 @@ import {
 	CLEAN_RECIPES,
 	cleanWorkingFolder,
 	initToolsOfLine,
+	lastStepCacheTokens,
 	lastStepTokens,
 	toolOfLine,
 } from "../src/poda/terminal/clean-clis.js";
@@ -84,6 +85,10 @@ function harness(options: { readonly registered?: boolean; readonly mission?: Po
 	const fake = {
 		runs: [] as PodaRunInfo[],
 		setModels: [] as { slot: string; model: string; workingDir: string; previous: string }[],
+		configured: [] as { slot: string; effort?: string; harness?: string; permissions?: string }[],
+		fleetOps: [] as { name: string; scope: "global" | "bind" | "unbind" }[],
+		tiers: [] as { name: string; tier: string }[],
+		pings: [] as { model: string; harness?: string }[],
 		changes: [] as PodaChange[],
 		stopped: [] as string[],
 		unresolved: [] as string[],
@@ -202,6 +207,30 @@ function harness(options: { readonly registered?: boolean; readonly mission?: Po
 			setModel: async (params) => {
 				fake.setModels.push({ ...params });
 				return { ok: true, message: "" };
+			},
+			configureAgent: async (params) => {
+				fake.configured.push({ slot: params.slot, ...(params.effort ? { effort: params.effort } : {}), ...(params.harness ? { harness: params.harness } : {}), ...(params.permissions ? { permissions: params.permissions } : {}) });
+				return { ok: true, message: "ok" };
+			},
+			fleets: () => ({
+				active: "default",
+				source: "global",
+				items: [
+					{ name: "default", count: 4, tier: "normal", active: true },
+					{ name: "critico", count: 2, tier: "critico", active: false },
+				],
+			}),
+			useFleet: async ({ name, scope }) => {
+				fake.fleetOps.push({ name, scope });
+				return { ok: true, message: `ok:${scope}:${name}` };
+			},
+			setFleetTier: async ({ name, tier }) => {
+				fake.tiers.push({ name, tier });
+				return { ok: true, message: `tier:${name}:${tier}` };
+			},
+			pingModel: async ({ model, harness }) => {
+				fake.pings.push({ model, ...(harness ? { harness } : {}) });
+				return { ok: true, message: "pong" };
 			},
 			send: ({ slot, text, sessionId, clean }): PodaAgentCall => {
 				sent.push({ slot, text, sessionId, clean });
@@ -680,14 +709,14 @@ test("PODA terminal: the conversation screen has the exact width with the strip,
 			assert.equal(frame.length, height);
 			for (const line of frame) {
 				assert.equal(podaTextWidth(plain([line])), width);
-				assert.equal(line.replace(/\x1b\[(?:0|[34]8;2;\d+;\d+;\d+)m/g, "").includes("\x1b"), false);
+				assert.equal(line.replace(/\x1b\[(?:0|1|3|22|23|[34]8;2;\d+;\d+;\d+)m/g, "").includes("\x1b"), false);
 				assert.equal(/[\x07\u202e]/.test(line), false);
 			}
 		}
 	};
 	check(h.app.state);
 	const text = plain(renderPodaTerminal(h.app.state, { width: 140, height: 40 }));
-	for (const expected of [/▌/, /claude ▾/, /● Stock/, /▣ idu_do/, /\[ sonnet ▾ \]/, /ORQUESTADOR/, /Cápsula: idu_do · 0 MCP · 0 skills/, /FLOTA IDU-PI  4/, /↳\s+idu_do action=discover/, /≈ 5\.2K tok/, /Contexto/, /feat\/prueba/, /Alt\+T Terminal/]) assert.match(text, expected);
+	for (const expected of [/▌/, /claude ▾/, /● Stock/, /▣ idu_do/, /\[ sonnet ▾ \]/, /ORQUESTADOR/, /Cápsula: idu_do · 0 MCP · 0 skills/, /CUOTAS ACTIVAS/, /↳\s+idu_do action=discover/, /≈ 5\.2K tok/, /Contexto/, /feat\/prueba/, /Alt\+T Terminal/]) assert.match(text, expected);
 	await h.app.press(undefined, { name: "escape" });
 	await h.type("/m");
 	check(h.app.state);
@@ -697,7 +726,7 @@ test("PODA terminal: the conversation screen has the exact width with the strip,
 	assert.equal(h.chat().editor.text, "");
 	await h.say("/agentes");
 	check(h.app.state);
-	assert.match(plain(renderPodaTerminal(h.app.state, { width: 140, height: 40 })), /Flota IDU-PI · 4 perfiles/);
+	assert.match(plain(renderPodaTerminal(h.app.state, { width: 140, height: 40 })), /Flota PODA · 4 agentes/);
 });
 
 test("PODA terminal: the orchestrator is opened clean with one tool, and a CLI that PODA cannot leave clean is refused without starting it", async (t) => {
@@ -1292,11 +1321,11 @@ test("PODA terminal: idu_do lists the agents without one, and with one runs it a
 	const calls: { slot: string; text: string; clean: boolean; contextFiles?: readonly string[] }[] = [];
 	const options = { port: fakePort(calls), workingDir: "C:/proyecto", clean: true, allowWrite: true };
 	assert.equal(PODA_DO_TOOL.name, "idu_do");
-	assert.deepEqual(Object.keys(PODA_DO_TOOL.inputSchema.properties), ["look", "need", "agent", "files", "resources", "skills", "maxSeconds"]);
+	assert.deepEqual(Object.keys(PODA_DO_TOOL.inputSchema.properties), ["look", "need", "agent", "files", "resources", "skills", "context", "maxSeconds"]);
 	assert.ok(PODA_DO_TOOL.description.length < 400, "the one tool that the orchestrator carries stays small");
 	const list = await callDelegateTool({}, options);
 	assert.equal(list.isError, undefined);
-	assert.match(list.content[0]!.text, /work-1\s+opencode\s+deepseek · max · writes\n/);
+	assert.match(list.content[0]!.text, /work-1\s+opencode\s+deepseek · max · writes · ready\n/);
 	assert.match(list.content[0]!.text, /explore-1\s+opencode\s+m1 · reads/);
 	assert.equal(calls.length, 0, "listing starts nothing");
 
@@ -1306,6 +1335,9 @@ test("PODA terminal: idu_do lists the agents without one, and with one runs it a
 	assert.deepEqual(calls[0], { slot: "work-1", text: "revisa esto", clean: true, contextFiles: [resolve("C:/proyecto", "src/a.ts")] });
 	assert.equal((await callDelegateTool({ need: "x", agent: "cmdc" }, { ...options, clean: false })).isError, undefined);
 	assert.equal(calls[1]!.clean, false);
+	assert.equal((await callDelegateTool({ need: "arregla", agent: "work-1", context: "repo en main, gh ok" }, options)).isError, undefined);
+	assert.equal(calls[2]!.text, "[Context]\nrepo en main, gh ok\n\n[Task]\narregla");
+	assert.equal((await callDelegateTool({ need: "x", agent: "work-1", context: "c".repeat(8_001) }, options)).isError, true);
 
 	for (const bad of [{ agent: "work-1" }, { agent: "work-1", need: "  " }, { agent: "nadie", need: "x" }, { agent: "work-1", need: "x", files: "a" }, { agent: "work-1", need: "x", files: [1] }, { agent: "work-1", need: "x".repeat(100_001) }, "texto", null, [1]]) {
 		const before: number = calls.length;
@@ -1448,23 +1480,24 @@ test("PODA terminal: a session that begins shows the duck, the first message end
 	assert.equal(h.asked.at(-1)!.sessionId, null);
 });
 
-test("PODA terminal: the fleet starts folded, opens with agent, CLI and model in columns, scrolls, and the panel can be hidden", async () => {
-	const many: PodaAgentInfo[] = Array.from({ length: 40 }, (_, index) => ({ slot: `work-${index + 1}`, harness: index % 2 ? "commandcode" : "opencode", model: `opencode-go/modelo-${index + 1}`, effort: "high", role: "Trabajo", canWrite: index % 3 === 0 }));
-	const h = harness({ agents: many });
+test("PODA terminal: the sidebar shows active provider quotas instead of a redundant fleet list, and the panel can be hidden", async () => {
+	const h = harness();
 	const side = () => plain(renderPodaTerminal(h.app.state, { width: 150, height: 40 }));
-	assert.match(side(), /▸ FLOTA IDU-PI  40/);
-	assert.doesNotMatch(side(), /modelo-1/);
-	await h.app.press("f", { name: "f", meta: true });
-	assert.match(side(), /▾ FLOTA IDU-PI  40/);
-	assert.match(side(), /agente\s+CLI\s+modelo/);
-	assert.match(side(), /work-1\s+opencode\s+opencode-go\/modelo-1/);
-	assert.match(side(), /work-2\s+commandcode\s+opencode-go\/modelo-2/);
-	assert.doesNotMatch(side(), /work-40/);
-	for (let step = 0; step < 14; step++) await h.app.press(undefined, { name: "down", meta: true });
-	assert.match(side(), /work-3\d/, "the list scrolls");
-	assert.match(side(), /de 40   rueda o Alt\+↑↓/);
-	await h.app.press("f", { name: "f", meta: true });
-	assert.match(side(), /▸ FLOTA IDU-PI/);
+	assert.match(side(), /CUOTAS ACTIVAS\s+\/cuota/);
+	assert.doesNotMatch(side(), /FLOTA PODA/);
+	const withQuotas = {
+		...h.app.state,
+		chat: {
+			...h.app.state.chat,
+			providerQuotas: [
+				{ label: "Command Code", detail: "5h 100% · sem 98% · 69.3 cr", tone: "good" as const },
+				{ label: "OpenRouter", detail: "gratis 100% · $0.00/m", tone: "good" as const },
+			],
+		},
+	};
+	const rendered = plain(renderPodaTerminal(withQuotas, { width: 150, height: 40 }));
+	assert.match(rendered, /● Command Code\s+5h 100% · sem 98%/);
+	assert.match(rendered, /● OpenRouter\s+gratis 100%/);
 	await h.app.press("b", { name: "b", meta: true });
 	const full = renderPodaTerminal(h.app.state, { width: 150, height: 40 });
 	assert.doesNotMatch(plain(full), /ORQUESTADOR/);
@@ -2045,7 +2078,7 @@ test("PODA terminal: dragging in the conversation selects only there, paints onl
 	const row = pane.rows.findIndex((candidate) => candidate.text.includes("Primera línea"));
 	assert.ok(row >= 0);
 	const screenRow = pane.top + row - pane.first;
-	await h.mouse("press", screenRow, pane.left + 19);
+	await h.mouse("press", screenRow, pane.left + 2);
 	await h.mouse("drag", screenRow + 1, pane.left + pane.width + 20);
 	assert.equal(h.chat().selection!.pane, "chat");
 	const frame = h.draw();
@@ -2072,7 +2105,7 @@ test("PODA terminal: dragging in the conversation selects only there, paints onl
 	assert.equal(h.fake.copied.length, 1, "a click without dragging copies nothing");
 	// Ctrl+C on a selection copies it, even while the orchestrator works, and stops nothing.
 	await h.say("otra");
-	await h.mouse("press", screenRow, pane.left + 19);
+	await h.mouse("press", screenRow, pane.left + 2);
 	await h.mouse("drag", screenRow, pane.left + 40);
 	await h.app.press("c", { name: "c", ctrl: true });
 	await h.settle();
@@ -2169,12 +2202,6 @@ test("PODA terminal: a click on ▸ unfolds, on an agent at work opens its termi
 	await h.settle();
 	h.draw();
 	const hit = (kind: string, extra: (action: Record<string, unknown>) => boolean = () => true) => h.app.layout.hits.find((candidate) => candidate.action.kind === kind && extra(candidate.action as unknown as Record<string, unknown>))!;
-	const fleet = hit("fold", (action) => action.section === "fleet");
-	await h.mouse("press", fleet.row, fleet.col + 1);
-	assert.equal(h.chat().inspector.fleetOpen, true);
-	const agent = hit("agent", (action) => action.slot === "work-2");
-	await h.mouse("press", agent.row, agent.col + 2);
-	assert.equal(h.chat().agent, "work-2");
 	const changes = hit("fold", (action) => action.section === "changes");
 	await h.mouse("press", changes.row, changes.col);
 	assert.equal(h.chat().inspector.changesOpen, true);
@@ -2478,14 +2505,14 @@ test("PODA terminal: a click inside a paste does nothing, a selection whose cont
 	h.draw();
 	const pane = h.app.layout.panes.find((candidate) => candidate.name === "chat")!;
 	const row = pane.top + pane.rows.findIndex((candidate) => candidate.text.includes("una respuesta")) - pane.first;
-	await h.mouse("press", row, pane.left + 19);
+	await h.mouse("press", row, pane.left + 2);
 	await h.say("otra pregunta");
 	await h.orchestrate({ text: "otra respuesta" });
 	await h.mouse("drag", row, pane.left + 30);
 	assert.ok(h.chat().selection, "an answer that arrives below does not undo the selection");
 	await h.mouse("release", row, pane.left + 30);
-	await h.mouse("press", row, pane.left + 19);
-	h.app.screenSize = { width: 120, height: 40 };
+	await h.mouse("press", row, pane.left + 2);
+	h.app.screenSize = { width: 60, height: 40 };
 	h.app.mouse({ kind: "drag", row: row + 1, col: pane.left + 30, button: 0, shift: false });
 	assert.equal(h.chat().selection, null);
 	assert.match(h.app.state.notice!, /El contenido cambió mientras seleccionabas/, "a resize that rewraps the rows does");
@@ -3574,4 +3601,72 @@ test("PODA terminal: an answer is drawn as Markdown, bold and colored; what the 
 	assert.doesNotMatch(screen, /## Hecho|\*\*Listo|`main`|\|---/);
 	assert.match(screen, /┌─+┬─+┐[\s\S]*│ Agente\s+│ Estado\s+│[\s\S]*│ work-3\s+│ ok\s+│[\s\S]*└─+┴─+┘/);
 	assert.match(raw, /\x1b\[1m(?:\x1b\[[0-9;]*m)*Listo:/, "what stands out is bold");
+});
+
+test("PODA terminal: user messages render as tinted cards, tool lines group quietly, and agent answers use full-width Markdown with a muted footer", async () => {
+	const h = harness();
+	await h.say("arregla el bug del header");
+	await h.orchestrate({ text: "Listo.\n\n- primer punto\n- **segundo** punto" });
+	const raw = renderPodaTerminal(h.app.state, { width: 120, height: 36 }).join("\n");
+	const screen = plain(renderPodaTerminal(h.app.state, { width: 120, height: 36 }));
+	// User card carries the dedicated tinted background and left accent bar.
+	assert.match(raw, /\x1b\[48;2;42;24;46m/);
+	assert.match(screen, /┃ arregla el bug del header/);
+	// Agent response starts with the speaker badge and renders directly with minimal indent.
+	assert.match(screen, /● claude\s+\d{2}:\d{2}/);
+	assert.match(screen, /primer punto/);
+	assert.match(screen, /segundo punto/);
+	// Every rendered row still preserves exact terminal width.
+	for (const line of plain(renderPodaTerminal(h.app.state, { width: 120, height: 36 })).split("\n")) {
+		assert.equal(podaTextWidth(line), 120);
+	}
+});
+
+test("PODA terminal: bottom strip splits left controls from right context/cache telemetry, and lastStepCacheTokens parses CLI cache reads", async () => {
+	assert.equal(lastStepCacheTokens('{"part":{"type":"step-finish","tokens":{"input":1000,"cache":{"read":170000}}}}'), 170000);
+	assert.equal(lastStepCacheTokens('{"type":"assistant","message":{"usage":{"input_tokens":500,"cache_read_input_tokens":4500}}}'), 4500);
+	assert.equal(lastStepCacheTokens('{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":50}}'), 50);
+	assert.equal(lastStepCacheTokens('{"type":"assistant","message":{"usage":{"input_tokens":500}}}'), null);
+
+	const h = harness();
+	const state = { ...h.app.state, chat: { ...h.app.state.chat, context: 180800, cacheTokens: 170000, insights: true, recap: "Verificados los arreglos" } };
+	const raw = renderPodaTerminal(state, { width: 120, height: 30 }).join("\n");
+	const screen = plain(renderPodaTerminal(state, { width: 120, height: 30 }));
+	assert.match(screen, /● Stock\s+│\s+▣ idu_do\s+≈ 180\.8K tok · 91 % · 94% cache/);
+	assert.match(screen, /◇ Verificados los arreglos/);
+	assert.match(raw, /\x1b\[38;2;255;110;130m≈ 180\.8K tok · 91 %/, "high context >= 85% highlights in bad/red");
+	for (const line of screen.split("\n")) {
+		assert.equal(podaTextWidth(line), 120);
+	}
+});
+
+test("PODA terminal: /agente and /flotas unify idu-pi fleet management inside PODA", async () => {
+	const h = harness();
+	await h.say("/agente");
+	assert.equal(h.chat().picker!.kind, "fleet");
+	assert.match(h.chat().picker!.title, /Flota PODA/);
+	// Ctrl+G opens unified agent actions menu for the selected slot.
+	await h.app.press("g", { name: "g", ctrl: true });
+	assert.equal(h.chat().picker!.kind, "agent-actions");
+	// Move to "Cambiar esfuerzo" -> pick "high".
+	while (h.chat().picker!.items[h.chat().picker!.index]!.id !== "effort") await h.app.press(undefined, { name: "down" });
+	await h.app.press("\r", { name: "return" });
+	assert.equal(h.chat().picker!.kind, "agent-effort");
+	while (h.chat().picker!.items[h.chat().picker!.index]!.id !== "high") await h.app.press(undefined, { name: "down" });
+	await h.app.press("\r", { name: "return" });
+	await h.settle();
+	assert.deepEqual(h.fake.configured, [{ slot: "explore-1", effort: "high" }]);
+
+	// /flotas opens fleet list -> actions -> tier.
+	await h.say("/flotas");
+	assert.equal(h.chat().picker!.kind, "fleet-list");
+	await h.app.press(undefined, { name: "down" });
+	await h.app.press("\r", { name: "return" });
+	assert.equal(h.chat().picker!.kind, "fleet-actions");
+	while (h.chat().picker!.items[h.chat().picker!.index]!.id !== "tier") await h.app.press(undefined, { name: "down" });
+	await h.app.press("\r", { name: "return" });
+	assert.equal(h.chat().picker!.kind, "fleet-tier");
+	await h.app.press("\r", { name: "return" });
+	await h.settle();
+	assert.deepEqual(h.fake.tiers, [{ name: "critico", tier: "critico" }]);
 });
