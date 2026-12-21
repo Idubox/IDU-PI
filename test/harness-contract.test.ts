@@ -13,16 +13,27 @@ function flagsByCase(source: string): Map<string, Set<string>> {
 	const result = new Map<string, Set<string>>();
 	let labels: string[] = [];
 	let collecting = false;
+	let skippingBridge = false;
 	for (const line of source.split(/\r?\n/)) {
 		const label = /^\t\tcase "([\w-]+)":/.exec(line);
 		if (label) {
 			if (!collecting) labels = [];
 			labels.push(label[1]);
 			collecting = true;
+			skippingBridge = false;
 			continue;
 		}
-		if (collecting && /^\t\t(default:|\})/.test(line)) collecting = false;
+		if (collecting && /^\t\t(default:|\})/.test(line)) {
+			collecting = false;
+			skippingBridge = false;
+		}
 		if (!collecting) continue;
+		// Antigravity stock mode spawns our own agy-acp-bridge.js, not the vendor `agy` binary.
+		if (line.includes("agy-acp-bridge.js")) skippingBridge = true;
+		if (skippingBridge) {
+			if (/^\t\t\tbreak;/.test(line)) skippingBridge = false;
+			continue;
+		}
 		if (!/args\.push|args\.unshift/.test(line) && !/^\s*"/.test(line)) continue;
 		for (const m of line.matchAll(/"(--?[A-Za-z][\w-]*|exec|run|fork|resume)"/g)) {
 			for (const l of labels) {

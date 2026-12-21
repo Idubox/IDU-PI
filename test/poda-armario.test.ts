@@ -145,7 +145,7 @@ function armarioPort(sent: { slot: string; resources?: readonly string[] }[], lo
 }
 
 test("armario in idu_do: it hands over what it predicts, takes what the orchestrator asks for, says what was used and learns", async () => {
-	assert.deepEqual(Object.keys(PODA_DO_TOOL.inputSchema.properties), ["look", "need", "agent", "files", "resources"]);
+	assert.deepEqual(Object.keys(PODA_DO_TOOL.inputSchema.properties), ["look", "need", "agent", "files", "resources", "skills", "context", "maxSeconds"]);
 	assert.ok(PODA_DO_TOOL.description.length < 400);
 	const sent: { slot: string; resources?: readonly string[] }[] = [];
 	const { port, store } = armarioPort(sent, `{"type":"tool_use","part":{"tool":"codegraph_codegraph_explore"}}`);
@@ -157,7 +157,7 @@ test("armario in idu_do: it hands over what it predicts, takes what the orchestr
 	const named = await callDelegateTool({ need: "usa codegraph para medir el impacto", agent: "work-1" }, options);
 	assert.equal(named.isError, undefined);
 	assert.deepEqual(sent[0], { slot: "work-1", resources: ["codegraph"] });
-	assert.match(named.content[0]!.text, /^work-1 \(opencode · deepseek\) · 2 s\narmario: codegraph \(used\)\n\nhecho$/);
+	assert.match(named.content[0]!.text, /^work-1 \(opencode · deepseek\) · 2 s\narmario: codegraph \(used\)\naudit: tools: codegraph_codegraph_explore\n\nhecho$/);
 	assert.deepEqual([store.records[0]!.predicted, store.records[0]!.used, store.records[0]!.tools], [["codegraph"], ["codegraph"], { codegraph: ["codegraph_explore"] }]);
 
 	// Asked for and not predicted: it is handed over, and the miss is written so the next prediction includes it.
