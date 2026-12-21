@@ -96,7 +96,7 @@ export interface PodaPoint {
 	readonly col: number;
 }
 
-export type PodaPaneName = "chat" | "viewer" | "side";
+export type PodaPaneName = "chat" | "viewer" | "side" | "editor";
 
 /** Text chosen with the mouse, inside one pane only. */
 export interface PodaSelection {
@@ -996,7 +996,13 @@ function chatScreen(state: PodaTerminalState, width: number, height: number, lay
 		...(showRightChips ? [span(" ".repeat(chipGap), "dim"), ...rightChips.map(([text, color]) => span(text, color))] : []),
 	];
 	const title = chat.secretInput ? "Eso parece una clave: no se enviará. Bórralo y registra la clave con /claves" : chat.agent ? `Mensaje para @${chat.agent} · /principal para volver` : "Escribe una tarea, / para comandos o @ para elegir agente…";
-	const editor = box(title, [...typed, chips], width, typed.length + 3);
+	const editorMeta: PodaPaneRow[] = typed.map((line, index) => ({
+		text: plainLine(line).replace("▌", ""),
+		gutter: 2,
+		continues: index > 0,
+	}));
+	const shownTyped = chat.secretInput ? typed : visibleRows({ lines: typed, meta: editorMeta }, 0, typed.length, chat.selection, "editor", innerEditorWidth);
+	const editor = box(title, [...shownTyped, [], chips], width, typed.length + 4);
 	const modelLimit = lookupModelInfo(chat.orchestrator.model).contextLimit;
 	const contextLimit = modelLimit ?? PODA_CONTEXT_LIMIT;
 	const ctxPct = chat.context === null ? null : Math.max(1, Math.ceil((chat.context / contextLimit) * 100));
@@ -1078,9 +1084,21 @@ function chatScreen(state: PodaTerminalState, width: number, height: number, lay
 	}
 	addHits(menuActions, BODY_TOP + bodyHeight + 1, 2, width - 4);
 	const stripRow = BODY_TOP + bodyHeight + popup.length;
+	const editorTextTop = stripRow + 1 + recapLine.length + 1;
+	if (!chat.secretInput && typed.length > 0) {
+		layout.panes.push({
+			name: "editor",
+			top: editorTextTop,
+			left: 2,
+			width: innerEditorWidth,
+			height: typed.length,
+			first: 0,
+			rows: editorMeta.map((row) => shownAs(row, innerEditorWidth)),
+		});
+	}
 	layout.hits.push({ row: stripRow, col: 0, width: 3 + podaTextWidth(chat.orchestrator.cli) + 3, action: { kind: "chip", chip: "cli" } });
 	let col = 2;
-	const chipsRow = stripRow + 1 + recapLine.length + 1 + typed.length;
+	const chipsRow = editorTextTop + typed.length + 1;
 	for (const [text, , action] of leftChips) {
 		const w = podaTextWidth(text);
 		if (action) layout.hits.push({ row: chipsRow, col, width: w, action });

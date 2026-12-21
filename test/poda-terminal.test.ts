@@ -3670,3 +3670,27 @@ test("PODA terminal: /agente and /flotas unify idu-pi fleet management inside PO
 	await h.settle();
 	assert.deepEqual(h.fake.tiers, [{ name: "critico", tier: "critico" }]);
 });
+
+test("PODA terminal: editor text is selectable/copyable without the cursor glyph and has a blank row before model chips", async () => {
+	const h = harness();
+	await h.type("idubox.chile@gmail.com prueba");
+	const frame = h.draw();
+	const editorPane = h.app.layout.panes.find((pane) => pane.name === "editor")!;
+	assert.ok(editorPane, "editor pane is registered for mouse selection");
+	// Verify a blank row sits between the editor input row and the model chip row.
+	const modelHit = h.app.layout.hits.find((hit) => hit.row >= editorPane.top && hit.action.kind === "chip" && (hit.action as { chip: string }).chip === "model")!;
+	assert.equal(modelHit.row, editorPane.top + editorPane.height + 1);
+	// Dragging across the editor text selects and copies it without the block cursor.
+	await h.mouse("press", editorPane.top, editorPane.left + 2);
+	await h.mouse("drag", editorPane.top, editorPane.left + 23);
+	assert.equal(h.chat().selection?.pane, "editor");
+	await h.mouse("release", editorPane.top, editorPane.left + 23);
+	await h.settle();
+	assert.equal(h.fake.copied.at(-1), "idubox.chile@gmail.com");
+	assert.ok(!h.fake.copied.at(-1)!.includes("▌"));
+	assert.ok(frame.every((line) => podaTextWidth(plain([line])) === h.app.screenSize!.width));
+	// Secret input must never be exposed as a selectable pane.
+	const secretLayout = newPodaLayout();
+	renderPodaTerminal({ ...h.app.state, chat: { ...h.app.state.chat, secretInput: true } }, { width: 120, height: 30 }, secretLayout);
+	assert.equal(secretLayout.panes.find((pane) => pane.name === "editor"), undefined);
+});
