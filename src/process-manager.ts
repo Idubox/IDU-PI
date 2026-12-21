@@ -523,7 +523,7 @@ export class CrossCliProcessManager {
 			if (capsule.manifest.isolation === "unsupported") {
 				cleanupWorkerCapsule(capsule.capsuleDir);
 				throw new Error(
-					`Stock capsule (--stock) is not supported for harness "${canonicalHarness}". Supported: codex, claude, pi, gentle-shell, opencode, commandcode (partial).`,
+					`Stock capsule (--stock) is not supported for harness "${canonicalHarness}". Supported: codex, claude, pi, gentle-shell, opencode, antigravity, mcode, kimi, qwen, commandcode (partial).`,
 				);
 			}
 			const missing = missingMcpsDecision({ missing: capsule.manifest.missingMcps, harness: canonicalHarness, movedToAnotherCli: Boolean(fallback), optional: Boolean(request.optionalMcps) });
@@ -567,7 +567,12 @@ export class CrossCliProcessManager {
 					readOnlyEngramMcpPath,
 					enforceCodexEngramReadOnly,
 					stock: stockMode,
+					workingDir,
 					capsuleMcpConfigPath: capsule?.mcpConfigPath,
+					capsuleConfigPath: capsule?.capsuleConfigPath,
+					capsuleSkillsDir: capsule?.capsuleSkillsDir,
+					capsuleAgyGeminiDir: capsule?.capsuleAgyGeminiDir,
+					capsuleAllowedMcps: capsule?.capsuleAllowedMcps,
 					capsuleCodexMcpOverrides: capsule?.codexMcpOverrides,
 					...(request.extraMcps ? { extraReadOnlyTools: Object.values(request.extraMcps).flatMap((launch) => launch.tools ?? []) } : {}),
 				},

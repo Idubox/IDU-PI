@@ -3,7 +3,13 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { opencodeCleanConfig } from "../src/poda/terminal/clean-clis.js";
+import {
+	codexCleanLaunch,
+	kimiCleanLaunch,
+	mcodeCleanLaunch,
+	opencodeCleanConfig,
+	qwenCleanLaunch,
+} from "../src/poda/terminal/clean-clis.js";
 import { writeIduDoMcpConfig } from "../src/poda/terminal/orchestrator.js";
 import { PODA_PARENT_ENV, parentEnvNote, restoreParentEnv } from "../src/poda/terminal/parent-env.js";
 
@@ -62,4 +68,40 @@ test("PODA parent env: the Claude agents of a clean Claude read the user's CLAUD
 	const server: NodeJS.ProcessEnv = { ...process.env, CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1", ...config.mcpServers["idu-pi"].env };
 	restoreParentEnv(server);
 	assert.equal(server.CLAUDE_CODE_DISABLE_CLAUDE_MDS, process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS);
+});
+
+test("PODA parent env: codex, mcode, kimi, and qwen recipes record isolated home overrides for restoration", (t) => {
+	const root = mkdtempSync(join(tmpdir(), "poda-parent-env-recipes-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const baseParams = {
+		model: "auto",
+		effort: "auto",
+		text: "hola",
+		sessionId: null,
+		serverPath: "server.js",
+		policy: { PODA_DO_CWD: "E:/p" },
+		nodePath: "node",
+		cwdRoot: join(root, "runtime"),
+		userHome: join(root, "real-home"),
+	};
+
+	const codex = codexCleanLaunch(baseParams);
+	assert.ok(codex.env.CODEX_HOME);
+	const mcode = mcodeCleanLaunch(baseParams);
+	t.after(() => mcode.cleanup());
+	const mcodeJson = JSON.parse(readFileSync(join(mcode.env.MINIMAX_DATA_DIR!, "mcp.json"), "utf8")) as { mcpServers: { "idu-pi": { env: Record<string, string> } } };
+	const kimi = kimiCleanLaunch(baseParams);
+	const kimiJson = JSON.parse(readFileSync(join(kimi.env.KIMI_CODE_HOME!, "mcp.json"), "utf8")) as { mcpServers: { "idu-pi": { env: Record<string, string> } } };
+	const qwen = qwenCleanLaunch(baseParams);
+	const qwenJson = JSON.parse(readFileSync(join(qwen.env.HOME!, ".qwen", "settings.json"), "utf8")) as { mcpServers: { "idu-pi": { env: Record<string, string> } } };
+
+	for (const [envObj, serverEnv] of [
+		[mcode.env, mcodeJson.mcpServers["idu-pi"].env],
+		[kimi.env, kimiJson.mcpServers["idu-pi"].env],
+		[qwen.env, qwenJson.mcpServers["idu-pi"].env],
+	] as const) {
+		const simulated: NodeJS.ProcessEnv = { ...process.env, ...envObj, ...serverEnv };
+		assert.equal(restoreParentEnv(simulated), true);
+		for (const key of Object.keys(envObj)) assert.equal(simulated[key], process.env[key], `${key} restored`);
+	}
 });

@@ -20,7 +20,7 @@ import { loadIduConfig } from "../../config.js";
 import type { PodaAgentInfo, PodaAgentReply } from "./agents.js";
 import { PODA_TERMINAL_REPO } from "./launch.js";
 import { killProcessTreeAsync, PodaLineBuffer } from "./process-kill.js";
-import { CLEAN_RECIPES, lastStepTokens, opencodeCleanConfig, toolOfLine } from "./clean-clis.js";
+import { CLEAN_RECIPES, initToolsOfLine, lastStepTokens, opencodeCleanConfig, toolOfLine } from "./clean-clis.js";
 import { activityOfLine, thoughtLine } from "./activity.js";
 import { redactSecretsInText } from "../../security-scan.js";
 import { extractSummaryOutcome } from "../../summary.js";
@@ -35,15 +35,8 @@ const CLEAN_CLIS: ReadonlySet<string> = new Set(["claude", "pi", "gentle-shell",
 /** CLIs built on Pi: they are opened with the extension of PODA, which checks every request before it leaves. */
 const PI_CLIS: ReadonlySet<string> = new Set(["pi", "gentle-shell"]);
 
-/** Why a CLI is not opened, as measured. A CLI that is not here and is not clean was not measured. */
-export const PODA_CLI_REFUSALS: Readonly<Record<string, string>> = Object.freeze({
-	codex: "aun aislada conserva view_image (lee archivos), message_user y 3 herramientas de recursos MCP, sin interruptor para quitarlas",
-	mcode: "manda 20 herramientas propias (leer, escribir, bash, web…) y 42.000 caracteres de prompt, sin interruptor para quitarlas",
-	kimi: "queda limpia en una carpeta aislada, pero hoy no tiene un inicio de sesión que funcione: su OAuth está vacío y su clave de nan da 401 (medido el 19-12-2026). Inicia sesión en kimi o renueva esa clave y PODA la puede incorporar",
-	qwen: "queda limpia en una carpeta aislada, pero su único inicio de sesión es Qwen OAuth, cuyo plan gratuito terminó el 15-04-2026. Configura Coding Plan u OpenRouter con `qwen auth` y PODA la puede incorporar",
-	commandcode: "no encontré cómo quitarle sus herramientas ni cómo ver qué envía sin usar tu cuenta",
-	antigravity: "habla con su propio servicio: no hay forma de ver qué envía ni de quitarle sus herramientas",
-});
+/** Why a CLI is not opened, as measured. Every PODA CLI now has a clean or minimal-stock recipe. */
+export const PODA_CLI_REFUSALS: Readonly<Record<string, string>> = Object.freeze({});
 
 export interface PodaCliInfo {
 	readonly name: string;
@@ -360,6 +353,28 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					prepared.cleanup();
 				}
 			}
+			if (cli === "commandcode") {
+				const command = loadIduConfig().clis.commandcode?.command ?? "cmdc";
+				const listed = unwrapCmdExecutable(command, ["--list-models"]);
+				const out = await new Promise<string>((done) => {
+					execFile(listed.command, listed.args, { encoding: "utf8", windowsHide: true, timeout: 30_000, maxBuffer: 4 * 1024 * 1024, shell: listed.isShell }, (_error, text) => done(String(text ?? "")));
+				});
+				return out
+					.split(/\r?\n/)
+					.map((line) => line.trim().split(/\s+/)[0] ?? "")
+					.filter((id) => /^[a-z0-9._-]+\/[a-z0-9._-]+$/i.test(id));
+			}
+			if (cli === "antigravity") {
+				const command = loadIduConfig().clis.antigravity?.command ?? "agy";
+				const listed = unwrapCmdExecutable(command, ["models"]);
+				const out = await new Promise<string>((done) => {
+					execFile(listed.command, listed.args, { encoding: "utf8", windowsHide: true, timeout: 30_000, maxBuffer: 4 * 1024 * 1024, shell: listed.isShell }, (_error, text) => done(String(text ?? "")));
+				});
+				return out
+					.split(/\r?\n/)
+					.map((line) => line.trim().split(/\t+/)[0]?.trim() ?? "")
+					.filter((id) => /^[a-z0-9][a-z0-9.-]+$/i.test(id));
+			}
 			if (!PI_CLIS.has(cli)) return [];
 			const command = loadIduConfig().clis.pi?.command ?? "pi";
 			const listed = unwrapCmdExecutable(command, ["--list-models"]);
@@ -406,17 +421,17 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					PODA_ORCH_SESSION: sessionId ?? "",
 					...(process.env.IDU_HOME ? { IDU_HOME: process.env.IDU_HOME } : {}),
 				};
+				const configured = loadIduConfig().clis[config.cli];
 				let launch: ReturnType<typeof recipe>;
 				try {
-					launch = recipe({ model: config.model, effort: config.effort, text, sessionId, serverPath: join(PODA_TERMINAL_REPO, "dist", "src", "poda", "terminal", "delegate-server.js"), policy, nodePath: process.execPath });
+					launch = recipe({ model: config.model, effort: config.effort, text, sessionId, serverPath: join(PODA_TERMINAL_REPO, "dist", "src", "poda", "terminal", "delegate-server.js"), policy, nodePath: process.execPath, cliCommand: configured?.command });
 				} catch (err) {
 					return Promise.resolve(fail(err instanceof Error ? err.message : String(err)));
 				}
 				const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => (!name.toUpperCase().startsWith("IDU_") || name === "IDU_HOME") && !launch.dropEnv.test(name)));
 				let cli: { command: string; args: string[]; isShell?: boolean };
 				try {
-					const configured = loadIduConfig().clis[config.cli];
-					cli = options.launcher ? { isShell: false, ...options.launcher(launch.args, config.cli) } : unwrapCmdExecutable(configured?.command ?? config.cli, launch.args);
+					cli = options.launcher ? { isShell: false, ...options.launcher(launch.args, config.cli) } : unwrapCmdExecutable(launch.command ?? configured?.command ?? config.cli, launch.args);
 				} catch (err) {
 					launch.cleanup();
 					return Promise.resolve(fail(err instanceof Error ? err.message : String(err)));
@@ -437,10 +452,12 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 						terminate();
 					};
 					try {
-						child = spawn(cli.command, cli.args, { cwd: launch.cwd, env: { ...inherited, ...launch.env }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: cli.isShell, detached: process.platform !== "win32" });
+						child = spawn(cli.command, cli.args, { cwd: launch.cwd, env: { ...inherited, ...launch.env }, stdio: [launch.stdin !== undefined ? "pipe" : "ignore", "pipe", "pipe"], windowsHide: true, shell: cli.isShell, detached: process.platform !== "win32" });
+						if (launch.stdin !== undefined && child.stdin) child.stdin.end(launch.stdin, "utf8");
 					} catch (err) {
 						return end(fail(err instanceof Error ? err.message : String(err)));
 					}
+					const allowedTools: ReadonlySet<string> = launch.allowedTools ?? new Set([launch.toolName]);
 					const lines = new PodaLineBuffer(MAX_LINE_CHARS);
 					let stdout = "";
 					let errors = "";
@@ -448,15 +465,22 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					const readLine = (line: string): void => {
 						stdout += `${line}\n`;
 						lastContext = lastStepTokens(line) ?? lastContext;
+						const initTools = initToolsOfLine(line);
+						if (initTools) {
+							const bad = initTools.find((name) => !allowedTools.has(name));
+							if (bad) return stop(`La sesión expuso la herramienta «${bad}», que no pertenece al perfil limpio. La detuve.`);
+						}
 						const tool = toolOfLine(line);
 						if (!tool) {
 							// What the model thought before it answered or delegated.
 							for (const thought of activityOfLine(line)) onActivity({ text: thought });
 							return;
 						}
-						// A clean session runs idu_do and nothing else.
-						if (tool !== launch.toolName) return stop(`La sesión usó la herramienta «${tool}», que no es idu_do. La detuve.`);
-						onActivity({ text: activityOfLine(line)[0]?.replace(/^→ \S+/, "idu_do") ?? "idu_do" });
+						// A clean session runs only idu_do and the CLI's accepted internal helpers.
+						if (!allowedTools.has(tool)) return stop(`La sesión usó la herramienta «${tool}», que no es idu_do. La detuve.`);
+						const isIduDo = tool === launch.toolName || /idu[-_]do$/i.test(tool);
+						const shown = activityOfLine(line)[0];
+						onActivity({ text: isIduDo ? (shown?.replace(/^→ \S+/, "idu_do") ?? "idu_do") : (shown ?? tool) });
 					};
 					child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
 						const { lines: complete, overflow } = lines.push(chunk);

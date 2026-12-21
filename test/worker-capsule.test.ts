@@ -388,15 +388,91 @@ test("CommandCode reports partial isolation (fail-closed on S1) and unsupported 
 		});
 		assert.deepEqual(cmdcS1.manifest.missingMcps, ["codegraph"]);
 
-		for (const unsupported of ["qwen", "mcode", "kimi", "antigravity"]) {
+		for (const harness of ["qwen", "mcode", "kimi", "antigravity"] as const) {
 			const res = prepareWorkerCapsule({
-				harness: unsupported,
-				runId: `run-${unsupported}`,
+				harness,
+				runId: `run-${harness}`,
 				homeDir: sb.homeDir,
 				iduHome: sb.iduHome,
 			});
-			assert.equal(res.manifest.isolation, "unsupported", `${unsupported} must not falsely claim stock`);
+			assert.equal(res.manifest.isolation, "stock_with_residuals", `${harness} now supports stock capsule`);
+			assert.ok(res.capsuleDir && existsSync(res.capsuleDir));
 		}
+
+		// Verify S1 selective MCPs + forced read-only engram + extraMcps for antigravity, mcode, kimi, and qwen
+		mkdirSync(join(sb.homeDir, ".gemini", "antigravity"), { recursive: true });
+		writeFileSync(join(sb.homeDir, ".gemini", "antigravity-unified-session"), "u");
+		writeFileSync(
+			join(sb.homeDir, ".gemini", "antigravity", "mcp_config.json"),
+			JSON.stringify({ mcpServers: { codegraph: { command: "codegraph", args: ["serve"] }, engram: { command: "engram", args: ["mcp", "--tools=agent"] } } }),
+		);
+		const agyS1 = prepareWorkerCapsule({
+			harness: "antigravity",
+			runId: "run-agy-s1",
+			allowedMcps: ["codegraph", "engram"],
+			allowEngramWrite: false,
+			homeDir: sb.homeDir,
+			iduHome: sb.iduHome,
+		});
+		assert.deepEqual(agyS1.manifest.resolvedMcps, ["codegraph", "engram"]);
+		assert.ok(agyS1.capsuleAgyGeminiDir && existsSync(join(agyS1.capsuleAgyGeminiDir, "antigravity-unified-session")));
+		const agyCfg = JSON.parse(readFileSync(agyS1.mcpConfigPath!, "utf8"));
+		assert.deepEqual(agyCfg.mcpServers.engram.args, ["mcp", `--tools=${ENGRAM_READ_ONLY_TOOLS_CSV}`]);
+		const agyBuilt = buildWorkerArgs(
+			{ harness: "antigravity", model: "gemini-helium-high", permissions: "read-only" },
+			"verifica",
+			[],
+			DEFAULT_CONFIG,
+			{ stock: true, workingDir: sb.root, capsuleMcpConfigPath: agyS1.mcpConfigPath, capsuleAgyGeminiDir: agyS1.capsuleAgyGeminiDir },
+		);
+		assert.equal(agyBuilt.command, process.execPath);
+		assert.match(agyBuilt.args[0]!, /agy-acp-bridge\.js$/);
+		assert.ok(agyBuilt.args.includes("--worker"));
+		assert.ok(agyBuilt.args.includes("plan"));
+		assert.ok(agyBuilt.args.includes(agyS1.mcpConfigPath!));
+
+		mkdirSync(join(sb.homeDir, ".minimax", "auth"), { recursive: true });
+		writeFileSync(join(sb.homeDir, ".minimax", "mcp.json"), JSON.stringify({ mcpServers: { codegraph: { command: "codegraph", args: ["serve"] } } }));
+		const mcodeS1 = prepareWorkerCapsule({ harness: "mcode", runId: "run-mcode-s1", allowedMcps: ["codegraph"], homeDir: sb.homeDir, iduHome: sb.iduHome });
+		assert.equal(mcodeS1.manifest.isolation, "stock_with_residuals");
+		assert.ok(mcodeS1.envOverrides.MINIMAX_DATA_DIR && mcodeS1.capsuleConfigPath && existsSync(mcodeS1.capsuleConfigPath));
+		const mcodeBuilt = buildWorkerArgs({ harness: "mcode", model: "m2.5", permissions: "read-only" }, "hola", [], DEFAULT_CONFIG, { stock: true, capsuleConfigPath: mcodeS1.capsuleConfigPath });
+		assert.ok(mcodeBuilt.args.includes("--config") && mcodeBuilt.args.includes(mcodeS1.capsuleConfigPath!));
+
+		mkdirSync(join(sb.homeDir, ".kimi-code", "credentials"), { recursive: true });
+		writeFileSync(join(sb.homeDir, ".kimi-code", "mcp.json"), JSON.stringify({ mcpServers: { codegraph: { command: "codegraph", args: ["serve"] } } }));
+		const kimiS1 = prepareWorkerCapsule({ harness: "kimi", runId: "run-kimi-s1", allowedMcps: ["codegraph"], homeDir: sb.homeDir, iduHome: sb.iduHome });
+		assert.equal(kimiS1.manifest.isolation, "stock_with_residuals");
+		assert.ok(kimiS1.envOverrides.KIMI_CODE_HOME && kimiS1.capsuleSkillsDir);
+		const kimiBuilt = buildWorkerArgs({ harness: "kimi", model: "kimi-k2.5", permissions: "read-only" }, "hola", [], DEFAULT_CONFIG, { stock: true, capsuleSkillsDir: kimiS1.capsuleSkillsDir });
+		assert.ok(kimiBuilt.args.includes("--skills-dir") && kimiBuilt.args.includes(kimiS1.capsuleSkillsDir!));
+
+		mkdirSync(join(sb.homeDir, ".qwen"), { recursive: true });
+		writeFileSync(join(sb.homeDir, ".qwen", "settings.json"), JSON.stringify({ mcpServers: { codegraph: { command: "codegraph", args: ["serve"] } } }));
+		const qwenS1 = prepareWorkerCapsule({ harness: "qwen", runId: "run-qwen-s1", allowedMcps: ["codegraph"], homeDir: sb.homeDir, iduHome: sb.iduHome });
+		assert.equal(qwenS1.manifest.isolation, "stock_with_residuals");
+		assert.deepEqual(qwenS1.capsuleAllowedMcps, ["codegraph"]);
+		const qwenBuilt = buildWorkerArgs({ harness: "qwen", model: "coder-model", permissions: "read-only" }, "hola", [], DEFAULT_CONFIG, { stock: true, capsuleAllowedMcps: qwenS1.capsuleAllowedMcps });
+		assert.deepEqual(qwenBuilt.args.slice(0, 2), ["-p", "hola"]);
+		assert.ok(qwenBuilt.args.includes("--extensions") && qwenBuilt.args.includes("__none__"));
+		assert.ok(qwenBuilt.args.includes("--allowed-mcp-server-names") && qwenBuilt.args.includes("codegraph"));
+
+		// Verify host gh & git config are preserved when HOME/XDG_CONFIG_HOME are isolated
+		writeFileSync(join(sb.homeDir, ".gitconfig"), "[user]\n\tname = Test\n", "utf8");
+		const ghDir = process.platform === "win32" ? join(sb.homeDir, "AppData", "Roaming", "GitHub CLI") : join(sb.homeDir, ".config", "gh");
+		mkdirSync(ghDir, { recursive: true });
+		const ocWithGitGh = prepareWorkerCapsule({ harness: "opencode", runId: "run-oc-git-gh", homeDir: sb.homeDir, iduHome: sb.iduHome });
+		assert.equal(ocWithGitGh.envOverrides.GIT_CONFIG_GLOBAL, join(sb.homeDir, ".gitconfig"));
+		assert.equal(ocWithGitGh.envOverrides.GH_CONFIG_DIR, ghDir);
+		assert.equal(ocWithGitGh.envOverrides.GIT_TERMINAL_PROMPT, "0");
+
+		const unknown = prepareWorkerCapsule({
+			harness: "unknown-harness",
+			runId: "run-unknown",
+			homeDir: sb.homeDir,
+			iduHome: sb.iduHome,
+		});
+		assert.equal(unknown.manifest.isolation, "unsupported", "unknown harness must fail-closed");
 	} finally {
 		sb.cleanup();
 	}

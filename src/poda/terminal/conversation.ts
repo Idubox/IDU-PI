@@ -104,7 +104,7 @@ export const PODA_COMMANDS: readonly (readonly [string, string])[] = [
 	["/actualizaciones", "Actualizaciones de lo que usa PODA: novedades, comprobar, aplicar, automático"],
 	["/update", "Igual que /actualizaciones"],
 	["/estado", "CLIs y flota de idu-pi"],
-	["/cuota", "Cuota por CLI (sin lectura reciente gasta una llamada pequeña)"],
+	["/cuota", "Cuota por CLI y proveedor con clave, más tokens usados en PODA"],
 	["/sesiones", "Sesiones de idu-pi de todas tus carpetas"],
 	["/misiones", "Misiones de PODA: historial y ensayo"],
 	["/claves", "Registrar la clave de Command Code"],
@@ -170,7 +170,7 @@ export class PodaConversation {
 	public loadModels(): void {
 		if (this.modelsAsked || !this.deps.orchestrator.models) return;
 		this.modelsAsked = true;
-		for (const cli of ["pi", "opencode"]) {
+		for (const cli of ["pi", "opencode", "commandcode", "antigravity"]) {
 			void this.deps.orchestrator.models(cli).then(
 				(models) => {
 					this.listedModels.set(cli, models);
@@ -243,7 +243,10 @@ export class PodaConversation {
 	}
 
 	private welcome(o: PodaChatState["orchestrator"]): PodaChatEntry {
-		return { kind: "system", who: "PODA", at: now(), text: `Orquestador ${o.cli} · ${o.model} · esfuerzo ${o.effort}. Sesión limpia con una sola herramienta: idu_do, que delega en la flota. Escribe tu tarea; @ dirige un mensaje a un agente; / muestra los comandos.` };
+		const stockNote = new Set(["codex", "mcode", "commandcode", "antigravity"]).has(o.cli)
+			? "Sesión stock con idu_do y herramientas internas propias (sin MCP externos, skills ni memoria del usuario)."
+			: "Sesión limpia con una sola herramienta: idu_do, que delega en la flota.";
+		return { kind: "system", who: "PODA", at: now(), text: `Orquestador ${o.cli} · ${o.model} · esfuerzo ${o.effort}. ${stockNote} Escribe tu tarea; @ dirige un mensaje a un agente; / muestra los comandos.` };
 	}
 
 	/** True when something was running and now it was told to stop. */
@@ -402,6 +405,9 @@ export class PodaConversation {
 		if (this.chat.menu && ["up", "down", "tab", "return", "enter", "escape"].includes(name) && !key.shift) return this.pressMenu(name);
 		if (name === "pageup") return this.scrollChat(8);
 		if (name === "pagedown") return this.scrollChat(-8);
+		if (name === "end" && (key.ctrl || typeof this.chat.scrollBase === "number" || this.chat.scroll > 0)) {
+			return this.host.setChat({ scroll: 0, scrollBase: null });
+		}
 		if (name === "return" || name === "enter") return this.submit();
 		if (name === "escape") {
 			this.historyAt = null;
@@ -521,6 +527,8 @@ export class PodaConversation {
 				if (action.chip === "effort") return this.openPicker("effort");
 				if (action.chip === "agent") return this.openPicker("fleet");
 				return this.openPicker("runs");
+			case "scroll_bottom":
+				return this.host.setChat({ scroll: 0, scrollBase: null });
 		}
 	}
 
@@ -560,6 +568,7 @@ export class PodaConversation {
 		}
 		if (name === "pageup" || name === "up") return this.host.setChat({ viewer: { ...viewer, scroll: viewer.scroll + (name === "up" ? 1 : 10) } });
 		if (name === "pagedown" || name === "down") return this.host.setChat({ viewer: { ...viewer, scroll: Math.max(0, viewer.scroll - (name === "down" ? 1 : 10)) } });
+		if (name === "end") return this.host.setChat({ viewer: { ...viewer, scroll: 0 } });
 		if (name === "c" && viewer.runId) {
 			if (this.stopConfirm !== viewer.runId) {
 				this.stopConfirm = viewer.runId;
@@ -665,7 +674,19 @@ export class PodaConversation {
 		let index = 0;
 		if (kind === "cli") {
 			title = "Terminal del orquestador";
-			items = clis.map((cli) => ({ id: cli.name, label: `${cli.available ? "●" : "○"} ${cli.name}`, detail: !cli.available ? "no está instalada" : cli.clean ? "se abre limpia, con una sola herramienta" : PODA_CLI_REFUSALS[cli.name] ?? "PODA todavía no sabe dejarla limpia", tone: !cli.available ? "dim" : cli.clean ? "good" : "warn" }));
+			const withInternals = new Set(["codex", "mcode", "commandcode", "antigravity"]);
+			items = clis.map((cli) => ({
+				id: cli.name,
+				label: `${cli.available ? "●" : "○"} ${cli.name}`,
+				detail: !cli.available
+					? "no está instalada"
+					: cli.clean
+						? withInternals.has(cli.name)
+							? "stock, con idu_do y herramientas internas"
+							: "se abre limpia, con una sola herramienta"
+						: PODA_CLI_REFUSALS[cli.name] ?? "PODA todavía no sabe dejarla limpia",
+				tone: !cli.available ? "dim" : cli.clean ? "good" : "warn",
+			}));
 			index = Math.max(0, clis.findIndex((cli) => cli.name === o.cli));
 		} else if (kind === "model") {
 			title = `Modelo de ${o.cli}`;
@@ -996,7 +1017,8 @@ export class PodaConversation {
 		this.host.setChat({ orchestrator: config, context: null, agent: null, entries: [this.welcome(config)], fresh: true, splashAt: Date.now(), scroll: 0, scrollBase: null, viewer: null, recap: null, suggestion: null, selection: null });
 		this.rememberOrchestrator();
 		const clean = this.chat.clis.find((cli) => cli.name === config.cli)?.clean === true;
-		this.say("system", `Sesión nueva: ${config.cli} · ${config.profile === "principal" ? "" : `${config.profile} · `}${config.model} · esfuerzo ${config.effort}. ${clean ? "Limpia: una sola herramienta, idu_do." : "PODA todavía no sabe dejar esta CLI limpia: no la abrirá."}`);
+		const withInternals = new Set(["codex", "mcode", "commandcode", "antigravity"]).has(config.cli);
+		this.say("system", `Sesión nueva: ${config.cli} · ${config.profile === "principal" ? "" : `${config.profile} · `}${config.model} · esfuerzo ${config.effort}. ${!clean ? "PODA todavía no sabe dejar esta CLI limpia: no la abrirá." : withInternals ? "Stock: idu_do + herramientas internas propias." : "Limpia: una sola herramienta, idu_do."}`);
 	}
 
 	// ── commands ────────────────────────────────────────────────────────────
@@ -1070,7 +1092,15 @@ export class PodaConversation {
 			case "capsula": {
 				const o = chat.orchestrator;
 				const clean = chat.clis.find((cli) => cli.name === o.cli)?.clean === true;
-				return this.say("system", [`${o.cli} / ${o.profile} / ${o.model} / esfuerzo ${o.effort}`, clean ? "Perfil stock · única herramienta idu_do · 0 MCP externos · 0 skills · 0 plugins · sin memoria inicial · sin acceso a archivos ni terminal." : "PODA todavía no sabe dejar esta CLI limpia, así que no la abre."].join("\n"));
+				const withInternals = new Set(["codex", "mcode", "commandcode", "antigravity"]).has(o.cli);
+				return this.say("system", [
+					`${o.cli} / ${o.profile} / ${o.model} / esfuerzo ${o.effort}`,
+					!clean
+						? "PODA todavía no sabe dejar esta CLI limpia, así que no la abre."
+						: withInternals
+							? "Perfil stock · idu_do + herramientas internas propias · 0 MCP externos · 0 skills · 0 plugins · sin memoria inicial."
+							: "Perfil stock · única herramienta idu_do · 0 MCP externos · 0 skills · 0 plugins · sin memoria inicial · sin acceso a archivos ni terminal.",
+				].join("\n"));
 			}
 			case "nueva":
 				this.sessions.clear();
@@ -1109,7 +1139,7 @@ export class PodaConversation {
 			case "salir":
 				return this.host.quit();
 			case "ayuda":
-				return this.say("system", [...PODA_COMMANDS.map(([command, detail]) => `${command.padEnd(11)} ${detail}`), "", "Enter enviar · ↑↓ mensajes anteriores · Alt+T terminal · Alt+M modelo · Shift+Tab esfuerzo · RePág/AvPág desplazar · Ctrl+C copiar lo seleccionado o cancelar · /salir cerrar"].join("\n"));
+				return this.say("system", [...PODA_COMMANDS.map(([command, detail]) => `${command.padEnd(11)} ${detail}`), "", "Enter enviar · ↑↓ mensajes anteriores · Alt+T terminal · Alt+M modelo · Shift+Tab esfuerzo · RePág/AvPág desplazar · Fin ir al final · Ctrl+C copiar lo seleccionado o cancelar · /salir cerrar"].join("\n"));
 			default:
 				return this.say("error", `No existe /${name}. Escribe / para ver los comandos.`);
 		}

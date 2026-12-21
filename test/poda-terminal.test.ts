@@ -12,7 +12,14 @@ import type { PodaChange, PodaCliSession, PodaRunInfo } from "../src/poda/termin
 import type { PodaOrchestratorCall } from "../src/poda/terminal/orchestrator.js";
 import { type PodaAgentCall, type PodaAgentInfo, type PodaAgentReply, resolvePodaAgent } from "../src/poda/terminal/agents.js";
 import { editPodaInput, parsePodaChatInput, podaTypedText } from "../src/poda/terminal/chat.js";
-import { cleanWorkingFolder, toolOfLine } from "../src/poda/terminal/clean-clis.js";
+import {
+	CLEAN_RECIPES,
+	cleanWorkingFolder,
+	initToolsOfLine,
+	lastStepTokens,
+	toolOfLine,
+} from "../src/poda/terminal/clean-clis.js";
+import podaCommandCodeMod from "../src/poda/terminal/cmdc-idu-do.js";
 import { PODA_COMMANDS } from "../src/poda/terminal/conversation.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
 import { callDelegateTool, containedPath, PODA_DO_TOOL, podaDoTool, runDelegateServer } from "../src/poda/terminal/delegate-server.js";
@@ -724,9 +731,12 @@ test("PODA terminal: the orchestrator is opened clean with one tool, and a CLI t
 	readClaudeStreamLine(state, JSON.stringify({ type: "result", subtype: "error_max_turns", result: "x" }));
 	assert.equal(state.isError, true);
 
-	const refused = await idupiOrchestratorPort().send({ config: { cli: "codex", profile: "principal", model: "m", effort: "auto" }, text: "hola", sessionId: null, workingDir: dir, onActivity: () => {} }).done;
+	const refused = await idupiOrchestratorPort().send({ config: { cli: "hermes", profile: "principal", model: "m", effort: "auto" }, text: "hola", sessionId: null, workingDir: dir, onActivity: () => {} }).done;
 	assert.equal(refused.ok, false);
 	assert.match(refused.text, /No la abro con todo su contexto/);
+
+	const clis = idupiOrchestratorPort().clis();
+	assert.equal(clis.every((cli) => cli.clean), true, "every configured PODA CLI now opens with idu_do");
 });
 
 function keyFileHarness(t: TestContext, content: unknown) {
@@ -1282,7 +1292,7 @@ test("PODA terminal: idu_do lists the agents without one, and with one runs it a
 	const calls: { slot: string; text: string; clean: boolean; contextFiles?: readonly string[] }[] = [];
 	const options = { port: fakePort(calls), workingDir: "C:/proyecto", clean: true, allowWrite: true };
 	assert.equal(PODA_DO_TOOL.name, "idu_do");
-	assert.deepEqual(Object.keys(PODA_DO_TOOL.inputSchema.properties), ["look", "need", "agent", "files", "resources"]);
+	assert.deepEqual(Object.keys(PODA_DO_TOOL.inputSchema.properties), ["look", "need", "agent", "files", "resources", "skills", "maxSeconds"]);
 	assert.ok(PODA_DO_TOOL.description.length < 400, "the one tool that the orchestrator carries stays small");
 	const list = await callDelegateTool({}, options);
 	assert.equal(list.isError, undefined);
@@ -2590,6 +2600,305 @@ test("PODA terminal: opencode opens with a private configuration that has idu_do
 	assert.equal(toolOfLine('{"type":"tool_x","oops"'), "?");
 	assert.equal(toolOfLine(JSON.stringify({ type: "tool_call" })), "?");
 	assert.equal(toolOfLine(JSON.stringify({ part: { type: "tool" } })), "?");
+});
+
+test("PODA terminal: codex, mcode, commandcode, antigravity, kimi, and qwen recipes stay isolated, accept harmless internals, and enforce idu_do", async (t) => {
+	const root = folder(t);
+	const home = join(root, "idu-home");
+	const fakeHome = join(root, "user-home");
+	mkdirSync(join(fakeHome, ".codex"), { recursive: true });
+	mkdirSync(join(fakeHome, ".minimax", "auth"), { recursive: true });
+	mkdirSync(join(fakeHome, ".kimi-code", "credentials"), { recursive: true });
+	mkdirSync(join(fakeHome, ".qwen"), { recursive: true });
+	mkdirSync(join(fakeHome, ".gemini", "antigravity-cli"), { recursive: true });
+	writeFileSync(join(fakeHome, ".gemini", "antigravity-unified-session"), "unified");
+	writeFileSync(join(fakeHome, ".gemini", "antigravity-cli", "mcp_config.json"), "{}");
+	writeFileSync(join(fakeHome, ".codex", "AGENTS.md"), "no-leer");
+	writeFileSync(join(fakeHome, ".qwen", "oauth_creds.json"), JSON.stringify({ access_token: "fake-oauth" }));
+
+	const base = {
+		model: "modelo-x",
+		effort: "high",
+		text: "--hola",
+		sessionId: null as string | null,
+		serverPath: join(process.cwd(), "dist", "src", "poda", "terminal", "delegate-server.js"),
+		policy: { PODA_DO_CWD: "C:/proyecto" },
+		nodePath: process.execPath,
+		cwdRoot: join(root, "runtime"),
+		userHome: fakeHome,
+	};
+
+	// Recipe shapes & clean working dirs
+	const codex = CLEAN_RECIPES.codex!(base);
+	assert.deepEqual(codex.args.slice(0, 3), ["exec", "-s", "read-only"]);
+	assert.equal(codex.args.includes("--ignore-user-config"), true);
+	assert.equal(codex.args.includes("view_image"), true);
+	assert.deepEqual(codex.args.slice(-2), ["--", "--hola"]);
+	assert.equal(existsSync(join(codex.env.CODEX_HOME!, "AGENTS.md")), false);
+	const codexResume = CLEAN_RECIPES.codex!({ ...base, sessionId: "thr-1" });
+	assert.deepEqual(codexResume.args.slice(0, 2), ["exec", "resume"]);
+	assert.equal(codexResume.args.includes("-s"), false);
+
+	const mcode = CLEAN_RECIPES.mcode!(base);
+	t.after(() => mcode.cleanup());
+	assert.equal(mcode.stdin, "--hola");
+	assert.equal(mcode.args.includes("--input"), true);
+	assert.match(readFileSync(mcode.args[mcode.args.indexOf("--config") + 1]!, "utf8"), /tools: \[\]/);
+
+	const cmdc = CLEAN_RECIPES.commandcode!(base);
+	assert.equal(cmdc.args.includes("--no-skills"), true);
+	assert.equal(cmdc.args.includes("--safe-mode"), false);
+	assert.match(cmdc.args[cmdc.args.indexOf("--mod") + 1]!, /cmdc-idu-do\.js$/);
+
+	const agy = CLEAN_RECIPES.antigravity!(base);
+	assert.equal(agy.command, process.execPath);
+	assert.equal(agy.stdin, "--hola");
+	assert.match(agy.args[0]!, /agy-acp-bridge\.js$/);
+	const agyGemDir = agy.args[agy.args.indexOf("--gemini-dir") + 1]!;
+	assert.equal(existsSync(join(agyGemDir, "antigravity-unified-session")), true);
+	assert.equal(existsSync(join(agyGemDir, "antigravity-cli")), false, "must not leak user antigravity-cli folder");
+
+	const kimi = CLEAN_RECIPES.kimi!(base);
+	assert.equal(kimi.env.KIMI_CODE_EXPERIMENTAL_FLAG, "1");
+	assert.equal(existsSync(join(kimi.env.KIMI_CODE_HOME!, "credentials")), true);
+	assert.match(readFileSync(kimi.args[kimi.args.indexOf("--agent-file") + 1]!, "utf8"), /mcp__idu-pi__idu_do/);
+
+	const qwen = CLEAN_RECIPES.qwen!(base);
+	assert.deepEqual(qwen.args.slice(0, 4), ["-p", "--hola", "-o", "stream-json"]);
+	assert.equal(qwen.args.includes("--core-tools"), true);
+	assert.equal(existsSync(join(qwen.env.HOME!, ".qwen", "oauth_creds.json")), true);
+
+	// Stream parsing across CLIs
+	assert.deepEqual(initToolsOfLine('{"type":"system","subtype":"init","tools":["mcp__idu-pi__idu_do"]}'), ["mcp__idu-pi__idu_do"]);
+	assert.equal(toolOfLine('{"type":"event","event":{"type":"message_end","content":[{"type":"tool_use","name":"idu_do"}]}}'), "idu_do");
+	assert.equal(toolOfLine('{"type":"item.started","item":{"type":"mcp_tool_call","server":"idu_pi","tool":"idu_do"}}'), "idu_pi.idu_do");
+	assert.equal(toolOfLine('{"type":"item.completed","item":{"type":"tool_call","toolCall":{"name":"task_query"}}}'), "task_query");
+	assert.equal(toolOfLine('{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__idu-pi__idu_do","input":{}}]}}'), "mcp__idu-pi__idu_do");
+	assert.equal(toolOfLine('{"role":"assistant","tool_calls":[{"function":{"name":"mcp__idu-pi__idu_do"}}]}'), "mcp__idu-pi__idu_do");
+	assert.equal(lastStepTokens('{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":50}}'), 150);
+
+	// cmdc mod sets active tool and blocks non-PODA tool
+	const hooked: { start?: () => void; before?: (ctx: { toolName?: string }) => unknown; active?: string[] } = {};
+	const prevCmdc = { srv: process.env.PODA_CMDC_SERVER, node: process.env.PODA_CMDC_NODE };
+	process.env.PODA_CMDC_SERVER = base.serverPath;
+	process.env.PODA_CMDC_NODE = process.execPath;
+	t.after(() => {
+		if (prevCmdc.srv === undefined) delete process.env.PODA_CMDC_SERVER;
+		else process.env.PODA_CMDC_SERVER = prevCmdc.srv;
+		if (prevCmdc.node === undefined) delete process.env.PODA_CMDC_NODE;
+		else process.env.PODA_CMDC_NODE = prevCmdc.node;
+	});
+	podaCommandCodeMod({
+		addTool: (def) => assert.equal(def.schema.name, "idu_do"),
+		setActiveTools: (names) => void (hooked.active = names),
+		hooks: (h) => {
+			hooked.start = h.onSessionStart;
+			hooked.before = h.beforeToolCall;
+		},
+	});
+	hooked.start?.();
+	assert.deepEqual(hooked.active, ["idu_do"]);
+	assert.equal((hooked.before?.({ toolName: "bash" }) as { block?: boolean } | undefined)?.block, true);
+	assert.equal(hooked.before?.({ toolName: "idu_do" }), undefined);
+
+	// Live orchestrator loop against a fake launcher across all 6 newly enabled CLIs
+	const fakeCliScript = join(root, "fake-cli.mjs");
+	writeFileSync(
+		fakeCliScript,
+		[
+			'import { readFileSync } from "node:fs";',
+			'const scenario = process.env.FAKE_CLI_SCENARIO || "ok";',
+			'const cli = process.argv[2];',
+			'const stdin = cli === "mcode" || cli === "antigravity" ? readFileSync(0, "utf8") : "";',
+			'const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");',
+			'if (scenario === "disallowed-tool") {',
+			'  if (cli === "codex") emit({ type: "item.started", item: { type: "command_execution", command: "ls" } });',
+			'  else if (cli === "commandcode") emit({ type: "event", event: { type: "message_end", content: [{ type: "tool_use", name: "bash", input: {} }] } });',
+			'  else emit({ type: "assistant", message: { content: [{ type: "tool_use", name: "bash", input: {} }] } });',
+			'  process.exit(0);',
+			'}',
+			'if (scenario === "bad-qwen-init") {',
+			'  emit({ type: "system", subtype: "init", session_id: "q-1", tools: ["mcp__idu-pi__idu_do", "run_shell_command"] });',
+			'  process.exit(0);',
+			'}',
+			'if (cli === "codex") {',
+			'  emit({ type: "thread.started", thread_id: "codex-1" });',
+			'  emit({ type: "item.started", item: { type: "mcp_tool_call", server: "idu_pi", tool: "idu_do", arguments: { need: "ok" } } });',
+			'  emit({ type: "item.completed", item: { type: "agent_message", text: "codex-ok" } });',
+			'  emit({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 2 } });',
+			'} else if (cli === "mcode") {',
+			'  emit({ type: "item.completed", item: { type: "tool_call", toolCall: { name: "task_query", arguments: {} } } });',
+			'  emit({ type: "item.completed", item: { type: "tool_call", toolCall: { name: "mcp__idu-pi__idu_do", arguments: { need: stdin } } } });',
+			'  emit({ type: "exec.completed", result: { type: "exec.result", status: "succeeded", sessionId: "mcode-1", output: "mcode-ok:" + stdin } });',
+			'} else if (cli === "commandcode") {',
+			'  emit({ type: "event", event: { type: "message_end", content: [{ type: "tool_use", name: "search_tools", input: {} }] } });',
+			'  emit({ type: "event", event: { type: "message_end", content: [{ type: "tool_use", name: "idu_do", input: { need: "x" } }] } });',
+			'  emit({ type: "result", result: "cmdc-ok", sessionId: "cmdc-1", usage: { inputTokens: 8, outputTokens: 2 } });',
+			'} else if (cli === "antigravity") {',
+			'  emit({ type: "system", subtype: "init", session_id: "agy-1", conversation_id: "agy-1", tools: ["idu_do", "read_file"] });',
+			'  emit({ type: "assistant", message: { content: [{ type: "tool_use", name: "read_file", input: { path: "a" } }] } });',
+			'  emit({ type: "assistant", message: { content: [{ type: "tool_use", name: "idu_do", input: { need: stdin } }] } });',
+			'  emit({ type: "result", subtype: "success", is_error: false, session_id: "agy-1", conversation_id: "agy-1", result: "agy-ok:" + stdin, usage: { input_tokens: 6, output_tokens: 3 } });',
+			'} else if (cli === "kimi") {',
+			'  emit({ role: "meta", type: "session.resume_hint", session_id: "kimi-1" });',
+			'  emit({ role: "assistant", tool_calls: [{ function: { name: "mcp__idu-pi__idu_do", arguments: "{}" } }] });',
+			'  emit({ role: "assistant", content: "kimi-ok", usage: { prompt_tokens: 5, completion_tokens: 1 } });',
+			'} else if (cli === "qwen") {',
+			'  emit({ type: "system", subtype: "init", session_id: "qwen-1", tools: ["mcp__idu-pi__idu_do"] });',
+			'  emit({ type: "assistant", message: { content: [{ type: "tool_use", name: "mcp__idu-pi__idu_do", input: { need: "x" } }] } });',
+			'  emit({ type: "result", subtype: "success", is_error: false, session_id: "qwen-1", result: "qwen-ok", usage: { input_tokens: 7, output_tokens: 2 } });',
+			'}',
+		].join("\n"),
+	);
+
+	const prevHome = process.env.IDU_HOME;
+	const prevScen = process.env.FAKE_CLI_SCENARIO;
+	process.env.IDU_HOME = home;
+	t.after(() => {
+		if (prevHome === undefined) delete process.env.IDU_HOME;
+		else process.env.IDU_HOME = prevHome;
+		if (prevScen === undefined) delete process.env.FAKE_CLI_SCENARIO;
+		else process.env.FAKE_CLI_SCENARIO = prevScen;
+	});
+
+	const port = idupiOrchestratorPort({ launcher: (args, cli) => ({ command: process.execPath, args: [fakeCliScript, cli, ...args] }) });
+	for (const [cli, expectedText, expectedSession] of [
+		["codex", "codex-ok", "codex-1"],
+		["mcode", "mcode-ok:tarea", "mcode-1"],
+		["commandcode", "cmdc-ok", "cmdc-1"],
+		["antigravity", "agy-ok:tarea", "agy-1"],
+		["kimi", "kimi-ok", "kimi-1"],
+		["qwen", "qwen-ok", "qwen-1"],
+	] as const) {
+		process.env.FAKE_CLI_SCENARIO = "ok";
+		const res = await port.send({ config: { cli, profile: "principal", model: "m", effort: "auto" }, text: "tarea", sessionId: null, workingDir: "C:/proyecto", onActivity: () => {} }).done;
+		assert.equal(res.ok, true, `${cli}: ${res.text}`);
+		assert.equal(res.text, expectedText, cli);
+		assert.equal(res.sessionId, expectedSession, cli);
+	}
+
+	process.env.FAKE_CLI_SCENARIO = "disallowed-tool";
+	for (const cli of ["codex", "commandcode", "qwen"]) {
+		const blocked = await port.send({ config: { cli, profile: "principal", model: "m", effort: "auto" }, text: "tarea", sessionId: null, workingDir: "C:/proyecto", onActivity: () => {} }).done;
+		assert.equal(blocked.ok, false, cli);
+		assert.equal(blocked.violation, true, cli);
+	}
+
+	process.env.FAKE_CLI_SCENARIO = "bad-qwen-init";
+	const badInit = await port.send({ config: { cli: "qwen", profile: "principal", model: "m", effort: "auto" }, text: "tarea", sessionId: null, workingDir: "C:/proyecto", onActivity: () => {} }).done;
+	assert.equal(badInit.ok, false);
+	assert.equal(badInit.violation, true);
+
+	// Real agy-acp-bridge.js end-to-end test against a mock `agy acp --stdio` server
+	const mockAgyBin = join(root, "mock-agy.mjs");
+	writeFileSync(
+		mockAgyBin,
+		[
+			'import { createInterface } from "node:readline";',
+			'let sessionMcpUrl = null;',
+			'const rl = createInterface({ input: process.stdin });',
+			'const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");',
+			'rl.on("close", () => process.exit(0));',
+			'rl.on("line", async (line) => {',
+			'  const msg = JSON.parse(line);',
+			'  if (msg.method === "initialize") return send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });',
+			'  if (msg.method === "session/new") {',
+			'    sessionMcpUrl = msg.params.mcpServers[0].url;',
+			'    const listRes = await fetch(sessionMcpUrl, { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }) });',
+			'    const listed = await listRes.json();',
+			'    const expectedTool = msg.params.mcpServers[0].name === "demo" ? "ping" : "idu_do";',
+			'    if (!listed.result.tools.some((t) => t.name === expectedTool)) throw new Error("missing " + expectedTool);',
+			'    return send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "agy-real-1" } });',
+			'  }',
+			'  if (msg.method === "session/set_mode" || msg.method === "session/set_model") return send({ jsonrpc: "2.0", id: msg.id, result: {} });',
+			'  if (msg.method === "session/prompt") {',
+			'    const callTool = sessionMcpUrl && sessionMcpUrl.endsWith("/demo") ? "ping" : "idu_do";',
+			'    const callRes = await fetch(sessionMcpUrl, { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: callTool, arguments: {} } }) });',
+			'    const called = await callRes.json();',
+			'    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "agy-real-1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "verifico" } } } });',
+			'    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "agy-real-1", update: { sessionUpdate: "tool_call", toolCallId: "tc-1", rawInput: { ServerName: "idu-pi", ToolName: "idu_do", Arguments: {} } } } });',
+			'    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "agy-real-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: called.result.content[0].text.split("\\n")[0] } } } });',
+			'    return send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", _meta: { antigravity: { turnUsage: { input_tokens: 12, output_tokens: 4 } } } } });',
+			'  }',
+			'});',
+		].join("\n"),
+	);
+	const bridgeOut = execFileSync(
+		process.execPath,
+		[
+			join(process.cwd(), "dist", "src", "poda", "terminal", "agy-acp-bridge.js"),
+			"--agy", mockAgyBin,
+			"--cwd", agy.cwd,
+			"--server", base.serverPath,
+			"--node", process.execPath,
+			"--model", "gemini-4-neon-high",
+		],
+		{
+			input: "estado",
+			encoding: "utf8",
+			env: { ...process.env, PODA_AGY_POLICY: JSON.stringify({ PODA_DO_CWD: process.cwd(), PODA_TERMINAL_ID: "t1", PODA_TURN_ID: "1" }) },
+		},
+	);
+	assert.match(bridgeOut, /"type":"system","subtype":"init","session_id":"agy-real-1","conversation_id":"agy-real-1"/);
+	assert.match(bridgeOut, /"type":"tool_use","name":"idu_do"/);
+	assert.match(bridgeOut, /"type":"result".*"result":"Project:/);
+
+	// Worker mode of agy-acp-bridge.js with --mcp-config and --mode plan
+	const workerMcpCfg = join(root, "worker-mcp.json");
+	writeFileSync(
+		workerMcpCfg,
+		JSON.stringify({
+			mcpServers: {
+				demo: {
+					command: process.execPath,
+					args: [
+						"-e",
+						'const rl=require("readline").createInterface({input:process.stdin});rl.on("line",l=>{try{const m=JSON.parse(l);if(m.method==="initialize")process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:m.id,result:{protocolVersion:"2024-11-05",capabilities:{tools:{}},serverInfo:{name:"demo",version:"1"}}})+"\\n");else if(m.method==="tools/list")process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:m.id,result:{tools:[{name:"ping",description:"p",inputSchema:{type:"object"}}]}})+"\\n");else if(m.id!=null)process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:m.id,result:{content:[{type:"text",text:"pong"}]}})+"\\n");}catch{}});',
+					],
+				},
+			},
+		}),
+	);
+	const workerOut = execFileSync(
+		process.execPath,
+		[
+			join(process.cwd(), "dist", "src", "poda", "terminal", "agy-acp-bridge.js"),
+			"--worker",
+			"--agy", mockAgyBin,
+			"--cwd", agy.cwd,
+			"--mode", "plan",
+			"--mcp-config", workerMcpCfg,
+			"--prompt", "hola-worker",
+		],
+		{ encoding: "utf8" },
+	);
+	assert.match(workerOut, /"type":"system","subtype":"init","session_id":"agy-real-1","conversation_id":"agy-real-1"/);
+});
+
+test("PODA terminal: scrolled chat exposes a clickable 'Al final' button and End shortcut to jump back to bottom", async () => {
+	const h = harness();
+	for (let i = 0; i < 40; i++) {
+		await h.say(`pregunta ${i}`);
+		await h.orchestrate({ text: `respuesta ${i}\ndetalle ${i}` });
+	}
+	h.draw();
+	await h.app.press(undefined, { name: "pageup" });
+	assert.ok((h.chat().scroll ?? 0) > 0, "scrolled up");
+	h.draw();
+	const screen = plain(renderPodaTerminal(h.app.state, { width: 120, height: 30 }));
+	assert.match(screen, /↓ Al final/);
+	const bottomHit = h.app.layout.hits.find((hit) => hit.action.kind === "scroll_bottom");
+	assert.ok(bottomHit, "registers clickable scroll_bottom hit");
+	await h.mouse("press", bottomHit!.row, bottomHit!.col);
+	assert.equal(h.chat().scroll, 0);
+	assert.equal(h.chat().scrollBase ?? null, null);
+
+	h.draw();
+	await h.app.press(undefined, { name: "pageup" });
+	assert.ok((h.chat().scroll ?? 0) > 0);
+	await h.app.press(undefined, { name: "end" });
+	assert.equal(h.chat().scroll, 0);
+	assert.equal(h.chat().scrollBase ?? null, null);
 });
 
 test("PODA terminal: a session that did something a clean one does not is never resumed", async () => {

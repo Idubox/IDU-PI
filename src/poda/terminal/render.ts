@@ -94,7 +94,8 @@ export type PodaHitAction =
 	| { readonly kind: "change"; readonly path: string }
 	| { readonly kind: "picker"; readonly id: string }
 	| { readonly kind: "menu"; readonly value: string }
-	| { readonly kind: "chip"; readonly chip: "cli" | "model" | "effort" | "agent" | "working" };
+	| { readonly kind: "chip"; readonly chip: "cli" | "model" | "effort" | "agent" | "working" }
+	| { readonly kind: "scroll_bottom" };
 
 /** Something that a click does, and where it is. */
 export interface PodaHit {
@@ -893,10 +894,12 @@ function chatScreen(state: PodaTerminalState, width: number, height: number, lay
 	const mainWidth = width - sideWidth;
 	const typed = inputRows(chat.editor, width - 8, Math.min(4, Math.max(1, height - 12)), chat.secretInput, chat.insights ? chat.suggestion : null);
 	const cli = chat.clis.find((item) => item.name === chat.orchestrator.cli);
-	const chipParts: readonly [string, Color, PodaHitAction | null][] = [
+	const scrolled = !chat.picker && !chat.viewer && (typeof chat.scrollBase === "number" || chat.scroll > 0);
+	const chipParts: readonly (readonly [string, Color, PodaHitAction | null])[] = [
 		["[ ", "dim", null], [chat.orchestrator.model, "brain", { kind: "chip", chip: "model" }], [" ▾ ]  ", "dim", null],
 		["[ ⚡", "dim", { kind: "chip", chip: "effort" }], [chat.orchestrator.effort, "warn", { kind: "chip", chip: "effort" }], [" ▾ ]  ", "dim", null],
 		[chat.agent ? `@${chat.agent}` : "@ Agente", chat.agent ? "agent" : "dim", { kind: "chip", chip: "agent" }],
+		...(scrolled ? ([["  [ ↓ Al final ]", "agent", { kind: "scroll_bottom" }]] as const) : []),
 	];
 	const chips: Line = chipParts.map(([text, color]) => span(text, color));
 	const title = chat.secretInput ? "Eso parece una clave: no se enviará. Bórralo y registra la clave con /claves" : chat.agent ? `Mensaje para @${chat.agent} · /principal para volver` : "Escribe una tarea, / para comandos o @ para elegir agente…";
@@ -938,7 +941,16 @@ function chatScreen(state: PodaTerminalState, width: number, height: number, lay
 		const fromEnd = anchored ? all.lines.length - chat.scrollBase! + chat.scroll : chat.scroll;
 		const end = Math.max(Math.min(rows, all.lines.length), Math.min(all.lines.length, all.lines.length - fromEnd));
 		const first = Math.max(0, end - rows);
-		main = box(`Terminal lista / ${chat.orchestrator.model}${anchored || chat.scroll > 0 ? "  (AvPág para volver al final)" : ""}`, visibleRows(all, first, rows, chat.selection, "chat", mainWidth - 4), mainWidth, bodyHeight);
+		const baseTitle = `Terminal lista / ${chat.orchestrator.model}`;
+		const jumpHint = scrolled ? "  [↓ Al final · Fin/AvPág]" : "";
+		main = box(`${baseTitle}${jumpHint}`, visibleRows(all, first, rows, chat.selection, "chat", mainWidth - 4), mainWidth, bodyHeight);
+		if (scrolled) {
+			const labelCol = 2 + podaTextWidth(`${baseTitle}  `);
+			const labelWidth = podaTextWidth("[↓ Al final · Fin/AvPág]");
+			if (labelCol + labelWidth < mainWidth) {
+				layout.hits.push({ row: BODY_TOP, col: labelCol, width: labelWidth, action: { kind: "scroll_bottom" } });
+			}
+		}
 		layout.panes.push({ name: "chat", top: contentTop, left: 2, width: mainWidth - 4, height: rows, first, rows: all.meta.map((row) => shownAs(row, mainWidth - 4)) });
 	}
 	let side: string[] | null = null;

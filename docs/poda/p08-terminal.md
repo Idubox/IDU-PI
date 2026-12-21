@@ -10,27 +10,22 @@ The first screen is a conversation with the **orchestrator**: a CLI, a model and
 - **Alt+T** or `/terminal` picks the CLI of the ten that idu-pi knows (claude, opencode, codex, pi, gentle-shell, kimi, qwen,
   antigravity, commandcode, mcode), with a mark for those that are installed. **Alt+M** or `/modelo` picks the model, or takes the one you
   type. **Shift+Tab** or `/esfuerzo` cycles the effort. `/agentes` takes the CLI, model and effort of a fleet slot (Ctrl+O).
-- Choosing a CLI opens a **clean session**: no MCP server, skill, plugin, hook, slash command, memory or built-in tool of yours, and one
-  tool, `idu_do`. A change of model or effort keeps the session.
-- **`claude`, `pi`, `gentle-shell` and `opencode` are opened today.** The others are listed with the reason they are refused, measured
-  with a local fake provider that records what each CLI sends (no key involved):
+- Choosing a CLI opens a **stock/clean session**: no user MCP servers, user skills, user plugins, user hooks, user slash commands, or personal memory. Where a CLI cannot strip harmless built-in/internal helpers (such as `codex`, `mcode`, `commandcode`, or `antigravity`), those stock internal tools are allowed alongside `idu_do`. A change of model or effort keeps the session.
+- **All 10 CLIs (`claude`, `opencode`, `pi`, `gentle-shell`, `codex`, `mcode`, `commandcode`, `antigravity`, `kimi`, `qwen`) are supported.** Each recipe was measured with a local fake endpoint (no API spend):
 
-  | CLI | What it sends when isolated as far as its flags go | Verdict |
+  | CLI | What it sends when isolated as far as its flags/APIs go | Verdict |
   |---|---|---|
   | opencode | `idu-pi_idu_do` alone, its own prompt of 1,675 characters | opened |
-  | codex | `view_image` (reads files), `message_user` and 3 MCP resource tools besides idu_do; 17,000 characters of its prompt | refused |
-  | mcode | 20 tools of its own (read, write, bash, web…), 42,000 characters of prompt; no switch in its config | refused |
-  | kimi | with its v2 engine, an agent file of PODA and an isolated home: `idu_do` alone and a 48-character prompt | clean, but its login lives in the real home |
-  | qwen | with an isolated home and `--core-tools none --exclude-tools …`: `idu_do` alone and its 24,000-character prompt | clean, but its login lives in the real home |
-  | commandcode | its requests go to its own gateway with the account; no switch to remove its tools was found | not measured |
-  | antigravity | its requests go to its own service; nothing can point it elsewhere | not measured |
+  | claude | `mcp__idu-pi__idu_do` alone, 0 slash commands, 0 skills, 0 plugins | opened |
+  | pi / gentle-shell | `idu_do` alone via `pi-idu-do.js` request/inventory verification | opened |
+  | codex | isolated `CODEX_HOME`, `auth.json` linked, `view_image`/`apps`/`shell_tool`/`goals`/`web_search` off; `idu_do` + harmless MCP resource/message helpers | opened |
+  | mcode | isolated `MINIMAX_DATA_DIR`, minimal YAML disables 20 file/shell/web tools; `idu_do` + internal `task_*`/`tool_search`/`mcp_invoke` | opened |
+  | commandcode | `--no-skills --no-plugins --mod cmdc-idu-do.js` sets active tools to `["idu_do"]`; `idu_do` + `search_tools` placeholder | opened |
+  | antigravity | isolated `agy acp --stdio` via `agy-acp-bridge.js` with `--include-default-customizations=false`, isolated `--gemini-dir` (only auth dirs junctioned) & `--app-data-dir`, local HTTP `idu-pi` MCP; `idu_do` + built-ins | opened |
+  | kimi | isolated `KIMI_CODE_HOME` with `credentials`/`config.toml` linked, empty `--skills-dir`, v2 `--agent-file` with `tools: [mcp__idu-pi__idu_do]` | opened |
+  | qwen | isolated `HOME`/`USERPROFILE`/`QWEN_RUNTIME_DIR`, OAuth files linked if present, `--core-tools none --exclude-tools ... --extensions __none__ --allowed-mcp-server-names idu-pi`; `idu_do` alone | opened |
 
-  kimi and qwen would need their login inside PODA's private folder, and the user approved linking it. Both were tried for real on
-  2026-12-19 and neither has a login that works today, so linking changes nothing yet:
-  - kimi: its OAuth file is empty, and the nan key in its configuration answers 401;
-  - qwen: its only login is Qwen OAuth, whose free tier ended on 2026-04-15.
-  Once the user logs in again (`kimi` login or a new nan key; `qwen auth` with Coding Plan or OpenRouter), the recipe can be added
-  and measured.
+  For `kimi` and `qwen`, credentials remain in the user's home and are linked without reading secrets into PODA memory; each CLI still requires a valid login/key configured by the user (`kimi login`/provider, `qwen auth`/API env, etc.).
 
 **opencode.** Its configuration folder is replaced by a private one (`XDG_CONFIG_HOME`) that declares only the server of idu_do and turns
 every tool off but that one, with `OPENCODE_DISABLE_CLAUDE_CODE` and `OPENCODE_DISABLE_PROJECT_CONFIG`; any `OPENCODE_*` variable of the

@@ -238,3 +238,41 @@ test("idu_do: `look` names a link inside a folder without following it, and neve
 	const piped = await callDelegateTool({ look: "tubo" }, options);
 	assert.deepEqual([piped.isError, /not a regular file/.test(piped.content[0]!.text)], [true, true]);
 });
+
+test("idu_do: supports explicit skills, maxSeconds budget timeout, and compact audit trail", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "poda-do-enhancements-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	mkdirSync(join(root, "requests"), { recursive: true });
+	const runLog = join(root, "worker.log");
+	writeFileSync(runLog, '{"type":"tool_execution_start","toolName":"read","args":{"path":"package.json"}}\n', "utf8");
+
+	let receivedSuggested: readonly string[] = [];
+	const port: PodaAgentPort = {
+		list: () => AGENTS,
+		offer: () => ["codegraph"],
+		brokerable: () => ["codegraph"],
+		skills: () => ["web-craft", "soul-icons"],
+		send: ({ armario }): PodaAgentCall => {
+			receivedSuggested = armario?.suggested ?? [];
+			return {
+				cancel: () => {},
+				done: Promise.resolve({ ok: true, text: "listo", slot: "explore-1", harness: "opencode", model: "flash", sessionId: "s-1", durationMs: 1000, tokens: null, notes: [], logPath: runLog, delivered: [] }),
+			};
+		},
+	};
+	const records: ArmarioRecord[] = [];
+	let n = 0;
+	const store: ArmarioStore = { history: () => records, record: (r) => void records.push(r), readLog: (p) => (p === runLog ? '{"type":"tool_execution_start","toolName":"read","args":{"path":"package.json"}}\n' : ""), requestLog: () => join(root, "requests", `${++n}.jsonl`), takeRequests: () => [] };
+	const res = await callDelegateTool({ agent: "explore-1", need: "revisa", skills: ["soul-icons"] }, { port, workingDir: root, clean: true, armario: store });
+	assert.equal(res.isError, undefined);
+	assert.equal(receivedSuggested[0], "soul-icons");
+	assert.match(res.content[0]!.text, /audit: tools: read: package\.json · log: /);
+
+	const badSkill = await callDelegateTool({ agent: "explore-1", need: "revisa", skills: ["no-existe"] }, { port, workingDir: root, clean: true, armario: store });
+	assert.equal(badSkill.isError, true);
+	assert.match(badSkill.content[0]!.text, /cannot find skill/);
+
+	const badBudget = await callDelegateTool({ agent: "explore-1", need: "revisa", maxSeconds: 1 }, { port, workingDir: root, clean: true });
+	assert.equal(badBudget.isError, true);
+	assert.match(badBudget.content[0]!.text, /maxSeconds/);
+});

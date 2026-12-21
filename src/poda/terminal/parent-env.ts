@@ -14,10 +14,25 @@
 export const PODA_PARENT_ENV = "PODA_PARENT_ENV";
 
 /** The variables PODA sets on a clean orchestrator. */
-const RESTORABLE: ReadonlySet<string> = new Set(["XDG_CONFIG_HOME", "CLAUDE_CODE_DISABLE_CLAUDE_MDS"]);
+const RESTORABLE: ReadonlySet<string> = new Set([
+	"XDG_CONFIG_HOME",
+	"CLAUDE_CODE_DISABLE_CLAUDE_MDS",
+	"MINIMAX_DATA_DIR",
+	"CODEX_HOME",
+	"KIMI_CODE_HOME",
+	"QWEN_RUNTIME_DIR",
+	"HOME",
+	"USERPROFILE",
+]);
 
 /** The families of variables PODA drops from a clean orchestrator, by name. */
-const FAMILIES = { opencode: /^OPENCODE_/i } as const;
+const FAMILIES = {
+	opencode: /^OPENCODE_/i,
+	kimi: /^KIMI_/i,
+	qwen: /^QWEN_/i,
+	codex: /^CODEX_/i,
+	mcode: /^MINIMAX_/i,
+} as const;
 export type PodaEnvFamily = keyof typeof FAMILIES;
 
 interface ParentEnvNote {

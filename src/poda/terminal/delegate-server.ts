@@ -20,6 +20,7 @@ import { PodaLineBuffer } from "./process-kill.js";
 import { idupiAgentPort, type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, type PodaArmarioTool, resolvePodaAgent } from "./agents.js";
 import { armarioLine, attributeUse, chooseArmario, chooseSkills, needWords, observeTools, predictArmario, predictSkills, readArmario, recordArmario, type ArmarioRecord } from "./armario.js";
 import { readArmarioRequests, type ArmarioRequest } from "./armario-broker.js";
+import { runActivity } from "./activity.js";
 import { restoreParentEnv } from "./parent-env.js";
 
 export const PODA_DO_TOOL = Object.freeze({
@@ -34,6 +35,8 @@ export const PODA_DO_TOOL = Object.freeze({
 			agent: { type: "string", description: "Slot, role or CLI." },
 			files: { type: "array", items: { type: "string" }, description: "Files the agent should read." },
 			resources: { type: "array", items: { type: "string" }, description: "MCP servers the agent needs that it was not given." },
+			skills: { type: "array", items: { type: "string" }, description: "Skills from PODA's armario to pass to the agent." },
+			maxSeconds: { type: "number", description: "Optional time budget in seconds; cancels the delegation if exceeded." },
 		},
 	},
 });
@@ -60,6 +63,9 @@ const MAX_PER_TURN = 12;
 const MAX_REPLY_CHARS = 60_000;
 const MAX_INPUT_CHARS = 2_000_000;
 const MAX_RESOURCES = 8;
+const MAX_SKILLS = 8;
+const MIN_BUDGET_SECONDS = 5;
+const MAX_AUDIT_CHARS = 220;
 /** A run log is read up to here, from its end, to find the tools the agent called. */
 const MAX_LOG_BYTES = 20_000_000;
 
@@ -449,7 +455,17 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 	if (inside.some((path) => path === null)) return text("`files` must be inside the folder of the project.", true);
 	if (input.resources !== undefined && (!Array.isArray(input.resources) || input.resources.length > MAX_RESOURCES || input.resources.some((name) => typeof name !== "string" || !name.trim())))
 		return text(`\`resources\` must be a list of up to ${MAX_RESOURCES} names.`, true);
+	if (input.skills !== undefined && (!Array.isArray(input.skills) || input.skills.length > MAX_SKILLS || input.skills.some((name) => typeof name !== "string" || !name.trim())))
+		return text(`\`skills\` must be a list of up to ${MAX_SKILLS} names.`, true);
+	let maxSeconds: number | undefined;
+	if (input.maxSeconds !== undefined) {
+		if (typeof input.maxSeconds !== "number" || !Number.isFinite(input.maxSeconds) || input.maxSeconds < MIN_BUDGET_SECONDS) {
+			return text(`\`maxSeconds\` must be a finite number >= ${MIN_BUDGET_SECONDS}.`, true);
+		}
+		maxSeconds = input.maxSeconds;
+	}
 	const asked = [...new Set(((input.resources as string[] | undefined) ?? []).map((name) => name.trim()))];
+	const askedSkills = [...new Set(((input.skills as string[] | undefined) ?? []).map((name) => name.trim()))];
 	const found = resolvePodaAgent(agentRef, agents);
 	if ("error" in found) return text(`${found.error}\n\n${agentTable(agents)}`, true);
 	// The profile that counts is the one that will really run: idu-pi may send this task to another fleet, where the same slot can write.
@@ -478,14 +494,23 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 		}
 	}
 	const canonicalAsked = asked.map((name) => offer.find((server) => server.toLowerCase() === name.toLowerCase()) ?? name);
+	const availableSkills = armario ? (options.port.skills?.(options.workingDir) ?? []) : [];
+	if (askedSkills.length > 0) {
+		if (!armario) return text("`skills` only works for an agent with a clean capsule: this one already has all of its own.", true);
+		if (availableSkills.length > 0) {
+			const missingSkills = askedSkills.filter((name) => !availableSkills.some((known) => known.toLowerCase() === name.toLowerCase()));
+			if (missingSkills.length > 0) return text(`${found.agent.slot} cannot find skill(s): ${missingSkills.join(", ")}. Available: ${availableSkills.join(", ")}.`, true);
+		}
+	}
+	const canonicalSkills = askedSkills.map((name) => availableSkills.find((known) => known.toLowerCase() === name.toLowerCase()) ?? name);
 	const choice = armario ? chooseArmario(predictArmario({ words, offer, harness: found.agent.harness, history, slot: found.agent.slot }), canonicalAsked) : { predicted: [], delivered: [] };
 	// The armario tool: what was not handed over, the agent can still ask for while it works.
-	const tool = armario ? armarioTool({ armario, port: options.port, harness: found.agent.harness, slot: found.agent.slot, workingDir: options.workingDir, delivered: choice.delivered, words, history, readOnly: !canWrite }) : null;
+	const tool = armario ? armarioTool({ armario, port: options.port, harness: found.agent.harness, slot: found.agent.slot, workingDir: options.workingDir, delivered: choice.delivered, words, history, readOnly: !canWrite, explicitSkills: canonicalSkills }) : null;
 
 	// The same request to an agent that reads, sent this turn: its answer, without starting another. Copies sent together all
 	// wait for the one that runs and get its answer; when none did, the first copy sent after the answer gets it too. The copy
 	// after that was sent on purpose, and goes.
-	const key = [needKey(need), ...[...(inside as string[])].sort(), "", ...[...canonicalAsked].map((name) => name.toLowerCase()).sort()].join("\u0000");
+	const key = [needKey(need), ...[...(inside as string[])].sort(), "", ...[...canonicalAsked, ...canonicalSkills].map((name) => name.toLowerCase()).sort()].join("\u0000");
 	const earlier = canWrite ? undefined : options.answered?.get(key);
 	if (earlier && (!earlier.done || (earlier.ok && !earlier.servedAgain))) {
 		const previous = await earlier.result;
@@ -514,6 +539,7 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 		history,
 		writes: canWrite,
 		agents,
+		...(maxSeconds !== undefined ? { maxSeconds } : {}),
 		// Only a request for a role leaves PODA a choice: one that names an agent or a CLI is the orchestrator's.
 		byRole: !agents.some((agent) => agent.slot.toLowerCase() === agentRef.toLowerCase()) && agents.some((agent) => agent.slot.toLowerCase().startsWith(`${agentRef.toLowerCase()}-`)),
 		// An audit sent while work is still being written cannot say which work it reviewed.
@@ -637,6 +663,7 @@ async function runAgent(params: {
 	readonly writerBusy: boolean;
 	readonly agents: readonly PodaAgentInfo[];
 	readonly byRole: boolean;
+	readonly maxSeconds?: number;
 	readonly record: (fields: { readonly labels: PodaDelegationLabel[]; readonly run: Partial<PodaDelegationRecord> }) => void;
 	readonly unstarted: () => void;
 }): Promise<DelegateToolResult> {
@@ -680,6 +707,15 @@ async function runAgent(params: {
 		return text(err instanceof Error ? err.message : String(err), true);
 	}
 	options.active?.add(call);
+	let timedOutByBudget = false;
+	const budgetTimer =
+		params.maxSeconds !== undefined
+			? setTimeout(() => {
+					timedOutByBudget = true;
+					call.cancel();
+				}, params.maxSeconds * 1000)
+			: null;
+	budgetTimer?.unref?.();
 	try {
 		const reply = await call.done;
 		// idu-pi could not start it: nothing worked, so the turn keeps its place and the note is still to be said.
@@ -694,8 +730,21 @@ async function runAgent(params: {
 		const learnedHere = learnFromPast({ options, agent, reply, startedMs, need, writerBusy: params.writerBusy });
 		labels.push(...learnedHere.labels);
 		for (const line of learnedHere.lines) head += `\nPODA: ${line}`;
-		const learned = armario ? learnFromRun({ armario, reply, slot: found.agent.slot, harness: reply.harness || found.agent.harness, words, offer, choice, asked: canonicalAsked, history, tool }) : "";
+		let preReadLog: string | null = null;
+		const readLogOnce = (): string => {
+			if (preReadLog !== null) return preReadLog;
+			if (!reply.logPath || !armario) return (preReadLog = "");
+			try {
+				preReadLog = armario.readLog(reply.logPath);
+			} catch {
+				preReadLog = "";
+			}
+			return preReadLog;
+		};
+		const learned = armario ? learnFromRun({ armario, reply: { ...reply, preReadLog: readLogOnce() }, slot: found.agent.slot, harness: reply.harness || found.agent.harness, words, offer, choice, asked: canonicalAsked, history, tool }) : "";
 		if (learned) head += `\n${learned}`;
+		const auditLine = formatAuditLine(reply.logPath, readLogOnce());
+		if (auditLine) head += `\n${auditLine}`;
 		// A run idu-pi could not start chose nothing.
 		const shadowPick = !reply.ok && !reply.runId ? null : shadow();
 		params.record({
@@ -705,7 +754,7 @@ async function runAgent(params: {
 				ranSlot: reply.ranSlot ?? (reply.slot || agent.slot),
 				harness: reply.harness || agent.harness,
 				model: reply.model,
-				ok: reply.ok,
+				ok: !timedOutByBudget && reply.ok,
 				durationMs: reply.durationMs,
 				tokens: reply.tokens,
 				delivered: reply.delivered ?? [],
@@ -715,6 +764,9 @@ async function runAgent(params: {
 				...(shadowPick ? { shadow: shadowPick } : {}),
 			},
 		});
+		if (timedOutByBudget) {
+			return text(`${head}\n\nBudget limit reached (${params.maxSeconds}s): delegation cancelled.`, true);
+		}
 		return text(`${head}\n\n${reply.text}`, !reply.ok);
 	} catch (err) {
 		// It started and may have written before it failed: a correction of this turn must still see it among the writers.
@@ -722,9 +774,26 @@ async function runAgent(params: {
 		params.record({ labels, run: { ok: false, wrote: params.writes, ...(shadowPick ? { shadow: shadowPick } : {}) } });
 		return text(err instanceof Error ? err.message : String(err), true);
 	} finally {
+		if (budgetTimer) clearTimeout(budgetTimer);
 		options.active?.delete(call);
 		release();
 	}
+}
+
+/** Concise audit summary (real log path + last distinct tool calls) only when a real log file or activity exists. */
+function formatAuditLine(logPath: string | undefined, logText: string): string {
+	const hasRealLog = Boolean(logPath && existsSync(logPath));
+	const actions = logText
+		? [...new Set(runActivity(logText, 12).filter((line) => line.startsWith("→ ")).map((line) => line.slice(2)))].slice(-4)
+		: [];
+	if (!hasRealLog && actions.length === 0) return "";
+	const parts: string[] = [];
+	if (actions.length > 0) {
+		const joined = actions.join(" · ");
+		parts.push(`tools: ${joined.length > MAX_AUDIT_CHARS ? `${joined.slice(0, MAX_AUDIT_CHARS - 1)}…` : joined}`);
+	}
+	if (hasRealLog) parts.push(`log: ${logPath}`);
+	return `audit: ${parts.join(" · ")}`;
 }
 
 /** The armario tool of one agent, or null when this port or store cannot give it. Never throws. */
@@ -738,13 +807,15 @@ function armarioTool(params: {
 	readonly words: readonly string[];
 	readonly history: readonly ArmarioRecord[];
 	readonly readOnly: boolean;
+	readonly explicitSkills?: readonly string[];
 }): PodaArmarioTool | null {
 	if (!params.port.brokerable || !params.armario.requestLog || !takesExtraMcps(params.harness)) return null;
 	try {
 		// What was handed over stays in the armario too: if another CLI takes the run without it, the agent can still ask.
 		const servers = params.port.brokerable(params.harness);
 		const skills = params.port.skills?.(params.workingDir) ?? [];
-		const suggested = chooseSkills(predictSkills({ words: params.words, skills, harness: params.harness, history: params.history, slot: params.slot }));
+		const predicted = chooseSkills(predictSkills({ words: params.words, skills, harness: params.harness, history: params.history, slot: params.slot }));
+		const suggested = [...new Set([...(params.explicitSkills ?? []), ...predicted])];
 		return { harness: params.harness, servers, suggested, logPath: params.armario.requestLog(), readOnly: params.readOnly };
 	} catch {
 		return null;
@@ -754,7 +825,7 @@ function armarioTool(params: {
 /** Reads which delivered servers the agent called and what it asked for, keeps the record and says it in one line. Never throws. */
 function learnFromRun(params: {
 	readonly armario: ArmarioStore;
-	readonly reply: { readonly ok: boolean; readonly logPath?: string; readonly delivered?: readonly string[] };
+	readonly reply: { readonly ok: boolean; readonly logPath?: string; readonly delivered?: readonly string[]; readonly preReadLog?: string };
 	readonly slot: string;
 	readonly harness: string;
 	readonly words: readonly string[];
@@ -782,8 +853,8 @@ function learnFromRun(params: {
 	const requested = [...new Set(requests.filter((request) => request.kind === "server" && !deliveredLower.has(request.name.toLowerCase())).map((request) => request.name))];
 	const readSkills = [...new Set(requests.filter((request) => request.kind === "skill").map((request) => request.name))];
 	const instructions = requests.some((request) => request.kind === "instructions");
-	let log = "";
-	if (delivered.length > 0 && params.reply.logPath) {
+	let log = params.reply.preReadLog ?? "";
+	if (!log && delivered.length > 0 && params.reply.logPath) {
 		try {
 			log = params.armario.readLog(params.reply.logPath);
 		} catch {

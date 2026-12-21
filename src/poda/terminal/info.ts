@@ -10,6 +10,14 @@ import { join, resolve, sep } from "node:path";
 import { IDU_LOGS_DIR, IDU_SESSIONS_DIR } from "../../config.js";
 import { CrossCliProcessManager, isSafeLogPath } from "../../process-manager.js";
 import { readQuotaSnapshots } from "../../quota.js";
+import {
+	formatProviderQuotaReport,
+	readProviderQuotaReadings,
+	summarizeDelegationTokens,
+	type ProviderQuotaReading,
+} from "../../provider-quota.js";
+import { readPodaDelegations, type PodaDelegationRecord } from "./delegations.js";
+import { PodaKeyStore, PODA_KEY_PROVIDERS } from "./keys.js";
 import { redactSecretsInText } from "../../security-scan.js";
 import { extractCleanSummary } from "../../summary.js";
 import { runActivity } from "./activity.js";
@@ -204,7 +212,12 @@ function runStart(name: string): number | null {
 
 const MAX_DIFF_LINES = 600;
 
-export function idupiInfoPort(options: { readonly home?: string } = {}): PodaInfoPort {
+export function idupiInfoPort(options: {
+	readonly home?: string;
+	readonly readCliQuotas?: typeof readQuotaSnapshots;
+	readonly readProviderQuotas?: () => Promise<ProviderQuotaReading[]>;
+	readonly readDelegations?: () => readonly PodaDelegationRecord[];
+} = {}): PodaInfoPort {
 	const home = options.home ?? homedir();
 	const manager = (): CrossCliProcessManager => CrossCliProcessManager.getInstance();
 	/** What an agent at work has spent so far, read from its log: idu-pi writes the figures only when the run ends. */
@@ -246,11 +259,30 @@ export function idupiInfoPort(options: { readonly home?: string } = {}): PodaInf
 				.slice(0, 12)
 				.map((entry) => `${entry.profile.padEnd(10)} ${entry.harness.padEnd(12)} ${String(entry.turnCount).padStart(3)} turnos · hace ${ago(entry.lastActiveAt)} · ${entry.workingDir.replace(homedir(), "~")}`),
 		quota: async () => {
-			const snapshots = await readQuotaSnapshots({ fresh: false });
-			return snapshots.map((snapshot) => {
-				const windows = Object.values(snapshot.meters).flatMap((meter) => Object.entries(meter.windows).map(([name, window]) => `${name} ${window.remainingPercent === null || window.remainingPercent === undefined ? "?" : `${Math.round(window.remainingPercent)} %`}`));
-				return `${snapshot.harness.padEnd(12)} ${windows.join(" · ") || snapshot.unknownReason || "sin lectura"}${snapshot.stale ? "  (de caché)" : ""}`;
+			const readCli = options.readCliQuotas ?? ((opts) => readQuotaSnapshots(opts));
+			const readProviders = options.readProviderQuotas ?? (() => {
+				const keyStore = options.home ? new PodaKeyStore({ filePath: join(options.home, ".idu", "poda", "keys.json") }) : new PodaKeyStore();
+				return readProviderQuotaReadings({
+					homeDir: home,
+					fresh: false,
+					podaKeyProviders: PODA_KEY_PROVIDERS.map((entry) => entry.id),
+					readPodaKey: (provider) => {
+						const match = PODA_KEY_PROVIDERS.find((entry) => entry.id === provider);
+						return match ? keyStore.reveal(match.id) : null;
+					},
+				});
 			});
+			const readDelegations = options.readDelegations ?? (() => readPodaDelegations());
+			const [snapshots, providerReadings] = await Promise.all([
+				readCli({ fresh: false }),
+				readProviders().catch(() => [] as ProviderQuotaReading[]),
+			]);
+			const cliLines = snapshots.map((snapshot) => {
+				const windows = Object.values(snapshot.meters).flatMap((meter) => Object.entries(meter.windows).map(([name, window]) => `${name} ${window.remainingPercent === null || window.remainingPercent === undefined ? "?" : `${Math.round(window.remainingPercent)} %`}`));
+				return `  ${snapshot.harness.padEnd(14)} ${windows.join(" · ") || snapshot.unknownReason || "sin lectura"}${snapshot.stale ? "  (de caché)" : ""}`;
+			});
+			const summary = summarizeDelegationTokens(readDelegations(), Date.now());
+			return ["CUOTAS POR CLI", ...cliLines, ...formatProviderQuotaReport(providerReadings, summary, Date.now())];
 		},
 		runs: (terminalId) => {
 			let names: string[];
