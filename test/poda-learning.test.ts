@@ -300,7 +300,7 @@ test("armario: an agent gets beforehand what agents of its role use, once enough
 	assert.notEqual(predict(everywhere, "audit-4").find((prediction) => prediction.server === "codegraph")!.reason, "role");
 	assert.deepEqual(chooseArmario(predict(everywhere, "audit-4"), []).delivered, []);
 	// A word of the need that was seen used still decides when the role says less.
-	const learned = [record("explore-1", true, ["login"]), record("explore-2", true, ["login"]), ...unused];
+	const learned = [record("explore-1", true, ["login"]), record("explore-2", true, ["login"]), record("explore-3", true, ["login"]), ...unused];
 	assert.equal(predict(learned, "audit-4").find((prediction) => prediction.server === "codegraph")!.reason, "learned");
 });
 

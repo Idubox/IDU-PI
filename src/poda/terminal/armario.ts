@@ -56,6 +56,8 @@ export const DELIVER_AT = 0.5;
 /** A prudent start: one call in four (Beta 1, 3). Nothing is handed over by the prior alone. */
 const PRIOR_USED = 1;
 const PRIOR_UNUSED = 3;
+/** Distinct runs with a known outcome needed before word evidence can decide. */
+const MIN_LEARNED_EVIDENCE = 3;
 /** Runs of a role, with evidence about an item, before what that role uses decides alone. */
 const MIN_ROLE_EVIDENCE = 3;
 /** At most this many predicted servers: each one costs context in every request of the worker. */
@@ -114,8 +116,8 @@ function lower(names: readonly string[]): Set<string> {
 }
 
 /**
- * Predicts per offered server. A need that names the server gets it. Otherwise each word of the need that was seen
- * before with that server gives a Beta estimate of its use, and the strongest word decides.
+ * Predicts per offered server. A need that names the server gets it. Otherwise the distinct runs sharing any word
+ * with the need pool their known outcomes into one Beta estimate, once at least three runs exist.
  */
 export function predictArmario(params: { readonly words: readonly string[]; readonly offer: readonly string[]; readonly harness: string; readonly history: readonly ArmarioRecord[]; readonly slot?: string }): ArmarioPrediction[] {
 	return params.offer.map((server) => {
@@ -157,9 +159,11 @@ export function chooseSkills(predictions: readonly ArmarioPrediction[]): string[
 }
 
 /**
- * A name the need says gets it. Otherwise each word of the need seen before with it gives a Beta estimate, and the strongest
- * word decides. When no word of the need was seen with it, the role of the agent does: what agents of that role used, once
- * there are enough of them. That is how an agent gets beforehand what its kind of work needs.
+ * A name the need says gets it. Otherwise each run that shares at least one word with the need counts once, whatever
+ * the number of shared words, and all matching runs pool their outcomes into one Beta(1,3) estimate:
+ * p = (1 + weighted yes) / (4 + weighted yes + weighted no). Runs whose use is unknown teach nothing, and fewer than
+ * three distinct runs with a known outcome leave only the prior. When no matching run was seen, the role of the agent
+ * decides once enough runs of that role carry evidence. That is how an agent gets beforehand what its kind of work needs.
  */
 function predictOne(
 	item: string,
@@ -170,14 +174,15 @@ function predictOne(
 	const harness = canonicalHarnessName(params.harness);
 	const name = item.toLowerCase();
 	if ([...words].some((word) => word === name || word.split(/[._-]/).includes(name))) return { server: item, p: 1, evidence: 0, reason: "named" };
-	let best: ArmarioPrediction = { server: item, p: PRIOR_USED / (PRIOR_USED + PRIOR_UNUSED), evidence: 0, reason: "prior" };
-	const perWord = new Map<string, { yes: number; no: number }>();
+	const prior = PRIOR_USED / (PRIOR_USED + PRIOR_UNUSED);
+	let best: ArmarioPrediction = { server: item, p: prior, evidence: 0, reason: "prior" };
+	const matched = { yes: 0, no: 0, cases: 0 };
 	const role = params.slot ? roleOf(params.slot) : null;
 	const byRole = { yes: 0, no: 0, runs: 0 };
 	for (const record of params.history) {
-		const shared = record.words.filter((word) => words.has(word));
+		const shared = record.words.some((word) => words.has(word));
 		const sameRole = role !== null && roleOf(record.slot) === role;
-		if (shared.length === 0 && !sameRole) continue;
+		if (!shared && !sameRole) continue;
 		const seen = signal(record);
 		if (!seen || (!seen.yes && !seen.no)) continue;
 		// Another harness says less: its weight is half.
@@ -187,20 +192,17 @@ function predictOne(
 			if (seen.yes) byRole.yes += weight;
 			else byRole.no += weight;
 		}
-		for (const word of shared) {
-			const count = perWord.get(word) ?? { yes: 0, no: 0 };
-			if (seen.yes) count.yes += weight;
-			else count.no += weight;
-			perWord.set(word, count);
+		if (shared) {
+			matched.cases += 1;
+			if (seen.yes) matched.yes += weight;
+			else matched.no += weight;
 		}
 	}
-	for (const count of perWord.values()) {
-		const p = (PRIOR_USED + count.yes) / (PRIOR_USED + PRIOR_UNUSED + count.yes + count.no);
-		const evidence = count.yes + count.no;
-		if (p > best.p || (p === best.p && evidence > best.evidence)) best = { server: item, p, evidence, reason: "learned" };
-	}
-	// The role speaks only where the words of the need said nothing of it: what was seen with these words, used or not, is closer to this need.
-	if (perWord.size === 0 && byRole.runs >= MIN_ROLE_EVIDENCE) {
+	if (matched.cases >= MIN_LEARNED_EVIDENCE) {
+		const p = (PRIOR_USED + matched.yes) / (PRIOR_USED + PRIOR_UNUSED + matched.yes + matched.no);
+		best = { server: item, p, evidence: matched.cases, reason: "learned" };
+	} else if (matched.cases === 0 && byRole.runs >= MIN_ROLE_EVIDENCE) {
+		// The role speaks only where the words of the need said nothing of it: what was seen with these words, used or not, is closer to this need.
 		const p = (PRIOR_USED + byRole.yes) / (PRIOR_USED + PRIOR_UNUSED + byRole.yes + byRole.no);
 		if (p > best.p) best = { server: item, p, evidence: byRole.yes + byRole.no, reason: "role" };
 	}

@@ -71,10 +71,16 @@ test("armario: the decider hands over what the need names, starts prudent, and l
 	assert.deepEqual(named.map((p) => [p.server, p.p, p.reason]), [["codegraph", 1, "named"], ["engram", 0.25, "prior"]]);
 	assert.deepEqual(chooseArmario(named, []), { predicted: ["codegraph"], delivered: ["codegraph"] });
 
-	// Two runs on the same kind of need used engram: one word in common is enough to hand it over (3 of 6).
-	const used = [record({ words: ["decision", "anterior"], delivered: ["engram"], used: ["engram"] }), record({ words: ["decision"], delivered: [], asked: ["engram"] })];
+	// Two runs with a known outcome are not enough, even when several words match.
+	const two = [record({ words: ["decision", "anterior", "tomamos"], delivered: ["engram"], used: ["engram"] }), record({ words: ["decision", "anterior"], delivered: [], asked: ["engram"] })];
+	const notYet = predictArmario({ words: ["que", "decision", "tomamos"], offer, harness: "opencode", history: two });
+	assert.deepEqual(notYet.find((p) => p.server === "engram"), { server: "engram", p: 0.25, evidence: 0, reason: "prior" });
+	assert.deepEqual(chooseArmario(notYet, []).delivered, []);
+
+	// Three distinct runs on the same kind of need used engram: their evidence is pooled and it is handed over.
+	const used = [...two, record({ words: ["decision"], delivered: [], asked: ["engram"] })];
 	const learned = predictArmario({ words: ["que", "decision", "tomamos"], offer, harness: "opencode", history: used });
-	assert.deepEqual(learned.find((p) => p.server === "engram"), { server: "engram", p: 0.5, evidence: 2, reason: "learned" });
+	assert.deepEqual(learned.find((p) => p.server === "engram"), { server: "engram", p: 4 / 7, evidence: 3, reason: "learned" });
 	assert.deepEqual(chooseArmario(learned, []).delivered, ["engram"]);
 
 	// Handed over and not used, twice: it goes back below the line.
@@ -87,6 +93,29 @@ test("armario: the decider hands over what the need names, starts prudent, and l
 
 	// What the orchestrator asks for is added after the predicted ones, without repeats.
 	assert.deepEqual(chooseArmario(named, ["CodeGraph", "engram"]).delivered, ["codegraph", "engram"]);
+});
+
+test("armario: a frequent common word does not drag a server in, many unknowns do not deliver it, and naming it does", () => {
+	const offer = ["codegraph", "engram"];
+	// A very common word shared with many runs, only two of which used engram, stays below the line.
+	const common = [
+		...Array.from({ length: 2 }, () => record({ words: ["revisa", "codigo"], delivered: ["engram"], used: ["engram"] })),
+		...Array.from({ length: 10 }, () => record({ words: ["revisa", "codigo"], delivered: ["engram"] })),
+	];
+	const dragged = predictArmario({ words: ["revisa"], offer, harness: "opencode", history: common }).find((p) => p.server === "engram")!;
+	assert.ok(dragged.p < 0.5);
+	assert.deepEqual(chooseArmario(predictArmario({ words: ["revisa"], offer, harness: "opencode", history: common }), []).delivered, []);
+
+	// Delivered with use unknown, many times: it teaches nothing and is not delivered.
+	const unknown = Array.from({ length: 8 }, () => record({ words: ["revisa"], delivered: ["engram"], unknown: ["engram"] }));
+	const blind = predictArmario({ words: ["revisa"], offer, harness: "opencode", history: unknown }).find((p) => p.server === "engram")!;
+	assert.deepEqual([blind.p, blind.evidence, blind.reason], [0.25, 0, "prior"]);
+	assert.deepEqual(chooseArmario(predictArmario({ words: ["revisa"], offer, harness: "opencode", history: unknown }), []).delivered, []);
+
+	// Naming the server delivers it even with no history.
+	const named = predictArmario({ words: needWords("usa engram para recordar"), offer, harness: "opencode", history: [] });
+	assert.deepEqual(named.find((p) => p.server === "engram"), { server: "engram", p: 1, evidence: 0, reason: "named" });
+	assert.deepEqual(chooseArmario(named, []).delivered, ["engram"]);
 });
 
 test("armario: the log of each CLI tells which delivered servers were called, and Pi is read with what other runs taught", () => {
