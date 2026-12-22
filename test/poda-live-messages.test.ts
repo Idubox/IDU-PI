@@ -14,7 +14,7 @@ import { callDelegateTool, PODA_DO_TOOL, runDelegateServer, type DelegateCallCon
 import type { PodaInfoPort, PodaRunInfo } from "../src/poda/terminal/info.js";
 import { writeIduDoMcpConfig, type PodaOrchestratorReply } from "../src/poda/terminal/orchestrator.js";
 import podaIduDoExtension from "../src/poda/terminal/pi-idu-do.js";
-import { renderPodaTerminal, type PodaChatState, type PodaTerminalState } from "../src/poda/terminal/render.js";
+import { newPodaLayout, podaTextWidth, renderPodaTerminal, type PodaChatState, type PodaTerminalState } from "../src/poda/terminal/render.js";
 import { INBOX_MAX_CHARS, INBOX_MAX_MESSAGES, inboxEnv, PODA_INBOX_ENV, PODA_INBOX_KEY_ENV, PodaTurnOutbox, PodaUserInbox, takeUserInbox, type PodaInboxAddress } from "../src/poda/terminal/user-inbox.js";
 
 const AGENTS: PodaAgentInfo[] = [
@@ -371,7 +371,7 @@ test("live messages: Pi's idu_do does the same, and leaves nothing of the channe
 	assert.deepEqual([process.env[PODA_INBOX_ENV], process.env[PODA_INBOX_KEY_ENV]], [undefined, undefined]);
 	const run = async (params: object) => (await tool!.execute("c", params)).content[0]!.text;
 	const waits = [run({ need: "uno", agent: "explore-1" }), run({ need: "dos", agent: "work-1" })];
-	await settle();
+	for (let n = 0; n < 100 && f.agents.length < 2; n++) await settle();
 	outbox.add("espera, cambia de idea", false);
 	const all = (await Promise.all(waits)).join("\n");
 	assert.equal(count(all, "espera, cambia de idea"), 1);
@@ -407,8 +407,10 @@ function screen() {
 			return world.unresolved;
 		},
 	};
+	let lastView: { readonly lines: number; readonly rows: number } | null = null;
+	const layout = newPodaLayout();
 	const conversation = new PodaConversation(
-		{ chat: () => chat, setChat: (change) => void (chat = { ...chat, ...change }), notify: (text) => void notices.push(text), openMissions: () => {}, openKeys: () => {}, quit: () => {} },
+		{ chat: () => chat, setChat: (change) => void (chat = { ...chat, ...change }), chatView: () => lastView, notify: (text) => void notices.push(text), openMissions: () => {}, openKeys: () => {}, quit: () => {} },
 		{
 			info, workingDir: "C:/proyecto", branch: null, isSecret: (text) => text.includes(world.secret), guardOk: () => world.guard,
 			memory: { orchestrator: () => null, saveOrchestrator: () => {}, sessions: () => [], tail: () => [], record: (_cli: string, _id: string, text: string) => void world.records.push(text) } as never,
@@ -440,7 +442,14 @@ function screen() {
 		},
 		held: () => chat.entries.flatMap((entry) => (entry.held ? [[entry.text, entry.held.state]] : [])),
 		last: () => chat.entries.at(-1)!,
-		draw: () => renderPodaTerminal({ chat, screen: { name: "chat" }, tab: "real", selected: 0, recorded: [], prepared: [], keys: [], view: null, live: null, technical: false, scroll: 0, notice: null, nowMs: Date.now() } satisfies PodaTerminalState, { width: 120, height: 40 }).join("\n").replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ""),
+		layout,
+		draw: (width = 120, height = 40) => {
+			const state = { chat, screen: { name: "chat" }, tab: "real", selected: 0, recorded: [], prepared: [], keys: [], view: null, live: null, technical: false, scroll: 0, notice: null, nowMs: Date.now() } satisfies PodaTerminalState;
+			const lines = renderPodaTerminal(state, { width, height }, layout);
+			const pane = layout.panes.find((candidate) => candidate.name === "chat");
+			lastView = pane ? { lines: pane.rows.length, rows: pane.height } : null;
+			return lines.join("\n").replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+		},
 	};
 }
 
@@ -478,6 +487,212 @@ test("screen: assistant text progress of the final answer is not shown twice; in
 	assert.equal(s.chat().progress, null);
 });
 
+test("screen: the calls of a turn fold with counts, singular and plural, and only the last note while closed", () => {
+	const s = screen();
+	s.write("haz algo");
+	for (let n = 0; n < 12; n++) s.asked[0]!.activity(`idu_do: wait work-${n}`);
+	for (let n = 0; n < 8; n++) s.asked[0]!.activity(`idu_do: look src/f${n}.ts`);
+	for (let n = 0; n < 3; n++) s.asked[0]!.activity(`idu_do: edit src/f${n}.ts`);
+	for (let n = 1; n <= 13; n++) s.asked[0]!.activity(`· piensa: nota ${n}`);
+	const frame = s.draw();
+	assert.match(frame, /▸ 23 llamadas · 12 esperas, 8 lecturas, 3 ediciones · 13 pensamientos/);
+	assert.match(frame, /↳ · piensa: nota 13/);
+	assert.doesNotMatch(frame, /· piensa: nota 1\b/);
+	assert.doesNotMatch(frame, /↳ idu_do:/);
+
+	const singular = screen();
+	singular.write("haz algo");
+	singular.asked[0]!.activity("idu_do: wait work-1");
+	singular.asked[0]!.activity("· piensa: uno");
+	singular.asked[0]!.activity("· piensa: dos");
+	assert.match(singular.draw(), /▸ 1 llamada · 1 espera · 2 pensamientos/);
+
+	const known = screen();
+	known.write("haz algo");
+	known.asked[0]!.activity("idu_do: wait a");
+	known.asked[0]!.activity("idu_do wait b");
+	known.asked[0]!.activity("idu_do: action=check run-1");
+	assert.match(known.draw(), /▸ 3 llamadas · 2 esperas, 1 consulta/);
+
+	const unknown = screen();
+	unknown.write("haz algo");
+	unknown.asked[0]!.activity("→ read: a.ts");
+	unknown.asked[0]!.activity("→ read: b.ts");
+	const unknownFrame = unknown.draw();
+	assert.match(unknownFrame, /▸ 2 llamadas/);
+	assert.doesNotMatch(unknownFrame, /2 llamadas ·/);
+
+	const mixed = screen();
+	mixed.write("haz algo");
+	for (const line of ["idu_do: start work-1: arregla", "idu_do: explore-1: revisa", "idu_do: edit a.ts", "idu_do: undo", "idu_do: test prueba", "idu_do: stop work-1"]) mixed.asked[0]!.activity(line);
+	assert.match(mixed.draw(), /▸ 6 llamadas · 2 encargos, 2 ediciones, 1 prueba, 1 parada/);
+});
+
+test("screen: a small group is drawn as today, and clicking a header toggles it using the real layout hits", () => {
+	const s = screen();
+	s.write("haz algo");
+	s.asked[0]!.activity("· piensa: pienso solo");
+	s.asked[0]!.activity("idu_do: look .");
+	const small = s.draw();
+	assert.match(small, /↳ · piensa: pienso solo/);
+	assert.match(small, /↳ idu_do: look \./);
+	assert.equal(s.layout.hits.some((hit) => hit.action.kind === "calls"), false);
+
+	const open = screen();
+	open.write("haz algo");
+	for (const line of ["idu_do: wait work-1", "idu_do: wait work-2", "· piensa: primera", "· piensa: segunda", "· piensa: tercera"]) open.asked[0]!.activity(line);
+	const turn = open.asked[0]!.turnId;
+	const key = `${turn}#0`;
+	const closed = open.draw();
+	assert.match(closed, /▸ 2 llamadas · 2 esperas · 3 pensamientos/);
+	assert.match(closed, /↳ · piensa: tercera/);
+	assert.doesNotMatch(closed, /piensa: primera|piensa: segunda|↳ idu_do:/);
+	const hit = open.layout.hits.find((candidate) => candidate.action.kind === "calls" && candidate.action.key === key);
+	assert.ok(hit, "the closed header has a hit");
+	open.conversation.mouse({ kind: "press", row: hit!.row, col: hit!.col + 1, button: 0, shift: false }, open.layout);
+	const expanded = open.draw();
+	assert.deepEqual(open.chat().openCalls, [key]);
+	assert.equal(open.chat().selection, null, "pressing the header does not start a selection");
+	assert.match(expanded, /▾ 2 llamadas · 2 esperas · 3 pensamientos/);
+	for (const line of ["↳ idu_do: wait work-1", "↳ idu_do: wait work-2", "↳ · piensa: primera", "↳ · piensa: segunda", "↳ · piensa: tercera"]) assert.ok(expanded.includes(line), line);
+	const again = open.layout.hits.find((candidate) => candidate.action.kind === "calls" && candidate.action.key === key);
+	assert.ok(again);
+	open.conversation.mouse({ kind: "press", row: again!.row, col: again!.col + 1, button: 0, shift: false }, open.layout);
+	const folded = open.draw();
+	assert.deepEqual(open.chat().openCalls, []);
+	assert.match(folded, /▸ 2 llamadas · 2 esperas · 3 pensamientos/);
+	assert.doesNotMatch(folded, /piensa: primera|↳ idu_do:/);
+});
+
+test("screen: the calls header updates in place, anchors the view when opening and follows the end again when closing", () => {
+	const s = screen();
+	s.write("haz algo");
+	for (let n = 0; n < 45; n++) s.asked[0]!.activity(`idu_do: wait work-${n}`);
+	const turn = s.asked[0]!.turnId;
+	const key = `${turn}#0`;
+	const before = s.draw();
+	assert.match(before, /▸ 45 llamadas · 45 esperas/);
+	const hit = s.layout.hits.find((candidate) => candidate.action.kind === "calls" && candidate.action.key === key);
+	assert.ok(hit, "the header is visible");
+	assert.ok(hit!.row > 3, "the header is not at the top");
+	s.conversation.mouse({ kind: "press", row: hit!.row, col: hit!.col + 1, button: 0, shift: false }, s.layout);
+	const after = s.draw();
+	const opened = s.layout.hits.find((candidate) => candidate.action.kind === "calls" && candidate.action.key === key);
+	assert.ok(opened, "the open header is visible");
+	assert.equal(opened!.row, hit!.row, "the header does not move when opening");
+	assert.match(after, /▾ 45 llamadas · 45 esperas/);
+	assert.equal(s.chat().scroll, 0);
+	assert.equal(typeof s.chat().scrollBase, "number");
+	s.asked[0]!.activity("idu_do: look README.md");
+	s.asked[0]!.activity("· piensa: nueva nota");
+	const updated = s.draw();
+	assert.match(updated, /▾ 46 llamadas · 45 esperas, 1 lectura · 1 pensamiento/);
+	const stillThere = s.layout.hits.find((candidate) => candidate.action.kind === "calls" && candidate.action.key === key);
+	assert.ok(stillThere);
+	assert.equal(stillThere!.row, hit!.row, "the header stays in place while the turn works");
+	s.conversation.mouse({ kind: "press", row: stillThere!.row, col: stillThere!.col + 1, button: 0, shift: false }, s.layout);
+	const closed = s.draw();
+	assert.deepEqual(s.chat().openCalls, []);
+	assert.equal(s.chat().scroll, 0);
+	assert.equal(s.chat().scrollBase, null);
+	assert.match(closed, /▸ 46 llamadas · 45 esperas, 1 lectura · 1 pensamiento/);
+});
+
+test("screen: two call groups of one turn keep their own state, and a narrow frame does not wrap or exceed", () => {
+	const s = screen();
+	s.write("haz algo");
+	s.asked[0]!.activity("idu_do: wait a");
+	s.asked[0]!.activity("idu_do: wait b");
+	s.write("/principal");
+	s.asked[0]!.activity("idu_do: look .");
+	s.asked[0]!.activity("idu_do: look src");
+	const turn = s.asked[0]!.turnId;
+	const firstKey = `${turn}#0`;
+	const secondKey = `${turn}#1`;
+	s.draw();
+	const first = s.layout.hits.find((candidate) => candidate.action.kind === "calls" && candidate.action.key === firstKey);
+	const second = s.layout.hits.find((candidate) => candidate.action.kind === "calls" && candidate.action.key === secondKey);
+	assert.ok(first && second, "both groups have their own hit");
+	s.conversation.mouse({ kind: "press", row: first!.row, col: first!.col + 1, button: 0, shift: false }, s.layout);
+	let frame = s.draw();
+	assert.deepEqual(s.chat().openCalls, [firstKey]);
+	assert.match(frame, /▾ 2 llamadas · 2 esperas/);
+	assert.match(frame, /▸ 2 llamadas · 2 lecturas/);
+	const secondOpen = s.layout.hits.find((candidate) => candidate.action.kind === "calls" && candidate.action.key === secondKey);
+	assert.ok(secondOpen);
+	s.conversation.mouse({ kind: "press", row: secondOpen!.row, col: secondOpen!.col + 1, button: 0, shift: false }, s.layout);
+	frame = s.draw();
+	assert.deepEqual(s.chat().openCalls, [firstKey, secondKey]);
+	assert.match(frame, /▾ 2 llamadas · 2 lecturas/);
+	const firstClose = s.layout.hits.find((candidate) => candidate.action.kind === "calls" && candidate.action.key === firstKey);
+	assert.ok(firstClose);
+	s.conversation.mouse({ kind: "press", row: firstClose!.row, col: firstClose!.col + 1, button: 0, shift: false }, s.layout);
+	frame = s.draw();
+	assert.deepEqual(s.chat().openCalls, [secondKey]);
+	assert.match(frame, /▸ 2 llamadas · 2 esperas/);
+	assert.match(frame, /▾ 2 llamadas · 2 lecturas/);
+
+	const long = screen();
+	long.write("haz algo");
+	for (let n = 0; n < 12; n++) long.asked[0]!.activity(`idu_do: wait work-${n}`);
+	for (let n = 0; n < 8; n++) long.asked[0]!.activity(`idu_do: look src/f${n}.ts`);
+	for (let n = 0; n < 3; n++) long.asked[0]!.activity(`idu_do: edit src/f${n}.ts`);
+	for (let n = 1; n <= 13; n++) long.asked[0]!.activity(`· piensa: nota ${n}`);
+	const narrow = long.draw(60, 24);
+	const lines = narrow.split("\n");
+	assert.ok(lines.every((line) => podaTextWidth(line) <= 60), "no row exceeds the frame");
+	const headers = lines.filter((line) => line.includes("llamadas"));
+	assert.equal(headers.length, 1, "one row for the header, never wrapped");
+	assert.match(headers[0]!, /▸/);
+	assert.match(headers[0]!, /…/);
+});
+
+test("screen: a waiting message stays visible after 60 tool calls, then moves to where it was delivered", async (t) => {
+	home(t);
+	const s = screen();
+	s.write("haz algo");
+	for (let n = 0; n < 30; n++) s.asked[0]!.activity(`idu_do: wait work-${n}`);
+	s.write("mensaje en espera");
+	for (let n = 30; n < 60; n++) s.asked[0]!.activity(`idu_do: wait work-${n}`);
+	const waiting = s.draw();
+	assert.match(waiting, /▸ 60 llamadas · 60 esperas/);
+	assert.match(waiting, /mensaje en espera/);
+	assert.match(waiting, /◌ en espera: lo lee en su próximo paso, o al terminar/);
+	assert.ok(waiting.indexOf("trabajando…") < waiting.indexOf("mensaje en espera"));
+	assert.deepEqual(s.held(), [["mensaje en espera", "pending"]]);
+	const f = idudo(s.asked[0]!.inbox);
+	const given = await f.call({ action: "list" });
+	assert.match(say(given), /mensaje en espera/);
+	s.asked[0]!.hear(JSON.stringify(given));
+	s.asked[0]!.activity("idu_do: look .");
+	assert.deepEqual(s.held(), [["mensaje en espera", "delivered"]]);
+	const entries = s.chat().entries;
+	assert.equal(entries[entries.length - 2]!.text, "mensaje en espera", "it moved to the end when delivered");
+	assert.equal(entries.at(-1)!.kind, "tool");
+	assert.equal(entries.at(-1)!.text, "idu_do: look .");
+	const delivered = s.draw();
+	assert.match(delivered, /✓ entregado/);
+	await s.end(0);
+});
+
+test("screen: a message the turn did not read is sent at the end and shown after the answer", async (t) => {
+	home(t);
+	const s = screen();
+	s.write("haz algo");
+	s.write("al final");
+	await s.end(0, { text: "respuesta del turno" });
+	assert.deepEqual(s.asked.map(({ text }) => text), ["haz algo", "al final"]);
+	const entries = s.chat().entries;
+	const answer = entries.findIndex((entry) => entry.kind === "agent" && entry.text === "respuesta del turno");
+	const message = entries.findIndex((entry) => entry.text === "al final");
+	assert.ok(answer >= 0, "the answer is in the conversation");
+	assert.ok(message > answer, "the message appears after the answer");
+	assert.deepEqual(s.held(), [["al final", "sent"]]);
+	const frame = s.draw();
+	assert.match(frame, /✓ enviado al terminar el turno/);
+	assert.ok(frame.indexOf("respuesta del turno") < frame.indexOf("al final"));
+});
+
 test("live messages: written during a turn, a message is taken, shown as waiting, and as delivered once idu_do gave it", async (t) => {
 	const root = join(home(t), "runtime", "poda-terminal");
 	const s = screen();
@@ -485,7 +700,7 @@ test("live messages: written during a turn, a message is taken, shown as waiting
 	assert.equal(existsSync(root), false, "a turn without messages writes nothing");
 	s.write("y además esto");
 	assert.deepEqual([s.held(), s.chat().editor.text], [[["y además esto", "pending"]], ""]);
-	assert.match(s.draw(), /y además esto[\s\S]*pendiente de entrega/);
+	assert.match(s.draw(), /y además esto[\s\S]*en espera: lo lee en su próximo paso, o al terminar/);
 	const f = idudo(s.asked[0]!.inbox);
 	const given = await f.call({ action: "list" });
 	assert.match(say(given), /y además esto/);

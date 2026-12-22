@@ -203,6 +203,8 @@ export interface PodaTakenMessages {
 export class PodaUserInbox {
 	private readonly known = new Map<number, { readonly text: string; readonly critico: boolean } | null>();
 	private readonly spent = new Set<number>();
+	/** Texts already taken and still waiting: an authorization in this turn may still use their URLs. */
+	private readonly seen: string[] = [];
 	private readonly watchers = new Set<() => void>();
 	private timer: NodeJS.Timeout | null = null;
 	/** The user wrote something that only paid models may see: it holds for what is delegated from then on. */
@@ -272,6 +274,7 @@ export class PodaUserInbox {
 			// The one before it could not be taken: this one waits, or they would arrive in another order.
 			if (!moved(at(message.seq, "json"), at(message.seq, "taken"))) break;
 			this.spent.add(message.seq);
+			this.seen.push(message.text);
 			if (message.critico) this.critico = true;
 			taken.push(message);
 		}
@@ -283,6 +286,11 @@ export class PodaUserInbox {
 			for (const { seq } of taken) if (moved(at(seq, "taken"), at(seq, "json"))) this.spent.delete(seq);
 		};
 		return { texts: taken.map(({ text }) => text), receipts: taken.map(({ seq }) => receiptOf(this.address, seq)), release };
+	}
+
+	/** Every text of the user received in this turn so far, taken or still waiting. Does not consume anything. */
+	public messages(): readonly string[] {
+		return [...new Set([...this.seen, ...this.pending().map((message) => message.text)])];
 	}
 
 	/** Calls once, as soon as there is a message. Every call that waits is told, whichever takes it. Returns how to stop looking. */

@@ -46,10 +46,12 @@ export interface PodaDelegationRecord {
 	 * orchestrator edited, undid or tested with the user's `/manos` permission and no agent ran.
 	 */
 	readonly kind: "run" | "held" | "correction" | "direct";
-	/** For `direct`: which action the user allowed. */
-	readonly direct?: "edit" | "undo" | "test";
-	/** For `direct` edit or undo: the file, also listed in `changed`. */
+	/** For `direct`: which action the user allowed or what PODA learned (prediction, hit, armario use, mochila add/remove). */
+	readonly direct?: "edit" | "undo" | "test" | "predict" | "hit" | "armario" | "add" | "remove";
+	/** For `direct` edit or undo: the file, also listed in `changed`. For a direct `hit`: the predicted file used. */
 	readonly file?: string;
+	/** For `direct` predict: the paths PODA predicted (never file contents or the need). */
+	readonly predicted?: readonly string[];
 	/** For `direct` test: the approved package.json script. */
 	readonly testName?: string;
 	/** The screen and turn of PODA that asked; for a correction, the turn it corrects. */

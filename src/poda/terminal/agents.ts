@@ -27,6 +27,7 @@ import { endRun, STOP_CONFIRM_MS, stopMemory, within, type PodaStopOutcome } fro
 import { spentAny, type PodaRunOutcome } from "./delegations.js";
 import { stoppedByUser } from "./user-stops.js";
 import { ARMARIO_PI_TOOLS, ARMARIO_SERVER, armarioBrokerArgs, listArmarioSkills } from "./armario-broker.js";
+import { readMochila, withMochila } from "./mochila.js";
 import { canonicalHarnessName } from "../../session-policy.js";
 import { accountInput, accountOutput, tokenAccount, type TokenAccount } from "./token-accounting.js";
 import type { DelegateResult, IduProfile, QuotaSnapshot, RunRecord, UsageReport } from "../../types.js";
@@ -101,6 +102,8 @@ export interface PodaArmarioTool {
 	readonly harness: string;
 	readonly servers: readonly string[];
 	readonly suggested: readonly string[];
+	/** Mochila servers chosen for this task: listed as suggested in the armario, never handed directly. */
+	readonly suggestedServers?: readonly string[];
 	/** Where the agent's requests are written. */
 	readonly logPath: string;
 	readonly readOnly: boolean;
@@ -426,9 +429,9 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 				account: quotaSource(profile),
 			}));
 		},
-		// A CLI that takes PODA's own servers reads PODA's memoria instead of the user's Engram.
-		offer: (harness) => withMemoria(listWorkerMcpOffer(harness), takesExtraMcps(harness) && memoriaAvailable()),
-		brokerable: (harness) => withMemoria(listWorkerMcpOffer(harness).filter((name) => resolveWorkerMcpLaunch(harness, name) !== null), takesExtraMcps(harness) && memoriaAvailable()),
+		// A CLI that takes PODA's own servers reads PODA's memoria instead of the user's Engram, and the servers of PODA's mochila.
+		offer: (harness) => withMochila(withMemoria(listWorkerMcpOffer(harness), takesExtraMcps(harness) && memoriaAvailable()), takesExtraMcps(harness)),
+		brokerable: (harness) => withMochila(withMemoria(listWorkerMcpOffer(harness).filter((name) => resolveWorkerMcpLaunch(harness, name) !== null), takesExtraMcps(harness) && memoriaAvailable()), takesExtraMcps(harness)),
 		skills: (workingDir) => listArmarioSkills(workingDir).map((skill) => skill.name),
 		send: ({ slot, text, sessionId, clean, workingDir, onProgress, contextFiles, parent, fleet, resources, armario }) => {
 			const manager = deps.manager ?? CrossCliProcessManager.getInstance();
@@ -437,7 +440,9 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 			let cancelled = false;
 			// Memoria is PODA's, not one of the user's servers: it goes to the capsule as PODA's own, and the rest as the user's.
 			const wantsMemoria = clean && (resources ?? []).some((name) => name.toLowerCase() === MEMORIA_SERVER);
-			const userResources = (resources ?? []).filter((name) => name.toLowerCase() !== MEMORIA_SERVER);
+			// Servers of the mochila are never handed to a CLI: they are only reachable through PODA's armario.
+			const mochilaNames = new Set(clean ? readMochila().filter((item) => item.kind === "server").map((item) => item.name.toLowerCase()) : []);
+			const userResources = (resources ?? []).filter((name) => name.toLowerCase() !== MEMORIA_SERVER && !mochilaNames.has(name.toLowerCase()));
 			/** Aborted by a cancel: idu-pi then starts no process, unless it already had. */
 			const starting = new AbortController();
 			/** Resolves when the run has an id or it is known that it will have none. */
@@ -558,8 +563,8 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 				// Without the capsule's manifest, nothing is confirmed as handed over.
 				delivered: [
 					...(result.capsule?.resolvedMcps ?? []),
-					// PODA's own servers are not in the manifest: memoria arrived if the CLI that ran takes them.
-					...(wantsMemoria && result.capsule && takesExtraMcps(canonicalHarnessName(result.harness ?? "")) ? [MEMORIA_SERVER] : []),
+					// PODA's own memoria is not in the manifest: it arrived if the CLI that ran takes extra servers.
+					...(result.capsule && takesExtraMcps(canonicalHarnessName(result.harness ?? "")) && wantsMemoria ? [MEMORIA_SERVER] : []),
 				],
 				// idu-pi already said most of this on stderr: only what it did not say is added.
 				notes: [
@@ -612,12 +617,23 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 					};
 				};
 				try {
-					const extraMcps = {
-						...(clean && armario
+					const armarioLaunch =
+						clean && armario
+							? {
+									command: process.execPath,
+									args: armarioBrokerArgs(ARMARIO_BROKER_SCRIPT, {
+										...armario,
+										suggested: [...armario.suggested, ...(armario.suggestedServers ?? [])],
+										homeDir: homedir(),
+										workingDir,
+									}),
+								}
+							: null;
+					const extraMcps: Record<string, { command: string; args: string[]; env?: Record<string, string>; cwd?: string; tools?: string[]; preapproved?: boolean }> = {
+						...(armarioLaunch && armario
 							? {
 									[ARMARIO_SERVER]: {
-										command: process.execPath,
-										args: armarioBrokerArgs(ARMARIO_BROKER_SCRIPT, { ...armario, homeDir: homedir(), workingDir }),
+										...armarioLaunch,
 										tools: [...ARMARIO_PI_TOOLS],
 										// The armario of a read-only agent refuses whatever does not only read, so Codex need not ask for it.
 										// A writing agent's Codex already runs without approvals.

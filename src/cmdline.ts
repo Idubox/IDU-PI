@@ -122,6 +122,21 @@ export function unwrapCmdExecutable(cmdPath: string, args: string[]): ResolvedCo
 					return { command: process.execPath, args: [target, ...args], isShell: false };
 				}
 			}
+
+			// npm-style variable invocation (e.g. npx.cmd: "%NODE_EXE%" "%NPX_CLI_JS%" %*).
+			// Only a literal SET "OTHER=%~dp0\...\x.js" (or %dp0%) in the same file is trusted.
+			const variableCall = trimmedLine.match(/^"%([A-Za-z_][A-Za-z0-9_]*)%"\s+"%([A-Za-z_][A-Za-z0-9_]*)%"\s+%\*$/i);
+			if (variableCall) {
+				const other = variableCall[2]!.toLowerCase();
+				for (const setLine of content.split(/\r?\n/)) {
+					const setMatch = setLine.trim().match(/^SET\s+"([A-Za-z_][A-Za-z0-9_]*)=(?:%~dp0|%dp0%)(?:[\\/]+)?([^"%\r\n]+)"/i);
+					if (!setMatch || setMatch[1]!.toLowerCase() !== other) continue;
+					const relative = setMatch[2]!;
+					if (relative.includes("%") || !/\.[cm]?js$/i.test(relative)) continue;
+					const target = resolve(dp0, relative);
+					if (existsSync(target)) return { command: process.execPath, args: [target, ...args], isShell: false };
+				}
+			}
 		}
 	} catch {
 		// Fallback to spawning via shell

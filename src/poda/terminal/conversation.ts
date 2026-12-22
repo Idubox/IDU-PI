@@ -9,7 +9,11 @@ import { type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, resolvePoda
 import { runSigns, shortDuration } from "./agent-runs.js";
 import { PodaTurnOutbox, type PodaHeldMessage } from "./user-inbox.js";
 import { correctedRun, learningSummary, readPodaDelegations } from "./learning.js";
+import { resultsSummary } from "./results.js";
 import { readArmario, type ArmarioRecord } from "./armario.js";
+import { listArmarioInstructions } from "./armario-broker.js";
+import { mochilaSummary, readMochila, removeMochilaItem, userMessageSources } from "./mochila.js";
+import { getIduHome } from "../../config-defaults.js";
 import { redactSecretsInText } from "../../security-scan.js";
 import { outcomeOf, type PodaDelegationLedger, type PodaDelegationRecord } from "./delegations.js";
 import { isCorrection } from "./intent.js";
@@ -18,13 +22,13 @@ import { detectDataFloor } from "../../data-tiers.js";
 import { SPLASH_BOB_MS, SPLASH_MS } from "./duck.js";
 import { EMPTY_PODA_EDITOR, editPodaInput, parsePodaChatInput, podaTypedText, type PodaEditorRange } from "./chat.js";
 import type { PodaInfoPort } from "./info.js";
-import { PODA_CLI_REFUSALS, PODA_DEFAULT_ORCHESTRATOR, type PodaOrchestratorCall, type PodaOrchestratorPort, podaEffortsFor, podaModelsFor } from "./orchestrator.js";
+import { PODA_CLIS, PODA_CLI_REFUSALS, PODA_DEFAULT_ORCHESTRATOR, type PodaOrchestratorCall, type PodaOrchestratorPort, podaEffortsFor, podaModelsFor } from "./orchestrator.js";
 import type { PodaInsightCall, PodaInsightPort } from "./insight.js";
 import { planPodaUpdate, podaUpdateStateText, type PodaUpdater } from "./updates.js";
 import type { PodaMouseEvent } from "./input.js";
 import { trimSessionMessages, type PodaProjectMemory } from "./project-memory.js";
 import { estimateTurnCostUsd } from "./model-catalog.js";
-import { approveTest, isManosSaved, isScriptApproved, readPackageScripts, setManosSaved } from "./manos.js";
+import { approveTest, approvedScripts, isManosOn, readPackageScripts, setManos } from "./manos.js";
 import { accountOfOrchestrator, limitAccountOf, limitsPathFor, QUOTA_ACCOUNTS, quotaLimitsReport, updateQuotaLimit, type QuotaReaderDeps } from "./limits.js";
 import { editorSelectionFromPoints, selectedText, type PodaChatEntry, type PodaChatState, type PodaHeldState, type PodaHitAction, type PodaLayout, type PodaMenu, type PodaPaneName, type PodaPicker, type PodaPickerItem, type PodaPoint, type PodaProgress, type PodaSelection } from "./render.js";
 
@@ -179,7 +183,8 @@ export const PODA_COMMANDS: readonly (readonly [string, string])[] = [
 	["/detener", "Detener un agente que trabaja: /detener work-1"],
 	["/resumen", "Sesiones anteriores de esta CLI: retomar una"],
 	["/cambios", "Archivos modificados del proyecto y su diff"],
-	["/manos", "Permitir a idu_do editar y probar directamente: /manos si | siempre | no"],
+	["/manos", "El orquestador edita y prueba lo pequeño sin agentes: /manos si | no"],
+	["/mochila", "Lo que lleva idu_do: herramientas, skills y cómo se usan"],
 	["/ramas", "Ramas del proyecto"],
 	["/issues", "Issues abiertos en GitHub"],
 	["/pr", "Pull requests abiertos en GitHub"],
@@ -188,6 +193,7 @@ export const PODA_COMMANDS: readonly (readonly [string, string])[] = [
 	["/uso", "Número de sesión, contexto, costo y consumo de los agentes"],
 	["/limite", "Plan, cuota restante y máximo por turno por cuenta; /limite <cuenta> <porcentaje|no>"],
 	["/aprendizaje", "Lo que PODA aprendió de las delegaciones: pellizcos, auditorías, repeticiones, cómo le va a cada agente"],
+	["/resultados", "Eficiencia, eficacia y calidad de lo que hizo PODA"],
 	["/recargar", "Volver a leer flota, CLIs, cambios y agentes"],
 	["/principal", "Volver a hablar con el orquestador"],
 	["/capsula", "Ver la sesión limpia"],
@@ -269,20 +275,18 @@ export class PodaConversation {
 	private readonly unresolvedRuns = new Set<string>();
 	/** The highest data tier that anything the user said asks for. A delegation never goes below it. */
 	private dataFloor: "normal" | "critico" = "normal";
-	/** `/manos si`: direct edit/test allowed for this session only. */
-	private manosSession = false;
-	private manosSaved(): boolean {
+	/** idu_do edits and runs the project's checks by itself, unless the user said `/manos no` in this folder. */
+	private manosActive(): boolean {
 		try {
-			return isManosSaved(this.deps.workingDir);
+			return isManosOn(this.deps.workingDir);
 		} catch {
 			return false;
 		}
 	}
-	private manosActive(): boolean {
-		return this.manosSession || this.manosSaved();
-	}
 	private lastSessions: readonly { id: string; origin: "sdk" | "cli" }[] = [];
 	private dragging: { pane: PodaPaneName; anchor: PodaPoint; moved: boolean; rows: readonly string[] } | null = null;
+	/** Call group whose opening anchored the view, while the user has not scrolled since. */
+	private callsAnchor: string | null = null;
 	/** What each CLI says it can use. Pi and gentle-shell share one list. */
 	private readonly listedModels = new Map<string, readonly string[]>();
 	private modelsAsked = false;
@@ -322,6 +326,8 @@ export class PodaConversation {
 	private generation = 0;
 	private readonly history: string[] = [];
 	private historyAt: number | null = null;
+	/** What the user typed in this screen since it was opened: the only texts whose URLs can authorize an add. */
+	private readonly typedUserTexts: string[] = [];
 	/** The text for which the user closed the menu. */
 	private dismissed: string | null = null;
 
@@ -646,11 +652,15 @@ export class PodaConversation {
 		const anchored = typeof scrollBase === "number";
 		if (!anchored && scroll === 0 && lines <= 0) return;
 		const view = this.host.chatView?.() ?? null;
-		if (view === null) return this.host.setChat({ scroll: Math.max(0, scroll + lines), scrollBase: null });
+		if (view === null) {
+			this.callsAnchor = null;
+			return this.host.setChat({ scroll: Math.max(0, scroll + lines), scrollBase: null });
+		}
 		const base = anchored ? scrollBase : view.lines;
 		const from = anchored ? scroll : 0;
 		// At most until the first line is at the top; back at the newest one, it follows the end again.
 		const next = Math.min(from + lines, base - Math.min(view.rows, view.lines));
+		this.callsAnchor = null;
 		if (next <= 0 && base - next >= view.lines) return this.host.setChat({ scroll: 0, scrollBase: null });
 		this.host.setChat({ scroll: next, scrollBase: base });
 	}
@@ -706,6 +716,7 @@ export class PodaConversation {
 		}
 		if (name === "end" && !key.shift && (key.ctrl || (!editorSelection && (typeof this.chat.scrollBase === "number" || this.chat.scroll > 0)))) {
 			clearEditorSelection();
+			this.callsAnchor = null;
 			return this.host.setChat({ scroll: 0, scrollBase: null });
 		}
 		if (name === "return" || name === "enter") {
@@ -845,6 +856,26 @@ export class PodaConversation {
 		switch (action.kind) {
 			case "fold":
 				return this.host.setChat({ inspector: { ...this.chat.inspector, ...(action.section === "fleet" ? { fleetOpen: !this.chat.inspector.fleetOpen, scroll: 0 } : { changesOpen: !this.chat.inspector.changesOpen }) } });
+			case "calls": {
+				const open = this.chat.openCalls ?? [];
+				if (open.includes(action.key)) {
+					const closed: Partial<PodaChatState> = { openCalls: open.filter((key) => key !== action.key) };
+					if (this.callsAnchor === action.key) {
+						this.callsAnchor = null;
+						return this.host.setChat({ ...closed, scroll: 0, scrollBase: null });
+					}
+					return this.host.setChat(closed);
+				}
+				const opened: Partial<PodaChatState> = { openCalls: [...open, action.key] };
+				if (typeof this.chat.scrollBase !== "number" && this.chat.scroll === 0) {
+					const view = this.host.chatView?.() ?? null;
+					if (view !== null) {
+						this.callsAnchor = action.key;
+						return this.host.setChat({ ...opened, scroll: 0, scrollBase: view.lines });
+					}
+				}
+				return this.host.setChat(opened);
+			}
 			case "run": {
 				const run = this.chat.runs.find((candidate) => candidate.runId === action.runId);
 				return run ? this.openRun(run) : undefined;
@@ -873,6 +904,7 @@ export class PodaConversation {
 				if (action.chip === "agent") return this.openPicker("fleet");
 				return this.openPicker("runs");
 			case "scroll_bottom":
+				this.callsAnchor = null;
 				return this.host.setChat({ scroll: 0, scrollBase: null });
 		}
 	}
@@ -1146,12 +1178,11 @@ export class PodaConversation {
 			if (scripts.length === 0) return this.say("system", "package.json no tiene scripts que aprobar.");
 			title = `Scripts de package.json · ${scripts.length}`;
 			hint = "↑↓ mover   Enter aprobar para idu_do test   Esc cerrar";
-			items = scripts.slice(0, 100).map((entry) => ({
-				id: entry.name,
-				label: entry.name,
-				detail: `${isScriptApproved(this.deps.workingDir, entry.name) ? "✓ aprobada · " : ""}${entry.script}`,
-				tone: isScriptApproved(this.deps.workingDir, entry.name) ? "good" : "plain",
-			}));
+			const approved = approvedScripts(this.deps.workingDir, undefined, scripts);
+			items = scripts.slice(0, 100).map((entry) => {
+				const isApproved = approved.has(entry.name);
+				return { id: entry.name, label: entry.name, detail: `${isApproved ? "✓ aprobada · " : ""}${entry.script}`, tone: isApproved ? "good" : "plain" };
+			});
 		} else if (kind === "updates" || kind === "update") {
 			const built = kind === "updates" ? this.updatesList() : this.updateActions();
 			// An item that left the list (applied, or no longer pending) takes its actions with it: back to the list.
@@ -1597,6 +1628,7 @@ export class PodaConversation {
 		this.generation += 1;
 		this.conversationEpoch += 1;
 		this.orchestratorSession = id;
+		this.callsAnchor = null;
 		const at = now();
 		this.host.setChat({
 			entries: [
@@ -1613,6 +1645,7 @@ export class PodaConversation {
 			agent: null,
 			scroll: 0,
 			scrollBase: null,
+			openCalls: [],
 			viewer: null,
 			recap: null,
 			suggestion: null,
@@ -1648,8 +1681,9 @@ export class PodaConversation {
 		this.generation += 1;
 		this.conversationEpoch += 1;
 		this.orchestratorSession = null;
+		this.callsAnchor = null;
 		// A new session starts from nothing: the conversation of the old one is cleared and the duck swims again.
-		this.host.setChat({ orchestrator: config, context: null, contextLimit: null, contextModel: null, cacheTokens: null, agent: null, entries: [this.welcome(config)], fresh: true, splashAt: Date.now(), scroll: 0, scrollBase: null, viewer: null, recap: null, suggestion: null, selection: null });
+		this.host.setChat({ orchestrator: config, context: null, contextLimit: null, contextModel: null, cacheTokens: null, agent: null, entries: [this.welcome(config)], fresh: true, splashAt: Date.now(), scroll: 0, scrollBase: null, openCalls: [], viewer: null, recap: null, suggestion: null, selection: null });
 		this.rememberOrchestrator();
 		const clean = this.chat.clis.find((cli) => cli.name === config.cli)?.clean === true;
 		const withInternals = new Set(["codex", "mcode", "commandcode", "antigravity"]).has(config.cli);
@@ -1684,35 +1718,43 @@ export class PodaConversation {
 				return this.openPicker("changes");
 			case "manos": {
 				const arg = args.trim().toLowerCase();
-				const saved = this.manosSaved();
-				if (arg === "si") {
-					this.manosSession = true;
-					return this.say("system", "Manos: encendido solo en esta sesión. idu_do puede editar y probar directamente; /manos no lo apaga. Un script aprobado puede ejecutar código que el orquestador haya editado.");
-				}
-				if (arg === "siempre") {
+				const on = "El orquestador edita y prueba por sí mismo lo pequeño, y delega lo demás. Las pruebas del proyecto que están en git corren sin pedir nada; cualquier otro script se aprueba con /pruebas. Un script aprobado puede ejecutar código que el orquestador haya editado.";
+				if (arg === "si" || arg === "siempre" || arg === "no") {
 					try {
-						setManosSaved(this.deps.workingDir, true);
+						setManos(this.deps.workingDir, arg !== "no");
 					} catch (err) {
-						return this.say("error", `No pude guardar /manos siempre: ${message(err)}`);
+						return this.say("error", `No pude guardar /manos ${arg}: ${message(err)}`);
 					}
-					this.manosSession = true;
-					return this.say("system", "Manos: encendido en esta carpeta y guardado en <IDU_HOME>/poda. idu_do puede editar y probar directamente; /manos no lo quita. Un script aprobado puede ejecutar código que el orquestador haya editado.");
+					return this.say("system", arg === "no" ? "Manos: apagado en esta carpeta. El orquestador solo lee y delega; /manos si lo enciende." : `Manos: encendido en esta carpeta. ${on}`);
 				}
-				if (arg === "no") {
-					this.manosSession = false;
-					try {
-						setManosSaved(this.deps.workingDir, false);
-					} catch (err) {
-						return this.say("error", `No pude quitar /manos: ${message(err)}`);
-					}
-					return this.say("system", "Manos: apagado. idu_do vuelve a delegar en agentes.");
-				}
-				if (arg) return this.say("error", "Uso: /manos, /manos si (esta sesión), /manos siempre (esta carpeta) o /manos no.");
-				const state = saved ? "encendido en esta carpeta y guardado en <IDU_HOME>/poda" : this.manosSession ? "encendido solo en esta sesión" : "apagado";
-				return this.say("system", `Manos: ${state}.\ncuando está activo, idu_do puede usar edit, undo y test sin agente; los scripts de test se aprueban con /pruebas.${saved || this.manosSession ? " Un script aprobado puede ejecutar código que el orquestador haya editado." : ""}`);
+				if (arg) return this.say("error", "Uso: /manos, /manos si o /manos no.");
+				return this.say("system", this.manosActive() ? `Manos: encendido. ${on} /manos no lo apaga en esta carpeta.` : "Manos: apagado en esta carpeta. El orquestador solo lee y delega; /manos si lo enciende.");
 			}
 			case "pruebas":
 				return this.openPicker("tests");
+			case "mochila": {
+				const trimmed = args.trim();
+				if (/^quitar(?:\s|$)/i.test(trimmed)) {
+					const name = trimmed.slice("quitar".length).trim();
+					if (!name) return this.say("error", "Uso: /mochila quitar <nombre>");
+					const result = removeMochilaItem(name, { deleteFiles: true });
+					if (!result.ok) {
+						if (result.reason === "broken") return this.say("error", "No pude leer la mochila de PODA: el archivo está dañado y no lo sobrescribí.");
+						if (result.reason === "invalid-name") return this.say("error", "Uso: /mochila quitar <nombre>");
+						return this.say("system", `${name} no está en la mochila de PODA: tu configuración no se toca.`);
+					}
+					const itemName = result.item?.name ?? name;
+					const folder = result.folder ?? "";
+					return this.say(
+						"system",
+						result.folderDeleted
+							? `Quitado ${itemName} de la mochila y borrada su carpeta (${folder}). Tu configuración no se ha tocado.`
+							: `Quitado ${itemName} de la mochila. Su carpeta no se borró porque no está dentro de la mochila por ruta real (${folder}). Tu configuración no se ha tocado.`,
+					);
+				}
+				if (trimmed) return this.say("error", "Uso: /mochila o /mochila quitar <nombre>.");
+				return this.openViewer("mochila · lo que lleva idu_do", this.mochilaText());
+			}
 			case "ramas":
 			case "issues":
 			case "pr": {
@@ -1814,6 +1856,8 @@ export class PodaConversation {
 			case "aprendizaje":
 			case "aprendido":
 				return this.say("system", learningSummary((this.deps.learning ?? readPodaDelegations)(), Date.now(), (this.deps.armario ?? readArmario)()));
+			case "resultados":
+				return this.say("system", resultsSummary((this.deps.learning ?? readPodaDelegations)(), (this.deps.armario ?? readArmario)(), Date.now()));
 			case "misiones":
 				return this.host.openMissions();
 			case "claves":
@@ -1832,6 +1876,47 @@ export class PodaConversation {
 			default:
 				return this.say("error", `No existe /${name}. Escribe / para ver los comandos.`);
 		}
+	}
+
+	/** The text of /mochila, read from the port, the armario record and the store. */
+	private mochilaText(): string {
+		const offers: Record<string, readonly string[]> = {};
+		const harnesses = [...new Set([...PODA_CLIS, ...this.chat.agents.map((agent) => agent.harness)])];
+		if (this.deps.agents.offer) {
+			for (const harness of harnesses) {
+				try {
+					const names = this.deps.agents.offer(harness);
+					if (names.length > 0) offers[harness] = names;
+				} catch {
+					// An unreadable offer for one CLI does not hide the rest.
+				}
+			}
+		}
+		let skills: readonly string[] = [];
+		try {
+			skills = this.deps.agents.skills?.(this.deps.workingDir) ?? [];
+		} catch {
+			skills = [];
+		}
+		let armario: readonly ArmarioRecord[] = [];
+		try {
+			armario = (this.deps.armario ?? readArmario)();
+		} catch {
+			armario = [];
+		}
+		let instructions: string[] = [];
+		try {
+			instructions = listArmarioInstructions(this.deps.workingDir);
+		} catch {
+			instructions = [];
+		}
+		let items: ReturnType<typeof readMochila> = [];
+		try {
+			items = readMochila(getIduHome());
+		} catch {
+			items = [];
+		}
+		return mochilaSummary({ offers, items, skills, armario, instructions });
 	}
 
 	// ── messages ────────────────────────────────────────────────────────────
@@ -1862,6 +1947,7 @@ export class PodaConversation {
 			this.say("error", "Ese mensaje parece contener una clave o un secreto, así que no lo envié. Las claves se registran con /claves.");
 			return true;
 		}
+		this.typedUserTexts.push(text);
 		const critico = detectDataFloor({ task: text }).tier === "critico";
 		let held: PodaChatEntry["held"];
 		if (chat.pending && live) {
@@ -1889,7 +1975,18 @@ export class PodaConversation {
 	private markHeld(messages: readonly PodaHeldMessage[], state: PodaHeldState): void {
 		if (messages.length === 0) return;
 		const ids = new Set(messages.map(({ id }) => id));
-		this.host.setChat({ entries: this.chat.entries.map((entry) => (entry.held && ids.has(entry.held.id) ? { ...entry, held: { ...entry.held, state } } : entry)) });
+		const kept: PodaChatEntry[] = [];
+		const moved: PodaChatEntry[] = [];
+		for (const entry of this.chat.entries) {
+			if (!entry.held || !ids.has(entry.held.id)) {
+				kept.push(entry);
+				continue;
+			}
+			const updated = { ...entry, held: { ...entry.held, state } };
+			if (entry.held.state === "pending" && state !== "pending") moved.push(updated);
+			else kept.push(updated);
+		}
+		this.host.setChat({ entries: [...kept, ...moved] });
 	}
 
 	/** Messages that will not be sent by themselves: back to the editor, unless the user is writing there. They are in the history either way. */
@@ -2006,10 +2103,12 @@ export class PodaConversation {
 			dataFloor: this.dataFloor,
 			inbox: live.outbox.address,
 			namedSlots: namedAgentSlots(text, this.chat.agents.map((agent) => agent.slot)),
+			sources: userMessageSources(this.typedUserTexts),
 			manos: this.manosActive(),
 			onLine: (line) => live.outbox.heard(line),
 			onActivity: ({ text: activity }) => {
 				if (generation !== this.generation) return;
+				this.markHeld(live.outbox.collect(), "delivered");
 				if (this.chat.pending) this.orchestratorProgress = activity;
 				const compactNotice = activity.startsWith("Contexto compactado por Claude Code");
 				this.say(compactNotice ? "system" : "tool", activity, "PODA", undefined, turnId);

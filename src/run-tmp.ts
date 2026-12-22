@@ -44,7 +44,7 @@ export function prepareRunTmp(runId: string, home = getIduHome()): { readonly di
 }
 
 /** Removes one entry without following symlinks or junctions. */
-function removeNoFollow(path: string): boolean {
+export function removeNoFollow(path: string): boolean {
 	let info;
 	try {
 		info = lstatSync(path);

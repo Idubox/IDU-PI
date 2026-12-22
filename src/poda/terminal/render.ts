@@ -39,7 +39,7 @@ export interface PodaChatEntry {
 /** `sent`: the turn ended without it, and it went as the next message. `returned`: it was not sent. */
 export type PodaHeldState = "pending" | "delivered" | "unconfirmed" | "sent" | "returned";
 
-const HELD_TEXT: Readonly<Record<PodaHeldState, string>> = { pending: "◌ pendiente de entrega", delivered: "✓ entregado", unconfirmed: "⚠ entrega sin confirmar: no se reenvía solo, ↑ lo recupera", sent: "✓ enviado al terminar el turno", returned: "✗ no enviado" };
+const HELD_TEXT: Readonly<Record<PodaHeldState, string>> = { pending: "◌ en espera: lo lee en su próximo paso, o al terminar", delivered: "✓ entregado", unconfirmed: "⚠ entrega sin confirmar: no se reenvía solo, ↑ lo recupera", sent: "✓ enviado al terminar el turno", returned: "✗ no enviado" };
 
 export interface PodaPickerItem {
 	readonly id: string;
@@ -129,6 +129,7 @@ export type PodaSelection = PodaSpatialSelection | PodaEditorSelection;
 
 export type PodaHitAction =
 	| { readonly kind: "fold"; readonly section: "fleet" | "changes" }
+	| { readonly kind: "calls"; readonly key: string }
 	| { readonly kind: "run"; readonly runId: string }
 	| { readonly kind: "agent"; readonly slot: string }
 	| { readonly kind: "change"; readonly path: string }
@@ -274,6 +275,8 @@ export interface PodaChatState {
 	readonly scroll: number;
 	/** How many lines the conversation had when the user left its end: what comes after does not move what they read. */
 	readonly scrollBase?: number | null;
+	/** Call groups of the conversation that are open. Closed by default. */
+	readonly openCalls?: readonly string[];
 }
 
 export interface PodaTerminalState {
@@ -821,6 +824,78 @@ function splashLines(width: number, nowMs: number, startedAt: number): Line[] {
 interface Rows {
 	readonly lines: Line[];
 	readonly meta: PodaPaneRow[];
+	/** Call group headers: the line they are on and the group key. */
+	readonly calls: readonly { readonly line: number; readonly key: string }[];
+}
+
+type PodaCallKind = "wait" | "consulta" | "lectura" | "encargo" | "edicion" | "prueba" | "parada" | "otra";
+
+const CALL_WORDS: Readonly<Record<PodaCallKind, readonly [string, string]>> = {
+	wait: ["espera", "esperas"],
+	consulta: ["consulta", "consultas"],
+	lectura: ["lectura", "lecturas"],
+	encargo: ["encargo", "encargos"],
+	edicion: ["edición", "ediciones"],
+	prueba: ["prueba", "pruebas"],
+	parada: ["parada", "paradas"],
+	otra: ["otra", "otras"],
+};
+
+const CALL_VERBS = new Set(["wait", "check", "list", "look", "start", "edit", "undo", "test", "stop"]);
+
+function callKindOf(line: string): PodaCallKind {
+	const match = /^(?:→\s*)?(?:mcp__idu-pi__|idu-pi_)?idu_do\b\s*:?\s*(.*)$/i.exec(line.trim());
+	if (!match) return "otra";
+	const rest = match[1]!.trim();
+	const action = /^action\s*=\s*([a-z_-]+)/i.exec(rest);
+	let verb: string;
+	if (action) verb = action[1]!.toLowerCase();
+	else {
+		const token = /^([a-z][a-z0-9_.-]*)(\s*:)?(?:\s+|$)/i.exec(rest);
+		if (!token) return "otra";
+		const word = token[1]!.toLowerCase();
+		if (CALL_VERBS.has(word)) verb = word;
+		else if (token[2]) return "encargo";
+		else verb = word;
+	}
+	switch (verb) {
+		case "wait":
+			return "wait";
+		case "check":
+		case "list":
+			return "consulta";
+		case "look":
+			return "lectura";
+		case "start":
+			return "encargo";
+		case "edit":
+		case "undo":
+			return "edicion";
+		case "test":
+			return "prueba";
+		case "stop":
+			return "parada";
+		default:
+			return "otra";
+	}
+}
+
+function callHeaderText(calls: readonly string[], notes: number): string {
+	const parts: string[] = [];
+	if (calls.length > 0) {
+		parts.push(`${calls.length} ${calls.length === 1 ? "llamada" : "llamadas"}`);
+		const counts = new Map<PodaCallKind, number>();
+		for (const call of calls) {
+			const kind = callKindOf(call);
+			counts.set(kind, (counts.get(kind) ?? 0) + 1);
+		}
+		const kinds = [...counts.entries()].filter(([, count]) => count > 0).sort((a, b) => b[1] - a[1]);
+		if (kinds.length > 1 || (kinds.length === 1 && kinds[0]![0] !== "otra")) {
+			parts.push(kinds.map(([kind, count]) => `${count} ${count === 1 ? CALL_WORDS[kind][0] : CALL_WORDS[kind][1]}`).join(", "));
+		}
+	}
+	if (notes > 0) parts.push(`${notes} ${notes === 1 ? "pensamiento" : "pensamientos"}`);
+	return parts.join(" · ");
 }
 
 function tintedRow(bar: Color, bg: Rgb, content: readonly Span[], width: number): Line {
@@ -834,6 +909,7 @@ function tintedRow(bar: Color, bg: Rgb, content: readonly Span[], width: number)
 function chatLines(chat: PodaChatState, nowMs: number, width: number): Rows {
 	const lines: Line[] = [];
 	const meta: PodaPaneRow[] = [];
+	const callHeaders: { readonly line: number; readonly key: string }[] = [];
 	const add = (line: Line, gutter: number, continues: boolean, hard?: number): void => {
 		lines.push(line);
 		meta.push({ text: plainLine(line), gutter, continues, ...(hard !== undefined ? { hard } : {}) });
@@ -847,20 +923,78 @@ function chatLines(chat: PodaChatState, nowMs: number, width: number): Rows {
 	}
 	const cardWidth = Math.max(10, width - 4);
 	const proseWidth = Math.max(10, width - 2);
-	let prevKind: PodaChatEntry["kind"] | null = null;
+	const drawUser = (entry: PodaChatEntry): void => {
+		blank();
+		add(tintedRow("title", USER_BG, [], width), 2, false);
+		for (const paragraph of entry.text.split(/\r?\n/)) {
+			wrap(paragraph, cardWidth).forEach((piece, index) => {
+				add(tintedRow("title", USER_BG, [{ text: piece, color: "plain", bold: true }], width), 2, index > 0);
+			});
+		}
+		if (entry.held) wrap(HELD_TEXT[entry.held.state], cardWidth).forEach((piece, index) => add(tintedRow("title", USER_BG, [span(piece, entry.held!.state === "pending" || entry.held!.state === "unconfirmed" ? "warn" : "dim")], width), 2, index > 0));
+		add(tintedRow("title", USER_BG, [], width), 2, false);
+	};
+	const drawToolText = (text: string): void => {
+		let first = true;
+		for (const paragraph of text.split(/\r?\n/)) {
+			wrap(paragraph, Math.max(10, width - 4)).forEach((piece, index) => {
+				add([span(first ? "  ↳ " : "    ", first ? "brain" : "dim"), span(piece, "dim")], 4, index > 0);
+				first = false;
+			});
+		}
+	};
+	const drawToolGroup = (entries: readonly PodaChatEntry[], key: string): void => {
+		const calls: string[] = [];
+		let notes = 0;
+		let lastNote: string | null = null;
+		for (const entry of entries) {
+			for (const line of entry.text.split(/\r?\n/)) {
+				if (line.startsWith("· ")) {
+					notes += 1;
+					lastNote = line;
+				} else calls.push(line);
+			}
+		}
+		if (calls.length <= 1 && notes <= 1) {
+			for (const entry of entries) drawToolText(entry.text);
+			return;
+		}
+		const open = chat.openCalls?.includes(key) === true;
+		const header = callHeaderText(calls, notes);
+		const line = lines.length;
+		add([span(open ? "  ▾ " : "  ▸ ", "title"), span(cut(header, Math.max(0, width - 4)), "dim")], 2, false);
+		callHeaders.push({ line, key });
+		if (open) {
+			for (const entry of entries) for (const text of entry.text.split(/\r?\n/)) drawToolText(text);
+		} else if (lastNote !== null) drawToolText(lastNote);
+	};
+	const pending: PodaChatEntry[] = [];
+	const entries: PodaChatEntry[] = [];
 	for (const entry of chat.entries) {
+		if (entry.held?.state === "pending") pending.push(entry);
+		else entries.push(entry);
+	}
+	let prevKind: PodaChatEntry["kind"] | null = null;
+	const ordinals = new Map<string, number>();
+	for (let index = 0; index < entries.length; ) {
+		const entry = entries[index]!;
+		if (entry.kind === "tool") {
+			const turn = entry.turnId ?? "";
+			let end = index + 1;
+			while (end < entries.length && entries[end]!.kind === "tool" && (entries[end]!.turnId ?? "") === turn) end += 1;
+			const ordinal = ordinals.get(turn) ?? 0;
+			ordinals.set(turn, ordinal + 1);
+			if (prevKind !== "tool") blank();
+			drawToolGroup(entries.slice(index, end), `${turn}#${ordinal}`);
+			prevKind = "tool";
+			index = end;
+			continue;
+		}
 		const colors = CHAT_KINDS[entry.kind];
 		if (entry.kind === "user") {
-			blank();
-			add(tintedRow("title", USER_BG, [], width), 2, false);
-			for (const paragraph of entry.text.split(/\r?\n/)) {
-				wrap(paragraph, cardWidth).forEach((piece, index) => {
-					add(tintedRow("title", USER_BG, [{ text: piece, color: "plain", bold: true }], width), 2, index > 0);
-				});
-			}
-			if (entry.held) wrap(HELD_TEXT[entry.held.state], cardWidth).forEach((piece, index) => add(tintedRow("title", USER_BG, [span(piece, entry.held!.state === "pending" || entry.held!.state === "unconfirmed" ? "warn" : "dim")], width), 2, index > 0));
-			add(tintedRow("title", USER_BG, [], width), 2, false);
+			drawUser(entry);
 			prevKind = "user";
+			index += 1;
 			continue;
 		}
 		if (entry.kind === "error") {
@@ -871,18 +1005,7 @@ function chatLines(chat: PodaChatState, nowMs: number, width: number): Rows {
 				});
 			}
 			prevKind = "error";
-			continue;
-		}
-		if (entry.kind === "tool") {
-			if (prevKind !== "tool") blank();
-			let first = true;
-			for (const paragraph of entry.text.split(/\r?\n/)) {
-				wrap(paragraph, Math.max(10, width - 4)).forEach((piece, index) => {
-					add([span(first ? "  ↳ " : "    ", first ? "brain" : "dim"), span(piece, "dim")], 4, index > 0);
-					first = false;
-				});
-			}
-			prevKind = "tool";
+			index += 1;
 			continue;
 		}
 		if (entry.kind === "agent") {
@@ -892,6 +1015,7 @@ function chatLines(chat: PodaChatState, nowMs: number, width: number): Rows {
 				add([span("  ", "plain"), ...row.segments.map(markSpan)], 2, row.continues, row.hard);
 			}
 			prevKind = "agent";
+			index += 1;
 			continue;
 		}
 		// Metadata footer appended directly after an agent reply (empty `who`).
@@ -902,6 +1026,7 @@ function chatLines(chat: PodaChatState, nowMs: number, width: number): Rows {
 				});
 			}
 			prevKind = "system";
+			index += 1;
 			continue;
 		}
 		if (prevKind !== "system") blank();
@@ -914,6 +1039,7 @@ function chatLines(chat: PodaChatState, nowMs: number, width: number): Rows {
 			});
 		}
 		prevKind = "system";
+		index += 1;
 	}
 	if (chat.pending) {
 		blank();
@@ -921,7 +1047,8 @@ function chatLines(chat: PodaChatState, nowMs: number, width: number): Rows {
 		const size = chat.pending.bytes > 0 ? ` · ${(chat.pending.bytes / 1024).toFixed(1)} KB` : "";
 		add([span("  ● ", "agent"), span(chat.pending.slot, "agent"), span(`  trabajando… ${seconds} s${size}`, "dim")], 2, false);
 	}
-	return { lines, meta };
+	for (const entry of pending) drawUser(entry);
+	return { lines, meta, calls: callHeaders };
 }
 
 interface EditorCell {
@@ -933,7 +1060,7 @@ interface EditorCell {
 }
 
 interface EditorRow {
-	readonly cells: readonly EditorCell[];
+	readonly cells: EditorCell[];
 	readonly at: number;
 }
 
@@ -965,9 +1092,38 @@ function editorDisplay(editor: PodaEditor, width: number, maxRows: number, hidde
 		cells.push({ char, width: cellWidth, index, col: 2 + used, ...(boundary !== undefined ? { boundary } : {}) });
 		used += cellWidth;
 	};
+	const isSpace = (index: number): boolean => /\s/.test(source[index]!);
+	/** The columns of the word that starts here, with the cursor inside it; it stops counting once it cannot fit in a row. */
+	const wordWidth = (start: number): number => {
+		let total = 0;
+		for (let index = start; index < length && !isSpace(index) && total <= width; index++) {
+			if (index === at) total += 1;
+			for (const char of Array.from(cleanPodaText(source[index]!))) total += charWidth(char);
+		}
+		return total;
+	};
+	let hiddenSpaceCells: EditorCell[] | null = null;
 	for (let index = 0; index < length; index++) {
-		if (index === at) put("▌", 1, null, at);
+		const space = isSpace(index);
+		if (!space) hiddenSpaceCells = null;
+		// A word goes whole to the next row, unless it is longer than a row. Hidden text says nothing of where its words are.
+		if (!hidden && used > 0 && !space && (index === 0 || isSpace(index - 1))) {
+			const needed = wordWidth(index);
+			if (needed <= width && used + needed > width) pushRow();
+		}
 		const shown = hidden ? "•" : cleanPodaText(source[index]!);
+		const beforeUsed = used;
+		const beforeRows = rows.length;
+		if (index === at) put("▌", 1, null, at);
+		const cursorPushed = rows.length > beforeRows;
+		// Spaces that fall beyond the border are not drawn and belong to the row that ends, however many they are.
+		const shownSpace = !hidden && shown === " ";
+		if (shownSpace && (hiddenSpaceCells !== null || used + 1 > width || (cursorPushed && beforeUsed + 1 > width))) {
+			const target: EditorCell[] = hiddenSpaceCells ?? (cursorPushed ? rows[rows.length - 1]!.cells : cells);
+			target.push({ char: "", width: 0, index, col: 2 + width });
+			hiddenSpaceCells = target;
+			continue;
+		}
 		if (shown === "") cells.push({ char: "", width: 0, index, col: 2 + used });
 		else for (const char of Array.from(shown)) put(char, charWidth(char), index);
 	}
@@ -1019,7 +1175,7 @@ function inputRows(editor: PodaEditor, width: number, maxRows: number, hidden: b
 		const cellsOut: PodaEditorPaneCell[] = rowCells.map((cell) => ({ col: cell.col, width: cell.width, index: cell.index, ...(cell.boundary !== undefined ? { boundary: cell.boundary } : {}) }));
 		let min = Infinity;
 		let max = -Infinity;
-		for (const cell of rowCells) {
+		for (const cell of row.cells) {
 			if (cell.index === null) continue;
 			if (cell.index < min) min = cell.index;
 			if (cell.index > max) max = cell.index;
@@ -1171,7 +1327,7 @@ function viewerLines(viewer: PodaViewer, width: number): Rows {
 			meta.push({ text: plainLine(line), gutter: 0, continues: index > 0 });
 		});
 	}
-	return { lines, meta };
+	return { lines, meta, calls: [] };
 }
 
 function pickerLines(picker: PodaPicker, rows: number, actions: (PodaHitAction | null)[] = [], width = 80): (Line | { readonly line: Line; readonly selected: true })[] {
@@ -1257,7 +1413,7 @@ function chatScreen(state: PodaTerminalState, width: number, height: number, lay
 	const wanted = chat.inspector.fleetOpen ? Math.max(50, Math.floor(width * 0.4)) : Math.max(34, Math.floor(width * 0.3));
 	const sideWidth = chat.inspector.visible && width >= 100 ? Math.min(wanted, width - 52) : 0;
 	const mainWidth = width - sideWidth;
-	const rendered = inputRows(chat.editor, width - 8, Math.min(4, Math.max(1, height - 12)), chat.secretInput, chat.insights ? chat.suggestion : null, chat.selection);
+	const rendered = inputRows(chat.editor, width - 7, Math.min(4, Math.max(1, height - 12)), chat.secretInput, chat.insights ? chat.suggestion : null, chat.selection);
 	const typed = rendered.lines;
 	const cli = chat.clis.find((item) => item.name === chat.orchestrator.cli);
 	const scrolled = !chat.picker && !chat.viewer && (typeof chat.scrollBase === "number" || chat.scroll > 0);
@@ -1348,6 +1504,11 @@ function chatScreen(state: PodaTerminalState, width: number, height: number, lay
 		const baseTitle = `Terminal lista / ${chat.orchestrator.model}`;
 		const jumpHint = scrolled ? "  [↓ Al final · Fin/AvPág]" : "";
 		main = box(`${baseTitle}${jumpHint}`, visibleRows(all, first, rows, chat.selection, "chat", mainWidth - 4), mainWidth, bodyHeight);
+		for (const header of all.calls) {
+			if (header.line >= first && header.line < first + rows) {
+				layout.hits.push({ row: contentTop + header.line - first, col: 2, width: mainWidth - 4, action: { kind: "calls", key: header.key } });
+			}
+		}
 		if (scrolled) {
 			const labelCol = 2 + podaTextWidth(`${baseTitle}  `);
 			const labelWidth = podaTextWidth("[↓ Al final · Fin/AvPág]");
@@ -1362,7 +1523,7 @@ function chatScreen(state: PodaTerminalState, width: number, height: number, lay
 		const actions: (PodaHitAction | null)[] = [];
 		const lines = inspector(chat, state.nowMs, sideWidth - 4, rows, actions);
 		const meta = lines.map((line) => shownAs({ text: plainLine(line), gutter: 0, continues: false }, sideWidth - 4));
-		side = box("Inspector", visibleRows({ lines, meta }, 0, rows, chat.selection, "side", sideWidth - 4), sideWidth, bodyHeight);
+		side = box("Inspector", visibleRows({ lines, meta, calls: [] }, 0, rows, chat.selection, "side", sideWidth - 4), sideWidth, bodyHeight);
 		addHits(actions.slice(0, rows), contentTop, mainWidth + 2, sideWidth - 4);
 		layout.panes.push({ name: "side", top: contentTop, left: mainWidth + 2, width: sideWidth - 4, height: rows, first: 0, rows: meta });
 	}

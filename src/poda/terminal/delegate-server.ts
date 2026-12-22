@@ -6,6 +6,7 @@
  * looked at, collected or stopped on its own. Nothing else of idu-pi is exposed.
  */
 import { createHash, randomUUID } from "node:crypto";
+import { homedir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, opendirSync, openSync, readSync, realpathSync, rmSync, statSync, type Dirent } from "node:fs";
@@ -13,7 +14,8 @@ import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path
 import { getIduHome } from "../../config-defaults.js";
 import { safeGitEnv } from "../../git-safe.js";
 import { redactSecretsInText } from "../../security-scan.js";
-import { takesExtraMcps } from "../../worker-capsule.js";
+import { resolveWorkerMcpLaunch, takesExtraMcps } from "../../worker-capsule.js";
+import { MEMORIA_SERVER, memoriaLaunch } from "../memory/memoria-launch.js";
 import { filePodaProjectMemory } from "./project-memory.js";
 import { asksAboutConversations, recallText, wantsRecall, type PodaRememberedSession } from "./recall.js";
 import { cleanNotes, filePodaDelegationLedger, needHash, needKey, outcomeOf, wordHashes, type PodaDelegationLabel, type PodaDelegationLedger, type PodaDelegationRecord, type PodaShadowChoice, type PodaStoppedBy } from "./delegations.js";
@@ -22,8 +24,8 @@ import { PodaLineBuffer } from "./process-kill.js";
 import { idupiAgentPort, type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, type PodaAgentReply, type PodaArmarioTool, type PodaStopOutcome, resolvePodaAgent } from "./agents.js";
 import { within } from "./run-stop.js";
 import { takeUserInbox, type PodaTakenMessages, type PodaUserInbox } from "./user-inbox.js";
-import { armarioLine, attributeUse, chooseArmario, chooseSkills, needWords, observeTools, predictArmario, predictArmarioShadow, predictSkills, predictSkillsShadow, readArmario, recordArmario, type ArmarioRecord, type ArmarioShadow } from "./armario.js";
-import { readArmarioRequests, type ArmarioRequest } from "./armario-broker.js";
+import { armarioLine, attributeUse, chooseArmario, chooseSkills, needWords, observeTools, predictArmario, predictArmarioShadow, predictSkills, predictSkillsShadow, readArmario, recordArmario, type ArmarioPrediction, type ArmarioRecord, type ArmarioShadow } from "./armario.js";
+import { ArmarioBroker, readArmarioRequests, type ArmarioBrokerSpec, type ArmarioRequest } from "./armario-broker.js";
 import { logToolUsage, runActivity } from "./activity.js";
 import { recursiveDeleteWarnings } from "./delete-warning.js";
 import { namesInText, removalWarning, topLevelDeclarationName, type SnapshotNames } from "./removal-warning.js";
@@ -32,13 +34,15 @@ import { restoreParentEnv } from "./parent-env.js";
 import { accountWork, formatTokenAccount, type TokenAccount } from "./token-accounting.js";
 import { accountOfAgent, checkAccountLimit, measureDelegation, orchestratorAccountFromEnv, quotaAccountLines, QUOTA_LIST_TIMEOUT_MS, readAccountQuota, type QuotaReaderDeps } from "./limits.js";
 import { MANOS_ACTIONS, containedPath, manosEnabled, runManosAction, testInProgress } from "./manos.js";
+import { predictFiles, type PredictedFile } from "./need-prediction.js";
+import { addMochilaItem, readMochila, removeMochilaItem } from "./mochila.js";
 
 export { containedPath };
 
 export const PODA_DO_TOOL = Object.freeze({
 	name: "idu_do",
 	description:
-		"`look`: PODA shows a file or folder of the project at once, no agent. `need` with `agent`: an agent of the fleet does the whole task (it sees nothing else) and answers. `agent`: a slot (work-1), a role (work, audit, explore, design, arch, consult) or a CLI. With neither: the project and the agents. A clean agent can ask PODA's armario for servers, skills and instructions. `/manos`: edit/test.",
+		"`look`: PODA shows a file or folder of the project at once, no agent. `need` with `agent`: an agent of the fleet does the whole task (it sees nothing else) and answers. `need` alone: files, tools and memory that will help; send it again for more. `agent`: a slot (work-1), a role (work, audit, explore, design, arch, consult) or a CLI. With neither: the project, the agents and the quota left, yours too. A clean agent can ask PODA's armario for servers, skills and instructions; `armario` reads its tools, skills or instructions yourself. `action` `edit`, `undo` or `test`: you change a file or run a check of the project yourself.",
 	inputSchema: {
 		type: "object",
 		properties: {
@@ -50,9 +54,20 @@ export const PODA_DO_TOOL = Object.freeze({
 			skills: { type: "array", items: { type: "string" }, description: "Skills from PODA's armario to pass to the agent." },
 			context: { type: "string", description: "Optional short handoff context (repo state, prior decisions, constraints) sent separately from `need`." },
 			maxSeconds: { type: "number", description: "Optional time budget in seconds; cancels the delegation if exceeded." },
-			action: { type: "string", enum: ["start", "list", "check", "wait", "stop", "edit", "undo", "test"], description: "Without it, the call waits for the answer. `start`: sends `need` and gives a run id at once. `list`: the runs. `check`, `wait` (30 s at most) or `stop`: one `run`. `test` uses `run`." },
+			action: { type: "string", enum: ["start", "list", "check", "wait", "stop", "edit", "undo", "test", "add", "remove"], description: "Without it, the call waits for the answer. `start`: sends `need` and gives a run id at once. `list`: the runs. `check`, `wait` (30 s at most) or `stop`: one `run`. `test` uses `run`. `add`/`remove`: adds/removes an `armario` mochila item." },
 			run: { type: "string", description: "Run id, for `check`, `wait` and `stop`; script name for `test`." },
 			edit: { type: "object", properties: { file: { type: "string" }, old: { type: "string" }, new: { type: "string" } }, required: ["file", "old", "new"] },
+			armario: {
+				type: "object",
+				description: "Read the armario's skills, instructions or a read-only MCP tool yourself.",
+				properties: {
+					server: { type: "string" },
+					tool: { type: "string" },
+					arguments: { type: "object" },
+					skill: { type: "string" },
+					instructions: { type: "boolean" },
+				},
+			},
 		},
 	},
 });
@@ -92,6 +107,8 @@ const MIN_BUDGET_SECONDS = 5;
 const MAX_AUDIT_CHARS = 220;
 /** A run log is read up to here, from its end, to find the tools the agent called. */
 const MAX_LOG_BYTES = 20_000_000;
+/** What the orchestrator reads through the armario is redacted and cut to this. */
+const MAX_ARMARIO_RESULT_CHARS = 20_000;
 
 /** Where the armario keeps what it learns. Tests give their own. */
 export interface ArmarioStore {
@@ -181,6 +198,10 @@ export interface DelegateToolOptions {
 	readonly inbox?: PodaUserInbox;
 	/** Exact slots the user named in this turn's message, carried by PODA_DO_NAMED_SLOTS. */
 	readonly namedSlots?: readonly string[];
+	/** HTTPS addresses written by the user in this conversation, carried by PODA_DO_SOURCES. */
+	readonly sources?: readonly string[];
+	/** Test seam for how long adding a server waits to list its tools. */
+	readonly mochilaVerifyMs?: number;
 	/** Free quota readers and limit files, injectable for tests. */
 	readonly limits?: QuotaReaderDeps;
 	/** Percentage points spent this turn per account, when the caller keeps it. */
@@ -195,6 +216,27 @@ export interface DelegateToolOptions {
 	readonly beforeEditWrite?: (target: string) => void;
 	/** Shared while an approved direct test is running. */
 	readonly testing?: { count: number };
+	/** Prediction state per needKey in this turn: files served so far and armario names already shown. */
+	readonly needPredictions?: Map<string, NeedPredictionState>;
+	/** Predicted files already counted as a hit in this turn. */
+	readonly predictionHits?: Set<string>;
+	/** The armario broker the orchestrator uses itself, created on first use and closed with the turn. */
+	readonly armarioTurn?: ArmarioTurnState;
+}
+
+export interface ArmarioTurnState {
+	broker?: ArmarioBroker;
+	brokers?: Map<ArmarioBroker, { active: number; discarded: boolean }>;
+}
+
+export interface NeedPredictionState {
+	readonly files: readonly PredictedFile[];
+	served: number;
+	readonly shownTools: Set<string>;
+	/** Predicted paths really shown to the orchestrator or named in a hint to an agent: only these can be hits. */
+	readonly shownFiles: Set<string>;
+	calls: number;
+	recordedPredict: boolean;
 }
 
 /** The data floor now: a message of the user can raise it while the turn goes on, never lower it. */
@@ -206,6 +248,24 @@ export type DelegatedRun = AgentRun<DelegateToolResult>;
 export interface DelegateCallControl {
 	/** Aborted when the orchestrator cancels this call, and only this one. */
 	readonly signal?: AbortSignal;
+	/** The caller marks the answer once it really returns it (Pi does it after its own aborted check). */
+	readonly deferAnswerDelivery?: boolean;
+}
+
+/** The run whose whole answer a result carries, so that answerGiven is set only once that result is really delivered. */
+const answeredRuns = new WeakMap<object, DelegatedRun>();
+
+function answeredResult(result: DelegateToolResult, run: DelegatedRun): DelegateToolResult {
+	answeredRuns.set(result, run);
+	return result;
+}
+
+/** Marks the answer of the run carried by `result` as given. Called only after the result was really delivered. */
+export function markAnswerDelivered(result: DelegateToolResult): void {
+	const run = answeredRuns.get(result);
+	if (!run || !run.finished) return;
+	run.collected = true;
+	run.answerGiven = true;
 }
 
 interface AnsweredRequest {
@@ -243,6 +303,39 @@ function accountSpendOf(options: DelegateToolOptions): Map<string, number> {
 		fallbackAccountSpend.set(options, map);
 	}
 	return map;
+}
+
+const fallbackNeedPredictions = new WeakMap<DelegateToolOptions, Map<string, NeedPredictionState>>();
+function needPredictionsOf(options: DelegateToolOptions): Map<string, NeedPredictionState> {
+	if (options.needPredictions) return options.needPredictions;
+	let map = fallbackNeedPredictions.get(options);
+	if (!map) {
+		map = new Map();
+		fallbackNeedPredictions.set(options, map);
+	}
+	return map;
+}
+
+const fallbackPredictionHits = new WeakMap<DelegateToolOptions, Set<string>>();
+function predictionHitsOf(options: DelegateToolOptions): Set<string> {
+	if (options.predictionHits) return options.predictionHits;
+	let hits = fallbackPredictionHits.get(options);
+	if (!hits) {
+		hits = new Set();
+		fallbackPredictionHits.set(options, hits);
+	}
+	return hits;
+}
+
+const fallbackArmarioTurn = new WeakMap<DelegateToolOptions, ArmarioTurnState>();
+function armarioTurnOf(options: DelegateToolOptions): ArmarioTurnState {
+	if (options.armarioTurn) return options.armarioTurn;
+	let holder = fallbackArmarioTurn.get(options);
+	if (!holder) {
+		holder = {};
+		fallbackArmarioTurn.set(options, holder);
+	}
+	return holder;
 }
 
 interface AccountActivityState {
@@ -418,12 +511,236 @@ export function isCodeFile(path: string): boolean {
 	return CODE_EXTENSIONS.has(extname(path).toLowerCase());
 }
 
+/** A direct record of what PODA predicted or did itself, without need text or file contents. */
+function directEntry(
+	options: DelegateToolOptions,
+	fields: { readonly direct: NonNullable<PodaDelegationRecord["direct"]>; readonly ok: boolean; readonly asked?: string; readonly file?: string; readonly predicted?: readonly string[] },
+): PodaDelegationRecord {
+	return {
+		v: 1,
+		at: new Date().toISOString(),
+		kind: "direct",
+		parent: options.parent ?? null,
+		asked: fields.asked ?? "",
+		slot: null,
+		words: [],
+		needHash: "",
+		files: 0,
+		labels: [],
+		direct: fields.direct,
+		ok: fields.ok,
+		...(fields.file ? { file: fields.file } : {}),
+		...(fields.predicted ? { predicted: [...fields.predicted] } : {}),
+	};
+}
+
+function projectRelativePath(workingDir: string, file: unknown): string | null {
+	if (typeof file !== "string") return null;
+	const raw = file.trim();
+	if (!raw) return null;
+	if (isAbsolute(raw) || /^[A-Za-z]:[\\/]/.test(raw)) {
+		const from = relative(resolve(workingDir), resolve(raw));
+		if (!from || from.startsWith("..") || isAbsolute(from)) return null;
+		return from.replace(/\\/g, "/");
+	}
+	const rel = raw.replace(/\\/g, "/").replace(/^\.\//, "");
+	return rel.startsWith("../") ? null : rel;
+}
+
+function predictedPathsOf(options: DelegateToolOptions): Set<string> {
+	const paths = new Set<string>();
+	for (const state of needPredictionsOf(options).values()) for (const path of state.shownFiles) paths.add(path);
+	return paths;
+}
+
+/** Records only the predicted paths that were really shown (or named in an agent hint). */
+function recordPredictedPaths(options: DelegateToolOptions, state: NeedPredictionState, files: readonly PredictedFile[]): void {
+	if (files.length === 0) return;
+	for (const file of files) state.shownFiles.add(file.path.toLowerCase());
+	state.recordedPredict = true;
+	recordQuietly(options.ledger, directEntry(options, { direct: "predict", ok: true, predicted: files.map((file) => file.path) }));
+}
+
+/** The first use in this turn of a file PODA predicted, for learning whether the prediction helps. */
+function recordPredictionHit(options: DelegateToolOptions, file: unknown): void {
+	const rel = projectRelativePath(options.workingDir, file);
+	if (!rel) return;
+	const lower = rel.toLowerCase();
+	if (!predictedPathsOf(options).has(lower)) return;
+	const hits = predictionHitsOf(options);
+	if (hits.has(lower)) return;
+	hits.add(lower);
+	recordQuietly(options.ledger, directEntry(options, { direct: "hit", file: rel, ok: true }));
+}
+
+/** The prediction of this need in this turn, or a new one; remembered so the same need can ask for more. */
+async function predictionStateFor(options: DelegateToolOptions, need: string, signal?: AbortSignal): Promise<NeedPredictionState> {
+	const states = needPredictionsOf(options);
+	const key = needKey(need);
+	const known = states.get(key);
+	if (known) return known;
+	const files = signal?.aborted ? [] : await predictFiles({ workingDir: options.workingDir, need, history: pastOf(options), ...(signal ? { signal } : {}) });
+	// An aborted prediction is not cached.
+	if (signal?.aborted) return { files: [], served: 0, shownTools: new Set(), shownFiles: new Set(), calls: 0, recordedPredict: false };
+	const state: NeedPredictionState = { files, served: 0, shownTools: new Set(), shownFiles: new Set(), calls: 0, recordedPredict: false };
+	states.set(key, state);
+	return state;
+}
+
+function lookPathOf(raw: string): string {
+	const queryAt = raw.indexOf("?");
+	const path = queryAt > 0 ? raw.slice(0, queryAt) : raw;
+	return path.replace(/:\d+(?:-\d+)?$/, "");
+}
+
+function unionArmario(options: DelegateToolOptions, agents: readonly PodaAgentInfo[]): { readonly harnesses: readonly string[]; readonly servers: readonly string[]; readonly skills: readonly string[] } {
+	const harnesses = [...new Set(agents.map((agent) => agent.harness))];
+	if (harnesses.length === 0) harnesses.push("pi");
+	const servers = new Set<string>();
+	for (const harness of harnesses) for (const name of offerOf(options.port, harness)) servers.add(name);
+	let skills: string[] = [];
+	try {
+		skills = [...new Set(options.port.skills?.(options.workingDir) ?? [])];
+	} catch {
+		skills = [];
+	}
+	return {
+		harnesses,
+		servers: [...servers].sort((a, b) => a.localeCompare(b)),
+		skills: skills.sort((a, b) => a.localeCompare(b)),
+	};
+}
+
+function bestArmarioPredictions(params: {
+	readonly words: readonly string[];
+	readonly harnesses: readonly string[];
+	readonly servers: readonly string[];
+	readonly skills: readonly string[];
+	readonly history: readonly ArmarioRecord[];
+}): { readonly servers: readonly ArmarioPrediction[]; readonly skills: readonly ArmarioPrediction[] } {
+	const servers = new Map<string, ArmarioPrediction>();
+	const skills = new Map<string, ArmarioPrediction>();
+	const keep = (map: Map<string, ArmarioPrediction>, prediction: ArmarioPrediction): void => {
+		const key = prediction.server.toLowerCase();
+		const previous = map.get(key);
+		if (!previous || prediction.p > previous.p || (prediction.p === previous.p && prediction.evidence > previous.evidence)) map.set(key, prediction);
+	};
+	for (const harness of params.harnesses) {
+		for (const prediction of predictArmario({ words: params.words, offer: params.servers, harness, history: params.history })) keep(servers, prediction);
+		for (const prediction of predictSkills({ words: params.words, skills: params.skills, harness, history: params.history })) keep(skills, prediction);
+	}
+	return { servers: [...servers.values()], skills: [...skills.values()] };
+}
+
+const toolKey = (kind: "server" | "skill", name: string): string => `${kind}:${name.toLowerCase()}`;
+const toolUse = (kind: "server" | "skill", name: string): string => `${kind} ${name} (armario {"${kind}":"${name}"})`;
+
+function toolsForNeed(
+	need: string,
+	options: DelegateToolOptions,
+	agents: readonly PodaAgentInfo[],
+	state: NeedPredictionState,
+	firstCall: boolean,
+	predictedFiles: readonly PredictedFile[],
+): { readonly lines: readonly string[]; readonly remaining: number } {
+	const { harnesses, servers, skills } = unionArmario(options, agents);
+	const words = needWords(need);
+	let history: readonly ArmarioRecord[] = [];
+	try {
+		history = (options.armario ?? defaultArmarioStore).history();
+	} catch {
+		history = [];
+	}
+	const best = bestArmarioPredictions({ words, harnesses, servers, skills, history });
+	const predictedServers = chooseArmario(best.servers, []).predicted;
+	const predictedSkills = chooseSkills(best.skills);
+	const codegraph = servers.find((name) => name.toLowerCase() === "codegraph");
+	const aboutCode =
+		predictedFiles.some((file) => isCodeFile(file.path)) ||
+		/\b(?:code|c[oó]digo|function|funci[oó]n|class|clase|refactor|bug|error|fix|arregla|arreglar|implementa|implement|edit|edita|file|archivo|test|tests|prueba|pruebas|compila|build|typescript|javascript)\b/i.test(need);
+	if (codegraph && aboutCode && existsSync(join(options.workingDir, ".codegraph")) && !predictedServers.some((name) => name.toLowerCase() === "codegraph")) predictedServers.unshift(codegraph);
+	const all = [...servers.map((name) => ({ kind: "server" as const, name })), ...skills.map((name) => ({ kind: "skill" as const, name }))];
+	const lines: string[] = [];
+	if (firstCall) {
+		const wanted = [...predictedServers.map((name) => ({ kind: "server" as const, name })), ...predictedSkills.map((name) => ({ kind: "skill" as const, name }))].filter((item) => !state.shownTools.has(toolKey(item.kind, item.name)));
+		if (wanted.length > 0) {
+			for (const item of wanted) state.shownTools.add(toolKey(item.kind, item.name));
+			lines.push(`Tools: ${wanted.map((item) => toolUse(item.kind, item.name)).join(", ")}`);
+		} else lines.push("Tools: none predicted.");
+	} else {
+		const rest = all.filter((item) => !state.shownTools.has(toolKey(item.kind, item.name)));
+		if (rest.length > 0) {
+			for (const item of rest) state.shownTools.add(toolKey(item.kind, item.name));
+			const restServers = rest.filter((item) => item.kind === "server").map((item) => item.name);
+			const restSkills = rest.filter((item) => item.kind === "skill").map((item) => item.name);
+			const parts = [...(restServers.length ? [`servers ${restServers.join(", ")}`] : []), ...(restSkills.length ? [`skills ${restSkills.join(", ")}`] : [])];
+			lines.push(`Tools: ${parts.join("; ")} (use armario with server/tool/arguments or skill)`);
+		} else lines.push("Tools: no more servers or skills.");
+	}
+	return { lines, remaining: all.filter((item) => !state.shownTools.has(toolKey(item.kind, item.name))).length };
+}
+
+/** `{need}` without an agent: what will help, most useful first, without the whole table of agents. */
+async function answerNeedWithoutAgent(need: string, options: DelegateToolOptions, agents: readonly PodaAgentInfo[], control: DelegateCallControl): Promise<DelegateToolResult> {
+	const recall = recallFor(need, options);
+	if (recall && options.recalled) options.recalled.at ??= Date.now();
+	if (control.signal?.aborted) return text("Cancelled.", true);
+	const status = await statusOf(options, agents);
+	const state = await predictionStateFor(options, need, control.signal);
+	if (control.signal?.aborted) return text("Cancelled.", true);
+	const first = state.calls === 0;
+	state.calls += 1;
+	const batch = state.files.slice(state.served, state.served + 6);
+	state.served += batch.length;
+	const lines: string[] = [`Project: ${options.workingDir}`, ...(options.conversation ? [`This conversation: ${options.conversation}`] : [])];
+	if (batch.length > 0) {
+		lines.push("Files:", ...batch.map((file) => `  ${file.path}:${file.line} — ${redactSecretsInText(file.reason)}`));
+		// Only what was really shown is recorded as predicted.
+		recordPredictedPaths(options, state, batch);
+	} else lines.push(state.served === 0 ? "Files: none predicted." : "Files: no more predicted files.");
+	const tools = toolsForNeed(need, options, agents, state, first, state.files);
+	lines.push(...tools.lines);
+	if (recall) lines.push("", recall);
+	const best = status.standings ? bestByRole(agents.map((agent) => agent.slot), status.standings) : [];
+	if (best.length > 0) lines.push("", "Best by role:", ...best);
+	if (status.accountLines?.length) lines.push("", ...status.accountLines);
+	if (manosEnabled(options)) lines.push("", "You decide: small and clear, do it yourself with edit/test (it spends your account); long, or your account is low, work-*.");
+	const filesLeft = state.served < state.files.length;
+	lines.push(
+		"",
+		state.calls > 1 && !filesLeft && tools.remaining === 0
+			? "Nothing more is predicted for this need. Send an explore agent to look further."
+			: "If this is not enough, send the same `need` again for more.",
+	);
+	return text(lines.join("\n"));
+}
+
 /** Slots named in this turn, from the environment list (never the user's message text). */
 export function namedSlotsFromEnv(env: NodeJS.ProcessEnv = process.env): string[] {
 	return (env.PODA_DO_NAMED_SLOTS ?? "")
 		.split(",")
 		.map((slot) => slot.trim().toLowerCase())
 		.filter((slot) => /^[a-z0-9][a-z0-9_-]*$/.test(slot));
+}
+
+/** Addresses the user wrote in this conversation, carried by PODA_DO_SOURCES as a JSON array (a URL may contain commas). */
+export function sourcesFromEnv(env: NodeJS.ProcessEnv = process.env): string[] {
+	const raw = env.PODA_DO_SOURCES;
+	if (!raw) return [];
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		if (!Array.isArray(parsed)) return [];
+		return [
+			...new Set(
+				parsed
+					.filter((source): source is string => typeof source === "string")
+					.map((source) => source.trim())
+					.filter(Boolean),
+			),
+		].slice(0, 50);
+	} catch {
+		return [];
+	}
 }
 
 /** Cheap git status map of path -> porcelain line, or null when git cannot answer. */
@@ -845,7 +1162,7 @@ function requestStop(run: DelegatedRun, why: NonNullable<DelegatedRun["stopping"
  * The answer of a run, for a call that waits for it. A call that is cancelled stops the agent only when it was the last one that
  * wanted it; a wait that ends before the agent leaves it working, to be collected later.
  */
-async function answerOf(run: DelegatedRun, until: WaitLimits): Promise<DelegateToolResult> {
+async function answerOf(run: DelegatedRun, until: WaitLimits & { readonly collapseFinished?: boolean }): Promise<DelegateToolResult> {
 	run.waiters += 1;
 	const end = await waitForRun(run, until);
 	run.waiters -= 1;
@@ -854,8 +1171,10 @@ async function answerOf(run: DelegatedRun, until: WaitLimits): Promise<DelegateT
 		return text("Cancelled.", true);
 	}
 	if (run.finished) {
-		run.collected = true;
-		return run.finished;
+		if (until.collapseFinished === true && run.answerGiven && !run.stoppedByUser) {
+			return text(`${run.id} (${run.who}) finished; its answer was already given above. \`check\` gives it whole.`);
+		}
+		return answeredResult(run.finished, run);
 	}
 	run.kept = true;
 	// Every call that waits ends, not only the one that carries the message: a CLI goes on when it has all its results.
@@ -889,9 +1208,12 @@ async function stopAgain(run: DelegatedRun): Promise<void> {
 
 async function stopRun(run: DelegatedRun, options: DelegateToolOptions, signal?: AbortSignal): Promise<DelegateToolResult> {
 	if (run.finished && run.outcome !== "unconfirmed") {
-		const said = run.collected ? "" : `\n\n${run.finished.content[0]?.text ?? ""}`;
+		const givesAnswer = !run.collected;
+		const answer = givesAnswer ? (run.finished.content[0]?.text ?? "") : "";
+		const said = givesAnswer ? `\n\n${answer}` : "";
 		run.collected = true;
-		return text(`${run.id} ${run.outcome === "stopped" ? `was already stopped${byUser(run)}` : "had already finished: nothing was stopped"}.${said}`);
+		const result = text(`${run.id} ${run.outcome === "stopped" ? `was already stopped${byUser(run)}` : "had already finished: nothing was stopped"}.${said}`);
+		return answer ? answeredResult(result, run) : result;
 	}
 	if (run.finished) {
 		// Its stop was not confirmed before: tried again, and what is known of it brought up to date.
@@ -904,9 +1226,14 @@ async function stopRun(run: DelegatedRun, options: DelegateToolOptions, signal?:
 	}
 	run.collected = true;
 	const said = run.finished?.content[0]?.text ?? "";
-	if (run.outcome === "stopped") return text(`${run.id} stopped${byUser(run)}.\n\n${said}`);
-	if (run.outcome === "unconfirmed") return text(`${run.id}: stop NOT confirmed.\n\n${said}`, true);
-	return text(`${run.id} had already finished: nothing was stopped.\n\n${said}`);
+	const result =
+		run.outcome === "stopped"
+			? text(`${run.id} stopped${byUser(run)}.\n\n${said}`)
+			: run.outcome === "unconfirmed"
+				? text(`${run.id}: stop NOT confirmed.\n\n${said}`, true)
+				: text(`${run.id} had already finished: nothing was stopped.\n\n${said}`);
+	// Delivered, this stop gives the answer: the next wait is the short line. An unconfirmed stop did not give it.
+	return said && run.outcome !== "unconfirmed" ? answeredResult(result, run) : result;
 }
 
 const byUser = (run: DelegatedRun): string => (run.stoppedByUser ? " by the user" : "");
@@ -938,11 +1265,190 @@ async function endAllRuns(options: DelegateToolOptions): Promise<void> {
 			if (run.outcome === "unconfirmed" && left() > 0) await new Promise((resume) => setTimeout(resume, Math.min(CLOSE_PAUSE_MS, left())));
 		}
 	};
-	await Promise.allSettled([...(options.runs?.values() ?? [])].map(end));
+	await Promise.allSettled([...(options.runs?.values() ?? [])].map(end).concat(closeArmarioTurn(options)));
 }
 
 const RUN_ACTIONS = new Set(["list", "check", "wait", "stop"]);
 const isEmpty = (value: unknown): boolean => value === undefined || value === null || value === "" || (Array.isArray(value) && value.length === 0);
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+function writerBusyHere(options: DelegateToolOptions): boolean {
+	if ((options.writing?.count ?? 0) > 0) return true;
+	const busy = options.busy;
+	if (!busy || busy.size === 0) return false;
+	let agents: readonly PodaAgentInfo[];
+	try {
+		agents = options.port.list(options.workingDir);
+	} catch {
+		return true;
+	}
+	return [...busy.entries()].some(([slot, count]) => count > 0 && agents.some((agent) => agent.slot === slot && agent.canWrite));
+}
+
+/** `add` and `remove` of PODA's mochila, from the `armario` object: `{ server or skill, arguments }`. */
+async function runMochilaAction(action: "add" | "remove", input: Record<string, unknown>, options: DelegateToolOptions, control: DelegateCallControl): Promise<DelegateToolResult> {
+	const request = input.armario;
+	const record = isRecord(request) ? request : {};
+	const serverName = typeof record.server === "string" ? record.server.trim() : "";
+	const skillName = typeof record.skill === "string" ? record.skill.trim() : "";
+	const name = serverName || skillName;
+	const done = (result: DelegateToolResult, ok: boolean): DelegateToolResult => {
+		recordQuietly(options.ledger, directEntry(options, { direct: action, asked: name, ok }));
+		return result;
+	};
+	if (!options.clean) return done(text(`\`${action}\` only works for a clean orchestrator.`, true), false);
+	if (!manosEnabled(options)) return done(text("Direct actions are off: the user can turn them on with /manos in PODA.", true), false);
+	const extra = Object.keys(input).filter((key) => key !== "action" && key !== "armario" && !isEmpty(input[key]));
+	if (extra.length > 0) return done(text(`\`${action}\` takes only \`armario\`: ${extra.join(", ")} not expected.`, true), false);
+	if (!isRecord(request)) return done(text(`\`${action}\` needs \`armario\`: { "server": "name", "arguments": {...} } or { "skill": "name", "arguments": {...} }.`, true), false);
+	if (serverName && skillName) return done(text("`armario` takes either `server` or `skill`, not both.", true), false);
+	if (!name) return done(text(`\`${action}\` needs a server or skill name in \`armario\`.`, true), false);
+	if (action === "remove") {
+		const result = removeMochilaItem(name);
+		if (!result.ok) {
+			const said =
+				result.reason === "broken"
+					? "PODA's mochila file cannot be read, so nothing was removed and it was not overwritten."
+					: result.reason === "invalid-name"
+						? "That name is not valid."
+						: `"${name}" is not in PODA's mochila: your own CLI configuration is not touched.`;
+			return done(text(said, true), false);
+		}
+		const folder = result.folder ?? "";
+		return done(text(`Removed "${result.item?.name ?? name}" from PODA's mochila. Its files stay in ${folder}; the user's CLI configuration files were not changed. Agents started from now on will not get it.`), true);
+	}
+	if (!serverName && !skillName) return done(text("`add` needs `server` or `skill` in `armario`.", true), false);
+	const kind: "server" | "skill" = skillName ? "skill" : "server";
+	const args = record.arguments === undefined ? {} : record.arguments;
+	if (!isRecord(args)) return done(text("`armario.arguments` must be an object with `source` (and, for a server, `command`, `args`, `env`).", true), false);
+	const source = typeof args.source === "string" ? args.source.trim() : "";
+	const result = await addMochilaItem({
+		kind,
+		name,
+		source,
+		authorizedTexts: [...(options.sources ?? []), ...(options.inbox?.messages() ?? [])],
+		arguments: args,
+		workingDir: options.workingDir,
+		signal: control.signal,
+		closed: () => options.closed?.value === true,
+		...(options.mochilaVerifyMs !== undefined ? { verifyTimeoutMs: options.mochilaVerifyMs } : {}),
+		writerBusy: writerBusyHere(options),
+		testRunning: testInProgress(options),
+	});
+	return done(text(result.text, result.isError), result.ok);
+}
+
+/** The orchestrator reading the armario itself, read-only, with a broker created once per turn and closed with it. */
+async function useArmario(input: Record<string, unknown>, options: DelegateToolOptions, control: DelegateCallControl): Promise<DelegateToolResult> {
+	if (!options.clean) return text("`armario` only works for a clean orchestrator.", true);
+	const combined = ["need", "agent", "look", "action"].filter((name) => !isEmpty(input[name]));
+	if (combined.length > 0) return text(`\`armario\` cannot be combined with ${combined.join(", ")}.`, true);
+	const request = input.armario;
+	if (typeof request !== "object" || request === null || Array.isArray(request)) return text("`armario` must be an object with server, tool, arguments, skill or instructions.", true);
+	if (control.signal?.aborted) return text("Cancelled.", true);
+	if (options.closed?.value) return text("The orchestrator is gone: nothing was started.", true);
+	let agents: readonly PodaAgentInfo[];
+	try {
+		agents = options.port.list(options.workingDir);
+	} catch (err) {
+		return text(`Could not read the fleet: ${err instanceof Error ? err.message : String(err)}`, true);
+	}
+	const { harnesses, servers } = unionArmario(options, agents);
+	const holder = armarioTurnOf(options);
+	const brokers = (holder.brokers ??= new Map());
+	let broker = holder.broker;
+	if (!broker) {
+		const spec: ArmarioBrokerSpec = { harness: harnesses[0] ?? "pi", homeDir: homedir(), workingDir: options.workingDir, logPath: "", servers, suggested: [], readOnly: true };
+		const launchOf = (server: string) => {
+			if (server.toLowerCase() === MEMORIA_SERVER) return memoriaLaunch(options.workingDir);
+			for (const harness of harnesses) {
+				const launch = resolveWorkerMcpLaunch(harness, server);
+				if (launch) return launch;
+			}
+			return null;
+		};
+		broker = new ArmarioBroker(spec, launchOf);
+		holder.broker = broker;
+		brokers.set(broker, { active: 0, discarded: false });
+	}
+	const active = broker;
+	const stat = brokers.get(active) ?? { active: 0, discarded: false };
+	brokers.set(active, stat);
+	stat.active += 1;
+	let released = false;
+	const release = (): void => {
+		if (released) return;
+		released = true;
+		stat.active -= 1;
+		if (stat.discarded && stat.active === 0) {
+			brokers.delete(active);
+			if (holder.broker === active) delete holder.broker;
+			void active.close().catch(() => undefined);
+		}
+	};
+	const discard = (): void => {
+		// A closed broker is never reused by a later call.
+		stat.discarded = true;
+		if (holder.broker === active) delete holder.broker;
+	};
+	type ArmarioOutcome = { readonly content: readonly { readonly type: string; readonly text: string }[]; readonly isError?: boolean };
+	let outcome: ArmarioOutcome | "aborted";
+	try {
+		if (!control.signal) outcome = await active.call(request);
+		else if (control.signal.aborted) return text("Cancelled.", true);
+		else {
+			outcome = await new Promise<ArmarioOutcome | "aborted">((resolve, reject) => {
+				const abort = (): void => {
+					cleanup();
+					// Discard it so no later call reuses it; close only when no other call is still using it.
+					discard();
+					release();
+					resolve("aborted");
+				};
+				const cleanup = (): void => control.signal?.removeEventListener("abort", abort);
+				control.signal?.addEventListener("abort", abort, { once: true });
+				active.call(request).then(
+					(result) => {
+						cleanup();
+						resolve(result as ArmarioOutcome);
+					},
+					(err: unknown) => {
+						cleanup();
+						reject(err);
+					},
+				);
+			});
+		}
+		if (outcome === "aborted") return text("Cancelled.", true);
+		const raw = outcome.content[0]?.text ?? "";
+		const safe = redactSecretsInText(raw).slice(0, MAX_ARMARIO_RESULT_CHARS);
+		const record = request as Record<string, unknown>;
+		const skill = typeof record.skill === "string" ? record.skill.trim() : "";
+		const server = typeof record.server === "string" ? record.server.trim() : "";
+		const tool = typeof record.tool === "string" ? record.tool.trim() : "";
+		const asked = skill ? `skill:${skill}` : server ? (tool ? `${server}:${tool}` : server) : record.instructions === true ? "instructions:project" : "catalog";
+		recordQuietly(options.ledger, directEntry(options, { direct: "armario", asked, ok: outcome.isError !== true }));
+		return text(safe, outcome.isError === true);
+	} finally {
+		release();
+	}
+}
+
+/** Closes the armario broker of this turn, once, when the turn or server ends. */
+async function closeArmarioTurn(options: DelegateToolOptions): Promise<void> {
+	const holder = armarioTurnOf(options);
+	const current = holder.broker;
+	const all = new Set<ArmarioBroker>([...(holder.brokers?.keys() ?? []), ...(current ? [current] : [])]);
+	delete holder.broker;
+	for (const stat of holder.brokers?.values() ?? []) stat.discarded = true;
+	holder.brokers = new Map();
+	if (all.size === 0) return;
+	try {
+		await Promise.allSettled([...all].map((broker) => broker.close()));
+	} catch {
+		// A broker that could not close its children leaves nothing else to wait for.
+	}
+}
 
 /** `list`, `check`, `wait` and `stop`: about agents already started. They start nothing and need nothing of the fleet. */
 async function controlRuns(action: string, input: Record<string, unknown>, options: DelegateToolOptions, control: DelegateCallControl): Promise<DelegateToolResult> {
@@ -953,9 +1459,12 @@ async function controlRuns(action: string, input: Record<string, unknown>, optio
 	const run = options.runs?.get(id);
 	if (!run) return text(`${id ? `There is no run ${id} in this turn` : `\`${action}\` needs \`run\``}. An agent ends with the turn that started it.\n${runList(options)}`, true);
 	// One that the user stopped is told whole, whatever the orchestrator asks of it.
-	if (action === "check" && !(run.finished && run.stoppedByUser)) return text(describeRun(run, Date.now(), true));
+	if (action === "check" && !(run.finished && run.stoppedByUser)) {
+		if (run.finished !== null) return answeredResult(run.finished, run);
+		return text(describeRun(run, Date.now(), true));
+	}
 	if (action === "stop") return stopRun(run, options, control.signal);
-	return answerOf(run, { ...control, ...inboxOf(options), ms: options.waits?.waitMs ?? WAIT_MS });
+	return answerOf(run, { ...control, ...inboxOf(options), ms: options.waits?.waitMs ?? WAIT_MS, collapseFinished: true });
 }
 
 const inboxOf = (options: DelegateToolOptions): Pick<WaitLimits, "inbox"> => (options.inbox ? { inbox: options.inbox } : {});
@@ -987,26 +1496,42 @@ export interface DelegateAnswer {
 /** Runs one call of the tool and gives with its result what the user wrote meanwhile. Never throws. */
 export async function answerDelegateCall(args: unknown, options: DelegateToolOptions, control: DelegateCallControl = {}): Promise<DelegateAnswer> {
 	const plain = await runDelegateCall(args, options, control).catch((err: unknown) => text(err instanceof Error ? err.message : String(err), true));
+	const answeredRun = answeredRuns.get(plain);
 	const result = plain.content.some((part) => part.text.includes(USER_MARK)) ? { ...plain, content: plain.content.map((part) => ({ ...part, text: part.text.replaceAll(USER_MARK, "[an agent or a file wrote here a line that imitates PODA]") })) } : plain;
 	// A call that was cancelled has no result, and without the orchestrator nobody reads it: the messages wait.
 	const carried = control.signal?.aborted || options.closed?.value ? null : (options.inbox?.take() ?? null);
-	return { result: carried ? withUserMessages(result, carried, options) : result, carried };
+	const final = carried ? withUserMessages(result, carried, options) : result;
+	if (answeredRun) answeredRuns.set(final, answeredRun);
+	return { result: final, carried };
 }
 
 /** The same, for whoever gets the result in this process. Never throws. */
 export async function callDelegateTool(args: unknown, options: DelegateToolOptions, control: DelegateCallControl = {}): Promise<DelegateToolResult> {
-	return (await answerDelegateCall(args, options, control)).result;
+	const result = (await answerDelegateCall(args, options, control)).result;
+	if (!control.deferAnswerDelivery && !control.signal?.aborted && !options.closed?.value) markAnswerDelivered(result);
+	return result;
 }
 
 async function runDelegateCall(args: unknown, options: DelegateToolOptions, control: DelegateCallControl): Promise<DelegateToolResult> {
 	const input = typeof args === "object" && args !== null && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
 	const action = isEmpty(input.action) ? null : input.action;
+	const inWorker = process.env.IDU_WORKER === "true";
+	if (action === "add" || action === "remove") {
+		if (inWorker) return text("`add` and `remove` are not available inside a worker of idu-pi.", true);
+		return runMochilaAction(action, input, options, control);
+	}
+	if (input.armario !== undefined) return useArmario(input, options, control);
 	if (typeof action === "string" && MANOS_ACTIONS.has(action)) {
+		if (inWorker) return text("Direct actions are not available inside a worker of idu-pi.", true);
 		const reply = await runManosAction(action, input, options, control.signal);
+		if (action === "edit" && !reply.isError && typeof input.edit === "object" && input.edit !== null && !Array.isArray(input.edit)) {
+			const file = (input.edit as Record<string, unknown>).file;
+			if (typeof file === "string") recordPredictionHit(options, file);
+		}
 		return text(reply.text, reply.isError);
 	}
 	if (typeof action === "string" && RUN_ACTIONS.has(action)) return controlRuns(action, input, options, control);
-	if (action !== null && action !== "start") return text("`action` must be start, list, check, wait, stop, edit, undo or test.", true);
+	if (action !== null && action !== "start") return text("`action` must be start, list, check, wait, stop, edit, undo, test, add or remove.", true);
 	if (!isEmpty(input.run)) return text("`run` goes with `action`: check, wait or stop.", true);
 	const inBackground = action === "start";
 	if (inBackground && !options.runs) return text("`start` is not available here: send the request without `action`.", true);
@@ -1022,14 +1547,17 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	if (input.look !== undefined) {
 		if (agentRef) return text("`look` is answered by PODA, not by an agent: send it without `agent`.", true);
 		if (typeof input.look !== "string" || !input.look.trim()) return text("`look` must be a path inside the project ('.' is the project).", true);
-		return lookAt(options.workingDir, input.look.trim());
+		const looked = lookAt(options.workingDir, input.look.trim());
+		if (looked.isError !== true) recordPredictionHit(options, lookPathOf(input.look.trim()));
+		return looked;
 	}
 	if (!agentRef) {
+		if (need) return answerNeedWithoutAgent(need, options, agents, control);
 		const recall = need ? recallFor(need, options) : null;
 		if (recall && options.recalled) options.recalled.at ??= Date.now();
 		const status = await statusOf(options, agents);
 		return text(
-			[`Project: ${options.workingDir}`, ...projectSnapshot(options.workingDir), ...(options.conversation ? [`This conversation: ${options.conversation}`] : []), ...(recall ? ["", recall] : []), "", agentTable(agents, options.clean ? options.port : undefined, status), ...(manosEnabled(options) ? ["", "small change: do it yourself with edit/test; long: work-*"] : [])].join("\n"),
+			[`Project: ${options.workingDir}`, ...projectSnapshot(options.workingDir), ...(options.conversation ? [`This conversation: ${options.conversation}`] : []), ...(recall ? ["", recall] : []), "", agentTable(agents, options.clean ? options.port : undefined, status), ...(manosEnabled(options) ? ["", "You decide: small and clear, do it yourself with edit/test (it spends your account); long, or your account is low, work-*."] : [])].join("\n"),
 		);
 	}
 	const ledger = { record: (entry: PodaDelegationRecord): void => recordQuietly(options.ledger, entry) };
@@ -1136,8 +1664,13 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	const shadowChoice = armario ? chooseArmario(predictArmarioShadow({ words, offer, harness: found.agent.harness, history, slot: found.agent.slot }), canonicalAsked) : { predicted: [], delivered: [] };
 	const shadowSkills = armario ? [...new Set([...canonicalSkills, ...chooseSkills(predictSkillsShadow({ words, skills: availableSkills, harness: found.agent.harness, history, slot: found.agent.slot }))])] : [];
 	const shadow: ArmarioShadow | undefined = armario ? { delivered: shadowChoice.predicted, skills: shadowSkills } : undefined;
+	// Servers of the mochila are never handed directly: chosen ones are only announced in the armario.
+	const mochilaServers = new Set(readMochila().filter((item) => item.kind === "server").map((item) => item.name.toLowerCase()));
+	const mochilaChosen = choice.delivered.filter((name) => mochilaServers.has(name.toLowerCase()));
 	// The armario tool: what was not handed over, the agent can still ask for while it works.
-	const tool = armario ? armarioTool({ armario, port: options.port, harness: found.agent.harness, slot: found.agent.slot, workingDir: options.workingDir, delivered: choice.delivered, words, history, readOnly: !canWrite, explicitSkills: canonicalSkills }) : null;
+	const tool = armario
+		? armarioTool({ armario, port: options.port, harness: found.agent.harness, slot: found.agent.slot, workingDir: options.workingDir, delivered: choice.delivered, words, history, readOnly: !canWrite, explicitSkills: canonicalSkills, suggestedServers: mochilaChosen })
+		: null;
 
 	// The same request to an agent that reads, sent this turn: its answer, without starting another. Copies sent together all
 	// wait for the one that runs and get its answer; when none did, the first copy sent after the answer gets it too. The copy
@@ -1165,15 +1698,34 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	}
 	if (control.signal?.aborted) return text("Cancelled before it started.", true);
 	if (options.closed?.value) return text("The orchestrator is gone: nothing was started.", true);
-
 	const started = options.started ?? { count: 0 };
 	if ((options.active?.size ?? 0) >= MAX_AT_ONCE) return text(`Too many delegations at once (${MAX_AT_ONCE}). Wait for one to finish.`, true);
 	if (started.count >= MAX_PER_TURN) return text(`This turn already started ${MAX_PER_TURN} delegations. Answer with what you have.`, true);
+	let guessSuffix = "";
+	let hint: { readonly state: NeedPredictionState; readonly files: readonly PredictedFile[] } | null = null;
+	if (options.clean && (inside as string[]).length === 0) {
+		const state = await predictionStateFor(options, need, control.signal);
+		// The prediction waited: the call may have been cancelled or the turn ended while it ran.
+		if (control.signal?.aborted) return text("Cancelled before it started.", true);
+		if (options.closed?.value) return text("The orchestrator is gone: nothing was started.", true);
+		if (canWrite && testInProgress(options)) return text("A test is running right now: start the agent when it finishes.", true);
+		const named = state.files.filter((file) => file.strong).slice(0, 4);
+		if (named.length > 0) {
+			hint = { state, files: named };
+			guessSuffix = `\n\nPODA's guess of where to look (it may be wrong): ${named.map((file) => file.path).join(", ")}`;
+		}
+	}
+	if ((options.active?.size ?? 0) >= MAX_AT_ONCE) return text(`Too many delegations at once (${MAX_AT_ONCE}). Wait for one to finish.`, true);
+	if (started.count >= MAX_PER_TURN) return text(`This turn already started ${MAX_PER_TURN} delegations. Answer with what you have.`, true);
 	started.count += 1;
+	// For a hint to the agent, only the files named in the hint are recorded as predicted.
+	if (hint) recordPredictedPaths(options, hint.state, hint.files);
+	for (const file of inside as string[]) recordPredictionHit(options, file);
 	const run = startRun({
 		options,
 		found: found.agent,
 		need: handoffContext ? `[Context]\n${handoffContext}\n\n[Task]\n${need}` : need,
+		...(guessSuffix ? { guessSuffix } : {}),
 		inside: inside as string[],
 		choice,
 		tool,
@@ -1364,6 +1916,8 @@ async function runAgent(params: {
 	readonly agents: readonly PodaAgentInfo[];
 	readonly byRole: boolean;
 	readonly maxSeconds?: number;
+	/** One short line with the files PODA predicts, appended to the task sent to the agent. */
+	readonly guessSuffix?: string;
 	readonly record: (fields: { readonly labels: PodaDelegationLabel[]; readonly run: Partial<PodaDelegationRecord> }) => void;
 	readonly unstarted: () => void;
 	readonly signal?: AbortSignal;
@@ -1403,6 +1957,13 @@ async function runAgent(params: {
 	let beforeQuota: Awaited<ReturnType<typeof checkAccountLimit>>["before"] = null;
 	let limitNote = "";
 	let quotaDeadline = 0;
+	const beforeStartFail = (message: string): DelegateToolResult => {
+		if (registeredAccount && activityToken) unregisterAccountRun(activity, registeredAccount, activityToken);
+		registeredAccount = null;
+		release();
+		params.unstarted();
+		return text(message, true);
+	};
 	const decide = async (): Promise<string | null> => {
 		let blockedMessage: string | null = null;
 		if (account) {
@@ -1468,25 +2029,16 @@ async function runAgent(params: {
 		}
 	}
 	if (params.signal?.aborted || options.closed?.value) {
-		if (registeredAccount && activityToken) unregisterAccountRun(activity, registeredAccount, activityToken);
-		registeredAccount = null;
-		release();
-		params.unstarted();
-		return text(params.signal?.aborted ? "Cancelled before it started." : "The orchestrator is gone: nothing was started.", true);
+		return beforeStartFail(params.signal?.aborted ? "Cancelled before it started." : "The orchestrator is gone: nothing was started.");
 	}
-	if (params.writes && testInProgress(options)) {
-		if (registeredAccount && activityToken) unregisterAccountRun(activity, registeredAccount, activityToken);
-		registeredAccount = null;
-		release();
-		params.unstarted();
-		return text("A test is running right now: start the agent when it finishes.", true);
-	}
+	if (params.writes && testInProgress(options)) return beforeStartFail("A test is running right now: start the agent when it finishes.");
+	const sendText = `${need}${params.guessSuffix ?? ""}`;
 
 	let call: PodaAgentCall;
 	try {
 		call = options.port.send({
 		slot: found.agent.slot,
-		text: need,
+		text: sendText,
 		sessionId: null,
 		clean: options.clean,
 		workingDir: options.workingDir,
@@ -1766,6 +2318,7 @@ function armarioTool(params: {
 	readonly history: readonly ArmarioRecord[];
 	readonly readOnly: boolean;
 	readonly explicitSkills?: readonly string[];
+	readonly suggestedServers?: readonly string[];
 }): PodaArmarioTool | null {
 	if (!params.port.brokerable || !params.armario.requestLog || !takesExtraMcps(params.harness)) return null;
 	try {
@@ -1774,7 +2327,14 @@ function armarioTool(params: {
 		const skills = params.port.skills?.(params.workingDir) ?? [];
 		const predicted = chooseSkills(predictSkills({ words: params.words, skills, harness: params.harness, history: params.history, slot: params.slot }));
 		const suggested = [...new Set([...(params.explicitSkills ?? []), ...predicted])];
-		return { harness: params.harness, servers, suggested, logPath: params.armario.requestLog(), readOnly: params.readOnly };
+		return {
+			harness: params.harness,
+			servers,
+			suggested,
+			...(params.suggestedServers?.length ? { suggestedServers: [...params.suggestedServers] } : {}),
+			logPath: params.armario.requestLog(),
+			readOnly: params.readOnly,
+		};
 	} catch {
 		return null;
 	}
@@ -1798,8 +2358,11 @@ function learnFromRun(params: {
 	// Another CLI may have taken the run without some of them: only what the capsule got could be used. A port that does
 	// not say what the capsule got leaves every one of them unknown.
 	const confirmed = params.reply.delivered !== undefined;
+	const brokeredMochila = new Set(readMochila().filter((item) => item.kind === "server").map((item) => item.name.toLowerCase()));
 	const got = new Set((params.reply.delivered ?? params.choice.delivered).map((name) => name.toLowerCase()));
-	const delivered = params.choice.delivered.filter((name) => got.has(name.toLowerCase()));
+	// A mochila server never arrives in the capsule: it is offered in the armario and asked for by the agent there.
+	const mochilaOffered = params.choice.delivered.filter((name) => brokeredMochila.has(name.toLowerCase()));
+	const delivered = params.choice.delivered.filter((name) => !brokeredMochila.has(name.toLowerCase()) && got.has(name.toLowerCase()));
 	let requests: readonly ArmarioRequest[] = [];
 	if (params.tool && params.armario.takeRequests) {
 		try {
@@ -1839,7 +2402,7 @@ function learnFromRun(params: {
 	const shadowSomething = (shadow?.delivered.length ?? 0) > 0 || (shadow?.skills.length ?? 0) > 0;
 	// A run that got nothing, asked nothing and was suggested nothing teaches nothing, unless the shadow predictor would
 	// have handed something over: that comparison is kept, without changing a word of what the orchestrator sees.
-	const quiet = delivered.length === 0 && requests.length === 0 && suggestedSkills.length === 0;
+	const quiet = delivered.length === 0 && mochilaOffered.length === 0 && requests.length === 0 && suggestedSkills.length === 0;
 	if (quiet && !shadowSomething) return brokered ? "armario: nothing handed over or asked for" : "";
 	try {
 		params.armario.record({
@@ -1847,7 +2410,7 @@ function learnFromRun(params: {
 			slot: params.slot,
 			harness: params.harness,
 			words: params.words,
-			offered: params.offer,
+			offered: [...new Set([...params.offer, ...mochilaOffered])],
 			predicted,
 			asked: params.asked.filter((name) => !lowerPredicted.has(name.toLowerCase())),
 			delivered,
@@ -1862,7 +2425,11 @@ function learnFromRun(params: {
 		// Not learning from one run is better than losing its answer.
 	}
 	if (quiet) return brokered ? "armario: nothing handed over or asked for" : "";
-	const dropped = params.choice.delivered.filter((name) => !deliveredLower.has(name.toLowerCase()));
+	const dropped = params.choice.delivered.filter((name) => {
+		const lower = name.toLowerCase();
+		if (brokeredMochila.has(lower) || deliveredLower.has(lower)) return false;
+		return true;
+	});
 	const line = armarioLine({ delivered, used: seen.used, unknown, requested, readSkills, instructions });
 	return dropped.length ? `${line}; not available on ${params.harness}: ${dropped.join(", ")}` : line;
 }
@@ -1882,7 +2449,7 @@ export function podaConversationName(env: NodeJS.ProcessEnv): string {
 
 /** The loop of the server: one JSON object a line, in and out. Resolves when the input is over and its agents were stopped, or its limit passed. */
 export function runDelegateServer(io: { readonly input: NodeJS.ReadableStream; readonly output: NodeJS.WritableStream; readonly options: DelegateToolOptions }): Promise<void> {
-	const options: DelegateToolOptions = { ...io.options, active: new Set<PodaAgentCall>(), runs: new Map(), started: { count: 0 }, recalled: { at: null, needs: new Map<string, number>() }, busy: new Map(), answered: new Map(), closed: { value: false }, writing: { count: 0 }, testing: io.options.testing ?? { count: 0 }, accountSpend: io.options.accountSpend ?? new Map<string, number>() };
+	const options: DelegateToolOptions = { ...io.options, active: new Set<PodaAgentCall>(), runs: new Map(), started: { count: 0 }, recalled: { at: null, needs: new Map<string, number>() }, busy: new Map(), answered: new Map(), closed: { value: false }, writing: { count: 0 }, testing: io.options.testing ?? { count: 0 }, accountSpend: io.options.accountSpend ?? new Map<string, number>(), needPredictions: io.options.needPredictions ?? new Map(), predictionHits: io.options.predictionHits ?? new Set(), armarioTurn: io.options.armarioTurn ?? {} };
 	const send = (message: object, left?: (err?: Error | null) => void): void => void io.output.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`, left);
 	// The orchestrator may be gone while an agent is still being stopped: an answer that nobody reads must not end the server.
 	io.output.on("error", () => {});
@@ -1904,15 +2471,38 @@ export function runDelegateServer(io: { readonly input: NodeJS.ReadableStream; r
 				const cancel = new AbortController();
 				const id = request.id ?? null;
 				if (id !== null) calls.set(id, cancel);
+				let awaitingWrite = false;
 				try {
 					// Whatever goes wrong, a request that waits gets an answer: without one the orchestrator would wait for ever.
 					const { result, carried } = await answerDelegateCall(request.params?.arguments, options, { signal: cancel.signal });
 					// A request that was cancelled gets no answer.
-					if (cancel.signal.aborted || request.id === undefined) return carried?.release();
+					if (cancel.signal.aborted || request.id === undefined) {
+						carried?.release();
+						return;
+					}
 					// That the pipe took it says nothing of who reads it: the screen waits for the receipt.
-					return send({ id: request.id, result }, (err) => (err ? carried?.release() : undefined));
+					awaitingWrite = true;
+					try {
+						send({ id: request.id, result }, (err) => {
+							try {
+								if (err) {
+									carried?.release();
+									return;
+								}
+								// The answer counts as given only after the response was sent and the request was not cancelled.
+								if (!cancel.signal.aborted) markAnswerDelivered(result);
+							} finally {
+								if (id !== null && calls.get(id) === cancel) calls.delete(id);
+							}
+						});
+					} catch (err) {
+						awaitingWrite = false;
+						carried?.release();
+						throw err;
+					}
 				} finally {
-					if (id !== null && calls.get(id) === cancel) calls.delete(id);
+					// A response already handed to the pipe stays registered until its write callback runs.
+					if (!awaitingWrite && id !== null && calls.get(id) === cancel) calls.delete(id);
 				}
 			}
 			case "notifications/cancelled":
@@ -1948,7 +2538,9 @@ export function runDelegateServer(io: { readonly input: NodeJS.ReadableStream; r
 		const leave = (): void => {
 			if (leaving) return;
 			leaving = true;
-			// The orchestrator is gone: what it started does not keep spending, and nothing more starts.
+			// Calls in flight are cancelled first; what it started does not keep spending, and nothing more starts.
+			for (const call of calls.values()) call.abort();
+			calls.clear();
 			const all = stopAllRuns(options).then(() => Promise.all(pending));
 			void within(all, (options.waits?.closeMs ?? CLOSE_MS) + CLOSE_PAUSE_MS).then(() => finish(), () => finish());
 		};
@@ -1958,9 +2550,18 @@ export function runDelegateServer(io: { readonly input: NodeJS.ReadableStream; r
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+	if (process.env.IDU_WORKER === "true") {
+		console.error("PODA no abre idu_do dentro de un trabajador de idu-pi (regla de un solo orquestador).");
+		process.exit(2);
+	}
 	// Before anything starts: the agents get the user's environment, not the clean orchestrator's.
 	restoreParentEnv();
 	const inbox = takeUserInbox();
+	// Read once and removed from the environment so that no agent started from here inherits them.
+	const sources = sourcesFromEnv(process.env);
+	const manos = process.env.PODA_DO_MANOS === "1";
+	delete process.env.PODA_DO_SOURCES;
+	delete process.env.PODA_DO_MANOS;
 	const workingDir = process.env.PODA_DO_CWD || process.cwd();
 	const parent = `poda-terminal:${process.env.PODA_TERMINAL_ID ?? "unknown"}:${process.env.PODA_TURN_ID ?? "unknown"}`;
 	void runDelegateServer({
@@ -1976,7 +2577,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 			memory: { recent: () => filePodaProjectMemory(workingDir).recent?.() ?? [], current: { cli: process.env.PODA_ORCH_CLI, id: process.env.PODA_ORCH_SESSION } },
 			ledger: filePodaDelegationLedger(),
 			namedSlots: namedSlotsFromEnv(process.env),
-			manos: process.env.PODA_DO_MANOS === "1",
+			sources,
+			manos,
 			...(inbox ? { inbox } : {}),
 		},
 	}).then(() => process.exit(0));

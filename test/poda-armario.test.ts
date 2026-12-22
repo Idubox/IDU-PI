@@ -190,8 +190,8 @@ function armarioPort(sent: { slot: string; resources?: readonly string[] }[], lo
 }
 
 test("armario in idu_do: it hands over what it predicts, takes what the orchestrator asks for, says what was used and learns", async () => {
-	assert.deepEqual(Object.keys(PODA_DO_TOOL.inputSchema.properties), ["look", "need", "agent", "files", "resources", "skills", "context", "maxSeconds", "action", "run", "edit"]);
-	assert.ok(PODA_DO_TOOL.description.length < 400);
+	assert.deepEqual(Object.keys(PODA_DO_TOOL.inputSchema.properties), ["look", "need", "agent", "files", "resources", "skills", "context", "maxSeconds", "action", "run", "edit", "armario"]);
+	assert.ok(PODA_DO_TOOL.description.length < 650);
 	const sent: { slot: string; resources?: readonly string[] }[] = [];
 	const { port, store } = armarioPort(sent, `{"type":"tool_use","part":{"tool":"codegraph_codegraph_explore"}}`);
 	const options = { port, workingDir: "C:/proyecto", clean: true, armario: store };

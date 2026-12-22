@@ -13,7 +13,7 @@
  */
 import { createHash } from "node:crypto";
 import { idupiAgentPort, type PodaAgentCall, type PodaAgentPort } from "./agents.js";
-import { callDelegateTool, namedSlotsFromEnv, PODA_DO_TOOL, podaConversationName, podaDoTool, stopAllRuns, type DelegateToolOptions } from "./delegate-server.js";
+import { callDelegateTool, markAnswerDelivered, namedSlotsFromEnv, PODA_DO_TOOL, podaConversationName, podaDoTool, sourcesFromEnv, stopAllRuns, type DelegateToolOptions } from "./delegate-server.js";
 import { filePodaProjectMemory } from "./project-memory.js";
 import { filePodaDelegationLedger } from "./delegations.js";
 import { takeUserInbox } from "./user-inbox.js";
@@ -368,6 +368,11 @@ function neutral(payload: unknown): unknown {
 export default function podaIduDoExtension(pi: PiApi, _context?: unknown, port: PodaAgentPort = idupiAgentPort()): void {
 	const env = process.env;
 	const inbox = takeUserInbox(env);
+	// Read once and removed from the environment so that no agent started from here inherits them.
+	const sources = sourcesFromEnv(env);
+	const manos = env.PODA_DO_MANOS === "1";
+	delete env.PODA_DO_SOURCES;
+	delete env.PODA_DO_MANOS;
 	const expectedPrompt = env.PODA_PROMPT_SHA256 ?? "";
 	const resumed = env.PODA_RESUMED === "1";
 	const options: DelegateToolOptions = {
@@ -387,9 +392,13 @@ export default function podaIduDoExtension(pi: PiApi, _context?: unknown, port: 
 		answered: new Map(),
 		writing: { count: 0 },
 		testing: { count: 0 },
+		needPredictions: new Map(),
+		predictionHits: new Set(),
+		armarioTurn: {},
 		ledger: filePodaDelegationLedger(),
 		namedSlots: namedSlotsFromEnv(env),
-		manos: env.PODA_DO_MANOS === "1",
+		sources,
+		manos,
 		...(inbox ? { inbox } : {}),
 	};
 	const doDescription = podaDoTool({ workingDir: options.workingDir }).description;
@@ -402,9 +411,11 @@ export default function podaIduDoExtension(pi: PiApi, _context?: unknown, port: 
 		parameters: PODA_DO_TOOL.inputSchema,
 		async execute(_id: string, params: unknown, signal?: AbortSignal) {
 			// The signal is of this call: it stops the agent that this call waits for. The rest end with the session.
-			const result = await callDelegateTool(params, options, signal ? { signal } : {});
+			const result = await callDelegateTool(params, options, { ...(signal ? { signal } : {}), deferAnswerDelivery: true });
 			const text = result.content.map((part) => part.text).join("\n");
 			if (result.isError) throw new Error(text);
+			// The answer counts as given only after a return that was not aborted.
+			if (!signal?.aborted) markAnswerDelivered(result);
 			return { content: [{ type: "text", text }], details: {} };
 		},
 	});

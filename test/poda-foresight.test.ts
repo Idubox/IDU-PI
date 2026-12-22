@@ -49,7 +49,8 @@ const say = (result: { content: readonly { text: string }[] }) => result.content
 test("foresight: the listing says which agents have no quota, which work now and how many delegations the turn has left", async () => {
 	const { options, finish } = setup({ blocked: ["explore-2"] });
 	const running = callDelegateTool({ need: "mira el README", agent: "explore-1" }, options);
-	const listed = say(await callDelegateTool({ need: "arregla el basurero de la burbuja" }, options));
+	// With no need at all the listing carries the agents, their state and the turn's budget.
+	const listed = say(await callDelegateTool({}, options));
 	assert.doesNotMatch(listed, /escritura|not allowed/, "agents that write are there to be used: nobody is asked first");
 	assert.match(listed, /This turn can still start 11 of 12 delegations, at most 4 at once\./);
 	assert.match(listed, /explore-1 .* · reads · working now/);

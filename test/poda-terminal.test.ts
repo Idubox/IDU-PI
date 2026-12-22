@@ -583,7 +583,7 @@ test("PODA terminal: / and @ show what there is with a short description, filter
 	assert.deepEqual(h.chat().menu!.items.map((item) => item.value), PODA_COMMANDS.map(([command]) => command));
 	assert.ok(h.chat().menu!.items.every((item) => item.detail.length > 3));
 	await h.type("mo");
-	assert.deepEqual(h.chat().menu!.items.map((item) => item.value), ["/modelo"]);
+	assert.deepEqual(h.chat().menu!.items.map((item) => item.value), ["/modelo", "/mochila"]);
 	await h.app.press("\x7f", { name: "backspace" });
 	await h.app.press("\x7f", { name: "backspace" });
 	await h.app.press(undefined, { name: "down" });
@@ -1410,8 +1410,8 @@ test("PODA terminal: idu_do lists the agents without one, and with one runs it a
 	const calls: { slot: string; text: string; clean: boolean; contextFiles?: readonly string[] }[] = [];
 	const options = { port: fakePort(calls), workingDir: "C:/proyecto", clean: true, allowWrite: true };
 	assert.equal(PODA_DO_TOOL.name, "idu_do");
-	assert.deepEqual(Object.keys(PODA_DO_TOOL.inputSchema.properties), ["look", "need", "agent", "files", "resources", "skills", "context", "maxSeconds", "action", "run", "edit"]);
-	assert.ok(PODA_DO_TOOL.description.length < 400, "the one tool that the orchestrator carries stays small");
+	assert.deepEqual(Object.keys(PODA_DO_TOOL.inputSchema.properties), ["look", "need", "agent", "files", "resources", "skills", "context", "maxSeconds", "action", "run", "edit", "armario"]);
+	assert.ok(PODA_DO_TOOL.description.length < 650, "the one tool that the orchestrator carries stays small");
 	const list = await callDelegateTool({}, options);
 	assert.equal(list.isError, undefined);
 	assert.match(list.content[0]!.text, /work-1\s+opencode\s+deepseek · max · writes · ready\n/);
@@ -1474,6 +1474,8 @@ test("PODA terminal: the server of idu_do answers the handshake, several calls a
 	send({ id: 5, method: "tools/call", params: { name: "otra", arguments: {} } });
 	send({ id: 6, method: "no/existe" });
 	send({ id: 7, method: "ping" });
+	// A clean delegation predicts files first, so answers arrive within the bound rather than at once.
+	for (let n = 0; n < 150 && !lines.some((line) => line.id === 4); n++) await new Promise((resume) => setTimeout(resume, 20));
 	await settle();
 	const byId = (id: number) => lines.find((line) => line.id === id) as { result?: { content?: { text: string }[]; tools?: { name: string }[]; serverInfo?: { name: string } }; error?: { code: number } } | undefined;
 	assert.equal(byId(1)!.result!.serverInfo!.name, "idu-pi");
@@ -1825,7 +1827,9 @@ test("PODA terminal: agents that write go straight to work, files stay in the pr
 	const active = new Set<PodaAgentCall>();
 	const hangingPort = { list: () => AGENTS, send: (): PodaAgentCall => { const call = { cancel: () => {}, done: new Promise<PodaAgentReply>(() => {}) }; hung.push(call); return call; } };
 	const pending = [1, 2, 3, 4].map(() => callDelegateTool({ need: "x", agent: "explore-1" }, { port: hangingPort, workingDir: base.workingDir, clean: true, active }));
-	await new Promise((resume) => setTimeout(resume, 20));
+	// The prediction of a clean delegation is bounded, so the four starts may take a short while to arrive.
+	const untilFour = Date.now() + 3_000;
+	while (active.size < 4 && Date.now() < untilFour) await new Promise((resume) => setTimeout(resume, 20));
 	assert.equal(active.size, 4);
 	const fifth = await callDelegateTool({ need: "x", agent: "explore-1" }, { port: hangingPort, workingDir: base.workingDir, clean: true, active });
 	assert.match(fifth.content[0]!.text, /Too many delegations at once \(4\)/);
@@ -3804,6 +3808,33 @@ test("PODA terminal: user messages render as tinted cards, tool lines group quie
 	}
 });
 
+test("PODA terminal: consecutive tool calls of one turn fold into a header that opens and closes with a click", async () => {
+	const h = harness();
+	await h.say("haz algo");
+	await h.orchestrate({ text: "listo" }, "idu_do: wait work-1\nidu_do: wait work-2\n· piensa: primera\n· piensa: última");
+	const frame = plain(h.draw());
+	assert.match(frame, /▸ 2 llamadas · 2 esperas · 2 pensamientos/);
+	assert.match(frame, /↳ · piensa: última/);
+	assert.doesNotMatch(frame, /↳ idu_do:|piensa: primera/);
+	for (const line of frame.split("\n")) assert.equal(podaTextWidth(line), 150);
+	const key = `${h.asked[0]!.turnId}#0`;
+	const hit = () => h.app.layout.hits.find((candidate) => candidate.action.kind === "calls" && (candidate.action as { key: string }).key === key)!;
+	const closedHit = hit();
+	await h.mouse("press", closedHit.row, closedHit.col + 1);
+	h.draw();
+	assert.deepEqual(h.chat().openCalls, [key]);
+	assert.equal(h.chat().selection, null, "pressing the header starts no selection");
+	const open = plain(h.draw());
+	assert.match(open, /▾ 2 llamadas · 2 esperas · 2 pensamientos/);
+	assert.match(open, /↳ idu_do: wait work-1/);
+	assert.match(open, /↳ · piensa: primera/);
+	const openedHit = hit();
+	assert.equal(openedHit.row, closedHit.row, "the header does not move when opening");
+	await h.mouse("press", openedHit.row, openedHit.col + 1);
+	h.draw();
+	assert.deepEqual(h.chat().openCalls, []);
+});
+
 test("PODA terminal: bottom strip splits left controls from right context/cache telemetry, and lastStepCacheTokens parses CLI cache reads", async () => {
 	assert.equal(lastStepCacheTokens('{"part":{"type":"step-finish","tokens":{"input":1000,"cache":{"read":170000}}}}'), 170000);
 	assert.equal(lastStepCacheTokens('{"type":"assistant","message":{"usage":{"input_tokens":500,"cache_read_input_tokens":4500}}}'), 4500);
@@ -4020,10 +4051,10 @@ test("PODA terminal: mouse selection in the editor maps screen cells to characte
 	assert.ok(editorPane().height >= 2, "the text wrapped to more than one row");
 	await mouseView("press", editorPane().top, editorPane().left + 2);
 	await mouseView("drag", editorPane().top + 1, editorPane().left + 4);
-	assert.deepEqual(h.chat().selection, { pane: "editor", anchor: 0, focus: 55 });
+	assert.deepEqual(h.chat().selection, { pane: "editor", anchor: 0, focus: 56 });
 	await mouseView("release", editorPane().top + 1, editorPane().left + 4);
 	await h.settle();
-	assert.equal(h.fake.copied.at(-1), long.slice(0, 55));
+	assert.equal(h.fake.copied.at(-1), long.slice(0, 56));
 
 	// Dragging backwards selects the same text.
 	await reset();
@@ -4068,10 +4099,68 @@ test("PODA terminal: mouse selection in the editor maps screen cells to characte
 	assert.equal(editorPane().height, 4, "only four rows fit around the cursor");
 	await mouseView("press", editorPane().top, editorPane().left + 2);
 	await mouseView("drag", editorPane().top + 1, editorPane().left + 2);
-	assert.deepEqual(h.chat().selection, { pane: "editor", anchor: 104, focus: 157 });
+	assert.deepEqual(h.chat().selection, { pane: "editor", anchor: 106, focus: 160 });
 	await mouseView("release", editorPane().top + 1, editorPane().left + 2);
 	await h.settle();
-	assert.equal(h.fake.copied.at(-1), veryLong.slice(104, 157));
+	assert.equal(h.fake.copied.at(-1), veryLong.slice(106, 160));
+
+	// Whole-word wrap: the space where the row breaks is not drawn.
+	await reset();
+	const wrapped = "palabra ".repeat(6) + "corta otro";
+	await h.type(wrapped);
+	drawView();
+	const wrapPane = editorPane();
+	const shownRows = wrapPane.rows.map((row) => row.text.trim());
+	assert.equal(wrapPane.height, 2, `two rows: ${JSON.stringify(shownRows)}`);
+	assert.ok(shownRows[0]!.endsWith("corta"), `row 1 ends with corta: ${JSON.stringify(shownRows)}`);
+	assert.equal(shownRows[1], "otro", `row 2 is otro: ${JSON.stringify(shownRows)}`);
+	// Selecting row 2 copies only "otro".
+	const wrapRow2 = editorPane().top + 1;
+	await mouseView("press", wrapRow2, editorPane().left + 2);
+	await mouseView("drag", wrapRow2, editorPane().left + 6);
+	await mouseView("release", wrapRow2, editorPane().left + 6);
+	await h.settle();
+	assert.equal(h.fake.copied.at(-1), "otro");
+	// Selecting from "corta" to the end keeps the space where it breaks.
+	await mouseView("press", editorPane().top, editorPane().left + 50);
+	await mouseView("drag", wrapRow2, editorPane().left + 6);
+	await mouseView("release", wrapRow2, editorPane().left + 6);
+	await h.settle();
+	assert.equal(h.fake.copied.at(-1), "corta otro");
+
+	// A word longer than a row is still split.
+	await reset();
+	const longWord = "x".repeat(70);
+	await h.type(longWord);
+	drawView();
+	const longRows = editorPane().rows.map((row) => row.text.trim().replace(/^❯\s*/, ""));
+	assert.equal(editorPane().height, 2, "the long word wrapped to two rows");
+	assert.equal(longRows.join(""), longWord, "the long word is split without losing anything");
+
+	// The cursor in a word that jumps goes with it.
+	await reset();
+	const width = longRows[0]!.length;
+	const jumps = "a".repeat(Math.max(1, width - 3)) + " bb";
+	await h.type(jumps);
+	for (let n = 0; n < 2; n++) await h.app.press(undefined, { name: "left" });
+	drawView();
+	const cursorRow = editorPane().editor!.rows.findIndex((row) => row.cells.some((cell) => cell.index === null));
+	assert.equal(cursorRow, 1, "the cursor is on the row the word jumped to");
+	assert.deepEqual(
+		editorPane().editor!.rows[1]!.cells.filter((cell) => cell.index !== null).map((cell) => cell.index),
+		[width - 2, width - 1],
+		"the whole word is on the row with the cursor",
+	);
+
+	// Hidden text shows as bullets and does not depend on where the spaces are.
+	const hiddenRows = (text: string): string[] => {
+		const layout = newPodaLayout();
+		const lines = renderPodaTerminal({ ...h.app.state, chat: { ...h.app.state.chat, secretInput: true, editor: { text, cursor: text.length } } }, view, layout);
+		return plain(lines).split("\n").filter((line) => line.includes("•"));
+	};
+	const spaced = "palabra ".repeat(6) + "corta otro";
+	assert.deepEqual(hiddenRows(spaced), hiddenRows("x".repeat(spaced.length)), "hidden wrapping ignores spaces");
+	assert.match(hiddenRows(spaced).join("\n"), /•{20,}/);
 
 	// Empty editor with the suggestion marker: there is no text to select.
 	await reset();
@@ -4083,6 +4172,105 @@ test("PODA terminal: mouse selection in the editor maps screen cells to characte
 	await mouseView("release", editorPane().top, editorPane().left + 10);
 	await h.settle();
 	assert.equal(h.fake.copied.length, before);
+});
+
+test("PODA terminal: spaces beyond the editor border stay hidden in the row that ends, remain selectable and do not lose the cursor", async () => {
+	const h = harness();
+	const view = { width: 60, height: 30 } as const;
+	const drawView = () => {
+		h.app.screenSize = view;
+		return renderPodaTerminal(h.app.state, view, h.app.layout);
+	};
+	const mouseView = async (kind: PodaMouseEvent["kind"], row: number, col: number) => {
+		h.app.mouse({ kind, row, col, button: 0, shift: false });
+		await h.settle();
+		drawView();
+	};
+	const reset = async () => void (await h.app.press(undefined, { name: "escape" }));
+	const editorPane = () => h.app.layout.panes.find((pane) => pane.name === "editor")!;
+	const assertFits = () => {
+		const pane = editorPane();
+		for (const row of pane.rows) assert.ok(podaTextWidth(row.text) <= pane.width, `row is wider than the box: ${JSON.stringify(row.text)}`);
+	};
+	const textWidth = 53;
+	const base = "a".repeat(textWidth);
+
+	// One space at the end, at the border: hidden in the first row, cursor at the start of the next one.
+	await reset();
+	const one = `${base} `;
+	await h.type(one);
+	const frame = drawView();
+	assert.ok(frame.every((line) => podaTextWidth(plain([line])) === view.width));
+	let pane = editorPane();
+	let geometry = pane.editor!;
+	assert.equal(geometry.rows.length, 2);
+	assert.deepEqual([geometry.rows[0]!.start, geometry.rows[0]!.end], [0, textWidth + 1], "the hidden space belongs to the row that ends");
+	const cursorCell = geometry.rows[1]!.cells.find((cell) => cell.index === null);
+	assert.ok(cursorCell, "the cursor is on the next row");
+	assert.equal(cursorCell!.boundary, textWidth + 1);
+	assertFits();
+	// Selecting up to the end of the row includes the hidden space.
+	await mouseView("press", pane.top, pane.left + 2);
+	await mouseView("drag", pane.top, pane.left + pane.width - 1);
+	await mouseView("release", pane.top, pane.left + pane.width - 1);
+	await h.settle();
+	assert.equal(h.fake.copied.at(-1), one);
+
+	// Two spaces at the break before a word: both belong to the row that ends and the next row starts with the word.
+	await reset();
+	const two = `${base}  b`;
+	await h.type(two);
+	drawView();
+	pane = editorPane();
+	geometry = pane.editor!;
+	assert.equal(geometry.rows.length, 2);
+	assert.deepEqual([geometry.rows[0]!.start, geometry.rows[0]!.end], [0, textWidth + 2]);
+	assert.equal(geometry.rows[1]!.start, textWidth + 2);
+	assert.equal(pane.rows[0]!.text.replace(/^❯\s*/, ""), base);
+	assert.equal(pane.rows[1]!.text.trim(), "b");
+	assertFits();
+	// Mouse selection across the break copies the exact text including all the spaces.
+	await mouseView("press", pane.top, pane.left + 2);
+	await mouseView("drag", pane.top + 1, pane.left + 3);
+	await mouseView("release", pane.top + 1, pane.left + 3);
+	await h.settle();
+	assert.equal(h.fake.copied.at(-1), two);
+
+	// Several spaces at the end, at the border: all hidden in the row that ends, cursor at the next row start.
+	await reset();
+	const several = `${base}   `;
+	await h.type(several);
+	drawView();
+	pane = editorPane();
+	geometry = pane.editor!;
+	assert.equal(geometry.rows.length, 2);
+	assert.deepEqual([geometry.rows[0]!.start, geometry.rows[0]!.end], [0, textWidth + 3]);
+	const endCursor = geometry.rows[1]!.cells.find((cell) => cell.index === null);
+	assert.ok(endCursor);
+	assert.equal(endCursor!.boundary, textWidth + 3);
+	assert.equal(pane.rows[1]!.text.trim(), "");
+	assertFits();
+
+	// Shift+arrows select the same character indices, including the hidden spaces.
+	await reset();
+	const keys = `${base}   b`;
+	await h.type(keys);
+	const length = keys.length;
+	await h.app.press(undefined, { name: "left", shift: true });
+	await h.app.press(undefined, { name: "left", shift: true });
+	assert.deepEqual(h.chat().selection, { pane: "editor", anchor: length, focus: length - 2 });
+	await h.app.press(undefined, { name: "right", shift: true });
+	assert.deepEqual(h.chat().selection, { pane: "editor", anchor: length, focus: length - 1 });
+	// Up and Down still browse the history.
+	await reset();
+	await h.type("historial uno");
+	await h.app.press(undefined, { name: "return" });
+	await h.settle();
+	await h.orchestrate();
+	await h.app.press(undefined, { name: "up" });
+	assert.equal(h.chat().editor.text, "historial uno");
+	await h.app.press(undefined, { name: "down" });
+	assert.equal(h.chat().editor.text, "");
 });
 
 test("PODA terminal: Backspace, Delete and Ctrl+Backspace on a conversation selection leave the editor intact", async () => {

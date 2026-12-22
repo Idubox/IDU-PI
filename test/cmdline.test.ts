@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync, writeFileSync, existsSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { resolveWindowsShim, unwrapCmdExecutable } from "../src/cmdline.js";
@@ -113,6 +113,49 @@ test("Windows npm shim forwarding preserves quotes, spaces, %, &, |, <, > and op
 		assert.equal(res.status, 0, res.stderr);
 		const parsed = JSON.parse(res.stdout) as string[];
 		assert.deepEqual(parsed, ["-p", nastyPrompt, "--end"]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("Windows npm-style variable shim resolves its literal SET script and forwards shell metacharacters verbatim", () => {
+	if (process.platform !== "win32") return;
+	const dir = mkdtempSync(join(tmpdir(), "idu-shim-vars-"));
+	try {
+		const scriptDir = join(dir, "node_modules", "fake");
+		mkdirSync(scriptDir, { recursive: true });
+		const targetScript = join(scriptDir, "entry.js");
+		writeFileSync(targetScript, "process.stdout.write(JSON.stringify(process.argv.slice(2)));\n", "utf8");
+		const shimCmd = join(dir, "fake-vars.cmd");
+		writeFileSync(
+			shimCmd,
+			`@ECHO off\r\nSET "NODE_EXE=%~dp0\\node.exe"\r\nSET "ENTRY_JS=%~dp0\\node_modules\\fake\\entry.js"\r\n"%NODE_EXE%" "%ENTRY_JS%" %*\r\n`,
+			"utf8",
+		);
+		const args = ["--flag \"quoted value\"", "a & b | c ^ d %PATH%", "spaces and 100% done", "--end"];
+		const unwrapped = unwrapCmdExecutable(shimCmd, args);
+		assert.equal(unwrapped.isShell, false);
+		assert.equal(unwrapped.command, process.execPath);
+		assert.deepEqual(unwrapped.args, [targetScript, ...args]);
+		const res = spawnSync(unwrapped.command, unwrapped.args, { encoding: "utf8", windowsHide: true });
+		assert.equal(res.status, 0, res.stderr);
+		assert.deepEqual(JSON.parse(res.stdout), args);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("Windows variable shim without a matching literal SET target is still refused", () => {
+	if (process.platform !== "win32") return;
+	const dir = mkdtempSync(join(tmpdir(), "idu-shim-vars-missing-"));
+	try {
+		const shimCmd = join(dir, "unknown-vars.cmd");
+		writeFileSync(
+			shimCmd,
+			`@ECHO off\r\nSET "ENTRY_JS=%~dp0\\node_modules\\missing\\entry.js"\r\n"%NODE_EXE%" "%ENTRY_JS%" %*\r\n`,
+			"utf8",
+		);
+		assert.throws(() => unwrapCmdExecutable(shimCmd, ["task & whoami"]), /could not be resolved/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

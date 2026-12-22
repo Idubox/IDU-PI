@@ -23,7 +23,7 @@ export const LATELY_DAYS = 30;
 const HALF_LIFE_DAYS = 15;
 /** An audit is about the last work done in the same screen within this time. */
 const AUDIT_LINK_MS = 6 * 60 * 60 * 1000;
-const DAY_MS = 24 * 60 * 60 * 1000;
+export const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** The role of a slot: `work-1` is `work`. */
 export function roleOf(slot: string): string {
@@ -41,13 +41,13 @@ export function spentBy(record: Pick<PodaDelegationRecord, "tokens" | "accountin
 /** How its numbers were measured: 0 for old records, the accounting version for new ones. */
 const measureVersion = (record: Pick<PodaDelegationRecord, "accounting">): number => record.accounting?.version ?? 0;
 
-function median(values: readonly number[]): number {
+export function median(values: readonly number[]): number {
 	const sorted = [...values].sort((a, b) => a - b);
 	const mid = Math.floor(sorted.length / 2);
 	return sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
-const ranSlotOf = (record: PodaDelegationRecord): string | null => record.ranSlot ?? record.slot;
+export const ranSlotOf = (record: PodaDelegationRecord): string | null => record.ranSlot ?? record.slot;
 
 /**
  * What a run of this role on this CLI usually spends, from the last runs that went well; null while there are too few. Each
@@ -245,7 +245,7 @@ export function attributeDefects(history: readonly PodaDelegationRecord[], paren
 		: history
 				.filter((record) => {
 					const at = Date.parse(record.at);
-					return record.kind === "direct" && record.direct !== "test" && Array.isArray(record.changed) && screenOf(record.parent) === screen && at <= startedMs && startedMs - at <= AUDIT_LINK_MS;
+					return record.kind === "direct" && (record.direct === "edit" || record.direct === "undo") && Array.isArray(record.changed) && screenOf(record.parent) === screen && at <= startedMs && startedMs - at <= AUDIT_LINK_MS;
 				})
 				.flatMap((record) => record.changed ?? []);
 	const tracked = candidates.filter((record) => Array.isArray(record.changed));
@@ -592,7 +592,7 @@ export function shortTokens(value: number): string {
 /** Runs an agent needs lately before what it did is said. */
 const MIN_RUNS_TO_SAY = 3;
 /** Times in a row without starting before that is said: once may be anything. */
-const MIN_START_FAILURES_TO_SAY = 2;
+export const MIN_START_FAILURES_TO_SAY = 2;
 /** Agents of a role whose chances are closer than this are even: neither is clearly better. */
 export const TIE_MARGIN = 0.15;
 

@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { callDelegateTool, PODA_DO_TOOL, runDelegateServer } from "../src/poda/terminal/delegate-server.js";
 import { writeIduDoMcpConfig } from "../src/poda/terminal/orchestrator.js";
-import { approveTest, approvedTestNames, isManosSaved, isScriptApproved, MANOS_ENV, readPackageScripts, setManosSaved } from "../src/poda/terminal/manos.js";
+import { approveTest, approvedScripts, approvedTestNames, isManosOn, isScriptApproved, MANOS_ENV, readPackageScripts, setManos } from "../src/poda/terminal/manos.js";
 import { PodaConversation, type PodaConversationHost } from "../src/poda/terminal/conversation.js";
 import type { PodaConversationDeps } from "../src/poda/terminal/conversation.js";
 import { toolLine } from "../src/poda/terminal/activity.js";
@@ -54,7 +54,7 @@ const base = (dir: string, extra: Record<string, unknown> = {}) => ({ port: port
 const resultText = (result: Awaited<ReturnType<typeof callDelegateTool>>): string => result.content[0]!.text;
 const edit = (file: string, old: string, replacement: string) => ({ action: "edit", edit: { file, old, new: replacement } });
 
-test("manos: off by default, and without permission each direct action answers with /manos in one sentence", async (t) => {
+test("manos: off unless the screen says so, and without permission each direct action answers with /manos in one sentence", async (t) => {
 	const home = withHome(t);
 	const dir = folder(t);
 	writeFileSync(join(dir, "a.txt"), "x\n");
@@ -71,13 +71,154 @@ test("manos: off by default, and without permission each direct action answers w
 	// Without permission the listing does not carry the short hint; with it, it does.
 	process.env[MANOS_ENV] = "0";
 	const listedOff = resultText(await callDelegateTool({}, options));
-	assert.doesNotMatch(listedOff, /small change: do it yourself/);
+	assert.doesNotMatch(listedOff, /do it yourself/);
 	const listedOn = resultText(await callDelegateTool({}, base(dir)));
-	assert.match(listedOn, /^small change: do it yourself with edit\/test; long: work-\*$/m);
-	assert.equal(isManosSaved(dir, home), false);
-	setManosSaved(dir, true, home);
-	assert.equal(isManosSaved(dir, home), true);
-	assert.equal(existsSync(join(home, "poda", "manos.json")), true);
+	assert.match(listedOn, /^You decide: small and clear, do it yourself with edit\/test .*work-\*\.$/m);
+});
+
+test("manos: the screen has it on from the start; a no is kept by folder, and a file that cannot be read counts as a no", (t) => {
+	const home = withHome(t);
+	const dir = folder(t);
+	const other = folder(t);
+	assert.equal(isManosOn(dir, home), true);
+	setManos(dir, false, home);
+	assert.deepEqual([isManosOn(dir, home), isManosOn(other, home)], [false, true]);
+	setManos(other, true, home);
+	assert.equal(isManosOn(dir, home), false, "another folder does not forget it");
+	setManos(dir, true, home);
+	assert.equal(isManosOn(dir, home), true);
+	writeFileSync(join(home, "poda", "manos.json"), "{broken");
+	assert.equal(isManosOn(dir, home), false);
+	assert.throws(() => setManos(dir, true, home), /no se puede leer|no lo sobrescribo/);
+	assert.equal(readFileSync(join(home, "poda", "manos.json"), "utf8"), "{broken", "an unreadable file is not overwritten");
+});
+
+test("manos: a check committed in git runs without /pruebas; one that is new, changed or not a check does not", async (t) => {
+	const home = withHome(t);
+	const dir = folder(t);
+	const git = (...args: string[]) => childProcess.execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: dir, stdio: "ignore", windowsHide: true });
+	const scripts: Record<string, string> = { test: "npm run inner", inner: "node -e 0", "test:watch": "node -e 0", deploy: "node -e 0", lint: "node -e 0" };
+	const write = () => writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts }));
+	write();
+	assert.equal(isScriptApproved(dir, "lint", home), false, "without git nothing says it is the project's");
+	git("init");
+	git("add", "package.json");
+	git("commit", "--no-verify", "-m", "x");
+	assert.deepEqual(["test", "lint", "inner", "test:watch", "deploy"].map((name) => isScriptApproved(dir, name, home)), [true, true, false, false, false]);
+	const passed = await callDelegateTool({ action: "test", run: "lint" }, base(dir));
+	assert.equal(passed.isError, undefined, resultText(passed));
+	// Any change to the scripts object, even one lint does not call, stops every factory check.
+	scripts.inner = "node -e 1";
+	scripts.check = "node -e 0";
+	write();
+	assert.deepEqual(["test", "check", "lint"].map((name) => isScriptApproved(dir, name, home)), [false, false, false]);
+	const refused = await callDelegateTool({ action: "test", run: "test" }, base(dir));
+	assert.match(resultText(refused), /not approved/);
+});
+
+test("manos: a factory check needs the whole scripts object equal to HEAD, a safe name, and git without repo pointers from the environment", (t) => {
+	const home = withHome(t);
+	const dir = folder(t);
+	const other = folder(t);
+	const git = (...args: string[]) => childProcess.execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: dir, stdio: "ignore", windowsHide: true });
+	const scripts: Record<string, string> = {
+		test: "npm -s run x && corepack@latest pnpm run y",
+		x: "node -e 0",
+		y: "node -e 0",
+		"lint ok": "node -e 0",
+		"lint/x": "node -e 0",
+	};
+	const write = () => writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts }));
+	write();
+	git("init");
+	git("add", "package.json");
+	git("commit", "--no-verify", "-m", "x");
+	assert.deepEqual(["test", "x", "y"].map((name) => isScriptApproved(dir, name, home)), [true, false, false]);
+	assert.equal(isScriptApproved(dir, "lint ok", home), false, "spaces are not allowed in a check name");
+	assert.equal(isScriptApproved(dir, "lint/x", home), false, "slashes are not allowed in a check name");
+	// Adding any script changes the whole scripts object, even one the check never calls.
+	scripts.extra = "node -e 0";
+	write();
+	assert.equal(isScriptApproved(dir, "test", home), false);
+	delete scripts.extra;
+	write();
+	assert.equal(isScriptApproved(dir, "test", home), true);
+	// A GIT_DIR or GIT_WORK_TREE from the environment does not change which HEAD is read.
+	const previous = {
+		dir: process.env.GIT_DIR,
+		work: process.env.GIT_WORK_TREE,
+		index: process.env.GIT_INDEX_FILE,
+		objects: process.env.GIT_OBJECT_DIRECTORY,
+	};
+	process.env.GIT_DIR = join(other, ".git");
+	process.env.GIT_WORK_TREE = other;
+	process.env.GIT_INDEX_FILE = join(other, "index");
+	process.env.GIT_OBJECT_DIRECTORY = join(other, "objects");
+	t.after(() => {
+		const restore = (key: string, value: string | undefined) => {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		};
+		restore("GIT_DIR", previous.dir);
+		restore("GIT_WORK_TREE", previous.work);
+		restore("GIT_INDEX_FILE", previous.index);
+		restore("GIT_OBJECT_DIRECTORY", previous.objects);
+	});
+	assert.equal(isScriptApproved(dir, "test", home), true);
+});
+
+test("manos: factory approval compares the complete scripts object, including entries the list discards", (t) => {
+	const home = withHome(t);
+	const dir = folder(t);
+	const git = (...args: string[]) => childProcess.execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: dir, stdio: "ignore", windowsHide: true });
+	const head: Record<string, unknown> = { test: "node -e 0" };
+	const write = (scripts: Record<string, unknown>) => writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts }));
+	write(head);
+	git("init");
+	git("add", "package.json");
+	git("commit", "--no-verify", "-m", "x");
+	assert.equal(isScriptApproved(dir, "test", home), true);
+	// An empty-name script (discarded by readPackageScripts) that HEAD does not have still blocks factory approval.
+	write({ ...head, "": "node -e 1" });
+	assert.deepEqual(readPackageScripts(dir).map((entry) => entry.name), ["test"]);
+	assert.equal(isScriptApproved(dir, "test", home), false);
+	assert.deepEqual([...approvedScripts(dir, home)], []);
+	assert.deepEqual([...approvedScripts(dir, home, readPackageScripts(dir))], []);
+	// A >200-char name (also discarded) blocks too.
+	write({ ...head, ["a".repeat(201)]: "node -e 1" });
+	assert.deepEqual(readPackageScripts(dir).map((entry) => entry.name), ["test"]);
+	assert.equal(isScriptApproved(dir, "test", home), false);
+	// A non-string value means scripts is not a plain object of strings: factory approval is refused.
+	write({ test: "node -e 0", extra: 42 });
+	assert.equal(isScriptApproved(dir, "test", home), false);
+	// Back to HEAD: approved again.
+	write(head);
+	assert.equal(isScriptApproved(dir, "test", home), true);
+});
+
+test("manos: approvedScripts reads HEAD once for the whole list", (t) => {
+	const home = withHome(t);
+	const dir = folder(t);
+	const git = (...args: string[]) => childProcess.execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: dir, stdio: "ignore", windowsHide: true });
+	const scripts: Record<string, string> = Object.fromEntries(Array.from({ length: 12 }, (_, index) => [`test:${index}`, "node -e 0"]));
+	writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts }));
+	git("init");
+	git("add", "package.json");
+	git("commit", "--no-verify", "-m", "x");
+	const original = childProcess.execFileSync;
+	let shows = 0;
+	t.mock.method(childProcess, "execFileSync", ((...args: unknown[]) => {
+		if (args[0] === "git" && Array.isArray(args[1]) && args[1].includes("show")) shows += 1;
+		return Reflect.apply(original, childProcess, args);
+	}) as unknown as typeof childProcess.execFileSync);
+	syncBuiltinESMExports();
+	t.after(() => {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	});
+	const approved = approvedScripts(dir, home);
+	assert.equal(approved.size, 12);
+	assert.equal(shows, 1, "one git show for the whole list");
 });
 
 test("manos: edit creates and replaces exact text once, preserving CRLF and BOM, and rejects repeated text", async (t) => {
@@ -218,13 +359,13 @@ test("manos: an agent writing blocks direct actions, a new secret or redacted ol
 	assert.equal(exact.isError, undefined);
 
 	const options = base(dir);
-	for (let n = 0; n < 20; n++) {
+	for (let n = 0; n < 40; n++) {
 		const result = await callDelegateTool(edit("counter.txt", n === 0 ? "" : String(n - 1), String(n)), options);
 		assert.equal(result.isError, undefined, `edit ${n}`);
 	}
-	const over = await callDelegateTool(edit("counter.txt", "19", "20"), options);
+	const over = await callDelegateTool(edit("counter.txt", "39", "40"), options);
 	assert.equal(over.isError, true);
-	assert.match(resultText(over), /20 direct edits/);
+	assert.match(resultText(over), /40 direct edits/);
 });
 
 test("manos: only approved scripts run, their fingerprint keeps them current, failures and redaction are bounded, and timeout kills the tree", async (t) => {
@@ -284,7 +425,7 @@ test("manos: only approved scripts run, their fingerprint keeps them current, fa
 	assert.ok(elapsed < 7_000, `timeout returned in ${elapsed} ms`);
 });
 
-test("manos: /manos si, siempre and no manage session or folder permission, /pruebas approves scripts, and the turn env carries it", async (t) => {
+test("manos: on from the start, /manos no and si are kept by folder, /pruebas approves scripts, and the turn env carries it", async (t) => {
 	const home = withHome(t);
 	const dir = folder(t);
 	writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { test: "node -e 0" } }));
@@ -320,9 +461,7 @@ test("manos: /manos si, siempre and no manage session or folder permission, /pru
 
 	const a = make();
 	await a.type("/manos");
-	assert.match(a.getState().entries.at(-1)!.text, /Manos: apagado/);
-	await a.type("/manos si");
-	assert.match(a.getState().entries.at(-1)!.text, /solo en esta sesión/);
+	assert.match(a.getState().entries.at(-1)!.text, /Manos: encendido/);
 	await a.type("hola");
 	assert.equal(sent.at(-1)!.manos, true);
 	await a.type("/pruebas");
@@ -335,20 +474,26 @@ test("manos: /manos si, siempre and no manage session or folder permission, /pru
 	assert.equal(existsSync(join(home, "poda", "pruebas.json")), true);
 
 	const b = make();
-	await b.type("/manos siempre");
-	assert.equal(isManosSaved(dir, home), true);
-	await b.type("otra");
-	assert.equal(sent.at(-1)!.manos, true);
+	await b.type("/manos no");
+	assert.equal(isManosOn(dir, home), false);
+	await b.type("tercera");
+	assert.equal(sent.at(-1)!.manos, false);
 	const c = make();
-	await c.type("/manos");
-	assert.match(c.getState().entries.at(-1)!.text, /carpeta/);
-	await c.type("/manos no");
-	assert.equal(isManosSaved(dir, home), false);
-	await c.type("tercera");
-	assert.equal(sent.at(-1)!.manos, false);
+	await c.type("cuarta");
+	assert.equal(sent.at(-1)!.manos, false, "the no is remembered");
 	const d = make();
-	await d.type("cuarta");
-	assert.equal(sent.at(-1)!.manos, false);
+	await d.type("/manos si");
+	assert.equal(isManosOn(dir, home), true);
+	await d.type("quinta");
+	assert.equal(sent.at(-1)!.manos, true);
+	const e = make();
+	await e.type("/manos no");
+	assert.equal(isManosOn(dir, home), false);
+	const f = make();
+	await f.type("/manos siempre");
+	assert.equal(isManosOn(dir, home), true, "/manos siempre turns it on as si");
+	await f.type("sexta");
+	assert.equal(sent.at(-1)!.manos, true);
 
 	const config = JSON.parse(readFileSync(writeIduDoMcpConfig(folder(t), { manos: true }), "utf8")) as { mcpServers: { "idu-pi": { env: Record<string, string> } } };
 	assert.equal(config.mcpServers["idu-pi"].env.PODA_DO_MANOS, "1");
@@ -371,7 +516,7 @@ test("manos: a clean session still declares only idu_do, with edit/undo/test as 
 	assert.equal(listed.result?.tools?.length, 1);
 	assert.equal(listed.result?.tools?.[0]?.name, "idu_do");
 	assert.equal("edit" in (listed.result?.tools?.[0]?.inputSchema.properties ?? {}), true);
-	assert.deepEqual(PODA_DO_TOOL.inputSchema.properties.action.enum, ["start", "list", "check", "wait", "stop", "edit", "undo", "test"]);
+	assert.deepEqual(PODA_DO_TOOL.inputSchema.properties.action.enum, ["start", "list", "check", "wait", "stop", "edit", "undo", "test", "add", "remove"]);
 });
 
 test("manos: the screen activity names edit and test, and an audit citing a directly edited file blames the orchestrator, not an agent", () => {

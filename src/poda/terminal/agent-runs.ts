@@ -29,6 +29,8 @@ export interface AgentRun<Result> {
 	endedAt: number | null;
 	/** The orchestrator already got its answer. */
 	collected: boolean;
+	/** The complete final answer already reached the orchestrator in this turn. */
+	answerGiven: boolean;
 	/** It goes on without anyone waiting: it was started so, or a wait ended before it did. */
 	kept: boolean;
 	/** Calls that wait for it now. */
@@ -48,7 +50,7 @@ export interface AgentRun<Result> {
 
 export function agentRun<Result>(params: { readonly id: string; readonly slot: string; readonly who: string; readonly writes: boolean; readonly result: Promise<Result> }): AgentRun<Result> {
 	const now = Date.now();
-	return { ...params, startedAt: now, call: null, finished: null, endedAt: null, collected: false, kept: false, waiters: 0, bytes: 0, lastActivityAt: now, stopping: null, outcome: null, stoppedByUser: false, explain: null, free: () => {} };
+	return { ...params, startedAt: now, call: null, finished: null, endedAt: null, collected: false, answerGiven: false, kept: false, waiters: 0, bytes: 0, lastActivityAt: now, stopping: null, outcome: null, stoppedByUser: false, explain: null, free: () => {} };
 }
 
 export function shortDuration(ms: number): string {

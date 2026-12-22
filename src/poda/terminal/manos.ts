@@ -1,15 +1,17 @@
 /**
  * PODA terminal — the user's hands: direct edit, undo and approved tests by `idu_do`, with no agent.
  *
- * Off unless the screen says so for this turn through `PODA_DO_MANOS`. The project can neither turn it on nor store it:
- * permissions and test approvals live under `<IDU_HOME>/poda`. Every direct action is recorded as `direct`, never as a
+ * In PODA it is on from the start and `/manos no` turns it off in a folder; the screen says it for each turn through
+ * `PODA_DO_MANOS`, and without that it is off. The project cannot change it: permissions and test approvals live under
+ * `<IDU_HOME>/poda`. Every direct action is recorded as `direct`, never as a
  * delegation or an agent run.
  */
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
+import { safeGitEnv } from "../../git-safe.js";
 import { unwrapCmdExecutable } from "../../cmdline.js";
 import { buildWorkerSpawnEnv } from "../../runner.js";
 import { cleanupRunTmp, prepareRunTmp } from "../../run-tmp.js";
@@ -19,7 +21,7 @@ import { killChildTreeAsync } from "./process-kill.js";
 
 export const MANOS_ENV = "PODA_DO_MANOS";
 export const MANOS_MAX_EDIT_LINES = 200;
-export const MANOS_MAX_EDITS_PER_TURN = 20;
+export const MANOS_MAX_EDITS_PER_TURN = 40;
 export const MANOS_TEST_TIMEOUT_MS = 10 * 60 * 1000;
 export const MANOS_TEST_MAX_CHARS = 6_000;
 export const MANOS_ACTIONS: ReadonlySet<string> = new Set(["edit", "undo", "test"]);
@@ -99,25 +101,29 @@ function readJsonFile(path: string): Record<string, unknown> | null {
 	}
 }
 
-/** `/manos siempre`: saved by folder under `<IDU_HOME>/poda/manos.json`, never in the project. */
+/** What `/manos` says of each folder, under `<IDU_HOME>/poda/manos.json`, never in the project. */
 export function manosSavedPath(home = getIduHome()): string {
 	return join(podaDir(home), "manos.json");
 }
 
-export function isManosSaved(workingDir: string, home = getIduHome()): boolean {
-	const saved = readJsonFile(manosSavedPath(home));
-	const folders = saved?.folders;
-	if (!isRecord(folders)) return false;
-	return folders[keyOf(workingDir)] === true;
+/** On unless the user turned it off in this folder. A file that is there and cannot be read may hold a `no`: it counts as one. */
+export function isManosOn(workingDir: string, home = getIduHome()): boolean {
+	const path = manosSavedPath(home);
+	if (!existsSync(path)) return true;
+	const folders = readJsonFile(path)?.folders;
+	return isRecord(folders) && folders[keyOf(workingDir)] !== false;
 }
 
-export function setManosSaved(workingDir: string, enabled: boolean, home = getIduHome()): void {
+export function setManos(workingDir: string, enabled: boolean, home = getIduHome()): void {
 	const path = manosSavedPath(home);
-	const saved = readJsonFile(path);
-	const folders: Record<string, true> = {};
-	if (isRecord(saved?.folders)) for (const [key, value] of Object.entries(saved.folders)) if (value === true) folders[key] = true;
-	if (enabled) folders[keyOf(workingDir)] = true;
-	else delete folders[keyOf(workingDir)];
+	const exists = existsSync(path);
+	const saved = exists ? readJsonFile(path) : null;
+	if (exists && (saved === null || (saved.folders !== undefined && !isRecord(saved.folders)))) {
+		throw new Error(`${path} existe y no se puede leer: no lo sobrescribo para no perder las decisiones de otras carpetas.`);
+	}
+	const folders: Record<string, boolean> = {};
+	if (isRecord(saved?.folders)) for (const [key, value] of Object.entries(saved.folders)) if (typeof value === "boolean") folders[key] = value;
+	folders[keyOf(workingDir)] = enabled;
 	atomicJson(path, { version: 1, folders });
 }
 
@@ -127,12 +133,39 @@ export interface PackageScript {
 }
 
 export function readPackageScripts(workingDir: string): readonly PackageScript[] {
-	const parsed = JSON.parse(readFileSync(join(workingDir, "package.json"), "utf8")) as unknown;
+	return readPackageScriptsData(workingDir).list;
+}
+
+function readPackageScriptsData(workingDir: string): { readonly list: readonly PackageScript[]; readonly complete: ScriptsObject | null } {
+	const parsed: unknown = JSON.parse(readFileSync(join(workingDir, "package.json"), "utf8"));
+	return { list: scriptsOf(parsed), complete: scriptsObjectOf(parsed) };
+}
+
+function readPackageScriptsObject(workingDir: string): ScriptsObject | null {
+	return scriptsObjectOf(JSON.parse(readFileSync(join(workingDir, "package.json"), "utf8")));
+}
+
+function scriptsOf(parsed: unknown): readonly PackageScript[] {
 	if (!isRecord(parsed) || !isRecord(parsed.scripts)) return [];
 	return Object.entries(parsed.scripts)
 		.filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[0].length > 0 && entry[0].length <= 200)
 		.map(([name, script]) => ({ name, script }))
 		.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+type ScriptsObject = Readonly<Record<string, string>>;
+
+/** The complete `scripts` object: all entries sorted, and only when it is a plain object of strings. */
+function scriptsObjectOf(parsed: unknown): ScriptsObject | null {
+	if (!isRecord(parsed) || !isRecord(parsed.scripts)) return null;
+	const scripts = parsed.scripts;
+	const proto = Object.getPrototypeOf(scripts);
+	if (proto !== Object.prototype && proto !== null) return null;
+	const entries = Object.entries(scripts);
+	if (entries.some(([, script]) => typeof script !== "string")) return null;
+	const sorted: Record<string, string> = {};
+	for (const [name, script] of entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) sorted[name] = script as string;
+	return sorted;
 }
 
 export function scriptFingerprint(script: string): string {
@@ -220,10 +253,95 @@ export function isScriptApproved(workingDir: string, name: string, home = getIdu
 		const scripts = readPackageScripts(workingDir);
 		const fingerprint = fingerprintOfName(scripts, name);
 		if (fingerprint === null) return false;
-		return approvedTestNames(workingDir, home)[name] === fingerprint;
+		return approvedTestNames(workingDir, home)[name] === fingerprint || isFactoryScript(workingDir, name, scripts);
 	} catch {
 		return false;
 	}
+}
+
+/** Names that only check the project, and words that say a script does something else. */
+const CHECK_NAME = /^(?:tests?|type-?check|tsc|lint|check|verify|build)(?:[:._-][A-Za-z0-9._:-]+)?$/i;
+const NOT_A_CHECK = /(?:watch|deploy|publish|release|install|fix|update|write|push|clean)/i;
+
+const GIT_REPO_POINTERS: ReadonlySet<string> = new Set(["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"]);
+
+/** Environment for git: safe from the repository and without pointers that would read another repository. */
+function factoryGitEnv(workingDir: string): NodeJS.ProcessEnv {
+	const env = safeGitEnv(workingDir);
+	for (const key of Object.keys(env)) if (GIT_REPO_POINTERS.has(key.toUpperCase())) delete env[key];
+	return env;
+}
+
+/** The complete scripts object of package.json in HEAD, or null when there is no git, commit, package.json or valid scripts object in it. */
+function readCommittedScripts(workingDir: string): ScriptsObject | null {
+	try {
+		const committed = execFileSync("git", ["show", "HEAD:./package.json"], {
+			cwd: workingDir,
+			env: factoryGitEnv(workingDir),
+			encoding: "utf8",
+			timeout: 3_000,
+			windowsHide: true,
+			maxBuffer: 2_000_000,
+			stdio: ["ignore", "pipe", "ignore"],
+		});
+		return scriptsObjectOf(JSON.parse(committed));
+	} catch {
+		return null;
+	}
+}
+
+const scriptsKey = (scripts: ScriptsObject): string => JSON.stringify(Object.keys(scripts).sort().map((name) => [name, scripts[name]]));
+
+/**
+ * A script that checks the project runs without `/pruebas` only while the whole `scripts` object of package.json is the same as
+ * in HEAD: nothing it calls can be new. A `package.json` edited during the work cannot bring a new command in this way.
+ */
+export function isFactoryScript(workingDir: string, name: string, scripts: readonly PackageScript[] = readPackageScripts(workingDir)): boolean {
+	if (!CHECK_NAME.test(name) || NOT_A_CHECK.test(name)) return false;
+	let current: ScriptsObject | null;
+	try {
+		current = readPackageScriptsObject(workingDir);
+	} catch {
+		return false;
+	}
+	const committed = readCommittedScripts(workingDir);
+	return current !== null && committed !== null && scriptsKey(committed) === scriptsKey(current);
+}
+
+/** Every script that runs without approval right now: approved by fingerprint or committed as a check with the same whole scripts object. */
+export function approvedScripts(workingDir: string, home = getIduHome(), scripts?: readonly PackageScript[]): Set<string> {
+	const approved = new Set<string>();
+	let list: readonly PackageScript[];
+	let current: ScriptsObject | null;
+	if (scripts) {
+		list = scripts;
+		try {
+			current = readPackageScriptsObject(workingDir);
+		} catch {
+			current = null;
+		}
+	} else {
+		try {
+			const data = readPackageScriptsData(workingDir);
+			list = data.list;
+			current = data.complete;
+		} catch {
+			return approved;
+		}
+	}
+	const saved = approvedTestNames(workingDir, home);
+	const map = scriptMapOf(list);
+	const factoryCandidates: string[] = [];
+	for (const entry of list) {
+		const fingerprint = fingerprintOfScripts(map, entry.name);
+		if (saved[entry.name] === fingerprint) approved.add(entry.name);
+		else if (CHECK_NAME.test(entry.name) && !NOT_A_CHECK.test(entry.name)) factoryCandidates.push(entry.name);
+	}
+	if (factoryCandidates.length > 0) {
+		const committed = readCommittedScripts(workingDir);
+		if (current !== null && committed !== null && scriptsKey(committed) === scriptsKey(current)) for (const name of factoryCandidates) approved.add(name);
+	}
+	return approved;
 }
 
 /** `/pruebas`: approves the script as it is now, with the fingerprint of its text, pre/post and invoked scripts. */
@@ -339,7 +457,8 @@ function forbiddenInParts(parts: readonly string[]): string | null {
 	return null;
 }
 
-function forbiddenReason(workingDir: string, target: string): string | null {
+/** Why a path may not be edited, or null when it may: used by edit and by what PODA predicts of the project. */
+export function forbiddenReason(workingDir: string, target: string): string | null {
 	const base = resolve(workingDir);
 	const written = pathPartsOf(base, target);
 	if (!written) return "outside the project";
@@ -704,9 +823,10 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 	const script = scripts.find((entry) => entry.name === name);
 	if (!script) return fail(`There is no script "${name}" in package.json.`);
 	const approved = approvedTestNames(options.workingDir)[name];
-	if (!approved) return fail(`Script "${name}" is not approved: the user can approve it with /pruebas in PODA.`);
 	const fingerprint = fingerprintOfName(scripts, name);
-	if (fingerprint === null || approved !== fingerprint) return fail(`Script "${name}" changed since it was approved: the user must approve it again with /pruebas in PODA.`);
+	if (fingerprint === null || (approved !== fingerprint && !isFactoryScript(options.workingDir, name, scripts))) {
+		return fail(approved ? `Script "${name}" changed since it was approved: the user must approve it again with /pruebas in PODA.` : `Script "${name}" is not approved: only checks committed in git run by themselves; the user can approve it with /pruebas in PODA.`);
+	}
 	if (testInProgress(options)) return fail(NO_TEST);
 	if (writerBusy(options)) return fail(NO_AGENT);
 	const resolved = testCommand(options.workingDir, name);

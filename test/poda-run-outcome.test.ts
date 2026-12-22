@@ -139,7 +139,7 @@ test("user stop: MCP and Pi give the orchestrator the same words, and Pi does no
 	podaIduDoExtension({ registerTool: (definition) => void (tool = definition as unknown as typeof tool), on: () => {}, appendEntry: () => {} }, undefined, p.options.port);
 	const run = async (params: object): Promise<string> => (await tool!.execute("c", params)).content[0]!.text;
 	const direct = run({ need: "arregla", agent: "work-1" });
-	await settle();
+	for (let n = 0; n < 100 && p.ends.length < 1; n++) await settle();
 	p.ends[0]!(BY_USER);
 	assert.equal(await direct, say(mcp));
 	const id = /^Started (\S+) /.exec(await run({ action: "start", need: "otra", agent: "work-1" }))![1]!;

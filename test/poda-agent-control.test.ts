@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { agentRun, describeRun, IDLE_WARNING_MS, REPEATED_ACTION_WARNING, runWarnings } from "../src/poda/terminal/agent-runs.js";
@@ -108,9 +108,9 @@ test("agent control: a call with need and agent still waits and gives back the a
 	const result = await pending;
 	assert.equal(result.isError, undefined);
 	assert.equal(say(result), "explore-1 (opencode · m) · 2 s · 900 tokens in, 30 out · run IDU-1\n\nrespuesta 1");
-	assert.deepEqual(PODA_DO_TOOL.inputSchema.properties.action.enum, ["start", "list", "check", "wait", "stop", "edit", "undo", "test"]);
-	assert.ok(PODA_DO_TOOL.description.length < 400);
-	assert.ok(JSON.stringify(podaDoTool({ workingDir: "C:/p" })).length < 2_300, "the orchestrator pays for it in every turn");
+	assert.deepEqual(PODA_DO_TOOL.inputSchema.properties.action.enum, ["start", "list", "check", "wait", "stop", "edit", "undo", "test", "add", "remove"]);
+	assert.ok(PODA_DO_TOOL.description.length < 650);
+	assert.ok(JSON.stringify(podaDoTool({ workingDir: "C:/p" })).length < 2_800, "the orchestrator pays for it in every turn");
 });
 
 test("agent control: an agent started without waiting is listed, looked at, waited for in short slices and collected later; it is recorded once", async () => {
@@ -129,7 +129,11 @@ test("agent control: an agent started without waiting is listed, looked at, wait
 	await settle();
 	assert.equal(f.records.length, 1, "recorded when it ends, collected or not");
 	assert.match(say(await f.call({ action: "list" })), /finished: `wait` gives its answer/);
-	for (let n = 0; n < 2; n++) assert.match(say(await f.call({ action: "wait", run: id })), /respuesta 1$/);
+	assert.match(say(await f.call({ action: "wait", run: id })), /respuesta 1$/);
+	const again = say(await f.call({ action: "wait", run: id }));
+	assert.match(again, /explore-1.*finished; its answer was already given above\. `check` gives it whole\./);
+	assert.doesNotMatch(again, /respuesta 1/);
+	assert.match(say(await f.call({ action: "check", run: id })), /respuesta 1$/);
 	assert.match(say(await f.call({ action: "list" })), /^No agent of this turn is working/);
 	assert.deepEqual(f.records.map((record) => [record.kind, record.ok]), [["run", true]]);
 	assert.equal(f.options.active!.size, 0);
@@ -328,6 +332,49 @@ test("agent control: notifications/cancelled ends the call of that request and n
 	await s.finished;
 });
 
+test("agent control: a call stays registered while its response is written, so a cancellation before the write callback is not marked as given", async () => {
+	const f = fleet();
+	const input = new PassThrough();
+	const lines: string[] = [];
+	let holdNextWrite = true;
+	let releaseWrite: ((err?: Error | null) => void) | null = null;
+	const output = new Writable({
+		write(chunk, _encoding, callback) {
+			lines.push(chunk.toString());
+			if (holdNextWrite) {
+				holdNextWrite = false;
+				releaseWrite = callback;
+			} else callback();
+		},
+	});
+	const finished = runDelegateServer({ input, output, options: f.options });
+	const send = (message: object) => void input.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+	send({ id: 1, method: "tools/call", params: { name: "idu_do", arguments: { need: "uno", agent: "explore-1" } } });
+	for (let n = 0; n < 100 && f.agents.length < 1; n++) await settle();
+	assert.equal(f.agents.length, 1);
+	f.agents[0]!.finish();
+	for (let n = 0; n < 100 && releaseWrite === null; n++) await settle();
+	assert.ok(releaseWrite, "the response write is waiting for its callback");
+	// Cancellation arrives after the response was handed to the pipe but before its write callback ran.
+	send({ method: "notifications/cancelled", params: { requestId: 1 } });
+	await settle();
+	const write = releaseWrite!;
+	releaseWrite = null;
+	write(null);
+	await settle();
+	// The run still has its answer waiting: a cancelled request was not marked as given.
+	send({ id: 2, method: "tools/call", params: { name: "idu_do", arguments: { action: "list" } } });
+	for (let n = 0; n < 100 && lines.length < 2; n++) await settle();
+	assert.equal(lines.length, 2);
+	const first = JSON.parse(lines[0]!) as { id?: number };
+	const second = JSON.parse(lines[1]!) as { id?: number; result?: { content?: { text?: string }[] } };
+	assert.equal(first.id, 1);
+	assert.equal(second.id, 2);
+	assert.match(second.result?.content?.[0]?.text ?? "", /explore-1-[0-9a-f]{6} · .* · finished: `wait` gives its answer/);
+	input.end();
+	await finished;
+});
+
 test("agent control: when the input ends every agent is stopped, waited for or not, and the server leaves after they ended", async () => {
 	let ended = 0;
 	const f = fleet({ onCancel: (agent) => void setTimeout(() => (ended++, agent.finish({ ok: false, text: "x", stop: "stopped" })), 40) });
@@ -360,7 +407,8 @@ test("agent control: Pi's idu_do does the same: one call aborted stops its agent
 	const abort = new AbortController();
 	const aborted = assert.rejects(run({ need: "dos", agent: "explore-2" }, abort.signal), /Cancelled/);
 	const kept = run({ need: "tres", agent: "work-1" });
-	await settle();
+	// A clean Pi delegation predicts files first, so its agent arrives within the bound, not at once.
+	for (let n = 0; n < 100 && f.agents.length < 3; n++) await settle();
 	abort.abort();
 	await aborted;
 	assert.deepEqual(f.agents.map((agent) => agent.cancels), [0, 1, 0]);
@@ -566,7 +614,9 @@ test("agent control: one that finished by itself after a stop that was not confi
 	assert.equal(again.isError, undefined);
 	assert.match(say(again), /had already finished: nothing was stopped\.[\s\S]*5000 tokens in, 70 out · run IDU-1\n\nla respuesta de verdad$/);
 	assert.doesNotMatch(say(again), /was stopped before/);
-	assert.match(say(await f.call({ action: "wait", run: id })), /la respuesta de verdad$/);
+	// The stop gave the whole answer: the next wait is the short line and check gives it whole.
+	assert.match(say(await f.call({ action: "wait", run: id })), /finished; its answer was already given above\. `check` gives it whole\.$/);
+	assert.match(say(await f.call({ action: "check", run: id })), /la respuesta de verdad$/);
 	assert.equal(f.options.runs!.get(id)!.outcome, "finished");
 	assert.deepEqual([f.options.active!.size, f.options.writing!.count], [0, 0]);
 	const mute = fleet({ ...world, retry: "finished" });
