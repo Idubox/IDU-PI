@@ -22,7 +22,8 @@ import {
 	toolOfLine,
 } from "../src/poda/terminal/clean-clis.js";
 import podaCommandCodeMod from "../src/poda/terminal/cmdc-idu-do.js";
-import { PODA_COMMANDS, PodaConversation, type PodaConversationDeps } from "../src/poda/terminal/conversation.js";
+import { mergeSessionTail, PODA_COMMANDS, PodaConversation, type PodaConversationDeps } from "../src/poda/terminal/conversation.js";
+import { recallText } from "../src/poda/terminal/recall.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
 import { callDelegateTool, containedPath, PODA_DO_TOOL, podaDoTool, runDelegateServer } from "../src/poda/terminal/delegate-server.js";
 import { buildSplash, DUCK_WIDTH, lettersWidth, splashScale, SPLASH_BOB_MS, SPLASH_MS, splashWidth } from "../src/poda/terminal/duck.js";
@@ -2246,8 +2247,8 @@ test("PODA terminal: the memory of a project keeps few messages, no secret, and 
 	const secret = `${"AKIA"}${"IOSFODNN7EXAMPLQ"}`;
 	for (let n = 0; n < 6; n++) memory.record("opencode", "ses_1", `pregunta ${n} ${secret}`, `respuesta ${n}`);
 	const tail = memory.tail("opencode", "ses_1");
-	assert.equal(tail.length, 8);
-	assert.equal(tail[0]!.text.startsWith("pregunta 2"), true);
+	assert.equal(tail.length, 12);
+	assert.equal(tail[0]!.text.startsWith("pregunta 0"), true);
 	assert.equal(readFileSync(path, "utf8").includes(secret), false);
 	assert.deepEqual(memory.tail("pi", "ses_1"), []);
 	writeFileSync(path, JSON.stringify({ sessions: [{ cli: "opencode", id: "ses_x", title: 3, modifiedAt: null, messages: [null] }, { cli: "opencode", id: "ses_y", title: "t", modifiedAt: "2026-12-19T00:00:00Z", messages: [{ role: "x" }, { role: "user", text: "hola" }] }] }));
@@ -2279,6 +2280,95 @@ test("PODA terminal: the memory of a project keeps few messages, no secret, and 
 	assert.ok(Date.now() - started < 1_000, "the screen is never held long");
 	assert.equal(memory.sessions("opencode").some((session) => session.id === "ses_d"), false);
 	assert.equal(readFileSync(`${path}.lock`, "utf8"), "otra-terminal");
+});
+
+test("PODA terminal: project memory keeps 20 full messages up to 40.000 chars, caps a session at 200.000 and compacts older sessions", async (t) => {
+	const root = join(folder(t), "projects");
+	const memory = filePodaProjectMemory("C:\\limites", root);
+	const path = podaProjectMemoryFile("C:\\limites", root);
+	// One message over 40.000 characters is cut, and says how many characters are missing.
+	memory.record("opencode", "ses_long", "pregunta corta", "a".repeat(45_000));
+	const long = memory.tail("opencode", "ses_long");
+	assert.equal(long[1]!.text.startsWith("a".repeat(40_000)), true);
+	assert.match(long[1]!.text, /\[cut: 5000 characters\]/);
+	assert.equal(long[1]!.text.includes("a".repeat(40_001)), false);
+	// The last 20 messages stay.
+	for (let n = 0; n < 12; n++) memory.record("opencode", "ses_twenty", `u${n}`, `a${n}`);
+	const twenty = memory.tail("opencode", "ses_twenty");
+	assert.equal(twenty.length, 20);
+	assert.deepEqual([twenty[0]!.text, twenty.at(-1)!.text], ["u2", "a11"]);
+	// A session past 200.000 characters drops the oldest messages first and says what is missing.
+	for (let n = 0; n < 7; n++) memory.record("opencode", "ses_big", "u".repeat(40_000), "b".repeat(40_000));
+	const big = memory.tail("opencode", "ses_big");
+	assert.equal(big.length, 4, "five 40k messages plus the omission mark pass the cap");
+	assert.match(big[0]!.text, /^… \[10 earlier messages omitted: 400000 characters\]/);
+	assert.ok(big.reduce((sum, message) => sum + message.text.length, 0) <= 200_000);
+	assert.equal(big.at(-1)!.text, "b".repeat(40_000));
+	// Forty sessions stay; only the five most recent keep long text, the rest keep 1500 chars with a mark.
+	for (let n = 0; n < 41; n++) {
+		await new Promise((resume) => setTimeout(resume, 2));
+		memory.record("opencode", `ses_${n}`, `tema ${n}`, "c".repeat(2_000));
+	}
+	assert.equal(memory.sessions("opencode").length, 40);
+	assert.equal(memory.tail("opencode", "ses_0").length, 0, "the oldest session leaves the file");
+	const stored = JSON.parse(readFileSync(path, "utf8")) as { sessions: { id: string; messages: { text: string }[] }[] };
+	const recent = stored.sessions.find((session) => session.id === "ses_40")!;
+	const older = stored.sessions.find((session) => session.id === "ses_35")!;
+	assert.equal(recent.messages[1]!.text.includes("[cut:"), false);
+	assert.equal(recent.messages[1]!.text.length, 2_000);
+	assert.match(older.messages[1]!.text, /\[cut: 500 characters\]/);
+	assert.equal(older.messages[1]!.text.startsWith("c".repeat(1_500)), true);
+});
+
+test("PODA terminal: recalling for a model keeps its old limits even when memory stores more", () => {
+	const messages = Array.from({ length: 20 }, (_, index) => ({ role: (index % 2 === 0 ? "user" : "assistant") as "user" | "assistant", text: `mensaje ${index} ${"z".repeat(1_000)}` }));
+	const text = recallText([{ cli: "opencode", id: "vieja", title: "larga", modifiedAt: "2026-12-19T00:00:00.000Z", messages }], { cli: "opencode", id: "actual" })!;
+	assert.equal(text.includes("mensaje 11"), false, "only the last eight messages are given to a model");
+	assert.match(text, /mensaje 12/);
+	assert.match(text, /mensaje 19/);
+	assert.ok(text.length < 9_000, "the total limit is unchanged");
+	assert.equal([...text.matchAll(/z+/g)].every(([run]) => run!.length <= 700), true);
+});
+
+test("PODA terminal: resuming Claude prefers the complete transcript, merges PODA's short memory, and never repeats the final message", async (t) => {
+	const full = `${"respuesta completa ".repeat(300)}FIN`;
+	const short = full.slice(0, 1_500);
+	const merged = mergeSessionTail(
+		[{ role: "user", text: "pregunta" }, { role: "assistant", text: short }],
+		[{ role: "user", text: "pregunta" }, { role: "assistant", text: full }],
+	);
+	assert.deepEqual(merged.map((message) => [message.role, message.text]), [["user", "pregunta"], ["assistant", full]]);
+	const withExtra = mergeSessionTail(
+		[{ role: "user", text: "pregunta" }, { role: "assistant", text: "respuesta final" }],
+		[{ role: "user", text: "antes" }, { role: "user", text: "pregunta" }, { role: "assistant", text: "respuesta final" }],
+	);
+	assert.deepEqual(withExtra.map((message) => message.text), ["antes", "pregunta", "respuesta final"], "the final message appears once");
+	const memory = filePodaProjectMemory("C:\\claude-resume", join(folder(t), "projects"));
+	memory.record("claude", "11111111-2222-3333-4444-555555555555", "pregunta", short);
+	const h = harness({ memory, clis: [{ name: "claude", available: true, clean: true }] });
+	h.fake.sessions = [{ id: "11111111-2222-3333-4444-555555555555", modifiedAt: "2026-12-18T15:50:00.000Z", title: "Larga", bytes: 100, origin: "sdk" }];
+	h.fake.tail = [{ role: "user", text: "pregunta" }, { role: "assistant", text: full }];
+	await h.say("/resumen");
+	await h.app.press("\r", { name: "return" });
+	const shown = h.chat().entries.filter((entry) => entry.kind === "user" || entry.kind === "agent").map((entry) => entry.text);
+	assert.deepEqual(shown, ["pregunta", full], "the complete transcript text is shown once, not PODA's short copy");
+});
+
+test("PODA terminal: Claude's own transcript tail keeps full messages and caps them like project memory", (t) => {
+	const home = folder(t);
+	const dir = claudeProjectDir("C:\\proyecto-largo", home);
+	mkdirSync(dir, { recursive: true });
+	const id = "dddddddd-eeee-ffff-0000-111111111111";
+	const record = (value: object) => JSON.stringify(value);
+	const messages = Array.from({ length: 22 }, (_, index) => record(index % 2 === 0 ? { type: "user", ...(index === 0 ? { cwd: "C:\\proyecto-largo" } : {}), message: { content: `pregunta ${index}` } } : { type: "assistant", message: { content: [{ type: "text", text: `respuesta ${index} ${"r".repeat(index === 21 ? 44_987 : 2_000)}` }] } }));
+	writeFileSync(join(dir, `${id}.jsonl`), `${messages.join("\n")}\n`);
+	const port = idupiInfoPort({ home });
+	const tail = port.sessionTail("claude", id, "C:\\proyecto-largo");
+	assert.equal(tail.length, 20);
+	assert.match(tail.at(-1)!.text, /^respuesta 21 /);
+	assert.match(tail.at(-1)!.text, /\[cut: 5000 characters\]/);
+	assert.equal(tail.at(-1)!.text.includes("r".repeat(41_000)), false);
+	assert.equal(tail[0]!.text, "pregunta 2");
 });
 
 test("PODA terminal: a click on ▸ unfolds, on an agent at work opens its terminal, on the chips opens their list, and the wheel scrolls where it is", async () => {

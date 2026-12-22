@@ -55,6 +55,7 @@ export function asksAboutConversations(request: string): boolean {
 }
 
 const MAX_SESSIONS = 3;
+const MAX_MESSAGES = 8;
 const MAX_MESSAGE_CHARS = 700;
 const MAX_RECALL_CHARS = 9_000;
 
@@ -77,7 +78,7 @@ export function recallText(sessions: readonly PodaRememberedSession[], current?:
 	let used = parts.join("\n").length;
 	for (const session of earlier) {
 		const lines = [`\n## ${one(session.title, 90)} · ${session.cli} · ${session.modifiedAt.slice(0, 16).replace("T", " ")}`];
-		for (const message of session.messages) lines.push(`${message.role === "user" ? "User" : "Answer"}: ${one(message.text, MAX_MESSAGE_CHARS)}`);
+		for (const message of session.messages.slice(-MAX_MESSAGES)) lines.push(`${message.role === "user" ? "User" : "Answer"}: ${one(message.text, MAX_MESSAGE_CHARS)}`);
 		const block = lines.join("\n");
 		if (used + block.length > MAX_RECALL_CHARS) break;
 		parts.push(block);

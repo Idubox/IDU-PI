@@ -69,6 +69,70 @@ export interface PodaConversationDeps {
 }
 
 /** Exact agent slots named in the user's turn message, with or without @. */
+/** The text without PODA's own cut markers, for comparing a short remembered version with a complete transcript. */
+const tailCore = (text: string): string =>
+	text
+		.replace(/^… \[\d+ earlier messages? omitted: \d+ characters\]\n\n/, "")
+		.replace(/\n… \[cut: \d+ characters\]$/, "")
+		.trimEnd();
+
+const sameTailMessage = (a: { readonly role: string; readonly text: string }, b: { readonly role: string; readonly text: string }): boolean => {
+	if (a.role !== b.role) return false;
+	if (a.text === b.text) return true;
+	const left = tailCore(a.text);
+	const right = tailCore(b.text);
+	if (left === right) return true;
+	if (Math.min(left.length, right.length) < 20) return false;
+	return left.startsWith(right) || right.startsWith(left);
+};
+
+/**
+ * Combines what PODA remembers of a session with the CLI's own transcript: aligned messages appear once, with the complete
+ * text (the longer one), and messages only one side has are kept in order. Never shows the final message twice.
+ */
+export function mergeSessionTail(
+	saved: readonly { readonly role: "user" | "assistant"; readonly text: string }[],
+	transcript: readonly { readonly role: "user" | "assistant"; readonly text: string }[],
+): { readonly role: "user" | "assistant"; readonly text: string }[] {
+	if (transcript.length === 0) return [...saved];
+	if (saved.length === 0) return [...transcript];
+	const rows = saved.length;
+	const cols = transcript.length;
+	const lcs: number[][] = Array.from({ length: rows + 1 }, () => Array.from({ length: cols + 1 }, () => 0));
+	for (let i = rows - 1; i >= 0; i--) {
+		for (let j = cols - 1; j >= 0; j--) {
+			lcs[i]![j] = sameTailMessage(saved[i]!, transcript[j]!) ? lcs[i + 1]![j + 1]! + 1 : Math.max(lcs[i + 1]![j]!, lcs[i]![j + 1]!);
+		}
+	}
+	const pairs: [number, number][] = [];
+	let i = 0;
+	let j = 0;
+	while (i < rows && j < cols) {
+		if (sameTailMessage(saved[i]!, transcript[j]!)) {
+			pairs.push([i, j]);
+			i += 1;
+			j += 1;
+		} else if (lcs[i + 1]![j]! >= lcs[i]![j + 1]!) i += 1;
+		else j += 1;
+	}
+	const merged: { role: "user" | "assistant"; text: string }[] = [];
+	let si = 0;
+	let tj = 0;
+	for (const [pi, pj] of pairs) {
+		while (si < pi) merged.push(saved[si++]!);
+		while (tj < pj) merged.push(transcript[tj++]!);
+		const fromSaved = saved[pi]!;
+		const fromTranscript = transcript[pj]!;
+		merged.push({ role: fromTranscript.role, text: fromTranscript.text.length >= fromSaved.text.length ? fromTranscript.text : fromSaved.text });
+		si = pi + 1;
+		tj = pj + 1;
+	}
+	while (tj < cols) merged.push(transcript[tj++]!);
+	while (si < rows) merged.push(saved[si++]!);
+	return merged;
+}
+
+/** Exact agent slots named in the user's turn message, with or without @. */
 export function namedAgentSlots(text: string, slots: readonly string[]): string[] {
 	const lower = text.toLowerCase();
 	return slots.filter((slot) => {
@@ -1346,7 +1410,10 @@ export class PodaConversation {
 		let cacheTokens: number | null = null;
 		let costUsd: number | null = null;
 		try {
-			tail = o.cli === "claude" ? this.deps.info.sessionTail(o.cli, id, this.deps.workingDir) : (this.deps.memory?.tail(o.cli, id) ?? []);
+			const remembered = this.deps.memory?.tail(o.cli, id) ?? [];
+			// Claude's own transcript holds the whole messages; PODA's record may hold only the short version. Merge them
+			// so the complete one wins and no message (especially the final answer) appears twice.
+			tail = o.cli === "claude" ? mergeSessionTail(remembered, this.deps.info.sessionTail(o.cli, id, this.deps.workingDir)) : remembered;
 			// What the session already holds is its context/cache/cost now, not zero: it is measured again at its next answer.
 			const stats = this.deps.memory?.stats?.(o.cli, id);
 			if (stats) {

@@ -46,11 +46,55 @@ interface StoredProject {
 }
 
 const MAX_SESSIONS = 40;
-const MAX_MESSAGES = 8;
-const MAX_TEXT = 1500;
+const MAX_MESSAGES = 20;
+const MAX_TEXT = 40_000;
+const MAX_SESSION_CHARS = 200_000;
+/** The most recent sessions keep their text whole; older ones keep a short version so the file does not grow without bound. */
+const FULL_RECENT_SESSIONS = 5;
+const OLDER_TEXT = 1_500;
 // A save takes milliseconds: a terminal never freezes waiting for another longer than this.
 const LOCK_WAIT_MS = 200;
 const STALE_LOCK_MS = 10_000;
+
+const cutMarker = (missing: number): string => `\n… [cut: ${missing} characters]`;
+
+/** Cuts one stored message to `max` characters, saying how many characters are missing (also when cut again). */
+export function cutSessionText(text: string, max = MAX_TEXT): string {
+	if (text.length <= max) return text;
+	const previous = /\n… \[cut: (\d+) characters\]$/.exec(text);
+	const base = previous ? text.slice(0, text.length - previous[0].length) : text;
+	const missing = previous ? Number(previous[1]) : 0;
+	if (base.length <= max) return text;
+	return `${base.slice(0, max)}${cutMarker(base.length + missing - max)}`;
+}
+
+/**
+ * Keeps the last messages, each up to `maxText` characters, and drops the oldest when the session passes `maxTotal`.
+ * A cut message says how much is missing, and so does the oldest kept one when earlier messages were dropped.
+ */
+export function trimSessionMessages(messages: readonly PodaSessionMessage[], maxText = MAX_TEXT, maxMessages = MAX_MESSAGES, maxTotal = MAX_SESSION_CHARS): PodaSessionMessage[] {
+	const source = messages.map((message) => ({ role: message.role, text: message.text }));
+	// What an earlier save already dropped stays counted when its marker is kept or replaced.
+	let dropped = 0;
+	let droppedChars = 0;
+	const leading = /^… \[(\d+) earlier messages? omitted: (\d+) characters\]\n\n/.exec(source[0]?.text ?? "");
+	if (leading) {
+		dropped = Number(leading[1]);
+		droppedChars = Number(leading[2]);
+		source[0] = { ...source[0]!, text: source[0]!.text.slice(leading[0].length) };
+	}
+	const cut = source.map((message) => ({ role: message.role, text: cutSessionText(message.text, maxText) }));
+	let kept = cut.slice(-maxMessages);
+	const marker = (): string => (dropped > 0 ? `… [${dropped} earlier message${dropped === 1 ? "" : "s"} omitted: ${droppedChars} characters]\n\n` : "");
+	const total = (): number => kept.reduce((sum, message) => sum + message.text.length, 0) + marker().length;
+	while (kept.length > 1 && total() > maxTotal) {
+		const oldest = kept.shift()!;
+		dropped += 1;
+		droppedChars += oldest.text.length;
+	}
+	if (kept.length > 0 && dropped > 0) kept = [{ ...kept[0]!, text: `${marker()}${kept[0]!.text}` }, ...kept.slice(1)];
+	return kept;
+}
 
 export function podaProjectMemoryRoot(): string {
 	return join(getIduHome(), "poda", "terminal", "projects");
@@ -161,7 +205,11 @@ export function filePodaProjectMemory(workingDir: string, root = podaProjectMemo
 		}
 	};
 	const sessions = (stored: StoredProject | null = read()): StoredSession[] => (Array.isArray(stored?.sessions) ? stored.sessions.map(validSession).filter((session): session is StoredSession => session !== null) : []);
-	const clean = (text: string): string => redactSecretsInText(text).slice(0, MAX_TEXT);
+	const clean = (text: string): string => redactSecretsInText(text);
+	const compact = (session: StoredSession): StoredSession =>
+		session.messages.some((message) => message.text.length > OLDER_TEXT)
+			? { ...session, messages: session.messages.map((message) => ({ role: message.role, text: cutSessionText(message.text, OLDER_TEXT) })) }
+			: session;
 	return {
 		orchestrator: () => validConfig(read()?.orchestrator),
 		saveOrchestrator: (config) => {
@@ -200,14 +248,16 @@ export function filePodaProjectMemory(workingDir: string, root = podaProjectMemo
 					id,
 					title: before?.title || clean(user).replace(/\s+/g, " ").slice(0, 90),
 					modifiedAt: new Date().toISOString(),
-					messages: messages.slice(-MAX_MESSAGES),
+					messages: trimSessionMessages(messages),
 					// An answer without a measure leaves the size unknown: an older one would no longer be true.
 					...(typeof context === "number" && Number.isSafeInteger(context) && context > 0 ? { context } : {}),
 					...(typeof cacheTokens === "number" && Number.isSafeInteger(cacheTokens) && cacheTokens >= 0 ? { cacheTokens } : {}),
 					...(typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd >= 0 ? { costUsd } : before?.costUsd !== undefined ? { costUsd: before.costUsd } : {}),
 				};
 				const others = list.filter((entry) => !(entry.cli === cli && entry.id === id));
-				return { ...project, sessions: [session, ...others].slice(0, MAX_SESSIONS) };
+				// Full text in the five most recent sessions; the older ones keep a marked short version.
+				const ordered = [session, ...others].sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt)).slice(0, MAX_SESSIONS);
+				return { ...project, sessions: ordered.map((entry, index) => (index < FULL_RECENT_SESSIONS ? entry : compact(entry))) };
 			});
 		},
 	};

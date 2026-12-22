@@ -19,6 +19,7 @@ import {
 import { readPodaDelegations, type PodaDelegationRecord } from "./delegations.js";
 import { PodaKeyStore, PODA_KEY_PROVIDERS } from "./keys.js";
 import { redactSecretsInText } from "../../security-scan.js";
+import { trimSessionMessages } from "./project-memory.js";
 import { extractCleanSummary } from "../../summary.js";
 import { runActivity } from "./activity.js";
 import { extractUsage } from "../../usage.js";
@@ -522,12 +523,12 @@ export function idupiInfoPort(options: {
 			const path = join(claudeProjectDir(workingDir, home), `${id}.jsonl`);
 			const owner = readClaudeLines(path, "start", 200_000).find((record) => typeof record.cwd === "string")?.cwd as string | undefined;
 			if (owner === undefined || !sameFolder(owner, workingDir)) return [];
-			return readClaudeLines(join(claudeProjectDir(workingDir, home), `${id}.jsonl`), "end", 400_000)
-				.flatMap((record): PodaSessionMessage[] => {
+			return trimSessionMessages(
+				readClaudeLines(join(claudeProjectDir(workingDir, home), `${id}.jsonl`), "end", 2_000_000).flatMap((record): PodaSessionMessage[] => {
 					const text = record.type === "user" || record.type === "assistant" ? claudeMessageText(record) : null;
-					return text ? [{ role: record.type as "user" | "assistant", text: redactSecretsInText(text).slice(0, 1500) }] : [];
-				})
-				.slice(-8);
+					return text ? [{ role: record.type as "user" | "assistant", text: redactSecretsInText(text) }] : [];
+				}),
+			);
 		},
 		copy: async (text) => {
 			const clipboard = process.platform === "win32" ? [PODA_POWERSHELL_PATH, ["-NoProfile", "-NonInteractive", "-Command", "Set-Clipboard -Value (Get-Content -Raw -Encoding UTF8 -LiteralPath $env:PODA_CLIP)"]] : process.platform === "darwin" ? ["pbcopy", []] : ["xclip", ["-selection", "clipboard"]];
