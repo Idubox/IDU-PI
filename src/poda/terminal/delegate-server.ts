@@ -12,6 +12,7 @@ import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, 
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
 import { safeGitEnv } from "../../git-safe.js";
+import { redactSecretsInText } from "../../security-scan.js";
 import { takesExtraMcps } from "../../worker-capsule.js";
 import { filePodaProjectMemory } from "./project-memory.js";
 import { asksAboutConversations, recallText, wantsRecall, type PodaRememberedSession } from "./recall.js";
@@ -397,23 +398,89 @@ const countOf = (found: { readonly entries: readonly Dirent[]; readonly more: bo
 
 /** What `look` shows of a folder: the rest is counted. */
 const LOOK_MAX_ENTRIES = 200;
+/** A file is read up to this much: enough for big sources, bounded so `look` cannot hold the server. */
+const LOOK_MAX_BYTES = 2_000_000;
+/** Beyond this many characters, a file without a range is shown as a summary the model can navigate. */
+const LOOK_LARGE_CHARS = 24_000;
+const LOOK_FIRST_LINES = 80;
+const LOOK_AROUND_LINES = 60;
+const LOOK_SEARCH_MAX = 40;
+const LOOK_SEARCH_CONTEXT = 2;
 /** What the listing names of the project's top folder. */
 const SNAPSHOT_MAX_ENTRIES = 30;
 const GIT_TIMEOUT_MS = 3_000;
 
+type LookMode =
+	| { readonly kind: "plain" }
+	| { readonly kind: "range"; readonly start: number; readonly end: number }
+	| { readonly kind: "around"; readonly line: number }
+	| { readonly kind: "search"; readonly query: string };
+
+/** Splits `path:120-180`, `path:120` and `path?text`; a path that exists as it is never goes through here. */
+function parseLookSpec(raw: string): { readonly path: string; readonly mode: LookMode } | null {
+	const queryAt = raw.indexOf("?");
+	if (queryAt > 0) return { path: raw.slice(0, queryAt), mode: { kind: "search", query: raw.slice(queryAt + 1) } };
+	const match = /^(.*):(\d+)(?:-(\d+))?$/.exec(raw);
+	if (!match || !match[1]) return null;
+	const first = Number(match[2]);
+	const last = match[3] !== undefined ? Number(match[3]) : first;
+	return match[3] !== undefined
+		? { path: match[1], mode: { kind: "range", start: Math.min(first, last), end: Math.max(first, last) } }
+		: { path: match[1], mode: { kind: "around", line: first } };
+}
+
+function lookLines(text: string): string[] {
+	const lines = text.split(/\r?\n/);
+	if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+	return lines;
+}
+
+/** Top-level declarations: a simple heuristic for ts/js, py and md, never more than 80 entries. */
+function topLevelDeclarations(path: string, lines: readonly string[]): string[] {
+	const ext = extname(path).toLowerCase();
+	const found: string[] = [];
+	const add = (number: number, name: string): void => {
+		if (found.length < 80) found.push(`${number}: ${name}`);
+	};
+	for (let index = 0; index < lines.length && found.length < 80; index++) {
+		const line = lines[index]!;
+		if (ext === ".md" || ext === ".markdown") {
+			const heading = /^#{1,6}\s+(.+?)\s*#*\s*$/.exec(line);
+			if (heading) add(index + 1, heading[1]!);
+			continue;
+		}
+		if (ext === ".py" || ext === ".pyw") {
+			const declaration = /^(?:async\s+)?(?:def|class)\s+([A-Za-z_]\w*)/.exec(line);
+			if (declaration) add(index + 1, declaration[1]!);
+			continue;
+		}
+		if ([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"].includes(ext)) {
+			const declaration = /^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:async\s+)?(?:function\*?|class|interface|type|enum|const|let|var|namespace)\s+([A-Za-z_$][\w$]*)/.exec(line);
+			if (declaration) add(index + 1, declaration[1]!);
+		}
+	}
+	return found;
+}
+
 /**
  * `look`: a file or folder of the project, read by PODA itself. No agent starts and nothing is spent, so a small check costs
- * what reading it costs. Never throws.
+ * what reading it costs. A file can be read by ranges and searches; secrets are redacted. Never throws.
  */
 export function lookAt(workingDir: string, path: string): DelegateToolResult {
-	const target = containedPath(workingDir, path);
+	// A path that exists exactly as written wins over the range/search syntax (this matters for Windows drive paths).
+	const literal = containedPath(workingDir, path);
+	const parsed = literal && existsSync(literal) ? { path, mode: { kind: "plain" } as LookMode } : parseLookSpec(path);
+	const shownPath = parsed?.path ?? path;
+	const mode: LookMode = parsed?.mode ?? { kind: "plain" };
+	const target = containedPath(workingDir, shownPath);
 	if (!target) return text(`${path} is not inside the project.`, true);
 	try {
-		if (!existsSync(target)) return text(`${path} does not exist in the project.`, true);
+		if (!existsSync(target)) return text(`${shownPath} does not exist in the project.`, true);
 		const stat = statSync(target);
 		if (stat.isDirectory()) {
+			if (mode.kind !== "plain") return text(`${path} is a folder: ranges and searches work on a file.`, true);
 			const found = sortedEntries(target);
-			if (found.entries.length === 0) return text(`${path}: empty folder.`);
+			if (found.entries.length === 0) return text(`${shownPath}: empty folder.`);
 			// A link inside is named, not followed: where it leads may be outside the project, or a share that does not answer.
 			const shown = found.entries.slice(0, LOOK_MAX_ENTRIES).map((entry) => {
 				if (entry.isSymbolicLink()) return `${entry.name}@`;
@@ -425,25 +492,79 @@ export function lookAt(workingDir: string, path: string): DelegateToolResult {
 				}
 			});
 			const rest = found.entries.length - shown.length;
-			return text([`${path}: ${countOf(found)} entries`, ...shown, ...(rest > 0 || found.more ? [`[${found.more ? "at least " : ""}${rest} more]`] : [])].join("\n"));
+			return text([`${shownPath}: ${countOf(found)} entries`, ...shown, ...(rest > 0 || found.more ? [`[${found.more ? "at least " : ""}${rest} more]`] : [])].join("\n"));
 		}
 		// A pipe or a device would block the read, and is not something to show. Opened without blocking, and checked again
 		// once open: what is there now may not be what was looked at.
-		if (!stat.isFile()) return text(`${path} is not a regular file: not shown.`, true);
+		if (!stat.isFile()) return text(`${shownPath} is not a regular file: not shown.`, true);
 		const fd = openSync(target, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
 		let body: Buffer;
 		let size: number;
 		try {
 			const opened = fstatSync(fd);
-			if (!opened.isFile()) return text(`${path} is not a regular file: not shown.`, true);
+			if (!opened.isFile()) return text(`${shownPath} is not a regular file: not shown.`, true);
 			size = opened.size;
-			body = Buffer.alloc(Math.min(size, MAX_REPLY_CHARS));
+			body = Buffer.alloc(Math.min(size, LOOK_MAX_BYTES));
 			body = body.subarray(0, readSync(fd, body, 0, body.length, 0));
 		} finally {
 			closeSync(fd);
 		}
-		if (body.subarray(0, 8_000).includes(0)) return text(`${path} · ${size} B · binary, not shown.`);
-		return text(`${path} · ${size} B${size > body.length ? ` (the first ${body.length} B)` : ""}\n\n${body.toString("utf8")}`);
+		if (body.subarray(0, 8_000).includes(0)) return text(`${shownPath} · ${size} B · binary, not shown.`);
+		const cut = size > body.length ? ` (the first ${body.length} B)` : "";
+		const rawText = body.toString("utf8");
+		const lines = lookLines(rawText);
+		const numbered = (selected: readonly { readonly number: number; readonly text: string }[]): string => selected.map((line) => `${line.number}: ${line.text}`).join("\n");
+		const withSecretNotice = (content: string): string => {
+			const safe = redactSecretsInText(content);
+			return safe === content ? safe : `${safe}\n\n[secrets redacted]`;
+		};
+		if (mode.kind === "range") {
+			if (lines.length === 0) return text(`${shownPath}: the file has no lines.`);
+			const start = Math.max(1, mode.start);
+			const end = Math.min(lines.length, mode.end);
+			if (start > lines.length || end < start) return text(`${shownPath}: no lines ${mode.start}-${mode.end} (the file has ${lines.length} lines).`, true);
+			const selected = Array.from({ length: end - start + 1 }, (_, offset) => ({ number: start + offset, text: lines[start + offset - 1]! }));
+			return text(`${shownPath}:${start}-${end} · ${size} B${cut}\n\n${withSecretNotice(numbered(selected))}`);
+		}
+		if (mode.kind === "around") {
+			if (lines.length === 0) return text(`${shownPath}: the file has no lines.`);
+			const center = Math.min(Math.max(1, mode.line), lines.length);
+			const start = Math.max(1, Math.min(center - Math.floor(LOOK_AROUND_LINES / 2), lines.length - LOOK_AROUND_LINES + 1));
+			const end = Math.min(lines.length, start + LOOK_AROUND_LINES - 1);
+			const selected = Array.from({ length: end - start + 1 }, (_, offset) => ({ number: start + offset, text: lines[start + offset - 1]! }));
+			return text(`${shownPath}:${center} (lines ${start}-${end}) · ${size} B${cut}\n\n${withSecretNotice(numbered(selected))}`);
+		}
+		if (mode.kind === "search") {
+			const needle = mode.query.toLowerCase();
+			const matches: number[] = [];
+			for (let index = 0; index < lines.length && matches.length < LOOK_SEARCH_MAX; index++) if (lines[index]!.toLowerCase().includes(needle)) matches.push(index);
+			if (matches.length === 0) return text(`${shownPath}: no line contains ${JSON.stringify(mode.query)}.`);
+			const wanted = new Set<number>();
+			for (const match of matches) for (let at = Math.max(0, match - LOOK_SEARCH_CONTEXT); at <= Math.min(lines.length - 1, match + LOOK_SEARCH_CONTEXT); at++) wanted.add(at);
+			const ordered = [...wanted].sort((a, b) => a - b);
+			const out: string[] = [];
+			for (let index = 0; index < ordered.length; index++) {
+				if (index > 0 && ordered[index]! > ordered[index - 1]! + 1) out.push("--");
+				const at = ordered[index]!;
+				out.push(`${at + 1}: ${lines[at]!}`);
+			}
+			return text(`${shownPath}?${mode.query} · ${matches.length} match${matches.length === 1 ? "" : "es"} · ${size} B${cut}\n\n${withSecretNotice(out.join("\n"))}`);
+		}
+		if (rawText.length > LOOK_LARGE_CHARS) {
+			const first = lines.slice(0, LOOK_FIRST_LINES).map((line, index) => `${index + 1}: ${line}`).join("\n");
+			const index = topLevelDeclarations(shownPath, lines);
+			const more = `To read more: look "${shownPath}:120-180" for a line range, "${shownPath}:120" around a line, or "${shownPath}?text" to search.`;
+			const content = [
+				`${shownPath} · ${size} B${cut} · ${lines.length} lines (large file: first ${Math.min(LOOK_FIRST_LINES, lines.length)} lines and a declaration index)`,
+				"",
+				first,
+				...(index.length ? ["", "Top-level declarations:", ...index] : []),
+				"",
+				more,
+			].join("\n");
+			return text(withSecretNotice(content));
+		}
+		return text(`${shownPath} · ${size} B${cut}\n\n${withSecretNotice(rawText)}`);
 	} catch (err) {
 		return text(`Could not read ${path}: ${err instanceof Error ? err.message : String(err)}`, true);
 	}

@@ -184,6 +184,82 @@ test("idu_do: `look` shows a folder or a file of the project at once, starts no 
 	assert.equal((await callDelegateTool({ look: ".", agent: "work-1" }, options)).isError, true, "look is PODA's own: an agent is not sent for it");
 });
 
+test("idu_do: `look` reads numbered ranges, around a line and literal searches, and redacts secrets", async (t) => {
+	const project = mkdtempSync(join(tmpdir(), "poda-look-ranges-"));
+	t.after(() => rmSync(project, { recursive: true, force: true }));
+	const port: PodaAgentPort = { list: () => [], send: () => assert.fail("look never starts an agent") };
+	const options = { port, workingDir: project, clean: true };
+	const say = async (args: unknown) => (await callDelegateTool(args, options)).content[0]!.text;
+	const many = Array.from({ length: 200 }, (_, index) => `line ${index + 1} here`).join("\n");
+	writeFileSync(join(project, "many.txt"), `${many}\n`);
+	const range = await say({ look: "many.txt:120-123" });
+	assert.match(range, /many\.txt:120-123/);
+	assert.match(range, /\n120: line 120 here\n121: line 121 here\n122: line 122 here\n123: line 123 here$/);
+	assert.doesNotMatch(range, /\b119: /);
+	const around = await say({ look: "many.txt:120" });
+	assert.match(around, /\n90: line 90 here\n/);
+	assert.match(around, /\n120: line 120 here\n/);
+	assert.match(around, /\n149: line 149 here/);
+	assert.doesNotMatch(around, /\n150: /);
+	assert.match(around, /lines 90-149/);
+	// Literal, case-insensitive search with two lines of context and at most 40 matches.
+	const searchable = Array.from({ length: 80 }, (_, index) => (index % 2 === 0 ? `Needle ${index + 1}` : `filler ${index + 1}`)).join("\n");
+	writeFileSync(join(project, "search.txt"), `${searchable}\n`);
+	const found = await say({ look: "search.txt?NEEDLE" });
+	assert.match(found, /\n1: Needle 1\n2: filler 2\n3: Needle 3\n/);
+	assert.match(found, /\n2: filler 2\n/);
+	assert.equal([...found.matchAll(/Needle/g)].length, 40, "at most 40 matches");
+	assert.match(found, /40 matches/);
+	// A path that exists exactly as written wins over the syntax; a Windows drive path is not split.
+	const nested = join(project, "nested.txt");
+	writeFileSync(nested, "first line\nsecond line\n");
+	assert.match(await say({ look: nested }), /first line\nsecond line/);
+	if (process.platform !== "win32") writeFileSync(join(project, "odd:1-2"), "literal name\n");
+	if (process.platform !== "win32") assert.match(await say({ look: "odd:1-2" }), /literal name/);
+	// Secrets in .env and key files are redacted, and the answer says so.
+	const secret = `${"sk-proj-"}${"abcdefghijklmnopqrstuvwxyz1234567890"}`;
+	writeFileSync(join(project, ".env"), `OPENAI_API_KEY=${secret}\nDB_PASSWORD=supersecretvalue123\nPORT=3000\n`);
+	const env = await say({ look: ".env" });
+	assert.equal(env.includes(secret), false);
+	assert.equal(env.includes("supersecretvalue123"), false);
+	assert.match(env, /\[secrets redacted\]/);
+	assert.match(env, /PORT=3000/);
+	const searchedSecret = await say({ look: ".env?PASSWORD" });
+	assert.equal(searchedSecret.includes("supersecretvalue123"), false);
+	assert.match(searchedSecret, /\[secrets redacted\]/);
+	// Same containment checks with the range syntax.
+	assert.equal((await callDelegateTool({ look: "../fuera.txt:1-2" }, options)).isError, true);
+});
+
+test("idu_do: `look` summarises a large file with its first 80 lines, a declaration index and the range syntax, and reads beyond 60 kB", async (t) => {
+	const project = mkdtempSync(join(tmpdir(), "poda-look-large-"));
+	t.after(() => rmSync(project, { recursive: true, force: true }));
+	const port: PodaAgentPort = { list: () => [], send: () => assert.fail("look never starts an agent") };
+	const options = { port, workingDir: project, clean: true };
+	const say = async (args: unknown) => (await callDelegateTool(args, options)).content[0]!.text;
+	const source = Array.from({ length: 1000 }, (_, index) => `export const value${index} = "${"x".repeat(60)}";`).join("\n");
+	assert.ok(source.length > 60_000);
+	writeFileSync(join(project, "big.ts"), `${source}\n`);
+	const summary = await say({ look: "big.ts" });
+	assert.match(summary, /large file: first 80 lines/);
+	assert.match(summary, /\n1: export const value0/);
+	assert.match(summary, /\n80: export const value79/);
+	assert.doesNotMatch(summary, /\n81: export const value80/);
+	assert.match(summary, /Top-level declarations:\n1: value0\n/);
+	assert.match(summary, /look "big\.ts:120-180" for a line range, "big\.ts:120" around a line, or "big\.ts\?text" to search/);
+	const far = await say({ look: "big.ts:990-992" });
+	assert.match(far, /\n990: export const value989/);
+	assert.match(far, /\n992: export const value991/);
+	const py = Array.from({ length: 300 }, (_, index) => `def fn_${index}():  # ${"y".repeat(60)}\n    return ${index}`).join("\n");
+	writeFileSync(join(project, "big.py"), `${py}\n`);
+	const pySummary = await say({ look: "big.py" });
+	assert.match(pySummary, /Top-level declarations:\n1: fn_0\n/);
+	const md = Array.from({ length: 300 }, (_, index) => `# Heading ${index}\n${"text ".repeat(20)}`).join("\n");
+	writeFileSync(join(project, "big.md"), `${md}\n`);
+	const mdSummary = await say({ look: "big.md" });
+	assert.match(mdSummary, /Top-level declarations:\n1: Heading 0\n/);
+});
+
 test("idu_do: the free listing shows the project as it is, so an empty folder is not sent to an agent to find out", async (t) => {
 	const project = mkdtempSync(join(tmpdir(), "poda-snapshot-"));
 	t.after(() => rmSync(project, { recursive: true, force: true }));
