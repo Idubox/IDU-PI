@@ -9,7 +9,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { IDU_LOGS_DIR, IDU_SESSIONS_DIR } from "../../config.js";
 import { CrossCliProcessManager, isSafeLogPath } from "../../process-manager.js";
-import { readClaudeOAuthQuota, readHarnessQuota, readQuotaSnapshots } from "../../quota.js";
+import { hasAntigravityCredentials, hasClaudeCredentials, hasCodexCredentials, readClaudeOAuthQuota, readHarnessQuota, readQuotaSnapshots } from "../../quota.js";
 import {
 	formatProviderQuotaReport,
 	readProviderQuotaReadings,
@@ -21,7 +21,7 @@ import { PodaKeyStore, PODA_KEY_PROVIDERS } from "./keys.js";
 import { redactSecretsInText } from "../../security-scan.js";
 import { trimSessionMessages } from "./project-memory.js";
 import { extractCleanSummary } from "../../summary.js";
-import { runActivity } from "./activity.js";
+import { runActivity, runProgress } from "./activity.js";
 import { extractUsage } from "../../usage.js";
 import { accountInput, accountOutput, tokenAccount } from "./token-accounting.js";
 
@@ -29,7 +29,7 @@ const LIVE_TOKENS_EVERY_MS = 8_000;
 /** How long the stop of a run from the screen is waited for. */
 const STOP_RUNS_MS = 8_000;
 const MAX_LIVE_LOG_BYTES = 16 * 1024 * 1024;
-import type { UsageReport } from "../../types.js";
+import type { QuotaSnapshot, UsageReport } from "../../types.js";
 import { PODA_POWERSHELL_PATH } from "./keys.js";
 import { endRun } from "./run-stop.js";
 import { markUserStop, settleUserStop } from "./user-stops.js";
@@ -108,8 +108,8 @@ export interface PodaInfoPort {
 	/** The runs that this terminal, or its orchestrator, started: the owner is written in the run, not guessed from the time. Newest first. */
 	runs(terminalId: string): readonly PodaRunInfo[];
 	/** What a run has written so far, cleaned. */
-	/** `activity`: the agent's tool calls and thoughts, oldest first. */
-	runOutput(runId: string): { readonly status: string; readonly text: string; readonly activity?: readonly string[] };
+	/** `activity`: the agent's tool calls and thoughts, oldest first. `progress`: its last public advance. */
+	runOutput(runId: string): { readonly status: string; readonly text: string; readonly activity?: readonly string[]; readonly progress?: string | null };
 	/** Stops the runs and returns the ones that could not be confirmed stopped. `byUser`: the user chose them, and the orchestrator is told so. */
 	stopRuns(runIds: readonly string[], options?: { readonly byUser?: boolean }): Promise<readonly string[]>;
 	/** Rejects when git cannot say: an empty list means that nothing changed. */
@@ -231,14 +231,109 @@ function lastActivityOf(record: { readonly logPath: string; readonly startedAt: 
 	return at || null;
 }
 
+const QUOTA_GOOD_TTL_MS = 60 * 60 * 1000;
+const CLAUDE_OAUTH_TRY_EVERY_MS = 5 * 60 * 1000;
+
+interface GoodQuotaRow {
+	readonly label: string;
+	readonly detail: string;
+	readonly tone: PodaProviderQuotaSummary["tone"];
+	readonly atMs: number;
+}
+
+function quotaAgeText(ageMs: number): string {
+	const minutes = Math.max(0, Math.round(ageMs / 60_000));
+	if (minutes === 0) return "<1 min";
+	if (minutes < 60) return `${minutes} min`;
+	if (minutes < 2880) return `${Math.round(minutes / 60)} h`;
+	return `${Math.round(minutes / 1440)} d`;
+}
+
+function quotaTime(iso: string | undefined, fallback: number): number {
+	const parsed = typeof iso === "string" ? Date.parse(iso) : Number.NaN;
+	return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function quotaSpecialFailure(label: string, reason: string): PodaProviderQuotaSummary | null {
+	if (/HTTP 401|HTTP 403/i.test(reason)) return { label, detail: "401 (renovar clave)", tone: "bad" };
+	if (/sin plan activo/i.test(reason)) return { label, detail: "sin plan activo", tone: "warn" };
+	return null;
+}
+
+function quotaPassingFailure(reason: string): boolean {
+	if (/URL base|sin lector de cuota|sin clave utilizable|endpoint de cuota no encontrado/i.test(reason)) return false;
+	return (
+		/HTTP\s+(?:429|5\d\d)\b/i.test(reason) ||
+		/\b(?:429|5\d\d)\b/.test(reason) ||
+		/no respondi|no respondió|sin respuesta|no answer|fall[oó] la consulta de red|consulta de red|network|timeout|tiempo agotado|rate limit|no trajo|sin datos|vac[ií]a|no contiene lineas de cuota|ilegible o ausente/i.test(reason)
+	);
+}
+
+function summarizeCliQuota(snap: QuotaSnapshot): { readonly detail: string; readonly tone: PodaProviderQuotaSummary["tone"] } | null {
+	const meters = Object.values(snap.meters);
+	let minPct: number | null = null;
+	const parts: string[] = [];
+	for (const meter of meters) {
+		const wParts: string[] = [];
+		for (const [name, w] of Object.entries(meter.windows)) {
+			if (w.remainingPercent === null || w.remainingPercent === undefined) continue;
+			if (minPct === null || w.remainingPercent < minPct) minPct = w.remainingPercent;
+			wParts.push(`${name === "week" ? "sem" : name} ${Math.round(w.remainingPercent)}%`);
+		}
+		if (wParts.length > 0) parts.push(meters.length > 1 ? `${meter.id.startsWith("gemini") ? "Gem" : "Cl"} ${wParts[0]}` : wParts.join(" · "));
+	}
+	if (parts.length === 0) return null;
+	return { detail: parts.join(" · "), tone: minPct === null ? "good" : minPct <= 10 ? "bad" : minPct <= 25 ? "warn" : "good" };
+}
+
+function summarizeProviderQuota(reading: ProviderQuotaReading): { readonly detail: string; readonly tone: PodaProviderQuotaSummary["tone"] } {
+	let minPct: number | null = null;
+	const parts: string[] = [];
+	for (const w of reading.windows) {
+		if (w.remainingPercent !== null) {
+			if (minPct === null || w.remainingPercent < minPct) minPct = w.remainingPercent;
+			const short = w.id === "week" ? "sem" : w.id === "month" ? "mes" : w.id === "free-day" ? "gratis" : w.id;
+			parts.push(`${short} ${Math.round(w.remainingPercent)}%`);
+		}
+	}
+	if (reading.balance?.remaining !== null && reading.balance?.remaining !== undefined) {
+		parts.push(reading.balance.unit === "usd" ? `$${reading.balance.remaining.toFixed(2)}` : `${Math.round(reading.balance.remaining * 10) / 10} cr`);
+	} else if (reading.spend?.monthly !== null && reading.spend?.monthly !== undefined) {
+		parts.push(`$${reading.spend.monthly.toFixed(2)}/m`);
+	}
+	return {
+		detail: parts.join(" · ") || (reading.provider === "opendesign" ? "activo (sin API cuota)" : "activo"),
+		tone: minPct === null ? "good" : minPct <= 10 ? "bad" : minPct <= 25 ? "warn" : "good",
+	};
+}
+
 export function idupiInfoPort(options: {
 	readonly home?: string;
 	readonly readCliQuotas?: typeof readQuotaSnapshots;
 	readonly readProviderQuotas?: () => Promise<ProviderQuotaReading[]>;
 	readonly readDelegations?: () => readonly PodaDelegationRecord[];
+	readonly readHarnessQuota?: typeof readHarnessQuota;
+	readonly readClaudeOAuthQuota?: typeof readClaudeOAuthQuota;
+	readonly now?: () => number;
 } = {}): PodaInfoPort {
 	const home = options.home ?? homedir();
 	const manager = (): CrossCliProcessManager => CrossCliProcessManager.getInstance();
+	const lastGoodQuotas = new Map<string, GoodQuotaRow>();
+	let lastClaudeOAuthAt: number | null = null;
+	let lastClaudeAttemptOk = false;
+	const rememberGoodQuota = (key: string, summary: { readonly label: string; readonly detail: string; readonly tone: PodaProviderQuotaSummary["tone"] }, atMs: number): void => {
+		const previous = lastGoodQuotas.get(key);
+		if (!previous || atMs >= previous.atMs) lastGoodQuotas.set(key, { ...summary, atMs });
+	};
+	const fallbackQuota = (key: string, label: string, now: number): PodaProviderQuotaSummary => {
+		const good = lastGoodQuotas.get(key);
+		if (good && now - good.atMs < QUOTA_GOOD_TTL_MS) {
+			return { label, detail: `${good.detail} · hace ${quotaAgeText(now - good.atMs)}`, tone: good.tone };
+		}
+		return { label, detail: "sin lectura ahora", tone: "warn" };
+	};
+	const cliAccountExists = (harness: "codex" | "antigravity" | "claude"): boolean =>
+		harness === "claude" ? hasClaudeCredentials(home) : harness === "codex" ? hasCodexCredentials(home) : hasAntigravityCredentials(home);
 	/** What an agent at work has spent so far, read from its log: idu-pi writes the figures only when the run ends. */
 	const live = new Map<string, { readonly bytes: number; readonly atMs: number; readonly tokens: PodaRunInfo["tokens"] }>();
 	const liveTokens = (record: { readonly runId: string; readonly logPath: string; readonly bytesEmitted?: number; readonly profile: { readonly harness: string } }): PodaRunInfo["tokens"] => {
@@ -304,6 +399,7 @@ export function idupiInfoPort(options: {
 			return ["CUOTAS POR CLI", ...cliLines, ...formatProviderQuotaReport(providerReadings, summary, Date.now())];
 		},
 		providerQuotas: async () => {
+			const now = options.now?.() ?? Date.now();
 			const readProviders = options.readProviderQuotas ?? (() => {
 				const keyStore = options.home ? new PodaKeyStore({ filePath: join(options.home, ".idu", "poda", "keys.json") }) : new PodaKeyStore();
 				return readProviderQuotaReadings({
@@ -316,68 +412,103 @@ export function idupiInfoPort(options: {
 					},
 				});
 			});
+			const readHarness = options.readHarnessQuota ?? ((harness: string) => readHarnessQuota(harness));
+			const readClaudeOAuth = options.readClaudeOAuthQuota ?? ((at: number) => readClaudeOAuthQuota(at));
 			const summaries: PodaProviderQuotaSummary[] = [];
 			// 1. CLI account quotas — NEVER calls a model from the sidebar (uses cached/free HTTP only).
-			const cliLabels: Readonly<Record<string, string>> = {
+			const cliLabels: Readonly<Record<"codex" | "antigravity" | "claude", string>> = {
 				codex: "OpenAI (codex)",
 				claude: "Claude",
 				antigravity: "Antigravity",
 			};
 			for (const harness of ["codex", "antigravity", "claude"] as const) {
-				let snap = await readHarnessQuota(harness).catch(() => null);
-				if (harness === "claude" && (!snap || snap.unknownReason) && !process.env.NODE_TEST_CONTEXT) {
-					snap = await readClaudeOAuthQuota().catch(() => null);
-				}
-				if (!snap || snap.unknownReason) continue;
-				const meters = Object.values(snap.meters);
-				let minPct: number | null = null;
-				const parts: string[] = [];
-				for (const meter of meters) {
-					const wParts: string[] = [];
-					for (const [name, w] of Object.entries(meter.windows)) {
-						if (w.remainingPercent === null || w.remainingPercent === undefined) continue;
-						if (minPct === null || w.remainingPercent < minPct) minPct = w.remainingPercent;
-						wParts.push(`${name === "week" ? "sem" : name} ${Math.round(w.remainingPercent)}%`);
+				if (!cliAccountExists(harness)) continue;
+				const label = cliLabels[harness];
+				const key = `cli:${harness}`;
+				if (harness === "claude") {
+					const cached = await readHarness("claude").catch(() => null);
+					const cachedSummary = cached && !cached.unknownReason ? summarizeCliQuota(cached) : null;
+					const cachedAt = cached ? quotaTime(cached.capturedAt, now) : now;
+					if (cachedSummary) rememberGoodQuota(key, { label, ...cachedSummary }, cachedAt);
+					const cachedFresh = cachedSummary !== null && now - cachedAt < CLAUDE_OAUTH_TRY_EVERY_MS;
+					if (cachedFresh) {
+						summaries.push({ label, detail: cachedSummary!.detail, tone: cachedSummary!.tone });
+						continue;
 					}
-					if (wParts.length > 0) {
-						parts.push(meters.length > 1 ? `${meter.id.startsWith("gemini") ? "Gem" : "Cl"} ${wParts[0]}` : wParts.join(" · "));
+					const due = lastClaudeOAuthAt === null || now - lastClaudeOAuthAt >= CLAUDE_OAUTH_TRY_EVERY_MS;
+					if (!due) {
+						const good = lastGoodQuotas.get(key);
+						if (lastClaudeAttemptOk && good) {
+							summaries.push({ label, detail: good.detail, tone: good.tone });
+						} else {
+							const special = cached?.unknownReason ? quotaSpecialFailure(label, cached.unknownReason) : null;
+							summaries.push(special ?? fallbackQuota(key, label, now));
+						}
+						continue;
+					}
+					lastClaudeOAuthAt = now;
+					const oauth = await readClaudeOAuth(now).catch(() => null);
+					const oauthSummary = oauth && !oauth.unknownReason ? summarizeCliQuota(oauth) : null;
+					if (oauthSummary) {
+						lastClaudeAttemptOk = true;
+						const atMs = quotaTime(oauth!.capturedAt, now);
+						rememberGoodQuota(key, { label, ...oauthSummary }, atMs);
+						summaries.push({ label, detail: oauthSummary.detail, tone: oauthSummary.tone });
+					} else {
+						lastClaudeAttemptOk = false;
+						const special = cached?.unknownReason ? quotaSpecialFailure(label, cached.unknownReason) : null;
+						summaries.push(special ?? fallbackQuota(key, label, now));
+					}
+					continue;
+				}
+				const snap = await readHarness(harness).catch(() => null);
+				const special = snap?.unknownReason ? quotaSpecialFailure(label, snap.unknownReason) : null;
+				if (special) {
+					summaries.push(special);
+					continue;
+				}
+				if (snap && !snap.unknownReason) {
+					const summary = summarizeCliQuota(snap);
+					const atMs = quotaTime(snap.capturedAt, now);
+					if (summary) {
+						rememberGoodQuota(key, { label, ...summary }, atMs);
+						if (now - atMs < QUOTA_GOOD_TTL_MS) {
+							summaries.push({ label, detail: summary.detail, tone: summary.tone });
+							continue;
+						}
 					}
 				}
-				if (parts.length > 0) {
-					const tone: PodaProviderQuotaSummary["tone"] = minPct === null ? "good" : minPct <= 10 ? "bad" : minPct <= 25 ? "warn" : "good";
-					summaries.push({ label: cliLabels[harness] ?? harness, detail: parts.join(" · "), tone });
-				}
+				summaries.push(fallbackQuota(key, label, now));
 			}
 
 			// 2. Registered provider-key quotas (Command Code, OpenRouter, OpenCode Go, MiniMax, Kimi, Z.ai, Vercel).
 			const readings = await readProviders().catch(() => [] as ProviderQuotaReading[]);
 			for (const reading of readings) {
+				const key = `provider:${reading.provider}`;
 				if (reading.unknownReason === null) {
-					let minPct: number | null = null;
-					const parts: string[] = [];
-					for (const w of reading.windows) {
-						if (w.remainingPercent !== null) {
-							if (minPct === null || w.remainingPercent < minPct) minPct = w.remainingPercent;
-							const short = w.id === "week" ? "sem" : w.id === "month" ? "mes" : w.id === "free-day" ? "gratis" : w.id;
-							parts.push(`${short} ${Math.round(w.remainingPercent)}%`);
-						}
+					const summary = summarizeProviderQuota(reading);
+					const atMs = quotaTime(reading.capturedAt, now);
+					rememberGoodQuota(key, { label: reading.label, ...summary }, atMs);
+					if (now - atMs < QUOTA_GOOD_TTL_MS) {
+						summaries.push({ label: reading.label, detail: summary.detail, tone: summary.tone });
+					} else {
+						summaries.push(fallbackQuota(key, reading.label, now));
 					}
-					if (reading.balance?.remaining !== null && reading.balance?.remaining !== undefined) {
-						parts.push(reading.balance.unit === "usd" ? `$${reading.balance.remaining.toFixed(2)}` : `${Math.round(reading.balance.remaining * 10) / 10} cr`);
-					} else if (reading.spend?.monthly !== null && reading.spend?.monthly !== undefined) {
-						parts.push(`$${reading.spend.monthly.toFixed(2)}/m`);
-					}
-					const tone: PodaProviderQuotaSummary["tone"] = minPct === null ? "good" : minPct <= 10 ? "bad" : minPct <= 25 ? "warn" : "good";
-					summaries.push({
-						label: reading.label,
-						detail: parts.join(" · ") || (reading.provider === "opendesign" ? "activo (sin API cuota)" : "activo"),
-						tone,
-					});
-				} else if (/HTTP 401|HTTP 403/i.test(reading.unknownReason)) {
-					summaries.push({ label: reading.label, detail: "401 (renovar clave)", tone: "bad" });
-				} else if (/sin plan activo/i.test(reading.unknownReason)) {
-					summaries.push({ label: reading.label, detail: "sin plan activo", tone: "warn" });
+					continue;
 				}
+				const special = quotaSpecialFailure(reading.label, reading.unknownReason);
+				if (special) {
+					summaries.push(special);
+					continue;
+				}
+				// A provider with a live reader is shown even when it could not be read: its failure is the row.
+				if (/sin lector de cuota público/i.test(reading.unknownReason) && reading.provider !== "opendesign") continue;
+				if (quotaPassingFailure(reading.unknownReason)) {
+					summaries.push(fallbackQuota(key, reading.label, now));
+					continue;
+				}
+				const reason = redactSecretsInText(reading.unknownReason.replace(/\s+/g, " ").trim());
+				summaries.push({ label: reading.label, detail: reason.length > 64 ? `${reason.slice(0, 63)}…` : reason, tone: "warn" });
 			}
 			return summaries;
 		},
@@ -418,12 +549,17 @@ export function idupiInfoPort(options: {
 		},
 		runOutput: (runId) => {
 			const record = manager().getStatus(runId);
-			if (!record) return { status: "desconocida", text: "No encuentro esta ejecución." };
+			if (!record) return { status: "desconocida", text: "No encuentro esta ejecución.", progress: null };
 			// Only the logs that idu-pi keeps for runs: a record that points elsewhere is not a reason to read that file.
 			const raw = isSafeLogPath(record.logPath) && /\.log$/.test(record.logPath) && resolve(record.logPath).startsWith(`${resolve(IDU_LOGS_DIR)}${sep}`) ? redactSecretsInText(readBounded(record.logPath, "end", 400_000).text) : "";
 			const text = raw ? extractCleanSummary(raw, record.profile.harness) : "";
 			const done = record.status !== "running" && record.status !== "pending";
-			return { status: record.status, activity: raw ? runActivity(raw) : [], text: text || (done ? redactSecretsInText(record.resultSummary ?? "(sin respuesta)") : `(sin respuesta todavía: ${record.bytesEmitted ?? 0} bytes emitidos)`) };
+			return {
+				status: record.status,
+				activity: raw ? runActivity(raw) : [],
+				progress: raw ? runProgress(raw) : null,
+				text: text || (done ? redactSecretsInText(record.resultSummary ?? "(sin respuesta)") : `(sin respuesta todavía: ${record.bytesEmitted ?? 0} bytes emitidos)`),
+			};
 		},
 		stopRuns: async (runIds, { byUser = false } = {}) => {
 			const outcomes = await Promise.all(

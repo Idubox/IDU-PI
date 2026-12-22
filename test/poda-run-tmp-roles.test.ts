@@ -171,6 +171,22 @@ test("run-tmp: cleanup removes only the exact run folder, removes junctions with
 	assert.equal(existsSync(freshDir), true);
 });
 
+test("run-tmp: sweep keeps an old folder whose run record is still active", (t) => {
+	const home = temp(t);
+	const activeId = "IDU-20260101000000-work-1-live";
+	const activeDir = prepareRunTmp(activeId, home).dir!;
+	const old = new Date(Date.now() - STALE_RUN_TMP_MS - 60_000);
+	utimesSync(activeDir, old, old);
+	mkdirSync(join(home, "sessions"), { recursive: true });
+	const recordPath = join(home, "sessions", `${activeId}.json`);
+	writeFileSync(recordPath, JSON.stringify({ runId: activeId, status: "running", runnerPid: process.pid, pid: process.pid }));
+	assert.equal(sweepStaleRunTmp({ home }), 0);
+	assert.equal(existsSync(activeDir), true, "an active run keeps its temporary folder");
+	writeFileSync(recordPath, JSON.stringify({ runId: activeId, status: "completed", runnerPid: process.pid, pid: process.pid }));
+	assert.equal(sweepStaleRunTmp({ home }), 1);
+	assert.equal(existsSync(activeDir), false);
+});
+
 test("idu_do: warns with a shortened command when a recursive delete targets outside the project and the run temp folder", async (t) => {
 	const home = temp(t);
 	const previous = process.env.IDU_HOME;
@@ -285,6 +301,141 @@ test("roles: named slots travel by environment to idu_do and every orchestrator 
 	const seen = JSON.parse(reply.text) as { env: Record<string, string> };
 	assert.equal(seen.env.PODA_DO_NAMED_SLOTS, "design-2");
 	assert.ok(!Object.values(seen.env).some((value) => value.includes("usa @design-2")), "the message text is never sent as a slot list");
+});
+
+function gitRepo(t: TestContext, files: Record<string, string>): string | null {
+	const repo = temp(t);
+	const git = (args: string[]) => spawnSync("git", args, { cwd: repo, encoding: "utf8", windowsHide: true });
+	if (git(["init"]).status !== 0) return null;
+	for (const [path, content] of Object.entries(files)) {
+		const full = join(repo, path);
+		mkdirSync(join(full, ".."), { recursive: true });
+		writeFileSync(full, content);
+	}
+	if (Object.keys(files).length > 0) {
+		git(["add", "."]);
+		if (git(["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "init"]).status !== 0) return null;
+	}
+	return repo;
+}
+
+test("idu_do: warns when a writing run removes files, declarations or tests, and stays quiet otherwise", async (t) => {
+	const repo = gitRepo(t, {
+		"src/a.ts": "export function foo() { return 1; }\nexport const bar = 2;\n",
+		"test/a.test.ts": 'test("x", () => {});\n',
+		"src/old.ts": "export const gone = 1;\n",
+	});
+	if (!repo) return;
+	const calls: { slot: string }[] = [];
+	const result = await callDelegateTool(
+		{ need: "limpia", agent: "work-1" },
+		{
+			port: fakePort(calls, {}, () => {
+				writeFileSync(join(repo, "src", "a.ts"), "export const bar = 2;\n");
+				writeFileSync(join(repo, "test", "a.test.ts"), 'it("y", () => {});\n');
+				unlinkSync(join(repo, "src", "old.ts"));
+			}),
+			workingDir: repo,
+			clean: false,
+		},
+	);
+	const said = result.content[0]!.text;
+	assert.equal(result.isError, undefined, said);
+	assert.match(said, /Aviso: work-1 quitó cosas que existían:/);
+	assert.match(said, /foo \(src\/a\.ts\)/);
+	assert.match(said, /prueba "x" \(test\/a\.test\.ts\)/);
+	assert.match(said, /src\/old\.ts/);
+	assert.match(said, /Comprueba que se pidió\./);
+
+	const quietRepo = gitRepo(t, { "src/a.ts": "export function keep() {}\n" });
+	if (!quietRepo) return;
+	const quiet = await callDelegateTool(
+		{ need: "añade", agent: "work-1" },
+		{
+			port: fakePort(calls, {}, () => writeFileSync(join(quietRepo, "src", "a.ts"), "export function keep() {}\nexport const added = 1;\n")),
+			workingDir: quietRepo,
+			clean: false,
+		},
+	);
+	assert.doesNotMatch(quiet.content[0]!.text, /quitó cosas/);
+
+	const readerRepo = gitRepo(t, { "src/a.ts": "export function keep() {}\n" });
+	if (!readerRepo) return;
+	const reader = await callDelegateTool(
+		{ need: "mira", agent: "explore-1" },
+		{
+			port: fakePort(calls, {}, () => unlinkSync(join(readerRepo, "src", "a.ts"))),
+			workingDir: readerRepo,
+			clean: false,
+		},
+	);
+	assert.doesNotMatch(reader.content[0]!.text, /quitó cosas/, "a run that does not write gets no removal warning");
+});
+
+test("idu_do: removal warning uses names captured at the start for dirty files and redacts and bounds them", async (t) => {
+	const repo = gitRepo(t, { "src/a.ts": "export const keep = 1;\n" });
+	if (!repo) return;
+	writeFileSync(join(repo, "src", "a.ts"), "export const keep = 1;\nexport const d0 = 0;\nexport const d1 = 1;\nexport const d2 = 2;\nexport const d3 = 3;\n");
+	mkdirSync(join(repo, "test"), { recursive: true });
+	writeFileSync(join(repo, "test", "secret.test.ts"), 'test("API_KEY=supersecreto123456789", () => {});\n');
+	writeFileSync(join(repo, "zzz.ts"), "export const e0 = 0;\nexport const e1 = 1;\nexport const e2 = 2;\n");
+	const calls: { slot: string }[] = [];
+	const result = await callDelegateTool(
+		{ need: "limpia", agent: "work-1" },
+		{
+			port: fakePort(calls, {}, () => {
+				writeFileSync(join(repo, "src", "a.ts"), "export const keep = 1;\n");
+				writeFileSync(join(repo, "test", "secret.test.ts"), "");
+				writeFileSync(join(repo, "zzz.ts"), "");
+			}),
+			workingDir: repo,
+			clean: false,
+		},
+	);
+	const said = result.content[0]!.text;
+	assert.match(said, /Aviso: work-1 quitó cosas que existían:/);
+	assert.match(said, /d0/);
+	assert.match(said, /prueba ".*(?:REDACTED|\*\*\*)/);
+	assert.equal(said.includes("supersecreto123456789"), false, "the secret is redacted");
+	assert.match(said, /\(\+2\)/);
+});
+
+test("idu_do: removal warning ignores names moved to another changed file and notes overlap", async (t) => {
+	const repo = gitRepo(t, {
+		"src/a.ts": "export function foo() {}\n",
+		"test/a.test.ts": 'test("x", () => {});\n',
+	});
+	if (!repo) return;
+	const calls: { slot: string }[] = [];
+	const moved = await callDelegateTool(
+		{ need: "mueve", agent: "work-1" },
+		{
+			port: fakePort(calls, {}, () => {
+				writeFileSync(join(repo, "src", "a.ts"), "export const other = 1;\n");
+				writeFileSync(join(repo, "src", "b.ts"), "export function foo() {}\n");
+				writeFileSync(join(repo, "test", "a.test.ts"), "");
+				writeFileSync(join(repo, "test", "b.test.ts"), 'it("x", () => {});\n');
+			}),
+			workingDir: repo,
+			clean: false,
+		},
+	);
+	assert.doesNotMatch(moved.content[0]!.text, /quitó cosas/);
+
+	const overlapRepo = gitRepo(t, { "src/old.ts": "export const old = 1;\n" });
+	if (!overlapRepo) return;
+	const overlap = await callDelegateTool(
+		{ need: "borra", agent: "work-1" },
+		{
+			port: fakePort(calls, {}, () => unlinkSync(join(overlapRepo, "src", "old.ts"))),
+			workingDir: overlapRepo,
+			clean: false,
+			writing: { count: 1 },
+		},
+	);
+	const said = overlap.content[0]!.text;
+	assert.match(said, /quitó cosas que existían/);
+	assert.match(said, /puede ser de otro agente/i);
 });
 
 test("roles: a non-work writer that changes code files gets a warning line, while work does not", async (t) => {

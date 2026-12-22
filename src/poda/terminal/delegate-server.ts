@@ -26,11 +26,12 @@ import { armarioLine, attributeUse, chooseArmario, chooseSkills, needWords, obse
 import { readArmarioRequests, type ArmarioRequest } from "./armario-broker.js";
 import { logToolUsage, runActivity } from "./activity.js";
 import { recursiveDeleteWarnings } from "./delete-warning.js";
+import { namesInText, removalWarning, topLevelDeclarationName, type SnapshotNames } from "./removal-warning.js";
 import { agentRun, describeRun, type AgentRun } from "./agent-runs.js";
 import { restoreParentEnv } from "./parent-env.js";
 import { accountWork, formatTokenAccount, type TokenAccount } from "./token-accounting.js";
-import { accountOfAgent, checkAccountLimit, measureDelegation, orchestratorAccountFromEnv, quotaAccountLines, type QuotaReaderDeps } from "./limits.js";
-import { MANOS_ACTIONS, containedPath, manosEnabled, runManosAction } from "./manos.js";
+import { accountOfAgent, checkAccountLimit, measureDelegation, orchestratorAccountFromEnv, quotaAccountLines, QUOTA_LIST_TIMEOUT_MS, readAccountQuota, type QuotaReaderDeps } from "./limits.js";
+import { MANOS_ACTIONS, containedPath, manosEnabled, runManosAction, testInProgress } from "./manos.js";
 
 export { containedPath };
 
@@ -192,6 +193,8 @@ export interface DelegateToolOptions {
 	readonly testTimeoutMs?: number;
 	/** Test seam for the check that a file did not change between read and write. */
 	readonly beforeEditWrite?: (target: string) => void;
+	/** Shared while an approved direct test is running. */
+	readonly testing?: { count: number };
 }
 
 /** The data floor now: a message of the user can raise it while the turn goes on, never lower it. */
@@ -240,6 +243,82 @@ function accountSpendOf(options: DelegateToolOptions): Map<string, number> {
 		fallbackAccountSpend.set(options, map);
 	}
 	return map;
+}
+
+interface AccountActivityState {
+	readonly active: Map<string, Map<object, { readonly slot: string; readonly startedMs: number }>>;
+	readonly history: Map<string, { readonly slot: string; readonly start: number; readonly end: number }[]>;
+	readonly locks: Map<string, Promise<void>>;
+}
+const ACCOUNT_ACTIVITY = new WeakMap<DelegateToolOptions, AccountActivityState>();
+function accountActivityOf(options: DelegateToolOptions): AccountActivityState {
+	let state = ACCOUNT_ACTIVITY.get(options);
+	if (!state) {
+		state = { active: new Map(), history: new Map(), locks: new Map() };
+		ACCOUNT_ACTIVITY.set(options, state);
+	}
+	return state;
+}
+async function withAccountLock<T>(state: AccountActivityState, account: string, task: () => Promise<T>): Promise<T> {
+	const previous = state.locks.get(account) ?? Promise.resolve();
+	let release!: () => void;
+	const gate = new Promise<void>((resolve) => void (release = resolve));
+	const tail = previous.then(() => gate);
+	state.locks.set(account, tail);
+	await previous;
+	try {
+		return await task();
+	} finally {
+		release();
+		if (state.locks.get(account) === tail) state.locks.delete(account);
+	}
+}
+function registerAccountRun(state: AccountActivityState, account: string, token: object, slot: string, startedMs: number): void {
+	let active = state.active.get(account);
+	if (!active) {
+		active = new Map();
+		state.active.set(account, active);
+	}
+	active.set(token, { slot, startedMs });
+}
+function unregisterAccountRun(state: AccountActivityState, account: string, token: object): void {
+	const active = state.active.get(account);
+	if (!active) return;
+	active.delete(token);
+	if (active.size === 0) state.active.delete(account);
+}
+function inFlightSlotsOn(state: AccountActivityState, account: string, exclude?: object | null): string[] {
+	return [...(state.active.get(account)?.entries() ?? [])].filter(([token]) => token !== exclude).map(([, entry]) => entry.slot);
+}
+function hasConcurrentAccountRun(state: AccountActivityState, account: string, exclude: object, startedMs: number, endedMs: number): boolean {
+	const active = state.active.get(account);
+	if (active) {
+		for (const [token, entry] of active) {
+			if (token === exclude) continue;
+			if (entry.startedMs <= endedMs && startedMs <= endedMs) return true;
+		}
+	}
+	for (const entry of state.history.get(account) ?? []) {
+		if (entry.start < endedMs && startedMs < entry.end) return true;
+	}
+	return false;
+}
+function finishAccountRun(
+	state: AccountActivityState,
+	registeredAccount: string,
+	actualAccount: string,
+	token: object,
+	slot: string,
+	startedMs: number,
+	endedMs: number,
+): boolean {
+	unregisterAccountRun(state, registeredAccount, token);
+	if (registeredAccount !== actualAccount) unregisterAccountRun(state, actualAccount, token);
+	const concurrent = hasConcurrentAccountRun(state, actualAccount, token, startedMs, endedMs);
+	const history = state.history.get(actualAccount) ?? [];
+	history.push({ slot, start: startedMs, end: endedMs });
+	state.history.set(actualAccount, history);
+	return concurrent;
 }
 
 /** What the fleet can take now, as PODA knows it. Never throws and never waits long. */
@@ -350,10 +429,11 @@ export function namedSlotsFromEnv(env: NodeJS.ProcessEnv = process.env): string[
 /** Cheap git status map of path -> porcelain line, or null when git cannot answer. */
 function gitStatusSnapshot(dir: string): Map<string, string> | null {
 	try {
-		const result = spawnSync("git", ["-C", dir, "status", "--porcelain=v1", "-uall", "--ignore-submodules=dirty"], {
+		const result = spawnSync("git", ["-C", dir, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall", "--ignore-submodules=dirty"], {
 			env: safeGitEnv(dir),
 			encoding: "utf8",
 			timeout: GIT_TIMEOUT_MS,
+			maxBuffer: 10 * 1024 * 1024,
 			windowsHide: true,
 		});
 		if (result.status !== 0) return null;
@@ -374,13 +454,40 @@ function gitStatusSnapshot(dir: string): Map<string, string> | null {
 interface WorkFile {
 	readonly status: string;
 	readonly hash: string | null;
+	readonly names?: SnapshotNames;
+	readonly exists?: boolean;
 }
 type WorkSnapshot = Map<string, WorkFile>;
 /** Content is hashed for at most this many files, and only their first bytes: cheap and bounded. */
 const SNAPSHOT_MAX_FILES = 100;
 const SNAPSHOT_MAX_BYTES = 1_000_000;
+const SNAPSHOT_HEADS = new WeakMap<WorkSnapshot, string | null>();
 
-function contentFingerprint(path: string): string | null {
+function gitHead(dir: string): string | null {
+	try {
+		const result = spawnSync("git", ["-C", dir, "rev-parse", "HEAD"], {
+			env: safeGitEnv(dir),
+			encoding: "utf8",
+			timeout: GIT_TIMEOUT_MS,
+			windowsHide: true,
+		});
+		if (result.status !== 0) return null;
+		const head = (result.stdout ?? "").trim();
+		return /^[0-9a-f]{7,64}$/i.test(head) ? head : null;
+	} catch {
+		return null;
+	}
+}
+
+function fileExists(path: string): boolean {
+	try {
+		return statSync(path).isFile();
+	} catch {
+		return false;
+	}
+}
+
+function contentFingerprint(path: string, rel: string): { readonly hash: string; readonly names?: SnapshotNames } | null {
 	try {
 		const fd = openSync(path, "r");
 		try {
@@ -389,7 +496,9 @@ function contentFingerprint(path: string): string | null {
 			const length = Math.min(info.size, SNAPSHOT_MAX_BYTES);
 			const buffer = Buffer.alloc(length);
 			const read = readSync(fd, buffer, 0, length, 0);
-			return `${info.size}:${createHash("sha256").update(buffer.subarray(0, read)).digest("hex")}`;
+			const hash = `${info.size}:${createHash("sha256").update(buffer.subarray(0, read)).digest("hex")}`;
+			if (!isCodeFile(rel)) return { hash };
+			return { hash, names: namesInText(rel, buffer.subarray(0, read).toString("utf8")) };
 		} finally {
 			closeSync(fd);
 		}
@@ -402,11 +511,13 @@ function workSnapshot(dir: string): WorkSnapshot | null {
 	const status = gitStatusSnapshot(dir);
 	if (!status) return null;
 	const snapshot: WorkSnapshot = new Map();
+	SNAPSHOT_HEADS.set(snapshot, gitHead(dir));
 	let hashed = 0;
 	for (const path of [...status.keys()].sort()) {
-		const hash = hashed < SNAPSHOT_MAX_FILES ? contentFingerprint(join(dir, path)) : null;
+		const content = hashed < SNAPSHOT_MAX_FILES ? contentFingerprint(join(dir, path), path) : null;
+		const hash = content?.hash ?? null;
 		if (hash !== null) hashed += 1;
-		snapshot.set(path, { status: status.get(path)!, hash });
+		snapshot.set(path, { status: status.get(path)!, hash, exists: fileExists(join(dir, path)), ...(content?.names ? { names: content.names } : {}) });
 	}
 	return snapshot;
 }
@@ -518,27 +629,10 @@ function redactKeepingLines(text: string): string {
 
 /** Top-level declarations: a simple heuristic for ts/js, py and md, never more than 80 entries. */
 function topLevelDeclarations(path: string, lines: readonly string[]): string[] {
-	const ext = extname(path).toLowerCase();
 	const found: string[] = [];
-	const add = (number: number, name: string): void => {
-		if (found.length < 80) found.push(`${number}: ${name}`);
-	};
 	for (let index = 0; index < lines.length && found.length < 80; index++) {
-		const line = lines[index]!;
-		if (ext === ".md" || ext === ".markdown") {
-			const heading = /^#{1,6}\s+(.+?)\s*#*\s*$/.exec(line);
-			if (heading) add(index + 1, heading[1]!);
-			continue;
-		}
-		if (ext === ".py" || ext === ".pyw") {
-			const declaration = /^(?:async\s+)?(?:def|class)\s+([A-Za-z_]\w*)/.exec(line);
-			if (declaration) add(index + 1, declaration[1]!);
-			continue;
-		}
-		if ([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"].includes(ext)) {
-			const declaration = /^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:async\s+)?(?:function\*?|class|interface|type|enum|const|let|var|namespace)\s+([A-Za-z_$][\w$]*)/.exec(line);
-			if (declaration) add(index + 1, declaration[1]!);
-		}
+		const name = topLevelDeclarationName(path, lines[index]!);
+		if (name !== null) found.push(`${index + 1}: ${name}`);
 	}
 	return found;
 }
@@ -1005,6 +1099,7 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 		if ("error" in final) return text(final.error, true);
 		canWrite = final.canWrite;
 	}
+	if (canWrite && testInProgress(options)) return text("A test is running right now: start the agent when it finishes.", true);
 	if (canWrite && roleOf(found.agent.slot) !== "work" && (inside as string[]).some((path) => isCodeFile(path))) {
 		const named = new Set((options.namedSlots ?? []).map((slot) => slot.toLowerCase()));
 		if (!named.has(found.agent.slot.toLowerCase())) return text("Ese rol no es para código, usa work-*.", true);
@@ -1100,6 +1195,7 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 		unstarted: () => {
 			started.count = Math.max(0, started.count - 1);
 		},
+		...(control.signal ? { signal: control.signal } : {}),
 	});
 	if (!canWrite) options.answered?.set(key, { run, servedAgain: false });
 	if (!inBackground) return answerOf(run, { ...control, ...inboxOf(options) });
@@ -1270,6 +1366,7 @@ async function runAgent(params: {
 	readonly maxSeconds?: number;
 	readonly record: (fields: { readonly labels: PodaDelegationLabel[]; readonly run: Partial<PodaDelegationRecord> }) => void;
 	readonly unstarted: () => void;
+	readonly signal?: AbortSignal;
 }): Promise<DelegateToolResult> {
 	const { run, options, found: agent, need, choice, tool, armario, words, offer, history } = params;
 	const found = { agent };
@@ -1300,28 +1397,89 @@ async function runAgent(params: {
 	// Unit tests without an injected reader keep the exact start order: no real home is read there anyway.
 	const account = process.env.NODE_TEST_CONTEXT && !options.limits?.readQuota ? null : accountOfAgent(agent);
 	const accountSpend = accountSpendOf(options);
+	const activity = accountActivityOf(options);
+	const activityToken: object | null = account ? {} : null;
+	let registeredAccount: string | null = null;
 	let beforeQuota: Awaited<ReturnType<typeof checkAccountLimit>>["before"] = null;
 	let limitNote = "";
-	if (account) {
-		try {
-			const check = await checkAccountLimit({
-				account,
-				slot: agent.slot,
-				agents: params.agents,
-				...(options.namedSlots ? { namedSlots: options.namedSlots } : {}),
-				...(options.limits ? { deps: options.limits } : {}),
-				accountSpend,
-			});
-			beforeQuota = check.before;
-			if (check.blocked && check.message) {
-				release();
-				params.unstarted();
-				return text(check.message, true);
+	let quotaDeadline = 0;
+	const decide = async (): Promise<string | null> => {
+		let blockedMessage: string | null = null;
+		if (account) {
+			try {
+				quotaDeadline = Date.now() + QUOTA_LIST_TIMEOUT_MS;
+				const check = await checkAccountLimit({
+					account,
+					slot: agent.slot,
+					model: agent.model,
+					agents: params.agents,
+					inFlightSlots: inFlightSlotsOn(activity, account),
+					...(options.namedSlots ? { namedSlots: options.namedSlots } : {}),
+					...(options.limits ? { deps: options.limits } : {}),
+					accountSpend,
+					timeoutMs: Math.max(0, quotaDeadline - Date.now()),
+				});
+				beforeQuota = check.before;
+				if (check.blocked && check.message) blockedMessage = check.message;
+				else if (check.unreadable) limitNote = check.unreadable;
+			} catch {
+				// Reading quota never blocks a run when it cannot answer.
 			}
-			if (check.unreadable) limitNote = check.unreadable;
-		} catch {
-			// Reading quota never blocks a run when it cannot answer.
 		}
+		if (!blockedMessage && account && activityToken) {
+			registerAccountRun(activity, account, activityToken, agent.slot, startedMs);
+			registeredAccount = account;
+		}
+		return blockedMessage;
+	};
+	const blockedMessage = account ? await withAccountLock(activity, account, decide) : null;
+	if (blockedMessage) {
+		release();
+		params.unstarted();
+		return text(blockedMessage, true);
+	}
+	// A run may be sent to another agent of its role by idu-pi: keep a before reading for those accounts too.
+	const beforeByAccount = new Map<string, Awaited<ReturnType<typeof checkAccountLimit>>["before"]>();
+	if (account) beforeByAccount.set(account, beforeQuota);
+	if (account) {
+		const role = roleOf(agent.slot);
+		const candidateAccounts = [
+			...new Set(
+				params.agents
+					.filter((candidate) => roleOf(candidate.slot) === role)
+					.map((candidate) => accountOfAgent(candidate))
+					.filter((candidateAccount): candidateAccount is string => candidateAccount !== null && !beforeByAccount.has(candidateAccount)),
+			),
+		];
+		if (candidateAccounts.length > 0) {
+			const remaining = Math.max(0, quotaDeadline - Date.now());
+			const readings = await Promise.all(
+				candidateAccounts.map(async (candidateAccount) => {
+					if (remaining <= 0) return [candidateAccount, null] as const;
+					try {
+						const reading = await within(readAccountQuota(candidateAccount, false, options.limits), remaining);
+						return [candidateAccount, reading ?? null] as const;
+					} catch {
+						return [candidateAccount, null] as const;
+					}
+				}),
+			);
+			for (const [candidateAccount, reading] of readings) beforeByAccount.set(candidateAccount, reading);
+		}
+	}
+	if (params.signal?.aborted || options.closed?.value) {
+		if (registeredAccount && activityToken) unregisterAccountRun(activity, registeredAccount, activityToken);
+		registeredAccount = null;
+		release();
+		params.unstarted();
+		return text(params.signal?.aborted ? "Cancelled before it started." : "The orchestrator is gone: nothing was started.", true);
+	}
+	if (params.writes && testInProgress(options)) {
+		if (registeredAccount && activityToken) unregisterAccountRun(activity, registeredAccount, activityToken);
+		registeredAccount = null;
+		release();
+		params.unstarted();
+		return text("A test is running right now: start the agent when it finishes.", true);
 	}
 
 	let call: PodaAgentCall;
@@ -1344,6 +1502,8 @@ async function runAgent(params: {
 		...(floorOf(options) === "critico" ? { fleet: "critico" } : {}),
 		});
 	} catch (err) {
+		if (registeredAccount && activityToken) unregisterAccountRun(activity, registeredAccount, activityToken);
+		registeredAccount = null;
 		release();
 		params.unstarted();
 		record({ labels, run: { ok: false, outcome: "not_started" } });
@@ -1352,10 +1512,19 @@ async function runAgent(params: {
 	run.call = call;
 	options.active?.add(call);
 	let freed = false;
+	let pendingAccountEnd: (() => void) | null = null;
 	run.free = () => {
 		if (freed) return;
 		freed = true;
 		options.active?.delete(call);
+		if (pendingAccountEnd) {
+			const finish = pendingAccountEnd;
+			pendingAccountEnd = null;
+			finish();
+		} else if (registeredAccount && activityToken) {
+			unregisterAccountRun(activity, registeredAccount, activityToken);
+			registeredAccount = null;
+		}
 		release();
 	};
 	const budgetTimer =
@@ -1382,26 +1551,66 @@ async function runAgent(params: {
 		const workAfter = params.writes ? workSnapshot(options.workingDir) : null;
 		const changed = workBefore && workAfter ? changedPaths(workBefore, workAfter) : undefined;
 		const exclusive = !(writerAtStart || (options.writing?.count ?? 0) > 1 || overlapsWriting(options, startedMs, Date.now(), reply.runId));
-		if (account && beforeQuota) {
-			try {
-				await measureDelegation({
-					slot: agent.slot,
-					account,
-					harness: reply.harness || agent.harness,
-					before: beforeQuota,
-					...(options.limits ? { deps: options.limits } : {}),
-					accountSpend,
-				});
-			} catch {
-				// A measurement that fails is not a measurement.
-			}
-		}
+		const ranSlot = reply.ranSlot ?? reply.slot ?? agent.slot;
+		const actualAgent = params.agents.find((candidate) => candidate.slot.toLowerCase() === ranSlot.toLowerCase());
+		const reportedHarness = reply.harness || actualAgent?.harness || agent.harness;
+		const actualAccount = accountOfAgent({
+			harness: reportedHarness,
+			model: reply.model || actualAgent?.model || agent.model,
+			account: actualAgent && actualAgent.harness === reportedHarness ? actualAgent.account ?? null : null,
+		});
+		let concurrent = false;
+		const changedAgent = ranSlot.toLowerCase() !== agent.slot.toLowerCase() || (reply.harness || agent.harness).toLowerCase() !== agent.harness.toLowerCase();
 		// An agent that ended by itself before the stop reached it gave its answer. A stop that nobody confirmed is never told as one.
 		// One that failed as it started, and that idu-pi could not end, counts as such without anyone having asked for its stop.
 		run.stoppedByUser = reply.stoppedBy === "user";
 		const outcome: PodaStopOutcome | null = run.stoppedByUser ? "stopped" : run.stopping ? (reply.stop ?? (reply.ok ? "finished" : "unconfirmed")) : reply.stop === "unconfirmed" ? "unconfirmed" : null;
 		run.outcome = outcome;
 		const cut = outcome === "stopped" || outcome === "unconfirmed";
+		if (activityToken && registeredAccount) {
+			const endedMs = Date.now();
+			if (actualAccount) {
+				if (outcome === "unconfirmed") {
+					// It may still go on: keep it active on the account that ran it until its end is confirmed.
+					unregisterAccountRun(activity, registeredAccount, activityToken);
+					registerAccountRun(activity, actualAccount, activityToken, ranSlot, startedMs);
+					registeredAccount = actualAccount;
+					concurrent = hasConcurrentAccountRun(activity, actualAccount, activityToken, startedMs, endedMs);
+					pendingAccountEnd = () => {
+						if (!registeredAccount) return;
+						finishAccountRun(activity, registeredAccount, actualAccount, activityToken, ranSlot, startedMs, Date.now());
+						registeredAccount = null;
+					};
+				} else {
+					concurrent = finishAccountRun(activity, registeredAccount, actualAccount, activityToken, ranSlot, startedMs, endedMs);
+					registeredAccount = null;
+				}
+			} else if (changedAgent) {
+				unregisterAccountRun(activity, registeredAccount, activityToken);
+				registeredAccount = null;
+			}
+		}
+		const measuredAccount = actualAccount ?? (changedAgent ? null : account);
+		const measuredBefore = measuredAccount
+			? beforeByAccount.get(measuredAccount) ?? (measuredAccount === account ? beforeQuota : null)
+			: null;
+		if (measuredAccount && measuredBefore) {
+			try {
+				await measureDelegation({
+					slot: ranSlot,
+					account: measuredAccount,
+					harness: reply.harness || agent.harness,
+					model: actualAgent?.model || agent.model,
+					before: measuredBefore,
+					...(options.limits ? { deps: options.limits } : {}),
+					accountSpend,
+					concurrent,
+					startedAt: startedMs,
+				});
+			} catch {
+				// A measurement that fails is not a measurement.
+			}
+		}
 		// A port that does not say how the run ended says at least whether it answered, and whether there was a run.
 		let ended = outcome === "stopped" ? "stopped" : outcome === "unconfirmed" ? "unknown" : (reply.outcome ?? (reply.ok ? "finished" : reply.runId ? "failed" : "not_started"));
 		// An audit or explore that answered without calling any tool, when its CLI log reports tools, did not do its job.
@@ -1442,7 +1651,6 @@ PODA: ${limitNote}.`;
 		if (learned) head += `\n${learned}`;
 		const auditLine = formatAuditLine(reply.logPath, readLogOnce());
 		if (auditLine) head += `\n${auditLine}`;
-		const ranSlot = reply.ranSlot ?? reply.slot ?? agent.slot;
 		const warnings: string[] = [];
 		if (changed && roleOf(ranSlot) !== "work") {
 			const code = changed.filter(isCodeFile);
@@ -1459,6 +1667,19 @@ PODA: ${limitNote}.`;
 			}
 		})() : "";
 		warnings.push(...recursiveDeleteWarnings(warningLog, options.workingDir, reply.runId ?? undefined));
+		if (params.writes && changed && workBefore && workAfter) {
+			const removed = removalWarning({
+				workingDir: options.workingDir,
+				runSlot: ranSlot,
+				changed,
+				head: SNAPSHOT_HEADS.get(workBefore) ?? null,
+				before: workBefore,
+				after: workAfter,
+				exclusive,
+				isCode: isCodeFile,
+			});
+			if (removed) warnings.push(removed);
+		}
 		for (const warning of warnings) head += `\n${warning}`;
 		// A run idu-pi could not start chose nothing.
 		const shadowPick = ended === "not_started" || (!reply.ok && !reply.runId) ? null : shadow();
@@ -1512,7 +1733,7 @@ PODA: ${limitNote}.`;
 		return text(err instanceof Error ? err.message : String(err), true);
 	} finally {
 		if (budgetTimer) clearTimeout(budgetTimer);
-		// One that may still be working keeps its place: it still spends, and may still write.
+		// One that may still be working keeps its place, account included, until its end is confirmed.
 		if (run.outcome !== "unconfirmed") run.free();
 	}
 }
@@ -1661,7 +1882,7 @@ export function podaConversationName(env: NodeJS.ProcessEnv): string {
 
 /** The loop of the server: one JSON object a line, in and out. Resolves when the input is over and its agents were stopped, or its limit passed. */
 export function runDelegateServer(io: { readonly input: NodeJS.ReadableStream; readonly output: NodeJS.WritableStream; readonly options: DelegateToolOptions }): Promise<void> {
-	const options: DelegateToolOptions = { ...io.options, active: new Set<PodaAgentCall>(), runs: new Map(), started: { count: 0 }, recalled: { at: null, needs: new Map<string, number>() }, busy: new Map(), answered: new Map(), closed: { value: false }, writing: { count: 0 }, accountSpend: io.options.accountSpend ?? new Map<string, number>() };
+	const options: DelegateToolOptions = { ...io.options, active: new Set<PodaAgentCall>(), runs: new Map(), started: { count: 0 }, recalled: { at: null, needs: new Map<string, number>() }, busy: new Map(), answered: new Map(), closed: { value: false }, writing: { count: 0 }, testing: io.options.testing ?? { count: 0 }, accountSpend: io.options.accountSpend ?? new Map<string, number>() };
 	const send = (message: object, left?: (err?: Error | null) => void): void => void io.output.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`, left);
 	// The orchestrator may be gone while an agent is still being stopped: an answer that nobody reads must not end the server.
 	io.output.on("error", () => {});

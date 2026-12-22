@@ -6,10 +6,11 @@
  * `run-tmp` folder are touched.
  */
 import { spawnSync } from "node:child_process";
-import { lstatSync, mkdirSync, readdirSync, realpathSync, rmdirSync, unlinkSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, unlinkSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { getIduHome } from "./config-defaults.js";
 import { errorMessage } from "./errors.js";
+import { isProcessAlive } from "./process-utils.js";
 
 const RUN_ID_RE = /^IDU-\d{14}-[A-Za-z0-9_-]+$/;
 export const STALE_RUN_TMP_MS = 3 * 24 * 60 * 60 * 1000;
@@ -101,6 +102,21 @@ export function cleanupRunTmp(runId: string, home = getIduHome()): boolean {
 	return removeNoFollow(dir);
 }
 
+/** Whether the session registry still says this run is active. */
+function runRecordActive(home: string, runId: string): boolean {
+	try {
+		const parsed = JSON.parse(readFileSync(join(home, "sessions", `${runId}.json`), "utf8")) as unknown;
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+		const record = parsed as { status?: unknown; runnerPid?: unknown; pid?: unknown };
+		if (record.status !== "running" && record.status !== "pending") return false;
+		const pids = [record.runnerPid, record.pid].filter((pid): pid is number => typeof pid === "number" && Number.isInteger(pid) && pid > 0);
+		if (pids.length === 0) return true;
+		return pids.some((pid) => isProcessAlive(pid));
+	} catch {
+		return false;
+	}
+}
+
 /** Removes abandoned run folders older than `maxAgeMs` (3 days by default). Never follows links. */
 export function sweepStaleRunTmp(options: { readonly home?: string; readonly nowMs?: number; readonly maxAgeMs?: number } = {}): number {
 	const home = options.home ?? getIduHome();
@@ -130,6 +146,7 @@ export function sweepStaleRunTmp(options: { readonly home?: string; readonly now
 		} catch {
 			continue;
 		}
+		if (runRecordActive(home, name)) continue;
 		if (removeNoFollow(target)) removed += 1;
 	}
 	return removed;

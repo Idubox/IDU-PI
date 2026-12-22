@@ -22,7 +22,7 @@ import type { PodaAgentInfo, PodaAgentReply } from "./agents.js";
 import { PODA_TERMINAL_REPO } from "./launch.js";
 import { killChildTreeAsync, mayExist, PodaLineBuffer } from "./process-kill.js";
 import { CLEAN_RECIPES, initToolsOfLine, lastStepCacheTokens, lastStepTokens, opencodeCleanConfig, toolOfLine } from "./clean-clis.js";
-import { activityOfLine, thoughtLine } from "./activity.js";
+import { activityOfLine, describeToolInput, thoughtLine } from "./activity.js";
 import { redactSecretsInText } from "../../security-scan.js";
 import { extractSummaryOutcome } from "../../summary.js";
 import { extractUsage } from "../../usage.js";
@@ -91,6 +91,10 @@ export const PODA_DEFAULT_ORCHESTRATOR: PodaOrchestratorConfig = Object.freeze({
 export interface PodaOrchestratorReply extends PodaAgentReply {
 	/** Size of the context that the last request of the turn carried. */
 	readonly contextTokens: number | null;
+	/** Context window that the CLI reported for its served model, when it said. */
+	readonly contextLimit?: number | null;
+	/** Real model id that the CLI said answered (for catalog lookup). */
+	readonly modelId?: string | null;
 	/** Cache-read tokens in the last request of the turn, when the CLI reported them. */
 	readonly cacheTokens?: number | null;
 	/** What the CLI reported for the turn, in dollars of the API. Null when it did not say. */
@@ -318,6 +322,12 @@ export interface ClaudeStreamState {
 	isError: boolean;
 	sessionId: string | null;
 	contextTokens: number | null;
+	/** Model id that answered in the assistant events, when reported. */
+	model: string | null;
+	/** Context window reported by the result's modelUsage for the model that answered. */
+	contextLimit: number | null;
+	/** Compaction events already shown, so one event gives one line. */
+	seenCompactions: Set<string>;
 	cacheTokens: number | null;
 	tokens: { input: number | null; output: number | null } | null;
 	/** What the session reported about itself that breaks the promise of one tool and nothing else. */
@@ -333,10 +343,12 @@ export interface ClaudeStreamState {
 }
 
 export function newClaudeStreamState(): ClaudeStreamState {
-	return { text: null, isError: false, sessionId: null, contextTokens: null, cacheTokens: null, tokens: null, violations: [], errors: [], initSeen: false, results: 0, costUsd: null, draft: null, lastError: null };
+	return { text: null, isError: false, sessionId: null, contextTokens: null, model: null, contextLimit: null, seenCompactions: new Set(), cacheTokens: null, tokens: null, violations: [], errors: [], initSeen: false, results: 0, costUsd: null, draft: null, lastError: null };
 }
 
 const measured = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null);
+const positiveMeasured = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null);
+const shortTokens = (count: number): string => (count >= 1_000_000 ? `${(count / 1_000_000).toFixed(1).replace(".", ",")}M` : count >= 1_000 ? `${Math.round(count / 1_000)}k` : String(count));
 const sumMeasured = (values: readonly unknown[]): number | null => {
 	const known = values.map(measured).filter((value): value is number => value !== null);
 	return known.length === 0 ? null : known.reduce((sum, value) => sum + value, 0);
@@ -378,11 +390,20 @@ export function readClaudeStreamLine(state: ClaudeStreamState, line: string): st
 		return null;
 	}
 	if (!isRecord(event)) return null;
+	if (event.type === "system" && event.subtype === "compact_boundary") {
+		const key = typeof event.uuid === "string" && event.uuid ? event.uuid : line;
+		if (state.seenCompactions.has(key)) return null;
+		state.seenCompactions.add(key);
+		const meta = isRecord(event.compactMetadata) ? event.compactMetadata : isRecord(event.compact_metadata) ? event.compact_metadata : null;
+		const before = measured(meta?.preTokens ?? meta?.pre_tokens);
+		return before === null ? "Contexto compactado por Claude Code" : `Contexto compactado por Claude Code (antes ≈ ${shortTokens(before)} tok)`;
+	}
 	if (event.type === "system" && event.subtype === "init") {
 		state.initSeen = true;
 		state.violations.push(...claudeInitViolations(event));
 	} else if (event.type === "assistant") {
 		const message = isRecord(event.message) ? event.message : null;
+		if (message && typeof message.model === "string" && message.model.trim() && message.model.trim() !== "<synthetic>") state.model = message.model.trim();
 		const usage = message && isRecord(message.usage) ? message.usage : null;
 		if (usage) {
 			state.contextTokens = sumMeasured([usage.input_tokens, usage.cache_creation_input_tokens, usage.cache_read_input_tokens]);
@@ -391,8 +412,8 @@ export function readClaudeStreamLine(state: ClaudeStreamState, line: string): st
 		const content = Array.isArray(message?.content) ? message.content : [];
 		const call = content.find((block): block is Record<string, unknown> => isRecord(block) && block.type === "tool_use");
 		if (call && typeof call.name === "string") {
-			const input = isRecord(call.input) ? Object.entries(call.input).map(([key, value]) => `${key}=${typeof value === "string" ? value : JSON.stringify(value)}`).join(" ") : "";
-			return `${call.name.replace(/^mcp__idu-pi__/, "")} ${input}`.trim().slice(0, MAX_ACTIVITY);
+			const described = describeToolInput(call.input);
+			return `${call.name.replace(/^mcp__idu-pi__/, "")}${described ? ` ${described}` : ""}`.trim().slice(0, MAX_ACTIVITY);
 		}
 		const progress: string[] = [];
 		for (const block of content) {
@@ -414,6 +435,19 @@ export function readClaudeStreamLine(state: ClaudeStreamState, line: string): st
 		state.costUsd = typeof event.total_cost_usd === "number" && Number.isFinite(event.total_cost_usd) && event.total_cost_usd >= 0 ? event.total_cost_usd : null;
 		const usage = isRecord(event.usage) ? event.usage : null;
 		if (usage) state.tokens = { input: sumMeasured([usage.input_tokens, usage.cache_creation_input_tokens, usage.cache_read_input_tokens]), output: measured(usage.output_tokens) };
+		const modelUsage = isRecord(event.modelUsage) ? event.modelUsage : null;
+		if (modelUsage) {
+			const entries = Object.entries(modelUsage).filter((entry): entry is [string, Record<string, unknown>] => isRecord(entry[1]));
+			const answered = state.model ? entries.find(([id, entry]) => id === state.model || entry.canonicalModel === state.model) : undefined;
+			const picked = answered ?? (entries.length === 1 ? entries[0] : undefined);
+			if (picked) {
+				const window = positiveMeasured(picked[1].contextWindow);
+				if (window !== null) {
+					state.contextLimit = window;
+					if (!state.model) state.model = picked[0];
+				}
+			}
+		}
 	}
 	return null;
 }
@@ -732,7 +766,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 						if (state.text === null && !state.isError) return end(fail(`${config.cli} terminó sin respuesta (código ${code}). ${detail}`.trim()));
 						if (code !== 0) return end(fail(`${config.cli} terminó con código ${code}. ${detail}`.trim()));
 						if (!state.isError && state.sessionId !== id) return end(fail(`${config.cli} ${state.sessionId === null ? "no confirmó la sesión" : `contestó desde otra sesión (${state.sessionId})`}: no la uso.`));
-						end({ ok: !state.isError, text: state.isError ? [state.text, detail].filter(Boolean).join(" · ") || "La respuesta fue un error." : state.text!, slot: config.cli, harness: config.cli, model: config.model, sessionId: id, durationMs: Date.now() - startedAt, tokens: state.tokens, notes: [], contextTokens: state.contextTokens, cacheTokens: state.cacheTokens, costUsd: state.costUsd });
+						end({ ok: !state.isError, text: state.isError ? [state.text, detail].filter(Boolean).join(" · ") || "La respuesta fue un error." : state.text!, slot: config.cli, harness: config.cli, model: config.model, sessionId: id, durationMs: Date.now() - startedAt, tokens: state.tokens, notes: [], contextTokens: state.contextTokens, contextLimit: state.contextLimit, modelId: state.model, cacheTokens: state.cacheTokens, costUsd: state.costUsd });
 					});
 				});
 			})();

@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import childProcess, { type ChildProcess } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -395,4 +398,391 @@ test("manos: the approved-test temp folder is a run-tmp folder and is cleaned af
 	const shown = /^TMPDIR=(\S+)$/m.exec(resultText(result))?.[1] ?? "";
 	assert.match(shown, /run-tmp/i);
 	assert.equal(existsSync(shown), false);
+});
+
+test("manos: forbidden paths also check the real ancestor path, colons, trailing dot or space and short-name aliases", async (t) => {
+	withHome(t);
+	const dir = folder(t);
+	const options = base(dir);
+	mkdirSync(join(dir, ".git"), { recursive: true });
+	writeFileSync(join(dir, ".git", "config"), "x\n");
+	const junctionType = process.platform === "win32" ? "junction" : "dir";
+	try {
+		symlinkSync(join(dir, ".git"), join(dir, "enlace"), junctionType);
+		const throughLink = await callDelegateTool(edit("enlace/config", "x", "y"), options);
+		assert.equal(throughLink.isError, true);
+		assert.match(resultText(throughLink), /not allowed/);
+		assert.equal(readFileSync(join(dir, ".git", "config"), "utf8"), "x\n");
+	} catch (err) {
+		if (err instanceof assert.AssertionError) throw err;
+		t.skip("junctions unavailable here");
+		return;
+	}
+	mkdirSync(join(dir, "normal"), { recursive: true });
+	writeFileSync(join(dir, "normal", "a.txt"), "x\n");
+	symlinkSync(join(dir, "normal"), join(dir, "ALIAS~1"), junctionType);
+	const shortAlias = await callDelegateTool(edit("ALIAS~1/a.txt", "x", "y"), options);
+	assert.equal(shortAlias.isError, true);
+	assert.match(resultText(shortAlias), /short names|not allowed/);
+	assert.equal(readFileSync(join(dir, "normal", "a.txt"), "utf8"), "x\n");
+
+	writeFileSync(join(dir, "a.txt"), "x\n");
+	const stream = await callDelegateTool(edit("a.txt:stream", "x", "y"), options);
+	assert.equal(stream.isError, true);
+	assert.match(resultText(stream), /not allowed/);
+	const trailingDot = await callDelegateTool(edit(".git./x.txt", "", "y"), options);
+	assert.equal(trailingDot.isError, true);
+	assert.match(resultText(trailingDot), /not allowed/);
+	const trailingSpace = await callDelegateTool(edit("normal /x.txt", "", "y"), options);
+	assert.equal(trailingSpace.isError, true);
+	assert.match(resultText(trailingSpace), /not allowed/);
+});
+
+test("manos: every hidden folder is protected except .github outside workflows", async (t) => {
+	withHome(t);
+	const dir = folder(t);
+	const options = base(dir);
+	for (const file of [".agents/a.txt", ".pi/a.txt", ".vscode/a.txt", ".codex/a.txt", ".opencode/a.txt", ".commandcode/a.txt", ".github/workflows/ci.yml"]) {
+		const full = join(dir, file);
+		mkdirSync(join(full, ".."), { recursive: true });
+		writeFileSync(full, "x\n");
+		const result = await callDelegateTool(edit(file, "x", "y"), options);
+		assert.equal(result.isError, true, file);
+		assert.match(resultText(result), /not allowed/, file);
+		assert.equal(readFileSync(full, "utf8"), "x\n", file);
+	}
+	mkdirSync(join(dir, ".github"), { recursive: true });
+	writeFileSync(join(dir, ".github", "ok.txt"), "x\n");
+	const allowed = await callDelegateTool(edit(".github/ok.txt", "x", "y"), options);
+	assert.equal(allowed.isError, undefined, resultText(allowed));
+	assert.equal(readFileSync(join(dir, ".github", "ok.txt"), "utf8"), "y\n");
+});
+
+test("manos: a file that is not valid UTF-8 is refused instead of being rewritten", async (t) => {
+	withHome(t);
+	const dir = folder(t);
+	const before = Buffer.from([0x61, 0xff, 0x62]);
+	writeFileSync(join(dir, "latin.txt"), before);
+	const result = await callDelegateTool(edit("latin.txt", "a", "z"), base(dir));
+	assert.equal(result.isError, true);
+	assert.match(resultText(result), /UTF-8/i);
+	assert.deepEqual(readFileSync(join(dir, "latin.txt")), before);
+});
+
+test("manos: atomic write preserves the existing file mode and uses the normal mode when creating", async (t) => {
+	withHome(t);
+	const dir = folder(t);
+	const file = join(dir, "mode.txt");
+	writeFileSync(file, "x\n");
+	const mode = process.platform === "win32" ? 0o444 : 0o640;
+	chmodSync(file, mode);
+	const edited = await callDelegateTool(edit("mode.txt", "x", "y"), base(dir));
+	assert.equal(edited.isError, undefined, resultText(edited));
+	assert.equal(readFileSync(file, "utf8"), "y\n");
+	assert.equal(statSync(file).mode & 0o777, mode);
+	const created = await callDelegateTool(edit("nuevo.txt", "", "hola\n"), base(dir));
+	assert.equal(created.isError, undefined, resultText(created));
+	if (process.platform !== "win32") assert.notEqual(statSync(join(dir, "nuevo.txt")).mode & 0o777, 0o600);
+});
+
+test("manos: repeated text is also found when occurrences overlap", async (t) => {
+	withHome(t);
+	const dir = folder(t);
+	writeFileSync(join(dir, "overlap.txt"), "aaa\n");
+	const result = await callDelegateTool(edit("overlap.txt", "aa", "b"), base(dir));
+	assert.equal(result.isError, true);
+	assert.match(resultText(result), /more than once/);
+	assert.equal(readFileSync(join(dir, "overlap.txt"), "utf8"), "aaa\n");
+});
+
+test("manos: the test fingerprint covers pre/post and invoked package scripts, and old approvals stop matching", async (t) => {
+	const home = withHome(t);
+	const dir = folder(t);
+	const scripts: Record<string, string> = {
+		suite: "npm run child && corepack pnpm run deep",
+		presuite: "node -e 0",
+		postsuite: "node -e 0",
+		child: "node -e 1",
+		prechild: "node -e 1",
+		deep: "node -e 2",
+		test: "node -e 0",
+		runner: "npm test",
+		plain: "node -e 0",
+	};
+	const writeScripts = (): void => writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts }));
+	writeScripts();
+	approveTest(dir, "suite", home);
+	assert.equal(isScriptApproved(dir, "suite", home), true);
+	for (const [name, change] of [
+		["deep", (value: string) => `${value};`],
+		["child", (value: string) => `${value};`],
+		["presuite", (value: string) => `${value};`],
+		["postsuite", (value: string) => `${value};`],
+	] as const) {
+		const original = scripts[name]!;
+		scripts[name] = change(original);
+		writeScripts();
+		assert.equal(isScriptApproved(dir, "suite", home), false, `${name} changed`);
+		const refused = await callDelegateTool({ action: "test", run: "suite" }, base(dir));
+		assert.equal(refused.isError, true, `${name} changed`);
+		assert.match(resultText(refused), /changed since it was approved/);
+		scripts[name] = original;
+		writeScripts();
+	}
+	assert.equal(isScriptApproved(dir, "suite", home), true);
+	approveTest(dir, "runner", home);
+	assert.equal(isScriptApproved(dir, "runner", home), true);
+	scripts.test = "node -e 9";
+	writeScripts();
+	assert.equal(isScriptApproved(dir, "runner", home), false, "npm test includes the test script");
+	scripts.test = "node -e 0";
+	writeScripts();
+
+	approveTest(dir, "plain", home);
+	const savedPath = join(home, "poda", "pruebas.json");
+	const saved = JSON.parse(readFileSync(savedPath, "utf8")) as { folders: Record<string, Record<string, string>> };
+	for (const folderTests of Object.values(saved.folders)) {
+		if (folderTests.plain) folderTests.plain = createHash("sha256").update(scripts.plain!).digest("hex");
+	}
+	writeFileSync(savedPath, JSON.stringify(saved));
+	assert.equal(isScriptApproved(dir, "plain", home), false, "old script-only approvals no longer match");
+});
+
+test("manos: the test process does not inherit PODA_* or IDU_* (except IDU_HOME) and keeps one TEMP/TMP/TMPDIR", async (t) => {
+	const home = withHome(t);
+	const dir = folder(t);
+	const previousPoda = process.env.PODA_TEST_SECRET;
+	const previousIdu = process.env.IDU_FOO;
+	process.env.PODA_TEST_SECRET = "secret";
+	process.env.IDU_FOO = "bar";
+	t.after(() => {
+		if (previousPoda === undefined) delete process.env.PODA_TEST_SECRET;
+		else process.env.PODA_TEST_SECRET = previousPoda;
+		if (previousIdu === undefined) delete process.env.IDU_FOO;
+		else process.env.IDU_FOO = previousIdu;
+	});
+	const code = "const e=process.env; console.log(JSON.stringify({poda:e.PODA_TEST_SECRET||null,iduFoo:e.IDU_FOO||null,iduHome:e.IDU_HOME||null,keys:Object.keys(e).filter(k=>{const u=k.toUpperCase();return u==='TEMP'||u==='TMP'||u==='TMPDIR';}).sort(),temp:e.TEMP,tmp:e.TMP,tmpdir:e.TMPDIR}))";
+	writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { env: `node -e "${code}"` } }));
+	approveTest(dir, "env", home);
+	const result = await callDelegateTool({ action: "test", run: "env" }, base(dir));
+	assert.equal(result.isError, undefined, resultText(result));
+	const line = resultText(result).split(/\r?\n/).find((entry) => entry.trim().startsWith("{"));
+	assert.ok(line, resultText(result));
+	const shown = JSON.parse(line!) as { poda: string | null; iduFoo: string | null; iduHome: string | null; keys: string[]; temp: string; tmp: string; tmpdir: string };
+	assert.equal(shown.poda, null);
+	assert.equal(shown.iduFoo, null);
+	assert.equal(shown.iduHome, home);
+	assert.deepEqual(shown.keys, ["TEMP", "TMP", "TMPDIR"]);
+	for (const value of [shown.temp, shown.tmp, shown.tmpdir]) assert.match(value, /run-tmp/i);
+});
+
+test("manos: an unconfirmed stop keeps the test exclusion until the tree stop is confirmed", async (t) => {
+	const home = withHome(t);
+	const dir = folder(t);
+	writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { sleep: 'node -e "setTimeout(()=>{}, 5000)"' } }));
+	approveTest(dir, "sleep", home);
+	const testing = { count: 0 };
+	let confirmed = false;
+	let stops = 0;
+	const result = await callDelegateTool(
+		{ action: "test", run: "sleep" },
+		base(dir, {
+			testing,
+			testTimeoutMs: 100,
+			stopTree: (child: ChildProcess) => {
+				stops += 1;
+				try {
+					child.kill();
+				} catch {
+					// Already gone.
+				}
+				return Promise.resolve(confirmed);
+			},
+		}),
+	);
+	assert.equal(result.isError, true);
+	const said = resultText(result);
+	assert.match(said, /timed out/);
+	assert.doesNotMatch(said, /killed/);
+	assert.match(said, /stop not confirmed|may still be running/i);
+	assert.equal(testing.count, 1, "the exclusion stays held while the stop is unconfirmed");
+	const blocked = await callDelegateTool(edit("blocked.txt", "", "x"), base(dir, { testing }));
+	assert.equal(blocked.isError, true);
+	assert.match(resultText(blocked), /test is running/i);
+	confirmed = true;
+	const until = Date.now() + 4_000;
+	while (testing.count > 0 && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 25));
+	assert.equal(testing.count, 0, "released once the stop is confirmed");
+	assert.ok(stops >= 2);
+	await new Promise((resolve) => setTimeout(resolve, 50));
+	assert.equal(testing.count, 0, "never released twice or negative");
+});
+
+test("manos: a failed write leaves a read-only target read-only, and a failed rename restores its mode", async (t) => {
+	withHome(t);
+	const dir = folder(t);
+	const longName = `${"a".repeat(240)}.txt`;
+	const longFile = join(dir, longName);
+	writeFileSync(longFile, "x\n");
+	chmodSync(longFile, 0o444);
+	const failedWrite = await callDelegateTool(edit(longName, "x", "y"), base(dir));
+	assert.equal(failedWrite.isError, true);
+	assert.equal(readFileSync(longFile, "utf8"), "x\n");
+	assert.equal(statSync(longFile).mode & 0o777, 0o444, "the temp is written before the read-only bit is cleared");
+
+	const file = join(dir, "mode.txt");
+	writeFileSync(file, "x\n");
+	const mode = process.platform === "win32" ? 0o444 : 0o640;
+	chmodSync(file, mode);
+	const failedRename = await callDelegateTool(
+		edit("mode.txt", "x", "y"),
+		base(dir, {
+			beforeRename: () => {
+				throw new Error("rename failed");
+			},
+		}),
+	);
+	assert.equal(failedRename.isError, true);
+	assert.match(resultText(failedRename), /rename failed/);
+	assert.equal(readFileSync(file, "utf8"), "x\n");
+	assert.equal(statSync(file).mode & 0o777, mode, "the original mode is restored after a failed rename");
+});
+
+test("manos: edit failures creating a parent or reading the target return an error instead of throwing", async (t) => {
+	withHome(t);
+	const dir = folder(t);
+	writeFileSync(join(dir, "a"), "regular\n");
+	const nested = await callDelegateTool(edit("a/b.txt", "", "x\n"), base(dir));
+	assert.equal(nested.isError, true);
+	assert.match(resultText(nested), /Could not create the folder/i);
+	assert.equal(readFileSync(join(dir, "a"), "utf8"), "regular\n");
+});
+
+test("manos: a synchronous spawn failure cleans the temp folder, releases the test counter and fails", async (t) => {
+	const home = withHome(t);
+	const dir = folder(t);
+	writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { ok: "node -e 0" } }));
+	approveTest(dir, "ok", home);
+	const testing = { count: 0 };
+	t.mock.method(childProcess, "spawn", (() => {
+		throw new Error("spawn boom");
+	}) as typeof childProcess.spawn);
+	syncBuiltinESMExports();
+	t.after(() => (t.mock.restoreAll(), syncBuiltinESMExports()));
+	const result = await callDelegateTool({ action: "test", run: "ok" }, base(dir, { testing }));
+	assert.equal(result.isError, true);
+	assert.match(resultText(result), /spawn boom/);
+	assert.equal(testing.count, 0);
+	const root = join(home, "runtime", "run-tmp");
+	const folders = existsSync(root) ? readdirSync(root) : [];
+	assert.equal(folders.length, 0, "the temporary folder is cleaned");
+});
+
+test("manos: an unconfirmed stopped test tree keeps its temporary folder for the sweep", async (t) => {
+	const home = withHome(t);
+	const dir = folder(t);
+	writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { sleep: 'node -e "setTimeout(()=>{}, 5000)"' } }));
+	approveTest(dir, "sleep", home);
+	const result = await callDelegateTool(
+		{ action: "test", run: "sleep" },
+		base(dir, {
+			testTimeoutMs: 100,
+			stopTree: (child: { kill(): boolean }) => {
+				try {
+					child.kill();
+				} catch {
+					// Already gone.
+				}
+				return Promise.resolve(false);
+			},
+		}),
+	);
+	assert.equal(result.isError, true);
+	assert.match(resultText(result), /timed out/);
+	const root = join(home, "runtime", "run-tmp");
+	const folders = existsSync(root) ? readdirSync(root).filter((name) => name.startsWith("IDU-")) : [];
+	assert.equal(folders.length, 1, "the unconfirmed tree leaves its folder to the sweep");
+});
+
+test("manos: a running test blocks a writing agent and a writing agent blocks a test", async (t) => {
+	const home = withHome(t);
+	const dir = folder(t);
+	writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { slow: 'node -e "setTimeout(()=>{}, 600)"' } }));
+	approveTest(dir, "slow", home);
+	const sent: string[] = [];
+	const port: PodaAgentPort = {
+		list: () => AGENTS,
+		send: ({ slot }) => {
+			sent.push(slot);
+			return {
+				cancel: () => {},
+				done: Promise.resolve({ ok: true, text: "done", slot, harness: "opencode", model: "m", sessionId: null, durationMs: 10, tokens: null, notes: [] }),
+			};
+		},
+	};
+	const options = base(dir, { port });
+	const runningTest = callDelegateTool({ action: "test", run: "slow" }, options);
+	const root = join(home, "runtime", "run-tmp");
+	const until = Date.now() + 2_000;
+	while (!(existsSync(root) && readdirSync(root).some((name) => name.startsWith("IDU-"))) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 10));
+	const blockedAgent = await callDelegateTool({ need: "edita", agent: "work-1" }, options);
+	assert.equal(blockedAgent.isError, true);
+	assert.match(resultText(blockedAgent), /test is running/i);
+	assert.equal(sent.length, 0);
+	await runningTest;
+
+	let resolveAgent: ((reply: PodaAgentReply) => void) | null = null;
+	const pendingPort: PodaAgentPort = {
+		list: () => AGENTS,
+		send: ({ slot }) => ({
+			cancel: () => {},
+			done: new Promise<PodaAgentReply>((resolve) => void (resolveAgent = resolve)),
+		}),
+	};
+	const options2 = base(dir, { port: pendingPort, busy: new Map<string, number>(), writing: { count: 0 }, active: new Set<PodaAgentCall>() });
+	const runningAgent = callDelegateTool({ need: "edita", agent: "work-1" }, options2);
+	const until2 = Date.now() + 2_000;
+	while (!resolveAgent && Date.now() < until2) await new Promise((resolve) => setTimeout(resolve, 10));
+	const blockedTest = await callDelegateTool({ action: "test", run: "slow" }, options2);
+	assert.equal(blockedTest.isError, true);
+	assert.match(resultText(blockedTest), /agent is writing/i);
+	resolveAgent!({ ok: true, text: "done", slot: "work-1", harness: "opencode", model: "m", sessionId: null, durationMs: 10, tokens: null, notes: [] });
+	await runningAgent;
+});
+
+test("manos: activating /manos and approving in /pruebas warn that an approved script can run edited code", async (t) => {
+	const home = withHome(t);
+	const dir = folder(t);
+	writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { test: "node -e 0" } }));
+	let state: PodaChatState;
+	const host: PodaConversationHost = {
+		chat: () => state,
+		setChat: (change) => void (state = { ...state, ...change }),
+		notify: () => {},
+		openMissions: () => {},
+		openKeys: () => {},
+		quit: () => {},
+	};
+	const agents = { list: () => AGENTS, send: () => ({ cancel: () => {}, done: new Promise<PodaAgentReply>(() => {}) }) } as unknown as PodaAgentPort;
+	const orchestrator: PodaOrchestratorPort = {
+		clis: () => [{ name: "claude", available: true, clean: true }],
+		send: () => ({ cancel: () => {}, done: new Promise(() => {}) }) as PodaOrchestratorCall,
+	};
+	const deps = { agents, orchestrator, info: {} as PodaConversationDeps["info"], workingDir: dir, branch: null, isSecret: () => false, guardOk: () => true } as PodaConversationDeps;
+	const conv = new PodaConversation(host, deps);
+	state = conv.initialChat();
+	const type = async (text: string): Promise<void> => {
+		for (const char of text) conv.press(char, { name: char.toLowerCase() });
+		conv.press("\r", { name: "return" });
+		await new Promise((resolve) => setImmediate(resolve));
+	};
+	await type("/manos si");
+	assert.match(state.entries.at(-1)!.text, /script aprobado.*código.*orquestador/i);
+	await type("/manos siempre");
+	assert.match(state.entries.at(-1)!.text, /script aprobado.*código.*orquestador/i);
+	await type("/pruebas");
+	conv.press("\r", { name: "return" });
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.match(state.entries.at(-1)!.text, /Prueba aprobada[\s\S]*script aprobado.*código.*orquestador/i);
+	assert.equal(isScriptApproved(dir, "test", home), true);
 });

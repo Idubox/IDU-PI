@@ -25,6 +25,7 @@ import podaCommandCodeMod from "../src/poda/terminal/cmdc-idu-do.js";
 import { mergeSessionTail, PODA_COMMANDS, PodaConversation, type PodaConversationDeps } from "../src/poda/terminal/conversation.js";
 import { recallText } from "../src/poda/terminal/recall.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
+import { removalWarning } from "../src/poda/terminal/removal-warning.js";
 import { callDelegateTool, containedPath, PODA_DO_TOOL, podaDoTool, runDelegateServer } from "../src/poda/terminal/delegate-server.js";
 import { buildSplash, DUCK_WIDTH, lettersWidth, splashScale, SPLASH_BOB_MS, SPLASH_MS, splashWidth } from "../src/poda/terminal/duck.js";
 import { decodeMouse, PodaInputSplitter, type PodaInputItem, type PodaMouseEvent } from "../src/poda/terminal/input.js";
@@ -768,7 +769,7 @@ test("PODA terminal: the orchestrator is opened clean with one tool, and a CLI t
 
 	const state: ClaudeStreamState = newClaudeStreamState();
 	assert.equal(readClaudeStreamLine(state, "no es json"), null);
-	assert.equal(readClaudeStreamLine(state, JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "mcp__idu-pi__idu_do", input: { action: "discover", query: "x" } }], usage: { input_tokens: 2, cache_creation_input_tokens: 5000, cache_read_input_tokens: 100 } } })), "idu_do action=discover query=x");
+	assert.equal(readClaudeStreamLine(state, JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "mcp__idu-pi__idu_do", input: { action: "discover", query: "x" } }], usage: { input_tokens: 2, cache_creation_input_tokens: 5000, cache_read_input_tokens: 100 } } })), "idu_do discover x");
 	assert.equal(state.contextTokens, 5102);
 	assert.equal(readClaudeStreamLine(state, JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "hola", session_id: "s-9", usage: { input_tokens: 4, cache_creation_input_tokens: 10, cache_read_input_tokens: 6, output_tokens: 7 } })), null);
 	assert.deepEqual([state.text, state.isError, state.sessionId, state.tokens], ["hola", false, "s-9", { input: 20, output: 7 }]);
@@ -1005,7 +1006,7 @@ test("PODA terminal: the orchestrator runs with the arguments and environment it
 	assert.equal(seen.mds, "1");
 	assert.equal(seen.tools, "");
 	assert.equal(seen.ok, true);
-	assert.deepEqual(activity, ["idu_do action=discover query=x"]);
+	assert.deepEqual(activity, ["idu_do discover x"]);
 	assert.deepEqual([reply.contextTokens, reply.tokens], [4011, { input: 103, output: 7 }]);
 	assert.match(reply.sessionId!, /^[0-9a-f-]{36}$/);
 	assert.deepEqual(readdirSync(join(f.home, "runtime", "poda-terminal")), [], "the file of that launch is removed");
@@ -3810,12 +3811,12 @@ test("PODA terminal: bottom strip splits left controls from right context/cache 
 	assert.equal(lastStepCacheTokens('{"type":"assistant","message":{"usage":{"input_tokens":500}}}'), null);
 
 	const h = harness();
-	const state = { ...h.app.state, chat: { ...h.app.state.chat, context: 180800, cacheTokens: 170000, insights: true, recap: "Verificados los arreglos" } };
+	const state = { ...h.app.state, chat: { ...h.app.state.chat, context: 180800, contextLimit: 200_000, cacheTokens: 170000, insights: true, recap: "Verificados los arreglos" } };
 	const raw = renderPodaTerminal(state, { width: 120, height: 30 }).join("\n");
 	const screen = plain(renderPodaTerminal(state, { width: 120, height: 30 }));
-	assert.match(screen, /● Stock\s+│\s+▣ idu_do\s+≈ 180\.8K tok · 91 % · 94% cache/);
+	assert.match(screen, /● Stock\s+│\s+▣ idu_do\s+≈ 180\.8K \/ 200K tok · 91 % · 94% cache/);
 	assert.match(screen, /◇ Verificados los arreglos/);
-	assert.match(raw, /\x1b\[38;2;255;110;130m≈ 180\.8K tok · 91 %/, "high context >= 85% highlights in bad/red");
+	assert.match(raw, /\x1b\[38;2;255;110;130m≈ 180\.8K \/ 200K tok · 91 %/, "high context >= 85% highlights in bad/red");
 	for (const line of screen.split("\n")) {
 		assert.equal(podaTextWidth(line), 120);
 	}
@@ -4277,4 +4278,117 @@ test("PODA terminal: cleaning final progress only drops lines of the current tur
 	const matching = h.chat().entries.filter((entry) => entry.kind === "tool" && entry.text.includes("borrador anterior"));
 	assert.equal(matching.length, 1, "only the current turn progress line with that text is removed");
 	assert.equal(h.chat().entries.at(-2)?.kind === "agent" || h.chat().entries.at(-1)?.kind === "system", true);
+});
+
+test("PODA terminal: the removal warning reads HEAD in a batch for non-ASCII paths and caps inspected files", async (t) => {
+	const dir = folder(t);
+	execFileSync("git", ["init", "-q"], { cwd: dir });
+	execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+	execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+	const name = "café.ts";
+	writeFileSync(join(dir, name), "export function borrada() {}\ntest(\"caso\", () => {});\n");
+	execFileSync("git", ["add", "."], { cwd: dir });
+	execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
+	const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).trim();
+	rmSync(join(dir, name));
+	const warning = removalWarning({
+		workingDir: dir,
+		runSlot: "work-1",
+		changed: [name],
+		head,
+		before: new Map(),
+		after: new Map(),
+		exclusive: true,
+		isCode: (path) => path.endsWith(".ts"),
+	});
+	assert.match(warning ?? "", /café\.ts/);
+	assert.match(warning ?? "", /borrada/);
+	assert.match(warning ?? "", /caso/);
+
+	const capDir = folder(t);
+	const before = new Map<string, { status: string; hash: string | null; exists: boolean }>();
+	const changed: string[] = [];
+	for (let index = 0; index < 101; index++) {
+		const file = `f${index}.ts`;
+		changed.push(file);
+		before.set(file, { status: "M", hash: null, exists: true });
+		if (index < 100) writeFileSync(join(capDir, file), "export const x = 1;\n");
+	}
+	assert.equal(
+		removalWarning({
+			workingDir: capDir,
+			runSlot: "work-1",
+			changed,
+			head: null,
+			before,
+			after: new Map(),
+			exclusive: true,
+			isCode: (path) => path.endsWith(".ts"),
+		}),
+		null,
+		"paths beyond the cap are skipped silently",
+	);
+});
+
+test("PODA terminal: the removal warning does not call an existing unreadable path deleted", (t) => {
+	const dir = folder(t);
+	mkdirSync(join(dir, "locked.ts"));
+	const warning = removalWarning({
+		workingDir: dir,
+		runSlot: "work-1",
+		changed: ["locked.ts"],
+		head: null,
+		before: new Map([["locked.ts", { status: "M", hash: "h", exists: true, names: { declarations: ["viva"], tests: [] } }]]),
+		after: new Map(),
+		exclusive: true,
+		isCode: (path) => path.endsWith(".ts"),
+	});
+	assert.equal(warning, null);
+});
+
+test("PODA terminal: a writing run tracks non-ASCII file names in git status", async (t) => {
+	const dir = folder(t);
+	execFileSync("git", ["init", "-q"], { cwd: dir });
+	execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+	execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+	const name = "café-ñ.ts";
+	writeFileSync(join(dir, name), "export const a = 1;\n");
+	execFileSync("git", ["add", "."], { cwd: dir });
+	execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
+	const records: PodaDelegationRecord[] = [];
+	const agent: PodaAgentInfo = { slot: "work-1", harness: "opencode", model: "m", effort: null, role: "Trabajo", canWrite: true };
+	const port: PodaAgentPort = {
+		list: () => [agent],
+		send: ({ slot }) => ({
+			cancel: () => {},
+			done: Promise.resolve().then(() => {
+				writeFileSync(join(dir, name), "export const a = 2;\n");
+				return {
+					ok: true,
+					text: "listo",
+					slot,
+					harness: "opencode",
+					model: "m",
+					sessionId: null,
+					durationMs: 10,
+					tokens: null,
+					notes: [],
+					runId: "IDU-1",
+				};
+			}),
+		}),
+	};
+	const result = await callDelegateTool(
+		{ need: "edita", agent: "work-1" },
+		{
+			port,
+			workingDir: dir,
+			clean: false,
+			parent: "poda-terminal:t:1",
+			ledger: { record: (entry) => void records.push(entry), history: () => records },
+		},
+	);
+	assert.equal(result.isError, undefined, result.content[0]?.text);
+	const run = records.find((record) => record.kind === "run");
+	assert.ok(run?.changed?.includes(name), `changed: ${JSON.stringify(run?.changed)}`);
 });

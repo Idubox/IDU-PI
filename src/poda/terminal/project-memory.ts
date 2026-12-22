@@ -20,11 +20,11 @@ export interface PodaProjectMemory {
 	sessions(cli: string): readonly PodaCliSession[];
 	tail(cli: string, id: string): readonly PodaSessionMessage[];
 	/** One exchange of a session: the user's message and the answer, and how large its context, cache and cost were then. */
-	record(cli: string, id: string, user: string, answer: string, context?: number | null, extra?: { readonly cacheTokens?: number | null; readonly costUsd?: number | null }): void;
+	record(cli: string, id: string, user: string, answer: string, context?: number | null, extra?: { readonly cacheTokens?: number | null; readonly costUsd?: number | null; readonly contextLimit?: number | null; readonly modelId?: string | null }): void;
 	/** The size of the session's context at its last answer, or null when it was not measured. */
 	context?(cli: string, id: string): number | null;
-	/** The saved telemetry of the session (context, cache-read tokens and cumulative costUsd). */
-	stats?(cli: string, id: string): { readonly context: number | null; readonly cacheTokens: number | null; readonly costUsd: number | null };
+	/** The saved telemetry of the session (context, cache-read tokens, cumulative costUsd and confirmed model window). */
+	stats?(cli: string, id: string): { readonly context: number | null; readonly cacheTokens: number | null; readonly costUsd: number | null; readonly contextLimit?: number | null; readonly modelId?: string | null };
 	/** Every session it remembers, of any CLI, with its last exchanges. Newest first. */
 	recent?(): readonly PodaRememberedSession[];
 }
@@ -36,6 +36,8 @@ interface StoredSession {
 	readonly modifiedAt: string;
 	readonly messages: readonly PodaSessionMessage[];
 	readonly context?: number;
+	readonly contextLimit?: number;
+	readonly modelId?: string;
 	readonly cacheTokens?: number;
 	readonly costUsd?: number;
 }
@@ -145,9 +147,11 @@ function validSession(value: unknown): StoredSession | null {
 	const session = value as Partial<StoredSession> | null;
 	if (!session || !isText(session.cli, 60) || !isText(session.id) || typeof session.title !== "string" || typeof session.modifiedAt !== "string" || !Array.isArray(session.messages)) return null;
 	const context = typeof session.context === "number" && Number.isSafeInteger(session.context) && session.context > 0 ? { context: session.context } : {};
+	const contextLimit = typeof session.contextLimit === "number" && Number.isSafeInteger(session.contextLimit) && session.contextLimit > 0 ? { contextLimit: session.contextLimit } : {};
+	const modelId = typeof session.modelId === "string" && session.modelId.trim() && session.modelId.length <= 200 ? { modelId: session.modelId.trim() } : {};
 	const cacheTokens = typeof session.cacheTokens === "number" && Number.isSafeInteger(session.cacheTokens) && session.cacheTokens >= 0 ? { cacheTokens: session.cacheTokens } : {};
 	const costUsd = typeof session.costUsd === "number" && Number.isFinite(session.costUsd) && session.costUsd >= 0 ? { costUsd: session.costUsd } : {};
-	return { cli: session.cli, id: session.id, title: session.title, modifiedAt: session.modifiedAt, messages: session.messages.filter(validMessage), ...context, ...cacheTokens, ...costUsd };
+	return { cli: session.cli, id: session.id, title: session.title, modifiedAt: session.modifiedAt, messages: session.messages.filter(validMessage), ...context, ...contextLimit, ...modelId, ...cacheTokens, ...costUsd };
 }
 
 const sleep = (ms: number): void => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -252,6 +256,8 @@ export function filePodaProjectMemory(workingDir: string, root = podaProjectMemo
 				context: match?.context ?? null,
 				cacheTokens: match?.cacheTokens ?? null,
 				costUsd: match?.costUsd ?? null,
+				...(match?.contextLimit !== undefined ? { contextLimit: match.contextLimit } : {}),
+				...(match?.modelId !== undefined ? { modelId: match.modelId } : {}),
 			};
 		},
 		record: (cli, id, user, answer, context, extra) => {
@@ -262,6 +268,18 @@ export function filePodaProjectMemory(workingDir: string, root = podaProjectMemo
 				const messages: PodaSessionMessage[] = [...(before?.messages ?? []), { role: "user", text: clean(user) }, { role: "assistant", text: clean(answer) }];
 				const cacheTokens = extra?.cacheTokens;
 				const costUsd = extra?.costUsd;
+				const contextLimit =
+					extra?.contextLimit === undefined
+						? before?.contextLimit
+						: typeof extra.contextLimit === "number" && Number.isSafeInteger(extra.contextLimit) && extra.contextLimit > 0
+							? extra.contextLimit
+							: undefined;
+				const modelId =
+					extra?.modelId === undefined
+						? before?.modelId
+						: typeof extra.modelId === "string" && extra.modelId.trim() && extra.modelId.length <= 200
+							? extra.modelId.trim()
+							: undefined;
 				const session: StoredSession = {
 					cli,
 					id,
@@ -270,6 +288,8 @@ export function filePodaProjectMemory(workingDir: string, root = podaProjectMemo
 					messages: trimSessionMessages(messages),
 					// An answer without a measure leaves the size unknown: an older one would no longer be true.
 					...(typeof context === "number" && Number.isSafeInteger(context) && context > 0 ? { context } : {}),
+					...(contextLimit !== undefined ? { contextLimit } : {}),
+					...(modelId !== undefined ? { modelId } : {}),
 					...(typeof cacheTokens === "number" && Number.isSafeInteger(cacheTokens) && cacheTokens >= 0 ? { cacheTokens } : {}),
 					...(typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd >= 0 ? { costUsd } : before?.costUsd !== undefined ? { costUsd: before.costUsd } : {}),
 				};

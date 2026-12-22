@@ -209,7 +209,7 @@ function readCodexToken(): { token: string; accountId: string | null } | null {
 export const codexQuotaSource: QuotaSource = {
 	id: "codex",
 	harness: "codex",
-	available: () => readCodexToken() !== null,
+	available: () => hasCodexCredentials(),
 	async read(now = Date.now()) {
 		const auth = readCodexToken();
 		if (!auth) return unknownSnapshot("codex", "codex", REASON_UNREADABLE_AUTH, now);
@@ -463,6 +463,21 @@ function readClaudeOAuthToken(now: number): { token: string; plan: string | null
 	}
 }
 
+/** Whether this machine has the credentials file of Claude Code. Never reads or returns a token. */
+export function hasClaudeCredentials(home = homedir()): boolean {
+	return existsSync(join(home, ".claude", ".credentials.json"));
+}
+
+/** Whether this machine has the auth file of Codex. Never reads or returns a token. */
+export function hasCodexCredentials(home = homedir()): boolean {
+	return existsSync(join(home, ".codex", "auth.json"));
+}
+
+/** Whether this machine has Antigravity credentials. Never reads or returns a token. */
+export function hasAntigravityCredentials(home = homedir()): boolean {
+	return existsSync(join(home, ".gemini"));
+}
+
 /** Only the plan name that Claude's local credentials state, if any. Never returns a token. */
 export function readClaudeLocalPlan(): string | null {
 	const path = join(homedir(), ".claude", ".credentials.json");
@@ -526,7 +541,7 @@ export async function readClaudeOAuthQuota(now = Date.now(), fetchImpl: typeof f
 export const claudeQuotaSource: QuotaSource = {
 	id: "claude",
 	harness: "claude",
-	available: () => existsSync(join(homedir(), ".claude")),
+	available: () => hasClaudeCredentials(),
 	async read(now = Date.now()) {
 		const oauth = await readClaudeOAuthQuota(now);
 		if (oauth) return oauth;
@@ -605,7 +620,7 @@ function slug(label: string): string {
 export const agyQuotaSource: QuotaSource = {
 	id: "agy",
 	harness: "antigravity",
-	available: () => existsSync(join(homedir(), ".gemini")),
+	available: () => hasAntigravityCredentials(),
 	async read(now = Date.now()) {
 		const text = await runProbe("antigravity", ["-p", "/usage"]);
 		return text === null ? unknownSnapshot("agy", "antigravity", REASON_NO_QUOTA_LINES, now) : parseAgyUsageTsv(text, now);

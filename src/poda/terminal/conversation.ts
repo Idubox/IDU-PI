@@ -10,6 +10,7 @@ import { runSigns, shortDuration } from "./agent-runs.js";
 import { PodaTurnOutbox, type PodaHeldMessage } from "./user-inbox.js";
 import { correctedRun, learningSummary, readPodaDelegations } from "./learning.js";
 import { readArmario, type ArmarioRecord } from "./armario.js";
+import { redactSecretsInText } from "../../security-scan.js";
 import { outcomeOf, type PodaDelegationLedger, type PodaDelegationRecord } from "./delegations.js";
 import { isCorrection } from "./intent.js";
 import { randomBytes } from "node:crypto";
@@ -256,6 +257,11 @@ export class PodaConversation {
 	private readonly warned = new Map<string, { readonly idle: boolean; readonly action: string | null }>();
 	/** Last action read from each agent at work, from the same log read as its signs. */
 	private readonly runActions = new Map<string, string | null>();
+	/** Last public advance read from each run, and when its text last changed. */
+	private readonly runAdvances = new Map<string, { readonly text: string; readonly at: number }>();
+	/** One-line result summary of finished runs, read once each, bounded to the listed runs. */
+	private readonly runSummaries = new Map<string, string>();
+	private readonly summaryRead = new Set<string>();
 	/** Last progress line of the orchestrator of this turn. */
 	private orchestratorProgress: string | null = null;
 	private lastSignsAt = 0;
@@ -340,7 +346,7 @@ export class PodaConversation {
 		}
 		const o = this.restoredOrchestrator(clis) ?? PODA_DEFAULT_ORCHESTRATOR;
 		entries.unshift(this.welcome(o));
-		return { entries, fresh: true, splashAt: Date.now(), inspector: { visible: true, fleetOpen: false, changesOpen: false, scroll: 0 }, runs: [], changes: [], changesStale: false, cost: 0, selection: null, recap: null, suggestion: null, insights: this.deps.insight !== undefined, viewer: null, editor: EMPTY_PODA_EDITOR, agent: null, agents, clean: true, orchestrator: o, secretInput: false, clis, picker: null, menu: null, context: null, workspace: { dir: this.deps.workingDir, branch: this.deps.branch }, pending: null, progress: null, scroll: 0 };
+		return { entries, fresh: true, splashAt: Date.now(), inspector: { visible: true, fleetOpen: false, changesOpen: false, scroll: 0 }, runs: [], changes: [], changesStale: false, cost: 0, selection: null, recap: null, suggestion: null, insights: this.deps.insight !== undefined, viewer: null, editor: EMPTY_PODA_EDITOR, agent: null, agents, clean: true, orchestrator: o, secretInput: false, clis, picker: null, menu: null, context: null, contextLimit: null, contextModel: null, workspace: { dir: this.deps.workingDir, branch: this.deps.branch }, pending: null, progress: null, scroll: 0 };
 	}
 
 	/** The orchestrator of the last opening in this project, if its CLI is still here and PODA can open it clean. */
@@ -425,6 +431,8 @@ export class PodaConversation {
 			this.lastRunsAt = nowMs;
 			try {
 				const runs = this.deps.info.runs(this.terminalId);
+				this.boundRunMaps(runs);
+				this.rememberFinished(runs);
 				// The figures of an agent at work change by themselves: they are part of what is drawn.
 				const signature = JSON.stringify(runs.map((run) => [run.runId, run.status, run.bytes, run.tokens?.input ?? null, run.tokens?.output ?? null, run.lastActivityAt ?? null]));
 				if (signature !== this.runsSignature) {
@@ -447,8 +455,8 @@ export class PodaConversation {
 				const viewer = this.chat.viewer;
 				if (viewer?.runId) {
 					const output = this.deps.info.runOutput(viewer.runId);
-					const activity = output.activity ?? [];
-					const lines = [`Estado: ${output.status}`, "", ...(activity.length ? ["Lo que hizo (lo último):", ...activity, "", "Respuesta:"] : []), ...output.text.split("\n")];
+					this.rememberAdvance(viewer.runId, output.progress, nowMs);
+					const lines = this.viewerLines(viewer.runId, output, runs, nowMs);
 					if (JSON.stringify(lines) !== JSON.stringify(viewer.lines)) this.host.setChat({ viewer: { ...viewer, lines } });
 				}
 				this.refreshProgress(nowMs);
@@ -475,6 +483,8 @@ export class PodaConversation {
 			void this.deps.info
 				.providerQuotas()
 				.then((providerQuotas) => {
+					// A refresh that returns nothing (or fails) never wipes the rows already shown.
+					if (providerQuotas.length === 0) return;
 					if (JSON.stringify(providerQuotas) !== JSON.stringify(this.chat.providerQuotas ?? [])) this.host.setChat({ providerQuotas });
 				})
 				.catch(() => {
@@ -482,6 +492,48 @@ export class PodaConversation {
 				})
 				.finally(() => void (this.readingQuotas = false));
 		}
+	}
+
+	/** Keeps the per-run maps bounded to the runs that are still listed. */
+	private boundRunMaps(runs: PodaChatState["runs"]): void {
+		const listed = new Set(runs.map((run) => run.runId));
+		for (const id of this.runAdvances.keys()) if (!listed.has(id)) this.runAdvances.delete(id);
+		for (const id of this.runSummaries.keys()) if (!listed.has(id)) this.runSummaries.delete(id);
+		for (const id of this.summaryRead) if (!listed.has(id)) this.summaryRead.delete(id);
+	}
+
+	/** The advance's time only moves when its text changes. */
+	private rememberAdvance(runId: string, progress: string | null | undefined, nowMs: number): void {
+		const text = typeof progress === "string" ? progress.trim() : "";
+		if (!text) return;
+		if (this.runAdvances.get(runId)?.text === text) return;
+		this.runAdvances.set(runId, { text, at: nowMs });
+	}
+
+	/** One line of a finished run's result, secrets hidden and bounded. */
+	private rememberSummary(runId: string, text: string): void {
+		for (const raw of text.split(/\r?\n/)) {
+			const line = raw.trim();
+			if (!line || line.startsWith("```") || /^\(sin respuesta/.test(line)) continue;
+			const flat = redactSecretsInText(line.replace(/\s+/g, " ").trim());
+			if (!flat) continue;
+			this.runSummaries.set(runId, flat.length > 160 ? `${flat.slice(0, 159)}…` : flat);
+			return;
+		}
+	}
+
+	private viewerLines(runId: string, output: { readonly status: string; readonly text: string; readonly activity?: readonly string[] }, runs: PodaChatState["runs"], nowMs: number): string[] {
+		const activity = output.activity ?? [];
+		const run = runs.find((candidate) => candidate.runId === runId) ?? this.chat.runs.find((candidate) => candidate.runId === runId);
+		const meta: string[] = [`Estado: ${output.status}`];
+		const advance = this.runAdvances.get(runId);
+		if (advance) meta.push(`Último avance: ${advance.text} (hace ${shortDuration(Math.max(0, nowMs - advance.at))})`);
+		if (run && typeof run.lastActivityAt === "number") meta.push(`Última actividad: hace ${shortDuration(Math.max(0, nowMs - run.lastActivityAt))}`);
+		if (run && isWorking(run)) {
+			const started = Date.parse(run.startedAt);
+			if (Number.isFinite(started) && started > 0) meta.push(`Tiempo total: ${shortDuration(Math.max(0, nowMs - started))}`);
+		}
+		return [...meta, "", ...(activity.length ? ["Lo que hizo (lo último):", ...activity, "", "Respuesta:"] : []), ...output.text.split("\n")];
 	}
 
 	/** One short fixed row for what works now, built from the data already read: no log is read here. */
@@ -500,18 +552,35 @@ export class PodaConversation {
 		if (working.length > 0) {
 			const recent = [...working].sort((a, b) => activityAt(b) - activityAt(a) || (Date.parse(b.startedAt) || 0) - (Date.parse(a.startedAt) || 0))[0]!;
 			const started = Date.parse(recent.startedAt);
+			const advance = this.runAdvances.get(recent.runId) ?? null;
 			progress = {
 				kind: "agent",
 				slot: recent.slot,
 				startedAt: Number.isFinite(started) && started > 0 ? started : pending.startedAt,
 				action: this.runActions.get(recent.runId) ?? null,
 				lastActivityAt: recent.lastActivityAt ?? (Number.isFinite(started) && started > 0 ? started : pending.startedAt),
+				advance: advance?.text ?? null,
+				advanceAt: advance?.at ?? null,
 				more: working.length - 1,
 			};
 		} else {
 			progress = { kind: "orchestrator", slot: pending.slot, startedAt: pending.startedAt, more: 0, text: this.orchestratorProgress };
 		}
 		if (JSON.stringify(progress) !== JSON.stringify(chat.progress)) this.host.setChat({ progress });
+	}
+
+	/** One line of each finished run's result, read once and kept while the run is listed. */
+	private rememberFinished(runs: PodaChatState["runs"]): void {
+		for (const run of runs) {
+			if (isWorking(run) || this.summaryRead.has(run.runId)) continue;
+			this.summaryRead.add(run.runId);
+			try {
+				const output = this.deps.info.runOutput(run.runId);
+				this.rememberSummary(run.runId, output.text);
+			} catch {
+				// Its summary is simply not known.
+			}
+		}
 	}
 
 	/** Says, once until it changes, that an agent writes nothing for long or repeats itself. Nothing is stopped for it. */
@@ -521,7 +590,9 @@ export class PodaConversation {
 		for (const run of working) {
 			let activity: readonly string[] = [];
 			try {
-				activity = this.deps.info.runOutput(run.runId).activity ?? [];
+				const output = this.deps.info.runOutput(run.runId);
+				activity = output.activity ?? [];
+				this.rememberAdvance(run.runId, output.progress, nowMs);
 			} catch {
 				// Its log cannot be read now: only its silence is known.
 			}
@@ -1033,7 +1104,15 @@ export class PodaConversation {
 			if (runs.length === 0) return this.host.notify("Ningún agente ha trabajado desde que abriste PODA.");
 			title = `Agentes · ${runs.filter(isWorking).length} trabajando de ${runs.length}`;
 			hint = "↑↓ mover   Enter abrir su terminal   Esc cerrar";
-			items = runs.map((run) => ({ id: run.runId, label: `${isWorking(run) ? "●" : run.status === "completed" ? "✓" : "✗"} ${run.slot}`, detail: `${run.harness} · ${run.model} · ${run.status}`, tone: isWorking(run) ? "good" : run.status === "completed" ? "dim" : "warn" }));
+			items = runs.map((run) => {
+				const extra = isWorking(run) ? this.runAdvances.get(run.runId)?.text : this.runSummaries.get(run.runId);
+				return {
+					id: run.runId,
+					label: `${isWorking(run) ? "●" : run.status === "completed" ? "✓" : "✗"} ${run.slot}`,
+					detail: `${run.harness} · ${run.model} · ${run.status}${extra ? ` · ${extra}` : ""}`,
+					tone: isWorking(run) ? "good" : run.status === "completed" ? "dim" : "warn",
+				};
+			});
 		} else if (kind === "stop") {
 			const runs = this.chat.runs.filter(isWorking);
 			title = `Detener un agente · ${runs.length} trabajando`;
@@ -1296,7 +1375,7 @@ export class PodaConversation {
 			if (!cli?.available) return this.host.notify(`${id} no está instalada en este equipo.`);
 			this.newSession({ cli: id, profile: "principal", model: this.modelsOf(id)[0] ?? "auto", effort: "auto" });
 		} else if (picker.kind === "model") {
-			this.host.setChat({ orchestrator: { ...o, model: id, profile: "principal" } });
+			this.host.setChat({ orchestrator: { ...o, model: id, profile: "principal" }, contextLimit: null, contextModel: null });
 			this.rememberOrchestrator();
 			this.say("system", `Modelo: ${id}. Vale desde el siguiente mensaje; la sesión sigue.`);
 		} else if (picker.kind === "effort") {
@@ -1373,7 +1452,7 @@ export class PodaConversation {
 		} else if (picker.kind === "tests") {
 			try {
 				const script = approveTest(this.deps.workingDir, id);
-				this.say("system", `Prueba aprobada: ${id} · ${script.slice(0, 120)}. idu_do puede ejecutarla con action test y run ${id}; si el script cambia habrá que aprobarla otra vez.`);
+				this.say("system", `Prueba aprobada: ${id} · ${script.slice(0, 120)}. idu_do puede ejecutarla con action test y run ${id}; si el script cambia habrá que aprobarla otra vez. Un script aprobado puede ejecutar código que el orquestador haya editado.`);
 			} catch (err) {
 				this.say("error", message(err));
 			}
@@ -1489,6 +1568,8 @@ export class PodaConversation {
 		const o = this.chat.orchestrator;
 		let tail: readonly { role: "user" | "assistant"; text: string }[] = [];
 		let context: number | null = null;
+		let contextLimit: number | null = null;
+		let contextModel: string | null = null;
 		let cacheTokens: number | null = null;
 		let costUsd: number | null = null;
 		try {
@@ -1504,6 +1585,8 @@ export class PodaConversation {
 					cacheTokens = stats.cacheTokens;
 				}
 				costUsd = stats.costUsd;
+				contextLimit = typeof stats.contextLimit === "number" && Number.isFinite(stats.contextLimit) && stats.contextLimit > 0 ? stats.contextLimit : null;
+				contextModel = typeof stats.modelId === "string" && stats.modelId.trim() ? stats.modelId.trim() : null;
 			} else if (o.cli !== "claude") {
 				context = this.deps.memory?.context?.(o.cli, id) ?? null;
 			}
@@ -1523,6 +1606,8 @@ export class PodaConversation {
 			],
 			fresh: false,
 			context,
+			contextLimit,
+			contextModel,
 			cacheTokens,
 			...(costUsd !== null ? { cost: costUsd } : {}),
 			agent: null,
@@ -1564,7 +1649,7 @@ export class PodaConversation {
 		this.conversationEpoch += 1;
 		this.orchestratorSession = null;
 		// A new session starts from nothing: the conversation of the old one is cleared and the duck swims again.
-		this.host.setChat({ orchestrator: config, context: null, cacheTokens: null, agent: null, entries: [this.welcome(config)], fresh: true, splashAt: Date.now(), scroll: 0, scrollBase: null, viewer: null, recap: null, suggestion: null, selection: null });
+		this.host.setChat({ orchestrator: config, context: null, contextLimit: null, contextModel: null, cacheTokens: null, agent: null, entries: [this.welcome(config)], fresh: true, splashAt: Date.now(), scroll: 0, scrollBase: null, viewer: null, recap: null, suggestion: null, selection: null });
 		this.rememberOrchestrator();
 		const clean = this.chat.clis.find((cli) => cli.name === config.cli)?.clean === true;
 		const withInternals = new Set(["codex", "mcode", "commandcode", "antigravity"]).has(config.cli);
@@ -1602,7 +1687,7 @@ export class PodaConversation {
 				const saved = this.manosSaved();
 				if (arg === "si") {
 					this.manosSession = true;
-					return this.say("system", "Manos: encendido solo en esta sesión. idu_do puede editar y probar directamente; /manos no lo apaga.");
+					return this.say("system", "Manos: encendido solo en esta sesión. idu_do puede editar y probar directamente; /manos no lo apaga. Un script aprobado puede ejecutar código que el orquestador haya editado.");
 				}
 				if (arg === "siempre") {
 					try {
@@ -1611,7 +1696,7 @@ export class PodaConversation {
 						return this.say("error", `No pude guardar /manos siempre: ${message(err)}`);
 					}
 					this.manosSession = true;
-					return this.say("system", "Manos: encendido en esta carpeta y guardado en <IDU_HOME>/poda. idu_do puede editar y probar directamente; /manos no lo quita.");
+					return this.say("system", "Manos: encendido en esta carpeta y guardado en <IDU_HOME>/poda. idu_do puede editar y probar directamente; /manos no lo quita. Un script aprobado puede ejecutar código que el orquestador haya editado.");
 				}
 				if (arg === "no") {
 					this.manosSession = false;
@@ -1624,7 +1709,7 @@ export class PodaConversation {
 				}
 				if (arg) return this.say("error", "Uso: /manos, /manos si (esta sesión), /manos siempre (esta carpeta) o /manos no.");
 				const state = saved ? "encendido en esta carpeta y guardado en <IDU_HOME>/poda" : this.manosSession ? "encendido solo en esta sesión" : "apagado";
-				return this.say("system", `Manos: ${state}.\ncuando está activo, idu_do puede usar edit, undo y test sin agente; los scripts de test se aprueban con /pruebas.`);
+				return this.say("system", `Manos: ${state}.\ncuando está activo, idu_do puede usar edit, undo y test sin agente; los scripts de test se aprueban con /pruebas.${saved || this.manosSession ? " Un script aprobado puede ejecutar código que el orquestador haya editado." : ""}`);
 			}
 			case "pruebas":
 				return this.openPicker("tests");
@@ -1926,14 +2011,15 @@ export class PodaConversation {
 			onActivity: ({ text: activity }) => {
 				if (generation !== this.generation) return;
 				if (this.chat.pending) this.orchestratorProgress = activity;
-				this.say("tool", activity, "PODA", undefined, turnId);
+				const compactNotice = activity.startsWith("Contexto compactado por Claude Code");
+				this.say(compactNotice ? "system" : "tool", activity, "PODA", undefined, turnId);
 				this.refreshProgress();
 			},
 		});
 		this.call = call;
 		this.callDone = call.done;
 		void call.done
-			.catch((err) => ({ ok: false, text: message(err), slot: config.cli, harness: config.cli, model: config.model, sessionId: null, durationMs: 0, tokens: null, notes: [] as string[], contextTokens: null, cacheTokens: null as number | null, costUsd: null as number | null }))
+			.catch((err) => ({ ok: false, text: message(err), slot: config.cli, harness: config.cli, model: config.model, sessionId: null, durationMs: 0, tokens: null, notes: [] as string[], contextTokens: null, contextLimit: null, modelId: null, cacheTokens: null as number | null, costUsd: null as number | null }))
 			.then((reply) => {
 				this.call = null;
 				// Nothing of what follows waits, so a message is either among these or written when the turn is over.
@@ -1950,15 +2036,27 @@ export class PodaConversation {
 						this.deps.memory?.record(config.cli, reply.sessionId, [text, ...live.outbox.delivered.map((held) => held.text)].join("\n\n"), reply.text, reply.contextTokens, {
 							cacheTokens: reply.cacheTokens ?? null,
 							costUsd: nextCost,
+							contextLimit: reply.contextLimit ?? null,
+							modelId: reply.modelId ?? null,
 						});
 					} catch {
 						// /resumen only misses this exchange.
 					}
 				}
 				// A session that did something a clean one does not is not resumed: the next message opens a new one.
-				if ("violation" in reply && reply.violation && generation === this.generation) this.orchestratorSession = null;
-				if (reply.contextTokens !== null && generation === this.generation) {
-					this.host.setChat({ context: reply.contextTokens, ...(reply.cacheTokens !== undefined ? { cacheTokens: reply.cacheTokens } : {}) });
+				const violated = "violation" in reply && reply.violation === true;
+				if (violated && generation === this.generation) this.orchestratorSession = null;
+				if (generation === this.generation) {
+					const contextUpdate: { context?: number; cacheTokens?: number | null; contextLimit?: number | null; contextModel?: string | null } = {};
+					if (reply.contextTokens !== null) contextUpdate.context = reply.contextTokens;
+					if (reply.cacheTokens !== undefined) contextUpdate.cacheTokens = reply.cacheTokens;
+					if (reply.contextLimit !== undefined) contextUpdate.contextLimit = reply.contextLimit;
+					if (reply.modelId !== undefined) contextUpdate.contextModel = reply.modelId;
+					if (violated) {
+						contextUpdate.contextLimit = null;
+						contextUpdate.contextModel = null;
+					}
+					if (Object.keys(contextUpdate).length > 0) this.host.setChat(contextUpdate);
 				}
 				if (turnCost && turnCost > 0) this.host.setChat({ cost: nextCost });
 				const tokens = reply.tokens ? ` · ${reply.tokens.input ?? "?"} de entrada, ${reply.tokens.output ?? "?"} de salida` : "";

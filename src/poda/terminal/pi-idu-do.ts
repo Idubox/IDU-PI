@@ -386,6 +386,7 @@ export default function podaIduDoExtension(pi: PiApi, _context?: unknown, port: 
 		busy: new Map<string, number>(),
 		answered: new Map(),
 		writing: { count: 0 },
+		testing: { count: 0 },
 		ledger: filePodaDelegationLedger(),
 		namedSlots: namedSlotsFromEnv(env),
 		manos: env.PODA_DO_MANOS === "1",

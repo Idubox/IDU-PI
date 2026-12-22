@@ -38,7 +38,7 @@ test("activity: what an agent did is read the same way from every CLI, whole mes
 test("orchestrator: what it thinks before it answers or delegates is shown, for Claude and for Pi", () => {
 	const claude = newClaudeStreamState();
 	assert.equal(readClaudeStreamLine(claude, '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Esto lo sabe PODA: no delego."}]}}'), "· piensa: Esto lo sabe PODA: no delego.");
-	assert.match(readClaudeStreamLine(claude, '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__idu-pi__idu_do","input":{"agent":"explore"}}]}}') ?? "", /^idu_do agent=explore/);
+	assert.match(readClaudeStreamLine(claude, '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__idu-pi__idu_do","input":{"agent":"explore"}}]}}') ?? "", /^idu_do explore/);
 	// Text blocks of assistant events are progress while the turn lasts, never the answer yet.
 	assert.equal(readClaudeStreamLine(claude, '{"type":"assistant","message":{"content":[{"type":"text","text":"Voy a revisar\\n  el archivo"}]}}'), "· dice: Voy a revisar el archivo");
 	assert.equal(claude.text, null, "only result is the answer");
@@ -149,7 +149,7 @@ test("activity: a key is hidden after the JSON is decoded, and a strange value n
 	assert.ok(line && !line.includes("abcdefghijklmnopqrstuvwxyz123456"), line);
 	assert.doesNotMatch(readClaudeStreamLine(newClaudeStreamState(), '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"le paso la clave sk-abcdefghijklmnopqrstuvwxyz123456"}]}}') ?? "", /abcdefghijklmnopqrstuvwxyz123456/);
 	assert.deepEqual(activityOfLine('{"type":"item.started","item":{"type":"mcp_tool_call","server":{"toString":1},"tool":"x"}}'), ["→ mcp.x"]);
-	assert.deepEqual(activityOfLine('{"type":"tool_execution_start","toolName":"read","args":{"path":[{"toString":1}]}}'), ['→ read: {"toString":1}']);
+	assert.deepEqual(activityOfLine('{"type":"tool_execution_start","toolName":"read","args":{"path":[{"toString":1}]}}'), ["→ read"]);
 });
 
 test("agents' tokens: the cache counts as input once, whichever way the CLI reports it, and reasoning reported apart counts as output", () => {
