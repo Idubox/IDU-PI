@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, opendirSync, openSync, readSync, realpathSync, rmSync, statSync, type Dirent } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
 import { safeGitEnv } from "../../git-safe.js";
 import { takesExtraMcps } from "../../worker-capsule.js";
@@ -24,6 +24,7 @@ import { takeUserInbox, type PodaTakenMessages, type PodaUserInbox } from "./use
 import { armarioLine, attributeUse, chooseArmario, chooseSkills, needWords, observeTools, predictArmario, predictSkills, readArmario, recordArmario, type ArmarioRecord } from "./armario.js";
 import { readArmarioRequests, type ArmarioRequest } from "./armario-broker.js";
 import { runActivity } from "./activity.js";
+import { recursiveDeleteWarnings } from "./delete-warning.js";
 import { agentRun, describeRun, type AgentRun } from "./agent-runs.js";
 import { restoreParentEnv } from "./parent-env.js";
 
@@ -170,6 +171,8 @@ export interface DelegateToolOptions {
 	readonly random?: () => number;
 	/** What the user writes to the orchestrator during this turn. */
 	readonly inbox?: PodaUserInbox;
+	/** Exact slots the user named in this turn's message, carried by PODA_DO_NAMED_SLOTS. */
+	readonly namedSlots?: readonly string[];
 }
 
 /** The data floor now: a message of the user can raise it while the turn goes on, never lower it. */
@@ -287,6 +290,56 @@ function agentTable(agents: readonly PodaAgentInfo[], port?: PodaAgentPort, stat
 		...(best.length ? ["Learned from earlier delegations (yours to weigh, nothing is changed by it):", ...best] : []),
 		...(port ? armarioTable(agents, port) : []),
 	].join("\n");
+}
+
+const CODE_EXTENSIONS = new Set([
+	".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".py", ".pyw", ".go", ".rs",
+	".java", ".kt", ".kts", ".scala", ".cs", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh",
+	".sh", ".bash", ".zsh", ".ps1", ".psm1", ".bat", ".cmd", ".rb", ".php", ".swift", ".dart",
+	".lua", ".r", ".sql", ".vue", ".svelte", ".astro", ".groovy", ".pl", ".ex", ".exs", ".erl",
+	".clj", ".fs", ".fsx", ".vb", ".asm", ".s", ".sol", ".zig", ".nim", ".d", ".m", ".mm",
+]);
+
+/** Source code by extension; styles, SVG, HTML, Markdown and images are not code here. */
+export function isCodeFile(path: string): boolean {
+	return CODE_EXTENSIONS.has(extname(path).toLowerCase());
+}
+
+/** Slots named in this turn, from the environment list (never the user's message text). */
+export function namedSlotsFromEnv(env: NodeJS.ProcessEnv = process.env): string[] {
+	return (env.PODA_DO_NAMED_SLOTS ?? "")
+		.split(",")
+		.map((slot) => slot.trim().toLowerCase())
+		.filter((slot) => /^[a-z0-9][a-z0-9_-]*$/.test(slot));
+}
+
+/** Cheap git status map of path -> porcelain line, or null when git cannot answer. */
+function gitStatusSnapshot(dir: string): Map<string, string> | null {
+	try {
+		const result = spawnSync("git", ["-C", dir, "status", "--porcelain=v1", "-uall", "--ignore-submodules=dirty"], {
+			env: safeGitEnv(dir),
+			encoding: "utf8",
+			timeout: GIT_TIMEOUT_MS,
+			windowsHide: true,
+		});
+		if (result.status !== 0) return null;
+		const map = new Map<string, string>();
+		for (const line of (result.stdout ?? "").split(/\r?\n/)) {
+			if (!line.trim()) continue;
+			let path = line.slice(3).trim();
+			if (path.includes(" -> ")) path = path.split(" -> ").at(-1)!.trim();
+			if (path.startsWith('"') && path.endsWith('"')) path = path.slice(1, -1);
+			map.set(path.replace(/\\/g, "/"), line);
+		}
+		return map;
+	} catch {
+		return null;
+	}
+}
+
+function changedCodeFiles(before: ReadonlyMap<string, string>, after: ReadonlyMap<string, string>): string[] {
+	const paths = new Set([...before.keys(), ...after.keys()]);
+	return [...paths].filter((path) => before.get(path) !== after.get(path) && isCodeFile(path)).sort();
 }
 
 /** A file the agent may be told to read: inside the folder of the project, links followed. */
@@ -739,6 +792,10 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 		if ("error" in final) return text(final.error, true);
 		canWrite = final.canWrite;
 	}
+	if (canWrite && roleOf(found.agent.slot) !== "work" && (inside as string[]).some((path) => isCodeFile(path))) {
+		const named = new Set((options.namedSlots ?? []).map((slot) => slot.toLowerCase()));
+		if (!named.has(found.agent.slot.toLowerCase())) return text("Ese rol no es para código, usa work-*.", true);
+	}
 	// The armario: only a clean agent needs it, the others already carry everything.
 	const armario = options.clean && options.port.offer ? (options.armario ?? defaultArmarioStore) : null;
 	const offer = armario ? offerOf(options.port, found.agent.harness) : [];
@@ -979,6 +1036,7 @@ async function runAgent(params: {
 	};
 	// As idu-pi resolved it: where the run may write and the slot's own profile may not, no agent of the list is like it.
 	const shadow = shadowStart({ options, agents: params.agents, agent: { slot: agent.slot, canWrite: params.writes }, byRole: params.byRole });
+	const gitBefore = params.writes && roleOf(agent.slot) !== "work" ? gitStatusSnapshot(options.workingDir) : null;
 	const busy = options.busy;
 	busy?.set(agent.slot, (busy.get(agent.slot) ?? 0) + 1);
 	if (params.writes && options.writing) options.writing.count += 1;
@@ -1079,6 +1137,25 @@ async function runAgent(params: {
 		if (learned) head += `\n${learned}`;
 		const auditLine = formatAuditLine(reply.logPath, readLogOnce());
 		if (auditLine) head += `\n${auditLine}`;
+		const ranSlot = reply.ranSlot ?? reply.slot ?? agent.slot;
+		const warnings: string[] = [];
+		if (gitBefore && roleOf(ranSlot) !== "work") {
+			const gitAfter = gitStatusSnapshot(options.workingDir);
+			const changed = gitAfter ? changedCodeFiles(gitBefore, gitAfter) : [];
+			if (changed.length > 0) {
+				const shown = changed.slice(0, 5).join(", ") + (changed.length > 5 ? ` (+${changed.length - 5})` : "");
+				warnings.push(`Aviso: ${ranSlot} no es work y cambió archivos de código: ${shown}`);
+			}
+		}
+		const warningLog = reply.logPath && existsSync(reply.logPath) ? (() => {
+			try {
+				return readLogTail(reply.logPath);
+			} catch {
+				return "";
+			}
+		})() : "";
+		warnings.push(...recursiveDeleteWarnings(warningLog, options.workingDir, reply.runId ?? undefined));
+		for (const warning of warnings) head += `\n${warning}`;
 		// A run idu-pi could not start chose nothing.
 		const shadowPick = ended === "not_started" || (!reply.ok && !reply.runId) ? null : shadow();
 		record({
@@ -1102,7 +1179,9 @@ async function runAgent(params: {
 		});
 		if (cut) {
 			partial = reply.partial?.trim() ?? "";
-			return run.explain(outcome);
+			const explained = run.explain(outcome);
+			const extra = warnings.map((line) => `\n${line}`).join("");
+			return extra ? { ...explained, content: explained.content.map((part, index) => (index === 0 ? { ...part, text: `${part.text}${extra}` } : part)) } : explained;
 		}
 		return text(`${head}\n\n${reply.text}`, !reply.ok);
 	} catch (err) {
@@ -1348,6 +1427,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 			conversation: podaConversationName(process.env),
 			memory: { recent: () => filePodaProjectMemory(workingDir).recent?.() ?? [], current: { cli: process.env.PODA_ORCH_CLI, id: process.env.PODA_ORCH_SESSION } },
 			ledger: filePodaDelegationLedger(),
+			namedSlots: namedSlotsFromEnv(process.env),
 			...(inbox ? { inbox } : {}),
 		},
 	}).then(() => process.exit(0));

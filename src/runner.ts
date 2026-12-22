@@ -26,7 +26,8 @@ import {
 	upsertSessionTreeEntry,
 } from "./process-manager.js";
 import { closeLeftoverServers } from "./leftover-servers.js";
-import { killProcessTree, sampleProcessRssBytes } from "./process-utils.js";
+import { isProcessAlive, killProcessTree, sampleProcessRssBytes } from "./process-utils.js";
+import { cleanupRunTmp, prepareRunTmp, sweepStaleRunTmp } from "./run-tmp.js";
 import { shouldCountTurn, canonicalHarnessName } from "./session-policy.js";
 import { higherTier } from "./data-tiers.js";
 import { getSessionKey, extractNativeSessionId } from "./session-ids.js";
@@ -83,6 +84,7 @@ export function buildWorkerSpawnEnv(
 	baseEnv: NodeJS.ProcessEnv = process.env,
 	homeDir?: string,
 	iduHome?: string,
+	runTmpDir?: string | null,
 ): NodeJS.ProcessEnv {
 	const merged: NodeJS.ProcessEnv = {
 		...withoutOwnPathRule(baseEnv),
@@ -178,6 +180,15 @@ export function buildWorkerSpawnEnv(
 			// Best-effort OS shim: never block worker startup.
 		}
 	}
+	if (runTmpDir) {
+		// Windows env names are case-insensitive: drop every spelling before setting the canonical three.
+		for (const key of Object.keys(merged)) {
+			if (/^(?:temp|tmp|tmpdir)$/i.test(key)) delete merged[key];
+		}
+		merged.TEMP = runTmpDir;
+		merged.TMP = runTmpDir;
+		merged.TMPDIR = runTmpDir;
+	}
 	return merged;
 }
 
@@ -241,6 +252,11 @@ async function runDaemon(): Promise<void> {
 		/* best effort; cleanupFiles also retries on exit */
 	}
 	sweepStaleRuntimeSpecs(dirname(specPath));
+	try {
+		sweepStaleRunTmp();
+	} catch {
+		// Best effort: a stale sweep never prevents a run.
+	}
 
 	const runnerPid = process.pid;
 
@@ -356,6 +372,17 @@ async function runDaemon(): Promise<void> {
 		// best effort
 	}
 
+	// Each run gets its own temporary folder before the CLI starts. If it
+	// cannot be created, the run continues with the normal TEMP/TMP/TMPDIR.
+	const runTmp = prepareRunTmp(spec.runId);
+	if (!runTmp.dir) {
+		try {
+			writeSync(logFd, `\n[idu-pi] Temporary folder unavailable (${runTmp.error ?? "unknown error"}); using the normal TEMP/TMP/TMPDIR.\n`);
+		} catch {
+			// best effort
+		}
+	}
+
 	// Never route worker args through a shell: task text and config values are
 	// not shell-escaped, and unwrapCmdExecutable has already resolved any
 	// .cmd/.bat shim to a real executable (or refused it) before this point.
@@ -364,7 +391,7 @@ async function runDaemon(): Promise<void> {
 	try {
 		child = spawn(spec.command, spec.args, {
 			cwd: spec.workingDir,
-			env: buildWorkerSpawnEnv(spec),
+			env: buildWorkerSpawnEnv(spec, process.env, undefined, undefined, runTmp.dir),
 			stdio: ["ignore", logFd, logFd],
 			shell: false,
 			windowsHide: true,
@@ -622,14 +649,34 @@ async function runDaemon(): Promise<void> {
 		cleanupFiles(spec);
 		// The result is already saved, so nobody waits for this.
 		void (async () => {
+			const note = resolve(IDU_HOME, "leftovers.log");
 			try {
-				const note = resolve(IDU_HOME, "leftovers.log");
 				// Windows does not let anyone delete a folder that a process is in.
 				process.chdir(dirname(fileURLToPath(import.meta.url)));
 				const closed = await closeLeftoverServers(spec.runId);
 				if (closed.length > 0) appendFileSync(note, `${new Date().toISOString()} ${spec.runId} closed ${closed.join(", ")}\n`);
 			} catch {
 				// best effort
+			}
+			// Only a completed run whose process tree is confirmed gone frees its own
+			// temp folder. Failed, timed-out or unconfirmed runs keep it for the sweep.
+			const treeStopped = !childPid || !isProcessAlive(childPid);
+			if (runTmp.dir && record.status === "completed" && record.exitCode === 0 && treeStopped) {
+				let cleaned = false;
+				for (const waitMs of [0, 250, 750, 1_500]) {
+					if (waitMs > 0) await new Promise((done) => setTimeout(done, waitMs));
+					if (cleanupRunTmp(spec.runId)) {
+						cleaned = true;
+						break;
+					}
+				}
+				if (!cleaned) {
+					try {
+						appendFileSync(note, `${new Date().toISOString()} ${spec.runId} run-tmp cleanup failed\n`);
+					} catch {
+						// best effort
+					}
+				}
 			}
 			process.exit(record.status === "completed" ? 0 : 1);
 		})();

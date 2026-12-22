@@ -13,7 +13,7 @@
  */
 import { createHash } from "node:crypto";
 import { idupiAgentPort, type PodaAgentCall, type PodaAgentPort } from "./agents.js";
-import { callDelegateTool, PODA_DO_TOOL, podaConversationName, podaDoTool, stopAllRuns, type DelegateToolOptions } from "./delegate-server.js";
+import { callDelegateTool, namedSlotsFromEnv, PODA_DO_TOOL, podaConversationName, podaDoTool, stopAllRuns, type DelegateToolOptions } from "./delegate-server.js";
 import { filePodaProjectMemory } from "./project-memory.js";
 import { filePodaDelegationLedger } from "./delegations.js";
 import { takeUserInbox } from "./user-inbox.js";
@@ -387,6 +387,7 @@ export default function podaIduDoExtension(pi: PiApi, _context?: unknown, port: 
 		answered: new Map(),
 		writing: { count: 0 },
 		ledger: filePodaDelegationLedger(),
+		namedSlots: namedSlotsFromEnv(env),
 		...(inbox ? { inbox } : {}),
 	};
 	const doDescription = podaDoTool({ workingDir: options.workingDir }).description;

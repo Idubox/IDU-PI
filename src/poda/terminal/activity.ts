@@ -117,6 +117,82 @@ function readActivity(event: unknown): string[] {
 	return [];
 }
 
+function parsedValue(value: unknown): unknown {
+	if (typeof value !== "string") return value;
+	const trimmed = value.trim();
+	if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return value;
+	try {
+		return JSON.parse(trimmed) as unknown;
+	} catch {
+		return value;
+	}
+}
+
+/** Commands carried by a tool input: `command` / `cmd`, or a JSON string of the same. */
+function commandsOfInput(input: unknown): string[] {
+	const parsed = parsedValue(input);
+	if (!isRecord(parsed)) return [];
+	const found: string[] = [];
+	for (const key of ["command", "cmd"]) {
+		const value = parsed[key];
+		if (typeof value === "string" && value.trim()) found.push(value);
+	}
+	return found;
+}
+
+function commandsOfBlocks(blocks: unknown): string[] {
+	if (!Array.isArray(blocks)) return [];
+	return blocks.flatMap((block) => {
+		if (!isRecord(block) || (block.type !== "tool_use" && block.type !== "toolCall")) return [];
+		return commandsOfInput(block.input ?? block.arguments);
+	});
+}
+
+function commandsOfEvent(event: unknown): string[] {
+	if (!isRecord(event)) return [];
+	if (event.type === "event" && isRecord(event.event) && event.event.type === "message_end") return commandsOfBlocks(event.event.content);
+	if (event.type === "assistant" && isRecord(event.message)) return commandsOfBlocks(event.message.content);
+	if (event.type === "tool_execution_start") return commandsOfInput(event.args);
+	if (isRecord(event.part) && typeof event.part.tool === "string") {
+		return commandsOfInput(isRecord(event.part.state) ? event.part.state.input : undefined);
+	}
+	if (isRecord(event.item)) {
+		const item = event.item;
+		if (event.type === "item.started" && item.type === "command_execution" && typeof item.command === "string") return [item.command];
+		if (isRecord(item.toolCall)) {
+			const call = item.toolCall;
+			const fn = isRecord(call.function) ? call.function : null;
+			return commandsOfInput(call.arguments ?? call.input ?? fn?.arguments);
+		}
+		if (isRecord(item.arguments)) return commandsOfInput(item.arguments);
+	}
+	if (event.role === "assistant") {
+		if (Array.isArray(event.tool_calls)) {
+			return event.tool_calls.flatMap((call) => {
+				if (!isRecord(call)) return [];
+				const fn = isRecord(call.function) ? call.function : null;
+				return commandsOfInput(fn?.arguments ?? call.arguments);
+			});
+		}
+		if (Array.isArray(event.content)) return commandsOfBlocks(event.content);
+	}
+	return [];
+}
+
+/** Shell commands registered in a CLI's JSON log, in order. Never throws. */
+export function commandsOfLog(log: string): string[] {
+	const commands: string[] = [];
+	for (const line of log.split("\n")) {
+		if (!line.startsWith("{")) continue;
+		try {
+			commands.push(...commandsOfEvent(JSON.parse(line)));
+		} catch {
+			// A line that is not JSON is not a registered command.
+		}
+	}
+	return commands;
+}
+
 /** The last things an agent did, read from its log. */
 export function runActivity(log: string, max = 40): string[] {
 	const lines: string[] = [];

@@ -65,6 +65,15 @@ export interface PodaConversationDeps {
 	readonly updates?: Pick<PodaUpdater, "feed" | "auto" | "checking" | "pending" | "state" | "item" | "check" | "setAuto" | "notes" | "preview" | "request" | "cancel" | "queued">;
 }
 
+/** Exact agent slots named in the user's turn message, with or without @. */
+export function namedAgentSlots(text: string, slots: readonly string[]): string[] {
+	const lower = text.toLowerCase();
+	return slots.filter((slot) => {
+		const escaped = slot.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+		return escaped.length > 0 && new RegExp(`(^|[^a-z0-9_-])@?${escaped}($|[^a-z0-9_-])`).test(lower);
+	});
+}
+
 /** What agents read and wrote, in one phrase, or null when none of them said. */
 export function agentTokens(runs: readonly { readonly tokens?: { readonly input: number; readonly output: number; readonly cached: number } | null }[]): string | null {
 	let input = 0;
@@ -1685,6 +1694,7 @@ export class PodaConversation {
 			turnId,
 			dataFloor: this.dataFloor,
 			inbox: live.outbox.address,
+			namedSlots: namedAgentSlots(text, this.chat.agents.map((agent) => agent.slot)),
 			onLine: (line) => live.outbox.heard(line),
 			onActivity: ({ text: activity }) => (generation === this.generation ? this.say("tool", activity) : undefined),
 		});

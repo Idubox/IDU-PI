@@ -79,6 +79,7 @@ import type {
 import { writeJsonAtomic } from "./json-file.js";
 import { DEFAULT_DELEGATE_TIMEOUT_MS, STARTUP_GRACE_MS } from "./timeouts.js";
 import { errorMessage } from "./errors.js";
+import { sweepStaleRunTmp } from "./run-tmp.js";
 export { writeJsonAtomic } from "./json-file.js";
 
 /**
@@ -204,6 +205,11 @@ export class CrossCliProcessManager {
 
 	private constructor() {
 		ensureIduDirectories();
+		try {
+			sweepStaleRunTmp();
+		} catch {
+			// Best effort: stale run temp folders never block delegation.
+		}
 	}
 
 	public static getInstance(): CrossCliProcessManager {
