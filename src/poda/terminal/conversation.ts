@@ -24,7 +24,7 @@ import type { PodaMouseEvent } from "./input.js";
 import type { PodaProjectMemory } from "./project-memory.js";
 import { estimateTurnCostUsd } from "./model-catalog.js";
 import { accountOfOrchestrator, limitAccountOf, limitsPathFor, QUOTA_ACCOUNTS, quotaLimitsReport, updateQuotaLimit, type QuotaReaderDeps } from "./limits.js";
-import { editorSelectionFromPoints, selectedText, type PodaChatEntry, type PodaChatState, type PodaHeldState, type PodaHitAction, type PodaLayout, type PodaMenu, type PodaPaneName, type PodaPicker, type PodaPickerItem, type PodaPoint, type PodaSelection } from "./render.js";
+import { editorSelectionFromPoints, selectedText, type PodaChatEntry, type PodaChatState, type PodaHeldState, type PodaHitAction, type PodaLayout, type PodaMenu, type PodaPaneName, type PodaPicker, type PodaPickerItem, type PodaPoint, type PodaProgress, type PodaSelection } from "./render.js";
 
 export interface PodaConversationKey {
 	readonly name?: string;
@@ -248,6 +248,10 @@ export class PodaConversation {
 	private live: { readonly turnId: string; readonly outbox: PodaTurnOutbox } | null = null;
 	/** What was already pointed out of each agent at work, so that it is said once until it changes. */
 	private readonly warned = new Map<string, { readonly idle: boolean; readonly action: string | null }>();
+	/** Last action read from each agent at work, from the same log read as its signs. */
+	private readonly runActions = new Map<string, string | null>();
+	/** Last progress line of the orchestrator of this turn. */
+	private orchestratorProgress: string | null = null;
 	private lastSignsAt = 0;
 	/** Runs that could not be confirmed stopped. Each is said once. */
 	private readonly unresolvedRuns = new Set<string>();
@@ -318,7 +322,7 @@ export class PodaConversation {
 		}
 		const o = this.restoredOrchestrator(clis) ?? PODA_DEFAULT_ORCHESTRATOR;
 		entries.unshift(this.welcome(o));
-		return { entries, fresh: true, splashAt: Date.now(), inspector: { visible: true, fleetOpen: false, changesOpen: false, scroll: 0 }, runs: [], changes: [], changesStale: false, cost: 0, selection: null, recap: null, suggestion: null, insights: this.deps.insight !== undefined, viewer: null, editor: EMPTY_PODA_EDITOR, agent: null, agents, clean: true, orchestrator: o, secretInput: false, clis, picker: null, menu: null, context: null, workspace: { dir: this.deps.workingDir, branch: this.deps.branch }, pending: null, scroll: 0 };
+		return { entries, fresh: true, splashAt: Date.now(), inspector: { visible: true, fleetOpen: false, changesOpen: false, scroll: 0 }, runs: [], changes: [], changesStale: false, cost: 0, selection: null, recap: null, suggestion: null, insights: this.deps.insight !== undefined, viewer: null, editor: EMPTY_PODA_EDITOR, agent: null, agents, clean: true, orchestrator: o, secretInput: false, clis, picker: null, menu: null, context: null, workspace: { dir: this.deps.workingDir, branch: this.deps.branch }, pending: null, progress: null, scroll: 0 };
 	}
 
 	/** The orchestrator of the last opening in this project, if its CLI is still here and PODA can open it clean. */
@@ -404,7 +408,7 @@ export class PodaConversation {
 			try {
 				const runs = this.deps.info.runs(this.terminalId);
 				// The figures of an agent at work change by themselves: they are part of what is drawn.
-				const signature = JSON.stringify(runs.map((run) => [run.runId, run.status, run.bytes, run.tokens?.input ?? null, run.tokens?.output ?? null]));
+				const signature = JSON.stringify(runs.map((run) => [run.runId, run.status, run.bytes, run.tokens?.input ?? null, run.tokens?.output ?? null, run.lastActivityAt ?? null]));
 				if (signature !== this.runsSignature) {
 					this.runsSignature = signature;
 					let cost = this.chat.cost;
@@ -429,6 +433,7 @@ export class PodaConversation {
 					const lines = [`Estado: ${output.status}`, "", ...(activity.length ? ["Lo que hizo (lo último):", ...activity, "", "Respuesta:"] : []), ...output.text.split("\n")];
 					if (JSON.stringify(lines) !== JSON.stringify(viewer.lines)) this.host.setChat({ viewer: { ...viewer, lines } });
 				}
+				this.refreshProgress(nowMs);
 			} catch {
 				// A run that cannot be read is not a reason to stop drawing.
 			}
@@ -461,6 +466,36 @@ export class PodaConversation {
 		}
 	}
 
+	/** One short fixed row for what works now, built from the data already read: no log is read here. */
+	private refreshProgress(nowMs = Date.now()): void {
+		const chat = this.chat;
+		const pending = chat.pending;
+		if (!pending) {
+			if (chat.progress) this.host.setChat({ progress: null });
+			return;
+		}
+		const working = chat.runs.filter(isWorking);
+		const workingIds = new Set(working.map((run) => run.runId));
+		for (const id of this.runActions.keys()) if (!workingIds.has(id)) this.runActions.delete(id);
+		const activityAt = (run: PodaChatState["runs"][number]): number => run.lastActivityAt ?? (Date.parse(run.startedAt) || 0);
+		let progress: PodaProgress;
+		if (working.length > 0) {
+			const recent = [...working].sort((a, b) => activityAt(b) - activityAt(a) || (Date.parse(b.startedAt) || 0) - (Date.parse(a.startedAt) || 0))[0]!;
+			const started = Date.parse(recent.startedAt);
+			progress = {
+				kind: "agent",
+				slot: recent.slot,
+				startedAt: Number.isFinite(started) && started > 0 ? started : pending.startedAt,
+				action: this.runActions.get(recent.runId) ?? null,
+				lastActivityAt: recent.lastActivityAt ?? (Number.isFinite(started) && started > 0 ? started : pending.startedAt),
+				more: working.length - 1,
+			};
+		} else {
+			progress = { kind: "orchestrator", slot: pending.slot, startedAt: pending.startedAt, more: 0, text: this.orchestratorProgress };
+		}
+		if (JSON.stringify(progress) !== JSON.stringify(chat.progress)) this.host.setChat({ progress });
+	}
+
 	/** Says, once until it changes, that an agent writes nothing for long or repeats itself. Nothing is stopped for it. */
 	private pointOut(runs: PodaChatState["runs"], nowMs: number): void {
 		const working = runs.filter(isWorking);
@@ -472,6 +507,8 @@ export class PodaConversation {
 			} catch {
 				// Its log cannot be read now: only its silence is known.
 			}
+			const lastAction = [...activity].reverse().find((line) => line.startsWith("→ "));
+			this.runActions.set(run.runId, lastAction ? lastAction.slice(2) : null);
 			const signs = runSigns({ idleMs: run.lastActivityAt ? nowMs - run.lastActivityAt : 0, activity });
 			const before = this.warned.get(run.runId);
 			this.warned.set(run.runId, { idle: signs.idleMs !== null, action: signs.repeated?.action ?? null });
@@ -1731,16 +1768,39 @@ export class PodaConversation {
 		this.askOrchestrator(safe.map(({ text }) => text).join("\n\n"));
 	}
 
+	/** Progress lines of the final assistant text are dropped: the answer comes once, in the reply. */
+	private withoutFinalTextProgress(entries: readonly PodaChatEntry[], text: string): PodaChatEntry[] {
+		const final = text.replace(/\s+/g, " ").trim();
+		if (!final) return [...entries];
+		const out: PodaChatEntry[] = [];
+		for (const entry of entries) {
+			if (entry.kind !== "tool") {
+				out.push(entry);
+				continue;
+			}
+			const lines = entry.text.split("\n");
+			const kept = lines.filter((line) => {
+				if (!line.startsWith("· dice: ")) return true;
+				const shown = line.slice("· dice: ".length).replace(/…$/, "").trim();
+				if (!shown) return false;
+				return !(final === shown || final.startsWith(shown) || shown.startsWith(final));
+			});
+			if (kept.length === lines.length) out.push(entry);
+			else if (kept.length > 0) out.push({ ...entry, text: kept.join("\n") });
+		}
+		return out;
+	}
+
 	private finish(who: string, ok: boolean, text: string, notes: readonly string[], footer: string, generation: number): void {
 		// The conversation that asked was cleared: its answer is not shown in the new one.
-		if (generation !== this.generation) return this.host.setChat({ pending: null });
+		if (generation !== this.generation) return this.host.setChat({ pending: null, progress: null });
 		const at = now();
 		const added: PodaChatEntry[] = [
 			...notes.map((note): PodaChatEntry => ({ kind: "system", who: "idu-pi", at, text: note })),
 			{ kind: ok ? "agent" : "error", who, at, text: text || "(sin respuesta)" },
 			...(ok ? [{ kind: "system", who: "", at, text: footer } as PodaChatEntry] : []),
 		];
-		this.host.setChat({ entries: [...this.chat.entries, ...added], pending: null });
+		this.host.setChat({ entries: [...this.withoutFinalTextProgress(this.chat.entries, text), ...added], pending: null, progress: null });
 	}
 
 	/**
@@ -1774,7 +1834,10 @@ export class PodaConversation {
 		const live = { turnId, outbox: new PodaTurnOutbox() };
 		this.live = live;
 		// Anything the user said that asks for paid models only holds for what the orchestrator delegates afterwards.
-		this.host.setChat({ pending: { slot: config.cli, startedAt: Date.now(), bytes: 0 } });
+		const startedAt = Date.now();
+		this.orchestratorProgress = null;
+		this.host.setChat({ pending: { slot: config.cli, startedAt, bytes: 0 }, progress: null });
+		this.refreshProgress(startedAt);
 		const call: PodaOrchestratorCall = this.deps.orchestrator.send({
 			config,
 			text,
@@ -1787,7 +1850,12 @@ export class PodaConversation {
 			inbox: live.outbox.address,
 			namedSlots: namedAgentSlots(text, this.chat.agents.map((agent) => agent.slot)),
 			onLine: (line) => live.outbox.heard(line),
-			onActivity: ({ text: activity }) => (generation === this.generation ? this.say("tool", activity) : undefined),
+			onActivity: ({ text: activity }) => {
+				if (generation !== this.generation) return;
+				if (this.chat.pending) this.orchestratorProgress = activity;
+				this.say("tool", activity);
+				this.refreshProgress();
+			},
 		});
 		this.call = call;
 		this.callDone = call.done;
@@ -1847,7 +1915,9 @@ export class PodaConversation {
 		// What the user says next is about this agent, which PODA does not record: a correction then blames nobody.
 		this.lastOrchestratorTurn = null;
 		this.currentTurn = String(++this.turn);
-		this.host.setChat({ pending: { slot, startedAt, bytes: 0 } });
+		this.orchestratorProgress = null;
+		this.host.setChat({ pending: { slot, startedAt, bytes: 0 }, progress: null });
+		this.refreshProgress(startedAt);
 		const call: PodaAgentCall = this.deps.agents.send({
 			slot,
 			text,

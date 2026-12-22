@@ -37,6 +37,12 @@ test("orchestrator: what it thinks before it answers or delegates is shown, for 
 	const claude = newClaudeStreamState();
 	assert.equal(readClaudeStreamLine(claude, '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Esto lo sabe PODA: no delego."}]}}'), "· piensa: Esto lo sabe PODA: no delego.");
 	assert.match(readClaudeStreamLine(claude, '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__idu-pi__idu_do","input":{"agent":"explore"}}]}}') ?? "", /^idu_do agent=explore/);
+	// Text blocks of assistant events are progress while the turn lasts, never the answer yet.
+	assert.equal(readClaudeStreamLine(claude, '{"type":"assistant","message":{"content":[{"type":"text","text":"Voy a revisar\\n  el archivo"}]}}'), "· dice: Voy a revisar el archivo");
+	assert.equal(claude.text, null, "only result is the answer");
+	assert.doesNotMatch(readClaudeStreamLine(newClaudeStreamState(), '{"type":"assistant","message":{"content":[{"type":"text","text":"usa sk-abcdefghijklmnopqrstuvwxyz123456"}]}}') ?? "", /abcdefghijklmnopqrstuvwxyz123456/);
+	assert.equal(readClaudeStreamLine(claude, JSON.stringify({ type: "result", subtype: "success", result: "Voy a revisar el archivo", session_id: "s-1" })), null);
+	assert.equal(claude.text, "Voy a revisar el archivo");
 	const pi = newClaudeStreamState();
 	assert.equal(readPiStreamLine(pi, '{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Delego la revisión"},{"type":"text","text":"Voy"}]}}'), "· piensa: Delego la revisión");
 });

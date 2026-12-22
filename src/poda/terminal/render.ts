@@ -13,6 +13,7 @@ import { buildSplash, splashWidth, type Rgb } from "./duck.js";
 import type { PodaChange, PodaProviderQuotaSummary, PodaRunInfo } from "./info.js";
 import type { PodaCliInfo, PodaOrchestratorConfig } from "./orchestrator.js";
 import { formatPodaNumber, type PodaMissionStatus, type PodaMissionView, type PodaPreparedMission, type PodaRecordedMission, type PodaTone } from "./model.js";
+import { redactSecretsInText } from "../../security-scan.js";
 
 export type PodaHomeTab = "real" | "prepared" | "rehearsal";
 
@@ -202,6 +203,21 @@ export interface PodaLayout {
 
 export const newPodaLayout = (): PodaLayout => ({ hits: [], panes: [] });
 
+/** One short fixed row while something works: the orchestrator's last step or the most recent agent at work. */
+export interface PodaProgress {
+	readonly kind: "orchestrator" | "agent";
+	readonly slot: string;
+	readonly startedAt: number;
+	/** Agent only: its last action, from the same log reading the signs use. */
+	readonly action?: string | null;
+	/** Agent only: when it last wrote, in milliseconds. */
+	readonly lastActivityAt?: number | null;
+	/** Other agents working beside the one shown. */
+	readonly more: number;
+	/** Orchestrator only: its last progress line. */
+	readonly text?: string | null;
+}
+
 export interface PodaChatState {
 	readonly entries: readonly PodaChatEntry[];
 	readonly selection: PodaSelection | null;
@@ -242,6 +258,8 @@ export interface PodaChatState {
 	readonly cacheTokens?: number | null;
 	readonly workspace: { readonly dir: string; readonly branch: string | null };
 	readonly pending: { readonly slot: string; readonly startedAt: number; readonly bytes: number } | null;
+	/** The fixed progress row while work lasts, if any. */
+	readonly progress?: PodaProgress | null;
 	/** Lines up from the end of the conversation; with `scrollBase`, from the end it had then (below 0: lines added since). */
 	readonly scroll: number;
 	/** How many lines the conversation had when the user left its end: what comes after does not move what they read. */
@@ -1135,6 +1153,19 @@ const shownAs = (row: PodaPaneRow, width: number): PodaPaneRow => (podaTextWidth
 /** Body rows start one row below the top bar; content rows start one more, under the border of their box. */
 const BODY_TOP = 1;
 
+function progressRow(progress: PodaProgress, nowMs: number, width: number): string {
+	const elapsed = duration(Math.max(0, nowMs - progress.startedAt));
+	const more = progress.kind === "agent" && progress.more > 0 ? ` +${progress.more}` : "";
+	const detail =
+		progress.kind === "agent"
+			? ` · ${progress.action ?? "sin acción aún"} · hace ${duration(Math.max(0, nowMs - (progress.lastActivityAt ?? progress.startedAt)))}`
+			: progress.text
+				? ` · ${progress.text}`
+				: " · trabajando…";
+	const line = redactSecretsInText(`● ${progress.slot}${more}  ${elapsed}${detail}`);
+	return paint([span(" ", "dim"), span(cut(cleanPodaText(line), Math.max(1, width - 1)), "dim")], width);
+}
+
 function chatScreen(state: PodaTerminalState, width: number, height: number, layout: PodaLayout): string[] {
 	const { chat } = state;
 	const wanted = chat.inspector.fleetOpen ? Math.max(50, Math.floor(width * 0.4)) : Math.max(34, Math.floor(width * 0.3));
@@ -1192,12 +1223,14 @@ function chatScreen(state: PodaTerminalState, width: number, height: number, lay
 			: [...stripLeft, ...(stripRight.length > 0 ? [span("  ", "dim"), ...stripRight] : [])],
 		width,
 	);
+	// One fixed row always kept, empty when nothing works, so the conversation below never changes height (no flicker).
+	const progressLine = [chat.progress ? progressRow(chat.progress, state.nowMs, width) : paint([], width)];
 	const recapLine = chat.insights && chat.recap ? [paint([span(" ◇ ", "brain"), span(cut(cleanPodaText(chat.recap), Math.max(10, width - 4)), "dim")], width)] : [];
-	// The menu takes what is left after the editor, the strip, optional recap and a conversation box of at least four rows.
-	const roomForMenu = height - editor.length - 1 - recapLine.length - 4 - 2;
+	// The menu takes what is left after the editor, the strip, the progress row, optional recap and a conversation box of at least three rows.
+	const roomForMenu = height - editor.length - 1 - progressLine.length - recapLine.length - 3 - 2;
 	const menuActions: (PodaHitAction | null)[] = [];
 	const popup = chat.menu && chat.menu.items.length > 0 && roomForMenu >= 1 ? menuBox(chat.menu, width, Math.min(7, chat.menu.items.length, roomForMenu), menuActions) : [];
-	const bodyHeight = height - editor.length - 1 - recapLine.length - popup.length;
+	const bodyHeight = height - editor.length - 1 - progressLine.length - recapLine.length - popup.length;
 	const rows = bodyHeight - 2;
 	const contentTop = BODY_TOP + 1;
 	const addHits = (actions: readonly (PodaHitAction | null)[], top: number, left: number, hitWidth: number): void => {
@@ -1245,7 +1278,7 @@ function chatScreen(state: PodaTerminalState, width: number, height: number, lay
 	}
 	addHits(menuActions, BODY_TOP + bodyHeight + 1, 2, width - 4);
 	const stripRow = BODY_TOP + bodyHeight + popup.length;
-	const editorTextTop = stripRow + 1 + recapLine.length + 1;
+	const editorTextTop = stripRow + 1 + progressLine.length + recapLine.length + 1;
 	if (!chat.secretInput && typed.length > 0) {
 		layout.panes.push({
 			name: "editor",
@@ -1274,7 +1307,7 @@ function chatScreen(state: PodaTerminalState, width: number, height: number, lay
 			rCol += w;
 		}
 	}
-	return [...(side ? main.map((line, row) => line + side![row]!) : main), ...popup, strip, ...recapLine, ...editor];
+	return [...(side ? main.map((line, row) => line + side![row]!) : main), ...popup, strip, ...progressLine, ...recapLine, ...editor];
 }
 
 export const PODA_MIN_SIZE = Object.freeze({ width: 60, height: 16 });

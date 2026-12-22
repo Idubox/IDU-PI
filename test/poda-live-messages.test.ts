@@ -390,7 +390,7 @@ const RUN = (change: Partial<PodaRunInfo> = {}): PodaRunInfo => ({ turnId: null,
 /** The conversation with an orchestrator and agents that answer when the test says so. */
 function screen() {
 	const notices: string[] = [];
-	const asked: { readonly text: string; readonly turnId: string; readonly inbox: PodaInboxAddress; readonly dataFloor?: string; readonly sessionId: string | null; hear(line: string): void }[] = [];
+	const asked: { readonly text: string; readonly turnId: string; readonly inbox: PodaInboxAddress; readonly dataFloor?: string; readonly sessionId: string | null; hear(line: string): void; activity(text: string): void }[] = [];
 	const ends: ((reply?: Partial<PodaOrchestratorReply>) => void)[] = [];
 	const sent: string[] = [];
 	const world = { runs: [] as PodaRunInfo[], activity: [] as string[], stopped: [] as string[], byUser: [] as string[], unresolved: [] as string[], onStop: (_ids: readonly string[]): void => {}, secret: "sk-secreto", guard: true, records: [] as string[] };
@@ -415,8 +415,8 @@ function screen() {
 			agents: { list: () => AGENTS, send: ({ text }) => (sent.push(text), { cancel: () => {}, done: new Promise(() => {}) }) },
 			orchestrator: {
 				clis: () => [{ name: "claude", available: true, clean: true }],
-				send: ({ config, text, turnId, inbox, dataFloor, sessionId, onLine }) => {
-					asked.push({ text, turnId: turnId!, inbox: inbox!, sessionId, hear: onLine!, ...(dataFloor ? { dataFloor } : {}) });
+				send: ({ config, text, turnId, inbox, dataFloor, sessionId, onLine, onActivity }) => {
+					asked.push({ text, turnId: turnId!, inbox: inbox!, sessionId, hear: onLine!, activity: (activity) => onActivity({ text: activity }), ...(dataFloor ? { dataFloor } : {}) });
 					const done = new Promise<PodaOrchestratorReply>((finish) => ends.push((reply = {}) => finish({ ok: true, text: "listo", slot: "claude", harness: "claude", model: config.model, sessionId: "s", durationMs: 1000, tokens: null, notes: [], contextTokens: null, ...reply })));
 					return { cancel: () => {}, done };
 				},
@@ -428,6 +428,7 @@ function screen() {
 	const enter = (): void => conversation.press("\r", { name: "return" });
 	return {
 		world, notices, asked, sent, conversation, type, enter,
+		poll: (now = Date.now()) => conversation.poll(now, true),
 		chat: () => chat,
 		write: (text: string): void => {
 			type(text);
@@ -442,6 +443,40 @@ function screen() {
 		draw: () => renderPodaTerminal({ chat, screen: { name: "chat" }, tab: "real", selected: 0, recorded: [], prepared: [], keys: [], view: null, live: null, technical: false, scroll: 0, notice: null, nowMs: Date.now() } satisfies PodaTerminalState, { width: 120, height: 40 }).join("\n").replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ""),
 	};
 }
+
+test("screen: the fixed progress row shows the orchestrator's last step, or the most recent agent with action and age while waiting", () => {
+	const s = screen();
+	s.write("haz algo");
+	s.poll();
+	assert.match(s.draw(), /● claude\s+\d+ s.*trabajando/);
+	s.asked[0]!.activity("idu_do explore-1: revisa el auth");
+	s.poll();
+	assert.match(s.draw(), /● claude\s+\d+ s · idu_do explore-1: revisa el auth/);
+	const now = Date.now();
+	s.world.runs = [
+		{ ...RUN({ slot: "work-1", startedAt: new Date(now - 30_000).toISOString(), lastActivityAt: now - 10_000 }), runId: "r1" },
+		{ ...RUN({ slot: "work-2", startedAt: new Date(now - 20_000).toISOString(), lastActivityAt: now - 2_000 }), runId: "r2" },
+	];
+	s.world.activity = ["· piensa: miro", "→ read: src/a.ts sk-abcdefghijklmnopqrstuvwxyz123456"];
+	s.poll();
+	const frame = s.draw();
+	assert.match(frame, /● work-2 \+1\s+\d+ s · read: src\/a\.ts.*hace \d+ s/);
+	assert.doesNotMatch(frame, /abcdefghijklmnopqrstuvwxyz123456/);
+});
+
+test("screen: assistant text progress of the final answer is not shown twice; intermediate text stays", async () => {
+	const s = screen();
+	s.write("haz algo");
+	s.asked[0]!.activity("· dice: respuesta final");
+	s.asked[0]!.activity("· dice: intermedio\n· dice: respuesta final");
+	await s.end(0, { text: "respuesta final" });
+	const entries = s.chat().entries;
+	assert.equal(entries.filter((entry) => entry.text.includes("respuesta final")).length, 1, "the answer is shown once");
+	assert.equal(entries.filter((entry) => entry.kind === "agent").length, 1);
+	assert.equal(entries.some((entry) => entry.kind === "tool" && entry.text.includes("respuesta final")), false);
+	assert.match(entries.find((entry) => entry.kind === "agent")!.text, /respuesta final/);
+	assert.equal(s.chat().progress, null);
+});
 
 test("live messages: written during a turn, a message is taken, shown as waiting, and as delivered once idu_do gave it", async (t) => {
 	const root = join(home(t), "runtime", "poda-terminal");

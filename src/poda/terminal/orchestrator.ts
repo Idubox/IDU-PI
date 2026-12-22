@@ -335,6 +335,12 @@ const num = (value: unknown): number => (typeof value === "number" && Number.isF
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const MAX_ACTIVITY = 300;
 
+/** One short line of what the assistant says on the way: shown as progress, with secrets hidden. */
+function progressText(text: string): string {
+	const flat = redactSecretsInText(text.replace(/\s+/g, " ").trim());
+	return `· dice: ${flat.length > MAX_ACTIVITY ? `${flat.slice(0, MAX_ACTIVITY - 1)}…` : flat}`;
+}
+
 /** The inventory that Claude prints when it starts. Anything else than idu_do is a failure, not a warning. */
 export function claudeInitViolations(event: Record<string, unknown>): string[] {
 	const found: string[] = [];
@@ -372,13 +378,19 @@ export function readClaudeStreamLine(state: ClaudeStreamState, line: string): st
 			state.contextTokens = num(usage.input_tokens) + num(usage.cache_creation_input_tokens) + num(usage.cache_read_input_tokens);
 			if (usage.cache_read_input_tokens !== undefined) state.cacheTokens = num(usage.cache_read_input_tokens);
 		}
-		const call = Array.isArray(message?.content) ? message.content.find((block): block is Record<string, unknown> => isRecord(block) && block.type === "tool_use") : undefined;
+		const content = Array.isArray(message?.content) ? message.content : [];
+		const call = content.find((block): block is Record<string, unknown> => isRecord(block) && block.type === "tool_use");
 		if (call && typeof call.name === "string") {
 			const input = isRecord(call.input) ? Object.entries(call.input).map(([key, value]) => `${key}=${typeof value === "string" ? value : JSON.stringify(value)}`).join(" ") : "";
 			return `${call.name.replace(/^mcp__idu-pi__/, "")} ${input}`.trim().slice(0, MAX_ACTIVITY);
 		}
-		const thought = Array.isArray(message?.content) ? message.content.find((block): block is Record<string, unknown> => isRecord(block) && block.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim() !== "") : undefined;
-		if (thought) return thoughtLine(String(thought.thinking));
+		const progress: string[] = [];
+		for (const block of content) {
+			if (!isRecord(block)) continue;
+			if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim() !== "") progress.push(thoughtLine(String(block.thinking)));
+			else if (block.type === "text" && typeof block.text === "string" && block.text.trim() !== "") progress.push(progressText(block.text));
+		}
+		if (progress.length > 0) return progress.join("\n");
 	} else if (event.type === "result") {
 		// Order matters: the inventory comes first, and there is one result. Each result carries its own session.
 		if (!state.initSeen) state.violations.push("resultado antes del inventario");
