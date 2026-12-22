@@ -74,9 +74,18 @@ export interface PodaDelegationRecord {
 	readonly notes?: readonly string[];
 	/** The agent could write in the folder: its work is what an audit afterwards is about. */
 	readonly wrote?: boolean;
+	/** Files that changed while this run worked, relative to the project, when it could write and git was readable. */
+	readonly changed?: readonly string[];
+	/** False when another agent that writes overlapped it in time. */
+	readonly exclusive?: boolean;
 	/** For an audit: the run of the work it reviewed, and the problems it reported in it. */
 	readonly audited?: string;
 	readonly defects?: number;
+	/** For an audit that split its problems among several runs, by run id. */
+	readonly attributed?: Readonly<Record<string, number>>;
+	/** Problems of an audit that could not be attributed to any run, and the slots they may belong to. */
+	readonly unattributed?: number;
+	readonly unattributedSlots?: readonly string[];
 	/** The audit was finished, reported no problem and said so in words: the only thing that verifies the work it reviewed. */
 	readonly clean?: true;
 	/** Where agents of the role were close: the one PODA would have chosen. Recorded only, never acted on (shadow mode). */

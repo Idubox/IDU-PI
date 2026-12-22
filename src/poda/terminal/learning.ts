@@ -83,13 +83,26 @@ const SEVERITY = /^(critical|high|medium|cr[ií]tic[oa]s?|alt[oa]s?|medi[oa]s?|g
 const LEAD = /^(?:[\s>#|*•·\-–—_`[\]()\uFE0F]|\p{Extended_Pictographic}|\d+[.)](?=\s))*/u;
 const NOTHING = /^(?:\*\*)?\s*(?:none|n\/a|0|nothing|ninguno|ninguna|nada|-)?\s*(?:\*\*)?\s*\.?$/i;
 
-/**
- * The problems an auditor reported, counted from lines that start with their severity followed by what it is: "- **High —
- * …", "1. Critical: …", "| MEDIUM | …", "[P1] High: …", "**Severity: High**". Low ones and nits do not count, and neither do
- * "High: none", a heading such as "## Critical (0)" or "Medium confidence".
- */
-export function countDefects(text: string): number {
-	let count = 0;
+/** File references cited by a line: a path with an extension and, optionally, a line or range. */
+const CITED_FILE = /[A-Za-z0-9_.-]+(?:[\\/][A-Za-z0-9_.-]+)*\.[A-Za-z][A-Za-z0-9]{0,7}(?::\d+(?:-\d+)?)?/g;
+const pathKey = (value: string): string => value.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+
+function citedFiles(line: string): string[] {
+	const found = new Set<string>();
+	for (const match of line.matchAll(CITED_FILE)) {
+		const path = match[0].replace(/:\d+(?:-\d+)?$/, "");
+		if (path) found.add(pathKey(path));
+	}
+	return [...found];
+}
+
+interface DefectEntry {
+	/** Normalized files the line cites. */
+	readonly files: readonly string[];
+}
+
+function defectEntries(text: string): DefectEntry[] {
+	const found: DefectEntry[] = [];
 	for (const line of text.split(/\r?\n/)) {
 		let start = line.replace(LEAD, "").replace(/^\[?p\d\]?\s*/i, "");
 		const labelled = /^severity\s*[:=]?\s*/i.test(start);
@@ -103,9 +116,18 @@ export function countDefects(text: string): number {
 		if (separator && NOTHING.test(rest)) continue;
 		// "| Critical | 2 |": a row of a table of counts, whose problems are on their own lines.
 		if (separator === "|" && /^\d+\s*\|?\s*$/.test(rest)) continue;
-		count += 1;
+		found.push({ files: citedFiles(line) });
 	}
-	return count;
+	return found;
+}
+
+/**
+ * The problems an auditor reported, counted from lines that start with their severity followed by what it is: "- **High —
+ * …", "1. Critical: …", "| MEDIUM | …", "[P1] High: …", "**Severity: High**". Low ones and nits do not count, and neither do
+ * "High: none", a heading such as "## Critical (0)" or "Medium confidence".
+ */
+export function countDefects(text: string): number {
+	return defectEntries(text).length;
 }
 
 /** A line that says outright that nothing was found: "No serious problems found.", "Sin hallazgos", "Verdict: no issues". */
@@ -166,6 +188,74 @@ export function auditedRun(history: readonly PodaDelegationRecord[], parent: str
 	return candidates.length === 1 ? answered(candidates[0]!) : null;
 }
 
+const changesCited = (changed: readonly string[], cited: string): boolean =>
+	changed.some((path) => {
+		const have = pathKey(path);
+		return have === cited || have.endsWith(`/${cited}`) || cited.endsWith(`/${have}`);
+	});
+
+export interface PodaAuditAttribution {
+	/** Problems attributed to each run that changed a cited file. */
+	readonly attributed: Readonly<Record<string, number>>;
+	/** Problems that no run could be blamed for: several changed the file, none did, or no file was cited. */
+	readonly unattributed: number;
+	/** Slots of the runs an unattributed problem may belong to. */
+	readonly slots: readonly string[];
+}
+
+/**
+ * Attributes each problem an auditor reported to the run whose files it cites. A run id named in the request decides all of
+ * them; otherwise a file cited must have been changed by exactly one candidate run (wrote in the same screen and lately), and
+ * all the files of a problem must point to that same run. Anything else is counted as unattributed, never blamed. Records from
+ * before change tracking fall back to `auditedRun`.
+ */
+export function attributeDefects(history: readonly PodaDelegationRecord[], parent: string | null | undefined, startedMs: number, need: string, text: string, writerBusy = false): PodaAuditAttribution {
+	const entries = defectEntries(text);
+	if (entries.length === 0) return { attributed: {}, unattributed: 0, slots: [] };
+	const explicit = (() => {
+		const lower = need.toLowerCase();
+		if (!lower) return null;
+		const named = history.filter((record) => record.kind === "run" && record.runId && lower.includes(record.runId.toLowerCase()));
+		return named.length === 1 ? named[0]! : null;
+	})();
+	if (explicit?.runId) return { attributed: { [explicit.runId]: entries.length }, unattributed: 0, slots: [] };
+	const screen = screenOf(parent);
+	const candidates = !screen
+		? []
+		: history.filter((record) => {
+				const at = Date.parse(record.at);
+				return record.kind === "run" && Boolean(record.runId) && record.wrote === true && screenOf(record.parent) === screen && at <= startedMs && startedMs - at <= AUDIT_LINK_MS && outcomeOf(record) !== "not_started";
+			});
+	const slotsOf = (records: readonly PodaDelegationRecord[]): string[] =>
+		[...new Set(records.flatMap((record) => {
+			const slot = ranSlotOf(record);
+			return slot ? [slot] : [];
+		}))];
+	const tracked = candidates.filter((record) => Array.isArray(record.changed));
+	if (tracked.length === 0) {
+		const work = auditedRun(history, parent, startedMs, need, writerBusy);
+		return work?.runId ? { attributed: { [work.runId]: entries.length }, unattributed: 0, slots: [] } : { attributed: {}, unattributed: entries.length, slots: slotsOf(candidates) };
+	}
+	const attributed: Record<string, number> = {};
+	let unattributed = 0;
+	const slots = new Set<string>();
+	for (const entry of entries) {
+		const matches = entry.files.map((file) => tracked.filter((record) => changesCited(record.changed ?? [], file)));
+		if (entry.files.length > 0 && matches.every((matched) => matched.length === 1)) {
+			const targets = new Set(matches.map((matched) => matched[0]!.runId!));
+			if (targets.size === 1) {
+				const runId = [...targets][0]!;
+				attributed[runId] = (attributed[runId] ?? 0) + 1;
+				continue;
+			}
+		}
+		unattributed += 1;
+		const possible = matches.flat();
+		for (const slot of slotsOf(possible.length > 0 ? possible : candidates)) slots.add(slot);
+	}
+	return { attributed, unattributed, slots: [...slots] };
+}
+
 /**
  * The run a correction of the user blames, when that is clear: the only agent of the corrected turn that could write, or,
  * when none could, the only agent of the turn. Several and none named: nobody is blamed.
@@ -201,10 +291,14 @@ export function correctedRuns(history: readonly PodaDelegationRecord[]): Set<Pod
 }
 
 /** Problems auditors found in each run, by its id: several audits of the same work count the most any one found. */
-function defectsByRun(history: readonly PodaDelegationRecord[]): Map<string, number> {
+export function defectsByRun(history: readonly PodaDelegationRecord[]): Map<string, number> {
 	const found = new Map<string, number>();
 	for (const record of history) {
-		if (record.audited && (record.defects ?? 0) > 0) found.set(record.audited, Math.max(found.get(record.audited) ?? 0, record.defects ?? 0));
+		if (record.attributed) {
+			for (const [runId, count] of Object.entries(record.attributed)) if (count > 0) found.set(runId, Math.max(found.get(runId) ?? 0, count));
+		} else if (record.audited && (record.defects ?? 0) > 0) {
+			found.set(record.audited, Math.max(found.get(record.audited) ?? 0, record.defects ?? 0));
+		}
 	}
 	return found;
 }
@@ -236,6 +330,8 @@ export interface PodaAgentStanding {
 	/** Runs that spent far more than usual: told, never held against it. */
 	readonly overconsumed: number;
 	readonly defects: number;
+	/** Problems an audit could not attribute that may belong to this agent: noted, never held against it. */
+	readonly unattributed: number;
 	/** Runs of it the user said were wrong. */
 	readonly corrected: number;
 	/** The Beta behind `chance`: runs that went well and those that did not, recent ones weighing more, from 1 and 1. */
@@ -398,8 +494,16 @@ export function compareArmarioShadow(records: readonly ArmarioRecord[]): Armario
 export function agentStandings(history: readonly PodaDelegationRecord[], nowMs: number): Map<string, PodaAgentStanding> {
 	const evidence = evidenceOf(history);
 	const verified = verifiedRuns(history);
-	const fresh = { runs: 0, good: 0, a: 1, b: 1, spent: [] as number[], overconsumed: 0, defects: 0, corrected: 0, incomplete: 0, verified: 0, notStarted: 0, stopped: 0, unknown: 0, notStartedInRow: 0 };
+	const fresh = { runs: 0, good: 0, a: 1, b: 1, spent: [] as number[], overconsumed: 0, defects: 0, unattributed: 0, corrected: 0, incomplete: 0, verified: 0, notStarted: 0, stopped: 0, unknown: 0, notStartedInRow: 0 };
 	const tally = new Map<string, typeof fresh>();
+	const unattributedBySlot = new Map<string, number>();
+	for (const record of history) {
+		const count = record.unattributed ?? 0;
+		if (count <= 0) continue;
+		const age = (nowMs - Date.parse(record.at)) / DAY_MS;
+		if (!(age >= 0 && age <= LATELY_DAYS)) continue;
+		for (const slot of record.unattributedSlots ?? []) unattributedBySlot.set(slot, (unattributedBySlot.get(slot) ?? 0) + count);
+	}
 	for (const record of history) {
 		const slot = ranSlotOf(record);
 		if (record.kind !== "run" || !slot) continue;
@@ -429,6 +533,11 @@ export function agentStandings(history: readonly PodaDelegationRecord[], nowMs: 
 		if (evidence.corrected.has(record)) entry.corrected += 1;
 		const spent = spentBy(record);
 		if (outcome === "finished" && spent !== null && spent > 0) entry.spent.push(spent);
+	}
+	for (const [slot, count] of unattributedBySlot) {
+		const entry = tally.get(slot) ?? { ...fresh, spent: [] };
+		entry.unattributed = count;
+		tally.set(slot, entry);
 	}
 	const standings = new Map<string, PodaAgentStanding>();
 	for (const [slot, { a, b, spent, ...counts }] of tally) {
@@ -540,7 +649,8 @@ export function standingNote(standing: PodaAgentStanding | undefined): string {
 	if (!standing) return "";
 	const usual = standing.usualTokens !== null ? `, usually ${shortTokens(standing.usualTokens)} tokens` : "";
 	const quality = standing.runs >= MIN_RUNS_TO_SAY ? ` · lately ${standing.good} of ${standing.runs} went well${usual}` : "";
-	return `${quality}${standing.notStartedInRow >= MIN_START_FAILURES_TO_SAY ? ` · did not start the last ${standing.notStartedInRow} times` : ""}`;
+	const unattributed = standing.unattributed > 0 ? ` · ${standing.unattributed} problem${standing.unattributed === 1 ? "" : "s"} unattributed` : "";
+	return `${quality}${unattributed}${standing.notStartedInRow >= MIN_START_FAILURES_TO_SAY ? ` · did not start the last ${standing.notStartedInRow} times` : ""}`;
 }
 
 /**
@@ -549,14 +659,16 @@ export function standingNote(standing: PodaAgentStanding | undefined): string {
  */
 export function bestByRole(slots: readonly string[], standings: ReadonlyMap<string, PodaAgentStanding>): string[] {
 	const byRole = new Map<string, PodaAgentStanding[]>();
+	const unclear = new Set<string>();
 	for (const slot of slots) {
 		const standing = standings.get(slot);
+		if (standing && standing.unattributed > 0) unclear.add(roleOf(slot));
 		if (!standing || standing.runs < MIN_RUNS_TO_SAY) continue;
 		byRole.set(roleOf(slot), [...(byRole.get(roleOf(slot)) ?? []), standing]);
 	}
 	const lines: string[] = [];
 	for (const [role, known] of [...byRole].sort(([a], [b]) => a.localeCompare(b))) {
-		if (known.length < 2) continue;
+		if (known.length < 2 || unclear.has(role)) continue;
 		const sorted = [...known].sort((a, b) => b.chance - a.chance);
 		const [best, next] = sorted;
 		if (best!.chance - next!.chance < TIE_MARGIN) continue;
@@ -599,9 +711,10 @@ export function learningSummary(history: readonly PodaDelegationRecord[], nowMs:
 	const count = (label: PodaDelegationLabel): number => lately.filter((record) => record.labels.includes(label)).length;
 	const repeats = held.filter((record) => record.labels.includes("repeat")).length;
 	const recalls = held.filter((record) => record.labels.includes("recall")).length;
-	const audits = lately.filter((record) => record.audited);
+	const audits = lately.filter((record) => record.audited || record.attributed || record.unattributed);
 	// Several audits of the same work count the most any one of them found, as for each agent.
 	const found = [...defectsByRun(audits).values()].reduce((sum, value) => sum + value, 0);
+	const unattributedFound = audits.reduce((sum, record) => sum + (record.unattributed ?? 0), 0);
 	// Only turns where agents worked: a correction of an answer the orchestrator gave alone says nothing of them.
 	const worked = new Set(history.filter((record) => record.kind === "run" && record.parent && outcomeOf(record) !== "not_started").map((record) => record.parent!));
 	const corrections = new Set(lately.filter((record) => record.kind === "correction" && record.parent && worked.has(record.parent)).map((record) => record.parent!));
@@ -613,7 +726,7 @@ export function learningSummary(history: readonly PodaDelegationRecord[], nowMs:
 		...(notStarted + stopped + unknown > 0 ? [`· ${notStarted} no arrancaron, ${stopped} se detuvieron y de ${unknown} no se sabe cómo acabaron: por sí solo, eso no cuenta contra el agente.`] : []),
 		`· ${count("rerouted")} pasaron a otro agente porque el elegido no tenía cuota o estaba bloqueado.`,
 		`· ${count("overconsumed")} gastaron ${OVERCONSUMED_RATIO} veces o más de lo usual en su rol (pellizco): se anota, no cuenta contra el agente.`,
-		`· ${audits.length} auditorías revisaron trabajo de agentes y encontraron ${found} problemas; ${verified} trabajos quedaron verificados.`,
+		`· ${audits.length} auditorías revisaron trabajo de agentes y encontraron ${found + unattributedFound} problemas${unattributedFound ? `, ${unattributedFound} sin atribuir` : ""}; ${verified} trabajos quedaron verificados.`,
 		`· ${corrections.size} veces dijiste que el resultado de un turno estaba mal; ${blamed} se pudieron atribuir a un agente.`,
 	];
 	const known = agentStandings(history, nowMs);
@@ -628,8 +741,9 @@ export function learningSummary(history: readonly PodaDelegationRecord[], nowMs:
 				[standing.stopped, "detenidas"],
 				[standing.unknown, "sin saberse"],
 			].flatMap(([times, what]) => (times ? [` · ${times} ${what}`] : []));
+			const unattributed = standing.unattributed > 0 ? ` · ${standing.unattributed} problem${standing.unattributed === 1 ? "" : "s"} unattributed` : "";
 			lines.push(
-				`${standing.slot.padEnd(11)} ${String(standing.runs).padStart(3)} · ${standing.good} bien · ${standing.usualTokens !== null ? `${shortTokens(standing.usualTokens)} tokens` : "gasto sin datos"} · ${standing.overconsumed} pellizcos · ${standing.defects} problemas · ${standing.corrected} correcciones${apart.join("")}`,
+				`${standing.slot.padEnd(11)} ${String(standing.runs).padStart(3)} · ${standing.good} bien · ${standing.usualTokens !== null ? `${shortTokens(standing.usualTokens)} tokens` : "gasto sin datos"} · ${standing.overconsumed} pellizcos · ${standing.defects} problemas · ${standing.corrected} correcciones${unattributed}${apart.join("")}`,
 			);
 		}
 	}

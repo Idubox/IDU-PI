@@ -5,7 +5,7 @@
  * idu-pi fleet, waits for it, and gives back only its answer and what it cost. An agent can also be started without waiting, and then
  * looked at, collected or stopped on its own. Nothing else of idu-pi is exposed.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, opendirSync, openSync, readSync, realpathSync, rmSync, statSync, type Dirent } from "node:fs";
@@ -16,8 +16,8 @@ import { redactSecretsInText } from "../../security-scan.js";
 import { takesExtraMcps } from "../../worker-capsule.js";
 import { filePodaProjectMemory } from "./project-memory.js";
 import { asksAboutConversations, recallText, wantsRecall, type PodaRememberedSession } from "./recall.js";
-import { cleanNotes, filePodaDelegationLedger, needHash, needKey, wordHashes, type PodaDelegationLabel, type PodaDelegationLedger, type PodaDelegationRecord, type PodaShadowChoice, type PodaStoppedBy } from "./delegations.js";
-import { agentStandings, auditedRun, bestByRole, countDefects, overconsumption, couldBeEven, roleOf, saysClean, shadowChoice, shortTokens, spentBy, standingNote, usualSpend, type PodaAgentStanding } from "./learning.js";
+import { cleanNotes, filePodaDelegationLedger, needHash, needKey, outcomeOf, wordHashes, type PodaDelegationLabel, type PodaDelegationLedger, type PodaDelegationRecord, type PodaShadowChoice, type PodaStoppedBy } from "./delegations.js";
+import { agentStandings, attributeDefects, auditedRun, bestByRole, countDefects, overconsumption, couldBeEven, roleOf, saysClean, screenOf, shadowChoice, shortTokens, spentBy, standingNote, usualSpend, type PodaAgentStanding } from "./learning.js";
 import { PodaLineBuffer } from "./process-kill.js";
 import { idupiAgentPort, type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, type PodaAgentReply, type PodaArmarioTool, type PodaStopOutcome, resolvePodaAgent } from "./agents.js";
 import { within } from "./run-stop.js";
@@ -361,9 +361,76 @@ function gitStatusSnapshot(dir: string): Map<string, string> | null {
 	}
 }
 
-function changedCodeFiles(before: ReadonlyMap<string, string>, after: ReadonlyMap<string, string>): string[] {
+interface WorkFile {
+	readonly status: string;
+	readonly hash: string | null;
+}
+type WorkSnapshot = Map<string, WorkFile>;
+/** Content is hashed for at most this many files, and only their first bytes: cheap and bounded. */
+const SNAPSHOT_MAX_FILES = 100;
+const SNAPSHOT_MAX_BYTES = 1_000_000;
+
+function contentFingerprint(path: string): string | null {
+	try {
+		const fd = openSync(path, "r");
+		try {
+			const info = fstatSync(fd);
+			if (!info.isFile()) return null;
+			const length = Math.min(info.size, SNAPSHOT_MAX_BYTES);
+			const buffer = Buffer.alloc(length);
+			const read = readSync(fd, buffer, 0, length, 0);
+			return `${info.size}:${createHash("sha256").update(buffer.subarray(0, read)).digest("hex")}`;
+		} finally {
+			closeSync(fd);
+		}
+	} catch {
+		return null;
+	}
+}
+
+function workSnapshot(dir: string): WorkSnapshot | null {
+	const status = gitStatusSnapshot(dir);
+	if (!status) return null;
+	const snapshot: WorkSnapshot = new Map();
+	let hashed = 0;
+	for (const path of [...status.keys()].sort()) {
+		const hash = hashed < SNAPSHOT_MAX_FILES ? contentFingerprint(join(dir, path)) : null;
+		if (hash !== null) hashed += 1;
+		snapshot.set(path, { status: status.get(path)!, hash });
+	}
+	return snapshot;
+}
+
+function changedPaths(before: WorkSnapshot, after: WorkSnapshot): string[] {
 	const paths = new Set([...before.keys(), ...after.keys()]);
-	return [...paths].filter((path) => before.get(path) !== after.get(path) && isCodeFile(path)).sort();
+	return [...paths]
+		.filter((path) => {
+			const from = before.get(path);
+			const to = after.get(path);
+			return !from || !to || from.status !== to.status || from.hash !== to.hash;
+		})
+		.sort();
+}
+
+/** Whether another run that writes, in this screen, overlapped [startedMs, endedMs]. */
+function overlapsWriting(options: DelegateToolOptions, startedMs: number, endedMs: number, ownRunId?: string | null): boolean {
+	const screen = screenOf(options.parent);
+	let history: readonly PodaDelegationRecord[] = [];
+	try {
+		history = options.ledger?.history?.() ?? [];
+	} catch {
+		history = [];
+	}
+	for (const record of history) {
+		if (record.kind !== "run" || record.wrote !== true || outcomeOf(record) === "not_started") continue;
+		if (ownRunId && record.runId === ownRunId) continue;
+		if (screen && screenOf(record.parent) !== screen) continue;
+		const end = Date.parse(record.at);
+		if (!Number.isFinite(end)) continue;
+		const start = end - Math.max(0, record.durationMs ?? 0);
+		if (start < endedMs && startedMs < end) return true;
+	}
+	return false;
 }
 
 /** A file the agent may be told to read: inside the folder of the project, links followed. */
@@ -1077,7 +1144,7 @@ function learnFromPast(params: {
 }): { labels: PodaDelegationLabel[]; lines: string[]; fields: Partial<PodaDelegationRecord> } {
 	const labels: PodaDelegationLabel[] = [];
 	const lines: string[] = [];
-	const fields: { audited?: string; defects?: number; clean?: true } = {};
+	const fields: { audited?: string; defects?: number; clean?: true; attributed?: Readonly<Record<string, number>>; unattributed?: number; unattributedSlots?: readonly string[] } = {};
 	try {
 		const past = pastOf(params.options);
 		if (past.length === 0) return { labels, lines, fields };
@@ -1094,15 +1161,39 @@ function learnFromPast(params: {
 			lines.push(`this run spent ${ratio.toFixed(1)}× what ${role} runs on ${harness} usually spend (${shortTokens(usual)} tokens). That is only noted, not held against ${ranSlot}; a narrower request or files to read would cost less.`);
 		}
 		if (reply.ok && role === "audit") {
+			const defects = countDefects(reply.text);
 			const work = auditedRun(past, params.options.parent, params.startedMs, params.need, params.writerBusy);
-			if (work?.runId) {
-				const defects = countDefects(reply.text);
-				fields.audited = work.runId;
-				fields.defects = defects;
-				if (params.finished && saysClean(reply.text)) fields.clean = true;
-				if (defects > 0) {
+			if (defects === 0) {
+				if (work?.runId) {
+					fields.audited = work.runId;
+					fields.defects = 0;
+					if (params.finished && saysClean(reply.text)) fields.clean = true;
+				}
+			} else {
+				const split = attributeDefects(past, params.options.parent, params.startedMs, params.need, reply.text, params.writerBusy);
+				const runIds = Object.keys(split.attributed).filter((runId) => (split.attributed[runId] ?? 0) > 0);
+				if (runIds.length > 0) {
 					labels.push("defects");
-					lines.push(`${defects} problem${defects === 1 ? "" : "s"} reported in the work of ${work.ranSlot ?? work.slot} (run ${work.runId}); counted against it.`);
+					fields.attributed = split.attributed;
+					if (runIds.length === 1) {
+						const runId = runIds[0]!;
+						fields.audited = runId;
+						fields.defects = split.attributed[runId]!;
+					} else {
+						fields.defects = runIds.reduce((sum, runId) => sum + split.attributed[runId]!, 0);
+					}
+					for (const runId of runIds) {
+						const target = past.find((record) => record.runId === runId);
+						const name = target ? (target.ranSlot ?? target.slot ?? runId) : runId;
+						const count = split.attributed[runId]!;
+						lines.push(`${count} problem${count === 1 ? "" : "s"} reported in the work of ${name} (run ${runId}); counted against it.`);
+					}
+				}
+				if (split.unattributed > 0) {
+					if (runIds.length === 0) labels.push("defects");
+					fields.unattributed = split.unattributed;
+					if (split.slots.length > 0) fields.unattributedSlots = split.slots;
+					lines.push(`${split.unattributed} problem${split.unattributed === 1 ? "" : "s"} could not be attributed to any run; name the runId in the request to attribute them.`);
 				}
 			}
 		}
@@ -1189,7 +1280,8 @@ async function runAgent(params: {
 	};
 	// As idu-pi resolved it: where the run may write and the slot's own profile may not, no agent of the list is like it.
 	const shadow = shadowStart({ options, agents: params.agents, agent: { slot: agent.slot, canWrite: params.writes }, byRole: params.byRole });
-	const gitBefore = params.writes && roleOf(agent.slot) !== "work" ? gitStatusSnapshot(options.workingDir) : null;
+	const workBefore = params.writes ? workSnapshot(options.workingDir) : null;
+	const writerAtStart = (options.writing?.count ?? 0) > 0;
 	const busy = options.busy;
 	busy?.set(agent.slot, (busy.get(agent.slot) ?? 0) + 1);
 	if (params.writes && options.writing) options.writing.count += 1;
@@ -1281,6 +1373,9 @@ async function runAgent(params: {
 	};
 	try {
 		const reply = await call.done;
+		const workAfter = params.writes ? workSnapshot(options.workingDir) : null;
+		const changed = workBefore && workAfter ? changedPaths(workBefore, workAfter) : undefined;
+		const exclusive = !(writerAtStart || (options.writing?.count ?? 0) > 1 || overlapsWriting(options, startedMs, Date.now(), reply.runId));
 		if (account && beforeQuota) {
 			try {
 				await measureDelegation({
@@ -1334,11 +1429,10 @@ PODA: ${limitNote}.`;
 		if (auditLine) head += `\n${auditLine}`;
 		const ranSlot = reply.ranSlot ?? reply.slot ?? agent.slot;
 		const warnings: string[] = [];
-		if (gitBefore && roleOf(ranSlot) !== "work") {
-			const gitAfter = gitStatusSnapshot(options.workingDir);
-			const changed = gitAfter ? changedCodeFiles(gitBefore, gitAfter) : [];
-			if (changed.length > 0) {
-				const shown = changed.slice(0, 5).join(", ") + (changed.length > 5 ? ` (+${changed.length - 5})` : "");
+		if (changed && roleOf(ranSlot) !== "work") {
+			const code = changed.filter(isCodeFile);
+			if (code.length > 0) {
+				const shown = code.slice(0, 5).join(", ") + (code.length > 5 ? ` (+${code.length - 5})` : "");
 				warnings.push(`Aviso: ${ranSlot} no es work y cambió archivos de código: ${shown}`);
 			}
 		}
@@ -1369,6 +1463,8 @@ PODA: ${limitNote}.`;
 				delivered: reply.delivered ?? [],
 				notes,
 				wrote: params.writes,
+				...(changed !== undefined ? { changed } : {}),
+				...(params.writes ? { exclusive } : {}),
 				...learnedHere.fields,
 				...(shadowPick ? { shadow: shadowPick } : {}),
 			},
@@ -1384,7 +1480,20 @@ PODA: ${limitNote}.`;
 		if (run.stopping) run.outcome ??= "unconfirmed";
 		// It started and may have written before it failed: a correction of this turn must still see it among the writers.
 		const shadowPick = shadow();
-		record({ labels, run: { ok: false, outcome: "unknown", wrote: params.writes, ...(shadowPick ? { shadow: shadowPick } : {}) } });
+		const workAfter = params.writes ? workSnapshot(options.workingDir) : null;
+		const changed = workBefore && workAfter ? changedPaths(workBefore, workAfter) : undefined;
+		const exclusive = !(writerAtStart || (options.writing?.count ?? 0) > 1 || overlapsWriting(options, startedMs, Date.now()));
+		record({
+			labels,
+			run: {
+				ok: false,
+				outcome: "unknown",
+				wrote: params.writes,
+				...(changed !== undefined ? { changed } : {}),
+				...(params.writes ? { exclusive } : {}),
+				...(shadowPick ? { shadow: shadowPick } : {}),
+			},
+		});
 		return text(err instanceof Error ? err.message : String(err), true);
 	} finally {
 		if (budgetTimer) clearTimeout(budgetTimer);

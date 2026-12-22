@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
 import type { PodaAgentCall, PodaAgentInfo, PodaAgentPort, PodaAgentReply } from "../src/poda/terminal/agents.js";
 import { callDelegateTool, type DelegateToolOptions } from "../src/poda/terminal/delegate-server.js";
 import { filePodaDelegationLedger, type PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
-import { agentStandings, bestByRole, compareArmarioShadow, correctedRun, correctedRuns, countDefects, learningSummary, overconsumption, readPodaDelegations, couldBeEven, sampleBeta, shadowChoice, usualSpend } from "../src/poda/terminal/learning.js";
+import { agentStandings, attributeDefects, bestByRole, compareArmarioShadow, correctedRun, correctedRuns, countDefects, defectsByRun, learningSummary, overconsumption, readPodaDelegations, couldBeEven, sampleBeta, shadowChoice, standingNote, usualSpend } from "../src/poda/terminal/learning.js";
 import { chooseArmario, predictArmario, type ArmarioRecord } from "../src/poda/terminal/armario.js";
 import { isCorrection } from "../src/poda/terminal/intent.js";
 
@@ -409,6 +410,123 @@ test("shadow: among even agents of a role the better one is drawn more often, an
 	assert.equal(couldBeEven({ chosen: three[1]!, agents: three, standings: spread }), true);
 	assert.deepEqual(shadowChoice({ chosen: three[1]!, agents: three, standings: spread, problems: new Map([["explore-1", { blocks: true }]]), byRole: true })!.among, ["explore-2", "explore-3"]);
 	assert.equal(couldBeEven({ chosen: AGENTS[1]!, agents: AGENTS, standings: clear }), false, "nothing near it: quota is not read");
+});
+
+test("learning: a writing run records the files it changed, even when git status looks the same, and overlapping writers are not exclusive", async (t) => {
+	if (spawnSync("git", ["--version"]).error) return t.skip("git is not installed");
+	const dir = mkdtempSync(join(tmpdir(), "poda-changes-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	spawnSync("git", ["-C", dir, "init", "-q", "-b", "main"]);
+	mkdirSync(join(dir, "src"));
+	const file = join(dir, "src", "a.ts");
+	writeFileSync(file, "const a = 1;\n");
+	const agents: readonly PodaAgentInfo[] = [
+		{ slot: "work-1", harness: "opencode", model: "m1", effort: null, role: "Trabajo", canWrite: true },
+		{ slot: "work-2", harness: "opencode", model: "m2", effort: null, role: "Trabajo", canWrite: true },
+	];
+	const records: PodaDelegationRecord[] = [];
+	const options: DelegateToolOptions = {
+		port: {
+			list: () => agents,
+			send: () => {
+				writeFileSync(file, "const a = 2;\n");
+				return { cancel: () => {}, done: Promise.resolve({ ok: true, text: "hecho", slot: "work-1", harness: "opencode", model: "m1", sessionId: null, durationMs: 1000, tokens: null, notes: [] }) };
+			},
+		},
+		workingDir: dir,
+		clean: false,
+		parent: "poda-terminal:t:1",
+		writing: { count: 0 },
+		ledger: { record: (entry) => void records.push(entry), history: () => records },
+	};
+	await callDelegateTool({ need: "cambia el archivo", agent: "work-1" }, options);
+	assert.deepEqual(records[0]!.changed, ["src/a.ts"], "the same untracked status with different content is a change");
+	assert.equal(records[0]!.exclusive, true);
+
+	// Two writers at once: both are marked non-exclusive.
+	const waiting: (() => void)[] = [];
+	let sent = 0;
+	const concurrent: DelegateToolOptions = {
+		...options,
+		writing: { count: 0 },
+		ledger: { record: (entry) => void records.push(entry), history: () => records },
+		port: {
+			list: () => agents,
+			send: ({ slot }): PodaAgentCall => {
+				sent += 1;
+				const reply: PodaAgentReply = { ok: true, text: "hecho", slot, harness: "opencode", model: "m1", sessionId: null, durationMs: 1000, tokens: null, notes: [] };
+				return { cancel: () => {}, done: new Promise((finish) => void waiting.push(() => finish(reply))) };
+			},
+		},
+	};
+	const first = callDelegateTool({ need: "uno", agent: "work-1" }, concurrent);
+	const second = callDelegateTool({ need: "dos", agent: "work-2" }, concurrent);
+	for (let tries = 0; tries < 50 && sent < 2; tries++) await new Promise((resume) => setImmediate(resume));
+	waiting.splice(0).forEach((finish) => finish());
+	await Promise.all([first, second]);
+	const writers = records.filter((record) => record.slot === "work-1" || record.slot === "work-2").slice(-2);
+	assert.deepEqual(writers.map((record) => record.exclusive), [false, false]);
+});
+
+test("learning: the 5/8/7 audits attribute by cited files and keep the other 15 visible as unattributed", async () => {
+	const parent = "poda-terminal:t:1";
+	const work = (slot: string, id: string, changed: string[]): PodaDelegationRecord => run(slot, { parent, wrote: true, runId: id, ranSlot: slot, slot, changed, outcome: "finished", durationMs: 1000 });
+	const past = [
+		work("work-1", "IDU-w1", ["src/a.ts"]),
+		work("work-2", "IDU-w2", ["src/shared.ts"]),
+		work("work-3", "IDU-w3", ["src/shared.ts"]),
+		work("work-4", "IDU-w4", ["src/other.ts"]),
+	];
+	const defects = (count: number, file: string | null): string =>
+		Array.from({ length: count }, (_, index) => (file ? `- High — \`${file}:${index + 1}\`: problem ${index + 1}` : `- High: problem ${index + 1}`)).join("\n");
+	const replies = [defects(5, "src/a.ts"), defects(8, null), defects(7, "src/shared.ts")];
+	const { options, records, finish } = setup(past, (slot) => (slot === "audit-1" ? { text: replies.shift()! } : {}));
+	const audit = async (need: string) => {
+		const pending = callDelegateTool({ need, agent: "audit-1" }, options);
+		await finish();
+		return say(await pending);
+	};
+	const first = await audit("audita el cambio del boton");
+	assert.match(first, /\nPODA: 5 problems reported in the work of work-1 \(run IDU-w1\); counted against it\./);
+	const firstRecord = records.at(-1)!;
+	assert.deepEqual([firstRecord.audited, firstRecord.defects, firstRecord.attributed], ["IDU-w1", 5, { "IDU-w1": 5 }]);
+	const second = await audit("audita el segundo cambio");
+	assert.match(second, /\nPODA: 8 problems could not be attributed to any run; name the runId in the request to attribute them\./);
+	assert.deepEqual([records.at(-1)!.unattributed, records.at(-1)!.audited], [8, undefined]);
+	const third = await audit("audita el tercer cambio");
+	assert.match(third, /\nPODA: 7 problems could not be attributed to any run; name the runId in the request to attribute them\./);
+	assert.deepEqual([records.at(-1)!.unattributed, [...(records.at(-1)!.unattributedSlots ?? [])].sort()], [7, ["work-2", "work-3"]]);
+	const history = [...past, ...records];
+	assert.equal(defectsByRun(history).get("IDU-w1"), 5);
+	const summary = learningSummary(history, Date.now() + 1000);
+	assert.match(summary, /3 auditorías revisaron trabajo de agentes y encontraron 20 problemas, 15 sin atribuir/);
+	// Named explicitly, the run id decides all of them.
+	const named = attributeDefects(past, parent, Date.now(), "revisa el run IDU-w1", defects(4, null));
+	assert.deepEqual([named.attributed, named.unattributed], [{ "IDU-w1": 4 }, 0]);
+});
+
+test("learning: unattributed problems of a role hide who went best lately and add a short note without blame", async () => {
+	const good = (slot: string, n: number, fields: Partial<PodaDelegationRecord> = {}) => Array.from({ length: n }, () => run(slot, fields));
+	const base = [...good("work-1", 5), ...Array.from({ length: 5 }, (_, index) => run("work-2", { outcome: index < 2 ? "incomplete" : "finished" }))];
+	const before = agentStandings(base, NOW);
+	assert.match(bestByRole(["work-1", "work-2"], before).join("\n"), /work: work-1 has gone best lately/);
+	const audit = run("audit-1", { at: ago(5), unattributed: 2, unattributedSlots: ["work-1", "work-2"], labels: ["defects"] });
+	const history = [...base, audit];
+	const standings = agentStandings(history, NOW);
+	assert.deepEqual(bestByRole(["work-1", "work-2"], standings), [], "no best while a role has unattributed problems");
+	assert.equal(standings.get("work-1")!.unattributed, 2);
+	assert.equal(standings.get("work-1")!.defects, 0, "unattributed problems are not counted against the agent");
+	assert.match(standingNote(standings.get("work-1")), /2 problems unattributed/);
+	const summary = learningSummary(history, NOW);
+	assert.doesNotMatch(summary, /has gone best lately/);
+	assert.match(summary, /work-1 .*2 problems unattributed/);
+	const port: PodaAgentPort = { list: () => [AGENTS[2]!, { ...AGENTS[2]!, slot: "work-2" }], send: () => assert.fail("listing starts nothing") };
+	const listed = say(await callDelegateTool({}, { port, workingDir: "C:/p", clean: true, ledger: { record: () => {}, history: () => history } }));
+	assert.doesNotMatch(listed, /has gone best lately/);
+	assert.match(listed, /work-1 .*2 problems unattributed/);
+	// Older than 30 days no longer hides the role.
+	const old = run("audit-1", { at: ago(31 * 24 * 60), unattributed: 2, unattributedSlots: ["work-1", "work-2"], labels: ["defects"] });
+	assert.match(bestByRole(["work-1", "work-2"], agentStandings([...base, old], NOW)).join("\n"), /work: work-1 has gone best lately/);
 });
 
 test("shadow: idu_do records the choice it would have made, says nothing of it, and /aprendizaje compares it", async () => {
