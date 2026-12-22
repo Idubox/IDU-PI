@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { activityOfLine, runActivity } from "../src/poda/terminal/activity.js";
 import type { PodaAgentCall, PodaAgentInfo, PodaAgentPort, PodaAgentReply } from "../src/poda/terminal/agents.js";
@@ -48,6 +50,46 @@ test("orchestrator: what it thinks before it answers or delegates is shown, for 
 });
 
 const AGENTS: readonly PodaAgentInfo[] = [{ slot: "explore-1", harness: "opencode", model: "flash", effort: "", role: "Exploración", canWrite: false }];
+
+test("idu_do: the real server over stdio keeps action and run in its schema, and so does the tool the orchestrator sees", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "poda-tools-"));
+	let child: ReturnType<typeof spawn> | null = null;
+	try {
+		child = spawn(process.execPath, [fileURLToPath(new URL("../src/poda/terminal/delegate-server.js", import.meta.url))], {
+			env: { ...process.env, IDU_HOME: root, PODA_DO_CWD: root },
+			stdio: ["pipe", "pipe", "ignore"],
+			windowsHide: true,
+		});
+		let output = "";
+		const listed = await new Promise<string>((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error(`no tools/list answer: ${output}`)), 10_000);
+			child!.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
+				output += chunk;
+				const line = output.split(/\r?\n/).find((candidate) => candidate.includes('"id":2') && candidate.includes('"result"'));
+				if (!line) return;
+				clearTimeout(timer);
+				const reply = JSON.parse(line) as { result: { tools: { name: string; inputSchema: { properties: Record<string, { type?: string; enum?: string[] }> } }[] } };
+				resolve(JSON.stringify(reply.result.tools.find((tool) => tool.name === "idu_do")!));
+			});
+			child!.once("error", (err) => {
+				clearTimeout(timer);
+				reject(err);
+			});
+			child!.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })}\n${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`);
+		});
+		const tool = JSON.parse(listed) as { inputSchema: { properties: Record<string, { type?: string; enum?: string[] }> } };
+		assert.deepEqual(tool.inputSchema.properties.action?.enum, ["start", "list", "check", "wait", "stop"]);
+		assert.equal(tool.inputSchema.properties.run?.type, "string");
+		assert.deepEqual(tool.inputSchema, PODA_DO_TOOL.inputSchema);
+		assert.deepEqual(podaDoTool({ workingDir: root }).inputSchema, PODA_DO_TOOL.inputSchema);
+	} finally {
+		if (child) {
+			child.kill();
+			await new Promise((done) => child!.once("close", done));
+		}
+		rmSync(root, { recursive: true, force: true });
+	}
+});
 
 test("idu_do: the orchestrator learns where the project is, that the tool is all it has, and which conversation this is", async () => {
 	const tool = podaDoTool({ workingDir: "C:\\Users\\u\\proyecto" });
