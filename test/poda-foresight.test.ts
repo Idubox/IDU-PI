@@ -78,10 +78,10 @@ test("foresight: the answer says the run and what idu-pi changed on the way for 
 
 test("foresight: the same request to agents that read, twice in a turn, starts one agent; sent once more, it goes", async () => {
 	const { options, sent, records, finish } = setup();
-	// Sent together, as an orchestrator does, three times, to two slots of the role.
+	// Sent together, as an orchestrator does, three times, to the same agent by its slot and by its role.
 	const copies = [
 		callDelegateTool({ need: "Mira cómo  se arma el APK", agent: "explore-1" }, options),
-		callDelegateTool({ need: "mira como se arma el apk", agent: "explore-2" }, options),
+		callDelegateTool({ need: "mira como se arma el apk", agent: "explore-1" }, options),
 		callDelegateTool({ need: "mira como se arma el apk", agent: "explore" }, options),
 	];
 	await finish();
@@ -89,7 +89,7 @@ test("foresight: the same request to agents that read, twice in a turn, starts o
 	assert.equal(sent.length, 1, "only one agent worked");
 	assert.match(a!, /answer 1/);
 	for (const copy of [b!, c!]) assert.match(copy, /^Already asked in this turn: explore-1 answered it, and no agent was started for this copy[\s\S]*answer 1/);
-	const again = callDelegateTool({ need: "mira como se arma el apk", agent: "explore-2" }, options);
+	const again = callDelegateTool({ need: "mira como se arma el apk", agent: "explore-1" }, options);
 	await finish();
 	assert.match(say(await again), /answer 2/, "asked once more on purpose, it runs");
 	assert.deepEqual(records.map((record) => [record.kind, record.labels]), [["run", []], ["held", ["repeat"]], ["held", ["repeat"]], ["run", []]]);

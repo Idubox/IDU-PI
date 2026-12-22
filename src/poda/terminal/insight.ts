@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { unwrapCmdExecutable } from "../../cmdline.js";
 import { loadIduConfig } from "../../config.js";
 import { redactSecretsInText } from "../../security-scan.js";
-import { killProcessTreeAsync, PodaLineBuffer } from "./process-kill.js";
+import { killChildTreeAsync, PodaLineBuffer } from "./process-kill.js";
 
 export interface PodaInsight {
 	readonly recap: string;
@@ -110,12 +110,12 @@ export function claudeInsightPort(): PodaInsightPort {
 					const lines = new PodaLineBuffer(400_000);
 					let out = "";
 					const deadline = setTimeout(() => {
-						void killProcessTreeAsync(child?.pid);
+						void killChildTreeAsync(child);
 						end(null);
 					}, DEADLINE_MS);
 					deadline.unref();
 					child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
-						if (lines.push(chunk).overflow) void killProcessTreeAsync(child?.pid);
+						if (lines.push(chunk).overflow) void killChildTreeAsync(child);
 						else out += chunk;
 					});
 					child.once("error", () => end(null));
@@ -138,7 +138,7 @@ export function claudeInsightPort(): PodaInsightPort {
 			return {
 				cancel: () => {
 					cancelled = true;
-					void killProcessTreeAsync(child?.pid);
+					void killChildTreeAsync(child);
 				},
 				done,
 			};

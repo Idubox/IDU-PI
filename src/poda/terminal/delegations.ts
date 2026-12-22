@@ -26,6 +26,16 @@ export type PodaDelegationLabel =
 	/** The user's next message said the turn's result was wrong. */
 	| "corrected";
 
+/**
+ * How a run ended. `not_started`: nothing worked (the CLI, its account or its quota). `incomplete`: it answered, or was cut by its time
+ * limit, with the task half done. `unknown`: the record does not say. None of them says that the work is right: that needs evidence of
+ * its own (`clean`).
+ */
+export type PodaRunOutcome = "not_started" | "incomplete" | "finished" | "failed" | "stopped" | "unknown";
+
+/** Who stopped a run: the user from the screen, the orchestrator, its `maxSeconds`, or the end of the turn. */
+export type PodaStoppedBy = "user" | "orchestrator" | "budget" | "turn_end";
+
 export interface PodaDelegationRecord {
 	readonly v: 1;
 	readonly at: string;
@@ -49,7 +59,11 @@ export interface PodaDelegationRecord {
 	readonly ranSlot?: string;
 	readonly harness?: string;
 	readonly model?: string;
+	/** idu-pi gave its answer without an error. What became of the task is `outcome`; records from before it lack it (`outcomeOf`). */
 	readonly ok?: boolean;
+	readonly outcome?: PodaRunOutcome;
+	/** Only when `outcome` is `stopped`. */
+	readonly stoppedBy?: PodaStoppedBy;
 	readonly durationMs?: number;
 	readonly tokens?: { readonly input: number | null; readonly output: number | null } | null;
 	readonly delivered?: readonly string[];
@@ -60,6 +74,8 @@ export interface PodaDelegationRecord {
 	/** For an audit: the run of the work it reviewed, and the problems it reported in it. */
 	readonly audited?: string;
 	readonly defects?: number;
+	/** The audit was finished, reported no problem and said so in words: the only thing that verifies the work it reviewed. */
+	readonly clean?: true;
 	/** Where agents of the role were close: the one PODA would have chosen. Recorded only, never acted on (shadow mode). */
 	readonly shadow?: PodaShadowChoice;
 }
@@ -77,6 +93,26 @@ export interface PodaDelegationLedger {
 	record(entry: PodaDelegationRecord): void;
 	/** The recent record, oldest first. Without it, nothing is learned from the past. */
 	history?(): readonly PodaDelegationRecord[];
+}
+
+const OUTCOMES: ReadonlySet<unknown> = new Set<PodaRunOutcome>(["not_started", "incomplete", "finished", "failed", "stopped", "unknown"]);
+/** An old failure shorter than this may be one that never started. */
+const START_FAILURE_MS = 1_000;
+
+/** Whether its CLI counted any token. */
+export const spentAny = (tokens: PodaDelegationRecord["tokens"]): boolean => (tokens?.input ?? 0) + (tokens?.output ?? 0) > 0;
+
+/**
+ * How a run ended, also for a record from before that was written, which is only read and never changed. Those said a stop, a failed
+ * start and a failure the same way: one that used tokens did work and failed; one shorter than a second, without tokens and without a
+ * run in idu-pi (so nothing could write an answer), did not start; of any other nobody knows.
+ */
+export function outcomeOf(record: PodaDelegationRecord): PodaRunOutcome {
+	if (record.outcome !== undefined) return OUTCOMES.has(record.outcome) ? record.outcome : "unknown";
+	if (record.ok === true) return "finished";
+	if (record.ok !== false) return "unknown";
+	if (spentAny(record.tokens)) return "failed";
+	return !record.runId && record.durationMs !== undefined && record.durationMs < START_FAILURE_MS ? "not_started" : "unknown";
 }
 
 export function podaDelegationsPath(iduHome: string = getIduHome()): string {

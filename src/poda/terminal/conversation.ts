@@ -6,13 +6,15 @@
  * exactly as it was typed.
  */
 import { type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, resolvePodaAgent } from "./agents.js";
+import { runSigns, shortDuration } from "./agent-runs.js";
+import { PodaTurnOutbox, type PodaHeldMessage } from "./user-inbox.js";
 import { correctedRun, learningSummary, readPodaDelegations } from "./learning.js";
-import type { PodaDelegationLedger, PodaDelegationRecord } from "./delegations.js";
+import { outcomeOf, type PodaDelegationLedger, type PodaDelegationRecord } from "./delegations.js";
 import { isCorrection } from "./intent.js";
 import { randomBytes } from "node:crypto";
 import { detectDataFloor } from "../../data-tiers.js";
 import { SPLASH_BOB_MS, SPLASH_MS } from "./duck.js";
-import { EMPTY_PODA_EDITOR, editPodaInput, parsePodaChatInput, podaTypedText } from "./chat.js";
+import { EMPTY_PODA_EDITOR, editPodaInput, parsePodaChatInput, podaTypedText, type PodaEditorRange } from "./chat.js";
 import type { PodaInfoPort } from "./info.js";
 import { PODA_CLI_REFUSALS, PODA_DEFAULT_ORCHESTRATOR, type PodaOrchestratorCall, type PodaOrchestratorPort, podaEffortsFor, podaModelsFor } from "./orchestrator.js";
 import type { PodaInsightCall, PodaInsightPort } from "./insight.js";
@@ -20,7 +22,7 @@ import { planPodaUpdate, podaUpdateStateText, type PodaUpdater } from "./updates
 import type { PodaMouseEvent } from "./input.js";
 import type { PodaProjectMemory } from "./project-memory.js";
 import { estimateTurnCostUsd } from "./model-catalog.js";
-import { selectedText, type PodaChatEntry, type PodaChatState, type PodaHitAction, type PodaLayout, type PodaMenu, type PodaPaneName, type PodaPicker, type PodaPickerItem, type PodaPoint } from "./render.js";
+import { editorSelectionFromPoints, selectedText, type PodaChatEntry, type PodaChatState, type PodaHeldState, type PodaHitAction, type PodaLayout, type PodaMenu, type PodaPaneName, type PodaPicker, type PodaPickerItem, type PodaPoint, type PodaSelection } from "./render.js";
 
 export interface PodaConversationKey {
 	readonly name?: string;
@@ -90,6 +92,7 @@ export const PODA_COMMANDS: readonly (readonly [string, string])[] = [
 	["/trabajando", "Agentes que trabajan ahora: abrir su terminal"],
 	["/sugerencias", "Resumen de la sesión y sugerencia de lo próximo (llamada pequeña a haiku)"],
 	["/ir", "Ir a la terminal de un agente: /ir work-1"],
+	["/detener", "Detener un agente que trabaja: /detener work-1"],
 	["/resumen", "Sesiones anteriores de esta CLI: retomar una"],
 	["/cambios", "Archivos modificados del proyecto y su diff"],
 	["/ramas", "Ramas del proyecto"],
@@ -123,6 +126,12 @@ const localStamp = (iso: string): string => {
 const message = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 /** The most that can be typed or pasted. Everything below is compared with the registered keys in full. */
 const MAX_INPUT_CHARS = 200_000;
+const SECRET_COPY_NOTICE = "No copio mientras parece una clave: bórralo y registra la clave con /claves.";
+/** How often the agents at work are looked at for signs that something is wrong: it reads their logs. */
+const SIGNS_EVERY_MS = 15_000;
+/** When a turn ends by itself, how long its agents have to end by themselves (their record may still be being written) before they are stopped. */
+const TURN_END_GRACE_MS = 3_000;
+const TURN_END_LOOK_MS = 250;
 const now = (): string => new Date().toISOString();
 /** "hace 5 min", "hace 2 h", "hace 3 días". */
 export function ago(atMs: number, nowMs = Date.now()): string {
@@ -153,7 +162,13 @@ export class PodaConversation {
 	/** Grows when another conversation starts (/nueva, a resumed session); /limpia keeps the conversation. */
 	private conversationEpoch = 0;
 	private cancelledTurn: string | null = null;
-	private stopping: Promise<void> | null = null;
+	/** The stops going on, by turn: the one of a turn that ended does not hold the one of the turn that is being cancelled. */
+	private readonly stops = new Map<string, Promise<void>>();
+	/** The turn of the orchestrator that goes on, and what the user writes to it meanwhile. */
+	private live: { readonly turnId: string; readonly outbox: PodaTurnOutbox } | null = null;
+	/** What was already pointed out of each agent at work, so that it is said once until it changes. */
+	private readonly warned = new Map<string, { readonly idle: boolean; readonly action: string | null }>();
+	private lastSignsAt = 0;
 	/** Runs that could not be confirmed stopped. Each is said once. */
 	private readonly unresolvedRuns = new Set<string>();
 	/** The highest data tier that anything the user said asks for. A delegation never goes below it. */
@@ -260,28 +275,35 @@ export class PodaConversation {
 		// What the orchestrator started in this turn does not go on alone: read now, from the runs, who is its own.
 		this.cancelledTurn = this.currentTurn;
 		this.chainStop(this.currentTurn);
+		if (this.live) this.giveBack(this.live.outbox.withdraw());
 		return true;
 	}
 
 	/** True while something runs or is being stopped: leaving has to wait for it. */
 	public get busy(): boolean {
-		return this.call !== null || this.stopping !== null;
+		return this.call !== null || this.stops.size > 0;
 	}
 
-	/** Stops are one after another, so that none is lost under the next. */
-	private chainStop(turn: string | null): void {
-		const previous = this.stopping ?? Promise.resolve();
-		const next: Promise<void> = previous.then(() => this.stopTurnRuns(turn)).finally(() => {
-			if (this.stopping === next) this.stopping = null;
-		});
-		this.stopping = next;
-	}
-
-	/** Stops the runs that a turn started and says what it could not confirm. Never throws. */
-	private async stopTurnRuns(turn: string | null): Promise<void> {
+	/** The stops of a turn are one after another, so that none is lost under the next. */
+	private chainStop(turn: string | null, graceMs = 0): void {
 		if (turn === null) return;
+		const previous = this.stops.get(turn) ?? Promise.resolve();
+		const next: Promise<void> = previous.then(() => this.stopTurnRuns(turn, graceMs)).finally(() => {
+			if (this.stops.get(turn) === next) this.stops.delete(turn);
+		});
+		this.stops.set(turn, next);
+	}
+
+	/** Stops the runs that a turn started, those that do not end by themselves in `graceMs`, and says what it could not confirm. Never throws. */
+	private async stopTurnRuns(turn: string, graceMs: number): Promise<void> {
+		const working = (): string[] => this.deps.info.runs(this.terminalId).filter((run) => run.turnId === turn && isWorking(run)).map((run) => run.runId);
 		try {
-			const owned = this.deps.info.runs(this.terminalId).filter((run) => run.turnId === turn && isWorking(run)).map((run) => run.runId);
+			const until = Date.now() + graceMs;
+			let owned = working();
+			while (owned.length > 0 && Date.now() < until) {
+				await new Promise((resume) => setTimeout(resume, TURN_END_LOOK_MS));
+				owned = working();
+			}
 			if (owned.length === 0) return;
 			const unresolved = await this.deps.info.stopRuns(owned).catch(() => owned);
 			for (const id of unresolved) {
@@ -296,6 +318,7 @@ export class PodaConversation {
 
 	/** Reads what changes by itself: the agents that work and the files of the project. Cheap to call often. */
 	public poll(nowMs: number, force = false): void {
+		if (this.live) this.markHeld(this.live.outbox.collect(), "delivered");
 		if (force || nowMs - this.lastRunsAt >= 1_500) {
 			this.lastRunsAt = nowMs;
 			try {
@@ -314,6 +337,10 @@ export class PodaConversation {
 						}
 					}
 					this.host.setChat({ runs, cost });
+				}
+				if (force || nowMs - this.lastSignsAt >= SIGNS_EVERY_MS) {
+					this.lastSignsAt = nowMs;
+					this.pointOut(runs, nowMs);
 				}
 				const viewer = this.chat.viewer;
 				if (viewer?.runId) {
@@ -354,6 +381,28 @@ export class PodaConversation {
 		}
 	}
 
+	/** Says, once until it changes, that an agent writes nothing for long or repeats itself. Nothing is stopped for it. */
+	private pointOut(runs: PodaChatState["runs"], nowMs: number): void {
+		const working = runs.filter(isWorking);
+		for (const id of this.warned.keys()) if (!working.some((run) => run.runId === id)) this.warned.delete(id);
+		for (const run of working) {
+			let activity: readonly string[] = [];
+			try {
+				activity = this.deps.info.runOutput(run.runId).activity ?? [];
+			} catch {
+				// Its log cannot be read now: only its silence is known.
+			}
+			const signs = runSigns({ idleMs: run.lastActivityAt ? nowMs - run.lastActivityAt : 0, activity });
+			const before = this.warned.get(run.runId);
+			this.warned.set(run.runId, { idle: signs.idleMs !== null, action: signs.repeated?.action ?? null });
+			const what = [
+				...(signs.idleMs !== null && !before?.idle ? [`lleva ${shortDuration(signs.idleMs)} sin actividad: puede estar atascado o solo pensando`] : []),
+				...(signs.repeated && before?.action !== signs.repeated.action ? [`repitió ${signs.repeated.times} veces seguidas la misma acción (${signs.repeated.action})`] : []),
+			];
+			if (what.length > 0) this.say("system", `⚠ ${run.slot} ${what.join(" y ")}. Sigue en marcha: /ir ${run.slot} lo muestra, /detener ${run.slot} lo para.`);
+		}
+	}
+
 	/** True while the screen has something that moves: the duck, an agent at work. */
 	public animating(nowMs: number): boolean {
 		return (this.chat.fresh && nowMs - this.chat.splashAt < SPLASH_MS + SPLASH_BOB_MS + 200) || this.chat.pending !== null || this.chat.runs.some((run) => run.status === "running" || run.status === "pending");
@@ -372,17 +421,17 @@ export class PodaConversation {
 			// The orchestrator is gone now, so nothing new starts: a second look catches what began as it died.
 			this.chainStop(this.cancelledTurn);
 		}
-		await this.stopping;
+		await Promise.all(this.stops.values());
 	}
 
 	private get chat(): PodaChatState {
 		return this.host.chat();
 	}
 
-	private say(kind: PodaChatEntry["kind"], text: string, who = "PODA"): void {
+	private say(kind: PodaChatEntry["kind"], text: string, who = "PODA", held?: PodaChatEntry["held"]): void {
 		// The first thing the user says ends the welcome.
 		// What the user writes brings the end back; what arrives while they read above does not move them.
-		this.host.setChat({ entries: [...this.chat.entries, { kind, who, text, at: now() }], ...(kind === "user" ? { fresh: false, scroll: 0, scrollBase: null } : {}) });
+		this.host.setChat({ entries: [...this.chat.entries, { kind, who, text, at: now(), ...(held ? { held } : {}) }], ...(kind === "user" ? { fresh: false, scroll: 0, scrollBase: null } : {}) });
 	}
 
 	/** Moves the conversation by lines, up when positive. Once the user leaves its end, lines that arrive do not move it. */
@@ -404,36 +453,75 @@ export class PodaConversation {
 
 	public press(input: string | undefined, key: PodaConversationKey): void {
 		const name = key.name ?? "";
-		if (this.chat.selection) this.host.setChat({ selection: null });
-		// The suggestion is taken with Tab, or with → at the end of an empty line.
-		if (!this.chat.menu && !this.chat.picker && !this.chat.viewer && this.chat.editor.text === "" && this.chat.insights && this.chat.suggestion && ((name === "tab" && !key.shift) || name === "right")) {
+		const selection = this.chat.selection;
+		let editorSelection: PodaEditorRange | null = selection?.pane === "editor" ? { anchor: selection.anchor, focus: selection.focus } : null;
+		const paneSelection = selection !== null && selection.pane !== "editor";
+		if (paneSelection) this.host.setChat({ selection: null });
+		const clearEditorSelection = (): void => {
+			if (editorSelection) this.host.setChat({ selection: null });
+			editorSelection = null;
+		};
+		// Deleting a selection of the conversation removes only that selection; the editor stays as it is.
+		if (paneSelection && (name === "backspace" || name === "delete")) return;
+		// The suggestion is taken with Tab, or with → at the end of an empty line, never with Shift.
+		if (!this.chat.menu && !this.chat.picker && !this.chat.viewer && this.chat.editor.text === "" && this.chat.insights && this.chat.suggestion && ((name === "tab" && !key.shift) || (name === "right" && !key.shift))) {
+			clearEditorSelection();
 			const text = this.chat.suggestion;
 			return this.edit({ text, cursor: Array.from(text).length });
 		}
-		if (key.meta && name === "t") return this.openPicker("cli");
-		if (key.meta && name === "m") return this.openPicker("model");
-		if (key.shift && name === "tab") return this.cycleEffort();
-		if (key.meta && name === "a") return this.openPicker("runs");
-		if (key.meta && name === "b") return this.host.setChat({ inspector: { ...this.chat.inspector, visible: !this.chat.inspector.visible } });
-		if (key.meta && name === "f") return this.host.setChat({ inspector: { ...this.chat.inspector, fleetOpen: !this.chat.inspector.fleetOpen, scroll: 0 } });
-		if (key.meta && (name === "up" || name === "down")) return this.host.setChat({ inspector: { ...this.chat.inspector, scroll: Math.max(0, this.chat.inspector.scroll + (name === "up" ? -3 : 3)) } });
-		if (this.chat.viewer && !this.chat.picker) return this.pressViewer(name);
-		if (this.chat.picker) return this.pressPicker(input, key);
-		if (this.chat.menu && ["up", "down", "tab", "return", "enter", "escape"].includes(name) && !key.shift) return this.pressMenu(name);
-		if (name === "pageup") return this.scrollChat(8);
-		if (name === "pagedown") return this.scrollChat(-8);
-		if (name === "end" && (key.ctrl || typeof this.chat.scrollBase === "number" || this.chat.scroll > 0)) {
+		if (key.meta) {
+			clearEditorSelection();
+			if (name === "t") return this.openPicker("cli");
+			if (name === "m") return this.openPicker("model");
+			if (name === "a") return this.openPicker("runs");
+			if (name === "b") return this.host.setChat({ inspector: { ...this.chat.inspector, visible: !this.chat.inspector.visible } });
+			if (name === "f") return this.host.setChat({ inspector: { ...this.chat.inspector, fleetOpen: !this.chat.inspector.fleetOpen, scroll: 0 } });
+			if (name === "up" || name === "down") return this.host.setChat({ inspector: { ...this.chat.inspector, scroll: Math.max(0, this.chat.inspector.scroll + (name === "up" ? -3 : 3)) } });
+		}
+		if (key.shift && name === "tab") {
+			clearEditorSelection();
+			return this.cycleEffort();
+		}
+		if (this.chat.viewer && !this.chat.picker) {
+			clearEditorSelection();
+			return this.pressViewer(name);
+		}
+		if (this.chat.picker) {
+			clearEditorSelection();
+			return this.pressPicker(input, key);
+		}
+		if (this.chat.menu && ["up", "down", "tab", "return", "enter", "escape"].includes(name) && !key.shift) {
+			clearEditorSelection();
+			return this.pressMenu(name);
+		}
+		if (name === "pageup" || name === "pagedown") {
+			clearEditorSelection();
+			return this.scrollChat(name === "pageup" ? 8 : -8);
+		}
+		if (name === "end" && !key.shift && (key.ctrl || (!editorSelection && (typeof this.chat.scrollBase === "number" || this.chat.scroll > 0)))) {
+			clearEditorSelection();
 			return this.host.setChat({ scroll: 0, scrollBase: null });
 		}
-		if (name === "return" || name === "enter") return this.submit();
+		if (name === "return" || name === "enter") {
+			clearEditorSelection();
+			return this.submit();
+		}
 		if (name === "escape") {
+			clearEditorSelection();
 			this.historyAt = null;
 			return this.edit(EMPTY_PODA_EDITOR);
 		}
-		if (name === "up" || name === "down") return this.browseHistory(name === "up" ? -1 : 1);
-		if (name === "tab") return;
+		if (name === "up" || name === "down") {
+			clearEditorSelection();
+			return this.browseHistory(name === "up" ? -1 : 1);
+		}
+		if (name === "tab") {
+			clearEditorSelection();
+			return;
+		}
 		this.historyAt = null;
-		this.edit(editPodaInput(this.chat.editor, key, podaTypedText(input, key)));
+		const edited = editPodaInput(this.chat.editor, key, podaTypedText(input, key), editorSelection);
+		this.edit(edited, edited.selection ?? null);
 	}
 
 	/** What the mouse did, read against what the last frame drew. */
@@ -473,6 +561,10 @@ export class PodaConversation {
 			// The chosen rows changed under the mouse (the window was resized, a list was redrawn): the selection would no longer be what was chosen.
 			if (!this.sameRows(pane, this.dragging.anchor.row, focus.row)) return this.dropSelection();
 			this.dragging.moved = true;
+			if (pane.name === "editor") {
+				const range = editorSelectionFromPoints(pane, this.dragging.anchor, focus);
+				return this.host.setChat({ selection: range });
+			}
 			return this.host.setChat({ selection: { pane: pane.name, anchor: this.dragging.anchor, focus } });
 		}
 		if (event.kind === "release" && this.dragging) {
@@ -481,20 +573,50 @@ export class PodaConversation {
 			const selection = this.chat.selection;
 			const pane = layout.panes.find((candidate) => candidate.name === name);
 			if (!moved || !selection) return;
-			if (!pane || !this.sameRows(pane, selection.anchor.row, selection.focus.row, rows)) return this.dropSelection();
-			const text = selectedText(pane, selection);
+			if (!pane) return this.dropSelection();
+			if (selection.pane === "editor" && this.chat.secretInput) {
+				this.host.setChat({ selection: null });
+				this.host.notify(SECRET_COPY_NOTICE);
+				return;
+			}
+			if (name === "editor") {
+				if (selection.pane !== "editor" || !this.sameEditorRows(pane, rows)) return this.dropSelection();
+			} else if (selection.pane === "editor" || !this.sameRows(pane, selection.anchor.row, selection.focus.row, rows)) return this.dropSelection();
+			const text = this.selectionContent(selection, layout);
 			if (!text) return;
 			void this.deps.info.copy(text).then((ok) => this.host.notify(ok ? `Copiado: ${Array.from(text).length} caracteres. Esc o cualquier tecla quita la selección.` : "No pude copiar al portapapeles."));
 		}
+	}
+
+	/** The text of any selection: a slice of the editor, or the rows of another pane. */
+	private selectionContent(selection: PodaSelection, layout: PodaLayout): string {
+		if (selection.pane === "editor") {
+			// While the text looks like a key, nothing of the editor leaves it, not even the count of characters.
+			if (this.chat.secretInput) return "";
+			const chars = Array.from(this.chat.editor.text);
+			const start = Math.max(0, Math.min(selection.anchor, selection.focus, chars.length));
+			const end = Math.max(0, Math.min(Math.max(selection.anchor, selection.focus), chars.length));
+			return chars.slice(start, end).join("");
+		}
+		const pane = layout.panes.find((candidate) => candidate.name === selection.pane);
+		return pane ? selectedText(pane, selection) : "";
+	}
+
+	private sameEditorRows(pane: { readonly rows: readonly { readonly text: string }[] }, before: readonly string[]): boolean {
+		return pane.rows.length === before.length && pane.rows.every((row, index) => row.text === before[index]);
 	}
 
 	/** Ctrl+C on a selection: copies it again and lets it go. False when nothing is selected. */
 	public copySelection(layout: PodaLayout): boolean {
 		const selection = this.chat.selection;
 		if (!selection) return false;
-		const pane = layout.panes.find((candidate) => candidate.name === selection.pane);
-		const text = pane ? selectedText(pane, selection) : "";
+		const secret = selection.pane === "editor" && this.chat.secretInput;
+		const text = this.selectionContent(selection, layout);
 		this.host.setChat({ selection: null });
+		if (secret) {
+			this.host.notify(SECRET_COPY_NOTICE);
+			return true;
+		}
 		if (!text) return true;
 		void this.deps.info.copy(text).then((ok) => this.host.notify(ok ? `Copiado: ${Array.from(text).length} caracteres.` : "No pude copiar al portapapeles."));
 		return true;
@@ -522,7 +644,7 @@ export class PodaConversation {
 				return run ? this.openRun(run) : undefined;
 			}
 			case "agent":
-				return this.sendMessage(action.slot, "");
+				return void this.sendMessage(action.slot, "");
 			case "change":
 				this.openViewer(`diff · ${action.path}`, "Leyendo…");
 				return void this.deps.info.diff(this.deps.workingDir, action.path).then((text) => this.openViewer(`diff · ${action.path}`, text), (err) => this.say("error", message(err)));
@@ -592,9 +714,58 @@ export class PodaConversation {
 				return this.host.notify("Pulsa c otra vez para detener este agente.");
 			}
 			this.stopConfirm = null;
-			void this.deps.info.stopRuns([viewer.runId]).then(() => this.poll(Date.now(), true));
-			this.host.notify("Deteniendo al agente…");
+			this.stopOne({ runId: viewer.runId, slot: this.chat.runs.find((run) => run.runId === viewer.runId)?.slot ?? viewer.runId });
 		}
+	}
+
+	/** The runs of this screen as they are now, or as they were last seen when they cannot be read. */
+	private currentRuns(): PodaChatState["runs"] {
+		try {
+			return this.deps.info.runs(this.terminalId);
+		} catch {
+			return this.chat.runs;
+		}
+	}
+
+	/** Stops one agent and says what became of it: stopped, already finished, or not confirmed. */
+	private stopOne(run: { readonly runId: string; readonly slot: string }): void {
+		const read = (): PodaChatState["runs"][number] | undefined => this.currentRuns().find((candidate) => candidate.runId === run.runId);
+		const tell = (kind: "system" | "error", text: string): void => {
+			this.say(kind, text);
+			// The window of an agent covers the conversation.
+			if (this.chat.viewer) this.host.notify(text);
+		};
+		const finished = (): void => tell("system", `${run.slot} ya había terminado: no detuve nada (${run.runId}).`);
+		const before = read();
+		if (before && !isWorking(before)) return finished();
+		this.host.notify(`Deteniendo a ${run.slot}…`);
+		void this.deps.info
+			.stopRuns([run.runId], { byUser: true })
+			.catch(() => [run.runId])
+			.then((unresolved) => {
+				this.poll(Date.now(), true);
+				if (!unresolved.includes(run.runId)) return read()?.status === "completed" ? finished() : tell("system", `${run.slot} detenido (${run.runId}).`);
+				const text = `No pude confirmar que se detuviera ${run.slot} (${run.runId}). Puede seguir gastando.`;
+				if (!this.unresolvedRuns.has(run.runId)) this.unconfirmedStops.push(text);
+				this.unresolvedRuns.add(run.runId);
+				tell("error", text);
+			});
+	}
+
+	/** /detener: the agent that was named, by its slot or the beginning of its run, or the only one that works. */
+	private stopNamed(ref: string): void {
+		const runs = this.currentRuns();
+		const wanted = ref.trim().toLowerCase();
+		const named = wanted ? runs.filter((run) => run.slot.toLowerCase() === wanted || run.runId.toLowerCase().startsWith(wanted)) : runs;
+		const working = named.filter(isWorking);
+		if (working.length === 1) return this.stopOne(working[0]!);
+		if (working.length > 1) {
+			this.host.setChat({ runs });
+			return this.openPicker("stop");
+		}
+		if (!wanted) return this.host.notify("Ningún agente está trabajando ahora.");
+		if (named.length > 0) return this.stopOne(named[0]!);
+		this.say("error", `No encuentro a ${ref.trim()} entre los agentes de esta pantalla. /detener sin nombre muestra los que trabajan.`);
 	}
 
 	private openViewer(title: string, text: string, runId: string | null = null): void {
@@ -604,17 +775,24 @@ export class PodaConversation {
 	/** Pasted text arrives whole: its line breaks are spaces and it never sends the message. */
 	public paste(text: string): void {
 		if (this.chat.picker) return this.pressPicker(text, {});
+		const selection = this.chat.selection;
+		const editorSelection: PodaEditorRange | null = selection?.pane === "editor" ? { anchor: selection.anchor, focus: selection.focus } : null;
+		if (selection && selection.pane !== "editor") this.host.setChat({ selection: null });
 		this.historyAt = null;
-		this.edit(editPodaInput(this.chat.editor, {}, podaTypedText(text, {})));
+		const edited = editPodaInput(this.chat.editor, {}, podaTypedText(text, {}), editorSelection);
+		this.edit(edited, edited.selection ?? null);
 	}
 
-	private edit(editor: PodaChatState["editor"]): void {
+	private edit(editor: PodaChatState["editor"], range: PodaEditorRange | null = null): void {
 		if (editor.text.length > MAX_INPUT_CHARS) return this.host.notify(`Demasiado largo: el máximo son ${MAX_INPUT_CHARS.toLocaleString("es")} caracteres. Pásalo en un archivo.`);
 		// Closing the menu holds for that text only.
 		if (this.dismissed !== editor.text) this.dismissed = null;
 		// A key is hidden as soon as it is typed or pasted, in a message or in a command.
 		const secretInput = editor.text.length > 0 && this.deps.isSecret(editor.text);
-		this.host.setChat({ editor, menu: this.menuFor(editor.text), secretInput });
+		const selection = range && range.anchor !== range.focus ? { pane: "editor" as const, anchor: range.anchor, focus: range.focus } : null;
+		// Moving the cursor or selecting with Ctrl+A does not change the text: the menu and its chosen item stay.
+		const menu = editor.text === this.chat.editor.text && this.chat.menu ? this.chat.menu : this.menuFor(editor.text);
+		this.host.setChat({ editor, selection, menu, secretInput });
 	}
 
 	private menuFor(text: string): PodaMenu | null {
@@ -636,9 +814,9 @@ export class PodaConversation {
 		const chosen = menu.items[menu.index]!.value;
 		if (chosen.startsWith("@")) {
 			const text = `${chosen} `;
-			return this.host.setChat({ editor: { text, cursor: text.length }, menu: null });
+			return this.host.setChat({ editor: { text, cursor: text.length }, selection: null, menu: null });
 		}
-		this.host.setChat({ editor: EMPTY_PODA_EDITOR, menu: null });
+		this.host.setChat({ editor: EMPTY_PODA_EDITOR, selection: null, menu: null });
 		this.runCommand(chosen.slice(1));
 	}
 
@@ -662,19 +840,20 @@ export class PodaConversation {
 		// Before the history, the screen and any agent: what was typed is dropped, a command or a message.
 		// The text as typed, and a command without its slash: a key may begin with one.
 		if (this.deps.isSecret(raw) || (parsed.kind === "command" && this.deps.isSecret(raw.slice(raw.indexOf("/") + 1)))) {
-			this.host.setChat({ editor: EMPTY_PODA_EDITOR, menu: null, secretInput: false });
+			this.host.setChat({ editor: EMPTY_PODA_EDITOR, selection: null, menu: null, secretInput: false });
 			return this.say("error", "Eso parece contener una clave o un secreto: no lo envié ni lo guardé. Las claves se registran con /claves.");
 		}
 		if (parsed.kind === "message" && !this.deps.guardOk()) {
-			this.host.setChat({ editor: EMPTY_PODA_EDITOR, menu: null, secretInput: false });
+			this.host.setChat({ editor: EMPTY_PODA_EDITOR, selection: null, menu: null, secretInput: false });
 			return this.say("error", "No puedo comprobar que el mensaje no contenga tu clave registrada, porque no pude leerla. Regístrala de nuevo con /claves.");
 		}
+		// A message that nobody can take now stays where it was written.
+		if (parsed.kind === "message" && !this.sendMessage(parsed.agent, parsed.text)) return;
 		this.history.push(raw);
 		this.historyAt = null;
 		this.dismissed = null;
-		this.host.setChat({ editor: EMPTY_PODA_EDITOR, menu: null, secretInput: false });
-		if (parsed.kind === "command") return this.runCommand(parsed.name, parsed.args);
-		this.sendMessage(parsed.agent, parsed.text);
+		this.host.setChat({ editor: EMPTY_PODA_EDITOR, selection: null, menu: null, secretInput: false });
+		if (parsed.kind === "command") this.runCommand(parsed.name, parsed.args);
 	}
 
 	// ── lists to choose from ────────────────────────────────────────────────
@@ -720,6 +899,11 @@ export class PodaConversation {
 			title = `Agentes · ${runs.filter(isWorking).length} trabajando de ${runs.length}`;
 			hint = "↑↓ mover   Enter abrir su terminal   Esc cerrar";
 			items = runs.map((run) => ({ id: run.runId, label: `${isWorking(run) ? "●" : run.status === "completed" ? "✓" : "✗"} ${run.slot}`, detail: `${run.harness} · ${run.model} · ${run.status}`, tone: isWorking(run) ? "good" : run.status === "completed" ? "dim" : "warn" }));
+		} else if (kind === "stop") {
+			const runs = this.chat.runs.filter(isWorking);
+			title = `Detener un agente · ${runs.length} trabajando`;
+			hint = "↑↓ mover   Enter detenerlo   Esc cerrar";
+			items = runs.map((run) => ({ id: run.runId, label: `● ${run.slot}`, detail: `${run.harness} · ${run.model} · ${run.runId}`, tone: "warn" }));
 		} else if (kind === "changes") {
 			if (this.chat.changes.length === 0) return this.host.notify("Sin archivos modificados en el proyecto.");
 			title = `Archivos modificados · ${this.chat.changes.length}`;
@@ -971,6 +1155,9 @@ export class PodaConversation {
 		} else if (picker.kind === "runs") {
 			const run = this.chat.runs.find((candidate) => candidate.runId === id);
 			if (run) this.openRun(run);
+		} else if (picker.kind === "stop") {
+			const run = this.chat.runs.find((candidate) => candidate.runId === id);
+			if (run) this.stopOne(run);
 		} else if (picker.kind === "changes") {
 			this.openViewer(`diff · ${id}`, "Leyendo…");
 			void this.deps.info.diff(this.deps.workingDir, id).then((text) => this.openViewer(`diff · ${id}`, text), (err) => this.say("error", message(err)));
@@ -981,7 +1168,7 @@ export class PodaConversation {
 		} else if (picker.kind === "agent-actions") {
 			const agent = this.chat.agents.find((candidate) => candidate.slot === this.editingSlot);
 			if (!agent || id === "back") return this.openPicker("fleet");
-			if (id === "chat") return this.sendMessage(agent.slot, "");
+			if (id === "chat") return void this.sendMessage(agent.slot, "");
 			if (id === "orch") return this.chat.pending ? this.host.notify("Espera a que termine lo que está en marcha.") : this.useAsOrchestrator(agent);
 			if (id === "model") return this.openPicker("agent-model");
 			if (id === "effort") return this.openPicker("agent-effort");
@@ -1209,6 +1396,8 @@ export class PodaConversation {
 	}
 
 	private newSession(config: PodaChatState["orchestrator"]): void {
+		// What waits was written to the conversation that ends here: it is not sent to the new one.
+		const held = this.live?.outbox.withdraw() ?? [];
 		this.stopInsight();
 		this.generation += 1;
 		this.conversationEpoch += 1;
@@ -1219,6 +1408,7 @@ export class PodaConversation {
 		const clean = this.chat.clis.find((cli) => cli.name === config.cli)?.clean === true;
 		const withInternals = new Set(["codex", "mcode", "commandcode", "antigravity"]).has(config.cli);
 		this.say("system", `Sesión nueva: ${config.cli} · ${config.profile === "principal" ? "" : `${config.profile} · `}${config.model} · esfuerzo ${config.effort}. ${!clean ? "PODA todavía no sabe dejar esta CLI limpia: no la abrirá." : withInternals ? "Stock: idu_do + herramientas internas propias." : "Limpia: una sola herramienta, idu_do."}`);
+		this.giveBack(held);
 	}
 
 	// ── commands ────────────────────────────────────────────────────────────
@@ -1240,6 +1430,8 @@ export class PodaConversation {
 				if (run) return this.openRun(run);
 				return this.say("system", `${args} no ha trabajado desde que abriste PODA. Escríbele con @${args} y luego /ir ${args}.`);
 			}
+			case "detener":
+				return this.stopNamed(args);
 			case "resumen":
 				return this.openPicker("sessions");
 			case "cambios":
@@ -1342,7 +1534,7 @@ export class PodaConversation {
 			case "salir":
 				return this.host.quit();
 			case "ayuda":
-				return this.say("system", [...PODA_COMMANDS.map(([command, detail]) => `${command.padEnd(11)} ${detail}`), "", "Enter enviar · ↑↓ mensajes anteriores · Alt+T terminal · Alt+M modelo · Shift+Tab esfuerzo · RePág/AvPág desplazar · Fin ir al final · Ctrl+C copiar lo seleccionado o cancelar · /salir cerrar"].join("\n"));
+				return this.say("system", [...PODA_COMMANDS.map(([command, detail]) => `${command.padEnd(11)} ${detail}`), "", "Mientras el orquestador trabaja puedes escribirle: recibe tu mensaje en su próximo paso, o al terminar el turno.", "Enter enviar · ↑↓ mensajes anteriores · Alt+T terminal · Alt+M modelo · Shift+Tab esfuerzo · RePág/AvPág desplazar · Fin ir al final · Ctrl+C copiar lo seleccionado o cancelar · /salir cerrar"].join("\n"));
 			default:
 				return this.say("error", `No existe /${name}. Escribe / para ver los comandos.`);
 		}
@@ -1350,29 +1542,93 @@ export class PodaConversation {
 
 	// ── messages ────────────────────────────────────────────────────────────
 
-	private sendMessage(ref: string | null, text: string): void {
+	/** False when the message was not taken, so that it is not lost. */
+	private sendMessage(ref: string | null, text: string): boolean {
 		const { chat } = this;
 		let target = chat.agent;
 		if (ref) {
 			const found = resolvePodaAgent(ref, chat.agents);
-			if ("error" in found) return this.say("error", found.error);
+			if ("error" in found) {
+				this.say("error", found.error);
+				return chat.pending === null;
+			}
 			target = found.agent.slot;
 			if (target !== chat.agent) {
 				this.host.setChat({ agent: target });
 				this.say("system", `Hablas con @${target}: ${found.agent.harness} · ${found.agent.model}${found.agent.effort ? ` · ${found.agent.effort}` : ""}, ${found.agent.canWrite ? "puede escribir en tu carpeta" : "solo lee"}. /principal vuelve al orquestador.`);
 			}
 		}
-		if (!text) return;
-		if (chat.pending) return this.host.notify(`${chat.pending.slot} sigue trabajando. Espera su respuesta o pulsa Ctrl+C.`);
-		if (this.deps.isSecret(text)) return this.say("error", "Ese mensaje parece contener una clave o un secreto, así que no lo envié. Las claves se registran con /claves.");
+		if (!text) return true;
+		const { live } = this;
+		if (chat.pending && (target || !live)) {
+			this.host.notify(`${chat.pending.slot} sigue trabajando. Espera su respuesta o pulsa Ctrl+C.`);
+			return false;
+		}
+		if (this.deps.isSecret(text)) {
+			this.say("error", "Ese mensaje parece contener una clave o un secreto, así que no lo envié. Las claves se registran con /claves.");
+			return true;
+		}
+		const critico = detectDataFloor({ task: text }).tier === "critico";
+		let held: PodaChatEntry["held"];
+		if (chat.pending && live) {
+			// Written after Ctrl+C, it belongs to no turn: the one that ends would not read it, and nothing is sent by itself after a cancel.
+			const id = live.turnId === this.cancelledTurn ? null : live.outbox.add(text, critico);
+			if (id === null) {
+				this.host.notify(live.turnId === this.cancelledTurn ? "Espera: el turno se está deteniendo." : "No cabe: es muy largo o ya hay demasiado pendiente de entrega. Espera a que el orquestador lo reciba.");
+				return false;
+			}
+			held = { id, state: "pending" };
+		}
 		// Anything the user says that asks for paid models only holds for what the orchestrator delegates afterwards, whoever it was said to.
-		if (detectDataFloor({ task: text }).tier === "critico") this.dataFloor = "critico";
-		this.say("user", text, "Tú");
+		if (critico) this.dataFloor = "critico";
+		this.say("user", text, "Tú", held);
 		this.insightCall?.cancel();
 		this.insightAsked += 1;
 		this.host.setChat({ suggestion: null });
-		if (target) return this.askSpecialist(target, text);
-		this.askOrchestrator(text);
+		if (held) return true;
+		if (target) this.askSpecialist(target, text);
+		else this.askOrchestrator(text);
+		return true;
+	}
+
+	/** Shows what became of messages that were written during a turn. */
+	private markHeld(messages: readonly PodaHeldMessage[], state: PodaHeldState): void {
+		if (messages.length === 0) return;
+		const ids = new Set(messages.map(({ id }) => id));
+		this.host.setChat({ entries: this.chat.entries.map((entry) => (entry.held && ids.has(entry.held.id) ? { ...entry, held: { ...entry.held, state } } : entry)) });
+	}
+
+	/** Messages that will not be sent by themselves: back to the editor, unless the user is writing there. They are in the history either way. */
+	private giveBack(messages: readonly PodaHeldMessage[]): void {
+		if (messages.length === 0) return;
+		this.markHeld(messages, "returned");
+		const what = messages.length === 1 ? "Tu mensaje pendiente no se envió" : `Tus ${messages.length} mensajes pendientes no se enviaron`;
+		if (this.chat.editor.text !== "") return this.say("system", `${what}: ${messages.length === 1 ? "lo tienes" : "los tienes"} con ↑, después de lo que estás escribiendo.`);
+		const text = messages.map((held) => held.text).join(" ");
+		this.edit({ text, cursor: Array.from(text).length });
+		this.say("system", `${what}: ${messages.length === 1 ? "está" : "están"} de nuevo en el editor.`);
+	}
+
+	/** `idu_do` took these and nothing says that the orchestrator read them. Sent again they could arrive twice, so the user decides. */
+	private tellUnconfirmed(messages: readonly PodaHeldMessage[]): void {
+		if (messages.length === 0) return;
+		this.markHeld(messages, "unconfirmed");
+		// Quoted, because its entry is gone when the conversation started again.
+		const quoted = messages.map(({ text }) => `«${text.length > 80 ? `${text.slice(0, 79)}…` : text}»`).join(", ");
+		this.say("system", `⚠ Entrega sin confirmar: no sé si el orquestador llegó a leer ${quoted}. No ${messages.length === 1 ? "lo" : "los"} reenvío para no repetir: con ↑ ${messages.length === 1 ? "lo recuperas" : "los recuperas"} si hace falta.`);
+	}
+
+	/** The turn ended without delivering these: they go now, together and in order, checked again as any message is. */
+	private sendHeld(messages: readonly PodaHeldMessage[]): void {
+		const safe = this.deps.guardOk() ? messages.filter(({ text }) => !this.deps.isSecret(text)) : [];
+		const refused = messages.filter((held) => !safe.includes(held));
+		if (refused.length > 0) {
+			this.markHeld(refused, "returned");
+			this.say("error", "No envié lo que quedaba pendiente: parece contener una clave, o no puedo comprobar que no la contenga. Las claves se registran con /claves.");
+		}
+		if (safe.length === 0) return;
+		this.markHeld(safe, "sent");
+		this.askOrchestrator(safe.map(({ text }) => text).join("\n\n"));
 	}
 
 	private finish(who: string, ok: boolean, text: string, notes: readonly string[], footer: string, generation: number): void {
@@ -1400,7 +1656,7 @@ export class PodaConversation {
 			ledger.record({ v: 1, at: new Date().toISOString(), kind: "correction", parent: last.parent, asked: "", slot: null, words: [], needHash: "", files: 0, labels: ["corrected"] });
 			const history = this.deps.learning?.() ?? ledger.history?.() ?? readPodaDelegations();
 			// A turn where no agent worked, as far as the record says now, blames nobody: nothing is said.
-			if (!history.some((record) => record.kind === "run" && record.parent === last.parent)) return;
+			if (!history.some((record) => record.kind === "run" && record.parent === last.parent && outcomeOf(record) !== "not_started")) return;
 			const run = correctedRun(history, last.parent);
 			this.say("system", run ? `PODA anotó tu corrección: cuenta contra ${run.ranSlot ?? run.slot}.` : "PODA anotó tu corrección. En ese turno trabajaron varios agentes, así que no cuenta contra ninguno.");
 		} catch {
@@ -1415,6 +1671,8 @@ export class PodaConversation {
 		const turnId = String(++this.turn);
 		this.currentTurn = turnId;
 		this.lastOrchestratorTurn = { parent: `poda-terminal:${this.terminalId}:${turnId}`, epoch: this.conversationEpoch };
+		const live = { turnId, outbox: new PodaTurnOutbox() };
+		this.live = live;
 		// Anything the user said that asks for paid models only holds for what the orchestrator delegates afterwards.
 		this.host.setChat({ pending: { slot: config.cli, startedAt: Date.now(), bytes: 0 } });
 		const call: PodaOrchestratorCall = this.deps.orchestrator.send({
@@ -1426,6 +1684,8 @@ export class PodaConversation {
 			terminalId: this.terminalId,
 			turnId,
 			dataFloor: this.dataFloor,
+			inbox: live.outbox.address,
+			onLine: (line) => live.outbox.heard(line),
 			onActivity: ({ text: activity }) => (generation === this.generation ? this.say("tool", activity) : undefined),
 		});
 		this.call = call;
@@ -1434,6 +1694,10 @@ export class PodaConversation {
 			.catch((err) => ({ ok: false, text: message(err), slot: config.cli, harness: config.cli, model: config.model, sessionId: null, durationMs: 0, tokens: null, notes: [] as string[], contextTokens: null, cacheTokens: null as number | null, costUsd: null as number | null }))
 			.then((reply) => {
 				this.call = null;
+				// Nothing of what follows waits, so a message is either among these or written when the turn is over.
+				const undelivered = live.outbox.withdraw();
+				this.live = null;
+				this.markHeld(live.outbox.delivered, "delivered");
 				const turnCost = reply.costUsd ?? estimateTurnCostUsd(config.model, reply.tokens, reply.cacheTokens);
 				const nextCost = turnCost && turnCost > 0 ? this.chat.cost + turnCost : this.chat.cost;
 				if (reply.ok && reply.sessionId && generation === this.generation) {
@@ -1441,7 +1705,7 @@ export class PodaConversation {
 					// Every CLI is remembered, so that idu_do can tell what was done whichever one did it. /resumen of Claude still
 					// lists Claude's own sessions, which hold more.
 					try {
-						this.deps.memory?.record(config.cli, reply.sessionId, text, reply.text, reply.contextTokens, {
+						this.deps.memory?.record(config.cli, reply.sessionId, [text, ...live.outbox.delivered.map((held) => held.text)].join("\n\n"), reply.text, reply.contextTokens, {
 							cacheTokens: reply.cacheTokens ?? null,
 							costUsd: nextCost,
 						});
@@ -1457,7 +1721,8 @@ export class PodaConversation {
 				if (turnCost && turnCost > 0) this.host.setChat({ cost: nextCost });
 				const tokens = reply.tokens ? ` · ${reply.tokens.input ?? "?"} de entrada, ${reply.tokens.output ?? "?"} de salida` : "";
 				if (!reply.ok && reply.text.startsWith("No pude confirmar")) this.unconfirmedStops.push(reply.text);
-				if (this.cancelledTurn === turnId) this.chainStop(turnId);
+				// Whatever this turn started ends with it, also when `idu_do` could not stop it. Its results are all delivered or unwanted by now.
+				this.chainStop(turnId, this.cancelledTurn === turnId ? 0 : TURN_END_GRACE_MS);
 				let agents = "";
 				try {
 					// What the agents of this turn spent is part of what the answer cost: the orchestrator's own figures are the small part.
@@ -1468,7 +1733,10 @@ export class PodaConversation {
 					// Without the records the footer only has the orchestrator.
 				}
 				this.finish(config.cli, reply.ok, reply.text, reply.notes, `${config.cli} · ${config.model} · ${Math.max(1, Math.round(reply.durationMs / 1000))} s${tokens}${agents}`, generation);
-				if (reply.ok && generation === this.generation) this.requestInsight(generation);
+				this.tellUnconfirmed(live.outbox.unconfirmed);
+				if (this.cancelledTurn === turnId) this.giveBack(undelivered);
+				else if (undelivered.length > 0) this.sendHeld(undelivered);
+				if (reply.ok && generation === this.generation && !this.chat.pending) this.requestInsight(generation);
 			});
 	}
 

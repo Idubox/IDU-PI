@@ -77,7 +77,7 @@ its inventory only when it has the first message (measured), so there is no mome
 version ignored a flag, the first turn would be stopped, but a request may already have left.
 
 **What `idu_do` is.** The one tool of the orchestrator is served by PODA (`delegate-server.ts`), not by idu-pi's own MCP server. Its
-schema is `idu_do(look?, need, agent?, files?, resources?)` and its description is under 400 characters. With `agent` it delegates: it
+schema is `idu_do(look?, need, agent?, files?, resources?, skills?, context?, maxSeconds?, action?, run?)` and its description is under 400 characters. With `agent` it delegates: it
 runs that agent of the fleet (a slot such as `work-1`, a role such as `audit`, or a CLI), waits for it, and returns only its answer plus
 its CLI, model, time and tokens. With `look` PODA itself shows a file or folder of the project (inside it, links followed): no agent
 starts and nothing is spent, so a small check does not cost a delegation. With neither it returns the project as it is (its top entries,
@@ -85,6 +85,41 @@ or that it is empty or missing; git branch, changes and remotes, or that there i
 costs context only when the orchestrator asks for it. Several
 delegations can run at once, and when the orchestrator goes away or is cancelled, the agents it started are stopped. The orchestrator
 names the agent: PODA does not choose it yet (the probabilistic predictor is the next step).
+
+**Agents the orchestrator does not wait for.** With `action: "start"` the same request returns a run id at once. `list` names the agents
+at work and the answers nobody took; `check` says of one `run` its time, its last activity, its last actions and its tokens when its CLI
+tells them; `wait` waits for it 30 seconds at most; `stop` ends that one and no other. A stop is told as confirmed, as too late (it had
+finished) or as not confirmed, never as done when PODA could not check it; an agent whose stop is not confirmed keeps its place among the
+4. No activity for 5 minutes, or the same action 10 times in a row, is pointed out and nothing is stopped for it. A request that the CLI
+cancels stops only its own agent. The agents still at work when the turn ends are stopped: by `idu_do` as it leaves and, three seconds
+later, by the screen, which looks for any that is left.
+
+**What is learned of each run.** An agent that you stop from the screen (`/detener`, or `c` twice) is told to the orchestrator as stopped by
+you, with what it had written, what may be left on disk and that its task is not to be repeated unless you ask. The record of delegations
+says how each run ended: finished, incomplete, failed, stopped (by whom) or not started. One that never started or was stopped does not
+count against its agent; starts that fail again and again are shown apart, as availability; an incomplete one never counts as good; and
+spending far more than usual is only noted. Problems found by an audit and your corrections do count. A run is verified only by a finished
+audit of it that reports nothing and says so. Older records are read as they are: what they do not say is unknown.
+
+**Writing to the orchestrator while it works.** A message for the orchestrator written during its turn is taken and shown as waiting. If
+the orchestrator waits for an agent in `idu_do`, every wait ends at once: one of the results carries the message, marked as the user's, and
+the run ids of the agents, which go on and keep their answers. If it does not wait, the next result of `idu_do` carries it. What the turn
+did not read is sent as the next message when it ends, all together and in order; after Ctrl+C or `/nueva` nothing is sent by itself and
+it returns to the editor (or stays in the history, if you are typing). The two processes talk through a folder of that turn
+(`user-inbox.ts`) with a random name, up to 20 messages and 20,000 characters, signed with a key of the turn and removed at its end. `idu_do` drops the folder and
+the key from its environment before it starts any agent. It is not a wall against an agent with a shell that searches your own files: it
+runs as you do. Secrets and commands never enter it, and a message that asks for paid models raises the floor of the turn that goes on.
+
+**When a message counts as delivered.** Two processes cannot promise that something arrives exactly once: a pipe may take a result that
+its reader never processes. The rule is that no message is lost in silence and none is sent twice by itself.
+- *Delivered* (`✓ entregado`): the result carries a receipt that only the screen and `idu_do` can make, and the screen saw it in what the
+  orchestrator prints. Nothing else counts, not even that the pipe accepted the result.
+- *Nobody took it*: it goes as the next message, or returns to the editor after Ctrl+C or `/nueva`.
+- *Not confirmed* (`⚠ entrega sin confirmar`): `idu_do` took it and no receipt was seen before the turn ended. PODA says so, does not send
+  it again, and `↑` brings it back. A CLI that does not print the results of its tools always ends here: the bridge of antigravity does
+  not print them.
+- A message that cannot be read for a moment holds those after it, so that they arrive in order; a file that the screen did not write is
+  ignored.
 
 **What the orchestrator may do is what you allow, not what it asks for.** It is a model, and it reads text that can steer it.
 - *Writing.* Agents that write are part of the fleet and the orchestrator uses them directly: there is no switch and nobody is asked
@@ -122,7 +157,7 @@ names the agent: PODA does not choose it yet (the probabilistic predictor is the
   the agents that work now; **CAMBIOS**, the modified files of the project; **FLOTA IDU-PI**, folded at the start, opened with `Alt+F`
   as a table of agent, CLI and model, and scrolled with `Alt+↑` and `Alt+↓`.
 - **Agents that work.** `/trabajando` or `Alt+A` lists those that this terminal or its orchestrator started, working ones first. Enter
-  opens the terminal of one: its output, refreshed while it runs, and `c` twice stops it. `/ir work-1` goes straight to one, and a click on it in the inspector
+  opens the terminal of one: its output, refreshed while it runs, and `c` twice stops it. `/ir work-1` goes straight to one, `/detener work-1` stops it and says whether it was stopped, had finished or could not be confirmed (without a name: the only one at work, or a list), an agent with no activity for 5 minutes or the same action 10 times in a row is pointed out once, and a click on it in the inspector
   opens it too.
 - **Changes.** `/cambios` lists the files that git sees as modified and opens the diff of one. Git is run for looking only: without the
   file system monitor, external diff or text conversion that the project's own configuration may name, without writing to its index, and
@@ -218,8 +253,9 @@ authorization and the mission; `poda mission run --cancel-from-stdin` is what ma
 - The screen needs 60 × 16 and says so when the window is smaller.
 - Git can still run the `clean` filters that a repository configures, to compare a file with the index: PODA turns off the monitor,
   the external diff, the text conversion and the pager, not the filters. Do not open a project you do not trust.
-- A process of an agent is stopped only if it began when its run did (within two minutes). A worker that started later than that is
-  reported as not confirmed instead of being stopped.
+- A process of an agent is stopped only if it is the very one that the runner recorded: the same number, created at the same moment (on
+  Linux, the same boot and the same tick of its clock; with `ps`, the same second, recorded once that second is over). Where that moment is not known (a run started by an earlier version, or a system that did not say) nothing is ended, and the stop is reported
+  as not confirmed.
 - Files are read up to a limit (400 KB of a log, 200 KB of a transcript or of a new file), links are not followed, and the log of a run is
   read only from the folders where idu-pi keeps them.
 - The mouse works in the conversation screen only; the screens of missions and keys use the keyboard. Inside a bracketed paste nothing is a

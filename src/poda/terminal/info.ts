@@ -24,11 +24,14 @@ import { runActivity } from "./activity.js";
 import { extractUsage } from "../../usage.js";
 
 const LIVE_TOKENS_EVERY_MS = 8_000;
+/** How long the stop of a run from the screen is waited for. */
+const STOP_RUNS_MS = 8_000;
 const MAX_LIVE_LOG_BYTES = 16 * 1024 * 1024;
 import { canonicalHarnessName } from "../../session-policy.js";
 import type { UsageReport } from "../../types.js";
 import { PODA_POWERSHELL_PATH } from "./keys.js";
-import { killRecordedProcess } from "./process-kill.js";
+import { endRun } from "./run-stop.js";
+import { markUserStop, settleUserStop } from "./user-stops.js";
 
 export interface PodaRunInfo {
 	readonly runId: string;
@@ -45,6 +48,8 @@ export interface PodaRunInfo {
 	/** What it read and wrote, as its CLI reported it: `cached` is the part of `input` read again from the provider's cache. */
 	readonly tokens?: { readonly input: number; readonly output: number; readonly cached: number } | null;
 	readonly pids: readonly number[];
+	/** When it last wrote something, in milliseconds. Only of a run at work, and when that is known. */
+	readonly lastActivityAt?: number | null;
 }
 
 /**
@@ -110,8 +115,8 @@ export interface PodaInfoPort {
 	/** What a run has written so far, cleaned. */
 	/** `activity`: the agent's tool calls and thoughts, oldest first. */
 	runOutput(runId: string): { readonly status: string; readonly text: string; readonly activity?: readonly string[] };
-	/** Stops the runs and returns the ones that could not be confirmed stopped. */
-	stopRuns(runIds: readonly string[]): Promise<readonly string[]>;
+	/** Stops the runs and returns the ones that could not be confirmed stopped. `byUser`: the user chose them, and the orchestrator is told so. */
+	stopRuns(runIds: readonly string[], options?: { readonly byUser?: boolean }): Promise<readonly string[]>;
 	/** Rejects when git cannot say: an empty list means that nothing changed. */
 	changes(workingDir: string): Promise<readonly PodaChange[]>;
 	diff(workingDir: string, path: string): Promise<string>;
@@ -219,6 +224,17 @@ function runStart(name: string): number | null {
 }
 
 const MAX_DIFF_LINES = 600;
+
+/** When a run last wrote: what its record says, or its log if that is later. */
+function lastActivityOf(record: { readonly logPath: string; readonly startedAt: string; readonly lastActivityAt?: string | null }): number | null {
+	let at = Math.max(...[record.startedAt, record.lastActivityAt ?? ""].map((moment) => Date.parse(moment) || 0));
+	try {
+		if (isSafeLogPath(record.logPath)) at = Math.max(at, lstatSync(record.logPath).mtimeMs);
+	} catch {
+		// Only what the record says.
+	}
+	return at || null;
+}
 
 export function idupiInfoPort(options: {
 	readonly home?: string;
@@ -400,6 +416,7 @@ export function idupiInfoPort(options: {
 					costUsd: typeof cost === "number" ? cost : null,
 					tokens: record.status === "running" || record.status === "pending" ? liveTokens(record) : podaRunTokens(record.profile.harness, record.usage),
 					pids: [record.pid, record.runnerPid].filter((pid): pid is number => typeof pid === "number"),
+					lastActivityAt: record.status === "running" || record.status === "pending" ? lastActivityOf(record) : null,
 				});
 			}
 			return found.sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, 100);
@@ -413,26 +430,18 @@ export function idupiInfoPort(options: {
 			const done = record.status !== "running" && record.status !== "pending";
 			return { status: record.status, activity: raw ? runActivity(raw) : [], text: text || (done ? redactSecretsInText(record.resultSummary ?? "(sin respuesta)") : `(sin respuesta todavía: ${record.bytesEmitted ?? 0} bytes emitidos)`) };
 		},
-		stopRuns: async (runIds) => {
-			const unresolved: string[] = [];
-			for (const runId of runIds) {
-				const record = manager().getStatus(runId);
-				if (!record || (record.status !== "running" && record.status !== "pending")) continue;
-				let reached = true;
-				for (const pid of new Set([record.pid, record.runnerPid])) {
-					// The number was the agent's when it was written. It is only the agent's now if the process began when the run did.
-					if (pid && !(await killRecordedProcess(pid, record.startedAt))) reached = false;
-				}
-				// Confirm in the record, which the runner updates when it ends.
-				for (let wait = 0; reached && wait < 6; wait++) {
-					const now = manager().getStatus(runId);
-					if (!now || (now.status !== "running" && now.status !== "pending")) break;
-					if (wait === 5) reached = false;
-					else await new Promise((resume) => setTimeout(resume, 500));
-				}
-				if (!reached) unresolved.push(runId);
-			}
-			return unresolved;
+		stopRuns: async (runIds, { byUser = false } = {}) => {
+			const outcomes = await Promise.all(
+				runIds.map(async (runId) => {
+					const record = manager().getStatus(runId);
+					if (!record || (record.status !== "running" && record.status !== "pending")) return null;
+					if (byUser) markUserStop(runId);
+					const outcome = await endRun({ read: () => manager().getStatus(runId), confirmMs: STOP_RUNS_MS });
+					if (byUser) settleUserStop(runId, outcome);
+					return outcome === "unconfirmed" ? runId : null;
+				}),
+			);
+			return outcomes.filter((runId): runId is string => runId !== null);
 		},
 		changes: async (workingDir) => {
 			const status = await runCapture("git", gitLooking(workingDir, "status", "--porcelain=v1", "-z", "-uall"), workingDir, 15_000);

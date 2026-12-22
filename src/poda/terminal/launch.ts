@@ -10,7 +10,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { killProcessTreeAsync } from "./process-kill.js";
+import { killChildTreeAsync } from "./process-kill.js";
 import { getIduHome } from "../../config-defaults.js";
 import { buildPodaV01DemoMission } from "../p07-5-mission-fixtures.js";
 import type { PodaV01MissionSpec } from "../p07-5-mission-runtime.js";
@@ -137,7 +137,7 @@ function runNode(args: readonly string[], input: string, signal?: AbortSignal): 
 				child.unref();
 				finish({ code: null, output: "", error: "unconfirmed" });
 			}, 10_000).unref();
-			void killProcessTreeAsync(child.pid);
+			void killChildTreeAsync(child);
 		};
 		if (signal?.aborted) stopAndConfirm();
 		else signal?.addEventListener("abort", stopAndConfirm, { once: true });

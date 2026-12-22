@@ -370,6 +370,9 @@ export interface RunRecord {
 	args: string[];
 	pid?: number;
 	runnerPid?: number;
+	/** When the system created each of those processes, as `startText` of process-start.ts writes it: a date, or boot and ticks on Linux. Runs recorded before this existed, or whose runner could not ask, lack it. */
+	pidStartedAt?: string;
+	runnerPidStartedAt?: string;
 	status: RunStatus;
 	exitCode: number | null;
 	startedAt: string;

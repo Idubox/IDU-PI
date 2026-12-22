@@ -37,6 +37,7 @@ import { errorMessage } from "./errors.js";
 import { DISK_SYNC_INTERVAL_MS, STARTUP_GRACE_MS } from "./timeouts.js";
 import { NAN_BASE_URL, resolveNanApiKey } from "./nan-auth.js";
 import { captureProcessIdentity } from "./ecosystem/handshake.js";
+import { askStartTime, startText } from "./process-start.js";
 import {
 	addClaim,
 	endSession,
@@ -389,6 +390,22 @@ async function runDaemon(): Promise<void> {
 	record.pid = childPid;
 	record.status = "running";
 	writeSessionRecordAtomic(spec.sessionPath, record);
+	// When each process began, so that ending them later never ends a stranger with the same number. Both are alive while this asks:
+	// the runner is this process, and the system keeps the number of a child until its parent knows that it ended.
+	const recordStart = async (pid: number, field: "pidStartedAt" | "runnerPidStartedAt"): Promise<void> => {
+		for (let attempt = 0; attempt < 3 && !isCompleted; attempt++) {
+			const began = await askStartTime(pid);
+			if (isCompleted) return;
+			if (began === null) continue;
+			record[field] = startText(began);
+			try {
+				writeSessionRecordAtomic(spec.sessionPath, record);
+			} catch {
+				// The next write of the record carries it.
+			}
+			return;
+		}
+	};
 
 	if (childPid) {
 		try {
@@ -419,6 +436,8 @@ async function runDaemon(): Promise<void> {
 	let rssSumBytes = 0;
 
 	let isCompleted = false;
+	void recordStart(runnerPid, "runnerPidStartedAt");
+	if (childPid) void recordStart(childPid, "pidStartedAt");
 	let watchdogTimer: NodeJS.Timeout | null = null;
 	let fallbackTimer: NodeJS.Timeout | null = null;
 

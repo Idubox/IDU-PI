@@ -28,6 +28,17 @@ export interface PodaEditor {
 	readonly cursor: number;
 }
 
+/** Selected characters of the editor: indices among characters (Array.from), not boundaries of bytes. */
+export interface PodaEditorRange {
+	readonly anchor: number;
+	readonly focus: number;
+}
+
+export interface PodaEditedInput extends PodaEditor {
+	/** Present only while there is a selection; absent means no selection. */
+	readonly selection?: PodaEditorRange;
+}
+
 export const EMPTY_PODA_EDITOR: PodaEditor = { text: "", cursor: 0 };
 
 /** Pasted text arrives as one piece: a line break in it is a space, so a paste never sends the message. */
@@ -37,38 +48,62 @@ export function podaTypedText(input: string | undefined, key: { readonly ctrl?: 
 	return input.replace(/\r\n|[\r\n\t]/g, " ").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "");
 }
 
-export function editPodaInput(editor: PodaEditor, key: { readonly ctrl?: boolean; readonly name?: string }, typed: string): PodaEditor {
+export function editPodaInput(editor: PodaEditor, key: { readonly ctrl?: boolean; readonly meta?: boolean; readonly shift?: boolean; readonly name?: string }, typed: string, selection?: PodaEditorRange | null): PodaEditedInput {
 	const chars = Array.from(editor.text);
-	const at = Math.max(0, Math.min(editor.cursor, chars.length));
+	const length = chars.length;
+	const clamp = (value: number): number => Math.max(0, Math.min(Number.isFinite(value) ? Math.trunc(value) : 0, length));
+	const at = clamp(editor.cursor);
+	const active = selection === undefined ? ((editor as PodaEditedInput).selection ?? null) : selection;
+	const anchorIn = active ? clamp(active.anchor) : 0;
+	const focusIn = active ? clamp(active.focus) : 0;
+	const selected = active !== null && anchorIn !== focusIn;
+	const start = selected ? Math.min(anchorIn, focusIn) : 0;
+	const end = selected ? Math.max(anchorIn, focusIn) : 0;
 	const make = (next: readonly string[], cursor: number): PodaEditor => ({ text: next.join(""), cursor });
+	const withRange = (next: PodaEditor, range: PodaEditorRange | null): PodaEditedInput => (range && range.anchor !== range.focus ? { ...next, selection: range } : next);
+	const removeSelection = (): PodaEditedInput => make([...chars.slice(0, start), ...chars.slice(end)], start);
+	const insert = (added: readonly string[]): PodaEditedInput => {
+		const from = selected ? start : at;
+		const to = selected ? end : at;
+		return make([...chars.slice(0, from), ...added, ...chars.slice(to)], from + added.length);
+	};
 	if (key.ctrl) {
-		if (key.name === "u") return make(chars.slice(at), 0);
-		if (key.name === "k") return make(chars.slice(0, at), at);
-		if (key.name === "a") return { ...editor, cursor: 0 };
-		if (key.name === "e") return { ...editor, cursor: chars.length };
-		if (key.name === "w") {
-			let start = at;
-			while (start > 0 && chars[start - 1] === " ") start--;
-			while (start > 0 && chars[start - 1] !== " ") start--;
-			return make([...chars.slice(0, start), ...chars.slice(at)], start);
+		if (key.name === "a") return length === 0 ? { ...editor, cursor: 0 } : withRange({ text: editor.text, cursor: length }, { anchor: 0, focus: length });
+		if (key.name === "backspace" || key.name === "w") {
+			if (selected) return removeSelection();
+			let from = at;
+			while (from > 0 && chars[from - 1] === " ") from--;
+			while (from > 0 && chars[from - 1] !== " ") from--;
+			return make([...chars.slice(0, from), ...chars.slice(at)], from);
 		}
-		return editor;
+		if (key.name === "u") return selected ? removeSelection() : make(chars.slice(at), 0);
+		if (key.name === "k") return selected ? removeSelection() : make(chars.slice(0, at), at);
+		if (key.name === "e") return { text: editor.text, cursor: length };
+		return selected ? withRange({ text: editor.text, cursor: at }, { anchor: anchorIn, focus: focusIn }) : editor;
 	}
+	const shift = key.shift === true;
+	const anchor = selected ? anchorIn : at;
+	const focus = selected ? focusIn : at;
+	const extend = (nextFocus: number): PodaEditedInput => {
+		const moved = clamp(nextFocus);
+		if (moved === anchor) return { text: editor.text, cursor: moved };
+		return withRange({ text: editor.text, cursor: moved }, { anchor, focus: moved });
+	};
+	const moveOnly = (cursor: number): PodaEditedInput => ({ text: editor.text, cursor: clamp(cursor) });
 	switch (key.name) {
 		case "left":
-			return { ...editor, cursor: Math.max(0, at - 1) };
+			return shift ? extend(focus - 1) : selected ? moveOnly(start) : moveOnly(at - 1);
 		case "right":
-			return { ...editor, cursor: Math.min(chars.length, at + 1) };
+			return shift ? extend(focus + 1) : selected ? moveOnly(end) : moveOnly(at + 1);
 		case "home":
-			return { ...editor, cursor: 0 };
+			return shift ? extend(0) : moveOnly(0);
 		case "end":
-			return { ...editor, cursor: chars.length };
+			return shift ? extend(length) : moveOnly(length);
 		case "backspace":
-			return at === 0 ? editor : make([...chars.slice(0, at - 1), ...chars.slice(at)], at - 1);
+			return selected ? removeSelection() : at === 0 ? editor : make([...chars.slice(0, at - 1), ...chars.slice(at)], at - 1);
 		case "delete":
-			return at >= chars.length ? editor : make([...chars.slice(0, at), ...chars.slice(at + 1)], at);
+			return selected ? removeSelection() : at >= length ? editor : make([...chars.slice(0, at), ...chars.slice(at + 1)], at);
 	}
-	if (!typed) return editor;
-	const added = Array.from(typed);
-	return make([...chars.slice(0, at), ...added, ...chars.slice(at)], at + added.length);
+	if (!typed) return selected ? withRange({ text: editor.text, cursor: at }, { anchor: anchorIn, focus: focusIn }) : editor;
+	return insert(Array.from(typed));
 }

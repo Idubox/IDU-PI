@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import childProcess, { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { emitKeypressEvents } from "node:readline";
 import { PassThrough } from "node:stream";
@@ -11,7 +12,7 @@ import { loadPodaTerminalRoots, PodaTerminalApp, podaFrameUpdate, printPodaShutd
 import type { PodaChange, PodaCliSession, PodaRunInfo } from "../src/poda/terminal/info.js";
 import type { PodaOrchestratorCall } from "../src/poda/terminal/orchestrator.js";
 import { type PodaAgentCall, type PodaAgentInfo, type PodaAgentReply, resolvePodaAgent } from "../src/poda/terminal/agents.js";
-import { editPodaInput, parsePodaChatInput, podaTypedText } from "../src/poda/terminal/chat.js";
+import { editPodaInput, EMPTY_PODA_EDITOR, parsePodaChatInput, podaTypedText } from "../src/poda/terminal/chat.js";
 import {
 	CLEAN_RECIPES,
 	cleanWorkingFolder,
@@ -21,7 +22,7 @@ import {
 	toolOfLine,
 } from "../src/poda/terminal/clean-clis.js";
 import podaCommandCodeMod from "../src/poda/terminal/cmdc-idu-do.js";
-import { PODA_COMMANDS } from "../src/poda/terminal/conversation.js";
+import { PODA_COMMANDS, PodaConversation, type PodaConversationDeps } from "../src/poda/terminal/conversation.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
 import { callDelegateTool, containedPath, PODA_DO_TOOL, podaDoTool, runDelegateServer } from "../src/poda/terminal/delegate-server.js";
 import { buildSplash, DUCK_WIDTH, lettersWidth, splashScale, SPLASH_BOB_MS, SPLASH_MS, splashWidth } from "../src/poda/terminal/duck.js";
@@ -34,7 +35,7 @@ import { captureConsole, type PodaAgentPort } from "../src/poda/terminal/agents.
 import podaIduDoExtension, { canonical, cleanPromptOptions, emptyProduced, matchAdded, payloadMessages, payloadToolNames, recordProduced, singleSystem, type Produced } from "../src/poda/terminal/pi-idu-do.js";
 import { killProcessTreeAsync, killRecordedProcess, PodaLineBuffer, processStartTime } from "../src/poda/terminal/process-kill.js";
 import { PODA_POWERSHELL_PATH } from "../src/poda/terminal/keys.js";
-import { parsePiModels, piCleanArgs, readPiStreamLine, PODA_PI_EXTENSION, claudeCleanArgs, idupiOrchestratorPort, type PodaOrchestratorReply, podaEffortsFor, readClaudeStreamLine, writeIduDoMcpConfig, newClaudeStreamState, claudeInitViolations, type ClaudeStreamState } from "../src/poda/terminal/orchestrator.js";
+import { parsePiModels, piCleanArgs, readPiStreamLine, PODA_PI_EXTENSION, claudeCleanArgs, idupiOrchestratorPort, sweepIduDoConfigs, type PodaOrchestratorReply, podaEffortsFor, readClaudeStreamLine, writeIduDoMcpConfig, newClaudeStreamState, claudeInitViolations, type ClaudeStreamState } from "../src/poda/terminal/orchestrator.js";
 import { authorizePodaMission, checkIsolationReady } from "../src/poda/terminal/launch.js";
 import { applyPodaMissionEvent, createPodaMissionView, listPodaPreparedMissions, listPodaRecordedMissions, type PodaPreparedMission } from "../src/poda/terminal/model.js";
 import { parsePodaProcesses, planPodaUpdate, podaUpdateItems, podaUpdateStateText, podaUpdateUsers, PodaUpdater, type PodaProcess, type PodaUpdateItem, type PodaUpdatePlan, type PodaUpdatesPort } from "../src/poda/terminal/updates.js";
@@ -512,32 +513,45 @@ test("PODA terminal: a mention picks the agent, a CLI name picks one that can wr
 	press("backspace");
 	press("left");
 	assert.deepEqual(editor, { text: "", cursor: 0 });
+	press(undefined, "hola mundo");
+	press("a", "", true);
+	assert.deepEqual(editor, { text: "hola mundo", cursor: 10, selection: { anchor: 0, focus: 10 } }, "Ctrl+A selects all the text");
+	press("backspace");
+	assert.deepEqual(editor, { text: "", cursor: 0 }, "Backspace deletes the whole selection");
 });
 
-test("PODA terminal: a message goes to the orchestrator exactly as typed, keeps its session, and @ sends to a specialist instead", async () => {
+test("PODA terminal: a message goes to the orchestrator exactly as typed, keeps its session, and @ sends to a specialist instead", async (t) => {
+	const home = process.env.IDU_HOME;
+	process.env.IDU_HOME = folder(t);
+	t.after(() => {
+		if (home === undefined) delete process.env.IDU_HOME;
+		else process.env.IDU_HOME = home;
+	});
 	const h = harness();
 	await h.say("hola  orquestador\u00f1");
 	assert.deepEqual(h.asked.map(({ config, text, sessionId }) => [config.cli, config.profile, config.model, config.effort, text, sessionId]), [["claude", "principal", "sonnet", "auto", "hola  orquestador\u00f1", null]]);
 	assert.equal(h.sent.length, 0);
 	assert.equal(h.chat().pending?.slot, "claude");
-	await h.say("no cabe otra");
+	await h.say("y otra cosa");
 	assert.equal(h.asked.length, 1);
-	assert.match(h.app.state.notice!, /claude sigue trabajando/);
+	assert.deepEqual(h.chat().entries.filter((entry) => entry.kind === "user").map((entry) => [entry.text, entry.held?.state]), [["hola  orquestador\u00f1", undefined], ["y otra cosa", "pending"]]);
 	await h.orchestrate({ text: "hecho\ncon dos líneas" }, "idu_do action=discover query=algo");
 	assert.deepEqual(h.chat().entries.filter((entry) => entry.kind === "tool").map((entry) => entry.text), ["idu_do action=discover query=algo"]);
 	assert.deepEqual(h.chat().entries.filter((entry) => entry.kind === "agent").map((entry) => [entry.who, entry.text]), [["claude", "hecho\ncon dos líneas"]]);
 	assert.equal(h.chat().context, 5200);
+	assert.deepEqual([h.asked[1]!.text, h.asked[1]!.sessionId], ["y otra cosa", "orq-1"], "what the turn did not read goes next, by itself");
+	await h.orchestrate();
 
 	await h.say("sigue");
-	assert.equal(h.asked[1]!.sessionId, "orq-1");
-	await h.orchestrate({ ok: false, text: "falló", sessionId: "orq-2" });
+	assert.equal(h.asked[2]!.sessionId, "orq-2");
+	await h.orchestrate({ ok: false, text: "falló", sessionId: "orq-3" });
 	await h.say("otra");
-	assert.equal(h.asked[2]!.sessionId, "orq-1", "a failed turn does not become the session");
+	assert.equal(h.asked[3]!.sessionId, "orq-2", "a failed turn does not become the session");
 	await h.orchestrate();
 
 	await h.say("@work-1   revisa  src/a.ts");
 	assert.deepEqual(h.sent, [{ slot: "work-1", text: "revisa  src/a.ts", sessionId: null, clean: true }]);
-	assert.equal(h.asked.length, 3);
+	assert.equal(h.asked.length, 4);
 	await h.answer({ sessionId: "esp-1" });
 	await h.say("sigue con el especialista");
 	assert.equal(h.sent[1]!.sessionId, "esp-1");
@@ -547,11 +561,11 @@ test("PODA terminal: a message goes to the orchestrator exactly as typed, keeps 
 	await h.answer();
 	await h.say("/principal");
 	await h.say("de vuelta");
-	assert.equal(h.asked.length, 4);
+	assert.equal(h.asked.length, 5);
 	await h.orchestrate();
 	await h.say("/nueva");
 	await h.say("empezar");
-	assert.equal(h.asked[4]!.sessionId, null);
+	assert.equal(h.asked[5]!.sessionId, null);
 	await h.orchestrate();
 	await h.say("/limpia");
 	await h.say("@work-1 completo");
@@ -1051,6 +1065,79 @@ test("PODA terminal: a cancel stops the process of the orchestrator, and it does
 	assert.deepEqual([refused.ok, /regla de un solo orquestador/.test(refused.text)], [false, true]);
 });
 
+test("PODA terminal: a turn ends also when its configuration cannot be removed, which is tried again", async (t) => {
+	const f = fakeOrchestrator(t, "ok");
+	const dir = join(f.home, "runtime", "poda-terminal");
+	const remove = fs.rmSync;
+	let refused = 0;
+	t.mock.method(fs, "rmSync", (...args: Parameters<typeof remove>) => {
+		if (/mcp-idu-do-/.test(String(args[0])) && refused < 2) throw (refused++, Object.assign(new Error("EBUSY"), { code: "EBUSY" }));
+		return remove(...args);
+	});
+	syncBuiltinESMExports();
+	t.after(() => (t.mock.restoreAll(), syncBuiltinESMExports()));
+	const reply = await Promise.race([f.send().done, new Promise<null>((late) => setTimeout(() => late(null), 15_000).unref())]);
+	assert.equal(reply?.ok, true, "the turn is not left hanging");
+	assert.deepEqual([readdirSync(dir).length, refused], [1, 1]);
+	for (let n = 0; n < 100 && readdirSync(dir).length > 0; n++) await new Promise((resume) => setTimeout(resume, 50));
+	assert.deepEqual([readdirSync(dir), refused], [[], 2]);
+});
+
+test("PODA terminal: opening removes the configurations that another screen left, and nothing else", (t) => {
+	const dir = folder(t);
+	const hex = "0123456789ab";
+	const outside = join(dir, "de-otro.txt");
+	const old = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
+	const [gone, unnamed] = [`mcp-idu-do-999999999-${hex}.json`, `mcp-idu-do-${hex}.json`];
+	const kept = [`mcp-idu-do-${process.pid}-${hex}.json`, "mcp-idu-do-ba9876543210.json", `mcp-idu-do-999999999-${hex}.json.bak`, "de-otro.txt"];
+	for (const name of [gone, unnamed, ...kept]) writeFileSync(join(dir, name), "x");
+	for (const name of [unnamed, kept[0]!, kept[2]!, kept[3]!]) utimesSync(join(dir, name), old, old);
+	mkdirSync(join(dir, `mcp-idu-do-999999998-${hex}.json`));
+	kept.push(`mcp-idu-do-999999998-${hex}.json`);
+	try {
+		symlinkSync(outside, join(dir, `mcp-idu-do-999999997-${hex}.json`), "file");
+		kept.push(`mcp-idu-do-999999997-${hex}.json`);
+	} catch {
+		// Links cannot be made here.
+	}
+	sweepIduDoConfigs(dir);
+	assert.deepEqual(readdirSync(dir).sort(), kept.sort());
+	assert.equal(readFileSync(outside, "utf8"), "x");
+	const link = join(folder(t), "enlace");
+	writeFileSync(join(dir, gone), "x");
+	symlinkSync(dir, link, process.platform === "win32" ? "junction" : "dir");
+	sweepIduDoConfigs(link);
+	assert.equal(existsSync(join(dir, gone)), true, "a folder that is a link is not entered");
+});
+
+test("PODA terminal: cancelling a turn whose CLI already ended sends no signal to its number", { timeout: 30_000 }, async (t) => {
+	const f = fakeOrchestrator(t, "ok");
+	// The CLI ends, and something it started holds its output: the turn is not over yet.
+	const script = 'require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(()=>{},4000)"], { stdio: "inherit", detached: true, windowsHide: true }).unref();';
+	const start = childProcess.spawn;
+	const signal = process.kill;
+	const children: ReturnType<typeof start>[] = [];
+	const struck: string[] = [];
+	t.mock.method(childProcess, "spawn", ((command: string, args: string[], options: object) => {
+		if (/taskkill/i.test([command, ...args].join(" "))) struck.push(command);
+		const child = start(command, args, options);
+		children.push(child);
+		return child;
+	}) as typeof start);
+	t.mock.method(process, "kill", ((pid: number, name?: string | number) => {
+		if (name !== 0) struck.push(`${pid} ${name}`);
+		return signal(pid, name);
+	}) as typeof signal);
+	syncBuiltinESMExports();
+	t.after(() => (t.mock.restoreAll(), syncBuiltinESMExports()));
+	const call = idupiOrchestratorPort({ launcher: () => ({ command: process.execPath, args: ["-e", script] }) }).send({ config: { cli: "claude", profile: "principal", model: "haiku", effort: "auto" }, text: "hola", sessionId: null, workingDir: f.home, onActivity: () => {} });
+	for (let n = 0; n < 300 && children[0]?.exitCode !== 0; n++) await new Promise((resume) => setTimeout(resume, 10));
+	assert.equal(children[0]!.exitCode, 0);
+	call.cancel();
+	assert.equal((await call.done).text, "Cancelado.");
+	assert.deepEqual(struck, []);
+});
+
 test("PODA terminal: a registered key is found whatever surrounds it, in a command too, and what looks like one is hidden while it is typed", async () => {
 	const h = harness({ registered: true });
 	const around = [`${KEY}.`, `la clave es ${KEY}!`, `key=${KEY};`, `xx${KEY}yy`, `¿${KEY}?`, `Authorization: Bearer ${KEY}`, `${KEY.slice(0, 10)} ${KEY}`];
@@ -1321,7 +1408,7 @@ test("PODA terminal: idu_do lists the agents without one, and with one runs it a
 	const calls: { slot: string; text: string; clean: boolean; contextFiles?: readonly string[] }[] = [];
 	const options = { port: fakePort(calls), workingDir: "C:/proyecto", clean: true, allowWrite: true };
 	assert.equal(PODA_DO_TOOL.name, "idu_do");
-	assert.deepEqual(Object.keys(PODA_DO_TOOL.inputSchema.properties), ["look", "need", "agent", "files", "resources", "skills", "context", "maxSeconds"]);
+	assert.deepEqual(Object.keys(PODA_DO_TOOL.inputSchema.properties), ["look", "need", "agent", "files", "resources", "skills", "context", "maxSeconds", "action", "run"]);
 	assert.ok(PODA_DO_TOOL.description.length < 400, "the one tool that the orchestrator carries stays small");
 	const list = await callDelegateTool({}, options);
 	assert.equal(list.isError, undefined);
@@ -1851,7 +1938,7 @@ test("PODA terminal: a process is known by when it began, so a stranger with the
 	const closed = new Promise<void>((done) => child.once("close", () => done()));
 	try {
 		const began = await processStartTime(child.pid!);
-		assert.ok(began !== null && Math.abs(began - Date.now()) < 30_000, "its start time is the time it was launched");
+		assert.ok(process.platform === "linux" ? /^linux:[0-9a-f-]{36}:\d+$/.test(String(began)) : typeof began === "number" && Math.abs(began - Date.now()) < 30_000, "its start time is the time it was launched");
 		assert.equal(await processStartTime(0), null);
 		assert.equal(await processStartTime(-5), null);
 		assert.equal(await processStartTime(1.5), null);
@@ -1994,12 +2081,12 @@ test("PODA terminal: a process is ended only if it is the run's, and a record th
 	const goneMine = new Promise<void>((done) => mine.once("close", () => done()));
 	try {
 		await new Promise((resume) => setTimeout(resume, 300));
-		assert.equal(await killRecordedProcess(stranger.pid!, new Date(Date.now() - 3_600_000).toISOString()), false, "it began an hour after the run: not its process");
-		assert.equal(await killRecordedProcess(stranger.pid!, "no es una fecha"), false, "a record without a date is not enough");
+		assert.equal(await killRecordedProcess(stranger.pid!, await processStartTime(stranger.pid!).then((at) => (typeof at === "number" ? at - 3_600_000 : `${at}0`))), false, "it began an hour after the recorded one: not its process");
+		assert.equal(await killRecordedProcess(stranger.pid!, Date.parse("no es una fecha")), false, "a record without a date is not enough");
 		assert.equal(stranger.exitCode, null);
-		assert.equal(await killRecordedProcess(mine.pid!, new Date().toISOString()), true);
+		assert.equal(await killRecordedProcess(mine.pid!, await processStartTime(mine.pid!)), true);
 		await goneMine;
-		assert.equal(await killRecordedProcess(mine.pid!, new Date().toISOString()), true, "a process that is not there needs nothing");
+		assert.equal(await killRecordedProcess(mine.pid!, null), true, "a process that is not there needs nothing");
 	} finally {
 		stranger.kill();
 	}
@@ -3693,4 +3780,347 @@ test("PODA terminal: editor text is selectable/copyable without the cursor glyph
 	const secretLayout = newPodaLayout();
 	renderPodaTerminal({ ...h.app.state, chat: { ...h.app.state.chat, secretInput: true } }, { width: 120, height: 30 }, secretLayout);
 	assert.equal(secretLayout.panes.find((pane) => pane.name === "editor"), undefined);
+});
+
+test("PODA terminal: the editor selects with Shift and Ctrl+A, edits the selection and copies it", async () => {
+	const h = harness();
+	const key = (name: string, extra: { readonly ctrl?: boolean; readonly shift?: boolean } = {}) => h.app.press(undefined, { name, ...extra });
+	const reset = async () => void (await key("escape"));
+	// 1. Backspace and Delete remove exactly the selection, cursor at its start.
+	await h.type("hola mundo");
+	await key("left", { shift: true });
+	await key("left", { shift: true });
+	assert.deepEqual(h.chat().selection, { pane: "editor", anchor: 10, focus: 8 });
+	await key("backspace");
+	assert.deepEqual([h.chat().editor, h.chat().selection], [{ text: "hola mun", cursor: 8 }, null]);
+	await reset();
+	await h.type("abc def");
+	await key("left", { shift: true });
+	await key("left", { shift: true });
+	await key("left", { shift: true });
+	await key("delete");
+	assert.deepEqual([h.chat().editor, h.chat().selection], [{ text: "abc ", cursor: 4 }, null]);
+	// 2. Typing and pasting replace the selection.
+	await reset();
+	await h.type("hola mundo");
+	await key("a", { ctrl: true });
+	await h.type("x");
+	assert.deepEqual([h.chat().editor, h.chat().selection], [{ text: "x", cursor: 1 }, null]);
+	await reset();
+	await h.type("hola mundo");
+	for (let n = 0; n < 5; n++) await key("left", { shift: true });
+	await paste(h, "adios");
+	assert.deepEqual([h.chat().editor, h.chat().selection], [{ text: "hola adios", cursor: 10 }, null]);
+	// 3. Shift extends from the anchor; plain arrows drop it and go to its start/end.
+	await reset();
+	await h.type("hola mundo");
+	await key("left", { shift: true });
+	await key("left", { shift: true });
+	await key("right", { shift: true });
+	assert.deepEqual(h.chat().selection, { pane: "editor", anchor: 10, focus: 9 });
+	await key("right");
+	assert.deepEqual([h.chat().editor.cursor, h.chat().selection], [10, null]);
+	await key("home");
+	await key("end", { shift: true });
+	assert.deepEqual(h.chat().selection, { pane: "editor", anchor: 0, focus: 10 });
+	await key("left");
+	assert.deepEqual([h.chat().editor.cursor, h.chat().selection], [0, null]);
+	await key("end", { shift: true });
+	await key("right");
+	assert.deepEqual([h.chat().editor.cursor, h.chat().selection], [10, null]);
+	// 4 and 7. Ctrl+A selects everything, paints it, and Ctrl+C copies it; keys clear it.
+	await key("a", { ctrl: true });
+	assert.deepEqual(h.chat().selection, { pane: "editor", anchor: 0, focus: 10 });
+	const painted = h.draw();
+	const paintedRow = h.app.layout.panes.find((pane) => pane.name === "editor")!.top;
+	assert.ok(painted[paintedRow]!.includes("\x1b[48;2;92;70;176m"), "the editor selection is painted");
+	await h.app.press("c", { name: "c", ctrl: true });
+	await h.settle();
+	assert.equal(h.fake.copied.at(-1), "hola mundo");
+	assert.equal(h.chat().selection, null);
+	assert.equal(h.chat().editor.text, "hola mundo");
+	assert.equal(h.orchestratorCancels(), 0, "copying stops nothing");
+	// 5. Ctrl+Backspace removes the selection or the previous word; W/U/K/E keep their role.
+	await reset();
+	await h.type("hola mundo");
+	for (let n = 0; n < 5; n++) await key("left", { shift: true });
+	await key("backspace", { ctrl: true });
+	assert.deepEqual([h.chat().editor, h.chat().selection], [{ text: "hola ", cursor: 5 }, null]);
+	await reset();
+	await h.type("hola mundo extra");
+	await key("backspace", { ctrl: true });
+	assert.equal(h.chat().editor.text, "hola mundo ");
+	await reset();
+	await h.type("hola mundo extra");
+	await key("w", { ctrl: true });
+	assert.equal(h.chat().editor.text, "hola mundo ");
+	await reset();
+	await h.type("hola mundo");
+	await key("u", { ctrl: true });
+	assert.deepEqual(h.chat().editor, { text: "", cursor: 0 });
+	await reset();
+	await h.type("hola mundo");
+	await key("home");
+	for (let n = 0; n < 5; n++) await key("right");
+	await key("k", { ctrl: true });
+	assert.deepEqual(h.chat().editor, { text: "hola ", cursor: 5 });
+	await reset();
+	await h.type("hola");
+	await key("home");
+	await key("e", { ctrl: true });
+	assert.deepEqual(h.chat().editor, { text: "hola", cursor: 4 });
+	// 6. Other panes keep their selection: it copies there and never becomes an editor range.
+	await reset();
+	await h.say("otra");
+	await h.orchestrate({ text: "respuesta para copiar" });
+	await h.type("mundo");
+	h.draw();
+	const chatPane = h.app.layout.panes.find((pane) => pane.name === "chat")!;
+	const chatRow = chatPane.top + chatPane.rows.findIndex((row) => row.text.includes("respuesta para copiar")) - chatPane.first;
+	await h.mouse("press", chatRow, chatPane.left + 2);
+	await h.mouse("drag", chatRow, chatPane.left + 15);
+	assert.equal(h.chat().selection?.pane, "chat");
+	await h.app.press("c", { name: "c", ctrl: true });
+	await h.settle();
+	assert.equal(h.fake.copied.at(-1)!.includes("respuesta"), true);
+	assert.equal(h.chat().editor.text, "mundo", "a selection of the conversation never deletes the editor text");
+	assert.equal(h.chat().selection, null);
+	// 7. Sending, clearing and recalling from history leave no stale selection.
+	await reset();
+	await h.type("uno");
+	await key("a", { ctrl: true });
+	await key("return");
+	assert.deepEqual([h.chat().editor, h.chat().selection], [EMPTY_PODA_EDITOR, null]);
+	await h.orchestrate();
+	await h.type("dos");
+	await key("left", { shift: true });
+	assert.ok(h.chat().selection);
+	await key("escape");
+	assert.deepEqual([h.chat().editor, h.chat().selection], [EMPTY_PODA_EDITOR, null]);
+	await key("up");
+	assert.deepEqual([h.chat().editor, h.chat().selection], [{ text: "uno", cursor: 3 }, null]);
+});
+
+test("PODA terminal: mouse selection in the editor maps screen cells to character indices across wrap, scroll, wide characters and backwards", async () => {
+	const h = harness();
+	const view = { width: 60, height: 30 } as const;
+	const drawView = () => {
+		h.app.screenSize = view;
+		return renderPodaTerminal(h.app.state, view, h.app.layout);
+	};
+	const mouseView = async (kind: PodaMouseEvent["kind"], row: number, col: number) => {
+		h.app.mouse({ kind, row, col, button: 0, shift: false });
+		await h.settle();
+		drawView();
+	};
+	const reset = async () => {
+		await h.app.press(undefined, { name: "escape" });
+	};
+	const editorPane = () => h.app.layout.panes.find((pane) => pane.name === "editor")!;
+
+	// Wrapped rows: text longer than the input width, selected across rows.
+	const long = Array.from({ length: 70 }, (_, index) => String.fromCharCode(65 + (index % 26))).join("");
+	await h.type(long);
+	drawView();
+	assert.ok(editorPane().height >= 2, "the text wrapped to more than one row");
+	await mouseView("press", editorPane().top, editorPane().left + 2);
+	await mouseView("drag", editorPane().top + 1, editorPane().left + 4);
+	assert.deepEqual(h.chat().selection, { pane: "editor", anchor: 0, focus: 55 });
+	await mouseView("release", editorPane().top + 1, editorPane().left + 4);
+	await h.settle();
+	assert.equal(h.fake.copied.at(-1), long.slice(0, 55));
+
+	// Dragging backwards selects the same text.
+	await reset();
+	await h.type("hola mundo");
+	drawView();
+	await mouseView("press", editorPane().top, editorPane().left + 11);
+	await mouseView("drag", editorPane().top, editorPane().left + 2);
+	assert.deepEqual(h.chat().selection, { pane: "editor", anchor: 10, focus: 0 });
+	await mouseView("release", editorPane().top, editorPane().left + 2);
+	await h.settle();
+	assert.equal(h.fake.copied.at(-1), "hola mundo");
+
+	// Wide characters and emoji: each code point is one index, two columns on screen.
+	await reset();
+	await h.type("a漢b😀c");
+	drawView();
+	const wideRow = editorPane().top;
+	await mouseView("press", wideRow, editorPane().left + 2);
+	await mouseView("drag", wideRow, editorPane().left + 7);
+	assert.deepEqual(h.chat().selection, { pane: "editor", anchor: 0, focus: 4 });
+	await mouseView("release", wideRow, editorPane().left + 7);
+	await h.settle();
+	assert.equal(h.fake.copied.at(-1), "a漢b😀");
+	// The prefix and the cursor marker do not count as text: dragging from the marker takes only the text.
+	await mouseView("press", wideRow, editorPane().left + 9);
+	await mouseView("drag", wideRow, editorPane().left + 2);
+	assert.deepEqual(h.chat().selection, { pane: "editor", anchor: 5, focus: 0 });
+	await mouseView("release", wideRow, editorPane().left + 2);
+	await h.settle();
+	assert.equal(h.fake.copied.at(-1), "a漢b😀c");
+	await mouseView("press", wideRow, editorPane().left);
+	await mouseView("drag", wideRow, editorPane().left + 2);
+	assert.deepEqual(h.chat().selection, { pane: "editor", anchor: 0, focus: 1 }, "the prefix is not text");
+
+	// The editor window offset: more rows than fit, so the first drawn row is not the first text row.
+	await reset();
+	const veryLong = Array.from({ length: 270 }, (_, index) => String.fromCharCode(97 + (index % 26))).join("");
+	await h.app.press(undefined, { name: "paste-start" });
+	await h.app.press(veryLong, {});
+	await h.app.press(undefined, { name: "paste-end" });
+	drawView();
+	assert.equal(editorPane().height, 4, "only four rows fit around the cursor");
+	await mouseView("press", editorPane().top, editorPane().left + 2);
+	await mouseView("drag", editorPane().top + 1, editorPane().left + 2);
+	assert.deepEqual(h.chat().selection, { pane: "editor", anchor: 104, focus: 157 });
+	await mouseView("release", editorPane().top + 1, editorPane().left + 2);
+	await h.settle();
+	assert.equal(h.fake.copied.at(-1), veryLong.slice(104, 157));
+
+	// Empty editor with the suggestion marker: there is no text to select.
+	await reset();
+	drawView();
+	const before = h.fake.copied.length;
+	await mouseView("press", editorPane().top, editorPane().left + 2);
+	await mouseView("drag", editorPane().top, editorPane().left + 10);
+	assert.equal(h.chat().selection, null);
+	await mouseView("release", editorPane().top, editorPane().left + 10);
+	await h.settle();
+	assert.equal(h.fake.copied.length, before);
+});
+
+test("PODA terminal: Backspace, Delete and Ctrl+Backspace on a conversation selection leave the editor intact", async () => {
+	const h = harness();
+	await h.say("hola");
+	await h.orchestrate({ text: "respuesta visible para seleccionar" });
+	await h.type("abc");
+	h.draw();
+	const chatPane = h.app.layout.panes.find((pane) => pane.name === "chat")!;
+	const row = chatPane.top + chatPane.rows.findIndex((candidate) => candidate.text.includes("respuesta visible")) - chatPane.first;
+	const select = async () => {
+		await h.mouse("press", row, chatPane.left + 2);
+		await h.mouse("drag", row, chatPane.left + 18);
+		assert.equal(h.chat().selection?.pane, "chat");
+	};
+	for (const key of [{ name: "backspace" }, { name: "delete" }, { name: "backspace", ctrl: true }]) {
+		await select();
+		await h.app.press(undefined, key);
+		assert.deepEqual(h.chat().editor, { text: "abc", cursor: 3 }, `${key.ctrl ? "Ctrl+" : ""}${key.name}`);
+		assert.equal(h.chat().selection, null);
+	}
+	await select();
+	await h.app.press("d", { name: "d" });
+	assert.deepEqual([h.chat().editor, h.chat().selection], [{ text: "abcd", cursor: 4 }, null], "normal typing still inserts in the editor");
+});
+
+test("PODA terminal: a secret input never copies its editor content, Ctrl+C keeps the turn, and mouse release copies nothing", async () => {
+	const secret = KEY;
+	const h = harness({ registered: true });
+	await h.say("trabaja");
+	await h.type(secret);
+	assert.equal(h.chat().secretInput, true);
+	await h.app.press("a", { name: "a", ctrl: true });
+	assert.equal(h.chat().selection?.pane, "editor");
+	const before = h.fake.copied.length;
+	await h.app.press("c", { name: "c", ctrl: true });
+	await h.settle();
+	assert.equal(h.fake.copied.length, before, "nothing was copied");
+	assert.equal(h.orchestratorCancels(), 0, "Ctrl+C did not stop the turn");
+	assert.equal(h.chat().editor.text, secret);
+	assert.equal(h.chat().selection, null);
+	assert.equal(String(h.app.state.notice ?? "").includes(secret), false, "the notice does not reveal the secret");
+
+	let chat: PodaChatState = { ...h.chat(), editor: { text: secret, cursor: secret.length }, selection: null, secretInput: false, menu: null, picker: null, viewer: null };
+	const copied: string[] = [];
+	const notices: string[] = [];
+	const conversation = new PodaConversation(
+		{
+			chat: () => chat,
+			setChat: (change) => {
+				chat = { ...chat, ...change };
+			},
+			notify: (text) => void notices.push(text),
+			openMissions: () => undefined,
+			openKeys: () => undefined,
+			quit: () => undefined,
+		},
+		{
+			agents: { list: () => AGENTS } as unknown as PodaConversationDeps["agents"],
+			orchestrator: {
+				clis: () => [],
+				send: () => {
+					throw new Error("not used");
+				},
+			},
+			info: { copy: async (text: string) => { copied.push(text); return true; } } as unknown as PodaConversationDeps["info"],
+			workingDir: "carpeta",
+			branch: null,
+			isSecret: (text) => text.includes(secret),
+			guardOk: () => true,
+		},
+	);
+	const layout = newPodaLayout();
+	renderPodaTerminal({ ...h.app.state, chat }, { width: 120, height: 30 }, layout);
+	const editorPane = layout.panes.find((pane) => pane.name === "editor")!;
+	assert.ok(editorPane);
+	chat = { ...chat, secretInput: true };
+	conversation.mouse({ kind: "press", row: editorPane.top, col: editorPane.left + 2, button: 0, shift: false }, layout);
+	conversation.mouse({ kind: "drag", row: editorPane.top, col: editorPane.left + 14, button: 0, shift: false }, layout);
+	assert.equal(chat.selection?.pane, "editor");
+	conversation.mouse({ kind: "release", row: editorPane.top, col: editorPane.left + 14, button: 0, shift: false }, layout);
+	await h.settle();
+	assert.equal(copied.length, 0, "mouse release copied nothing");
+	assert.equal(chat.selection, null);
+	assert.equal(notices.some((note) => note.includes(secret)), false, "the mouse notice does not reveal the secret");
+});
+
+test("PODA terminal: a backwards drag keeps its anchor at the end and Shift+Left extends it from the start", async () => {
+	const h = harness();
+	await h.type("abcdef");
+	h.draw();
+	const pane = h.app.layout.panes.find((candidate) => candidate.name === "editor")!;
+	await h.mouse("press", pane.top, pane.left + 6);
+	await h.mouse("drag", pane.top, pane.left + 4);
+	assert.deepEqual(h.chat().selection, { pane: "editor", anchor: 5, focus: 2 });
+	await h.mouse("release", pane.top, pane.left + 4);
+	await h.settle();
+	assert.equal(h.fake.copied.at(-1), "cde");
+	await h.app.press(undefined, { name: "left", shift: true });
+	assert.deepEqual(h.chat().selection, { pane: "editor", anchor: 5, focus: 1 });
+});
+
+test("PODA terminal: Shift+Right does not take the suggestion; only Right without Shift or Tab does", async () => {
+	const h = harness();
+	await h.say("revisa");
+	await h.orchestrate({ text: "listo" });
+	await h.insight({ recap: "hecho", suggestion: "siguiente paso", costUsd: null });
+	assert.deepEqual([h.chat().editor.text, h.chat().suggestion], ["", "siguiente paso"]);
+	await h.app.press(undefined, { name: "right", shift: true });
+	assert.deepEqual([h.chat().editor.text, h.chat().suggestion], ["", "siguiente paso"], "Shift+Right does not accept the suggestion");
+	await h.app.press(undefined, { name: "right" });
+	assert.equal(h.chat().editor.text, "siguiente paso");
+});
+
+test("PODA terminal: moving the cursor or Ctrl+A with unchanged text keeps the open menu and its index", async () => {
+	const h = harness();
+	await h.type("/");
+	assert.ok(h.chat().menu);
+	await h.app.press(undefined, { name: "down" });
+	assert.equal(h.chat().menu!.index, 1);
+	await h.app.press(undefined, { name: "left" });
+	assert.equal(h.chat().menu!.index, 1, "moving the cursor keeps the item");
+	await h.app.press("a", { name: "a", ctrl: true });
+	assert.equal(h.chat().menu!.index, 1, "Ctrl+A keeps the item");
+	assert.equal(h.chat().editor.text, "/");
+	await h.app.press(undefined, { name: "escape" });
+	await h.app.press(undefined, { name: "escape" });
+	await h.type("@");
+	assert.ok(h.chat().menu);
+	await h.app.press(undefined, { name: "down" });
+	assert.equal(h.chat().menu!.index, 1);
+	await h.app.press("a", { name: "a", ctrl: true });
+	assert.equal(h.chat().menu!.index, 1, "Ctrl+A keeps the item in the @ menu");
+	await h.app.press(undefined, { name: "left" });
+	assert.equal(h.chat().menu!.index, 1, "moving the cursor keeps the item in the @ menu");
 });

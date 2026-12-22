@@ -12,10 +12,11 @@
  * A record of each request is written to the session, where the host reads it.
  */
 import { createHash } from "node:crypto";
-import { idupiAgentPort, type PodaAgentCall } from "./agents.js";
-import { callDelegateTool, PODA_DO_TOOL, podaConversationName, podaDoTool } from "./delegate-server.js";
+import { idupiAgentPort, type PodaAgentCall, type PodaAgentPort } from "./agents.js";
+import { callDelegateTool, PODA_DO_TOOL, podaConversationName, podaDoTool, stopAllRuns, type DelegateToolOptions } from "./delegate-server.js";
 import { filePodaProjectMemory } from "./project-memory.js";
 import { filePodaDelegationLedger } from "./delegations.js";
+import { takeUserInbox } from "./user-inbox.js";
 
 export const PODA_INVENTORY_ENTRY = "poda-inventory";
 export const PODA_VIOLATION_ENTRY = "poda-violation";
@@ -363,18 +364,21 @@ function neutral(payload: unknown): unknown {
 	return copy;
 }
 
-export default function podaIduDoExtension(pi: PiApi): void {
+/** Pi gives only its own API: the port is another one in tests. */
+export default function podaIduDoExtension(pi: PiApi, _context?: unknown, port: PodaAgentPort = idupiAgentPort()): void {
 	const env = process.env;
-	const active = new Set<PodaAgentCall>();
+	const inbox = takeUserInbox(env);
 	const expectedPrompt = env.PODA_PROMPT_SHA256 ?? "";
 	const resumed = env.PODA_RESUMED === "1";
-	const options = {
-		port: idupiAgentPort(),
+	const options: DelegateToolOptions = {
+		port,
 		workingDir: env.PODA_DO_CWD || process.cwd(),
 		clean: env.PODA_DO_CLEAN !== "0",
 		parent: `poda-terminal:${env.PODA_TERMINAL_ID ?? "unknown"}:${env.PODA_TURN_ID ?? "unknown"}`,
 		floor: env.PODA_DO_FLOOR === "critico" ? ("critico" as const) : ("normal" as const),
-		active,
+		active: new Set<PodaAgentCall>(),
+		runs: new Map(),
+		closed: { value: false },
 		started: { count: 0 },
 		conversation: podaConversationName(env),
 		memory: { recent: () => filePodaProjectMemory(env.PODA_DO_CWD || process.cwd()).recent?.() ?? [], current: { cli: env.PODA_ORCH_CLI, id: env.PODA_ORCH_SESSION } },
@@ -383,6 +387,7 @@ export default function podaIduDoExtension(pi: PiApi): void {
 		answered: new Map(),
 		writing: { count: 0 },
 		ledger: filePodaDelegationLedger(),
+		...(inbox ? { inbox } : {}),
 	};
 	const doDescription = podaDoTool({ workingDir: options.workingDir }).description;
 	/** idu_do as PODA declares it: what every request must tell the model of it, word for word. */
@@ -393,18 +398,11 @@ export default function podaIduDoExtension(pi: PiApi): void {
 		description: doDescription,
 		parameters: PODA_DO_TOOL.inputSchema,
 		async execute(_id: string, params: unknown, signal?: AbortSignal) {
-			const stop = (): void => {
-				for (const call of active) call.cancel();
-			};
-			signal?.addEventListener("abort", stop, { once: true });
-			try {
-				const result = await callDelegateTool(params, options);
-				const text = result.content.map((part) => part.text).join("\n");
-				if (result.isError) throw new Error(text);
-				return { content: [{ type: "text", text }], details: {} };
-			} finally {
-				signal?.removeEventListener("abort", stop);
-			}
+			// The signal is of this call: it stops the agent that this call waits for. The rest end with the session.
+			const result = await callDelegateTool(params, options, signal ? { signal } : {});
+			const text = result.content.map((part) => part.text).join("\n");
+			if (result.isError) throw new Error(text);
+			return { content: [{ type: "text", text }], details: {} };
 		},
 	});
 	/** Why the run is not clean, from what was seen before it started. Null: nothing seen yet, which is not clean either. */
@@ -464,8 +462,6 @@ export default function podaIduDoExtension(pi: PiApi): void {
 		ctx.abort?.();
 		return neutral(event.payload);
 	});
-	pi.on("session_shutdown", () => {
-		for (const call of active) call.cancel();
-		return undefined;
-	});
+	// Pi waits for this before it leaves: until then an agent could go on alone.
+	pi.on("session_shutdown", () => stopAllRuns(options));
 }

@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
+import { redactSecretsInText } from "../../security-scan.js";
 
 export interface McpToolCallResult {
 	readonly text: string;
@@ -11,6 +12,15 @@ export interface StdioMcpClient {
 	listTools(): Promise<unknown[]>;
 	close(): void;
 }
+
+/** How long PODA's server may take to stop its agents before it is killed, while this process is still there: longer than it gives itself. */
+const SERVER_LEAVE_MS = 45_000;
+/** How long a server may take to start or to list its tools. A call has no such limit: a delegation may be long and is not cut by the clock. */
+const ANSWER_MS = 60_000;
+/** The end of what the server writes in its error output that is kept, to say why it ended. */
+const STDERR_CHARS = 2_000;
+/** After the server ended, how long its last answers are waited for: something it started may hold its output open. */
+const DRAIN_MS = 1_000;
 
 interface PendingRpc {
 	resolve(value: unknown): void;
@@ -29,11 +39,16 @@ export function createStdioMcpClient(options: {
 	readonly policy?: Record<string, string>;
 	readonly env?: Record<string, string>;
 	readonly cwd?: string;
+	/** Default: a minute to start, and another to list its tools. */
+	readonly answerMs?: number;
 }): StdioMcpClient {
 	let child: ChildProcessWithoutNullStreams | null = null;
 	let readyPromise: Promise<void> | null = null;
 	let nextId = 1;
 	const pending = new Map<number, PendingRpc>();
+	/** PODA's own server leaves by itself when its input ends, after it stopped the agents it had started. */
+	const leavesAlone = Boolean(options.serverPath) && !options.args;
+	const answerMs = options.answerMs ?? ANSWER_MS;
 	let closed = false;
 
 	const rejectAll = (reason: Error): void => {
@@ -44,7 +59,7 @@ export function createStdioMcpClient(options: {
 	const ensureStarted = (): Promise<void> => {
 		if (closed) return Promise.reject(new Error("MCP client is closed"));
 		if (readyPromise) return readyPromise;
-		readyPromise = (async () => {
+		const starting = (async () => {
 			const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
 			delete cleanEnv.PODA_CMDC_SERVER;
 			delete cleanEnv.PODA_CMDC_NODE;
@@ -59,6 +74,8 @@ export function createStdioMcpClient(options: {
 				env: cleanEnv,
 				stdio: ["pipe", "pipe", "pipe"],
 				windowsHide: true,
+				// Windows ends the children of a Node process with it, unless they are detached: the server would die before it stops its agents.
+				detached: leavesAlone,
 			});
 			child = proc;
 
@@ -80,25 +97,49 @@ export function createStdioMcpClient(options: {
 				else waiter.resolve(msg.result);
 			});
 
-			proc.on("error", (err) => {
-				readyPromise = null;
-				child = null;
-				rejectAll(err instanceof Error ? err : new Error(String(err)));
-			});
-			proc.on("close", (code) => {
-				readyPromise = null;
-				child = null;
-				rejectAll(new Error(`delegate-server exited (${code ?? "null"})`));
-			});
+			// Nobody reading it, the server would stop at its next line once the pipe is full.
+			let errors = "";
+			proc.stderr.setEncoding("utf8").on("data", (chunk: string) => void (errors = (errors + chunk).slice(-STDERR_CHARS)));
+			// Writing to a server that has just ended fails here: its end is what tells whoever waits.
+			proc.stdin.on("error", () => {});
 
-			await request("initialize", {
-				protocolVersion: "2024-11-05",
-				capabilities: {},
-				clientInfo: { name: "poda-terminal-bridge", version: "1.0.0" },
-			});
+			/** Once for each server, and only while it is the one in use: another may have taken its place. */
+			const gone = (reason: Error): void => {
+				if (child !== proc) return;
+				readyPromise = null;
+				child = null;
+				rejectAll(reason);
+			};
+			const exited = (code: number | null): void => {
+				const said = redactSecretsInText(errors.trim());
+				gone(new Error(`MCP server exited (${code ?? "null"})${said ? `: ${said}` : ""}`));
+			};
+			proc.on("error", (err) => gone(err instanceof Error ? err : new Error(String(err))));
+			proc.on("close", exited);
+			proc.on("exit", (code) => void setTimeout(() => exited(code), DRAIN_MS).unref());
+
+			try {
+				await request("initialize", {
+					protocolVersion: "2024-11-05",
+					capabilities: {},
+					clientInfo: { name: "poda-terminal-bridge", version: "1.0.0" },
+				}, answerMs);
+			} catch (err) {
+				// One that did not start is of no use: the next request starts another.
+				if (child === proc) {
+					gone(err instanceof Error ? err : new Error(String(err)));
+					proc.kill();
+				}
+				throw err;
+			}
 			notify("notifications/initialized", {});
 		})();
-		return readyPromise;
+		readyPromise = starting;
+		// Also when it could not even be launched: a failure is not kept for the next request.
+		starting.catch(() => {
+			if (readyPromise === starting) readyPromise = null;
+		});
+		return starting;
 	};
 
 	const notify = (method: string, params: Record<string, unknown>): void => {
@@ -106,14 +147,22 @@ export function createStdioMcpClient(options: {
 		child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
 	};
 
-	const request = (method: string, params: Record<string, unknown>): Promise<unknown> =>
+	/** Without `limitMs` it waits until the server answers or ends, or this client is closed. */
+	const request = (method: string, params: Record<string, unknown>, limitMs?: number): Promise<unknown> =>
 		new Promise((resolve, reject) => {
 			if (!child || !child.stdin.writable) {
 				reject(new Error("MCP server process is not running"));
 				return;
 			}
 			const id = nextId++;
-			pending.set(id, { resolve, reject });
+			const late = limitMs === undefined ? undefined : setTimeout(() => {
+				pending.delete(id);
+				reject(new Error(`MCP server did not answer ${method} in ${limitMs} ms`));
+			}, limitMs);
+			pending.set(id, {
+				resolve: (value) => (clearTimeout(late), resolve(value)),
+				reject: (reason) => (clearTimeout(late), reject(reason)),
+			});
 			child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
 		});
 
@@ -121,17 +170,26 @@ export function createStdioMcpClient(options: {
 		closed = true;
 		rejectAll(new Error("MCP client closed"));
 		if (!child) return;
-		try {
-			child.stdin.end();
-		} catch {
-			// Best effort
-		}
-		try {
-			child.kill();
-		} catch {
-			// Best effort
-		}
+		const proc = child;
 		child = null;
+		try {
+			proc.stdin.end();
+		} catch {
+			// Best effort
+		}
+		const kill = (): void => {
+			try {
+				proc.kill();
+			} catch {
+				// Best effort
+			}
+		};
+		// Killed at once, the agents of PODA's server would go on alone.
+		if (!leavesAlone) return kill();
+		setTimeout(kill, SERVER_LEAVE_MS).unref();
+		// Nothing of it holds this process meanwhile. If this one leaves first, the server goes on: it has its own limit to leave.
+		proc.unref();
+		for (const stream of [proc.stdin, proc.stdout, proc.stderr]) (stream as unknown as { unref?(): void }).unref?.();
 	};
 
 	return {
@@ -149,7 +207,7 @@ export function createStdioMcpClient(options: {
 		},
 		async listTools(): Promise<unknown[]> {
 			await ensureStarted();
-			const raw = (await request("tools/list", {})) as { tools?: unknown[] };
+			const raw = (await request("tools/list", {}, answerMs)) as { tools?: unknown[] };
 			return Array.isArray(raw.tools) ? raw.tools : [];
 		},
 		close,

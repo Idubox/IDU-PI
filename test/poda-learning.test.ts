@@ -109,8 +109,9 @@ test("learning: a run far above what is usual is pinched in its answer and in th
 	const pending = callDelegateTool({ need: "mapea todo el repositorio", agent: "explore-1" }, options);
 	await finish();
 	const answer = say(await pending);
-	assert.match(answer, /\nPODA: this run spent 5\.0× what explore runs on opencode usually spend \(40k tokens\)\. It counts against explore-1/);
-	assert.deepEqual(records.at(-1)!.labels, ["overconsumed"]);
+	assert.match(answer, /\nPODA: this run spent 5\.0× what explore runs on opencode usually spend \(40k tokens\)\. That is only noted, not held against explore-1/);
+	assert.deepEqual([records.at(-1)!.labels, records.at(-1)!.outcome], [["overconsumed"], "finished"]);
+	assert.equal(agentStandings([...past, ...records], Date.now() + 1000).get("explore-1")!.good, 6, "and it is true: it went as well as the others");
 });
 
 test("learning: an audit after work in the same screen counts its problems against that work", async () => {
@@ -156,11 +157,11 @@ test("learning: the listing says how each agent did lately and which of a role h
 	assert.match(listed, /A role alone .* picks its first slot that is available\./, "a role still goes to its first slot: what was learned is only said");
 });
 
-test("learning: work an auditor found problems in, and a pinched run, did not go well", () => {
+test("learning: work an auditor found problems in did not go well, and a pinched run did, told apart", () => {
 	const work = run("work-1", { wrote: true });
 	const standings = agentStandings([work, run("work-1"), run("work-1", { labels: ["overconsumed"] }), run("audit-1", { audited: work.runId!, defects: 3 })], NOW);
 	const standing = standings.get("work-1")!;
-	assert.deepEqual([standing.runs, standing.good, standing.defects, standing.overconsumed], [3, 1, 3, 1]);
+	assert.deepEqual([standing.runs, standing.good, standing.defects, standing.overconsumed], [3, 2, 3, 1]);
 	const twice = agentStandings([work, run("audit-1", { audited: work.runId!, defects: 3 }), run("audit-2", { audited: work.runId!, defects: 2 })], NOW);
 	assert.equal(twice.get("work-1")!.defects, 3, "two audits of the same work do not add up the same problems");
 	assert.deepEqual(bestByRole(["work-1"], standings), [], "one agent of a role is compared with nobody");

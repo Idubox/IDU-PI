@@ -11,15 +11,16 @@
  */
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { checkCliAvailable, unwrapCmdExecutable } from "../../cmdline.js";
 import { getIduHome } from "../../config-defaults.js";
 import { loadIduConfig } from "../../config.js";
+import { askStartTime, type ProcessStart } from "../../process-start.js";
 import type { PodaAgentInfo, PodaAgentReply } from "./agents.js";
 import { PODA_TERMINAL_REPO } from "./launch.js";
-import { killProcessTreeAsync, PodaLineBuffer } from "./process-kill.js";
+import { killChildTreeAsync, mayExist, PodaLineBuffer } from "./process-kill.js";
 import { CLEAN_RECIPES, initToolsOfLine, lastStepCacheTokens, lastStepTokens, opencodeCleanConfig, toolOfLine } from "./clean-clis.js";
 import { activityOfLine, thoughtLine } from "./activity.js";
 import { redactSecretsInText } from "../../security-scan.js";
@@ -27,6 +28,7 @@ import { extractSummaryOutcome } from "../../summary.js";
 import { extractUsage } from "../../usage.js";
 import { extractNativeSessionId } from "../../session-ids.js";
 import { PODA_PARENT_ENV, parentEnvNote } from "./parent-env.js";
+import { inboxEnv, type PodaInboxAddress } from "./user-inbox.js";
 
 export const PODA_CLIS = Object.freeze(["claude", "opencode", "codex", "pi", "gentle-shell", "kimi", "qwen", "antigravity", "commandcode", "mcode"] as const);
 
@@ -114,6 +116,10 @@ export interface PodaOrchestratorPort {
 		readonly terminalId?: string;
 		readonly turnId?: string;
 		readonly dataFloor?: "normal" | "critico";
+		/** Where the user's messages to this turn are left while it goes on. */
+		readonly inbox?: PodaInboxAddress;
+		/** Every line that the CLI prints, as it is: what the user wrote during the turn is known to have arrived by its receipt in one of them. */
+		readonly onLine?: (line: string) => void;
 	}): PodaOrchestratorCall;
 }
 
@@ -220,14 +226,54 @@ export interface IduDoPolicy {
 	/** The orchestrator's CLI and the session it goes on in, so that idu_do can say which conversation this is. */
 	readonly orchestratorCli?: string;
 	readonly orchestratorSession?: string | null;
+	readonly inbox?: PodaInboxAddress;
 }
 
 /** What PODA changes in Claude's environment so that it reads none of the user's CLAUDE.md. */
 const CLAUDE_CLEAN_ENV: Readonly<Record<string, string>> = { CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" };
 
-export function writeIduDoMcpConfig(dir = join(getIduHome(), "runtime", "poda-terminal"), options: IduDoPolicy = {}): string {
+const configDir = (): string => join(getIduHome(), "runtime", "poda-terminal");
+/** `mcp-idu-do-<pid of the screen>-<random>.json`. Older versions did not write the pid. */
+const CONFIG_NAME = /^mcp-idu-do-(?:(\d+)-)?[0-9a-f]{12}\.json$/;
+const OLD_CONFIG_MS = 24 * 60 * 60 * 1000;
+const REMOVE_TRIES = 10;
+const REMOVE_PAUSE_MS = 500;
+
+/** Removes the configuration of one launch. Something may hold it for a moment, so it is tried again in the background. Never throws. */
+function removeConfig(path: string, tries = REMOVE_TRIES): void {
+	try {
+		rmSync(path, { force: true });
+	} catch {
+		// The last try is the next PODA that opens.
+		if (tries > 1) setTimeout(() => removeConfig(path, tries - 1), REMOVE_PAUSE_MS).unref();
+	}
+}
+
+/**
+ * Removes the configurations that a screen could not remove: those whose screen is not there and, when the name does not say whose they
+ * are, those of more than a day ago. Only plain files with that name, in the folder itself: no link is followed. Never throws.
+ */
+export function sweepIduDoConfigs(dir = configDir()): void {
+	try {
+		if (!lstatSync(dir).isDirectory()) return;
+		for (const name of readdirSync(dir)) {
+			const found = CONFIG_NAME.exec(name);
+			if (!found) continue;
+			try {
+				const info = lstatSync(join(dir, name));
+				if (info.isFile() && (found[1] ? !mayExist(Number(found[1])) : Date.now() - info.mtimeMs > OLD_CONFIG_MS)) unlinkSync(join(dir, name));
+			} catch {
+				// Looked at again the next time PODA opens.
+			}
+		}
+	} catch {
+		// No folder: nothing was left.
+	}
+}
+
+export function writeIduDoMcpConfig(dir = configDir(), options: IduDoPolicy = {}): string {
 	mkdirSync(dir, { recursive: true });
-	const path = join(dir, `mcp-idu-do-${randomBytes(6).toString("hex")}.json`);
+	const path = join(dir, `mcp-idu-do-${process.pid}-${randomBytes(6).toString("hex")}.json`);
 	const env: Record<string, string> = {
 		PODA_DO_CWD: options.workingDir ?? process.cwd(),
 		PODA_DO_CLEAN: options.cleanSpecialists === false ? "0" : "1",
@@ -236,11 +282,12 @@ export function writeIduDoMcpConfig(dir = join(getIduHome(), "runtime", "poda-te
 		PODA_TURN_ID: options.turnId ?? "unknown",
 		PODA_ORCH_CLI: options.orchestratorCli ?? "",
 		PODA_ORCH_SESSION: options.orchestratorSession ?? "",
+		...inboxEnv(options.inbox),
 		...(process.env.IDU_HOME ? { IDU_HOME: process.env.IDU_HOME } : {}),
 		// idu_do runs in the clean Claude's environment; it puts the user's back, so that its Claude agents read the user's CLAUDE.md.
 		[PODA_PARENT_ENV]: parentEnvNote(Object.keys(CLAUDE_CLEAN_ENV), null),
 	};
-	writeFileSync(path, `${JSON.stringify({ mcpServers: { "idu-pi": { command: process.execPath, args: [join(PODA_TERMINAL_REPO, "dist", "src", "poda", "terminal", "delegate-server.js")], env } } }, null, 2)}\n`, { encoding: "utf8", flag: "wx" });
+	writeFileSync(path, `${JSON.stringify({ mcpServers: { "idu-pi": { command: process.execPath, args: [join(PODA_TERMINAL_REPO, "dist", "src", "poda", "terminal", "delegate-server.js")], env } } }, null, 2)}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
 	return path;
 }
 
@@ -338,6 +385,7 @@ const MAX_LINE_CHARS = 4_000_000;
 const STOP_DEADLINE_MS = 10_000;
 
 export function idupiOrchestratorPort(options: { readonly launcher?: (args: string[], cli: string) => { command: string; args: string[]; isShell?: boolean } } = {}): PodaOrchestratorPort {
+	sweepIduDoConfigs();
 	return {
 		clis: () => {
 			const configured = loadIduConfig().clis;
@@ -397,11 +445,20 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 			}
 			return parsePiModels(table, defaults);
 		},
-		send: ({ config, text, sessionId, workingDir, onActivity: report, cleanSpecialists, terminalId, turnId, dataFloor }) => {
+		send: ({ config, text, sessionId, workingDir, onActivity: report, cleanSpecialists, terminalId, turnId, dataFloor, inbox, onLine }) => {
 			// Everything the screen shows of the session goes through here: a key that the model repeats is hidden, whichever CLI it is.
 			const onActivity = (activity: { readonly text: string }): void => report({ text: redactSecretsInText(activity.text) });
 			const startedAt = Date.now();
 			let child: ReturnType<typeof spawn> | null = null;
+			/** When the child began, once the system says it: with its pid it tells the child from a stranger. */
+			let began: ProcessStart | null = null;
+			const learnStart = (started: ReturnType<typeof spawn>): void => {
+				if (!started.pid) return;
+				void askStartTime(started.pid).then((at) => {
+					// While it has not ended its number is its own, so the answer is about it.
+					if (started.exitCode === null && started.signalCode === null) began = at;
+				});
+			};
 			let cancelled = false;
 			let settle: ((reply: PodaOrchestratorReply) => void) | null = null;
 			const fail = (message: string): PodaOrchestratorReply => ({ ok: false, text: message, slot: config.cli, harness: config.cli, model: config.model, sessionId, durationMs: Date.now() - startedAt, tokens: null, notes: [], contextTokens: null });
@@ -414,7 +471,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					child?.unref();
 					settle?.(unconfirmed());
 				}, STOP_DEADLINE_MS).unref();
-				void killProcessTreeAsync(child?.pid);
+				void killChildTreeAsync(child, began);
 			};
 			/** A CLI opened by a recipe of clean-clis.ts: its stream is read with the readers that idu-pi already has for it. */
 			const runRecipe = (recipe: (typeof CLEAN_RECIPES)[string]): Promise<PodaOrchestratorReply> => {
@@ -426,6 +483,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					PODA_TURN_ID: turnId ?? "unknown",
 					PODA_ORCH_CLI: config.cli,
 					PODA_ORCH_SESSION: sessionId ?? "",
+					...inboxEnv(inbox),
 					...(process.env.IDU_HOME ? { IDU_HOME: process.env.IDU_HOME } : {}),
 				};
 				const configured = loadIduConfig().clis[config.cli];
@@ -448,8 +506,9 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					const end = (reply: PodaOrchestratorReply): void => {
 						if (finished) return;
 						finished = true;
-						launch.cleanup();
+						// The turn ends whatever happens to its files.
 						finish(reply);
+						launch.cleanup();
 					};
 					settle = end;
 					let stopReason: string | null = null;
@@ -460,6 +519,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					};
 					try {
 						child = spawn(cli.command, cli.args, { cwd: launch.cwd, env: { ...inherited, ...launch.env }, stdio: [launch.stdin !== undefined ? "pipe" : "ignore", "pipe", "pipe"], windowsHide: true, shell: cli.isShell, detached: process.platform !== "win32" });
+						learnStart(child);
 						if (launch.stdin !== undefined && child.stdin) child.stdin.end(launch.stdin, "utf8");
 					} catch (err) {
 						return end(fail(err instanceof Error ? err.message : String(err)));
@@ -471,6 +531,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					let lastContext: number | null = null;
 					let lastCache: number | null = null;
 					const readLine = (line: string): void => {
+						onLine?.(line);
 						stdout += `${line}\n`;
 						lastContext = lastStepTokens(line) ?? lastContext;
 						lastCache = lastStepCacheTokens(line) ?? lastCache;
@@ -538,7 +599,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 				const configured = loadIduConfig().clis[config.cli];
 				const isPi = PI_CLIS.has(config.cli);
 				// Claude reaches idu_do through an MCP server; Pi has it in its own process, from the extension.
-				const mcpConfigPath = isPi ? null : writeIduDoMcpConfig(undefined, { workingDir, cleanSpecialists, terminalId, turnId, dataFloor, orchestratorCli: config.cli, orchestratorSession: id });
+				const mcpConfigPath = isPi ? null : writeIduDoMcpConfig(undefined, { workingDir, cleanSpecialists, terminalId, turnId, dataFloor, orchestratorCli: config.cli, orchestratorSession: id, ...(inbox ? { inbox } : {}) });
 				const policy: Record<string, string> = {
 					PODA_DO_CWD: workingDir,
 					PODA_DO_CLEAN: cleanSpecialists === false ? "0" : "1",
@@ -548,13 +609,20 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					PODA_ORCH_CLI: config.cli,
 					// Claude and Pi get their session from PODA, so it is known from the first turn.
 					PODA_ORCH_SESSION: id,
+					...inboxEnv(inbox),
 					// The extension checks that the prompt that reached Pi is this one, and whether the conversation is new.
 					PODA_PROMPT_SHA256: createHash("sha256").update(text).digest("hex"),
 					PODA_RESUMED: sessionId !== null ? "1" : "0",
 				};
 				const args = isPi ? piCleanArgs({ config, text, sessionId: id, extensionPath: PODA_PI_EXTENSION }) : claudeCleanArgs({ config, text, sessionId: id, resumed: sessionId !== null, mcpConfigPath: mcpConfigPath! });
 				const readLineOf = isPi ? readPiStreamLine : readClaudeStreamLine;
-				const cli = options.launcher ? { isShell: false, ...options.launcher(args, config.cli) } : unwrapCmdExecutable(configured?.command ?? config.cli, args);
+				let cli: { command: string; args: string[]; isShell?: boolean };
+				try {
+					cli = options.launcher ? { isShell: false, ...options.launcher(args, config.cli) } : unwrapCmdExecutable(configured?.command ?? config.cli, args);
+				} catch (err) {
+					if (mcpConfigPath) removeConfig(mcpConfigPath);
+					return fail(err instanceof Error ? err.message : String(err));
+				}
 				// Nothing of idu-pi's own state goes to the orchestrator, except where its home is.
 				const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.toUpperCase().startsWith("IDU_") || name === "IDU_HOME"));
 				const state = newClaudeStreamState();
@@ -563,8 +631,9 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					const end = (reply: PodaOrchestratorReply): void => {
 						if (finished) return;
 						finished = true;
-						if (mcpConfigPath) rmSync(mcpConfigPath, { force: true });
+						// The turn ends whatever happens to its files.
 						finish(reply);
+						if (mcpConfigPath) removeConfig(mcpConfigPath);
 					};
 					settle = end;
 					let stopReason: string | null = null;
@@ -577,12 +646,14 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					};
 					try {
 						child = spawn(cli.command, cli.args, { cwd: workingDir, env: isPi ? { ...inherited, ...policy, PI_SKIP_VERSION_CHECK: "1" } : { ...inherited, ...CLAUDE_CLEAN_ENV }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: cli.isShell, detached: process.platform !== "win32" });
+						learnStart(child);
 					} catch (err) {
 						return end(fail(err instanceof Error ? err.message : String(err)));
 					}
 					const lines = new PodaLineBuffer(MAX_LINE_CHARS);
 					let errors = "";
 					const readLine = (line: string): void => {
+						onLine?.(line);
 						try {
 							const activity = readLineOf(state, line);
 							if (activity) onActivity({ text: activity });
