@@ -46,6 +46,8 @@ export interface PodaAgentInfo {
 	readonly role: string;
 	/** False: the agent can only read. */
 	readonly canWrite: boolean;
+	/** The measurable quota account behind its profile, when it has one. */
+	readonly account?: string | null;
 }
 
 export interface PodaAgentReply {
@@ -421,6 +423,7 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 				effort: effortOf(profile.effort),
 				role: inferProfileRole(slot, profile),
 				canWrite: profile.permissions === "workspace",
+				account: quotaSource(profile),
 			}));
 		},
 		// A CLI that takes PODA's own servers reads PODA's memoria instead of the user's Engram.

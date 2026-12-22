@@ -23,6 +23,7 @@ import { planPodaUpdate, podaUpdateStateText, type PodaUpdater } from "./updates
 import type { PodaMouseEvent } from "./input.js";
 import type { PodaProjectMemory } from "./project-memory.js";
 import { estimateTurnCostUsd } from "./model-catalog.js";
+import { accountOfOrchestrator, limitAccountOf, limitsPathFor, QUOTA_ACCOUNTS, quotaLimitsReport, updateQuotaLimit, type QuotaReaderDeps } from "./limits.js";
 import { editorSelectionFromPoints, selectedText, type PodaChatEntry, type PodaChatState, type PodaHeldState, type PodaHitAction, type PodaLayout, type PodaMenu, type PodaPaneName, type PodaPicker, type PodaPickerItem, type PodaPoint, type PodaSelection } from "./render.js";
 
 export interface PodaConversationKey {
@@ -65,6 +66,8 @@ export interface PodaConversationDeps {
 	readonly armario?: () => readonly ArmarioRecord[];
 	/** Where a correction of the user is written. Optional: without it, corrections are not learned. */
 	readonly delegations?: PodaDelegationLedger;
+	/** Free quota readers and limit files, injectable for tests. */
+	readonly limits?: QuotaReaderDeps;
 	readonly updates?: Pick<PodaUpdater, "feed" | "auto" | "checking" | "pending" | "state" | "item" | "check" | "setAuto" | "notes" | "preview" | "request" | "cancel" | "queued">;
 }
 
@@ -176,6 +179,7 @@ export const PODA_COMMANDS: readonly (readonly [string, string])[] = [
 	["/pr", "Pull requests abiertos en GitHub"],
 	["/copiar", "Copiar al portapapeles la última respuesta"],
 	["/uso", "Número de sesión, contexto, costo y consumo de los agentes"],
+	["/limite", "Plan, cuota restante y máximo por turno por cuenta; /limite <cuenta> <porcentaje|no>"],
 	["/aprendizaje", "Lo que PODA aprendió de las delegaciones: pellizcos, auditorías, repeticiones, cómo le va a cada agente"],
 	["/recargar", "Volver a leer flota, CLIs, cambios y agentes"],
 	["/principal", "Volver a hablar con el orquestador"],
@@ -1539,6 +1543,23 @@ export class PodaConversation {
 						`Agentes: ${chat.runs.length} desde que abriste PODA, ${working} trabajando${used ? ` · gastaron ${used}` : ""}`,
 					].join("\n"),
 				);
+			}
+			case "limite": {
+				const parts = args.trim().split(/\s+/).filter(Boolean);
+				if (parts.length === 0) {
+					return void quotaLimitsReport({ workingDir: this.deps.workingDir, agents: this.chat.agents, orchestratorAccount: accountOfOrchestrator(chat.orchestrator.cli, chat.orchestrator.model), ...(this.deps.limits ? { deps: this.deps.limits } : {}) }).then(
+						(report) => this.say("system", report),
+						(err) => this.say("error", message(err)),
+					);
+				}
+				if (parts.length !== 2) return this.say("error", "Uso: /limite, /limite <cuenta> <porcentaje> o /limite <cuenta> no");
+				const account = limitAccountOf(parts[0]!);
+				if (!account) return this.say("error", `Cuenta desconocida: ${parts[0]}. Cuentas: ${QUOTA_ACCOUNTS.join(", ")}.`);
+				const value = parts[1]!.toLowerCase();
+				const path = limitsPathFor(this.deps.limits);
+				if (value === "no") return this.say("system", updateQuotaLimit(account, null, path).message);
+				const percent = Number(value);
+				return this.say("system", updateQuotaLimit(account, percent, path).message);
 			}
 			case "recargar": {
 				try {

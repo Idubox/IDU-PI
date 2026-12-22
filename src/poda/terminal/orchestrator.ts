@@ -27,6 +27,7 @@ import { redactSecretsInText } from "../../security-scan.js";
 import { extractSummaryOutcome } from "../../summary.js";
 import { extractUsage } from "../../usage.js";
 import { accountInput, accountOutput, tokenAccount } from "./token-accounting.js";
+import { accountOfOrchestrator } from "./limits.js";
 import { extractNativeSessionId } from "../../session-ids.js";
 import { PODA_PARENT_ENV, parentEnvNote } from "./parent-env.js";
 import { inboxEnv, type PodaInboxAddress } from "./user-inbox.js";
@@ -233,6 +234,8 @@ export interface IduDoPolicy {
 	readonly inbox?: PodaInboxAddress;
 	/** Exact slots the user named in the turn message. */
 	readonly namedSlots?: readonly string[];
+	/** The quota account the orchestrator itself consumes. Only its name. */
+	readonly orchestratorAccount?: string | null;
 }
 
 const namedSlotsValue = (slots: readonly string[] | undefined): string =>
@@ -294,6 +297,7 @@ export function writeIduDoMcpConfig(dir = configDir(), options: IduDoPolicy = {}
 		PODA_TURN_ID: options.turnId ?? "unknown",
 		PODA_ORCH_CLI: options.orchestratorCli ?? "",
 		PODA_ORCH_SESSION: options.orchestratorSession ?? "",
+		PODA_ORCH_ACCOUNT: options.orchestratorAccount ?? "",
 		PODA_DO_NAMED_SLOTS: namedSlotsValue(options.namedSlots),
 		...inboxEnv(options.inbox),
 		...(process.env.IDU_HOME ? { IDU_HOME: process.env.IDU_HOME } : {}),
@@ -501,6 +505,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					PODA_TURN_ID: turnId ?? "unknown",
 					PODA_ORCH_CLI: config.cli,
 					PODA_ORCH_SESSION: sessionId ?? "",
+					PODA_ORCH_ACCOUNT: accountOfOrchestrator(config.cli, config.model) ?? "",
 					PODA_DO_NAMED_SLOTS: namedSlotsValue(namedSlots),
 					...inboxEnv(inbox),
 					...(process.env.IDU_HOME ? { IDU_HOME: process.env.IDU_HOME } : {}),
@@ -621,7 +626,8 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 				const configured = loadIduConfig().clis[config.cli];
 				const isPi = PI_CLIS.has(config.cli);
 				// Claude reaches idu_do through an MCP server; Pi has it in its own process, from the extension.
-				const mcpConfigPath = isPi ? null : writeIduDoMcpConfig(undefined, { workingDir, cleanSpecialists, terminalId, turnId, dataFloor, orchestratorCli: config.cli, orchestratorSession: id, ...(inbox ? { inbox } : {}), ...(namedSlots ? { namedSlots } : {}) });
+				const orchestratorAccount = accountOfOrchestrator(config.cli, config.model);
+				const mcpConfigPath = isPi ? null : writeIduDoMcpConfig(undefined, { workingDir, cleanSpecialists, terminalId, turnId, dataFloor, orchestratorCli: config.cli, orchestratorSession: id, ...(orchestratorAccount ? { orchestratorAccount } : {}), ...(inbox ? { inbox } : {}), ...(namedSlots ? { namedSlots } : {}) });
 				const policy: Record<string, string> = {
 					PODA_DO_CWD: workingDir,
 					PODA_DO_CLEAN: cleanSpecialists === false ? "0" : "1",
@@ -631,6 +637,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					PODA_ORCH_CLI: config.cli,
 					// Claude and Pi get their session from PODA, so it is known from the first turn.
 					PODA_ORCH_SESSION: id,
+					PODA_ORCH_ACCOUNT: orchestratorAccount ?? "",
 					PODA_DO_NAMED_SLOTS: namedSlotsValue(namedSlots),
 					...inboxEnv(inbox),
 					// The extension checks that the prompt that reached Pi is this one, and whether the conversation is new.

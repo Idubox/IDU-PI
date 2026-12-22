@@ -29,6 +29,7 @@ import { recursiveDeleteWarnings } from "./delete-warning.js";
 import { agentRun, describeRun, type AgentRun } from "./agent-runs.js";
 import { restoreParentEnv } from "./parent-env.js";
 import { accountWork, formatTokenAccount, type TokenAccount } from "./token-accounting.js";
+import { accountOfAgent, checkAccountLimit, measureDelegation, orchestratorAccountFromEnv, quotaAccountLines, type QuotaReaderDeps } from "./limits.js";
 
 export const PODA_DO_TOOL = Object.freeze({
 	name: "idu_do",
@@ -175,6 +176,12 @@ export interface DelegateToolOptions {
 	readonly inbox?: PodaUserInbox;
 	/** Exact slots the user named in this turn's message, carried by PODA_DO_NAMED_SLOTS. */
 	readonly namedSlots?: readonly string[];
+	/** Free quota readers and limit files, injectable for tests. */
+	readonly limits?: QuotaReaderDeps;
+	/** Percentage points spent this turn per account, when the caller keeps it. */
+	readonly accountSpend?: Map<string, number>;
+	/** The account the orchestrator itself consumes, to mark shared slots in the listing. */
+	readonly orchestratorAccount?: string | null;
 }
 
 /** The data floor now: a message of the user can raise it while the turn goes on, never lower it. */
@@ -201,6 +208,8 @@ interface TableStatus {
 	readonly left?: number;
 	/** How each agent did lately, from PODA's record. */
 	readonly standings?: ReadonlyMap<string, PodaAgentStanding>;
+	/** One brief line per account with measurable quota. */
+	readonly accountLines?: readonly string[];
 }
 
 /** The recent record, or nothing. Never throws. */
@@ -212,20 +221,32 @@ function pastOf(options: DelegateToolOptions): readonly PodaDelegationRecord[] {
 	}
 }
 
-/** What the fleet can take now, as PODA knows it. Never throws and never waits long. */
-async function statusOf(options: DelegateToolOptions): Promise<TableStatus> {
-	let problems: ReadonlyMap<string, { readonly reason: string; readonly blocks: boolean }> = new Map();
-	try {
-		problems = (await options.port.availability?.(options.workingDir)) ?? new Map();
-	} catch {
-		// Unknown: the listing says nothing about quota.
+const fallbackAccountSpend = new WeakMap<DelegateToolOptions, Map<string, number>>();
+function accountSpendOf(options: DelegateToolOptions): Map<string, number> {
+	if (options.accountSpend) return options.accountSpend;
+	let map = fallbackAccountSpend.get(options);
+	if (!map) {
+		map = new Map();
+		fallbackAccountSpend.set(options, map);
 	}
+	return map;
+}
+
+/** What the fleet can take now, as PODA knows it. Never throws and never waits long. */
+async function statusOf(options: DelegateToolOptions, agents: readonly PodaAgentInfo[] = []): Promise<TableStatus> {
+	const orchestratorAccount = options.orchestratorAccount ?? orchestratorAccountFromEnv();
+	const [readProblems, accountLines] = await Promise.all([
+		Promise.resolve(options.port.availability?.(options.workingDir)).catch(() => new Map<string, { readonly reason: string; readonly blocks: boolean }>()),
+		quotaAccountLines(agents, { orchestratorAccount, ...(options.limits ? { deps: options.limits } : {}) }).catch(() => [] as string[]),
+	]);
+	const problems: ReadonlyMap<string, { readonly reason: string; readonly blocks: boolean }> = readProblems ?? new Map();
 	const past = pastOf(options);
 	return {
 		problems,
 		...(options.busy ? { busy: options.busy } : {}),
 		left: Math.max(0, MAX_PER_TURN - (options.started?.count ?? 0)),
 		...(past.length ? { standings: agentStandings(past, Date.now()) } : {}),
+		...(accountLines.length ? { accountLines } : {}),
 	};
 }
 
@@ -288,6 +309,7 @@ function agentTable(agents: readonly PodaAgentInfo[], port?: PodaAgentPort, stat
 		...(status.left !== undefined ? [`This turn can still start ${status.left} of ${MAX_PER_TURN} delegations, at most ${MAX_AT_ONCE} at once.`] : []),
 		"Agents (slot, CLI, model, what it can do):",
 		...agents.map((agent) => `${agent.slot.padEnd(11)} ${agent.harness.padEnd(12)} ${agent.model}${agent.effort ? ` · ${agent.effort}` : ""} · ${agent.canWrite ? "writes" : "reads"}${state(agent.slot)}`),
+		...(status.accountLines ?? []),
 		"A role alone (work, audit, explore, design, arch, consult) picks its first slot that is available.",
 		...(best.length ? ["Learned from earlier delegations (yours to weigh, nothing is changed by it):", ...best] : []),
 		...(port ? armarioTable(agents, port) : []),
@@ -842,7 +864,7 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	if (!agentRef) {
 		const recall = need ? recallFor(need, options) : null;
 		if (recall && options.recalled) options.recalled.at ??= Date.now();
-		const status = await statusOf(options);
+		const status = await statusOf(options, agents);
 		return text(
 			[`Project: ${options.workingDir}`, ...projectSnapshot(options.workingDir), ...(options.conversation ? [`This conversation: ${options.conversation}`] : []), ...(recall ? ["", recall] : []), "", agentTable(agents, options.clean ? options.port : undefined, status)].join("\n"),
 		);
@@ -1177,6 +1199,32 @@ async function runAgent(params: {
 		if (left > 0) busy?.set(agent.slot, left);
 		else busy?.delete(agent.slot);
 	};
+	// Unit tests without an injected reader keep the exact start order: no real home is read there anyway.
+	const account = process.env.NODE_TEST_CONTEXT && !options.limits?.readQuota ? null : accountOfAgent(agent);
+	const accountSpend = accountSpendOf(options);
+	let beforeQuota: Awaited<ReturnType<typeof checkAccountLimit>>["before"] = null;
+	let limitNote = "";
+	if (account) {
+		try {
+			const check = await checkAccountLimit({
+				account,
+				slot: agent.slot,
+				agents: params.agents,
+				...(options.namedSlots ? { namedSlots: options.namedSlots } : {}),
+				...(options.limits ? { deps: options.limits } : {}),
+				accountSpend,
+			});
+			beforeQuota = check.before;
+			if (check.blocked && check.message) {
+				release();
+				params.unstarted();
+				return text(check.message, true);
+			}
+			if (check.unreadable) limitNote = check.unreadable;
+		} catch {
+			// Reading quota never blocks a run when it cannot answer.
+		}
+	}
 
 	let call: PodaAgentCall;
 	try {
@@ -1233,6 +1281,20 @@ async function runAgent(params: {
 	};
 	try {
 		const reply = await call.done;
+		if (account && beforeQuota) {
+			try {
+				await measureDelegation({
+					slot: agent.slot,
+					account,
+					harness: reply.harness || agent.harness,
+					before: beforeQuota,
+					...(options.limits ? { deps: options.limits } : {}),
+					accountSpend,
+				});
+			} catch {
+				// A measurement that fails is not a measurement.
+			}
+		}
 		// An agent that ended by itself before the stop reached it gave its answer. A stop that nobody confirmed is never told as one.
 		// One that failed as it started, and that idu-pi could not end, counts as such without anyone having asked for its stop.
 		run.stoppedByUser = reply.stoppedBy === "user";
@@ -1249,6 +1311,8 @@ async function runAgent(params: {
 		// idu-pi gave the run to another agent: the orchestrator learns it here, and the record says who really worked.
 		if (reply.ranSlot && reply.ranSlot !== found.agent.slot) labels.push("rerouted");
 		head = headOf(reply);
+		if (limitNote) head += `
+PODA: ${limitNote}.`;
 		for (const note of notes) head += `\nidu-pi: ${note}`;
 		const learnedHere = learnFromPast({ options, agent, reply, startedMs, need, writerBusy: params.writerBusy, finished: ended === "finished" });
 		labels.push(...learnedHere.labels);
@@ -1473,7 +1537,7 @@ export function podaConversationName(env: NodeJS.ProcessEnv): string {
 
 /** The loop of the server: one JSON object a line, in and out. Resolves when the input is over and its agents were stopped, or its limit passed. */
 export function runDelegateServer(io: { readonly input: NodeJS.ReadableStream; readonly output: NodeJS.WritableStream; readonly options: DelegateToolOptions }): Promise<void> {
-	const options: DelegateToolOptions = { ...io.options, active: new Set<PodaAgentCall>(), runs: new Map(), started: { count: 0 }, recalled: { at: null, needs: new Map<string, number>() }, busy: new Map(), answered: new Map(), closed: { value: false }, writing: { count: 0 } };
+	const options: DelegateToolOptions = { ...io.options, active: new Set<PodaAgentCall>(), runs: new Map(), started: { count: 0 }, recalled: { at: null, needs: new Map<string, number>() }, busy: new Map(), answered: new Map(), closed: { value: false }, writing: { count: 0 }, accountSpend: io.options.accountSpend ?? new Map<string, number>() };
 	const send = (message: object, left?: (err?: Error | null) => void): void => void io.output.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`, left);
 	// The orchestrator may be gone while an agent is still being stopped: an answer that nobody reads must not end the server.
 	io.output.on("error", () => {});
