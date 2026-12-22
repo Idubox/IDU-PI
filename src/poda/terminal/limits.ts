@@ -6,7 +6,7 @@
  */
 import { join } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
-import { readJsonFile, writeJsonAtomic } from "../../json-file.js";
+import { QUOTA_CACHE_PATH, readJsonFile, writeJsonAtomic } from "../../json-file.js";
 import { readClaudeLocalPlan, readClaudeOAuthQuota, readCodexLocalPlan, readHarnessQuota } from "../../quota.js";
 import { canonicalHarnessName } from "../../session-policy.js";
 import { quotaSource } from "../../slot-availability.js";
@@ -231,6 +231,63 @@ export function quotaWindowViews(snapshot: QuotaSnapshot | null): QuotaWindowVie
 		}
 	}
 	return views;
+}
+
+/** Compact quota reading of one account, for the turn ledger. Only percentages and the time of the reading. */
+export interface PodaQuotaReading {
+	readonly at: string;
+	readonly windows: Readonly<Record<string, number | null>>;
+}
+
+/** The reading as it is kept in a turn record; null when the snapshot said nothing usable. */
+export function quotaReadingOf(snapshot: QuotaSnapshot | null | undefined): PodaQuotaReading | null {
+	if (!snapshot || snapshot.unknownReason) return null;
+	if (typeof snapshot.capturedAt !== "string" || !Number.isFinite(Date.parse(snapshot.capturedAt))) return null;
+	const views = quotaWindowViews(snapshot);
+	if (views.length === 0) return null;
+	const multi = new Set(views.map((view) => view.meter)).size > 1;
+	const windows: Record<string, number | null> = {};
+	for (const view of views) {
+		const key = multi ? `${view.meter}.${view.window}` : view.window;
+		windows[key] = Math.round(view.remainingPercent * 10) / 10;
+	}
+	return { at: snapshot.capturedAt, windows };
+}
+
+/** Whether a reading was taken fresh around `atMs` (no more than a minute old, never from the future). */
+export function freshQuotaReading(reading: PodaQuotaReading | null | undefined, atMs: number, maxAgeMs = SAMPLE_MAX_AGE_MS): boolean {
+	if (!reading) return false;
+	const captured = Date.parse(reading.at);
+	if (!Number.isFinite(captured)) return false;
+	const age = atMs - captured;
+	return age >= 0 && age <= maxAgeMs;
+}
+
+/**
+ * The last reading of an account that is already in PODA's quota cache (written by limits.ts or info.ts):
+ * a file read only, never a new network read. Null in unit tests without an explicit path.
+ */
+export function cachedQuotaReading(accountRaw: string, options: { readonly cachePath?: string } = {}): PodaQuotaReading | null {
+	const account = limitAccountOf(accountRaw);
+	if (!account) return null;
+	const cachePath = options.cachePath ?? (process.env.NODE_TEST_CONTEXT ? null : QUOTA_CACHE_PATH);
+	if (!cachePath) return null;
+	const file = readJsonFile<{ readonly version?: unknown; readonly snapshots?: unknown }>(cachePath);
+	if (!file || file.version !== 1 || !Array.isArray(file.snapshots)) return null;
+	let best: QuotaSnapshot | null = null;
+	let bestAt = Number.NEGATIVE_INFINITY;
+	for (const raw of file.snapshots) {
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+		const snapshot = raw as QuotaSnapshot;
+		if (snapshot.unknownReason || typeof snapshot.harness !== "string") continue;
+		const harness = limitAccountOf(snapshot.harness) ?? snapshot.harness;
+		if (harness !== account) continue;
+		const at = Date.parse(snapshot.capturedAt);
+		if (!Number.isFinite(at) || at <= bestAt) continue;
+		best = snapshot;
+		bestAt = at;
+	}
+	return quotaReadingOf(best);
 }
 
 const SHORT_WINDOW = /^(?:5h|session)$|5\s*h|five[\s-]*hour|session/i;

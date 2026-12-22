@@ -34,7 +34,7 @@ import {
 } from "./session-policy.js";
 import { aliasToUuid, findOwnerSessionEntry, getSessionKey, isUuid } from "./session-ids.js";
 import { describeOutcome, extractCleanSummary, extractSummaryOutcome } from "./summary.js";
-import { buildWorkerArgs, checkCliAvailable, unwrapCmdExecutable } from "./cmdline.js";
+import { buildWorkerArgs, checkCliAvailable, findPiMcpAdapterPath, unwrapCmdExecutable } from "./cmdline.js";
 import { extractUsage } from "./usage.js";
 import { redactSecretsInText } from "./security-scan.js";
 import {
@@ -553,6 +553,16 @@ export class CrossCliProcessManager {
 				throw new Error(missing.refusal);
 			}
 			if (missing.note) console.error(`[info] ${missing.note}`);
+			if (
+				capsule.mcpConfigPath &&
+				(canonicalHarness === "pi" || canonicalHarness === "gentle-shell") &&
+				!findPiMcpAdapterPath()
+			) {
+				const servers = capsule.manifest.resolvedMcps;
+				console.error(
+					`[info] pi-mcp-adapter no está instalado: ${canonicalHarness} empieza sin ${servers.length ? servers.join(", ") : "los MCP de la cápsula"} (--no-mcp).`,
+				);
+			}
 		}
 
 		let readOnlyEngramMcpPath: string | undefined;

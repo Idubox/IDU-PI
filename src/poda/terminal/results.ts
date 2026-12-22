@@ -5,6 +5,9 @@
 import type { ArmarioRecord } from "./armario.js";
 import { outcomeOf, type PodaDelegationRecord } from "./delegations.js";
 import { agentStandings, DAY_MS, defectsByRun, median, MIN_START_FAILURES_TO_SAY, ranSlotOf, shortTokens, spentBy, verifiedRuns } from "./learning.js";
+import { accountInput, accountWork } from "./token-accounting.js";
+
+export { turnTotals } from "./turn-usage.js";
 
 const WINDOW_DAYS = 7;
 const WINDOW_MS = WINDOW_DAYS * DAY_MS;
@@ -77,6 +80,50 @@ function shortDuration(ms: number): string {
 	if (minutes < 60) return `${Math.round(minutes)} min`;
 	const hours = minutes / 60;
 	return `${hours >= 10 ? Math.round(hours) : Number(hours.toFixed(1))} h`;
+}
+
+/** Token count in Spanish: 38k, 2,1M. */
+function shortTurnTokens(value: number): string {
+	if (Math.round(value / 1_000) >= 1_000) return `${(value / 1_000_000).toFixed(1).replace(".", ",").replace(/,0$/, "")}M`;
+	if (value >= 1_000) return `${Math.round(value / 1_000)}k`;
+	return String(Math.round(value));
+}
+
+const usdEs = (value: number): string => `~$${value.toFixed(2).replace(".", ",")}`;
+
+interface TurnView {
+	readonly work: number | null;
+	readonly cache: number | null;
+	readonly start: number | null;
+	readonly waitShare: number | null;
+	readonly cost: number | null;
+}
+
+function sumTurnValues(values: readonly (number | null)[]): number | null {
+	const known = values.filter((value): value is number => value !== null && Number.isFinite(value));
+	return known.length === 0 ? null : known.reduce((sum, value) => sum + value, 0);
+}
+
+function turnViewOf(record: PodaDelegationRecord): TurnView | null {
+	if (record.kind !== "turn" || !record.turn?.usage) return null;
+	const usage = record.turn.usage;
+	const account = usage.account;
+	const work = account ? accountWork(account) : null;
+	const cache = account ? account.cacheRead : null;
+	const start = usage.start?.total ?? null;
+	const cost = account?.costUsd ?? null;
+	let waitShare: number | null = null;
+	if (account && usage.waiting) {
+		const input = accountInput(account);
+		const waited = sumTurnValues([usage.waiting.newInput, usage.waiting.cacheRead, usage.waiting.cacheWrite]);
+		if (input !== null && waited !== null && input > 0) waitShare = waited / input;
+	}
+	return { work, cache, start, waitShare, cost };
+}
+
+function turnAverage(views: readonly TurnView[], key: keyof TurnView): number | null {
+	const values = views.map((view) => view[key]).filter((value): value is number => value !== null && Number.isFinite(value));
+	return values.length >= MIN_CASES ? values.reduce((sum, value) => sum + value, 0) / values.length : null;
 }
 
 const directOf = (record: PodaDelegationRecord): unknown => (record as { readonly direct?: unknown }).direct;
@@ -199,6 +246,40 @@ export function resultsSummary(history: readonly PodaDelegationRecord[], armario
 	const edits = directChanges(current);
 	efficiency.push(`${edits} ${edits === 1 ? "cambio hecho" : "cambios hechos"} por el orquestador sin agente`);
 
+	// Orquestador: only when there is data from turn records; each figure needs three cases and the previous week in brackets.
+	const currentTurns = current.filter((record) => record.kind === "turn" && record.turn !== undefined);
+	const currentViews = currentTurns.map(turnViewOf).filter((view): view is TurnView => view !== null);
+	const measuredTurns = currentViews.filter((view) => view.work !== null || view.cache !== null || view.start !== null || view.waitShare !== null || view.cost !== null);
+	const orchestrator: string[] = [];
+	if (measuredTurns.length > 0) {
+		const previousViews = previous.map(turnViewOf).filter((view): view is TurnView => view !== null);
+		const work = turnAverage(measuredTurns, "work");
+		const cache = turnAverage(measuredTurns, "cache");
+		const start = turnAverage(measuredTurns, "start");
+		const wait = turnAverage(measuredTurns, "waitShare");
+		const cost = turnAverage(measuredTurns, "cost");
+		const prevWork = turnAverage(previousViews, "work");
+		const prevCache = turnAverage(previousViews, "cache");
+		const prevStart = turnAverage(previousViews, "start");
+		const prevWait = turnAverage(previousViews, "waitShare");
+		const prevCost = turnAverage(previousViews, "cost");
+		const count = currentTurns.length;
+		const parts: string[] = [`${count} ${count === 1 ? "turno" : "turnos"}`];
+		if (work !== null && cache !== null) {
+			const before = prevWork !== null && prevCache !== null ? `${shortTurnTokens(Math.round(prevWork))} tokens y ${shortTurnTokens(Math.round(prevCache))} de caché` : "pocos datos";
+			parts.push(`${shortTurnTokens(Math.round(work))} tokens de trabajo y ${shortTurnTokens(Math.round(cache))} de caché por turno (${before})`);
+		} else {
+			parts.push("pocos datos");
+		}
+		if (start !== null) parts.push(`arranca con ${shortTurnTokens(Math.round(start))} (${prevStart !== null ? shortTurnTokens(Math.round(prevStart)) : "pocos datos"})`);
+		else parts.push("arranca con pocos datos");
+		if (wait !== null) parts.push(`esperar costó ${Math.round(wait * 100)} % de su entrada (${prevWait !== null ? `${Math.round(prevWait * 100)} %` : "pocos datos"})`);
+		else parts.push("esperar: pocos datos");
+		if (cost !== null) parts.push(`${usdEs(cost)} API por turno (${prevCost !== null ? usdEs(prevCost) : "pocos datos"})`);
+		else parts.push("costo API: pocos datos");
+		orchestrator.push(...wrapped("Orquestador ", parts.join(" · ")));
+	}
+
 	// Eficacia: finished over runs that started and whose end is known; the rest are said apart, never as failures.
 	const efficacy: string[] = [];
 	if (cur.startedKnown >= MIN_CASES) {
@@ -277,6 +358,7 @@ export function resultsSummary(history: readonly PodaDelegationRecord[], armario
 	return [
 		`RESULTADOS · últimos ${WINDOW_DAYS} días (entre paréntesis, los ${WINDOW_DAYS} anteriores)`,
 		...wrapped("Eficiencia  ", efficiency.join(" · ")),
+		...orchestrator,
 		...wrapped("Eficacia    ", efficacy.join(" · ")),
 		...wrapped("Calidad     ", quality.join(" · ")),
 		...wrapped("Mochila     ", mochila.join(" · ")),

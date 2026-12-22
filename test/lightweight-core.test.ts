@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import { buildWorkerArgs } from "../src/cmdline.js";
 import { buildWorkerSpawnEnv } from "../src/runner.js";
@@ -642,16 +642,22 @@ test("Universal Engram read-only harness enforcement covers Pi, Gentle Shell, Co
 		writeFileSync(noEngramMcp, JSON.stringify({ mcpServers: { codegraph: { command: "codegraph" } } }), "utf8");
 		assert.equal(buildPiReadOnlyEngramMcpConfig({ sourceMcpPath: noEngramMcp, iduHome }), null);
 
-		// Pi CLI args include --mcp-config and --exclude-tools by default, lifted by allowEngramWrite
+		// Pi CLI args include -e <adapter> and --mcp-config when the adapter is installed, lifted by allowEngramWrite
+		const adapterPath = join(home, ".pi", "agent", "npm", "node_modules", "pi-mcp-adapter", "index.ts");
+		mkdirSync(dirname(adapterPath), { recursive: true });
+		writeFileSync(adapterPath, "// fake pi-mcp-adapter entry\n", "utf8");
 		const piProfile: IduProfile = { harness: "pi", provider: "nan", model: "deepseek-v4-flash" };
 		const piArgs = buildWorkerArgs(piProfile, "Explore repo", [], mockConfig, {
+			homeDir: home,
 			readOnlyEngramMcpPath: generatedPiMcp!,
 		}).args;
+		assert.equal(piArgs[piArgs.indexOf("-e") + 1], adapterPath);
 		assert.equal(piArgs[piArgs.indexOf("--mcp-config") + 1], generatedPiMcp);
 		assert.equal(piArgs[piArgs.indexOf("--exclude-tools") + 1], buildPiExcludedEngramTools());
 		assert.ok(piArgs[piArgs.indexOf("--exclude-tools") + 1].includes("engram_mem_save"));
 
 		const piWriteArgs = buildWorkerArgs(piProfile, "Explore repo", [], mockConfig, {
+			homeDir: home,
 			allowEngramWrite: true,
 			readOnlyEngramMcpPath: generatedPiMcp!,
 		}).args;

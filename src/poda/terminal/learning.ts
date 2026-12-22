@@ -730,6 +730,7 @@ function armarioShadowLines(armario: readonly ArmarioRecord[]): string[] {
 /** What PODA learned lately, as /aprendizaje says it. */
 export function learningSummary(history: readonly PodaDelegationRecord[], nowMs: number, armario: readonly ArmarioRecord[] = []): string {
 	const lately = history.filter((record) => {
+		if (record.kind === "turn") return false;
 		const age = nowMs - Date.parse(record.at);
 		return age >= 0 && age <= LATELY_DAYS * DAY_MS;
 	});

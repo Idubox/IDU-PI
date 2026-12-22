@@ -15,21 +15,21 @@ import { listArmarioInstructions } from "./armario-broker.js";
 import { mochilaSummary, readMochila, removeMochilaItem, userMessageSources } from "./mochila.js";
 import { getIduHome } from "../../config-defaults.js";
 import { redactSecretsInText } from "../../security-scan.js";
-import { outcomeOf, type PodaDelegationLedger, type PodaDelegationRecord } from "./delegations.js";
+import { outcomeOf, type PodaDelegationLedger, type PodaDelegationRecord, type PodaTurnRecord } from "./delegations.js";
 import { isCorrection } from "./intent.js";
 import { randomBytes } from "node:crypto";
 import { detectDataFloor } from "../../data-tiers.js";
 import { SPLASH_BOB_MS, SPLASH_MS } from "./duck.js";
 import { EMPTY_PODA_EDITOR, editPodaInput, parsePodaChatInput, podaTypedText, type PodaEditorRange } from "./chat.js";
 import type { PodaInfoPort } from "./info.js";
-import { PODA_CLIS, PODA_CLI_REFUSALS, PODA_DEFAULT_ORCHESTRATOR, type PodaOrchestratorCall, type PodaOrchestratorPort, podaEffortsFor, podaModelsFor } from "./orchestrator.js";
+import { PODA_CLIS, PODA_CLI_REFUSALS, PODA_DEFAULT_ORCHESTRATOR, type PodaOrchestratorCall, type PodaOrchestratorPort, type PodaOrchestratorReply, podaEffortsFor, podaModelsFor } from "./orchestrator.js";
 import type { PodaInsightCall, PodaInsightPort } from "./insight.js";
 import { planPodaUpdate, podaUpdateStateText, type PodaUpdater } from "./updates.js";
 import type { PodaMouseEvent } from "./input.js";
 import { trimSessionMessages, type PodaProjectMemory } from "./project-memory.js";
 import { estimateTurnCostUsd } from "./model-catalog.js";
 import { approveTest, approvedScripts, isManosOn, readPackageScripts, setManos } from "./manos.js";
-import { accountOfOrchestrator, limitAccountOf, limitsPathFor, QUOTA_ACCOUNTS, quotaLimitsReport, updateQuotaLimit, type QuotaReaderDeps } from "./limits.js";
+import { accountOfOrchestrator, freshQuotaReading, limitAccountOf, limitsPathFor, QUOTA_ACCOUNTS, quotaLimitsReport, updateQuotaLimit, type PodaQuotaReading, type QuotaReaderDeps } from "./limits.js";
 import { editorSelectionFromPoints, selectedText, type PodaChatEntry, type PodaChatState, type PodaHeldState, type PodaHitAction, type PodaLayout, type PodaMenu, type PodaPaneName, type PodaPicker, type PodaPickerItem, type PodaPoint, type PodaProgress, type PodaSelection } from "./render.js";
 
 export interface PodaConversationKey {
@@ -2078,17 +2078,78 @@ export class PodaConversation {
 		}
 	}
 
+	/** Last quota reading PODA already made for the orchestrator's account; never asks the network. */
+	private quotaReading(account: string | null): PodaQuotaReading | null {
+		if (!account) return null;
+		try {
+			return this.deps.info.quotaReading?.(account) ?? null;
+		} catch {
+			return null;
+		}
+	}
+
+	private freshQuotaAt(account: string | null, atMs: number): PodaQuotaReading | null {
+		const reading = this.quotaReading(account);
+		return reading && freshQuotaReading(reading, atMs) ? reading : null;
+	}
+
+	/** One `turn` record per finished orchestrator turn, whatever its end. A failed write never breaks the turn. */
+	private recordTurn(params: {
+		readonly parent: string;
+		readonly config: PodaChatState["orchestrator"];
+		readonly reply: PodaOrchestratorReply;
+		readonly resumed: boolean;
+		readonly before: PodaQuotaReading | null;
+		readonly cancelled: boolean;
+		readonly startedAt: number;
+	}): void {
+		const ledger = this.deps.delegations;
+		if (!ledger) return;
+		try {
+			const account = accountOfOrchestrator(params.config.cli, params.config.model);
+			const afterRaw = this.quotaReading(account);
+			const endedAt = Date.now();
+			const afterAt = afterRaw ? Date.parse(afterRaw.at) : Number.NaN;
+			const after =
+				afterRaw && freshQuotaReading(afterRaw, endedAt) && afterAt >= params.startedAt && (params.before === null || afterAt > Date.parse(params.before.at))
+					? afterRaw
+					: null;
+			const usage = params.reply.turnUsage ?? null;
+			const quota = params.before || after ? { before: params.before, after } : null;
+			const reportedMs = params.reply.durationMs;
+			const wallMs = typeof reportedMs === "number" && Number.isFinite(reportedMs) && reportedMs > 0 ? reportedMs : Math.max(0, endedAt - params.startedAt);
+			const turn: PodaTurnRecord = {
+				cli: params.config.cli,
+				model: params.config.model,
+				effort: params.config.effort,
+				ok: params.reply.ok === true,
+				cancelled: params.cancelled,
+				violation: params.reply.violation === true,
+				resumed: usage?.resumed ?? params.resumed,
+				wallMs,
+				usage,
+				quota,
+			};
+			ledger.record({ v: 1, at: new Date().toISOString(), kind: "turn", parent: params.parent, asked: "", slot: null, words: [], needHash: "", files: 0, labels: [], turn });
+		} catch {
+			// A record lost is better than a turn lost.
+		}
+	}
+
 	private askOrchestrator(text: string): void {
 		const config = this.chat.orchestrator;
 		const generation = this.generation;
 		this.noteCorrection(text);
 		const turnId = String(++this.turn);
 		this.currentTurn = turnId;
-		this.lastOrchestratorTurn = { parent: `poda-terminal:${this.terminalId}:${turnId}`, epoch: this.conversationEpoch };
+		const parent = `poda-terminal:${this.terminalId}:${turnId}`;
+		this.lastOrchestratorTurn = { parent, epoch: this.conversationEpoch };
 		const live = { turnId, outbox: new PodaTurnOutbox() };
 		this.live = live;
 		// Anything the user said that asks for paid models only holds for what the orchestrator delegates afterwards.
 		const startedAt = Date.now();
+		const resumed = this.orchestratorSession !== null;
+		const beforeQuota = this.freshQuotaAt(accountOfOrchestrator(config.cli, config.model), startedAt);
 		this.orchestratorProgress = null;
 		this.host.setChat({ pending: { slot: config.cli, startedAt, bytes: 0 }, progress: null });
 		this.refreshProgress(startedAt);
@@ -2121,6 +2182,8 @@ export class PodaConversation {
 			.catch((err) => ({ ok: false, text: message(err), slot: config.cli, harness: config.cli, model: config.model, sessionId: null, durationMs: 0, tokens: null, notes: [] as string[], contextTokens: null, contextLimit: null, modelId: null, cacheTokens: null as number | null, costUsd: null as number | null }))
 			.then((reply) => {
 				this.call = null;
+				const violated = "violation" in reply && reply.violation === true;
+				this.recordTurn({ parent, config, reply, resumed, before: beforeQuota, cancelled: this.cancelledTurn === turnId, startedAt });
 				// Nothing of what follows waits, so a message is either among these or written when the turn is over.
 				const undelivered = live.outbox.withdraw();
 				this.live = null;
@@ -2143,7 +2206,6 @@ export class PodaConversation {
 					}
 				}
 				// A session that did something a clean one does not is not resumed: the next message opens a new one.
-				const violated = "violation" in reply && reply.violation === true;
 				if (violated && generation === this.generation) this.orchestratorSession = null;
 				if (generation === this.generation) {
 					const contextUpdate: { context?: number; cacheTokens?: number | null; contextLimit?: number | null; contextModel?: string | null } = {};

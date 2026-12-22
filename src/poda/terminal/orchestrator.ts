@@ -32,6 +32,7 @@ import { extractNativeSessionId } from "../../session-ids.js";
 import { PODA_PARENT_ENV, parentEnvNote } from "./parent-env.js";
 import { inboxEnv, type PodaInboxAddress } from "./user-inbox.js";
 import { sweepStaleRunTmp } from "../../run-tmp.js";
+import { hasTurnUsage, TurnUsageReader, type TurnUsage } from "./turn-usage.js";
 
 export const PODA_CLIS = Object.freeze(["claude", "opencode", "codex", "pi", "gentle-shell", "kimi", "qwen", "antigravity", "commandcode", "mcode"] as const);
 
@@ -101,6 +102,8 @@ export interface PodaOrchestratorReply extends PodaAgentReply {
 	readonly costUsd?: number | null;
 	/** The session did something a clean one does not: its history must not be resumed. */
 	readonly violation?: boolean;
+	/** What this turn spent, read from the CLI stream; absent when nothing was seen. */
+	readonly turnUsage?: TurnUsage;
 }
 
 export interface PodaOrchestratorCall {
@@ -593,13 +596,18 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					launch.cleanup();
 					return Promise.resolve(fail(err instanceof Error ? err.message : String(err)));
 				}
+				const turnUsage = new TurnUsageReader(config.cli);
+				const withUsage = (reply: PodaOrchestratorReply): PodaOrchestratorReply => {
+					const usage = turnUsage.finish({ wallMs: Math.max(0, Date.now() - startedAt), resumed: sessionId !== null });
+					return hasTurnUsage(usage) ? { ...reply, turnUsage: usage } : reply;
+				};
 				return new Promise<PodaOrchestratorReply>((finish) => {
 					let finished = false;
 					const end = (reply: PodaOrchestratorReply): void => {
 						if (finished) return;
 						finished = true;
 						// The turn ends whatever happens to its files.
-						finish(reply);
+						finish(withUsage(reply));
 						launch.cleanup();
 					};
 					settle = end;
@@ -625,6 +633,11 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					const readLine = (line: string): void => {
 						onLine?.(line);
 						stdout += `${line}\n`;
+						try {
+							turnUsage.read(line);
+						} catch {
+							// A line the reader cannot use is not a reason to stop the turn.
+						}
 						lastContext = lastStepTokens(line) ?? lastContext;
 						lastCache = lastStepCacheTokens(line) ?? lastCache;
 						const initTools = initToolsOfLine(line);
@@ -727,13 +740,18 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 				// Nothing of idu-pi's own state goes to the orchestrator, except where its home is.
 				const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.toUpperCase().startsWith("IDU_") || name === "IDU_HOME"));
 				const state = newClaudeStreamState();
+				const turnUsage = new TurnUsageReader(config.cli);
+				const withUsage = (reply: PodaOrchestratorReply): PodaOrchestratorReply => {
+					const usage = turnUsage.finish({ wallMs: Math.max(0, Date.now() - startedAt), resumed: sessionId !== null });
+					return hasTurnUsage(usage) ? { ...reply, turnUsage: usage } : reply;
+				};
 				return new Promise<PodaOrchestratorReply>((finish) => {
 					let finished = false;
 					const end = (reply: PodaOrchestratorReply): void => {
 						if (finished) return;
 						finished = true;
 						// The turn ends whatever happens to its files.
-						finish(reply);
+						finish(withUsage(reply));
 						if (mcpConfigPath) removeConfig(mcpConfigPath);
 					};
 					settle = end;
@@ -755,6 +773,11 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					let errors = "";
 					const readLine = (line: string): void => {
 						onLine?.(line);
+						try {
+							turnUsage.read(line);
+						} catch {
+							// A line the reader cannot use is not a reason to close the screen.
+						}
 						try {
 							const activity = readLineOf(state, line);
 							if (activity) onActivity({ text: activity });

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
+import { findPiMcpAdapterPath } from "./cmdline.js";
 import { getIduHome } from "./config-defaults.js";
 import { canonicalHarnessName } from "./session-policy.js";
 import { linkDirWithoutReading, linkFileWithoutReading } from "./poda/terminal/clean-clis.js";
@@ -1237,9 +1238,18 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 				GENTLE_PI_AUTONOMOUS_MODE: "1",
 				GENTLE_PI_NO_SKILL_REGISTRY: "1",
 				GENTLE_SHELL_NO_AUTO_SETUP: "1",
+				// The adapter keeps normal file merge behavior with --mcp-config; exclusive mode reads only that file.
+				PI_MCP_CONFIG_MODE: "exclusive",
 			};
 
 			const piResiduals: string[] = [];
+			const piMcpAdapterAvailable = findPiMcpAdapterPath(homeDir) !== null;
+			if (mcpConfigPath && !piMcpAdapterAvailable) {
+				const names = Object.keys(selectedServers);
+				piResiduals.push(
+					`pi-mcp-adapter is not installed under ${join(homeDir, ".pi", "agent")}; ${harness} starts with --no-mcp without ${names.length ? names.join(", ") : "capsule MCP servers"}.`,
+				);
+			}
 			let isolatedPiAgentDir: string | undefined;
 			if (options.isolatePiAgentDir) {
 				if (!capsuleDir) capsuleDir = createCapsuleDir(iduHome, options.runId);
@@ -1333,8 +1343,9 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 					...(options.isolatePiAgentDir ? ["--no-prompt-templates", "--no-themes", "--no-approve", "--agent-dir"] : []),
 					...(options.piSessionDir ? ["--session-dir"] : []),
 					"--no-context-files",
-					mcpConfigPath ? "--mcp-config" : "--no-mcp",
-				],
+					mcpConfigPath && piMcpAdapterAvailable ? "-e" : "",
+					mcpConfigPath && piMcpAdapterAvailable ? "--mcp-config" : "--no-mcp",
+				].filter(Boolean),
 				mcpServers: selectedServers,
 				...(options.isolatePiAgentDir ? { isolatedPiAgentDir: Boolean(isolatedPiAgentDir) } : {}),
 				...(options.piSessionDir ? { piSessionDirConfigured: true } : {}),

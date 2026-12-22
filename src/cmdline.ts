@@ -191,6 +191,16 @@ export interface BuildWorkerArgsOptions {
 function hasWorkspacePermissions(profile: IduProfile): boolean {
 	return profile.permissions === "workspace";
 }
+
+/**
+ * Pi 1.10 has no `--mcp-config` flag of its own: the flag is registered by the
+ * pi-mcp-adapter extension. It is installed beside the user's Pi agent config,
+ * so tests can point this at a sandbox home.
+ */
+export function findPiMcpAdapterPath(homeDir: string = homedir()): string | null {
+	const entry = join(homeDir, ".pi", "agent", "npm", "node_modules", "pi-mcp-adapter", "index.ts");
+	return existsSync(entry) ? entry : null;
+}
 export function buildWorkerArgs(
 	profile: IduProfile,
 	task: string,
@@ -339,10 +349,20 @@ export function buildWorkerArgs(
 			if (effortRes.args.length > 0) {
 				args.push(...effortRes.args);
 			}
+			const piMcpAdapterPath = findPiMcpAdapterPath(sessionOptions.homeDir ?? homedir());
+			const addPiMcpConfig = (configPath: string): void => {
+				if (piMcpAdapterPath) {
+					// --no-extensions still loads explicit -e paths, so the adapter registers --mcp-config.
+					args.push("-e", piMcpAdapterPath, "--mcp-config", configPath);
+				} else {
+					// Pi 1.10 rejects --mcp-config without the adapter; start without MCP rather than fail.
+					args.push("--no-mcp");
+				}
+			};
 			if (sessionOptions.stock) {
 				args.push("--no-extensions", "--no-skills", "--no-context-files");
 				if (sessionOptions.capsuleMcpConfigPath) {
-					args.push("--mcp-config", sessionOptions.capsuleMcpConfigPath);
+					addPiMcpConfig(sessionOptions.capsuleMcpConfigPath);
 				} else {
 					args.push("--no-mcp");
 				}
@@ -351,7 +371,7 @@ export function buildWorkerArgs(
 				}
 			} else if (!sessionOptions.allowEngramWrite) {
 				if (sessionOptions.readOnlyEngramMcpPath) {
-					args.push("--mcp-config", sessionOptions.readOnlyEngramMcpPath);
+					addPiMcpConfig(sessionOptions.readOnlyEngramMcpPath);
 				}
 				args.push("--exclude-tools", buildPiExcludedEngramTools());
 			}

@@ -23,6 +23,7 @@ const PI_FLAGS = [
 	"--tools",
 	"--provider",
 	"--model",
+	"-e",
 	"--mcp-config",
 	"--no-mcp",
 	"--no-extensions",

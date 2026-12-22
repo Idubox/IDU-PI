@@ -24,6 +24,7 @@ import { extractCleanSummary } from "../../summary.js";
 import { runActivity, runProgress } from "./activity.js";
 import { extractUsage } from "../../usage.js";
 import { accountInput, accountOutput, tokenAccount } from "./token-accounting.js";
+import { cachedQuotaReading, limitAccountOf, quotaReadingOf, type PodaQuotaReading } from "./limits.js";
 
 const LIVE_TOKENS_EVERY_MS = 8_000;
 /** How long the stop of a run from the screen is waited for. */
@@ -105,6 +106,8 @@ export interface PodaInfoPort {
 	quota(): Promise<readonly string[]>;
 	/** Active providers that report live quota/balance (cached 5 min, free HTTP GET only). */
 	providerQuotas?(): Promise<readonly PodaProviderQuotaSummary[]>;
+	/** Last quota reading PODA already made for an account (memory or its cache); never a new network read. */
+	quotaReading?(account: string): PodaQuotaReading | null;
 	/** The runs that this terminal, or its orchestrator, started: the owner is written in the run, not guessed from the time. Newest first. */
 	runs(terminalId: string): readonly PodaRunInfo[];
 	/** What a run has written so far, cleaned. */
@@ -319,6 +322,13 @@ export function idupiInfoPort(options: {
 	const home = options.home ?? homedir();
 	const manager = (): CrossCliProcessManager => CrossCliProcessManager.getInstance();
 	const lastGoodQuotas = new Map<string, GoodQuotaRow>();
+	const lastQuotaReadings = new Map<string, QuotaSnapshot>();
+	const rememberQuota = (snapshot: QuotaSnapshot | null | undefined): void => {
+		if (!snapshot || snapshot.unknownReason) return;
+		const account = limitAccountOf(snapshot.harness) ?? snapshot.harness;
+		const previous = lastQuotaReadings.get(account);
+		if (!previous || (Date.parse(snapshot.capturedAt) || 0) >= (Date.parse(previous.capturedAt) || 0)) lastQuotaReadings.set(account, snapshot);
+	};
 	let lastClaudeOAuthAt: number | null = null;
 	let lastClaudeAttemptOk = false;
 	const rememberGoodQuota = (key: string, summary: { readonly label: string; readonly detail: string; readonly tone: PodaProviderQuotaSummary["tone"] }, atMs: number): void => {
@@ -391,12 +401,24 @@ export function idupiInfoPort(options: {
 				readCli({ fresh: false }),
 				readProviders().catch(() => [] as ProviderQuotaReading[]),
 			]);
+			for (const snapshot of snapshots) rememberQuota(snapshot);
 			const cliLines = snapshots.map((snapshot) => {
 				const windows = Object.values(snapshot.meters).flatMap((meter) => Object.entries(meter.windows).map(([name, window]) => `${name} ${window.remainingPercent === null || window.remainingPercent === undefined ? "?" : `${Math.round(window.remainingPercent)} %`}`));
 				return `  ${snapshot.harness.padEnd(14)} ${windows.join(" · ") || snapshot.unknownReason || "sin lectura"}${snapshot.stale ? "  (de caché)" : ""}`;
 			});
 			const summary = summarizeDelegationTokens(readDelegations(), Date.now());
 			return ["CUOTAS POR CLI", ...cliLines, ...formatProviderQuotaReport(providerReadings, summary, Date.now())];
+		},
+		quotaReading: (account) => {
+			const wanted = limitAccountOf(account);
+			if (!wanted) return null;
+			let best: PodaQuotaReading | null = null;
+			const consider = (reading: PodaQuotaReading | null): void => {
+				if (reading && (!best || (Date.parse(reading.at) || 0) > (Date.parse(best.at) || 0))) best = reading;
+			};
+			consider(quotaReadingOf(lastQuotaReadings.get(wanted) ?? null));
+			consider(cachedQuotaReading(wanted));
+			return best;
 		},
 		providerQuotas: async () => {
 			const now = options.now?.() ?? Date.now();
@@ -427,6 +449,7 @@ export function idupiInfoPort(options: {
 				const key = `cli:${harness}`;
 				if (harness === "claude") {
 					const cached = await readHarness("claude").catch(() => null);
+					rememberQuota(cached);
 					const cachedSummary = cached && !cached.unknownReason ? summarizeCliQuota(cached) : null;
 					const cachedAt = cached ? quotaTime(cached.capturedAt, now) : now;
 					if (cachedSummary) rememberGoodQuota(key, { label, ...cachedSummary }, cachedAt);
@@ -448,6 +471,7 @@ export function idupiInfoPort(options: {
 					}
 					lastClaudeOAuthAt = now;
 					const oauth = await readClaudeOAuth(now).catch(() => null);
+					rememberQuota(oauth);
 					const oauthSummary = oauth && !oauth.unknownReason ? summarizeCliQuota(oauth) : null;
 					if (oauthSummary) {
 						lastClaudeAttemptOk = true;
@@ -462,6 +486,7 @@ export function idupiInfoPort(options: {
 					continue;
 				}
 				const snap = await readHarness(harness).catch(() => null);
+				rememberQuota(snap);
 				const special = snap?.unknownReason ? quotaSpecialFailure(label, snap.unknownReason) : null;
 				if (special) {
 					summaries.push(special);

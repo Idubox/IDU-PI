@@ -10,7 +10,9 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readSync, r
 import { dirname, join } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
 import { redactSecretsInText } from "../../security-scan.js";
+import type { PodaQuotaReading } from "./limits.js";
 import type { TokenAccount } from "./token-accounting.js";
+import type { TurnUsage } from "./turn-usage.js";
 
 /** Why a delegation teaches something without anyone saying it. */
 export type PodaDelegationLabel =
@@ -43,9 +45,10 @@ export interface PodaDelegationRecord {
 	/**
 	 * `run`: an agent worked. `held`: PODA answered and no agent started. `correction`: the user said the result of the turn
 	 * in `parent` was wrong; which run that blames is decided when the record is read (`correctedRun`). `direct`: the
-	 * orchestrator edited, undid or tested with the user's `/manos` permission and no agent ran.
+	 * orchestrator edited, undid or tested with the user's `/manos` permission and no agent ran. `turn`: the orchestrator's
+	 * own turn ended; its spend and quota reading live in `turn`, never counted as a run, correction, start failure or edit.
 	 */
-	readonly kind: "run" | "held" | "correction" | "direct";
+	readonly kind: "run" | "held" | "correction" | "direct" | "turn";
 	/** For `direct`: which action the user allowed or what PODA learned (prediction, hit, armario use, mochila add/remove). */
 	readonly direct?: "edit" | "undo" | "test" | "predict" | "hit" | "armario" | "add" | "remove";
 	/** For `direct` edit or undo: the file, also listed in `changed`. For a direct `hit`: the predicted file used. */
@@ -101,6 +104,26 @@ export interface PodaDelegationRecord {
 	readonly clean?: true;
 	/** Where agents of the role were close: the one PODA would have chosen. Recorded only, never acted on (shadow mode). */
 	readonly shadow?: PodaShadowChoice;
+	/** For kind `turn`: the orchestrator turn that ended, joined to its agents by `parent`. */
+	readonly turn?: PodaTurnRecord;
+}
+
+export interface PodaTurnQuota {
+	readonly before: PodaQuotaReading | null;
+	readonly after: PodaQuotaReading | null;
+}
+
+export interface PodaTurnRecord {
+	readonly cli: string;
+	readonly model: string;
+	readonly effort: string;
+	readonly ok: boolean;
+	readonly cancelled: boolean;
+	readonly violation: boolean;
+	readonly resumed: boolean;
+	readonly wallMs: number;
+	readonly usage: TurnUsage | null;
+	readonly quota: PodaTurnQuota | null;
 }
 
 export interface PodaShadowChoice {

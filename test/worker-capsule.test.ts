@@ -197,7 +197,7 @@ test("Claude stock capsule (S0 and S1): preserves OAuth (never --bare), uses --s
 	}
 });
 
-test("Pi and Gentle Shell stock capsule: S0 passes --no-mcp, S1 passes --mcp-config without --no-mcp", () => {
+test("Pi and Gentle Shell capsule with adapter: S0 passes --no-mcp, S1 passes -e <adapter> and --mcp-config", () => {
 	const sb = makeSandbox();
 	try {
 		mkdirSync(join(sb.homeDir, ".pi", "agent"), { recursive: true });
@@ -212,6 +212,9 @@ test("Pi and Gentle Shell stock capsule: S0 passes --no-mcp, S1 passes --mcp-con
 			}),
 			"utf8",
 		);
+		const adapterPath = join(sb.homeDir, ".pi", "agent", "npm", "node_modules", "pi-mcp-adapter", "index.ts");
+		mkdirSync(dirname(adapterPath), { recursive: true });
+		writeFileSync(adapterPath, "// fake pi-mcp-adapter entry\n", "utf8");
 
 		const profile: IduProfile = { harness: "pi", model: "deepseek-v4-flash", permissions: "read-only" };
 
@@ -225,15 +228,18 @@ test("Pi and Gentle Shell stock capsule: S0 passes --no-mcp, S1 passes --mcp-con
 		assert.deepEqual(s0.manifest.residuals, []);
 		assert.equal(s0.envOverrides.GENTLE_PI_NO_SKILL_REGISTRY, "1");
 		assert.equal(s0.envOverrides.GENTLE_SHELL_NO_AUTO_SETUP, "1");
+		assert.equal(s0.envOverrides.PI_MCP_CONFIG_MODE, "exclusive");
 		const s0Built = buildWorkerArgs(profile, "scan", [], DEFAULT_CONFIG, {
 			stock: true,
 			allowEngramWrite: false,
+			homeDir: sb.homeDir,
 		});
 		assert.ok(s0Built.args.includes("--no-extensions"));
 		assert.ok(s0Built.args.includes("--no-skills"));
 		assert.ok(s0Built.args.includes("--no-context-files"));
 		assert.ok(s0Built.args.includes("--no-mcp"));
 		assert.ok(!s0Built.args.includes("--mcp-config"));
+		assert.ok(!s0Built.args.includes("-e"));
 
 		const s1 = prepareWorkerCapsule({
 			harness: "gentle-shell",
@@ -250,13 +256,92 @@ test("Pi and Gentle Shell stock capsule: S0 passes --no-mcp, S1 passes --mcp-con
 		const s1Built = buildWorkerArgs(gsProfile, "scan", [], DEFAULT_CONFIG, {
 			stock: true,
 			allowEngramWrite: false,
+			homeDir: sb.homeDir,
 			capsuleMcpConfigPath: s1.mcpConfigPath,
 		});
 		assert.ok(s1Built.args.includes("--no-extensions"));
 		assert.ok(s1Built.args.includes("--no-skills"));
 		assert.ok(s1Built.args.includes("--no-context-files"));
+		const extIdx = s1Built.args.indexOf("-e");
+		assert.ok(extIdx !== -1 && s1Built.args[extIdx + 1] === adapterPath, "adapter must load explicitly");
 		assert.ok(s1Built.args.includes("--mcp-config"));
+		assert.ok(s1Built.args.includes(s1.mcpConfigPath!));
 		assert.ok(!s1Built.args.includes("--no-mcp"));
+
+		// Non-stock branch (readOnlyEngramMcpPath): same rule when the adapter is installed.
+		const nonStock = buildWorkerArgs(profile, "scan", [], DEFAULT_CONFIG, {
+			homeDir: sb.homeDir,
+			readOnlyEngramMcpPath: s1.mcpConfigPath,
+		});
+		const nonStockIdx = nonStock.args.indexOf("-e");
+		assert.ok(nonStockIdx !== -1 && nonStock.args[nonStockIdx + 1] === adapterPath);
+		assert.ok(nonStock.args.includes("--mcp-config"));
+		assert.ok(nonStock.args.includes(s1.mcpConfigPath!));
+		assert.ok(!nonStock.args.includes("--no-mcp"));
+	} finally {
+		sb.cleanup();
+	}
+});
+
+test("Pi and Gentle Shell capsule without adapter: passes --no-mcp and never --mcp-config, and notes it", () => {
+	const sb = makeSandbox();
+	try {
+		mkdirSync(join(sb.homeDir, ".pi", "agent"), { recursive: true });
+		writeFileSync(
+			join(sb.homeDir, ".pi", "agent", "mcp.json"),
+			JSON.stringify({
+				mcpServers: {
+					codegraph: { command: "codegraph", args: ["serve", "--mcp"] },
+				},
+			}),
+			"utf8",
+		);
+
+		for (const harness of ["pi", "gentle-shell"] as const) {
+			const s1 = prepareWorkerCapsule({
+				harness,
+				runId: `run-${harness}-no-adapter-s1`,
+				allowedMcps: ["codegraph"],
+				homeDir: sb.homeDir,
+				iduHome: sb.iduHome,
+			});
+			assert.ok(s1.mcpConfigPath && existsSync(s1.mcpConfigPath));
+			assert.deepEqual(s1.manifest.resolvedMcps, ["codegraph"]);
+			assert.ok(
+				s1.manifest.residuals.some((r) => r.includes("pi-mcp-adapter is not installed")),
+				"a short note records that the capsule MCPs were not handed over",
+			);
+
+			const profile: IduProfile = { harness, model: "deepseek-v4-flash", permissions: "read-only" };
+			const built = buildWorkerArgs(profile, "scan", [], DEFAULT_CONFIG, {
+				stock: true,
+				allowEngramWrite: false,
+				homeDir: sb.homeDir,
+				capsuleMcpConfigPath: s1.mcpConfigPath,
+			});
+			assert.ok(built.args.includes("--no-mcp"), `${harness} must start without MCP`);
+			assert.ok(!built.args.includes("--mcp-config"), `${harness} must never pass --mcp-config without adapter`);
+			assert.ok(!built.args.includes("-e"), `${harness} must not pass a missing adapter`);
+
+			// No config at all: always --no-mcp, whether or not an adapter exists.
+			const s0Built = buildWorkerArgs(profile, "scan", [], DEFAULT_CONFIG, {
+				stock: true,
+				allowEngramWrite: false,
+				homeDir: sb.homeDir,
+			});
+			assert.ok(s0Built.args.includes("--no-mcp"));
+			assert.ok(!s0Built.args.includes("--mcp-config"));
+			assert.ok(!s0Built.args.includes("-e"));
+
+			// Non-stock branch without adapter: same rule, never --mcp-config.
+			const nonStock = buildWorkerArgs(profile, "scan", [], DEFAULT_CONFIG, {
+				homeDir: sb.homeDir,
+				readOnlyEngramMcpPath: s1.mcpConfigPath,
+			});
+			assert.ok(nonStock.args.includes("--no-mcp"));
+			assert.ok(!nonStock.args.includes("--mcp-config"));
+			assert.ok(!nonStock.args.includes("-e"));
+		}
 	} finally {
 		sb.cleanup();
 	}
