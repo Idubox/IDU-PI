@@ -170,12 +170,13 @@ test("orchestrator: whatever its session shows on screen is hidden when it holds
 	const { idupiOrchestratorPort } = await import("../src/poda/terminal/orchestrator.js");
 	const seen: string[] = [];
 	const script = [
-		'{"type":"system","subtype":"init","session_id":"S","tools":["mcp__idu-pi__idu_do"],"mcp_servers":[{"name":"idu-pi","status":"connected"}]}',
+		'{"type":"system","subtype":"init","session_id":"S","tools":["mcp__idu-pi__idu_do"],"mcp_servers":[{"name":"idu-pi","status":"connected"}],"slash_commands":[],"skills":[],"plugins":[]}',
 		'{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__idu-pi__idu_do","input":{"agent":"explore","need":"usa sk-abcdefghijklmnopqrstuvwxyz123456"}}]}}',
 	];
 	const port = idupiOrchestratorPort({ launcher: () => ({ command: process.execPath, args: ["-e", `for (const l of ${JSON.stringify(script)}) console.log(l)`] }) });
 	const call = port.send({ config: { cli: "claude", profile: "principal", model: "sonnet", effort: "auto" }, text: "hola", sessionId: null, workingDir: process.cwd(), onActivity: ({ text }) => void seen.push(text) });
 	const reply = await call.done;
+	assert.equal(reply.violation, undefined, `the clean inventory is not a violation: ${reply.text}`);
 	// When nothing was seen, the reply says why: the CLI may not have started at all.
 	assert.ok(seen.length > 0 && seen.every((line) => !line.includes("abcdefghijklmnopqrstuvwxyz123456")), seen.join("\n") || `nothing seen: ${reply.text}`);
 });

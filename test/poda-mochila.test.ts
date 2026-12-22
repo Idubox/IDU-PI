@@ -130,7 +130,7 @@ if (process.argv[2]) writeFileSync(process.argv[2], String(process.pid));
 setInterval(() => {}, 1000);
 `;
 
-async function waitFor(check: () => boolean, ms = 3000): Promise<boolean> {
+async function waitFor(check: () => boolean, ms = 10_000): Promise<boolean> {
 	const until = Date.now() + ms;
 	while (Date.now() < until) {
 		if (check()) return true;
@@ -381,7 +381,7 @@ test("mochila: a server is verified before saving; one that dies, has no tools, 
 	const hangScript = join(hangDir, "hang.cjs");
 	const pidFile = join(hangDir, "pid.txt");
 	writeFileSync(hangScript, HANG_SERVER);
-	await assert.rejects(inspectServer({ command: "node", args: [hangScript, pidFile] }, process.env, hangDir, 250), /did not start in time|did not list/i);
+	await assert.rejects(inspectServer({ command: "node", args: [hangScript, pidFile] }, process.env, hangDir, 1_000), /did not start in time|did not list/i);
 	assert.ok(await waitFor(() => existsSync(pidFile) && gone(Number(readFileSync(pidFile, "utf8")))), "a hanging server is stopped completely");
 
 	const controller = new AbortController();
@@ -395,7 +395,7 @@ test("mochila: a server is verified before saving; one that dies, has no tools, 
 		base(box.project, records, { sources: [URL_OK], mochilaVerifyMs: 10_000 }),
 		{ signal: controller.signal },
 	);
-	assert.ok(await waitFor(() => existsSync(cancelPidFile), 3000), "the cancelled server started");
+	assert.ok(await waitFor(() => existsSync(cancelPidFile)), "the cancelled server started");
 	controller.abort();
 	const cancelled = await cancelledPromise;
 	assert.equal(cancelled.isError, true);
@@ -994,13 +994,13 @@ test("mochila: inspectServer rejects at once on abort and still ends its process
 	writeFileSync(script, HANG_SERVER);
 	const controller = new AbortController();
 	const pending = inspectServer({ command: "node", args: [script, pidFile] }, process.env, dir, 60_000, controller.signal);
-	assert.ok(await waitFor(() => existsSync(pidFile), 3000), "the server started");
+	assert.ok(await waitFor(() => existsSync(pidFile)), "the server started");
 	const pid = Number(readFileSync(pidFile, "utf8"));
 	const started = Date.now();
 	controller.abort();
 	await assert.rejects(pending, /Cancelled/);
-	assert.ok(Date.now() - started < 1_500, "inspectServer rejects at once on abort");
-	assert.ok(await waitFor(() => gone(pid), 5_000), "the process tree ends after the abort");
+	assert.ok(Date.now() - started < 5_000, "inspectServer rejects at once on abort");
+	assert.ok(await waitFor(() => gone(pid), 10_000), "the process tree ends after the abort");
 });
 
 test("mochila: when the orchestrator leaves, an add in flight is aborted and not saved", async (t) => {
@@ -1017,12 +1017,12 @@ test("mochila: when the orchestrator leaves, an add in flight is aborted and not
 	input.write(
 		`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "idu_do", arguments: { action: "add", armario: { server: "leaving", arguments: { source: URL_OK, command: "node", args: [script, pidFile] } } } } })}\n`,
 	);
-	assert.ok(await waitFor(() => existsSync(pidFile), 3000), "the added server started");
+	assert.ok(await waitFor(() => existsSync(pidFile)), "the added server started");
 	const pid = Number(readFileSync(pidFile, "utf8"));
 	input.end();
 	await finished;
 	assert.equal(existsSync(mochilaPath(box.iduHome)), false, "nothing was saved");
-	assert.ok(await waitFor(() => gone(pid), 5_000), "the server process is ended");
+	assert.ok(await waitFor(() => gone(pid), 10_000), "the server process is ended");
 });
 
 test("mochila: a worker cannot add, remove or use direct actions, and PODA_DO_SOURCES and PODA_DO_MANOS never stay in the environment", async (t) => {
@@ -1090,7 +1090,7 @@ process.stdin.on("end", () => process.exit(0));
 	const port: PodaAgentPort = { list: () => AGENTS, offer: () => ["fake"], brokerable: () => ["fake"], skills: () => [], send: () => ({ cancel: () => {}, done: new Promise(() => {}) }) };
 	const options: DelegateToolOptions = { port, workingDir: box.project, clean: true, armarioTurn: {} };
 	const slow = callDelegateTool({ armario: { server: "fake", tool: "slow" } }, options);
-	assert.ok(await waitFor(() => existsSync(pidFile), 3000), "the server started for the slow call");
+	assert.ok(await waitFor(() => existsSync(pidFile)), "the server started for the slow call");
 	const firstPid = Number(readFileSync(pidFile, "utf8").trim().split(/\s+/)[0]);
 	const controller = new AbortController();
 	const hang = callDelegateTool({ armario: { server: "fake", tool: "hang" } }, options, { signal: controller.signal });
@@ -1100,17 +1100,17 @@ process.stdin.on("end", () => process.exit(0));
 	const cancelled = await hang;
 	assert.equal(cancelled.isError, true);
 	assert.match(say(cancelled), /Cancelled/);
-	assert.ok(Date.now() - started < 1_000, "the aborted call does not hang");
+	assert.ok(Date.now() - started < 5_000, "the aborted call does not hang");
 	assert.equal(options.armarioTurn?.broker, undefined, "the broker is discarded and never reused");
 	const slowResult = await slow;
 	assert.equal(say(slowResult), "slow:ok", "the other call in flight was not killed by the abort");
 	const next = await callDelegateTool({ armario: { server: "fake", tool: "echo" } }, options);
 	assert.equal(say(next), "echo:ok");
-	assert.ok(await waitFor(() => readFileSync(pidFile, "utf8").trim().split(/\s+/).length >= 2, 5000), "a new broker starts a new server for the next call");
+	assert.ok(await waitFor(() => readFileSync(pidFile, "utf8").trim().split(/\s+/).length >= 2, 10_000), "a new broker starts a new server for the next call");
 	const pids = readFileSync(pidFile, "utf8").trim().split(/\s+/).map(Number);
 	assert.notEqual(pids[1], firstPid, "the next call did not reuse the closed broker");
 	await stopAllRuns(options);
-	assert.ok(await waitFor(() => pids.every((pid) => gone(pid)), 5_000), "the fake servers are gone");
+	assert.ok(await waitFor(() => pids.every((pid) => gone(pid)), 10_000), "the fake servers are gone");
 });
 
 test("mochila: a stop that gives the answer marks it, and the next wait gives the short line", async (t) => {

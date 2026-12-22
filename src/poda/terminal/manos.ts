@@ -1031,4 +1031,3 @@ export async function runManosAction(action: string, input: Record<string, unkno
 	if (action === "test") return runApprovedTest(input, options, signal);
 	return fail("`action` must be edit, undo or test.");
 }
-

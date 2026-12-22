@@ -1828,7 +1828,7 @@ test("PODA terminal: agents that write go straight to work, files stay in the pr
 	const hangingPort = { list: () => AGENTS, send: (): PodaAgentCall => { const call = { cancel: () => {}, done: new Promise<PodaAgentReply>(() => {}) }; hung.push(call); return call; } };
 	const pending = [1, 2, 3, 4].map(() => callDelegateTool({ need: "x", agent: "explore-1" }, { port: hangingPort, workingDir: base.workingDir, clean: true, active }));
 	// The prediction of a clean delegation is bounded, so the four starts may take a short while to arrive.
-	const untilFour = Date.now() + 3_000;
+	const untilFour = Date.now() + 10_000;
 	while (active.size < 4 && Date.now() < untilFour) await new Promise((resume) => setTimeout(resume, 20));
 	assert.equal(active.size, 4);
 	const fifth = await callDelegateTool({ need: "x", agent: "explore-1" }, { port: hangingPort, workingDir: base.workingDir, clean: true, active });

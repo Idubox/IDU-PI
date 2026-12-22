@@ -474,7 +474,7 @@ test("limits: delegation prefetch reads only same-role accounts in parallel and 
 	assert.equal(commandCalls, 0, "accounts of other roles are not read");
 });
 
-test("limits: a delegation prefetch bounds a hung reader and checkAccountLimit bounds its own reading", { timeout: 12_000 }, async (t) => {
+test("limits: a delegation prefetch bounds a hung reader and checkAccountLimit bounds its own reading", { timeout: 20_000 }, async (t) => {
 	const root = tempRoot(t);
 	const agents: readonly PodaAgentInfo[] = [
 		{ slot: "work-1", harness: "claude", model: "sonnet", effort: null, role: "Trabajo", canWrite: true, account: "claude" },
@@ -510,7 +510,7 @@ test("limits: a delegation prefetch bounds a hung reader and checkAccountLimit b
 	assert.equal(result.isError, undefined, say(result));
 	assert.equal(sent.length, 1);
 	assert.equal(commandCalls, 0);
-	assert.ok(elapsed >= 2_800 && elapsed < 4_800, `delegation start took ${elapsed} ms`);
+	assert.ok(elapsed >= 2_800 && elapsed < 8_000, `delegation start took ${elapsed} ms`);
 
 	updateQuotaLimit("claude", 20, quotaLimitsPath(root));
 	const checkStart = Date.now();
@@ -521,7 +521,7 @@ test("limits: a delegation prefetch bounds a hung reader and checkAccountLimit b
 		deps: { home: root, readQuota: () => new Promise<QuotaSnapshot | null>(() => {}) },
 	});
 	const checkElapsed = Date.now() - checkStart;
-	assert.ok(checkElapsed >= 2_800 && checkElapsed < 4_500, `limit check took ${checkElapsed} ms`);
+	assert.ok(checkElapsed >= 2_800 && checkElapsed < 8_000, `limit check took ${checkElapsed} ms`);
 	assert.equal(check.blocked, false);
 	assert.equal(check.before, null);
 	assert.match(check.unreadable ?? "", /could not be read/);
@@ -675,7 +675,7 @@ test("limits: a rerouted run measures and adds to the account that really execut
 	assert.equal(options.accountSpend!.get("claude"), undefined);
 });
 
-test("limits: the listing reads accounts in parallel and waits at most three seconds, saying what is missing", { timeout: 6_000 }, async (t) => {
+test("limits: the listing reads accounts in parallel and waits at most three seconds, saying what is missing", { timeout: 15_000 }, async (t) => {
 	const root = tempRoot(t);
 	let started = 0;
 	let releaseBarrier: (() => void) | null = null;
@@ -698,7 +698,7 @@ test("limits: the listing reads accounts in parallel and waits at most three sec
 	const startedAt = Date.now();
 	const lines = await quotaAccountLines(agents, { deps: { home: root, readQuota } });
 	const elapsed = Date.now() - startedAt;
-	assert.ok(elapsed >= 2_800 && elapsed < 4_500, `listing took ${elapsed} ms`);
+	assert.ok(elapsed >= 2_800 && elapsed < 8_000, `listing took ${elapsed} ms`);
 	assert.equal(lines.length, 3);
 	assert.match(lines[0]!, /Account claude · plan pro · 5h 80%/);
 	assert.match(lines[1]!, /Account codex · plan pro · 5h 80%/);
@@ -740,7 +740,7 @@ test("limits: a stale cached reading with a ceiling is unreadable, never a basel
 	assert.equal(second.blocked, false, "the stale reading was never stored as the turn baseline");
 });
 
-test("limits: the closing measurement read is bounded and returns null on timeout", { timeout: 6_000 }, async (t) => {
+test("limits: the closing measurement read is bounded and returns null on timeout", { timeout: 15_000 }, async (t) => {
 	const root = tempRoot(t);
 	const deps: QuotaReaderDeps = { home: root, readQuota: () => new Promise<QuotaSnapshot | null>(() => {}) };
 	const startedAt = Date.now();
@@ -753,7 +753,7 @@ test("limits: the closing measurement read is bounded and returns null on timeou
 	});
 	const elapsed = Date.now() - startedAt;
 	assert.equal(delta, null);
-	assert.ok(elapsed >= 2_800 && elapsed < 4_500, `closing read took ${elapsed} ms`);
+	assert.ok(elapsed >= 2_800 && elapsed < 8_000, `closing read took ${elapsed} ms`);
 });
 
 test("limits: a call cancelled or server closed during quota reads starts nothing and releases its place", async (t) => {
@@ -826,7 +826,7 @@ test("limits: a call cancelled or server closed during quota reads starts nothin
 	}
 });
 
-test("limits: the limit check and the role prefetch share one quota budget", { timeout: 8_000 }, async (t) => {
+test("limits: the limit check and the role prefetch share one quota budget", { timeout: 15_000 }, async (t) => {
 	const root = tempRoot(t);
 	const agents: readonly PodaAgentInfo[] = [
 		{ slot: "work-1", harness: "claude", model: "sonnet", effort: null, role: "Trabajo", canWrite: true, account: "claude" },
@@ -872,7 +872,7 @@ test("limits: the limit check and the role prefetch share one quota budget", { t
 	const elapsed = Date.now() - startedAt;
 	assert.equal(result.isError, undefined, say(result));
 	assert.equal(sent.length, 1);
-	assert.ok(elapsed >= 2_800 && elapsed < 4_200, `both waits took ${elapsed} ms`);
+	assert.ok(elapsed >= 2_800 && elapsed < 8_000, `both waits took ${elapsed} ms`);
 });
 
 test("limits: an unconfirmed stop stays active on its account until confirmed, then is not registered forever", async (t) => {

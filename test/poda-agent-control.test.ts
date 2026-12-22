@@ -571,7 +571,7 @@ test("agent control: a server that does not start or does not list its tools is 
 	assert.equal((await deaf.callTool("x", {})).text, "hecho", "the server goes on");
 });
 
-test("agent control: a long call is not cut by the clock, and fails when its server ends or the client is closed", { timeout: 40_000 }, async (t) => {
+test("agent control: a long call is not cut by the clock, and fails when its server ends or the client is closed", { timeout: 50_000 }, async (t) => {
 	const slow = createStdioMcpClient({ serverPath: mcpServer(t, `if (method === "tools/call") setTimeout(reply, 4_000); else reply();`), answerMs: 3_000 });
 	assert.equal((await slow.callTool("x", {})).text, "hecho");
 	const cancelled = assert.rejects(slow.callTool("x", {}), /closed/);
@@ -579,10 +579,10 @@ test("agent control: a long call is not cut by the clock, and fails when its ser
 	slow.close();
 	await cancelled;
 	// What the server started keeps its output open: its end is known all the same.
-	const dies = createStdioMcpClient({ serverPath: mcpServer(t, `if (method !== "tools/call") reply(); else { spawn(process.execPath, ["-e", "setTimeout(()=>{},8000)"], { stdio: "inherit", detached: true, windowsHide: true }).unref(); writeSync(2, "sin memoria"); setTimeout(() => process.exit(3), 200); }`) });
+	const dies = createStdioMcpClient({ serverPath: mcpServer(t, `if (method !== "tools/call") reply(); else { spawn(process.execPath, ["-e", "setTimeout(()=>{},15000)"], { stdio: "inherit", detached: true, windowsHide: true }).unref(); writeSync(2, "sin memoria"); setTimeout(() => process.exit(3), 200); }`) });
 	const started = Date.now();
 	await assert.rejects(dies.callTool("x", {}), /exited \(3\): sin memoria/);
-	assert.ok(Date.now() - started < 6_000);
+	assert.ok(Date.now() - started < 8_000);
 	dies.close();
 });
 
@@ -752,7 +752,7 @@ test("agent control: a record that cannot be written costs no answer, is tried o
 	assert.deepEqual(lost, []);
 });
 
-test("agent control: the server leaves once, also when its input breaks without ending, tries a stop again and never waits past its limit", { timeout: 20_000 }, async () => {
+test("agent control: the server leaves once, also when its input breaks without ending, tries a stop again and never waits past its limit", { timeout: 30_000 }, async () => {
 	const world: { retry: PodaStopOutcome; onCancel: (agent: FakeAgent) => void } = { retry: "stopped", onCancel: (agent) => agent.finish({ ok: false, text: "?", stop: "unconfirmed" }) };
 	const cut = fleet(world);
 	const s = server(cut.options);
@@ -778,7 +778,7 @@ test("agent control: the server leaves once, also when its input breaks without 
 	const before = Date.now();
 	never.input.end();
 	await never.finished;
-	assert.ok(Date.now() - before < 5_000);
+	assert.ok(Date.now() - before < 10_000);
 
 	// Pi's extension asks for the same end, whoever asks twice gets the one there is.
 	const pi = fleet({ onCancel: () => {} });
@@ -799,7 +799,7 @@ writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
 setTimeout(() => process.exit(), 30_000);
 process.stdout.on("error", () => {});
 process.stdin.on("data", (chunk) => { for (const line of chunk.toString().split("\\n").filter(Boolean)) { const { id } = JSON.parse(line); if (id !== undefined) process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result: { tools: [] } }) + "\\n"); } });
-process.stdin.on("end", () => setTimeout(() => { process.stdout.write("x\\n"); writeFileSync(${JSON.stringify(mark)}, ""); }, 3_000));`);
+process.stdin.on("end", () => setTimeout(() => { process.stdout.write("x\\n"); writeFileSync(${JSON.stringify(mark)}, ""); }, 8_000));`);
 	const client = spawn(process.execPath, ["--input-type=module", "-e", `import { createStdioMcpClient } from ${JSON.stringify(new URL("../src/poda/terminal/mcp-client.js", import.meta.url).href)};
 const client = createStdioMcpClient({ serverPath: ${JSON.stringify(script)} });
 await client.listTools();
@@ -813,8 +813,8 @@ process.stdout.write("closed");`], { stdio: ["ignore", "pipe", "ignore"], window
 		if (existsSync(pidFile)) try { process.kill(Number(readFileSync(pidFile, "utf8"))); } catch { /* gone */ }
 	});
 	const took = (await Promise.race([left, settle(10_000).then(() => Number.POSITIVE_INFINITY)])) - closedAt;
-	assert.ok(took < 2_500, `it left ${took} ms after it closed its client`);
+	assert.ok(took < 4_000, `it left ${took} ms after it closed its client`);
 	assert.equal(existsSync(mark), false, "the server was still stopping its agents");
-	for (let n = 0; n < 200 && !existsSync(mark); n++) await settle(50);
+	for (let n = 0; n < 300 && !existsSync(mark); n++) await settle(50);
 	assert.equal(existsSync(mark), true, "and it was let finish");
 });

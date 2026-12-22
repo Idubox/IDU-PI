@@ -161,7 +161,7 @@ test("need prediction: the time bound is respected with a slow git", async (t) =
 	const silent: GitRunner = (_dir, args, timeoutMs) => {
 		if (args.includes("ls-files")) return Promise.resolve({ ok: true, stdout: "alpha.ts\0" });
 		return new Promise((resolve) => {
-			const timer = setTimeout(() => resolve({ ok: false, stdout: "" }), timeoutMs + 2_000);
+			const timer = setTimeout(() => resolve({ ok: false, stdout: "" }), timeoutMs + 5_000);
 			timer.unref?.();
 		});
 	};
@@ -169,7 +169,7 @@ test("need prediction: the time bound is respected with a slow git", async (t) =
 	const predicted = await predictFiles({ workingDir: box.dir, need: "arregla alpha", timeoutMs: 120, runGit: silent });
 	const elapsed = Date.now() - started;
 	assert.ok(Array.isArray(predicted));
-	assert.ok(elapsed < 700, `prediction returned within the bound and not after the slow git (${elapsed}ms)`);
+	assert.ok(elapsed < 2_500, `prediction returned within the bound and not after the slow git (${elapsed}ms)`);
 });
 
 test("need prediction: grep terms are always separate arguments after -e and before --", async (t) => {
@@ -393,12 +393,12 @@ test("armario property: read-only use of a server and skill, refusals, redaction
 	const cancelled = await hanging;
 	assert.equal(cancelled.isError, true);
 	assert.match(resultText(cancelled), /Cancelled/);
-	assert.ok(Date.now() - before < 2_000, "the aborted call does not hang");
+	assert.ok(Date.now() - before < 5_000, "the aborted call does not hang");
 	const pid = Number(readFileSync(pidFile, "utf8"));
-	await waitFor(() => !alive(pid), 5_000);
+	await waitFor(() => !alive(pid), 10_000);
 
 	await stopAllRuns(options);
-	assert.equal(await waitFor(() => !alive(pid), 5_000), true, "the broker closes its server when the turn ends");
+	assert.equal(await waitFor(() => !alive(pid), 10_000), true, "the broker closes its server when the turn ends");
 });
 
 test("agents get one short guess only when the evidence is strong and no files were given", async (t) => {

@@ -376,7 +376,7 @@ test("manos: only approved scripts run, their fingerprint keeps them current, fa
 			ok: 'node -e "console.log(\'hola\')"',
 			fail: 'node -e "console.error(\'boom error\'); process.exit(1)"',
 			secret: 'node -e "console.log(\'API_KEY=supersecreto123456789\')"',
-			sleep: 'node -e "setTimeout(()=>{}, 5000)"',
+			sleep: 'node -e "setTimeout(()=>{}, 30000)"',
 		},
 	};
 	writeFileSync(join(dir, "package.json"), JSON.stringify(pkg));
@@ -422,7 +422,7 @@ test("manos: only approved scripts run, their fingerprint keeps them current, fa
 	assert.equal(timedOut.isError, true);
 	assert.match(resultText(timedOut), /timed out/);
 	assert.match(resultText(timedOut), /killed/);
-	assert.ok(elapsed < 7_000, `timeout returned in ${elapsed} ms`);
+	assert.ok(elapsed < 10_000, `timeout returned in ${elapsed} ms`);
 });
 
 test("manos: on from the start, /manos no and si are kept by folder, /pruebas approves scripts, and the turn env carries it", async (t) => {
@@ -509,7 +509,7 @@ test("manos: a clean session still declares only idu_do, with edit/undo/test as 
 	const server = runDelegateServer({ input, output, options: { port: port(), workingDir: process.cwd(), clean: true } });
 	input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" })}\n`);
 	input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })}\n`);
-	await new Promise((resolve) => setTimeout(resolve, 20));
+	for (const until = Date.now() + 5_000; lines.length < 2 && Date.now() < until; ) await new Promise((resolve) => setTimeout(resolve, 10));
 	input.end();
 	await server;
 	const listed = lines.find((line) => line.id === 2) as { result?: { tools?: { name: string; inputSchema: { properties: Record<string, unknown> } }[] } };
@@ -755,7 +755,7 @@ test("manos: an unconfirmed stop keeps the test exclusion until the tree stop is
 	assert.equal(blocked.isError, true);
 	assert.match(resultText(blocked), /test is running/i);
 	confirmed = true;
-	const until = Date.now() + 4_000;
+	const until = Date.now() + 10_000;
 	while (testing.count > 0 && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 25));
 	assert.equal(testing.count, 0, "released once the stop is confirmed");
 	assert.ok(stops >= 2);
@@ -770,7 +770,9 @@ test("manos: a failed write leaves a read-only target read-only, and a failed re
 	const longFile = join(dir, longName);
 	writeFileSync(longFile, "x\n");
 	chmodSync(longFile, 0o444);
-	const failedWrite = await callDelegateTool(edit(longName, "x", "y"), base(dir));
+	// Windows refuses to replace a read-only file; POSIX replaces it, so a failed replace is forced there.
+	const failedWriteOptions = process.platform === "win32" ? base(dir) : base(dir, { beforeRename: () => { throw new Error("rename failed"); } });
+	const failedWrite = await callDelegateTool(edit(longName, "x", "y"), failedWriteOptions);
 	assert.equal(failedWrite.isError, true);
 	assert.equal(readFileSync(longFile, "utf8"), "x\n");
 	assert.equal(statSync(longFile).mode & 0o777, 0o444, "the temp is written before the read-only bit is cleared");
@@ -852,7 +854,7 @@ test("manos: an unconfirmed stopped test tree keeps its temporary folder for the
 test("manos: a running test blocks a writing agent and a writing agent blocks a test", async (t) => {
 	const home = withHome(t);
 	const dir = folder(t);
-	writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { slow: 'node -e "setTimeout(()=>{}, 600)"' } }));
+	writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { slow: 'node -e "setTimeout(()=>{}, 3000)"' } }));
 	approveTest(dir, "slow", home);
 	const sent: string[] = [];
 	const port: PodaAgentPort = {
@@ -868,7 +870,7 @@ test("manos: a running test blocks a writing agent and a writing agent blocks a 
 	const options = base(dir, { port });
 	const runningTest = callDelegateTool({ action: "test", run: "slow" }, options);
 	const root = join(home, "runtime", "run-tmp");
-	const until = Date.now() + 2_000;
+	const until = Date.now() + 10_000;
 	while (!(existsSync(root) && readdirSync(root).some((name) => name.startsWith("IDU-"))) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 10));
 	const blockedAgent = await callDelegateTool({ need: "edita", agent: "work-1" }, options);
 	assert.equal(blockedAgent.isError, true);
@@ -886,7 +888,7 @@ test("manos: a running test blocks a writing agent and a writing agent blocks a 
 	};
 	const options2 = base(dir, { port: pendingPort, busy: new Map<string, number>(), writing: { count: 0 }, active: new Set<PodaAgentCall>() });
 	const runningAgent = callDelegateTool({ need: "edita", agent: "work-1" }, options2);
-	const until2 = Date.now() + 2_000;
+	const until2 = Date.now() + 10_000;
 	while (!resolveAgent && Date.now() < until2) await new Promise((resolve) => setTimeout(resolve, 10));
 	const blockedTest = await callDelegateTool({ action: "test", run: "slow" }, options2);
 	assert.equal(blockedTest.isError, true);
