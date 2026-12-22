@@ -3,6 +3,7 @@
  * how each agent has done lately, and what auditors found in the work of others. Pure views over the record: nothing here
  * starts, moves or allows anything. The orchestrator is told, and decides.
  */
+import type { ArmarioRecord } from "./armario.js";
 import { outcomeOf, type PodaDelegationLabel, type PodaDelegationRecord, type PodaRunOutcome, type PodaShadowChoice } from "./delegations.js";
 
 export { readPodaDelegations } from "./delegations.js";
@@ -277,6 +278,111 @@ function shadowLines(history: readonly PodaDelegationRecord[], lately: readonly 
 	];
 }
 
+export type ArmarioFamily = "codegraph" | "memoria" | "servers" | "skills";
+
+export interface ArmarioShadowTally {
+	readonly cases: number;
+	readonly hits: number;
+	readonly unused: number;
+	readonly misses: number;
+}
+
+export interface ArmarioShadowComparison {
+	readonly family: ArmarioFamily;
+	/** Decisions with a known outcome in both variants. */
+	readonly active: ArmarioShadowTally;
+	readonly shadow: ArmarioShadowTally;
+	/** Enough new cases and better without losing hits: still only a suggestion, never applied here. */
+	readonly ready: boolean;
+}
+
+/** Cases in a family needed before it can be called ready to activate. */
+export const SHADOW_READY_CASES = 30;
+
+function familyOfServer(name: string): Exclude<ArmarioFamily, "skills"> {
+	const lower = name.toLowerCase();
+	if (lower === "codegraph") return "codegraph";
+	if (lower === "engram" || lower === "memory" || lower === "memoria") return "memoria";
+	return "servers";
+}
+
+/**
+ * Compares the active predictor with the one kept in shadow, family by family: codegraph, memoria (Engram), the rest of the
+ * servers and skills. Only records that carry the shadow choice count, and an unknown outcome counts for neither variant.
+ * Pure: it decides nothing and activates nothing.
+ */
+export function compareArmarioShadow(records: readonly ArmarioRecord[]): ArmarioShadowComparison[] {
+	const tally = () => ({ active: { cases: 0, hits: 0, unused: 0, misses: 0 }, shadow: { cases: 0, hits: 0, unused: 0, misses: 0 } });
+	const byFamily = new Map<ArmarioFamily, ReturnType<typeof tally>>([
+		["codegraph", tally()],
+		["memoria", tally()],
+		["servers", tally()],
+		["skills", tally()],
+	]);
+	const lower = (names: readonly string[] | undefined): Set<string> => new Set((names ?? []).map((name) => name.toLowerCase()));
+	const bump = (family: ArmarioFamily, activeHas: boolean, shadowHas: boolean, needed: boolean): void => {
+		const entry = byFamily.get(family)!;
+		for (const [variant, has] of [["active", activeHas], ["shadow", shadowHas]] as const) {
+			const counts = entry[variant];
+			counts.cases += 1;
+			if (has) {
+				if (needed) counts.hits += 1;
+				else counts.unused += 1;
+			} else if (needed) counts.misses += 1;
+		}
+	};
+	for (const record of records) {
+		if (!record.shadow) continue;
+		const shadowDelivered = lower(record.shadow.delivered);
+		const activePredicted = lower(record.predicted);
+		const delivered = lower(record.delivered);
+		const used = lower(record.used);
+		const unknown = lower(record.unknown);
+		const asked = lower(record.asked);
+		const requested = lower(record.requested);
+		const servers = new Set<string>([
+			...record.predicted,
+			...record.delivered,
+			...record.used,
+			...record.unknown,
+			...record.asked,
+			...(record.requested ?? []),
+			...(record.shadow.delivered ?? []),
+		]);
+		for (const server of servers) {
+			const name = server.toLowerCase();
+			const needed = used.has(name) || asked.has(name) || requested.has(name);
+			if (unknown.has(name) && !needed) continue;
+			const actualUnused = delivered.has(name) && !needed && !unknown.has(name);
+			// A shadow-only prediction never actually handed over nor asked for has an unknown outcome: it does not count.
+			if (!needed && !actualUnused) continue;
+			bump(familyOfServer(server), activePredicted.has(name), shadowDelivered.has(name), needed);
+		}
+		if (record.brokered) {
+			const shadowSkills = lower(record.shadow.skills);
+			const suggested = lower(record.suggestedSkills);
+			const read = lower(record.readSkills);
+			const skills = new Set<string>([...(record.suggestedSkills ?? []), ...(record.shadow.skills ?? []), ...(record.readSkills ?? [])]);
+			for (const skill of skills) {
+				const name = skill.toLowerCase();
+				const needed = read.has(name);
+				const actualUnused = suggested.has(name) && record.ok && !needed;
+				if (!needed && !actualUnused) continue;
+				bump("skills", suggested.has(name), shadowSkills.has(name), needed);
+			}
+		}
+	}
+	return (["codegraph", "memoria", "servers", "skills"] as const).map((family) => {
+		const entry = byFamily.get(family)!;
+		return {
+			family,
+			active: entry.active,
+			shadow: entry.shadow,
+			ready: entry.active.cases >= SHADOW_READY_CASES && entry.shadow.hits >= entry.active.hits && entry.shadow.unused < entry.active.unused,
+		};
+	});
+}
+
 /** How each agent did lately, by the slot that really ran. */
 export function agentStandings(history: readonly PodaDelegationRecord[], nowMs: number): Map<string, PodaAgentStanding> {
 	const evidence = evidenceOf(history);
@@ -448,13 +554,30 @@ export function bestByRole(slots: readonly string[], standings: ReadonlyMap<stri
 	return lines;
 }
 
+/** The shadow predictor comparison, in a few lines; nothing when there are no new cases to compare. */
+function armarioShadowLines(armario: readonly ArmarioRecord[]): string[] {
+	const compared = compareArmarioShadow(armario).filter((entry) => entry.active.cases > 0);
+	if (compared.length === 0) return [];
+	const label: Record<ArmarioFamily, string> = { codegraph: "codegraph", memoria: "memoria", servers: "resto de servidores", skills: "skills" };
+	return [
+		"Predictor en sombra (evidencia combinada; la activa sigue siendo la de palabra más fuerte y nada se activa solo):",
+		...compared.map((entry) => {
+			const show = (counts: ArmarioShadowTally): string => `${counts.hits} aciertos, ${counts.unused} sin uso, ${counts.misses} omisiones`;
+			return `· ${label[entry.family]}: ${entry.active.cases} casos · activa ${show(entry.active)} · sombra ${show(entry.shadow)}${entry.ready ? " · lista para activar" : ""}`;
+		}),
+	];
+}
+
 /** What PODA learned lately, as /aprendizaje says it. */
-export function learningSummary(history: readonly PodaDelegationRecord[], nowMs: number): string {
+export function learningSummary(history: readonly PodaDelegationRecord[], nowMs: number, armario: readonly ArmarioRecord[] = []): string {
 	const lately = history.filter((record) => {
 		const age = nowMs - Date.parse(record.at);
 		return age >= 0 && age <= LATELY_DAYS * DAY_MS;
 	});
-	if (lately.length === 0) return "PODA todavía no aprendió nada: no hay delegaciones de los últimos 30 días.";
+	if (lately.length === 0) {
+		const shadow = armarioShadowLines(armario);
+		return ["PODA todavía no aprendió nada: no hay delegaciones de los últimos 30 días.", ...(shadow.length ? ["", ...shadow] : [])].join("\n");
+	}
 	const sent = lately.filter((record) => record.kind === "run");
 	const ended = (outcome: PodaRunOutcome): number => sent.filter((record) => outcomeOf(record) === outcome).length;
 	const runs = sent.filter((record) => outcomeOf(record) !== "not_started");
@@ -507,6 +630,8 @@ export function learningSummary(history: readonly PodaDelegationRecord[], nowMs:
 	);
 	if (best.length) lines.push("", "Lo que el orquestador ve al elegir:", ...best.map((line) => `· ${line}`));
 	lines.push(...shadowLines(history, lately));
+	const armarioShadow = armarioShadowLines(armario);
+	if (armarioShadow.length > 0) lines.push("", ...armarioShadow);
 	lines.push("", "Nada de esto cambia a quién se envía ni qué se permite: el orquestador lo ve y decide.");
 	return lines.join("\n");
 }

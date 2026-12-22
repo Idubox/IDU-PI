@@ -21,7 +21,7 @@ import { PodaLineBuffer } from "./process-kill.js";
 import { idupiAgentPort, type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, type PodaAgentReply, type PodaArmarioTool, type PodaStopOutcome, resolvePodaAgent } from "./agents.js";
 import { within } from "./run-stop.js";
 import { takeUserInbox, type PodaTakenMessages, type PodaUserInbox } from "./user-inbox.js";
-import { armarioLine, attributeUse, chooseArmario, chooseSkills, needWords, observeTools, predictArmario, predictSkills, readArmario, recordArmario, type ArmarioRecord } from "./armario.js";
+import { armarioLine, attributeUse, chooseArmario, chooseSkills, needWords, observeTools, predictArmario, predictArmarioShadow, predictSkills, predictSkillsShadow, readArmario, recordArmario, type ArmarioRecord, type ArmarioShadow } from "./armario.js";
 import { readArmarioRequests, type ArmarioRequest } from "./armario-broker.js";
 import { runActivity } from "./activity.js";
 import { recursiveDeleteWarnings } from "./delete-warning.js";
@@ -824,6 +824,10 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	}
 	const canonicalSkills = askedSkills.map((name) => availableSkills.find((known) => known.toLowerCase() === name.toLowerCase()) ?? name);
 	const choice = armario ? chooseArmario(predictArmario({ words, offer, harness: found.agent.harness, history, slot: found.agent.slot }), canonicalAsked) : { predicted: [], delivered: [] };
+	// The shadow predictor: recorded beside the active one, never handed to the agent or the orchestrator.
+	const shadowChoice = armario ? chooseArmario(predictArmarioShadow({ words, offer, harness: found.agent.harness, history, slot: found.agent.slot }), canonicalAsked) : { predicted: [], delivered: [] };
+	const shadowSkills = armario ? [...new Set([...canonicalSkills, ...chooseSkills(predictSkillsShadow({ words, skills: availableSkills, harness: found.agent.harness, history, slot: found.agent.slot }))])] : [];
+	const shadow: ArmarioShadow | undefined = armario ? { delivered: shadowChoice.predicted, skills: shadowSkills } : undefined;
 	// The armario tool: what was not handed over, the agent can still ask for while it works.
 	const tool = armario ? armarioTool({ armario, port: options.port, harness: found.agent.harness, slot: found.agent.slot, workingDir: options.workingDir, delivered: choice.delivered, words, history, readOnly: !canWrite, explicitSkills: canonicalSkills }) : null;
 
@@ -870,6 +874,7 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 		offer,
 		asked: canonicalAsked,
 		history,
+		...(shadow ? { shadow } : {}),
 		writes: canWrite,
 		agents,
 		...(maxSeconds !== undefined ? { maxSeconds } : {}),
@@ -1012,6 +1017,8 @@ async function runAgent(params: {
 	readonly offer: readonly string[];
 	readonly asked: readonly string[];
 	readonly history: readonly ArmarioRecord[];
+	/** What the shadow predictor would have handed over: kept in the record, never delivered. */
+	readonly shadow?: ArmarioShadow;
 	/** Whether the profile that runs can write: what idu-pi resolved, not only what the slot says. */
 	readonly writes: boolean;
 	readonly writerBusy: boolean;
@@ -1133,7 +1140,7 @@ async function runAgent(params: {
 			}
 			return preReadLog;
 		};
-		const learned = armario ? learnFromRun({ armario, reply: { ...reply, preReadLog: readLogOnce() }, slot: found.agent.slot, harness: reply.harness || found.agent.harness, words, offer, choice, asked: canonicalAsked, history, tool }) : "";
+		const learned = armario ? learnFromRun({ armario, reply: { ...reply, preReadLog: readLogOnce() }, slot: found.agent.slot, harness: reply.harness || found.agent.harness, words, offer, choice, asked: canonicalAsked, history, tool, ...(params.shadow ? { shadow: params.shadow } : {}) }) : "";
 		if (learned) head += `\n${learned}`;
 		const auditLine = formatAuditLine(reply.logPath, readLogOnce());
 		if (auditLine) head += `\n${auditLine}`;
@@ -1251,6 +1258,7 @@ function learnFromRun(params: {
 	readonly asked: readonly string[];
 	readonly history: readonly ArmarioRecord[];
 	readonly tool: PodaArmarioTool | null;
+	readonly shadow?: ArmarioShadow;
 }): string {
 	const { predicted } = params.choice;
 	// Another CLI may have taken the run without some of them: only what the capsule got could be used. A port that does
@@ -1293,8 +1301,12 @@ function learnFromRun(params: {
 	// The armario was ready, but the CLI that took the run cannot carry it: the agent worked with its own tools only.
 	if (params.tool !== null && !brokered && requests.length === 0 && delivered.length === 0)
 		return `armario: not available on ${params.harness}, which takes no MCP servers; the agent had only its own tools`;
-	// A run that got nothing, asked nothing and was suggested nothing teaches nothing.
-	if (delivered.length === 0 && requests.length === 0 && suggestedSkills.length === 0) return brokered ? "armario: nothing handed over or asked for" : "";
+	const shadow = params.shadow;
+	const shadowSomething = (shadow?.delivered.length ?? 0) > 0 || (shadow?.skills.length ?? 0) > 0;
+	// A run that got nothing, asked nothing and was suggested nothing teaches nothing, unless the shadow predictor would
+	// have handed something over: that comparison is kept, without changing a word of what the orchestrator sees.
+	const quiet = delivered.length === 0 && requests.length === 0 && suggestedSkills.length === 0;
+	if (quiet && !shadowSomething) return brokered ? "armario: nothing handed over or asked for" : "";
 	try {
 		params.armario.record({
 			at: new Date().toISOString(),
@@ -1310,10 +1322,12 @@ function learnFromRun(params: {
 			tools: seen.tools,
 			ok: params.reply.ok,
 			...(brokered ? { brokered: true, requested, suggestedSkills, readSkills } : {}),
+			...(shadow ? { shadow } : {}),
 		});
 	} catch {
 		// Not learning from one run is better than losing its answer.
 	}
+	if (quiet) return brokered ? "armario: nothing handed over or asked for" : "";
 	const dropped = params.choice.delivered.filter((name) => !deliveredLower.has(name.toLowerCase()));
 	const line = armarioLine({ delivered, used: seen.used, unknown, requested, readSkills, instructions });
 	return dropped.length ? `${line}; not available on ${params.harness}: ${dropped.join(", ")}` : line;

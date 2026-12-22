@@ -10,6 +10,7 @@ import {
 	needWords,
 	observeTools,
 	predictArmario,
+	predictArmarioShadow,
 	readArmario,
 	recordArmario,
 	type ArmarioRecord,
@@ -71,16 +72,10 @@ test("armario: the decider hands over what the need names, starts prudent, and l
 	assert.deepEqual(named.map((p) => [p.server, p.p, p.reason]), [["codegraph", 1, "named"], ["engram", 0.25, "prior"]]);
 	assert.deepEqual(chooseArmario(named, []), { predicted: ["codegraph"], delivered: ["codegraph"] });
 
-	// Two runs with a known outcome are not enough, even when several words match.
-	const two = [record({ words: ["decision", "anterior", "tomamos"], delivered: ["engram"], used: ["engram"] }), record({ words: ["decision", "anterior"], delivered: [], asked: ["engram"] })];
-	const notYet = predictArmario({ words: ["que", "decision", "tomamos"], offer, harness: "opencode", history: two });
-	assert.deepEqual(notYet.find((p) => p.server === "engram"), { server: "engram", p: 0.25, evidence: 0, reason: "prior" });
-	assert.deepEqual(chooseArmario(notYet, []).delivered, []);
-
-	// Three distinct runs on the same kind of need used engram: their evidence is pooled and it is handed over.
-	const used = [...two, record({ words: ["decision"], delivered: [], asked: ["engram"] })];
+	// Two runs on the same kind of need used engram: one word in common is enough to hand it over (3 of 6).
+	const used = [record({ words: ["decision", "anterior"], delivered: ["engram"], used: ["engram"] }), record({ words: ["decision"], delivered: [], asked: ["engram"] })];
 	const learned = predictArmario({ words: ["que", "decision", "tomamos"], offer, harness: "opencode", history: used });
-	assert.deepEqual(learned.find((p) => p.server === "engram"), { server: "engram", p: 4 / 7, evidence: 3, reason: "learned" });
+	assert.deepEqual(learned.find((p) => p.server === "engram"), { server: "engram", p: 0.5, evidence: 2, reason: "learned" });
 	assert.deepEqual(chooseArmario(learned, []).delivered, ["engram"]);
 
 	// Handed over and not used, twice: it goes back below the line.
@@ -93,6 +88,23 @@ test("armario: the decider hands over what the need names, starts prudent, and l
 
 	// What the orchestrator asks for is added after the predicted ones, without repeats.
 	assert.deepEqual(chooseArmario(named, ["CodeGraph", "engram"]).delivered, ["codegraph", "engram"]);
+});
+
+test("armario: the strongest word stays active and the pooled variant is only the shadow", () => {
+	const offer = ["codegraph", "engram"];
+	// Three runs with a different word each: no single word was seen twice, but the pooled shadow sees three uses.
+	const split = ["alpha", "beta", "gamma"].map((word) => record({ words: [word], delivered: ["engram"], used: ["engram"] }));
+	const params = { words: ["alpha", "beta", "gamma"], offer, harness: "opencode", history: split };
+	const active = predictArmario(params);
+	const shadow = predictArmarioShadow(params);
+	assert.deepEqual(active.find((prediction) => prediction.server === "engram"), { server: "engram", p: 0.4, evidence: 1, reason: "learned" });
+	assert.deepEqual(shadow.find((prediction) => prediction.server === "engram"), { server: "engram", p: 4 / 7, evidence: 3, reason: "learned" });
+	assert.deepEqual(chooseArmario(active, []).delivered, []);
+	assert.deepEqual(chooseArmario(shadow, []).delivered, ["engram"]);
+	// The old variant still activates with two runs: each word pooled by word.
+	const two = [record({ words: ["decision"], delivered: ["engram"], used: ["engram"] }), record({ words: ["decision"], delivered: [], asked: ["engram"] })];
+	assert.equal(predictArmario({ words: ["decision"], offer, harness: "opencode", history: two }).find((prediction) => prediction.server === "engram")!.reason, "learned");
+	assert.equal(predictArmarioShadow({ words: ["decision"], offer, harness: "opencode", history: two }).find((prediction) => prediction.server === "engram")!.reason, "prior");
 });
 
 test("armario: a frequent common word does not drag a server in, many unknowns do not deliver it, and naming it does", () => {
@@ -144,10 +156,14 @@ test("armario: the record is appended a line at a time and a broken line does no
 	try {
 		const path = join(box.iduHome, "poda", "armario.jsonl");
 		assert.deepEqual(readArmario(path), []);
-		recordArmario(record({ words: ["uno"] }), path);
+		recordArmario(record({ words: ["viejo"] }), path);
+		recordArmario(record({ words: ["uno"], shadow: { delivered: ["engram"], skills: ["release"] } }), path);
 		appendFileSync(path, "{no es json\n{\"slot\":\"x\"}\n");
 		recordArmario(record({ words: ["dos"] }), path);
-		assert.deepEqual(readArmario(path).map((r) => r.words), [["uno"], ["dos"]]);
+		const read = readArmario(path);
+		assert.deepEqual(read.map((r) => r.words), [["viejo"], ["uno"], ["dos"]]);
+		assert.equal(read[0]!.shadow, undefined, "an old record without the shadow field is still read");
+		assert.deepEqual(read[1]!.shadow, { delivered: ["engram"], skills: ["release"] });
 	} finally {
 		box.cleanup();
 	}
@@ -188,6 +204,7 @@ test("armario in idu_do: it hands over what it predicts, takes what the orchestr
 	assert.deepEqual(sent[0], { slot: "work-1", resources: ["codegraph"] });
 	assert.match(named.content[0]!.text, /^work-1 \(opencode · deepseek\) · 2 s\narmario: codegraph \(used\)\naudit: tools: codegraph_codegraph_explore\n\nhecho$/);
 	assert.deepEqual([store.records[0]!.predicted, store.records[0]!.used, store.records[0]!.tools], [["codegraph"], ["codegraph"], { codegraph: ["codegraph_explore"] }]);
+	assert.deepEqual(store.records[0]!.shadow, { delivered: ["codegraph"], skills: [] });
 
 	// Asked for and not predicted: it is handed over, and the miss is written so the next prediction includes it.
 	await callDelegateTool({ need: "recuerda la decision", agent: "work-1", resources: ["Engram"] }, options);

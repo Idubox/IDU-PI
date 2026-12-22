@@ -9,6 +9,7 @@ import { type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, resolvePoda
 import { runSigns, shortDuration } from "./agent-runs.js";
 import { PodaTurnOutbox, type PodaHeldMessage } from "./user-inbox.js";
 import { correctedRun, learningSummary, readPodaDelegations } from "./learning.js";
+import { readArmario, type ArmarioRecord } from "./armario.js";
 import { outcomeOf, type PodaDelegationLedger, type PodaDelegationRecord } from "./delegations.js";
 import { isCorrection } from "./intent.js";
 import { randomBytes } from "node:crypto";
@@ -60,6 +61,8 @@ export interface PodaConversationDeps {
 	readonly memory?: PodaProjectMemory;
 	/** PODA's record of delegations, for /aprendizaje. Optional: without it, the one in the IDU home. */
 	readonly learning?: () => readonly PodaDelegationRecord[];
+	/** PODA's armario record, for the shadow predictor comparison in /aprendizaje. Optional: the one in the IDU home. */
+	readonly armario?: () => readonly ArmarioRecord[];
 	/** Where a correction of the user is written. Optional: without it, corrections are not learned. */
 	readonly delegations?: PodaDelegationLedger;
 	readonly updates?: Pick<PodaUpdater, "feed" | "auto" | "checking" | "pending" | "state" | "item" | "check" | "setAuto" | "notes" | "preview" | "request" | "cancel" | "queued">;
@@ -1528,7 +1531,7 @@ export class PodaConversation {
 			}
 			case "aprendizaje":
 			case "aprendido":
-				return this.say("system", learningSummary((this.deps.learning ?? readPodaDelegations)(), Date.now()));
+				return this.say("system", learningSummary((this.deps.learning ?? readPodaDelegations)(), Date.now(), (this.deps.armario ?? readArmario)()));
 			case "misiones":
 				return this.host.openMissions();
 			case "claves":

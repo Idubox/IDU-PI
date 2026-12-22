@@ -39,6 +39,15 @@ export interface ArmarioRecord {
 	readonly suggestedSkills?: readonly string[];
 	/** Skills the worker read. */
 	readonly readSkills?: readonly string[];
+	/** What the shadow predictor would have handed over, kept only to compare it with the active one. */
+	readonly shadow?: ArmarioShadow;
+}
+
+export interface ArmarioShadow {
+	/** Servers the shadow predictor would deliver on its own, without what the orchestrator asked for. */
+	readonly delivered: readonly string[];
+	/** Skills it would suggest, explicit ones included. */
+	readonly skills: readonly string[];
 }
 
 export interface ArmarioPrediction {
@@ -116,13 +125,22 @@ function lower(names: readonly string[]): Set<string> {
 }
 
 /**
- * Predicts per offered server. A need that names the server gets it. Otherwise the distinct runs sharing any word
- * with the need pool their known outcomes into one Beta estimate, once at least three runs exist.
+ * Predicts per offered server. A need that names the server gets it. Otherwise each word of the need that was seen
+ * before with that server gives a Beta estimate of its use, and the strongest word decides.
  */
 export function predictArmario(params: { readonly words: readonly string[]; readonly offer: readonly string[]; readonly harness: string; readonly history: readonly ArmarioRecord[]; readonly slot?: string }): ArmarioPrediction[] {
+	return predictArmarioWith(params, "active");
+}
+
+/** The variant kept in shadow: pooled evidence over distinct runs, once at least three runs exist. */
+export function predictArmarioShadow(params: { readonly words: readonly string[]; readonly offer: readonly string[]; readonly harness: string; readonly history: readonly ArmarioRecord[]; readonly slot?: string }): ArmarioPrediction[] {
+	return predictArmarioWith(params, "shadow");
+}
+
+function predictArmarioWith(params: { readonly words: readonly string[]; readonly offer: readonly string[]; readonly harness: string; readonly history: readonly ArmarioRecord[]; readonly slot?: string }, mode: "active" | "shadow"): ArmarioPrediction[] {
 	return params.offer.map((server) => {
 		const name = server.toLowerCase();
-		return predictOne(server, params, (record) => {
+		return predictOne(server, params, mode, (record) => {
 			// A record says something about this server only where the server could have been called.
 			if (!lower(record.offered).has(name)) return null;
 			const yes = lower(record.used).has(name) || lower(record.asked).has(name) || lower(record.requested ?? []).has(name);
@@ -137,9 +155,18 @@ export function predictArmario(params: { readonly words: readonly string[]; read
  * runs that carried the armario count, because only there could the worker read a skill.
  */
 export function predictSkills(params: { readonly words: readonly string[]; readonly skills: readonly string[]; readonly harness: string; readonly history: readonly ArmarioRecord[]; readonly slot?: string }): ArmarioPrediction[] {
+	return predictSkillsWith(params, "active");
+}
+
+/** The skills variant kept in shadow: pooled evidence over distinct runs, once at least three runs exist. */
+export function predictSkillsShadow(params: { readonly words: readonly string[]; readonly skills: readonly string[]; readonly harness: string; readonly history: readonly ArmarioRecord[]; readonly slot?: string }): ArmarioPrediction[] {
+	return predictSkillsWith(params, "shadow");
+}
+
+function predictSkillsWith(params: { readonly words: readonly string[]; readonly skills: readonly string[]; readonly harness: string; readonly history: readonly ArmarioRecord[]; readonly slot?: string }, mode: "active" | "shadow"): ArmarioPrediction[] {
 	return params.skills.map((skill) => {
 		const name = skill.toLowerCase();
-		return predictOne(skill, params, (record) => {
+		return predictOne(skill, params, mode, (record) => {
 			if (!record.brokered) return null;
 			const yes = lower(record.readSkills ?? []).has(name);
 			// A failed run may have stopped before it needed the skill.
@@ -159,30 +186,32 @@ export function chooseSkills(predictions: readonly ArmarioPrediction[]): string[
 }
 
 /**
- * A name the need says gets it. Otherwise each run that shares at least one word with the need counts once, whatever
- * the number of shared words, and all matching runs pool their outcomes into one Beta(1,3) estimate:
- * p = (1 + weighted yes) / (4 + weighted yes + weighted no). Runs whose use is unknown teach nothing, and fewer than
- * three distinct runs with a known outcome leave only the prior. When no matching run was seen, the role of the agent
- * decides once enough runs of that role carry evidence. That is how an agent gets beforehand what its kind of work needs.
+ * Active predictor: a name the need says gets it. Otherwise each word of the need seen before with it gives a Beta
+ * estimate, and the strongest word decides. When no word of the need was seen with it, the role of the agent does: what
+ * agents of that role used, once there are enough of them. That is how an agent gets beforehand what its kind of work needs.
+ * Shadow predictor: each run that shares at least one word counts once and all matching runs pool their outcomes into one
+ * Beta(1,3) estimate: p = (1 + weighted yes) / (4 + weighted yes + weighted no), once at least three runs exist. Runs whose
+ * use is unknown teach nothing. When no matching run was seen, the role decides as above.
  */
 function predictOne(
 	item: string,
 	params: { readonly words: readonly string[]; readonly harness: string; readonly history: readonly ArmarioRecord[]; readonly slot?: string },
+	mode: "active" | "shadow",
 	signal: (record: ArmarioRecord) => { readonly yes: boolean; readonly no: boolean } | null,
 ): ArmarioPrediction {
 	const words = new Set(params.words);
 	const harness = canonicalHarnessName(params.harness);
 	const name = item.toLowerCase();
 	if ([...words].some((word) => word === name || word.split(/[._-]/).includes(name))) return { server: item, p: 1, evidence: 0, reason: "named" };
-	const prior = PRIOR_USED / (PRIOR_USED + PRIOR_UNUSED);
-	let best: ArmarioPrediction = { server: item, p: prior, evidence: 0, reason: "prior" };
-	const matched = { yes: 0, no: 0, cases: 0 };
+	let best: ArmarioPrediction = { server: item, p: PRIOR_USED / (PRIOR_USED + PRIOR_UNUSED), evidence: 0, reason: "prior" };
 	const role = params.slot ? roleOf(params.slot) : null;
 	const byRole = { yes: 0, no: 0, runs: 0 };
+	const perWord = new Map<string, { yes: number; no: number }>();
+	const matched = { yes: 0, no: 0, cases: 0 };
 	for (const record of params.history) {
-		const shared = record.words.some((word) => words.has(word));
+		const shared = record.words.filter((word) => words.has(word));
 		const sameRole = role !== null && roleOf(record.slot) === role;
-		if (!shared && !sameRole) continue;
+		if (shared.length === 0 && !sameRole) continue;
 		const seen = signal(record);
 		if (!seen || (!seen.yes && !seen.no)) continue;
 		// Another harness says less: its weight is half.
@@ -192,17 +221,37 @@ function predictOne(
 			if (seen.yes) byRole.yes += weight;
 			else byRole.no += weight;
 		}
-		if (shared) {
+		if (mode === "active") {
+			for (const word of shared) {
+				const count = perWord.get(word) ?? { yes: 0, no: 0 };
+				if (seen.yes) count.yes += weight;
+				else count.no += weight;
+				perWord.set(word, count);
+			}
+		} else if (shared.length > 0) {
 			matched.cases += 1;
 			if (seen.yes) matched.yes += weight;
 			else matched.no += weight;
 		}
 	}
+	if (mode === "active") {
+		for (const count of perWord.values()) {
+			const p = (PRIOR_USED + count.yes) / (PRIOR_USED + PRIOR_UNUSED + count.yes + count.no);
+			const evidence = count.yes + count.no;
+			if (p > best.p || (p === best.p && evidence > best.evidence)) best = { server: item, p, evidence, reason: "learned" };
+		}
+		// The role speaks only where the words of the need said nothing of it: what was seen with these words, used or not, is closer to this need.
+		if (perWord.size === 0 && byRole.runs >= MIN_ROLE_EVIDENCE) {
+			const p = (PRIOR_USED + byRole.yes) / (PRIOR_USED + PRIOR_UNUSED + byRole.yes + byRole.no);
+			if (p > best.p) best = { server: item, p, evidence: byRole.yes + byRole.no, reason: "role" };
+		}
+		return best;
+	}
 	if (matched.cases >= MIN_LEARNED_EVIDENCE) {
 		const p = (PRIOR_USED + matched.yes) / (PRIOR_USED + PRIOR_UNUSED + matched.yes + matched.no);
-		best = { server: item, p, evidence: matched.cases, reason: "learned" };
-	} else if (matched.cases === 0 && byRole.runs >= MIN_ROLE_EVIDENCE) {
-		// The role speaks only where the words of the need said nothing of it: what was seen with these words, used or not, is closer to this need.
+		return { server: item, p, evidence: matched.cases, reason: "learned" };
+	}
+	if (matched.cases === 0 && byRole.runs >= MIN_ROLE_EVIDENCE) {
 		const p = (PRIOR_USED + byRole.yes) / (PRIOR_USED + PRIOR_UNUSED + byRole.yes + byRole.no);
 		if (p > best.p) best = { server: item, p, evidence: byRole.yes + byRole.no, reason: "role" };
 	}
@@ -312,11 +361,16 @@ function isRecord(value: unknown): value is ArmarioRecord {
 	const record = value as Record<string, unknown>;
 	const list = (key: string): boolean => Array.isArray(record[key]) && (record[key] as unknown[]).every((item) => typeof item === "string");
 	const optionalList = (key: string): boolean => record[key] === undefined || list(key);
+	const shadow = record.shadow as Record<string, unknown> | undefined;
+	const shadowOk =
+		shadow === undefined ||
+		(typeof shadow === "object" && shadow !== null && Array.isArray(shadow.delivered) && shadow.delivered.every((item) => typeof item === "string") && Array.isArray(shadow.skills) && shadow.skills.every((item) => typeof item === "string"));
 	return (
 		typeof record.slot === "string" &&
 		typeof record.harness === "string" &&
 		["words", "offered", "predicted", "asked", "delivered", "used", "unknown"].every(list) &&
 		["requested", "suggestedSkills", "readSkills"].every(optionalList) &&
+		shadowOk &&
 		typeof record.tools === "object" &&
 		record.tools !== null &&
 		typeof record.ok === "boolean"

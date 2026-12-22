@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import type { PodaAgentCall, PodaAgentInfo, PodaAgentPort, PodaAgentReply } from "../src/poda/terminal/agents.js";
 import { callDelegateTool, type DelegateToolOptions } from "../src/poda/terminal/delegate-server.js";
 import { filePodaDelegationLedger, type PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
-import { agentStandings, bestByRole, correctedRun, correctedRuns, countDefects, learningSummary, overconsumption, readPodaDelegations, couldBeEven, sampleBeta, shadowChoice, usualSpend } from "../src/poda/terminal/learning.js";
+import { agentStandings, bestByRole, compareArmarioShadow, correctedRun, correctedRuns, countDefects, learningSummary, overconsumption, readPodaDelegations, couldBeEven, sampleBeta, shadowChoice, usualSpend } from "../src/poda/terminal/learning.js";
 import { chooseArmario, predictArmario, type ArmarioRecord } from "../src/poda/terminal/armario.js";
 import { isCorrection } from "../src/poda/terminal/intent.js";
 
@@ -300,8 +300,60 @@ test("armario: an agent gets beforehand what agents of its role use, once enough
 	assert.notEqual(predict(everywhere, "audit-4").find((prediction) => prediction.server === "codegraph")!.reason, "role");
 	assert.deepEqual(chooseArmario(predict(everywhere, "audit-4"), []).delivered, []);
 	// A word of the need that was seen used still decides when the role says less.
-	const learned = [record("explore-1", true, ["login"]), record("explore-2", true, ["login"]), record("explore-3", true, ["login"]), ...unused];
+	const learned = [record("explore-1", true, ["login"]), record("explore-2", true, ["login"]), ...unused];
 	assert.equal(predict(learned, "audit-4").find((prediction) => prediction.server === "codegraph")!.reason, "learned");
+});
+
+test("learning: the armario shadow predictor is compared by family and only readied with 30 new cases and fewer unused deliveries", () => {
+	const base = (partial: Partial<ArmarioRecord>): ArmarioRecord => ({
+		at: ago(1),
+		slot: "work-1",
+		harness: "opencode",
+		words: [],
+		offered: ["codegraph", "engram", "context7"],
+		predicted: [],
+		asked: [],
+		delivered: [],
+		used: [],
+		unknown: [],
+		tools: {},
+		ok: true,
+		...partial,
+	});
+	// An unknown use does not count for either variant.
+	const blind = base({ predicted: ["codegraph"], delivered: ["codegraph"], unknown: ["codegraph"], shadow: { delivered: [], skills: [] } });
+	assert.equal(compareArmarioShadow([blind]).find((entry) => entry.family === "codegraph")!.active.cases, 0);
+	// One hidden mistake and one hidden success in every family.
+	const record = base({
+		predicted: ["context7"],
+		delivered: ["context7"],
+		offered: ["codegraph", "engram", "context7"],
+		asked: ["codegraph"],
+		requested: ["engram"],
+		brokered: true,
+		suggestedSkills: [],
+		readSkills: ["release"],
+		shadow: { delivered: ["codegraph", "engram"], skills: ["release"] },
+	});
+	const compared = compareArmarioShadow([record]);
+	const byFamily = (family: string) => compared.find((entry) => entry.family === family)!;
+	assert.deepEqual(byFamily("codegraph").active, { cases: 1, hits: 0, unused: 0, misses: 1 });
+	assert.deepEqual(byFamily("codegraph").shadow, { cases: 1, hits: 1, unused: 0, misses: 0 });
+	assert.deepEqual(byFamily("memoria").shadow.hits, 1);
+	assert.deepEqual(byFamily("servers").active.unused, 1);
+	assert.deepEqual(byFamily("skills").shadow.hits, 1);
+	assert.equal(compared.every((entry) => !entry.ready), true, "few cases are never enough");
+	// Thirty cases that avoid an unused delivery in the shadow make only that family ready.
+	const unused = (n: number) => Array.from({ length: n }, () => base({ predicted: ["codegraph"], delivered: ["codegraph"], shadow: { delivered: [], skills: [] } }));
+	const twentyNine = compareArmarioShadow(unused(29)).find((entry) => entry.family === "codegraph")!;
+	assert.deepEqual([twentyNine.active.cases, twentyNine.active.unused, twentyNine.shadow.unused, twentyNine.ready], [29, 29, 0, false]);
+	const thirty = compareArmarioShadow(unused(30)).find((entry) => entry.family === "codegraph")!;
+	assert.deepEqual([thirty.active.cases, thirty.shadow.unused, thirty.ready], [30, 0, true]);
+	// /aprendizaje shows the comparison in a few lines, with the ready mark only where it applies.
+	const summary = learningSummary([run("work-1")], NOW, unused(30));
+	assert.match(summary, /Predictor en sombra/);
+	assert.match(summary, /· codegraph: 30 casos · activa 0 aciertos, 30 sin uso, 0 omisiones · sombra 0 aciertos, 0 sin uso, 0 omisiones · lista para activar/);
+	assert.doesNotMatch(summary, /· memoria:.*lista para activar/);
 });
 
 /** A seeded random source, so that draws repeat. */

@@ -8,7 +8,7 @@ import { buildWorkerArgs } from "../src/cmdline.js";
 import { missingMcpsDecision } from "../src/process-manager.js";
 import type { IduConfig, IduProfile } from "../src/types.js";
 import { cleanupWorkerCapsule, prepareWorkerCapsule, resolveWorkerMcpLaunch } from "../src/worker-capsule.js";
-import { attributeUse, chooseSkills, needWords, predictArmario, predictSkills, type ArmarioRecord } from "../src/poda/terminal/armario.js";
+import { attributeUse, chooseSkills, needWords, predictArmario, predictSkills, predictSkillsShadow, type ArmarioRecord } from "../src/poda/terminal/armario.js";
 import { listWorkerMcpOffer } from "../src/worker-capsule.js";
 import {
 	ARMARIO_PI_TOOLS,
@@ -248,20 +248,23 @@ test("armario tool: it speaks MCP over standard input and output, and its argume
 });
 
 test("armario: what the worker asked for while it worked is a miss of the decider, and skills are learned the same way", () => {
-	const requestedRun = record({ harness: "pi", words: ["docs"], offered: ["context7"], requested: ["context7"], brokered: true });
-	const requested = predictArmario({ words: ["docs", "react"], offer: ["context7"], harness: "pi", history: [requestedRun, requestedRun, requestedRun] });
-	assert.deepEqual(requested[0], { server: "context7", p: 4 / 7, evidence: 3, reason: "learned" });
+	const requested = predictArmario({ words: ["docs", "react"], offer: ["context7"], harness: "pi", history: [record({ harness: "pi", words: ["docs"], offered: ["context7"], requested: ["context7"], brokered: true })] });
+	assert.deepEqual(requested[0], { server: "context7", p: 0.4, evidence: 1, reason: "learned" });
 
 	const read = record({ words: ["publicar"], brokered: true, readSkills: ["release"] });
 	assert.deepEqual(chooseSkills(predictSkills({ words: ["publicar", "ahora"], skills: ["release", "notes"], harness: "opencode", history: [read] })), [], "one run is not enough");
-	assert.deepEqual(chooseSkills(predictSkills({ words: ["publicar"], skills: ["release", "notes"], harness: "opencode", history: [read, read] })), [], "two runs are not enough");
-	assert.deepEqual(chooseSkills(predictSkills({ words: ["publicar"], skills: ["release", "notes"], harness: "opencode", history: [read, read, read] })), ["release"]);
+	assert.deepEqual(chooseSkills(predictSkills({ words: ["publicar"], skills: ["release", "notes"], harness: "opencode", history: [read, read] })), ["release"]);
 	assert.deepEqual(chooseSkills(predictSkills({ words: ["usa", "notes"], skills: ["release", "notes"], harness: "opencode", history: [] })), ["notes"], "a skill the need names is suggested");
 
 	// Suggested and not read lowers it; a run without the armario says nothing about skills.
 	const ignored = record({ words: ["publicar"], brokered: true, suggestedSkills: ["release"], readSkills: [] });
 	assert.deepEqual(chooseSkills(predictSkills({ words: ["publicar"], skills: ["release"], harness: "opencode", history: [read, read, ignored] })), []);
-	assert.deepEqual(chooseSkills(predictSkills({ words: ["publicar"], skills: ["release"], harness: "opencode", history: [read, read, read, { ...ignored, brokered: false }] })), ["release"]);
+	assert.deepEqual(chooseSkills(predictSkills({ words: ["publicar"], skills: ["release"], harness: "opencode", history: [read, read, { ...ignored, brokered: false }] })), ["release"]);
+	// Skills keep the old active variant and the pooled one in shadow, as servers do.
+	const split = ["uno", "dos", "tres"].map((word) => record({ words: [word], brokered: true, readSkills: ["release"] }));
+	const skills = { words: ["uno", "dos", "tres"], skills: ["release"], harness: "opencode", history: split };
+	assert.deepEqual(chooseSkills(predictSkills(skills)), []);
+	assert.deepEqual(chooseSkills(predictSkillsShadow(skills)), ["release"]);
 });
 
 const AGENTS: readonly PodaAgentInfo[] = [
