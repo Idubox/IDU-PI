@@ -218,6 +218,29 @@ waits for the user.
 What the agent receives: for the orchestrator, exactly what you typed. For a specialist, what you typed, plus what idu-pi adds to every
 worker: its read-only memory policy line and, when you mention commits or branches, a few facts from git.
 
+## Changes since 93d44df
+
+- **Temporary folders and roles.** Each run works in its own temporary folder, cleaned up when it ends; deleting work outside it is
+  warned about. Agents whose role is not `work` that change code files are flagged, and roles of the fleet are guarded.
+- **Armario.** The pooled predictor is kept in shadow and compared with the active word predictor, which was restored as active.
+- **Reading with `look`.** Files can be read by ranges (`file:120-180`), around a line (`file:120`), or searched (`file?text`); large
+  files show their first lines and a declaration index. Secrets are redacted.
+- **Memory.** Resumed messages keep their complete text within caps, and Claude's transcript is merged with PODA's memory without
+  repeating the final message.
+- **Token accounting.** One disjoint accounting of cache, input, output and reasoning is used by the screen, the record and the
+  orchestrator; old records remain readable through their earlier tokens.
+- **`/limite`.** Shows plan and remaining quota per account, and sets a per-turn account ceiling (`/limite <account> <percent|no>`):
+  delegations are measured before and after, shared slots are marked, and an unreadable quota does not block.
+- **Audit attribution.** Writing runs record the files they changed (git status and bounded content fingerprints) and whether another
+  writer overlapped them. Audit problems are attributed by their cited files, or all to a run id named in the request, and can split
+  across runs. Unattributed problems are counted and visible, without blame; a role with recent unattributed problems is not called
+  "best lately" and affected agents get a short "N problems unattributed" note.
+- **Progress.** Claude's assistant text blocks are shown as progress during the turn and the final answer is shown once. A fixed,
+  one-row status shows the orchestrator's last step, or while waiting the most recent agent with elapsed time, last action and age
+  (plus "+N"), read at the existing cadence and redacted.
+- **`idu_do` schema.** `action` and `run` remain declared over stdio. Claude Code 2.1.354 records a conversation's request shape and
+  reuses it on resume, so a session opened before those fields existed keeps the old schema until a new conversation (`/nueva`).
+
 ## Missions
 
 `/misiones` lists real, prepared and rehearsal missions, with the detail of the selected one, and replays any of them from its journal.
