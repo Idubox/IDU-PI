@@ -406,9 +406,10 @@ test("agent control: Pi's idu_do does the same: one call aborted stops its agent
 	const id = /^Started (\S+) /.exec(await run({ action: "start", need: "uno", agent: "explore-1" }))![1]!;
 	const abort = new AbortController();
 	const aborted = assert.rejects(run({ need: "dos", agent: "explore-2" }, abort.signal), /Cancelled/);
+	// A clean Pi delegation predicts files first, so its agent arrives within the bound, not at once: one at a time, to know which is which.
+	for (let n = 0; n < 500 && f.agents.length < 2; n++) await settle();
 	const kept = run({ need: "tres", agent: "work-1" });
-	// A clean Pi delegation predicts files first, so its agent arrives within the bound, not at once.
-	for (let n = 0; n < 100 && f.agents.length < 3; n++) await settle();
+	for (let n = 0; n < 500 && f.agents.length < 3; n++) await settle();
 	abort.abort();
 	await aborted;
 	assert.deepEqual(f.agents.map((agent) => agent.cancels), [0, 1, 0]);

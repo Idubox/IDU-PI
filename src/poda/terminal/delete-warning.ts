@@ -112,7 +112,8 @@ export function offendingDeleteTargets(command: string, workingDir: string, runI
 			for (const target of targetsOfDelete(segment)) {
 				if (!isAbsoluteOrHome(target)) continue;
 				const cleaned = target.replace(/^["']|["']$/g, "");
-				if (cleaned === "/tmp" || cleaned.startsWith("/tmp/")) {
+				// Only in Git Bash is /tmp another folder; elsewhere it is a path as any other.
+				if (process.platform === "win32" && (cleaned === "/tmp" || cleaned.startsWith("/tmp/"))) {
 					if (runTmpDir && tmpMatches(runTmpDir)) continue;
 					offenders.push(target);
 					continue;

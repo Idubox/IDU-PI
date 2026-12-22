@@ -200,7 +200,7 @@ test("mochila: only an HTTPS address the user wrote authorizes an add, with vari
 	// Only the user's own texts supply sources; a model sentence is never passed as one.
 	assert.deepEqual(userMessageSources(["añade https://github.com/a/b", "el agente dijo https://github.com/evil/x"]), ["https://github.com/a/b", "https://github.com/evil/x"]);
 	const old = Array.from({ length: 21 }, (_, index) => (index === 0 ? "https://github.com/first/x" : `mensaje ${index}`));
-	assert.equal(userMessageSources(old).includes("https://github.com/first/x"), false, "only the last 20 user messages count");
+	assert.deepEqual(userMessageSources(old), [], "only the last 20 user messages count");
 	const onlyAgent = await callDelegateTool({ action: "add", armario: { server: "agent-text", arguments: { source: "https://github.com/agent/wrote" } } }, base(box.project, records, { sources: ["https://github.com/example/good"] }));
 	assert.equal(onlyAgent.isError, true, "a URL only in an agent's text does not authorize anything");
 	const badName = await callDelegateTool({ action: "add", armario: { server: "BadName", arguments: { source: URL_OK } } }, base(box.project, records, { sources: [URL_OK] }));

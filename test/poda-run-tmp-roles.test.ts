@@ -199,13 +199,15 @@ test("idu_do: warns with a shortened command when a recursive delete targets out
 	const runDir = prepareRunTmp(RUN, home).dir!;
 	const log = temp(t, "poda-log-");
 	const logPath = join(log, "run.log");
-	const longCommand = `rm -rf /tmp/${"x".repeat(220)}`;
+	// Outside whatever Git Bash says of /tmp, which depends on the machine.
+	const longCommand = `rm -rf ${join(home, "y".repeat(220))}`;
 	writeFileSync(
 		logPath,
 		[
 			JSON.stringify({ type: "tool_execution_start", toolName: "bash", args: { command: `rm -rf ${runDir}/ok` } }),
 			JSON.stringify({ type: "tool_execution_start", toolName: "bash", args: { command: `rm -rf ${join(project, "dist")}` } }),
 			JSON.stringify({ type: "tool_execution_start", toolName: "bash", args: { command: longCommand } }),
+			JSON.stringify({ type: "tool_execution_start", toolName: "bash", args: { command: `rm -rf /tmp/${"x".repeat(12)}` } }),
 			JSON.stringify({ type: "tool_execution_start", toolName: "powershell", args: { command: `Remove-Item -Recurse -Force ${join(home, "elsewhere")}` } }),
 			JSON.stringify({ type: "tool_execution_start", toolName: "cmd", args: { command: `rd /s /q ${join(home, "elsewhere2")}` } }),
 		].join("\n"),
