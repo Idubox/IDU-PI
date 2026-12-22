@@ -78,7 +78,7 @@ test("idu_do: the real server over stdio keeps action and run in its schema, and
 			child!.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })}\n${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`);
 		});
 		const tool = JSON.parse(listed) as { inputSchema: { properties: Record<string, { type?: string; enum?: string[] }> } };
-		assert.deepEqual(tool.inputSchema.properties.action?.enum, ["start", "list", "check", "wait", "stop"]);
+		assert.deepEqual(tool.inputSchema.properties.action?.enum, ["start", "list", "check", "wait", "stop", "edit", "undo", "test"]);
 		assert.equal(tool.inputSchema.properties.run?.type, "string");
 		assert.deepEqual(tool.inputSchema, PODA_DO_TOOL.inputSchema);
 		assert.deepEqual(podaDoTool({ workingDir: root }).inputSchema, PODA_DO_TOOL.inputSchema);

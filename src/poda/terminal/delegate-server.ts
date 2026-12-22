@@ -30,11 +30,14 @@ import { agentRun, describeRun, type AgentRun } from "./agent-runs.js";
 import { restoreParentEnv } from "./parent-env.js";
 import { accountWork, formatTokenAccount, type TokenAccount } from "./token-accounting.js";
 import { accountOfAgent, checkAccountLimit, measureDelegation, orchestratorAccountFromEnv, quotaAccountLines, type QuotaReaderDeps } from "./limits.js";
+import { MANOS_ACTIONS, containedPath, manosEnabled, runManosAction } from "./manos.js";
+
+export { containedPath };
 
 export const PODA_DO_TOOL = Object.freeze({
 	name: "idu_do",
 	description:
-		"`look`: PODA shows a file or folder of the project at once, no agent. `need` with `agent`: an agent of the fleet does the whole task (it sees nothing else) and answers. `agent`: a slot (work-1), a role (work, audit, explore, design, arch, consult) or a CLI. With neither: the project and the agents. A clean agent can ask PODA's armario for servers, skills and instructions.",
+		"`look`: PODA shows a file or folder of the project at once, no agent. `need` with `agent`: an agent of the fleet does the whole task (it sees nothing else) and answers. `agent`: a slot (work-1), a role (work, audit, explore, design, arch, consult) or a CLI. With neither: the project and the agents. A clean agent can ask PODA's armario for servers, skills and instructions. `/manos`: edit/test.",
 	inputSchema: {
 		type: "object",
 		properties: {
@@ -46,8 +49,9 @@ export const PODA_DO_TOOL = Object.freeze({
 			skills: { type: "array", items: { type: "string" }, description: "Skills from PODA's armario to pass to the agent." },
 			context: { type: "string", description: "Optional short handoff context (repo state, prior decisions, constraints) sent separately from `need`." },
 			maxSeconds: { type: "number", description: "Optional time budget in seconds; cancels the delegation if exceeded." },
-			action: { type: "string", enum: ["start", "list", "check", "wait", "stop"], description: "Without it, the call waits for the answer. `start`: sends `need` and gives a run id at once. `list`: the runs. `check`, `wait` (30 s at most) or `stop`: one `run`." },
-			run: { type: "string", description: "Run id, for `check`, `wait` and `stop`." },
+			action: { type: "string", enum: ["start", "list", "check", "wait", "stop", "edit", "undo", "test"], description: "Without it, the call waits for the answer. `start`: sends `need` and gives a run id at once. `list`: the runs. `check`, `wait` (30 s at most) or `stop`: one `run`. `test` uses `run`." },
+			run: { type: "string", description: "Run id, for `check`, `wait` and `stop`; script name for `test`." },
+			edit: { type: "object", properties: { file: { type: "string" }, old: { type: "string" }, new: { type: "string" } }, required: ["file", "old", "new"] },
 		},
 	},
 });
@@ -182,6 +186,12 @@ export interface DelegateToolOptions {
 	readonly accountSpend?: Map<string, number>;
 	/** The account the orchestrator itself consumes, to mark shared slots in the listing. */
 	readonly orchestratorAccount?: string | null;
+	/** The user allowed direct edit/undo/test with `/manos` for this turn. */
+	readonly manos?: boolean;
+	/** Test seam for the limits of the approved test runner. */
+	readonly testTimeoutMs?: number;
+	/** Test seam for the check that a file did not change between read and write. */
+	readonly beforeEditWrite?: (target: string) => void;
 }
 
 /** The data floor now: a message of the user can raise it while the turn goes on, never lower it. */
@@ -431,33 +441,6 @@ function overlapsWriting(options: DelegateToolOptions, startedMs: number, endedM
 		if (start < endedMs && startedMs < end) return true;
 	}
 	return false;
-}
-
-/** A file the agent may be told to read: inside the folder of the project, links followed. */
-export function containedPath(workingDir: string, file: string): string | null {
-	if (file.length > MAX_PATH_CHARS || /[\x00-\x1f\x7f]/.test(file)) return null;
-	const base = resolve(workingDir);
-	const target = resolve(base, file);
-	const inside = (root: string, path: string): boolean => {
-		const from = relative(root, path);
-		return from === "" || (!from.startsWith("..") && !isAbsolute(from));
-	};
-	if (!inside(base, target)) return null;
-	// A folder that is not there has no links to follow: the lexical check was all there is.
-	if (!existsSync(base)) return target;
-	try {
-		// The part that exists decides: a file that is not there yet, under a link that leaves the project, is outside it.
-		let existing = target;
-		while (!existsSync(existing)) {
-			const parent = dirname(existing);
-			if (parent === existing) return null;
-			existing = parent;
-		}
-		if (!inside(realpathSync(base), realpathSync(existing))) return null;
-	} catch {
-		return null;
-	}
-	return target;
 }
 
 /** A folder is read up to here: one with millions of entries would hold the server and its memory. */
@@ -909,8 +892,12 @@ export async function callDelegateTool(args: unknown, options: DelegateToolOptio
 async function runDelegateCall(args: unknown, options: DelegateToolOptions, control: DelegateCallControl): Promise<DelegateToolResult> {
 	const input = typeof args === "object" && args !== null && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
 	const action = isEmpty(input.action) ? null : input.action;
+	if (typeof action === "string" && MANOS_ACTIONS.has(action)) {
+		const reply = await runManosAction(action, input, options, control.signal);
+		return text(reply.text, reply.isError);
+	}
 	if (typeof action === "string" && RUN_ACTIONS.has(action)) return controlRuns(action, input, options, control);
-	if (action !== null && action !== "start") return text("`action` must be start, list, check, wait or stop.", true);
+	if (action !== null && action !== "start") return text("`action` must be start, list, check, wait, stop, edit, undo or test.", true);
 	if (!isEmpty(input.run)) return text("`run` goes with `action`: check, wait or stop.", true);
 	const inBackground = action === "start";
 	if (inBackground && !options.runs) return text("`start` is not available here: send the request without `action`.", true);
@@ -933,7 +920,7 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 		if (recall && options.recalled) options.recalled.at ??= Date.now();
 		const status = await statusOf(options, agents);
 		return text(
-			[`Project: ${options.workingDir}`, ...projectSnapshot(options.workingDir), ...(options.conversation ? [`This conversation: ${options.conversation}`] : []), ...(recall ? ["", recall] : []), "", agentTable(agents, options.clean ? options.port : undefined, status)].join("\n"),
+			[`Project: ${options.workingDir}`, ...projectSnapshot(options.workingDir), ...(options.conversation ? [`This conversation: ${options.conversation}`] : []), ...(recall ? ["", recall] : []), "", agentTable(agents, options.clean ? options.port : undefined, status), ...(manosEnabled(options) ? ["", "small change: do it yourself with edit/test; long: work-*"] : [])].join("\n"),
 		);
 	}
 	const ledger = { record: (entry: PodaDelegationRecord): void => recordQuietly(options.ledger, entry) };
@@ -1144,7 +1131,7 @@ function learnFromPast(params: {
 }): { labels: PodaDelegationLabel[]; lines: string[]; fields: Partial<PodaDelegationRecord> } {
 	const labels: PodaDelegationLabel[] = [];
 	const lines: string[] = [];
-	const fields: { audited?: string; defects?: number; clean?: true; attributed?: Readonly<Record<string, number>>; unattributed?: number; unattributedSlots?: readonly string[] } = {};
+	const fields: { audited?: string; defects?: number; clean?: true; attributed?: Readonly<Record<string, number>>; orchestrator?: number; unattributed?: number; unattributedSlots?: readonly string[] } = {};
 	try {
 		const past = pastOf(params.options);
 		if (past.length === 0) return { labels, lines, fields };
@@ -1188,6 +1175,10 @@ function learnFromPast(params: {
 						const count = split.attributed[runId]!;
 						lines.push(`${count} problem${count === 1 ? "" : "s"} reported in the work of ${name} (run ${runId}); counted against it.`);
 					}
+				}
+				if (split.orchestrator > 0) {
+					fields.orchestrator = split.orchestrator;
+					lines.push(`${split.orchestrator} problem${split.orchestrator === 1 ? "" : "s"} reported in files edited directly by the orchestrator with /manos; not counted against any agent.`);
 				}
 				if (split.unattributed > 0) {
 					if (runIds.length === 0) labels.push("defects");
@@ -1740,6 +1731,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 			memory: { recent: () => filePodaProjectMemory(workingDir).recent?.() ?? [], current: { cli: process.env.PODA_ORCH_CLI, id: process.env.PODA_ORCH_SESSION } },
 			ledger: filePodaDelegationLedger(),
 			namedSlots: namedSlotsFromEnv(process.env),
+			manos: process.env.PODA_DO_MANOS === "1",
 			...(inbox ? { inbox } : {}),
 		},
 	}).then(() => process.exit(0));

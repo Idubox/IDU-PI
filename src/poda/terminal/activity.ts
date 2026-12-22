@@ -21,6 +21,11 @@ function oneLine(text: string, max = MAX_LINE): string {
 export function describeToolInput(input: unknown): string {
 	if (typeof input === "string") return oneLine(input);
 	if (!isRecord(input)) return "";
+	if (typeof input.action === "string") {
+		if (input.action === "edit" && isRecord(input.edit) && typeof input.edit.file === "string") return oneLine(`edit ${input.edit.file}`);
+		if (input.action === "test" && typeof input.run === "string") return oneLine(`test ${input.run}`);
+		if (input.action === "undo") return "undo";
+	}
 	for (const key of ["command", "cmd", "file_path", "filePath", "path", "pattern", "query", "url", "agent", "need", "server", "skill", "description", "prompt"]) {
 		const value = input[key];
 		if (typeof value === "string" && value.trim()) {

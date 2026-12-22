@@ -388,6 +388,7 @@ export default function podaIduDoExtension(pi: PiApi, _context?: unknown, port: 
 		writing: { count: 0 },
 		ledger: filePodaDelegationLedger(),
 		namedSlots: namedSlotsFromEnv(env),
+		manos: env.PODA_DO_MANOS === "1",
 		...(inbox ? { inbox } : {}),
 	};
 	const doDescription = podaDoTool({ workingDir: options.workingDir }).description;

@@ -64,6 +64,7 @@ export interface PodaPicker {
 		| "runs"
 		| "stop"
 		| "changes"
+		| "tests"
 		| "sessions"
 		| "updates"
 		| "update";

@@ -197,6 +197,8 @@ const changesCited = (changed: readonly string[], cited: string): boolean =>
 export interface PodaAuditAttribution {
 	/** Problems attributed to each run that changed a cited file. */
 	readonly attributed: Readonly<Record<string, number>>;
+	/** Problems in files that the orchestrator edited directly with the user's `/manos` permission. */
+	readonly orchestrator: number;
 	/** Problems that no run could be blamed for: several changed the file, none did, or no file was cited. */
 	readonly unattributed: number;
 	/** Slots of the runs an unattributed problem may belong to. */
@@ -211,15 +213,23 @@ export interface PodaAuditAttribution {
  */
 export function attributeDefects(history: readonly PodaDelegationRecord[], parent: string | null | undefined, startedMs: number, need: string, text: string, writerBusy = false): PodaAuditAttribution {
 	const entries = defectEntries(text);
-	if (entries.length === 0) return { attributed: {}, unattributed: 0, slots: [] };
+	if (entries.length === 0) return { attributed: {}, orchestrator: 0, unattributed: 0, slots: [] };
 	const explicit = (() => {
 		const lower = need.toLowerCase();
 		if (!lower) return null;
 		const named = history.filter((record) => record.kind === "run" && record.runId && lower.includes(record.runId.toLowerCase()));
 		return named.length === 1 ? named[0]! : null;
 	})();
-	if (explicit?.runId) return { attributed: { [explicit.runId]: entries.length }, unattributed: 0, slots: [] };
+	if (explicit?.runId) return { attributed: { [explicit.runId]: entries.length }, orchestrator: 0, unattributed: 0, slots: [] };
 	const screen = screenOf(parent);
+	const directFiles = !screen
+		? []
+		: history
+				.filter((record) => {
+					const at = Date.parse(record.at);
+					return record.kind === "direct" && record.direct !== "test" && Array.isArray(record.changed) && screenOf(record.parent) === screen && at <= startedMs && startedMs - at <= AUDIT_LINK_MS;
+				})
+				.flatMap((record) => record.changed ?? []);
 	const candidates = !screen
 		? []
 		: history.filter((record) => {
@@ -231,15 +241,26 @@ export function attributeDefects(history: readonly PodaDelegationRecord[], paren
 			const slot = ranSlotOf(record);
 			return slot ? [slot] : [];
 		}))];
+	let orchestrator = 0;
+	const agentEntries = entries.filter((entry) => {
+		if (entry.files.length > 0 && entry.files.some((file) => directFiles.some((path) => changesCited([path], file)))) {
+			orchestrator += 1;
+			return false;
+		}
+		return true;
+	});
+	if (agentEntries.length === 0) return { attributed: {}, orchestrator, unattributed: 0, slots: [] };
 	const tracked = candidates.filter((record) => Array.isArray(record.changed));
 	if (tracked.length === 0) {
 		const work = auditedRun(history, parent, startedMs, need, writerBusy);
-		return work?.runId ? { attributed: { [work.runId]: entries.length }, unattributed: 0, slots: [] } : { attributed: {}, unattributed: entries.length, slots: slotsOf(candidates) };
+		return work?.runId
+			? { attributed: { [work.runId]: agentEntries.length }, orchestrator, unattributed: 0, slots: [] }
+			: { attributed: {}, orchestrator, unattributed: agentEntries.length, slots: slotsOf(candidates) };
 	}
 	const attributed: Record<string, number> = {};
 	let unattributed = 0;
 	const slots = new Set<string>();
-	for (const entry of entries) {
+	for (const entry of agentEntries) {
 		const matches = entry.files.map((file) => tracked.filter((record) => changesCited(record.changed ?? [], file)));
 		if (entry.files.length > 0 && matches.every((matched) => matched.length === 1)) {
 			const targets = new Set(matches.map((matched) => matched[0]!.runId!));
@@ -253,7 +274,7 @@ export function attributeDefects(history: readonly PodaDelegationRecord[], paren
 		const possible = matches.flat();
 		for (const slot of slotsOf(possible.length > 0 ? possible : candidates)) slots.add(slot);
 	}
-	return { attributed, unattributed, slots: [...slots] };
+	return { attributed, orchestrator, unattributed, slots: [...slots] };
 }
 
 /**
@@ -711,7 +732,8 @@ export function learningSummary(history: readonly PodaDelegationRecord[], nowMs:
 	const count = (label: PodaDelegationLabel): number => lately.filter((record) => record.labels.includes(label)).length;
 	const repeats = held.filter((record) => record.labels.includes("repeat")).length;
 	const recalls = held.filter((record) => record.labels.includes("recall")).length;
-	const audits = lately.filter((record) => record.audited || record.attributed || record.unattributed);
+	const audits = lately.filter((record) => record.audited || record.attributed || record.unattributed || record.orchestrator);
+	const fromOrchestrator = audits.reduce((sum, record) => sum + (record.orchestrator ?? 0), 0);
 	// Several audits of the same work count the most any one of them found, as for each agent.
 	const found = [...defectsByRun(audits).values()].reduce((sum, value) => sum + value, 0);
 	const unattributedFound = audits.reduce((sum, record) => sum + (record.unattributed ?? 0), 0);
@@ -726,7 +748,7 @@ export function learningSummary(history: readonly PodaDelegationRecord[], nowMs:
 		...(notStarted + stopped + unknown > 0 ? [`· ${notStarted} no arrancaron, ${stopped} se detuvieron y de ${unknown} no se sabe cómo acabaron: por sí solo, eso no cuenta contra el agente.`] : []),
 		`· ${count("rerouted")} pasaron a otro agente porque el elegido no tenía cuota o estaba bloqueado.`,
 		`· ${count("overconsumed")} gastaron ${OVERCONSUMED_RATIO} veces o más de lo usual en su rol (pellizco): se anota, no cuenta contra el agente.`,
-		`· ${audits.length} auditorías revisaron trabajo de agentes y encontraron ${found + unattributedFound} problemas${unattributedFound ? `, ${unattributedFound} sin atribuir` : ""}; ${verified} trabajos quedaron verificados.`,
+		`· ${audits.length} auditorías revisaron trabajo de agentes y encontraron ${found + unattributedFound + fromOrchestrator} problemas${unattributedFound ? `, ${unattributedFound} sin atribuir` : ""}${fromOrchestrator ? `, ${fromOrchestrator} del orquestador` : ""}; ${verified} trabajos quedaron verificados.`,
 		`· ${corrections.size} veces dijiste que el resultado de un turno estaba mal; ${blamed} se pudieron atribuir a un agente.`,
 	];
 	const known = agentStandings(history, nowMs);

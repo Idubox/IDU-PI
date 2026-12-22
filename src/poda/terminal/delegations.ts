@@ -42,9 +42,16 @@ export interface PodaDelegationRecord {
 	readonly at: string;
 	/**
 	 * `run`: an agent worked. `held`: PODA answered and no agent started. `correction`: the user said the result of the turn
-	 * in `parent` was wrong; which run that blames is decided when the record is read (`correctedRun`).
+	 * in `parent` was wrong; which run that blames is decided when the record is read (`correctedRun`). `direct`: the
+	 * orchestrator edited, undid or tested with the user's `/manos` permission and no agent ran.
 	 */
-	readonly kind: "run" | "held" | "correction";
+	readonly kind: "run" | "held" | "correction" | "direct";
+	/** For `direct`: which action the user allowed. */
+	readonly direct?: "edit" | "undo" | "test";
+	/** For `direct` edit or undo: the file, also listed in `changed`. */
+	readonly file?: string;
+	/** For `direct` test: the approved package.json script. */
+	readonly testName?: string;
 	/** The screen and turn of PODA that asked; for a correction, the turn it corrects. */
 	readonly parent: string | null;
 	/** What the orchestrator named, and the slot it became. */
@@ -83,6 +90,8 @@ export interface PodaDelegationRecord {
 	readonly defects?: number;
 	/** For an audit that split its problems among several runs, by run id. */
 	readonly attributed?: Readonly<Record<string, number>>;
+	/** Problems of an audit in files edited directly by the orchestrator with `/manos`: counted on it, not on an agent. */
+	readonly orchestrator?: number;
 	/** Problems of an audit that could not be attributed to any run, and the slots they may belong to. */
 	readonly unattributed?: number;
 	readonly unattributedSlots?: readonly string[];

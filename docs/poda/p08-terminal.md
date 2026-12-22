@@ -77,7 +77,7 @@ its inventory only when it has the first message (measured), so there is no mome
 version ignored a flag, the first turn would be stopped, but a request may already have left.
 
 **What `idu_do` is.** The one tool of the orchestrator is served by PODA (`delegate-server.ts`), not by idu-pi's own MCP server. Its
-schema is `idu_do(look?, need, agent?, files?, resources?, skills?, context?, maxSeconds?, action?, run?)` and its description is under 400 characters. With `agent` it delegates: it
+schema is `idu_do(look?, need, agent?, files?, resources?, skills?, context?, maxSeconds?, action?, run?, edit?)` and its description is under 400 characters. With `agent` it delegates: it
 runs that agent of the fleet (a slot such as `work-1`, a role such as `audit`, or a CLI), waits for it, and returns only its answer plus
 its CLI, model, time and tokens. With `look` PODA itself shows a file or folder of the project (inside it, links followed): no agent
 starts and nothing is spent, so a small check does not cost a delegation. With neither it returns the project as it is (its top entries,
@@ -134,6 +134,23 @@ its reader never processes. The rule is that no message is lost in silence and n
 - *Ownership.* Every run is written with the screen and the turn that started it, so the list of agents, the cost and the cancel only touch
   their own. Cancelling stops the runs of that turn, looks again when the orchestrator has ended, and says what it could not confirm.
   Before it ends a process it checks that the process began when the run did, since the system reuses numbers.
+
+**Direct edit and tests (`/manos`).** Off by default. The user turns it on for the screen with `/manos si` (only this session) or
+`/manos siempre` (this folder, saved in `<IDU_HOME>/poda/manos.json`, never in the project); `/manos no` removes it and `/manos`
+shows its state. It travels to the `idu_do` server of every CLI as `PODA_DO_MANOS` in the turn environment; a model or a file of
+the project cannot turn it on. Without it, `edit`, `undo` and `test` answer in one sentence that the user can enable it with
+`/manos`. With it, `action: "edit"` replaces exact text once (`old` empty creates a file), keeps CRLF/LF and BOM, writes atomically
+inside the project with links/junctions and the parent resolved, and returns a short diff: at most 200 lines per change and 20
+changes per turn. It refuses `.git`, `.env*`, keys/credentials, `.idu`, `node_modules`, `dist`, lockfiles and config that runs code
+for other tools (`.claude`, `.mcp*`, `.husky`, `.github/workflows`, hooks), except `package.json` with a warning that `/pruebas`
+approvals may change; it also refuses a new secret, an `old` copied from redacted `look` output, a file changed between read and
+write, or an agent that is writing now. `action: "undo"` restores the last direct edit of the turn only if the file is still as
+it was left. `action: "test"` with `run` executes only a script approved in the screen with `/pruebas` (which lists the scripts of
+`package.json` and stores the text fingerprint per folder in `<IDU_HOME>/poda/pruebas.json`); a changed script must be approved
+again. It takes no arguments, runs up to 10 minutes in its own `run-tmp` folder, kills its process tree on timeout, and returns
+status, duration and only failures or the last 40 lines, redacted and capped at 6,000 characters. Installing stays with an agent or
+the user. Every direct edit and test appears in the screen activity and in the delegation ledger as `direct`, never as a
+delegation or an agent run; an audit that later cites a directly edited file counts the problem on the orchestrator, not an agent.
 
 ## The screen
 

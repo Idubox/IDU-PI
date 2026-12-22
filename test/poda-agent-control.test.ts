@@ -108,9 +108,9 @@ test("agent control: a call with need and agent still waits and gives back the a
 	const result = await pending;
 	assert.equal(result.isError, undefined);
 	assert.equal(say(result), "explore-1 (opencode · m) · 2 s · 900 tokens in, 30 out · run IDU-1\n\nrespuesta 1");
-	assert.deepEqual(PODA_DO_TOOL.inputSchema.properties.action.enum, ["start", "list", "check", "wait", "stop"]);
+	assert.deepEqual(PODA_DO_TOOL.inputSchema.properties.action.enum, ["start", "list", "check", "wait", "stop", "edit", "undo", "test"]);
 	assert.ok(PODA_DO_TOOL.description.length < 400);
-	assert.ok(JSON.stringify(podaDoTool({ workingDir: "C:/p" })).length < 2_050, "the orchestrator pays for it in every turn");
+	assert.ok(JSON.stringify(podaDoTool({ workingDir: "C:/p" })).length < 2_300, "the orchestrator pays for it in every turn");
 });
 
 test("agent control: an agent started without waiting is listed, looked at, waited for in short slices and collected later; it is recorded once", async () => {

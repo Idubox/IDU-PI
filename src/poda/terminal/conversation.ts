@@ -23,6 +23,7 @@ import { planPodaUpdate, podaUpdateStateText, type PodaUpdater } from "./updates
 import type { PodaMouseEvent } from "./input.js";
 import type { PodaProjectMemory } from "./project-memory.js";
 import { estimateTurnCostUsd } from "./model-catalog.js";
+import { approveTest, isManosSaved, isScriptApproved, readPackageScripts, setManosSaved } from "./manos.js";
 import { accountOfOrchestrator, limitAccountOf, limitsPathFor, QUOTA_ACCOUNTS, quotaLimitsReport, updateQuotaLimit, type QuotaReaderDeps } from "./limits.js";
 import { editorSelectionFromPoints, selectedText, type PodaChatEntry, type PodaChatState, type PodaHeldState, type PodaHitAction, type PodaLayout, type PodaMenu, type PodaPaneName, type PodaPicker, type PodaPickerItem, type PodaPoint, type PodaProgress, type PodaSelection } from "./render.js";
 
@@ -174,9 +175,11 @@ export const PODA_COMMANDS: readonly (readonly [string, string])[] = [
 	["/detener", "Detener un agente que trabaja: /detener work-1"],
 	["/resumen", "Sesiones anteriores de esta CLI: retomar una"],
 	["/cambios", "Archivos modificados del proyecto y su diff"],
+	["/manos", "Permitir a idu_do editar y probar directamente: /manos si | siempre | no"],
 	["/ramas", "Ramas del proyecto"],
 	["/issues", "Issues abiertos en GitHub"],
 	["/pr", "Pull requests abiertos en GitHub"],
+	["/pruebas", "Aprobar un script de package.json para idu_do test"],
 	["/copiar", "Copiar al portapapeles la última respuesta"],
 	["/uso", "Número de sesión, contexto, costo y consumo de los agentes"],
 	["/limite", "Plan, cuota restante y máximo por turno por cuenta; /limite <cuenta> <porcentaje|no>"],
@@ -257,6 +260,18 @@ export class PodaConversation {
 	private readonly unresolvedRuns = new Set<string>();
 	/** The highest data tier that anything the user said asks for. A delegation never goes below it. */
 	private dataFloor: "normal" | "critico" = "normal";
+	/** `/manos si`: direct edit/test allowed for this session only. */
+	private manosSession = false;
+	private manosSaved(): boolean {
+		try {
+			return isManosSaved(this.deps.workingDir);
+		} catch {
+			return false;
+		}
+	}
+	private manosActive(): boolean {
+		return this.manosSession || this.manosSaved();
+	}
 	private lastSessions: readonly { id: string; origin: "sdk" | "cli" }[] = [];
 	private dragging: { pane: PodaPaneName; anchor: PodaPoint; moved: boolean; rows: readonly string[] } | null = null;
 	/** What each CLI says it can use. Pi and gentle-shell share one list. */
@@ -1039,6 +1054,22 @@ export class PodaConversation {
 			hint = "↑↓ mover   Enter retomar esa sesión   Esc cerrar";
 			this.lastSessions = found.map((session) => ({ id: session.id, origin: session.origin }));
 			items = found.map((session) => ({ id: session.id, label: `${localStamp(session.modifiedAt)}  ${session.id.slice(0, 8)}`, detail: `${session.origin === "cli" ? "[en la CLI] " : ""}${session.title}`, tone: session.id === this.orchestratorSession ? "good" : "plain" }));
+		} else if (kind === "tests") {
+			let scripts: readonly { readonly name: string; readonly script: string }[];
+			try {
+				scripts = readPackageScripts(this.deps.workingDir);
+			} catch (err) {
+				return this.say("error", `No pude leer package.json: ${message(err)}`);
+			}
+			if (scripts.length === 0) return this.say("system", "package.json no tiene scripts que aprobar.");
+			title = `Scripts de package.json · ${scripts.length}`;
+			hint = "↑↓ mover   Enter aprobar para idu_do test   Esc cerrar";
+			items = scripts.slice(0, 100).map((entry) => ({
+				id: entry.name,
+				label: entry.name,
+				detail: `${isScriptApproved(this.deps.workingDir, entry.name) ? "✓ aprobada · " : ""}${entry.script}`,
+				tone: isScriptApproved(this.deps.workingDir, entry.name) ? "good" : "plain",
+			}));
 		} else if (kind === "updates" || kind === "update") {
 			const built = kind === "updates" ? this.updatesList() : this.updateActions();
 			// An item that left the list (applied, or no longer pending) takes its actions with it: back to the list.
@@ -1336,6 +1367,13 @@ export class PodaConversation {
 			void this.deps.agents.setFleetTier({ name: fleetName, tier, workingDir: this.deps.workingDir }).then((res) => {
 				this.say(res.ok ? "system" : "error", res.message || `Nivel de "${fleetName}": ${tier}`);
 			});
+		} else if (picker.kind === "tests") {
+			try {
+				const script = approveTest(this.deps.workingDir, id);
+				this.say("system", `Prueba aprobada: ${id} · ${script.slice(0, 120)}. idu_do puede ejecutarla con action test y run ${id}; si el script cambia habrá que aprobarla otra vez.`);
+			} catch (err) {
+				this.say("error", message(err));
+			}
 		} else if (picker.kind === "updates" || picker.kind === "update") {
 			this.chooseUpdate(picker.kind, id);
 		} else {
@@ -1556,6 +1594,37 @@ export class PodaConversation {
 				return this.openPicker("sessions");
 			case "cambios":
 				return this.openPicker("changes");
+			case "manos": {
+				const arg = args.trim().toLowerCase();
+				const saved = this.manosSaved();
+				if (arg === "si") {
+					this.manosSession = true;
+					return this.say("system", "Manos: encendido solo en esta sesión. idu_do puede editar y probar directamente; /manos no lo apaga.");
+				}
+				if (arg === "siempre") {
+					try {
+						setManosSaved(this.deps.workingDir, true);
+					} catch (err) {
+						return this.say("error", `No pude guardar /manos siempre: ${message(err)}`);
+					}
+					this.manosSession = true;
+					return this.say("system", "Manos: encendido en esta carpeta y guardado en <IDU_HOME>/poda. idu_do puede editar y probar directamente; /manos no lo quita.");
+				}
+				if (arg === "no") {
+					this.manosSession = false;
+					try {
+						setManosSaved(this.deps.workingDir, false);
+					} catch (err) {
+						return this.say("error", `No pude quitar /manos: ${message(err)}`);
+					}
+					return this.say("system", "Manos: apagado. idu_do vuelve a delegar en agentes.");
+				}
+				if (arg) return this.say("error", "Uso: /manos, /manos si (esta sesión), /manos siempre (esta carpeta) o /manos no.");
+				const state = saved ? "encendido en esta carpeta y guardado en <IDU_HOME>/poda" : this.manosSession ? "encendido solo en esta sesión" : "apagado";
+				return this.say("system", `Manos: ${state}.\ncuando está activo, idu_do puede usar edit, undo y test sin agente; los scripts de test se aprueban con /pruebas.`);
+			}
+			case "pruebas":
+				return this.openPicker("tests");
 			case "ramas":
 			case "issues":
 			case "pr": {
@@ -1849,6 +1918,7 @@ export class PodaConversation {
 			dataFloor: this.dataFloor,
 			inbox: live.outbox.address,
 			namedSlots: namedAgentSlots(text, this.chat.agents.map((agent) => agent.slot)),
+			manos: this.manosActive(),
 			onLine: (line) => live.outbox.heard(line),
 			onActivity: ({ text: activity }) => {
 				if (generation !== this.generation) return;
