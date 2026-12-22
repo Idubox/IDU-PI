@@ -1535,7 +1535,7 @@ export class PodaConversation {
 					[
 						`Sesión de ${chat.orchestrator.cli}: ${this.orchestratorSession ?? "nueva (tendrá número desde su primera respuesta)"} · PODA ${this.terminalId}`,
 						`Contexto del orquestador: ${chat.context === null ? "sin medir todavía" : `${chat.context} tokens`}`,
-						`Costo que reportaron las CLIs: $${chat.cost.toFixed(4)} (en dólares de la API, no lo que cobró tu plan)`,
+						`Costo que reportaron las CLIs: $${chat.cost.toFixed(4)} (equivalente de API si es suscripción, no lo que cobró tu plan)`,
 						`Agentes: ${chat.runs.length} desde que abriste PODA, ${working} trabajando${used ? ` · gastaron ${used}` : ""}`,
 					].join("\n"),
 				);

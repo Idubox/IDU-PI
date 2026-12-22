@@ -28,6 +28,7 @@ import { spentAny, type PodaRunOutcome } from "./delegations.js";
 import { stoppedByUser } from "./user-stops.js";
 import { ARMARIO_PI_TOOLS, ARMARIO_SERVER, armarioBrokerArgs, listArmarioSkills } from "./armario-broker.js";
 import { canonicalHarnessName } from "../../session-policy.js";
+import { accountInput, accountOutput, tokenAccount, type TokenAccount } from "./token-accounting.js";
 import type { DelegateResult, IduProfile, QuotaSnapshot, RunRecord, UsageReport } from "../../types.js";
 
 /** How long a listing waits for the quota of the fleet, and how long one reading serves the next listings. */
@@ -56,6 +57,8 @@ export interface PodaAgentReply {
 	readonly sessionId: string | null;
 	readonly durationMs: number;
 	readonly tokens: { readonly input: number | null; readonly output: number | null } | null;
+	/** Disjoint categories, when its CLI reported usage. */
+	readonly account?: TokenAccount | null;
 	/** What idu-pi decided on the way: data tier, a change of agent or of effort. */
 	readonly notes: readonly string[];
 	/** The log of the run, where its tool calls are. */
@@ -175,12 +178,9 @@ export interface PodaAgentPort {
  * What a run produced, reasoning included. OpenCode keeps reasoning apart from its output (its own code: output = visible
  * tokens), and so does any run whose reasoning was measured as separate. Codex and Pi already count it inside the output.
  */
-export function podaReplyTokens(usage: UsageReport | undefined): PodaAgentReply["tokens"] {
-	if (!usage?.captured) return null;
-	const { inputTokens, outputTokens, reasoningTokens } = usage.tokens;
-	const separate = canonicalHarnessName(usage.harness) === "opencode" || usage.reasoningAccountingMode === "additive_disjoint";
-	const output = outputTokens !== null && separate && reasoningTokens ? outputTokens + reasoningTokens : outputTokens;
-	return { input: inputTokens, output };
+export function podaReplyTokens(usage: UsageReport | undefined, harness = usage?.harness ?? ""): PodaAgentReply["tokens"] {
+	const account = tokenAccount(harness, usage);
+	return account ? { input: accountInput(account), output: accountOutput(account) } : null;
 }
 
 const HARNESS_ALIASES: Readonly<Record<string, string>> = {
@@ -471,8 +471,11 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 				const { text: log, whole } = isSafeLogPath(record.logPath) ? readBounded(record.logPath, "end", GLANCE_LOG_BYTES) : { text: "", whole: false };
 				return { record, log, whole };
 			};
-			const tokensIn = (read: { readonly record: RunRecord; readonly log: string; readonly whole: boolean }): PodaAgentReply["tokens"] =>
-				podaReplyTokens(read.record.usage ?? (read.whole ? extractUsage(read.log, read.record.profile.harness) : undefined));
+			const accountIn = (read: { readonly record: RunRecord; readonly log: string; readonly whole: boolean }): TokenAccount | null => {
+				const harness = read.record.profile.harness;
+				return tokenAccount(harness, read.record.usage ?? (read.whole ? extractUsage(read.log, harness) : undefined));
+			};
+			const tokensIn = (read: { readonly record: RunRecord; readonly log: string; readonly whole: boolean }): PodaAgentReply["tokens"] => podaReplyTokens(read.record.usage ?? (read.whole ? extractUsage(read.log, read.record.profile.harness) : undefined), read.record.profile.harness);
 			const known = (): { harness: string; model: string } => {
 				try {
 					const profile = resolveEffectiveFleet({ workingDir }).config.profiles[slot];
@@ -520,7 +523,8 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 				model: result.model ?? "",
 				sessionId: result.sessionId,
 				durationMs: result.durationMs ?? Date.now() - startedAt,
-				tokens: podaReplyTokens(result.usage),
+				tokens: podaReplyTokens(result.usage, result.harness),
+				account: tokenAccount(result.harness, result.usage),
 				runId: result.runId ?? runId,
 				...(result.profile ? { ranSlot: result.profile } : {}),
 				own: [result.fallback, result.effortNote, result.notice].filter((note): note is string => typeof note === "string" && note !== ""),
@@ -541,7 +545,7 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 			const leftBehind = (): Partial<PodaAgentReply> => {
 				try {
 					const read = logOf();
-					return read ? { partial: redactSecretsInText(extractCleanSummary(read.log, read.record.profile.harness)).trim(), tokens: tokensIn(read), logPath: read.record.logPath } : {};
+					return read ? { partial: redactSecretsInText(extractCleanSummary(read.log, read.record.profile.harness)).trim(), tokens: tokensIn(read), account: accountIn(read), logPath: read.record.logPath } : {};
 				} catch {
 					// What it left cannot be read: the stop is still said.
 					return {};

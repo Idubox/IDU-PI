@@ -10,6 +10,7 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readSync, r
 import { dirname, join } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
 import { redactSecretsInText } from "../../security-scan.js";
+import type { TokenAccount } from "./token-accounting.js";
 
 /** Why a delegation teaches something without anyone saying it. */
 export type PodaDelegationLabel =
@@ -66,6 +67,8 @@ export interface PodaDelegationRecord {
 	readonly stoppedBy?: PodaStoppedBy;
 	readonly durationMs?: number;
 	readonly tokens?: { readonly input: number | null; readonly output: number | null } | null;
+	/** Disjoint token categories and cost; records from before this lack it and are only read through `tokens`. */
+	readonly accounting?: TokenAccount;
 	readonly delivered?: readonly string[];
 	/** What idu-pi said on the way, cut and without secrets. */
 	readonly notes?: readonly string[];

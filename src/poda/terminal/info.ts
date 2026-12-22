@@ -23,12 +23,12 @@ import { trimSessionMessages } from "./project-memory.js";
 import { extractCleanSummary } from "../../summary.js";
 import { runActivity } from "./activity.js";
 import { extractUsage } from "../../usage.js";
+import { accountInput, accountOutput, tokenAccount } from "./token-accounting.js";
 
 const LIVE_TOKENS_EVERY_MS = 8_000;
 /** How long the stop of a run from the screen is waited for. */
 const STOP_RUNS_MS = 8_000;
 const MAX_LIVE_LOG_BYTES = 16 * 1024 * 1024;
-import { canonicalHarnessName } from "../../session-policy.js";
 import type { UsageReport } from "../../types.js";
 import { PODA_POWERSHELL_PATH } from "./keys.js";
 import { endRun } from "./run-stop.js";
@@ -59,19 +59,13 @@ export interface PodaRunInfo {
  * Command Code count it inside. A cache larger than the input can only be apart.
  */
 export function podaRunTokens(harness: string, usage: UsageReport | undefined): PodaRunInfo["tokens"] {
-	const used = usage?.tokens;
-	if (!used) return null;
-	const count = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0);
-	const input = count(used.inputTokens);
-	const output = count(used.outputTokens);
-	const cached = count(used.cacheReadTokens);
+	const account = tokenAccount(harness, usage);
+	if (!account) return null;
+	const input = accountInput(account) ?? 0;
+	const output = accountOutput(account) ?? 0;
+	const cached = account.cacheRead ?? 0;
 	if (!input && !output && !cached) return null;
-	const name = canonicalHarnessName(harness.trim().toLowerCase());
-	const apart = ["claude", "opencode", "pi", "gentle-shell"].includes(name) || cached > input;
-	// What idu-pi measured wins over what the CLI usually does.
-	const mode = usage?.reasoningAccountingMode;
-	const reasoningApart = mode === "additive_disjoint" || (name === "opencode" && mode !== "inclusive_in_output");
-	return { input: apart ? input + cached + count(used.cacheWriteTokens) : input, output: output + (reasoningApart ? count(used.reasoningTokens) : 0), cached };
+	return { input, output, cached };
 }
 
 export interface PodaChange {

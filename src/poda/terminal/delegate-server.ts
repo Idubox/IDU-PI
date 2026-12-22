@@ -28,6 +28,7 @@ import { runActivity } from "./activity.js";
 import { recursiveDeleteWarnings } from "./delete-warning.js";
 import { agentRun, describeRun, type AgentRun } from "./agent-runs.js";
 import { restoreParentEnv } from "./parent-env.js";
+import { accountWork, formatTokenAccount, type TokenAccount } from "./token-accounting.js";
 
 export const PODA_DO_TOOL = Object.freeze({
 	name: "idu_do",
@@ -1044,7 +1045,7 @@ function startRun(params: Omit<Parameters<typeof runAgent>[0], "run">): Delegate
 function learnFromPast(params: {
 	readonly options: DelegateToolOptions;
 	readonly agent: PodaAgentInfo;
-	readonly reply: { readonly ok: boolean; readonly text: string; readonly harness: string; readonly slot: string; readonly ranSlot?: string; readonly tokens: PodaDelegationRecord["tokens"] };
+	readonly reply: { readonly ok: boolean; readonly text: string; readonly harness: string; readonly slot: string; readonly ranSlot?: string; readonly tokens: PodaDelegationRecord["tokens"]; readonly account?: TokenAccount | null };
 	readonly startedMs: number;
 	/** What the audit was asked: it may name the work it reviews. Used here only, never kept. */
 	readonly need: string;
@@ -1062,8 +1063,10 @@ function learnFromPast(params: {
 		const ranSlot = reply.ranSlot ?? (reply.slot || params.agent.slot);
 		const harness = reply.harness || params.agent.harness;
 		const role = roleOf(ranSlot);
-		const usual = usualSpend(past, role, harness);
-		const ratio = reply.ok ? overconsumption(spentBy(reply), usual) : null;
+		const version = reply.account ? reply.account.version : 0;
+		const usual = usualSpend(past, role, harness, version);
+		const spent = reply.account ? accountWork(reply.account) : spentBy(reply);
+		const ratio = reply.ok ? overconsumption(spent, usual) : null;
 		if (ratio !== null && usual !== null) {
 			labels.push("overconsumed");
 			lines.push(`this run spent ${ratio.toFixed(1)}× what ${role} runs on ${harness} usually spend (${shortTokens(usual)} tokens). That is only noted, not held against ${ranSlot}; a narrower request or files to read would cost less.`);
@@ -1215,7 +1218,7 @@ async function runAgent(params: {
 			: null;
 	budgetTimer?.unref?.();
 	const headOf = (reply: PodaAgentReply): string => {
-		const tokens = reply.tokens ? ` · ${reply.tokens.input ?? "?"} tokens in, ${reply.tokens.output ?? "?"} out` : "";
+		const tokens = reply.account ? ` · ${formatTokenAccount(reply.account)}` : reply.tokens ? ` · ${reply.tokens.input ?? "?"} tokens in, ${reply.tokens.output ?? "?"} out` : "";
 		return `${found.agent.slot} (${reply.harness || found.agent.harness} · ${reply.model || found.agent.model}) · ${Math.max(1, Math.round(reply.durationMs / 1000))} s${tokens}${reply.runId ? ` · run ${reply.runId}` : ""}`;
 	};
 	let head = `${found.agent.slot} (${found.agent.harness} · ${found.agent.model})`;
@@ -1298,6 +1301,7 @@ async function runAgent(params: {
 				...(stoppedBy ? { stoppedBy } : {}),
 				durationMs: reply.durationMs,
 				tokens: reply.tokens,
+				...(reply.account ? { accounting: reply.account } : {}),
 				delivered: reply.delivered ?? [],
 				notes,
 				wrote: params.writes,

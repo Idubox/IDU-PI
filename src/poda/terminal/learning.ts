@@ -5,6 +5,7 @@
  */
 import type { ArmarioRecord } from "./armario.js";
 import { outcomeOf, type PodaDelegationLabel, type PodaDelegationRecord, type PodaRunOutcome, type PodaShadowChoice } from "./delegations.js";
+import { accountWork } from "./token-accounting.js";
 
 export { readPodaDelegations } from "./delegations.js";
 
@@ -29,12 +30,16 @@ export function roleOf(slot: string): string {
 	return slot.replace(/-\d+$/, "").toLowerCase();
 }
 
-/** Tokens a run read and wrote, or null when its CLI did not say. */
-export function spentBy(record: Pick<PodaDelegationRecord, "tokens">): number | null {
+/** Tokens of work a run did (new input, cache written, output with reasoning), or null when its CLI did not say. */
+export function spentBy(record: Pick<PodaDelegationRecord, "tokens" | "accounting">): number | null {
+	if (record.accounting) return accountWork(record.accounting);
 	const tokens = record.tokens;
 	if (!tokens || (tokens.input === null && tokens.output === null)) return null;
 	return (tokens.input ?? 0) + (tokens.output ?? 0);
 }
+
+/** How its numbers were measured: 0 for old records, the accounting version for new ones. */
+const measureVersion = (record: Pick<PodaDelegationRecord, "accounting">): number => record.accounting?.version ?? 0;
 
 function median(values: readonly number[]): number {
 	const sorted = [...values].sort((a, b) => a - b);
@@ -48,14 +53,20 @@ const ranSlotOf = (record: PodaDelegationRecord): string | null => record.ranSlo
  * What a run of this role on this CLI usually spends, from the last runs that went well; null while there are too few. Each
  * CLI counts tokens its own way, so runs are only compared with runs of the same CLI.
  */
-export function usualSpend(history: readonly PodaDelegationRecord[], role: string, harness: string): number | null {
+export function usualSpend(history: readonly PodaDelegationRecord[], role: string, harness: string, version?: number): number | null {
 	const samples: number[] = [];
+	let target = version;
 	for (let index = history.length - 1; index >= 0 && samples.length < USUAL_WINDOW; index--) {
 		const record = history[index]!;
 		const slot = ranSlotOf(record);
 		if (record.kind !== "run" || outcomeOf(record) !== "finished" || !slot || roleOf(slot) !== role || record.harness !== harness) continue;
 		const spent = spentBy(record);
-		if (spent !== null && spent > 0) samples.push(spent);
+		if (spent === null || spent <= 0) continue;
+		// Old records and new ones measure differently: each run is only compared with its own measure version.
+		const measured = measureVersion(record);
+		if (target === undefined) target = measured;
+		if (measured !== target) continue;
+		samples.push(spent);
 	}
 	return samples.length >= MIN_SAMPLES ? median(samples) : null;
 }

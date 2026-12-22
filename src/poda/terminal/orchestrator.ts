@@ -26,6 +26,7 @@ import { activityOfLine, thoughtLine } from "./activity.js";
 import { redactSecretsInText } from "../../security-scan.js";
 import { extractSummaryOutcome } from "../../summary.js";
 import { extractUsage } from "../../usage.js";
+import { accountInput, accountOutput, tokenAccount } from "./token-accounting.js";
 import { extractNativeSessionId } from "../../session-ids.js";
 import { PODA_PARENT_ENV, parentEnvNote } from "./parent-env.js";
 import { inboxEnv, type PodaInboxAddress } from "./user-inbox.js";
@@ -587,7 +588,9 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 						// A resumed turn has to stay in its session: an answer from another one is not taken.
 						if (sessionId && nativeId && nativeId !== sessionId) return end({ ...fail(`${config.cli} contestó desde otra sesión (${nativeId}): no la uso.`), violation: true });
 						const ok = code === 0 && !outcome.protocolError && !outcome.emptyOutput && !outcome.incomplete && outcome.summary.trim().length > 0;
-						const input = usage.captured ? (usage.tokens.inputTokens ?? 0) + (usage.tokens.cacheReadTokens ?? 0) : null;
+						const account = tokenAccount(config.cli, usage);
+						const input = account ? accountInput(account) : null;
+						const output = account ? accountOutput(account) : null;
 						end({
 							ok,
 							text: ok ? outcome.summary : [outcome.incomplete, outcome.protocolError, outcome.summary, errors.trim()].filter(Boolean).join(" · ") || `${config.cli} terminó sin respuesta (código ${code}).`,
@@ -596,11 +599,12 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 							model: config.model,
 							sessionId: ok ? nativeId : sessionId,
 							durationMs: Date.now() - startedAt,
-							tokens: input === null ? null : { input, output: usage.tokens.outputTokens ?? 0 },
+							tokens: account ? { input, output } : null,
+							account,
 							notes: [],
 							contextTokens: lastContext ?? input,
-							cacheTokens: lastCache ?? (usage.captured && usage.tokens.cacheReadTokens !== undefined ? usage.tokens.cacheReadTokens : null),
-							costUsd: usage.reportedCostUsd ?? null,
+							cacheTokens: lastCache ?? account?.cacheRead ?? null,
+							costUsd: account?.costUsd ?? null,
 						});
 					});
 				});
