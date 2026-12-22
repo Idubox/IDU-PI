@@ -214,22 +214,7 @@ export interface PodaAuditAttribution {
 export function attributeDefects(history: readonly PodaDelegationRecord[], parent: string | null | undefined, startedMs: number, need: string, text: string, writerBusy = false): PodaAuditAttribution {
 	const entries = defectEntries(text);
 	if (entries.length === 0) return { attributed: {}, orchestrator: 0, unattributed: 0, slots: [] };
-	const explicit = (() => {
-		const lower = need.toLowerCase();
-		if (!lower) return null;
-		const named = history.filter((record) => record.kind === "run" && record.runId && lower.includes(record.runId.toLowerCase()));
-		return named.length === 1 ? named[0]! : null;
-	})();
-	if (explicit?.runId) return { attributed: { [explicit.runId]: entries.length }, orchestrator: 0, unattributed: 0, slots: [] };
 	const screen = screenOf(parent);
-	const directFiles = !screen
-		? []
-		: history
-				.filter((record) => {
-					const at = Date.parse(record.at);
-					return record.kind === "direct" && record.direct !== "test" && Array.isArray(record.changed) && screenOf(record.parent) === screen && at <= startedMs && startedMs - at <= AUDIT_LINK_MS;
-				})
-				.flatMap((record) => record.changed ?? []);
 	const candidates = !screen
 		? []
 		: history.filter((record) => {
@@ -241,27 +226,59 @@ export function attributeDefects(history: readonly PodaDelegationRecord[], paren
 			const slot = ranSlotOf(record);
 			return slot ? [slot] : [];
 		}))];
-	let orchestrator = 0;
-	const agentEntries = entries.filter((entry) => {
-		if (entry.files.length > 0 && entry.files.some((file) => directFiles.some((path) => changesCited([path], file)))) {
-			orchestrator += 1;
-			return false;
-		}
-		return true;
-	});
-	if (agentEntries.length === 0) return { attributed: {}, orchestrator, unattributed: 0, slots: [] };
-	const tracked = candidates.filter((record) => Array.isArray(record.changed));
-	if (tracked.length === 0) {
-		const work = auditedRun(history, parent, startedMs, need, writerBusy);
-		return work?.runId
-			? { attributed: { [work.runId]: agentEntries.length }, orchestrator, unattributed: 0, slots: [] }
-			: { attributed: {}, orchestrator, unattributed: agentEntries.length, slots: slotsOf(candidates) };
+	const onlyUnattributed = (): PodaAuditAttribution => ({ attributed: {}, orchestrator: 0, unattributed: entries.length, slots: slotsOf(candidates) });
+	// A run id cited in the request decides all defects only when it names one unambiguous candidate of this screen.
+	const lower = need.toLowerCase();
+	const citedIds = new Set<string>();
+	for (const match of lower.matchAll(/\bidu-[a-z0-9]+(?:-[a-z0-9]+)*/g)) citedIds.add(match[0]);
+	const knownCited = history.filter((record) => record.kind === "run" && record.runId && lower.includes(record.runId.toLowerCase()));
+	for (const record of knownCited) if (record.runId) citedIds.add(record.runId.toLowerCase());
+	if (citedIds.size > 0) {
+		if (citedIds.size !== 1) return onlyUnattributed();
+		const cited = [...citedIds][0]!;
+		const match = history.filter((record) => record.kind === "run" && record.runId?.toLowerCase() === cited);
+		if (match.length !== 1 || !candidates.includes(match[0]!)) return onlyUnattributed();
+		return { attributed: { [match[0]!.runId!]: entries.length }, orchestrator: 0, unattributed: 0, slots: [] };
 	}
-	const attributed: Record<string, number> = {};
+	const directFiles = !screen
+		? []
+		: history
+				.filter((record) => {
+					const at = Date.parse(record.at);
+					return record.kind === "direct" && record.direct !== "test" && Array.isArray(record.changed) && screenOf(record.parent) === screen && at <= startedMs && startedMs - at <= AUDIT_LINK_MS;
+				})
+				.flatMap((record) => record.changed ?? []);
+	const tracked = candidates.filter((record) => Array.isArray(record.changed));
+	const hasUntracked = candidates.some((record) => !Array.isArray(record.changed));
+	const legacy = tracked.length === 0 && !writerBusy ? auditedRun(history, parent, startedMs, need, writerBusy) : null;
+	let orchestrator = 0;
 	let unattributed = 0;
+	const attributed: Record<string, number> = {};
 	const slots = new Set<string>();
-	for (const entry of agentEntries) {
+	for (const entry of entries) {
 		const matches = entry.files.map((file) => tracked.filter((record) => changesCited(record.changed ?? [], file)));
+		const possible = matches.flat();
+		const directHit = entry.files.length > 0 && entry.files.some((file) => directFiles.some((path) => changesCited([path], file)));
+		if (directHit) {
+			// The orchestrator and an agent left changes in the same cited file, or another writer is active: ambiguous.
+			if (possible.length > 0 || writerBusy || hasUntracked) {
+				unattributed += 1;
+				for (const slot of slotsOf(possible.length > 0 ? possible : candidates)) slots.add(slot);
+				continue;
+			}
+			orchestrator += 1;
+			continue;
+		}
+		if (legacy?.runId) {
+			attributed[legacy.runId] = (attributed[legacy.runId] ?? 0) + 1;
+			continue;
+		}
+		// Another active writer, or an older record whose changed files are unknown: file attribution is not certain.
+		if (writerBusy || hasUntracked || tracked.length === 0) {
+			unattributed += 1;
+			for (const slot of slotsOf(writerBusy || hasUntracked ? candidates : possible.length > 0 ? possible : candidates)) slots.add(slot);
+			continue;
+		}
 		if (entry.files.length > 0 && matches.every((matched) => matched.length === 1)) {
 			const targets = new Set(matches.map((matched) => matched[0]!.runId!));
 			if (targets.size === 1) {
@@ -271,7 +288,6 @@ export function attributeDefects(history: readonly PodaDelegationRecord[], paren
 			}
 		}
 		unattributed += 1;
-		const possible = matches.flat();
 		for (const slot of slotsOf(possible.length > 0 ? possible : candidates)) slots.add(slot);
 	}
 	return { attributed, orchestrator, unattributed, slots: [...slots] };
@@ -476,9 +492,9 @@ export function compareArmarioShadow(records: readonly ArmarioRecord[]): Armario
 			...record.asked,
 			...(record.requested ?? []),
 			...(record.shadow.delivered ?? []),
-		]);
-		for (const server of servers) {
-			const name = server.toLowerCase();
+		].map((name) => name.toLowerCase()));
+		for (const name of servers) {
+			const server = name;
 			const needed = used.has(name) || asked.has(name) || requested.has(name);
 			if (unknown.has(name) && !needed) continue;
 			const actualUnused = delivered.has(name) && !needed && !unknown.has(name);
@@ -490,9 +506,8 @@ export function compareArmarioShadow(records: readonly ArmarioRecord[]): Armario
 			const shadowSkills = lower(record.shadow.skills);
 			const suggested = lower(record.suggestedSkills);
 			const read = lower(record.readSkills);
-			const skills = new Set<string>([...(record.suggestedSkills ?? []), ...(record.shadow.skills ?? []), ...(record.readSkills ?? [])]);
-			for (const skill of skills) {
-				const name = skill.toLowerCase();
+			const skills = new Set<string>([...(record.suggestedSkills ?? []), ...(record.shadow.skills ?? []), ...(record.readSkills ?? [])].map((name) => name.toLowerCase()));
+			for (const name of skills) {
 				const needed = read.has(name);
 				const actualUnused = suggested.has(name) && record.ok && !needed;
 				if (!needed && !actualUnused) continue;

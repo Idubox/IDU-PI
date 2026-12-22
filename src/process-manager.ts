@@ -1273,6 +1273,8 @@ export class CrossCliProcessManager {
 			bytesEmitted: record.bytesEmitted,
 			...(record.health ? { health: record.health } : {}),
 			...(record.anomalyCode ? { anomalyCode: record.anomalyCode } : {}),
+			...(record.errorClass ? { errorClass: record.errorClass } : {}),
+			...(record.failureOrigin ? { failureOrigin: record.failureOrigin } : {}),
 		};
 		if (record.resourceFootprint) res.resourceFootprint = record.resourceFootprint;
 		if (record.admission) res.admission = record.admission;

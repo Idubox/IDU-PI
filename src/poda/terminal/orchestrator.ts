@@ -196,12 +196,13 @@ export function readPiStreamLine(state: ClaudeStreamState, line: string): string
 		const message = event.message;
 		const usage = isRecord(message.usage) ? message.usage : null;
 		if (usage) {
-			const input = num(usage.input) + num(usage.cacheRead) + num(usage.cacheWrite);
+			const input = sumMeasured([usage.input, usage.cacheRead, usage.cacheWrite]);
 			state.contextTokens = input;
-			if (usage.cacheRead !== undefined) state.cacheTokens = num(usage.cacheRead);
-			state.tokens = { input: (state.tokens?.input ?? 0) + input, output: (state.tokens?.output ?? 0) + num(usage.output) };
+			if (usage.cacheRead !== undefined) state.cacheTokens = measured(usage.cacheRead);
+			state.tokens = { input: addMeasured(state.tokens?.input ?? null, input), output: addMeasured(state.tokens?.output ?? null, measured(usage.output)) };
 			const cost = isRecord(usage.cost) ? usage.cost : null;
-			if (cost && cost.totalFromProvider === true && num(cost.total) > 0) state.costUsd = (state.costUsd ?? 0) + num(cost.total);
+			const total = cost ? measured(cost.total) : null;
+			if (cost && cost.totalFromProvider === true && total !== null && total > 0) state.costUsd = (state.costUsd ?? 0) + total;
 		}
 		const text = Array.isArray(message.content) ? message.content.flatMap((block) => (isRecord(block) && block.type === "text" && typeof block.text === "string" ? [block.text] : [])).join("\n").trim() : "";
 		if (text) state.draft = text;
@@ -335,7 +336,12 @@ export function newClaudeStreamState(): ClaudeStreamState {
 	return { text: null, isError: false, sessionId: null, contextTokens: null, cacheTokens: null, tokens: null, violations: [], errors: [], initSeen: false, results: 0, costUsd: null, draft: null, lastError: null };
 }
 
-const num = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
+const measured = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null);
+const sumMeasured = (values: readonly unknown[]): number | null => {
+	const known = values.map(measured).filter((value): value is number => value !== null);
+	return known.length === 0 ? null : known.reduce((sum, value) => sum + value, 0);
+};
+const addMeasured = (left: number | null, right: number | null): number | null => (left === null ? right : right === null ? left : left + right);
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const MAX_ACTIVITY = 300;
 
@@ -379,8 +385,8 @@ export function readClaudeStreamLine(state: ClaudeStreamState, line: string): st
 		const message = isRecord(event.message) ? event.message : null;
 		const usage = message && isRecord(message.usage) ? message.usage : null;
 		if (usage) {
-			state.contextTokens = num(usage.input_tokens) + num(usage.cache_creation_input_tokens) + num(usage.cache_read_input_tokens);
-			if (usage.cache_read_input_tokens !== undefined) state.cacheTokens = num(usage.cache_read_input_tokens);
+			state.contextTokens = sumMeasured([usage.input_tokens, usage.cache_creation_input_tokens, usage.cache_read_input_tokens]);
+			if (usage.cache_read_input_tokens !== undefined) state.cacheTokens = measured(usage.cache_read_input_tokens);
 		}
 		const content = Array.isArray(message?.content) ? message.content : [];
 		const call = content.find((block): block is Record<string, unknown> => isRecord(block) && block.type === "tool_use");
@@ -407,7 +413,7 @@ export function readClaudeStreamLine(state: ClaudeStreamState, line: string): st
 		if (typeof event.subtype === "string" && event.subtype !== "success") state.errors.push(event.subtype);
 		state.costUsd = typeof event.total_cost_usd === "number" && Number.isFinite(event.total_cost_usd) && event.total_cost_usd >= 0 ? event.total_cost_usd : null;
 		const usage = isRecord(event.usage) ? event.usage : null;
-		if (usage) state.tokens = { input: num(usage.input_tokens) + num(usage.cache_creation_input_tokens) + num(usage.cache_read_input_tokens), output: num(usage.output_tokens) };
+		if (usage) state.tokens = { input: sumMeasured([usage.input_tokens, usage.cache_creation_input_tokens, usage.cache_read_input_tokens]), output: measured(usage.output_tokens) };
 	}
 	return null;
 }

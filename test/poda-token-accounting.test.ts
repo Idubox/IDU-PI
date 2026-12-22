@@ -133,3 +133,13 @@ test("usual spend does not mix old and new measurement versions", () => {
 	assert.equal(usualSpend([...old, ...fresh], "explore", "claude", TOKEN_ACCOUNTING_VERSION), 1200, "work excludes cache read");
 	assert.equal(usualSpend([...old, ...fresh], "explore", "claude", 0), 40_000, "old version stays with old records");
 });
+
+test("token accounting: unknown cache in an inclusive harness leaves new input null and keeps the reported total", () => {
+	for (const harness of ["codex", "commandcode"]) {
+		const account = tokenAccount(harness, usage(harness, { inputTokens: 368_290, outputTokens: 1000 }))!;
+		assert.equal(account.cacheAccounting, "inclusive", harness);
+		assert.equal(account.newInput, null, harness);
+		assert.equal(account.inputTotal, 368_290, harness);
+		assert.equal(accountInput(account), 368_290, harness);
+	}
+});

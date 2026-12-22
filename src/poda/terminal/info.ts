@@ -46,8 +46,8 @@ export interface PodaRunInfo {
 	readonly bytes: number;
 	/** What the CLI reported it cost, when it did. */
 	readonly costUsd: number | null;
-	/** What it read and wrote, as its CLI reported it: `cached` is the part of `input` read again from the provider's cache. */
-	readonly tokens?: { readonly input: number; readonly output: number; readonly cached: number } | null;
+	/** What it read and wrote, as its CLI reported it: `cached` is the part of `input` read again from the provider's cache. A category its CLI did not report stays null. */
+	readonly tokens?: { readonly input: number | null; readonly output: number | null; readonly cached: number | null } | null;
 	readonly pids: readonly number[];
 	/** When it last wrote something, in milliseconds. Only of a run at work, and when that is known. */
 	readonly lastActivityAt?: number | null;
@@ -61,10 +61,10 @@ export interface PodaRunInfo {
 export function podaRunTokens(harness: string, usage: UsageReport | undefined): PodaRunInfo["tokens"] {
 	const account = tokenAccount(harness, usage);
 	if (!account) return null;
-	const input = accountInput(account) ?? 0;
-	const output = accountOutput(account) ?? 0;
-	const cached = account.cacheRead ?? 0;
-	if (!input && !output && !cached) return null;
+	const input = accountInput(account);
+	const output = accountOutput(account);
+	const cached = account.cacheRead;
+	if (input === null && output === null && cached === null) return null;
 	return { input, output, cached };
 }
 

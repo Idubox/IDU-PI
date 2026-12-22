@@ -30,6 +30,8 @@ export interface PodaChatEntry {
 	readonly who: string;
 	readonly text: string;
 	readonly at: string;
+	/** The turn of the orchestrator that produced this entry, when it belongs to one. */
+	readonly turnId?: string;
 	/** A message written to the orchestrator while it worked, and what became of it. */
 	readonly held?: { readonly id: string; readonly state: PodaHeldState };
 }
@@ -1054,7 +1056,13 @@ function inspector(chat: PodaChatState, nowMs: number, width: number, rows: numb
 		[span(clean ? "Cápsula: idu_do · 0 MCP · 0 skills" : "Cápsula: no se abre", clean ? "dim" : "warn")],
 		[],
 		[span(`TRABAJANDO  ${working.length}`, "title"), span(working.length > 0 ? "   Alt+A abrir" : "", "dim")],
-		...(working.length === 0 ? [[span("Nadie por ahora.", "dim")] as Line] : working.slice(0, 5).map((run): Line => [span("● ", "good"), span(run.slot.padEnd(10), "agent"), span(elapsedShort(run.startedAt, nowMs).padEnd(5), "dim"), span(run.tokens ? ` ${compactTokens(run.tokens.input + run.tokens.output)} tok ` : " ", "brain"), span(run.harness, "dim")])),
+		...(working.length === 0
+			? [[span("Nadie por ahora.", "dim")] as Line]
+			: working.slice(0, 5).map((run): Line => {
+					const known = [run.tokens?.input, run.tokens?.output].filter((value): value is number => typeof value === "number");
+					const tokens = known.length > 0 ? ` ${compactTokens(known.reduce((sum, value) => sum + value, 0))} tok ` : " ";
+					return [span("● ", "good"), span(run.slot.padEnd(10), "agent"), span(elapsedShort(run.startedAt, nowMs).padEnd(5), "dim"), span(tokens, "brain"), span(run.harness, "dim")];
+				})),
 		[],
 	];
 	actions.push(null, { kind: "chip", chip: "cli" }, null, { kind: "chip", chip: "model" }, { kind: "chip", chip: "effort" }, null, null, { kind: "chip", chip: "working" });

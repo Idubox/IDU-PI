@@ -21,7 +21,7 @@ import { accountQuota, quotaSource, slotProblem } from "../../slot-availability.
 import { resolveDelegationSlot } from "../../fleets.js";
 import { listWorkerMcpOffer, resolveWorkerMcpLaunch, takesExtraMcps } from "../../worker-capsule.js";
 import { MEMORIA_PI_TOOLS, MEMORIA_SERVER, memoriaAvailable, memoriaLaunch, withMemoria } from "../memory/memoria-launch.js";
-import { runActivity } from "./activity.js";
+import { logToolUsage, runActivity } from "./activity.js";
 import { readBounded } from "./info.js";
 import { endRun, STOP_CONFIRM_MS, stopMemory, within, type PodaStopOutcome } from "./run-stop.js";
 import { spentAny, type PodaRunOutcome } from "./delegations.js";
@@ -512,9 +512,32 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 					return false;
 				}
 			};
+			const roleOfSlot = (name: string): string => name.replace(/-\d+$/, "").toLowerCase();
+			const toolUsageOf = (result: DelegateResult): { readonly reported: boolean; readonly used: boolean } => {
+				try {
+					if (!result.logPath) return { reported: false, used: false };
+					return logToolUsage(readBounded(result.logPath, "end", GLANCE_LOG_BYTES).text);
+				} catch {
+					return { reported: false, used: false };
+				}
+			};
+			const idleTimeout = (result: DelegateResult): boolean => result.status === "timeout" && (result.errorClass === "IDLE_TIMEOUT" || /\b(?:inactivity|idle limit)\b/i.test(result.error ?? ""));
 			const outcomeOfResult = (result: DelegateResult): PodaRunOutcome => {
-				if (result.status === "completed" && !result.error) return result.partial ? "incomplete" : "finished";
-				if (result.status === "timeout" && result.partial) return "incomplete";
+				const role = roleOfSlot(result.profile || slot);
+				if (result.status === "completed" && !result.error) {
+					if (result.partial) return "incomplete";
+					if (role === "audit" || role === "explore") {
+						const usage = toolUsageOf(result);
+						if (usage.reported && !usage.used) return "incomplete";
+					}
+					return "finished";
+				}
+				if (result.status === "timeout") {
+					if (result.partial) return "incomplete";
+					// An inactivity cut that produced nothing is availability, not a bad result.
+					if (idleTimeout(result)) return "not_started";
+					return neverWorked(result) ? "not_started" : "failed";
+				}
 				return neverWorked(result) ? "not_started" : "failed";
 			};
 			const fromResult = (result: DelegateResult, notes: readonly string[]): PodaAgentReply => ({

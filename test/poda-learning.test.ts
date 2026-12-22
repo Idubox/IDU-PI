@@ -556,3 +556,72 @@ test("shadow: idu_do records the choice it would have made, says nothing of it, 
 	assert.equal(records[2]!.shadow!.byRole, false);
 	assert.doesNotMatch(learningSummary(past, NOW), /Elección en sombra/, "nothing to say before any choice");
 });
+
+test("learning: a cited run id only receives defects when it is an unambiguous candidate of this screen", () => {
+	const parent = "poda-terminal:t:1";
+	const at = new Date(NOW - 5 * 60_000).toISOString();
+	const work = (slot: string, id: string, extra: Partial<PodaDelegationRecord> = {}): PodaDelegationRecord =>
+		run(slot, { at, parent, wrote: true, runId: id, ranSlot: slot, slot, changed: ["src/a.ts"], outcome: "finished", ...extra });
+	const mine = work("work-1", "IDU-w1");
+	const otherScreen = work("work-2", "IDU-other", { parent: "poda-terminal:otra:1" });
+	const readOnly = work("explore-1", "IDU-ro", { wrote: false, changed: [] });
+	const past = [mine, otherScreen, readOnly];
+	const text = "- High — `src/a.ts:1`: fallo";
+	assert.deepEqual(attributeDefects(past, parent, NOW, "revisa IDU-w1", text).attributed, { "IDU-w1": 1 });
+	for (const need of ["revisa IDU-other", "revisa IDU-ro", "revisa IDU-w1 y IDU-desconocido", "revisa IDU-w1 e IDU-other"]) {
+		const split = attributeDefects(past, parent, NOW, need, text);
+		assert.deepEqual([split.attributed, split.unattributed], [{}, 1], need);
+	}
+});
+
+test("learning: another active writer or an old record without changed files leaves defects unattributed", () => {
+	const parent = "poda-terminal:t:1";
+	const at = new Date(NOW - 5 * 60_000).toISOString();
+	const newRun = run("work-1", { at, parent, wrote: true, runId: "IDU-new", changed: ["src/a.ts"], outcome: "finished" });
+	const text = "- High — `src/a.ts:1`: fallo";
+	const busy = attributeDefects([newRun], parent, NOW, "audita", text, true);
+	assert.deepEqual([busy.attributed, busy.unattributed], [{}, 1]);
+	const oldRun = run("work-2", { at, parent, wrote: true, runId: "IDU-old", outcome: "finished" });
+	delete (oldRun as { changed?: readonly string[] }).changed;
+	const mixed = attributeDefects([oldRun, newRun], parent, NOW, "audita", text, false);
+	assert.deepEqual([mixed.attributed, mixed.unattributed, mixed.slots].slice(0, 2), [{}, 1]);
+	assert.deepEqual([...mixed.slots].sort(), ["work-1", "work-2"]);
+});
+
+test("learning: the orchestrator and an agent changing the same cited file is ambiguous", () => {
+	const parent = "poda-terminal:t:1";
+	const at = new Date(NOW - 5 * 60_000).toISOString();
+	const agent = run("work-1", { at, parent, wrote: true, runId: "IDU-w1", changed: ["src/a.ts"], outcome: "finished" });
+	const direct: PodaDelegationRecord = { v: 1, at: new Date(NOW - 1_000).toISOString(), kind: "direct", parent, asked: "", slot: null, words: [], needHash: "", files: 0, labels: [], direct: "edit", file: "src/a.ts", changed: ["src/a.ts"], wrote: true, ok: true };
+	const text = "- High — `src/a.ts:2`: fallo";
+	const both = attributeDefects([agent, direct], parent, NOW, "audita", text);
+	assert.deepEqual([both.attributed, both.orchestrator, both.unattributed], [{}, 0, 1]);
+	const onlyDirect = attributeDefects([direct], parent, NOW, "audita", text);
+	assert.deepEqual([onlyDirect.attributed, onlyDirect.orchestrator, onlyDirect.unattributed], [{}, 1, 0]);
+});
+
+test("shadow: the armario comparison counts mixed-case duplicates once", () => {
+	const record: ArmarioRecord = {
+		at: ago(1),
+		slot: "work-1",
+		harness: "opencode",
+		words: [],
+		offered: [],
+		predicted: ["Codegraph", "codegraph"],
+		asked: [],
+		delivered: ["CODEGRAPH"],
+		used: [],
+		unknown: [],
+		tools: {},
+		ok: true,
+		brokered: true,
+		suggestedSkills: [],
+		readSkills: ["Release", "release"],
+		shadow: { delivered: ["CodeGraph"], skills: ["RELEASE"] },
+	};
+	const compared = compareArmarioShadow([record]);
+	const codegraph = compared.find((entry) => entry.family === "codegraph")!;
+	assert.deepEqual([codegraph.active.cases, codegraph.shadow.cases], [1, 1]);
+	const skills = compared.find((entry) => entry.family === "skills")!;
+	assert.deepEqual([skills.active.cases, skills.shadow.cases], [1, 1]);
+});

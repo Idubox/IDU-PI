@@ -403,3 +403,40 @@ test("learning: records from before are read as they are, and what they do not s
 	assert.equal(readFileSync(path, "utf8").startsWith(written), true);
 	assert.deepEqual([ledger.history!().at(-1)!.outcome, ledger.history!().at(-1)!.stoppedBy, existsSync(`${path}.1`)], ["stopped", "user", false]);
 });
+
+test("outcome: audit and explore without tool calls are incomplete when the CLI log reports its stream, and never clean", async (t) => {
+	const home = isolated(t);
+	const noTools = join(home, "no-tools.log");
+	writeFileSync(noTools, '{"type":"assistant","message":{"content":[{"type":"text","text":"No serious problems found."}]}}\n');
+	const withTools = join(home, "with-tools.log");
+	writeFileSync(withTools, '{"type":"tool_execution_start","toolName":"read","args":{"path":"a.ts"}}\n');
+	const unreadable = join(home, "plain.log");
+	writeFileSync(unreadable, "not a json stream\n");
+	const audit = await ended({ status: "completed", profile: "audit-1", logPath: noTools, summary: "No serious problems found." });
+	assert.equal(audit.outcome, "incomplete");
+	const explore = await ended({ status: "completed", profile: "explore-1", logPath: noTools });
+	assert.equal(explore.outcome, "incomplete");
+	assert.equal((await ended({ status: "completed", profile: "audit-1", logPath: withTools })).outcome, "finished");
+	assert.equal((await ended({ status: "completed", profile: "explore-1", logPath: withTools })).outcome, "finished");
+	assert.equal((await ended({ status: "completed", profile: "work-1", logPath: noTools })).outcome, "finished");
+	assert.equal((await ended({ status: "completed", profile: "audit-1", logPath: unreadable })).outcome, "finished");
+	const f = fleet();
+	const pending = f.call({ need: "audita lo último", agent: "audit-1" });
+	await settle();
+	f.ends[0]!({ text: "No serious problems found.", logPath: noTools });
+	await pending;
+	assert.deepEqual([f.records[0]!.outcome, f.records[0]!.clean], ["incomplete", undefined]);
+});
+
+test("outcome: an inactivity cut that produced nothing is availability, not bad quality", async (t) => {
+	isolated(t);
+	const timeout = await ended({ status: "timeout", profile: "audit-2", errorClass: "IDLE_TIMEOUT", error: "Execution timed out: inactivity for 300000ms without output (idle limit 300000ms)" });
+	assert.equal(timeout.outcome, "not_started");
+	const legacy = await ended({ status: "timeout", profile: "audit-2", error: "Execution timed out: inactivity for 300000ms without output (idle limit 300000ms)" });
+	assert.equal(legacy.outcome, "not_started");
+	const record = (id: string) => ({ ...run("audit-2", { ok: false, outcome: legacy.outcome, runId: id, tokens: null }), labels: [] });
+	const history = [record("IDU-20261222033439-audit-2-x1zf"), record("IDU-20261222033440-audit-2-x1zg")];
+	const standing = agentStandings(history, NOW).get("audit-2")!;
+	assert.deepEqual([standing.runs, standing.good, standing.notStarted, standing.stopped, standing.unknown], [0, 0, 2, 0, 0]);
+	assert.match(learningSummary(history, NOW), /Disponibilidad \(no es calidad\):[\s\S]*audit-2/);
+});

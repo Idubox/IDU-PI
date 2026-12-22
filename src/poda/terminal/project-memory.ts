@@ -58,14 +58,21 @@ const STALE_LOCK_MS = 10_000;
 
 const cutMarker = (missing: number): string => `\n… [cut: ${missing} characters]`;
 
-/** Cuts one stored message to `max` characters, saying how many characters are missing (also when cut again). */
+/** Cuts one stored message to `max` characters, including its cut mark, saying how many characters are missing (also when cut again). */
 export function cutSessionText(text: string, max = MAX_TEXT): string {
 	if (text.length <= max) return text;
 	const previous = /\n… \[cut: (\d+) characters\]$/.exec(text);
 	const base = previous ? text.slice(0, text.length - previous[0].length) : text;
 	const missing = previous ? Number(previous[1]) : 0;
-	if (base.length <= max) return text;
-	return `${base.slice(0, max)}${cutMarker(base.length + missing - max)}`;
+	const total = base.length + missing;
+	let keep = Math.min(base.length, max);
+	for (let tries = 0; tries < 32; tries++) {
+		const candidate = keep === 0 ? cutMarker(total) : `${base.slice(0, keep)}${keep < total ? cutMarker(total - keep) : ""}`;
+		if (candidate.length <= max) return candidate;
+		keep = Math.max(0, keep - (candidate.length - max));
+	}
+	const marker = cutMarker(total);
+	return (keep > 0 ? `${base.slice(0, keep)}${marker}` : marker).slice(0, max);
 }
 
 /**
@@ -85,6 +92,10 @@ export function trimSessionMessages(messages: readonly PodaSessionMessage[], max
 	}
 	const cut = source.map((message) => ({ role: message.role, text: cutSessionText(message.text, maxText) }));
 	let kept = cut.slice(-maxMessages);
+	for (const message of cut.slice(0, Math.max(0, cut.length - maxMessages))) {
+		dropped += 1;
+		droppedChars += message.text.length;
+	}
 	const marker = (): string => (dropped > 0 ? `… [${dropped} earlier message${dropped === 1 ? "" : "s"} omitted: ${droppedChars} characters]\n\n` : "");
 	const total = (): number => kept.reduce((sum, message) => sum + message.text.length, 0) + marker().length;
 	while (kept.length > 1 && total() > maxTotal) {
@@ -92,7 +103,15 @@ export function trimSessionMessages(messages: readonly PodaSessionMessage[], max
 		dropped += 1;
 		droppedChars += oldest.text.length;
 	}
-	if (kept.length > 0 && dropped > 0) kept = [{ ...kept[0]!, text: `${marker()}${kept[0]!.text}` }, ...kept.slice(1)];
+	if (kept.length > 0) {
+		// The omission mark also lives inside the first message, so it reserves room in the individual cap too.
+		const mark = marker();
+		const individualRoom = Math.max(0, maxText - mark.length);
+		if (kept[0]!.text.length > individualRoom) kept[0] = { ...kept[0]!, text: cutSessionText(kept[0]!.text, individualRoom) };
+		const totalRoom = Math.max(0, maxTotal - mark.length);
+		if (mark.length + kept[0]!.text.length > maxTotal) kept[0] = { ...kept[0]!, text: cutSessionText(kept[0]!.text, totalRoom) };
+		if (mark) kept = [{ ...kept[0]!, text: `${mark}${kept[0]!.text}` }, ...kept.slice(1)];
+	}
 	return kept;
 }
 

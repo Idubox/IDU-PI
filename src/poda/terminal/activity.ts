@@ -65,6 +65,60 @@ function fromBlocks(blocks: unknown[]): string[] {
 	return lines;
 }
 
+const KNOWN_STREAM_EVENTS = new Set([
+	"assistant",
+	"result",
+	"system",
+	"user",
+	"message_end",
+	"message_update",
+	"tool_execution_start",
+	"event",
+	"tool_use",
+	"tool_result",
+	"step_start",
+	"step_finish",
+	"text",
+	"reasoning",
+	"item.started",
+	"item.completed",
+	"thread.started",
+	"turn.started",
+	"turn.completed",
+	"turn.failed",
+]);
+
+/**
+ * Whether the CLI log reports its stream and whether any tool was called. `reported` is false when the log cannot be read
+ * as a stream, so absence of tools is only meaningful when the CLI does inform about them.
+ */
+export function logToolUsage(log: string): { readonly reported: boolean; readonly used: boolean } {
+	let reported = false;
+	let used = false;
+	for (const line of log.split(/\r?\n/)) {
+		if (!line.startsWith("{")) continue;
+		let event: unknown;
+		try {
+			event = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (!isRecord(event)) continue;
+		const activity = readActivity(event);
+		if (activity.some((entry) => entry.startsWith("→ "))) used = true;
+		if (
+			(typeof event.type === "string" && KNOWN_STREAM_EVENTS.has(event.type)) ||
+			event.role === "assistant" ||
+			isRecord(event.part) ||
+			isRecord(event.item) ||
+			isRecord(event.event)
+		) {
+			reported = true;
+		}
+	}
+	return { reported, used };
+}
+
 /**
  * The activity of one line of a CLI's JSON stream, or nothing. Only whole messages are read, never the deltas that build
  * them, so nothing is shown twice. Never throws.

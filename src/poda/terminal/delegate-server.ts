@@ -24,7 +24,7 @@ import { within } from "./run-stop.js";
 import { takeUserInbox, type PodaTakenMessages, type PodaUserInbox } from "./user-inbox.js";
 import { armarioLine, attributeUse, chooseArmario, chooseSkills, needWords, observeTools, predictArmario, predictArmarioShadow, predictSkills, predictSkillsShadow, readArmario, recordArmario, type ArmarioRecord, type ArmarioShadow } from "./armario.js";
 import { readArmarioRequests, type ArmarioRequest } from "./armario-broker.js";
-import { runActivity } from "./activity.js";
+import { logToolUsage, runActivity } from "./activity.js";
 import { recursiveDeleteWarnings } from "./delete-warning.js";
 import { agentRun, describeRun, type AgentRun } from "./agent-runs.js";
 import { restoreParentEnv } from "./parent-env.js";
@@ -508,6 +508,14 @@ function lookLines(text: string): string[] {
 	return lines;
 }
 
+/** Redacts the complete text before any line is chosen, keeping the original line count so numbering stays exact. */
+function redactKeepingLines(text: string): string {
+	const keepBreaks = (match: string): string => `[REDACTED_PRIVATE_KEY]${String.fromCharCode(10).repeat((match.match(/\n/g) ?? []).length)}`;
+	const closed = text.replace(/-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/g, keepBreaks);
+	const withUnclosed = closed.replace(/-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*$/g, keepBreaks);
+	return redactSecretsInText(withUnclosed);
+}
+
 /** Top-level declarations: a simple heuristic for ts/js, py and md, never more than 80 entries. */
 function topLevelDeclarations(path: string, lines: readonly string[]): string[] {
 	const ext = extname(path).toLowerCase();
@@ -583,35 +591,42 @@ export function lookAt(workingDir: string, path: string): DelegateToolResult {
 			closeSync(fd);
 		}
 		if (body.subarray(0, 8_000).includes(0)) return text(`${shownPath} · ${size} B · binary, not shown.`);
-		const cut = size > body.length ? ` (the first ${body.length} B)` : "";
+		const partial = size > body.length;
+		const cut = partial ? ` (partial read: first ${body.length} B of ${size} B)` : "";
 		const rawText = body.toString("utf8");
-		const lines = lookLines(rawText);
+		// Redact the full text before choosing lines, searching or indexing; line numbers stay those of the file.
+		const safeText = redactKeepingLines(rawText);
+		const secretsRedacted = safeText !== rawText;
+		const lines = lookLines(safeText);
 		const numbered = (selected: readonly { readonly number: number; readonly text: string }[]): string => selected.map((line) => `${line.number}: ${line.text}`).join("\n");
-		const withSecretNotice = (content: string): string => {
-			const safe = redactSecretsInText(content);
-			return safe === content ? safe : `${safe}\n\n[secrets redacted]`;
-		};
+		const withSecretNotice = (content: string): string => (secretsRedacted ? `${content}\n\n[secrets redacted]` : content);
 		if (mode.kind === "range") {
 			if (lines.length === 0) return text(`${shownPath}: the file has no lines.`);
 			const start = Math.max(1, mode.start);
 			const end = Math.min(lines.length, mode.end);
-			if (start > lines.length || end < start) return text(`${shownPath}: no lines ${mode.start}-${mode.end} (the file has ${lines.length} lines).`, true);
+			if (start > lines.length || end < start) {
+				const detail = partial ? ` in the first ${body.length} B read of ${size} B (partial read)` : ` (the file has ${lines.length} lines)`;
+				return text(`${shownPath}: no lines ${mode.start}-${mode.end}${detail}.`, true);
+			}
 			const selected = Array.from({ length: end - start + 1 }, (_, offset) => ({ number: start + offset, text: lines[start + offset - 1]! }));
 			return text(`${shownPath}:${start}-${end} · ${size} B${cut}\n\n${withSecretNotice(numbered(selected))}`);
 		}
 		if (mode.kind === "around") {
 			if (lines.length === 0) return text(`${shownPath}: the file has no lines.`);
+			const beyond = partial && mode.line > lines.length;
 			const center = Math.min(Math.max(1, mode.line), lines.length);
 			const start = Math.max(1, Math.min(center - Math.floor(LOOK_AROUND_LINES / 2), lines.length - LOOK_AROUND_LINES + 1));
 			const end = Math.min(lines.length, start + LOOK_AROUND_LINES - 1);
 			const selected = Array.from({ length: end - start + 1 }, (_, offset) => ({ number: start + offset, text: lines[start + offset - 1]! }));
-			return text(`${shownPath}:${center} (lines ${start}-${end}) · ${size} B${cut}\n\n${withSecretNotice(numbered(selected))}`);
+			const at = beyond ? `line ${mode.line} is not in the first ${body.length} B read (partial read of ${size} B); showing lines ${start}-${end}` : `lines ${start}-${end}`;
+			return text(`${shownPath}:${mode.line} (${at}) · ${size} B${cut}\n\n${withSecretNotice(numbered(selected))}`);
 		}
 		if (mode.kind === "search") {
 			const needle = mode.query.toLowerCase();
+			const displayQuery = redactSecretsInText(mode.query);
 			const matches: number[] = [];
 			for (let index = 0; index < lines.length && matches.length < LOOK_SEARCH_MAX; index++) if (lines[index]!.toLowerCase().includes(needle)) matches.push(index);
-			if (matches.length === 0) return text(`${shownPath}: no line contains ${JSON.stringify(mode.query)}.`);
+			if (matches.length === 0) return text(partial ? `${shownPath}: no line in the first ${body.length} B read of ${size} B (partial read) contains the searched text.` : `${shownPath}: no line contains the searched text.`);
 			const wanted = new Set<number>();
 			for (const match of matches) for (let at = Math.max(0, match - LOOK_SEARCH_CONTEXT); at <= Math.min(lines.length - 1, match + LOOK_SEARCH_CONTEXT); at++) wanted.add(at);
 			const ordered = [...wanted].sort((a, b) => a - b);
@@ -621,9 +636,9 @@ export function lookAt(workingDir: string, path: string): DelegateToolResult {
 				const at = ordered[index]!;
 				out.push(`${at + 1}: ${lines[at]!}`);
 			}
-			return text(`${shownPath}?${mode.query} · ${matches.length} match${matches.length === 1 ? "" : "es"} · ${size} B${cut}\n\n${withSecretNotice(out.join("\n"))}`);
+			return text(`${shownPath}?${displayQuery} · ${matches.length} match${matches.length === 1 ? "" : "es"} · ${size} B${cut}\n\n${withSecretNotice(out.join("\n"))}`);
 		}
-		if (rawText.length > LOOK_LARGE_CHARS) {
+		if (safeText.length > LOOK_LARGE_CHARS) {
 			const first = lines.slice(0, LOOK_FIRST_LINES).map((line, index) => `${index + 1}: ${line}`).join("\n");
 			const index = topLevelDeclarations(shownPath, lines);
 			const more = `To read more: look "${shownPath}:120-180" for a line range, "${shownPath}:120" around a line, or "${shownPath}?text" to search.`;
@@ -637,7 +652,7 @@ export function lookAt(workingDir: string, path: string): DelegateToolResult {
 			].join("\n");
 			return text(withSecretNotice(content));
 		}
-		return text(`${shownPath} · ${size} B${cut}\n\n${withSecretNotice(rawText)}`);
+		return text(`${shownPath} · ${size} B${cut}\n\n${withSecretNotice(safeText)}`);
 	} catch (err) {
 		return text(`Could not read ${path}: ${err instanceof Error ? err.message : String(err)}`, true);
 	}
@@ -1388,7 +1403,16 @@ async function runAgent(params: {
 		run.outcome = outcome;
 		const cut = outcome === "stopped" || outcome === "unconfirmed";
 		// A port that does not say how the run ended says at least whether it answered, and whether there was a run.
-		const ended = outcome === "stopped" ? "stopped" : outcome === "unconfirmed" ? "unknown" : (reply.outcome ?? (reply.ok ? "finished" : reply.runId ? "failed" : "not_started"));
+		let ended = outcome === "stopped" ? "stopped" : outcome === "unconfirmed" ? "unknown" : (reply.outcome ?? (reply.ok ? "finished" : reply.runId ? "failed" : "not_started"));
+		// An audit or explore that answered without calling any tool, when its CLI log reports tools, did not do its job.
+		if (!cut && ended === "finished" && (roleOf(ranSlot) === "audit" || roleOf(ranSlot) === "explore") && reply.logPath && existsSync(reply.logPath)) {
+			try {
+				const tools = logToolUsage(readLogTail(reply.logPath));
+				if (tools.reported && !tools.used) ended = "incomplete";
+			} catch {
+				// Without its log nothing is inferred from the absence of tool calls.
+			}
+		}
 		const stoppedBy = ended !== "stopped" ? undefined : run.stoppedByUser ? "user" : run.stopping ? STOPPED_BY[run.stopping] : undefined;
 		// idu-pi could not start it: nothing worked, so the turn keeps its place and the note is still to be said.
 		if (!reply.ok && !reply.runId && outcome !== "unconfirmed") params.unstarted();

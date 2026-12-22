@@ -382,7 +382,7 @@ test("manos: the screen activity names edit and test, and an audit citing a dire
 		{ v: 1, at: new Date(now - 1_000).toISOString(), kind: "direct", parent, asked: "", slot: null, words: [], needHash: "", files: 0, labels: [], direct: "edit", file: "src/a.ts", changed: ["src/a.ts"], wrote: true, ok: true },
 	];
 	const split = attributeDefects(history, parent, now, "audita", "- High — `src/a.ts:2`: bad line", false);
-	assert.deepEqual([split.attributed, split.orchestrator, split.unattributed], [{}, 1, 0]);
+	assert.deepEqual([split.attributed, split.orchestrator, split.unattributed], [{}, 0, 1], "agent and orchestrator changed the same file: ambiguous");
 });
 
 test("manos: the approved-test temp folder is a run-tmp folder and is cleaned after the run", async (t) => {

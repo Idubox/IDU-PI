@@ -31,7 +31,7 @@ import { decodeMouse, PodaInputSplitter, type PodaInputItem, type PodaMouseEvent
 import { claudeInsightArgs, insightPrompt, parseInsight, type PodaInsight } from "../src/poda/terminal/insight.js";
 import { claudeProjectDir, idupiInfoPort, readBounded } from "../src/poda/terminal/info.js";
 import { PodaKeyStore } from "../src/poda/terminal/keys.js";
-import { filePodaProjectMemory, podaProjectMemoryFile } from "../src/poda/terminal/project-memory.js";
+import { cutSessionText, filePodaProjectMemory, podaProjectMemoryFile, trimSessionMessages } from "../src/poda/terminal/project-memory.js";
 import { captureConsole, type PodaAgentPort } from "../src/poda/terminal/agents.js";
 import podaIduDoExtension, { canonical, cleanPromptOptions, emptyProduced, matchAdded, payloadMessages, payloadToolNames, recordProduced, singleSystem, type Produced } from "../src/poda/terminal/pi-idu-do.js";
 import { killProcessTreeAsync, killRecordedProcess, PodaLineBuffer, processStartTime } from "../src/poda/terminal/process-kill.js";
@@ -2289,19 +2289,21 @@ test("PODA terminal: project memory keeps 20 full messages up to 40.000 chars, c
 	// One message over 40.000 characters is cut, and says how many characters are missing.
 	memory.record("opencode", "ses_long", "pregunta corta", "a".repeat(45_000));
 	const long = memory.tail("opencode", "ses_long");
-	assert.equal(long[1]!.text.startsWith("a".repeat(40_000)), true);
-	assert.match(long[1]!.text, /\[cut: 5000 characters\]/);
-	assert.equal(long[1]!.text.includes("a".repeat(40_001)), false);
+	assert.ok(long[1]!.text.length <= 40_000, `length ${long[1]!.text.length}`);
+	assert.equal(long[1]!.text.startsWith("a".repeat(39_900)), true);
+	assert.match(long[1]!.text, /\[cut: 5\d+ characters\]$/);
+	assert.equal(long[1]!.text.includes("a".repeat(40_000)), false);
 	// The last 20 messages stay.
 	for (let n = 0; n < 12; n++) memory.record("opencode", "ses_twenty", `u${n}`, `a${n}`);
 	const twenty = memory.tail("opencode", "ses_twenty");
 	assert.equal(twenty.length, 20);
-	assert.deepEqual([twenty[0]!.text, twenty.at(-1)!.text], ["u2", "a11"]);
+	assert.match(twenty[0]!.text, /^… \[4 earlier messages omitted: 8 characters\]\n\nu2$/);
+	assert.equal(twenty.at(-1)!.text, "a11");
 	// A session past 200.000 characters drops the oldest messages first and says what is missing.
 	for (let n = 0; n < 7; n++) memory.record("opencode", "ses_big", "u".repeat(40_000), "b".repeat(40_000));
 	const big = memory.tail("opencode", "ses_big");
 	assert.equal(big.length, 4, "five 40k messages plus the omission mark pass the cap");
-	assert.match(big[0]!.text, /^… \[10 earlier messages omitted: 400000 characters\]/);
+	assert.match(big[0]!.text, /^… \[10 earlier messages omitted: 39\d{4} characters\]/);
 	assert.ok(big.reduce((sum, message) => sum + message.text.length, 0) <= 200_000);
 	assert.equal(big.at(-1)!.text, "b".repeat(40_000));
 	// Forty sessions stay; only the five most recent keep long text, the rest keep 1500 chars with a mark.
@@ -2316,8 +2318,9 @@ test("PODA terminal: project memory keeps 20 full messages up to 40.000 chars, c
 	const older = stored.sessions.find((session) => session.id === "ses_35")!;
 	assert.equal(recent.messages[1]!.text.includes("[cut:"), false);
 	assert.equal(recent.messages[1]!.text.length, 2_000);
-	assert.match(older.messages[1]!.text, /\[cut: 500 characters\]/);
-	assert.equal(older.messages[1]!.text.startsWith("c".repeat(1_500)), true);
+	assert.match(older.messages[1]!.text, /\[cut: 5\d\d characters\]$/);
+	assert.ok(older.messages[1]!.text.length <= 1_500);
+	assert.equal(older.messages[1]!.text.startsWith("c".repeat(1_450)), true);
 });
 
 test("PODA terminal: recalling for a model keeps its old limits even when memory stores more", () => {
@@ -2366,9 +2369,10 @@ test("PODA terminal: Claude's own transcript tail keeps full messages and caps t
 	const tail = port.sessionTail("claude", id, "C:\\proyecto-largo");
 	assert.equal(tail.length, 20);
 	assert.match(tail.at(-1)!.text, /^respuesta 21 /);
-	assert.match(tail.at(-1)!.text, /\[cut: 5000 characters\]/);
+	assert.ok(tail.at(-1)!.text.length <= 40_000, `length ${tail.at(-1)!.text.length}`);
+	assert.match(tail.at(-1)!.text, /\[cut: 5\d+ characters\]$/);
 	assert.equal(tail.at(-1)!.text.includes("r".repeat(41_000)), false);
-	assert.equal(tail[0]!.text, "pregunta 2");
+	assert.match(tail[0]!.text, /^… \[2 earlier messages omitted: \d+ characters\]\n\npregunta 2$/);
 });
 
 test("PODA terminal: a click on ▸ unfolds, on an agent at work opens its terminal, on the chips opens their list, and the wheel scrolls where it is", async () => {
@@ -4213,4 +4217,64 @@ test("PODA terminal: moving the cursor or Ctrl+A with unchanged text keeps the o
 	assert.equal(h.chat().menu!.index, 1, "Ctrl+A keeps the item in the @ menu");
 	await h.app.press(undefined, { name: "left" });
 	assert.equal(h.chat().menu!.index, 1, "moving the cursor keeps the item in the @ menu");
+});
+
+test("PODA terminal: project memory reserves space for marks and counts messages dropped by count or total", () => {
+	const cut = cutSessionText("a".repeat(1_000), 100);
+	assert.ok(cut.length <= 100, `length ${cut.length}`);
+	assert.match(cut, /\[cut: \d+ characters\]$/);
+	const recut = cutSessionText(cut, 60);
+	assert.ok(recut.length <= 60);
+	assert.match(recut, /\[cut: \d+ characters\]$/);
+	const byCount = trimSessionMessages(
+		[{ role: "user", text: "uno" }, { role: "assistant", text: "dos" }, { role: "user", text: "tres" }],
+		100,
+		2,
+		1_000,
+	);
+	assert.equal(byCount.length, 2);
+	assert.match(byCount[0]!.text, /^… \[1 earlier message omitted: 3 characters\]\n\n/);
+	const byTotal = trimSessionMessages(
+		[{ role: "user", text: "a".repeat(60) }, { role: "assistant", text: "b".repeat(60) }, { role: "user", text: "c".repeat(60) }],
+		100,
+		10,
+		100,
+	);
+	assert.ok(byTotal.reduce((sum, message) => sum + message.text.length, 0) <= 100);
+	assert.ok(byTotal.every((message) => message.text.length <= 100));
+});
+
+test("PODA terminal: merging transcript tails compares without cut marks and applies the memory caps to the union", () => {
+	const core = "y".repeat(1_480);
+	const marked = `${core}\n… [cut: 500 characters]`;
+	const full = "y".repeat(1_500);
+	assert.ok(marked.length > full.length);
+	const merged = mergeSessionTail(
+		[{ role: "user", text: "pregunta" }, { role: "assistant", text: marked }],
+		[{ role: "user", text: "pregunta" }, { role: "assistant", text: full }],
+	);
+	assert.equal(merged[1]!.text, full, "the complete text wins over a shorter marked copy");
+	const many = Array.from({ length: 15 }, (_, index) => ({ role: (index % 2 ? "assistant" : "user") as "user" | "assistant", text: `saved-${index} ${"s".repeat(50)}` }));
+	const transcript = Array.from({ length: 15 }, (_, index) => ({ role: (index % 2 ? "assistant" : "user") as "user" | "assistant", text: `other-${index} ${"t".repeat(50)}` }));
+	const capped = mergeSessionTail(many, transcript);
+	assert.ok(capped.length <= 20);
+	const bigSaved = Array.from({ length: 6 }, (_, index) => ({ role: "user" as const, text: `SAVED${index} ${"a".repeat(50_000)}` }));
+	const bigTranscript = Array.from({ length: 6 }, (_, index) => ({ role: "assistant" as const, text: `OTHER${index} ${"b".repeat(50_000)}` }));
+	const big = mergeSessionTail(bigSaved, bigTranscript);
+	assert.ok(big.length <= 20);
+	assert.ok(big.every((message) => message.text.length <= 40_000));
+	assert.ok(big.reduce((sum, message) => sum + message.text.length, 0) <= 200_000);
+});
+
+test("PODA terminal: cleaning final progress only drops lines of the current turn", async () => {
+	const h = harness({ noInsight: true });
+	await h.say("primero");
+	await h.orchestrate({ text: "respuesta final uno" }, "· dice: borrador anterior");
+	const afterFirst = h.chat().entries.filter((entry) => entry.kind === "tool" && entry.text.includes("borrador anterior"));
+	assert.equal(afterFirst.length, 1, "the first turn progress line stays when it is not its final answer");
+	await h.say("segundo");
+	await h.orchestrate({ text: "borrador anterior" }, "· dice: borrador anterior");
+	const matching = h.chat().entries.filter((entry) => entry.kind === "tool" && entry.text.includes("borrador anterior"));
+	assert.equal(matching.length, 1, "only the current turn progress line with that text is removed");
+	assert.equal(h.chat().entries.at(-2)?.kind === "agent" || h.chat().entries.at(-1)?.kind === "system", true);
 });

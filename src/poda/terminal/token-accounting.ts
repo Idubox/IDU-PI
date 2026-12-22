@@ -17,8 +17,10 @@ export type VisibleReasoningMode = "separate" | "inclusive" | "unknown";
 export interface TokenAccount {
 	readonly version: typeof TOKEN_ACCOUNTING_VERSION;
 	readonly harness: string;
-	/** Input that is not a cache read. */
+	/** Input that is not a cache read; null when an inclusive cache made it unknown. */
 	readonly newInput: number | null;
+	/** Total input the CLI reported (for inclusive cache it already contains the cache read). */
+	readonly inputTotal: number | null;
 	readonly cacheRead: number | null;
 	readonly cacheWrite: number | null;
 	/** Output the user can see; reasoning is apart from it when separate, already inside it when inclusive. */
@@ -71,7 +73,8 @@ export function tokenAccount(harness: string, usage: UsageReport | undefined): T
 
 	const cacheAccounting = cacheModeOf(name, input, cacheRead);
 	// Unknown cache semantics are not subtracted: the CLI may already include the cache in input.
-	const newInput = cacheAccounting === "inclusive" && input !== null ? Math.max(0, input - (cacheRead ?? 0)) : input;
+	// With an inclusive cache, a missing cache read leaves the new input unknown; the reported total stays apart.
+	const newInput = cacheAccounting === "inclusive" ? (input !== null && cacheRead !== null ? Math.max(0, input - cacheRead) : null) : input;
 
 	const reasoningAccounting = reasoningModeOf(name, usage.reasoningAccountingMode);
 	let outputVisible = outputRaw;
@@ -83,6 +86,7 @@ export function tokenAccount(harness: string, usage: UsageReport | undefined): T
 		version: TOKEN_ACCOUNTING_VERSION,
 		harness: name,
 		newInput,
+		inputTotal: input,
 		cacheRead,
 		cacheWrite,
 		outputVisible,
@@ -101,6 +105,7 @@ const sumOf = (values: readonly (number | null)[]): number | null => {
 
 /** All input processed: new input plus cache read and written. */
 export function accountInput(account: TokenAccount): number | null {
+	if (account.cacheAccounting === "inclusive" && account.inputTotal !== null) return account.inputTotal;
 	return sumOf([account.newInput, account.cacheRead, account.cacheWrite]);
 }
 
@@ -125,6 +130,7 @@ export function formatTokenAccount(account: TokenAccount): string {
 	};
 	const parts: string[] = [];
 	if (account.newInput !== null) parts.push(`${fmt(account.newInput)} new`);
+	else if (account.inputTotal !== null) parts.push(`${fmt(account.inputTotal)} input total`);
 	if (account.cacheRead !== null) parts.push(`${fmt(account.cacheRead)} cache read`);
 	if (account.cacheWrite !== null) parts.push(`${fmt(account.cacheWrite)} cache write`);
 	const out = accountOutput(account);

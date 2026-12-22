@@ -21,7 +21,7 @@ import { PODA_CLI_REFUSALS, PODA_DEFAULT_ORCHESTRATOR, type PodaOrchestratorCall
 import type { PodaInsightCall, PodaInsightPort } from "./insight.js";
 import { planPodaUpdate, podaUpdateStateText, type PodaUpdater } from "./updates.js";
 import type { PodaMouseEvent } from "./input.js";
-import type { PodaProjectMemory } from "./project-memory.js";
+import { trimSessionMessages, type PodaProjectMemory } from "./project-memory.js";
 import { estimateTurnCostUsd } from "./model-catalog.js";
 import { approveTest, isManosSaved, isScriptApproved, readPackageScripts, setManosSaved } from "./manos.js";
 import { accountOfOrchestrator, limitAccountOf, limitsPathFor, QUOTA_ACCOUNTS, quotaLimitsReport, updateQuotaLimit, type QuotaReaderDeps } from "./limits.js";
@@ -98,8 +98,8 @@ export function mergeSessionTail(
 	saved: readonly { readonly role: "user" | "assistant"; readonly text: string }[],
 	transcript: readonly { readonly role: "user" | "assistant"; readonly text: string }[],
 ): { readonly role: "user" | "assistant"; readonly text: string }[] {
-	if (transcript.length === 0) return [...saved];
-	if (saved.length === 0) return [...transcript];
+	if (transcript.length === 0) return trimSessionMessages(saved);
+	if (saved.length === 0) return trimSessionMessages(transcript);
 	const rows = saved.length;
 	const cols = transcript.length;
 	const lcs: number[][] = Array.from({ length: rows + 1 }, () => Array.from({ length: cols + 1 }, () => 0));
@@ -127,13 +127,15 @@ export function mergeSessionTail(
 		while (tj < pj) merged.push(transcript[tj++]!);
 		const fromSaved = saved[pi]!;
 		const fromTranscript = transcript[pj]!;
-		merged.push({ role: fromTranscript.role, text: fromTranscript.text.length >= fromSaved.text.length ? fromTranscript.text : fromSaved.text });
+		const coreTranscript = tailCore(fromTranscript.text).length;
+		const coreSaved = tailCore(fromSaved.text).length;
+		merged.push({ role: fromTranscript.role, text: coreTranscript >= coreSaved ? fromTranscript.text : fromSaved.text });
 		si = pi + 1;
 		tj = pj + 1;
 	}
 	while (tj < cols) merged.push(transcript[tj++]!);
 	while (si < rows) merged.push(saved[si++]!);
-	return merged;
+	return trimSessionMessages(merged);
 }
 
 /** Exact agent slots named in the user's turn message, with or without @. */
@@ -146,21 +148,22 @@ export function namedAgentSlots(text: string, slots: readonly string[]): string[
 }
 
 /** What agents read and wrote, in one phrase, or null when none of them said. */
-export function agentTokens(runs: readonly { readonly tokens?: { readonly input: number; readonly output: number; readonly cached: number } | null }[]): string | null {
-	let input = 0;
-	let output = 0;
-	let cached = 0;
+export function agentTokens(runs: readonly { readonly tokens?: { readonly input: number | null; readonly output: number | null; readonly cached: number | null } | null }[]): string | null {
+	let input: number | null = null;
+	let output: number | null = null;
+	let cached: number | null = null;
 	let counted = 0;
 	for (const run of runs) {
 		if (!run.tokens) continue;
 		counted += 1;
-		input += run.tokens.input;
-		output += run.tokens.output;
-		cached += run.tokens.cached;
+		if (run.tokens.input !== null) input = (input ?? 0) + run.tokens.input;
+		if (run.tokens.output !== null) output = (output ?? 0) + run.tokens.output;
+		if (run.tokens.cached !== null) cached = (cached ?? 0) + run.tokens.cached;
 	}
 	if (counted === 0) return null;
 	const n = (value: number): string => value.toLocaleString("es");
-	return `${n(input)} de entrada${cached ? ` (${n(cached)} de caché)` : ""}, ${n(output)} de salida`;
+	const show = (value: number | null): string => (value === null ? "?" : n(value));
+	return `${show(input)} de entrada${cached !== null && cached > 0 ? ` (${n(cached)} de caché)` : ""}, ${show(output)} de salida`;
 }
 
 export const PODA_COMMANDS: readonly (readonly [string, string])[] = [
@@ -237,7 +240,7 @@ export class PodaConversation {
 	/** Written in every run that this screen or its orchestrator starts: a run is this screen's because it says so, not because of its time. */
 	private readonly terminalId = randomBytes(4).toString("hex");
 	/** What each agent of this screen read and wrote, by run. */
-	private readonly spent = new Map<string, { readonly input: number; readonly output: number; readonly cached: number }>();
+	private readonly spent = new Map<string, { readonly input: number | null; readonly output: number | null; readonly cached: number | null }>();
 	private turn = 0;
 	private currentTurn: string | null = null;
 	/** The last turn of the orchestrator, the one a correction of the user is about. */
@@ -560,10 +563,10 @@ export class PodaConversation {
 		return this.host.chat();
 	}
 
-	private say(kind: PodaChatEntry["kind"], text: string, who = "PODA", held?: PodaChatEntry["held"]): void {
+	private say(kind: PodaChatEntry["kind"], text: string, who = "PODA", held?: PodaChatEntry["held"], turnId?: string): void {
 		// The first thing the user says ends the welcome.
 		// What the user writes brings the end back; what arrives while they read above does not move them.
-		this.host.setChat({ entries: [...this.chat.entries, { kind, who, text, at: now(), ...(held ? { held } : {}) }], ...(kind === "user" ? { fresh: false, scroll: 0, scrollBase: null } : {}) });
+		this.host.setChat({ entries: [...this.chat.entries, { kind, who, text, at: now(), ...(held ? { held } : {}), ...(turnId ? { turnId } : {}) }], ...(kind === "user" ? { fresh: false, scroll: 0, scrollBase: null } : {}) });
 	}
 
 	/** Moves the conversation by lines, up when positive. Once the user leaves its end, lines that arrive do not move it. */
@@ -1838,12 +1841,12 @@ export class PodaConversation {
 	}
 
 	/** Progress lines of the final assistant text are dropped: the answer comes once, in the reply. */
-	private withoutFinalTextProgress(entries: readonly PodaChatEntry[], text: string): PodaChatEntry[] {
+	private withoutFinalTextProgress(entries: readonly PodaChatEntry[], text: string, turnId: string | null): PodaChatEntry[] {
 		const final = text.replace(/\s+/g, " ").trim();
 		if (!final) return [...entries];
 		const out: PodaChatEntry[] = [];
 		for (const entry of entries) {
-			if (entry.kind !== "tool") {
+			if (entry.kind !== "tool" || (turnId !== null && entry.turnId !== turnId)) {
 				out.push(entry);
 				continue;
 			}
@@ -1860,7 +1863,7 @@ export class PodaConversation {
 		return out;
 	}
 
-	private finish(who: string, ok: boolean, text: string, notes: readonly string[], footer: string, generation: number): void {
+	private finish(who: string, ok: boolean, text: string, notes: readonly string[], footer: string, generation: number, turnId: string | null = null): void {
 		// The conversation that asked was cleared: its answer is not shown in the new one.
 		if (generation !== this.generation) return this.host.setChat({ pending: null, progress: null });
 		const at = now();
@@ -1869,7 +1872,7 @@ export class PodaConversation {
 			{ kind: ok ? "agent" : "error", who, at, text: text || "(sin respuesta)" },
 			...(ok ? [{ kind: "system", who: "", at, text: footer } as PodaChatEntry] : []),
 		];
-		this.host.setChat({ entries: [...this.withoutFinalTextProgress(this.chat.entries, text), ...added], pending: null, progress: null });
+		this.host.setChat({ entries: [...this.withoutFinalTextProgress(this.chat.entries, text, turnId), ...added], pending: null, progress: null });
 	}
 
 	/**
@@ -1923,7 +1926,7 @@ export class PodaConversation {
 			onActivity: ({ text: activity }) => {
 				if (generation !== this.generation) return;
 				if (this.chat.pending) this.orchestratorProgress = activity;
-				this.say("tool", activity);
+				this.say("tool", activity, "PODA", undefined, turnId);
 				this.refreshProgress();
 			},
 		});
@@ -1971,7 +1974,7 @@ export class PodaConversation {
 				} catch {
 					// Without the records the footer only has the orchestrator.
 				}
-				this.finish(config.cli, reply.ok, reply.text, reply.notes, `${config.cli} · ${config.model} · ${Math.max(1, Math.round(reply.durationMs / 1000))} s${tokens}${agents}`, generation);
+				this.finish(config.cli, reply.ok, reply.text, reply.notes, `${config.cli} · ${config.model} · ${Math.max(1, Math.round(reply.durationMs / 1000))} s${tokens}${agents}`, generation, turnId);
 				this.tellUnconfirmed(live.outbox.unconfirmed);
 				if (this.cancelledTurn === turnId) this.giveBack(undelivered);
 				else if (undelivered.length > 0) this.sendHeld(undelivered);
@@ -2009,7 +2012,7 @@ export class PodaConversation {
 				if (reply.ok && reply.sessionId && generation === this.generation) this.sessions.set(slot, reply.sessionId);
 				const tokens = reply.tokens ? ` · ${reply.tokens.input ?? "?"} de entrada, ${reply.tokens.output ?? "?"} de salida` : "";
 				if (!reply.ok && reply.text.startsWith("No pude confirmar")) this.unconfirmedStops.push(reply.text);
-				this.finish(slot, reply.ok, reply.text, reply.notes, `${[reply.harness, reply.model].filter(Boolean).join(" · ")} · ${Math.max(1, Math.round(reply.durationMs / 1000))} s${tokens}`, generation);
+				this.finish(slot, reply.ok, reply.text, reply.notes, `${[reply.harness, reply.model].filter(Boolean).join(" · ")} · ${Math.max(1, Math.round(reply.durationMs / 1000))} s${tokens}`, generation, this.currentTurn);
 			});
 	}
 }
