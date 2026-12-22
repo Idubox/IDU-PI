@@ -14,6 +14,7 @@ import { join } from "node:path";
 import type { IduConfig, IduProfile, QuotaSnapshot } from "../types.js";
 import { buildWorkerArgs } from "../cmdline.js";
 import { prepareWorkerCapsule } from "../worker-capsule.js";
+import { readPackageVersion } from "../version.js";
 import { createDefaultControlPlaneAuthority } from "../idu-do.js";
 import { PodaController } from "./controller.js";
 import { discoverEcosystemCatalog } from "./ecosystem-catalog.js";
@@ -463,7 +464,7 @@ async function runTraditionalArm(rootDir: string): Promise<P06ClaudeIntegrationA
 		timeoutMs: 60_000,
 	};
 	const minimalConfig: IduConfig = {
-		version: "2.4.0",
+		version: readPackageVersion(),
 		oneOrchestratorRule: { enabled: true, allowRecursiveDelegation: false },
 		defaultTimeoutMs: 60_000,
 		maxConcurrentWorkers: 1,

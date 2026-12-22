@@ -12,7 +12,7 @@ body:
     attributes:
       label: idu-pi version
       description: Output of `idu-pi --version` (or the commit, from `git -C <idu-pi checkout> rev-parse --short HEAD`).
-      placeholder: idu-pi 2.3.0
+      placeholder: idu-pi 2.5.0
     validations:
       required: true
   - type: dropdown

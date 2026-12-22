@@ -23,6 +23,10 @@ Hace tres cosas:
 Todo bajo la **ONE ORCHESTRATOR RULE**: un worker nunca vuelve a delegar. El alcance real de esa
 guarda —y sus límites— está en [SECURITY.md](SECURITY.md).
 
+**PODA** es su terminal para trabajar con todos tus agentes en un solo sitio: se abre con `poda`
+dentro de tu proyecto y hablas con un orquestador (Claude Code, Codex, Pi u otra CLI) que tiene una
+sola herramienta, `idu_do`, y reparte el trabajo entre los agentes de tu flota.
+
 ---
 
 ## Índice
@@ -845,6 +849,26 @@ código vive en el tag `legacy-archive-pre-purge` y ya no ocupa el árbol de tra
 </details>
 
 <details open>
+<summary><strong>Novedades v2.5.0</strong></summary>
+
+**PODA, una terminal para trabajar con todos tus agentes.** Se abre con `poda` dentro de tu proyecto. Hablas con un orquestador (Claude Code, Codex, Pi u otra CLI) que tiene una sola herramienta, `idu_do`, y reparte el trabajo entre los agentes de tu flota.
+
+1. **Decide si lo hace o lo delega**: mira, edita y corre las pruebas del proyecto por su cuenta (scripts de `package.json` que ya están en git o aprobados con `/pruebas`), viendo la cuota que queda en cada cuenta. `/manos no` lo apaga en esa carpeta.
+2. **Predice lo que hace falta**: ante una necesidad, `idu_do` propone los archivos y herramientas más probables, y da más si se le vuelve a preguntar.
+3. **Mochila** (`/mochila`): servidores MCP y skills que los agentes limpios pueden recibir por el armario. Para añadir uno, escribe su dirección en el chat y pídelo.
+4. **Resultados a la vista** (`/resultados`): eficiencia, eficacia y calidad según los registros locales.
+5. **Se ve lo que pasa**: avance real de cada agente, llamadas agrupadas en una línea que se despliega con un clic, y mensajes en espera mientras el orquestador trabaja.
+6. **Cuotas y contexto reales**: lo que queda en cada proveedor y el tamaño real del contexto, con límites por cuenta (`/limite`).
+7. **Aprende de tus trabajos**: qué agente rinde mejor, qué correcciones hiciste y qué encontraron las auditorías (`/aprendizaje`).
+8. **Memoria propia** por proyecto, sin depender de Engram.
+9. **Misiones aisladas**: una misión completa puede correr en el sandbox de Windows de PODA, sin Docker.
+10. **Avisos de borrado**: PODA avisa cuando un agente quita código que existía.
+
+**Al actualizar:** corre `idu-pi update`, y reinicia PODA, los CLIs y los clientes MCP abiertos.
+
+</details>
+
+<details>
 <summary><strong>Novedades v2.4.0</strong></summary>
 
 1. **Delegar es más simple**: basta con el rol (`audit`, `explore`...). idu-pi elige los modelos que pueden ver los datos
