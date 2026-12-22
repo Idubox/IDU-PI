@@ -144,3 +144,44 @@ export function formatContextLimit(limit: number): string {
 	if (limit >= 1_000) return `${Math.round(limit / 1_000)}K`;
 	return String(limit);
 }
+
+export interface ResolvedContextWindow {
+	/** Confirmed window, or null when it cannot be trusted. */
+	readonly limit: number | null;
+	/** 1-100, or null when the limit is unknown. */
+	readonly percent: number | null;
+}
+
+/**
+ * Resolves the context window in order of trust: report from the CLI, catalog by the real model id,
+ * catalog by the configured name, unknown. A catalog window smaller than what was already measured is wrong.
+ */
+export function resolveContextWindow(options: {
+	readonly context: number | null;
+	readonly reportedLimit?: number | null;
+	readonly modelId?: string | null;
+	readonly configuredModel?: string | null;
+	readonly catalogPath?: string;
+}): ResolvedContextWindow {
+	const positive = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null);
+	const context = typeof options.context === "number" && Number.isFinite(options.context) && options.context >= 0 ? options.context : null;
+	let limit = positive(options.reportedLimit);
+	let fromCatalog = false;
+	if (limit === null && typeof options.modelId === "string" && options.modelId.trim()) {
+		const found = lookupModelInfo(options.modelId.trim(), options.catalogPath).contextLimit;
+		if (found !== null) {
+			limit = found;
+			fromCatalog = true;
+		}
+	}
+	if (limit === null && typeof options.configuredModel === "string" && options.configuredModel.trim()) {
+		const found = lookupModelInfo(options.configuredModel.trim(), options.catalogPath).contextLimit;
+		if (found !== null) {
+			limit = found;
+			fromCatalog = true;
+		}
+	}
+	if (fromCatalog && limit !== null && context !== null && context > limit) limit = null;
+	const percent = context === null || limit === null ? null : Math.min(100, Math.max(1, Math.ceil((context / limit) * 100)));
+	return { limit, percent };
+}

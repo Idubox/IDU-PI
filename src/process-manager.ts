@@ -79,6 +79,7 @@ import type {
 import { writeJsonAtomic } from "./json-file.js";
 import { DEFAULT_DELEGATE_TIMEOUT_MS, STARTUP_GRACE_MS } from "./timeouts.js";
 import { errorMessage } from "./errors.js";
+import { sweepStaleRunTmp } from "./run-tmp.js";
 export { writeJsonAtomic } from "./json-file.js";
 
 /**
@@ -184,11 +185,31 @@ export function missingMcpsDecision(params: { readonly missing: readonly string[
 	return { refusal: `Stock capsule cannot selectively inject requested MCP(s) for harness "${params.harness}": ${params.missing.join(", ")}. Refusing to fall back to the global MCP collection.` };
 }
 
+/** The start of a run was cancelled in time: no process was started for it. */
+export class RunStartCancelledError extends Error {
+	public constructor() {
+		super("Cancelled before it started.");
+	}
+}
+
+/** Follows the start of a run, which can take long: an account or a version may be checked first. */
+export interface RunStartControl {
+	/** Once aborted, the run is not started, unless it already was. */
+	readonly signal?: AbortSignal;
+	/** Called as soon as the process of the run exists, before anything else can fail. */
+	readonly onSpawn?: (runId: string) => void;
+}
+
 export class CrossCliProcessManager {
 	private static instance: CrossCliProcessManager;
 
 	private constructor() {
 		ensureIduDirectories();
+		try {
+			sweepStaleRunTmp();
+		} catch {
+			// Best effort: stale run temp folders never block delegation.
+		}
 	}
 
 	public static getInstance(): CrossCliProcessManager {
@@ -253,7 +274,7 @@ export class CrossCliProcessManager {
 		);
 	}
 
-	public async delegate(request: DelegateRequest, asyncExecution = false): Promise<DelegateResult> {
+	public async delegate(request: DelegateRequest, asyncExecution = false, start: RunStartControl = {}): Promise<DelegateResult> {
 		const config = loadIduConfig();
 
 		// 1. ONE ORCHESTRATOR RULE: refuse to delegate from inside a worker.
@@ -653,6 +674,7 @@ export class CrossCliProcessManager {
 			!noRules &&
 			!lab &&
 			!accountWaiting &&
+			!start.signal?.aborted &&
 			cliFp.cliBinarySha256 &&
 			process.env.IDU_SKIP_VERSION_CANARY !== "1" &&
 			process.env.NODE_ENV !== "test"
@@ -840,6 +862,7 @@ export class CrossCliProcessManager {
 			ensureIduDirectories();
 			writeJsonAtomic(specPath, spec);
 			writeSessionRecordAtomic(sessionPath, record);
+			if (start.signal?.aborted) throw new RunStartCancelledError();
 			runnerProcess = spawn(process.execPath, [runnerScript, "--spec", specPath], {
 				cwd: workingDir,
 				detached: true,
@@ -853,6 +876,7 @@ export class CrossCliProcessManager {
 				throw existsSync(workingDir) ? reason : new Error(`No pude empezar: la carpeta ${workingDir} no existe.`);
 			}
 			runnerProcess.unref();
+			start.onSpawn?.(runId);
 		} catch (spawnErr) {
 			cleanupWorkerCapsule(capsule?.capsuleDir);
 			try {
@@ -1249,6 +1273,8 @@ export class CrossCliProcessManager {
 			bytesEmitted: record.bytesEmitted,
 			...(record.health ? { health: record.health } : {}),
 			...(record.anomalyCode ? { anomalyCode: record.anomalyCode } : {}),
+			...(record.errorClass ? { errorClass: record.errorClass } : {}),
+			...(record.failureOrigin ? { failureOrigin: record.failureOrigin } : {}),
 		};
 		if (record.resourceFootprint) res.resourceFootprint = record.resourceFootprint;
 		if (record.admission) res.admission = record.admission;

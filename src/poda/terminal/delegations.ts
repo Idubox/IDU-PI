@@ -10,6 +10,7 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readSync, r
 import { dirname, join } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
 import { redactSecretsInText } from "../../security-scan.js";
+import type { TokenAccount } from "./token-accounting.js";
 
 /** Why a delegation teaches something without anyone saying it. */
 export type PodaDelegationLabel =
@@ -26,14 +27,33 @@ export type PodaDelegationLabel =
 	/** The user's next message said the turn's result was wrong. */
 	| "corrected";
 
+/**
+ * How a run ended. `not_started`: nothing worked (the CLI, its account or its quota). `incomplete`: it answered, or was cut by its time
+ * limit, with the task half done. `unknown`: the record does not say. None of them says that the work is right: that needs evidence of
+ * its own (`clean`).
+ */
+export type PodaRunOutcome = "not_started" | "incomplete" | "finished" | "failed" | "stopped" | "unknown";
+
+/** Who stopped a run: the user from the screen, the orchestrator, its `maxSeconds`, or the end of the turn. */
+export type PodaStoppedBy = "user" | "orchestrator" | "budget" | "turn_end";
+
 export interface PodaDelegationRecord {
 	readonly v: 1;
 	readonly at: string;
 	/**
 	 * `run`: an agent worked. `held`: PODA answered and no agent started. `correction`: the user said the result of the turn
-	 * in `parent` was wrong; which run that blames is decided when the record is read (`correctedRun`).
+	 * in `parent` was wrong; which run that blames is decided when the record is read (`correctedRun`). `direct`: the
+	 * orchestrator edited, undid or tested with the user's `/manos` permission and no agent ran.
 	 */
-	readonly kind: "run" | "held" | "correction";
+	readonly kind: "run" | "held" | "correction" | "direct";
+	/** For `direct`: which action the user allowed or what PODA learned (prediction, hit, armario use, mochila add/remove). */
+	readonly direct?: "edit" | "undo" | "test" | "predict" | "hit" | "armario" | "add" | "remove";
+	/** For `direct` edit or undo: the file, also listed in `changed`. For a direct `hit`: the predicted file used. */
+	readonly file?: string;
+	/** For `direct` predict: the paths PODA predicted (never file contents or the need). */
+	readonly predicted?: readonly string[];
+	/** For `direct` test: the approved package.json script. */
+	readonly testName?: string;
 	/** The screen and turn of PODA that asked; for a correction, the turn it corrects. */
 	readonly parent: string | null;
 	/** What the orchestrator named, and the slot it became. */
@@ -49,17 +69,36 @@ export interface PodaDelegationRecord {
 	readonly ranSlot?: string;
 	readonly harness?: string;
 	readonly model?: string;
+	/** idu-pi gave its answer without an error. What became of the task is `outcome`; records from before it lack it (`outcomeOf`). */
 	readonly ok?: boolean;
+	readonly outcome?: PodaRunOutcome;
+	/** Only when `outcome` is `stopped`. */
+	readonly stoppedBy?: PodaStoppedBy;
 	readonly durationMs?: number;
 	readonly tokens?: { readonly input: number | null; readonly output: number | null } | null;
+	/** Disjoint token categories and cost; records from before this lack it and are only read through `tokens`. */
+	readonly accounting?: TokenAccount;
 	readonly delivered?: readonly string[];
 	/** What idu-pi said on the way, cut and without secrets. */
 	readonly notes?: readonly string[];
 	/** The agent could write in the folder: its work is what an audit afterwards is about. */
 	readonly wrote?: boolean;
+	/** Files that changed while this run worked, relative to the project, when it could write and git was readable. */
+	readonly changed?: readonly string[];
+	/** False when another agent that writes overlapped it in time. */
+	readonly exclusive?: boolean;
 	/** For an audit: the run of the work it reviewed, and the problems it reported in it. */
 	readonly audited?: string;
 	readonly defects?: number;
+	/** For an audit that split its problems among several runs, by run id. */
+	readonly attributed?: Readonly<Record<string, number>>;
+	/** Problems of an audit in files edited directly by the orchestrator with `/manos`: counted on it, not on an agent. */
+	readonly orchestrator?: number;
+	/** Problems of an audit that could not be attributed to any run, and the slots they may belong to. */
+	readonly unattributed?: number;
+	readonly unattributedSlots?: readonly string[];
+	/** The audit was finished, reported no problem and said so in words: the only thing that verifies the work it reviewed. */
+	readonly clean?: true;
 	/** Where agents of the role were close: the one PODA would have chosen. Recorded only, never acted on (shadow mode). */
 	readonly shadow?: PodaShadowChoice;
 }
@@ -77,6 +116,26 @@ export interface PodaDelegationLedger {
 	record(entry: PodaDelegationRecord): void;
 	/** The recent record, oldest first. Without it, nothing is learned from the past. */
 	history?(): readonly PodaDelegationRecord[];
+}
+
+const OUTCOMES: ReadonlySet<unknown> = new Set<PodaRunOutcome>(["not_started", "incomplete", "finished", "failed", "stopped", "unknown"]);
+/** An old failure shorter than this may be one that never started. */
+const START_FAILURE_MS = 1_000;
+
+/** Whether its CLI counted any token. */
+export const spentAny = (tokens: PodaDelegationRecord["tokens"]): boolean => (tokens?.input ?? 0) + (tokens?.output ?? 0) > 0;
+
+/**
+ * How a run ended, also for a record from before that was written, which is only read and never changed. Those said a stop, a failed
+ * start and a failure the same way: one that used tokens did work and failed; one shorter than a second, without tokens and without a
+ * run in idu-pi (so nothing could write an answer), did not start; of any other nobody knows.
+ */
+export function outcomeOf(record: PodaDelegationRecord): PodaRunOutcome {
+	if (record.outcome !== undefined) return OUTCOMES.has(record.outcome) ? record.outcome : "unknown";
+	if (record.ok === true) return "finished";
+	if (record.ok !== false) return "unknown";
+	if (spentAny(record.tokens)) return "failed";
+	return !record.runId && record.durationMs !== undefined && record.durationMs < START_FAILURE_MS ? "not_started" : "unknown";
 }
 
 export function podaDelegationsPath(iduHome: string = getIduHome()): string {

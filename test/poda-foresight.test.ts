@@ -49,7 +49,8 @@ const say = (result: { content: readonly { text: string }[] }) => result.content
 test("foresight: the listing says which agents have no quota, which work now and how many delegations the turn has left", async () => {
 	const { options, finish } = setup({ blocked: ["explore-2"] });
 	const running = callDelegateTool({ need: "mira el README", agent: "explore-1" }, options);
-	const listed = say(await callDelegateTool({ need: "arregla el basurero de la burbuja" }, options));
+	// With no need at all the listing carries the agents, their state and the turn's budget.
+	const listed = say(await callDelegateTool({}, options));
 	assert.doesNotMatch(listed, /escritura|not allowed/, "agents that write are there to be used: nobody is asked first");
 	assert.match(listed, /This turn can still start 11 of 12 delegations, at most 4 at once\./);
 	assert.match(listed, /explore-1 .* · reads · working now/);
@@ -78,10 +79,10 @@ test("foresight: the answer says the run and what idu-pi changed on the way for 
 
 test("foresight: the same request to agents that read, twice in a turn, starts one agent; sent once more, it goes", async () => {
 	const { options, sent, records, finish } = setup();
-	// Sent together, as an orchestrator does, three times, to two slots of the role.
+	// Sent together, as an orchestrator does, three times, to the same agent by its slot and by its role.
 	const copies = [
 		callDelegateTool({ need: "Mira cómo  se arma el APK", agent: "explore-1" }, options),
-		callDelegateTool({ need: "mira como se arma el apk", agent: "explore-2" }, options),
+		callDelegateTool({ need: "mira como se arma el apk", agent: "explore-1" }, options),
 		callDelegateTool({ need: "mira como se arma el apk", agent: "explore" }, options),
 	];
 	await finish();
@@ -89,7 +90,7 @@ test("foresight: the same request to agents that read, twice in a turn, starts o
 	assert.equal(sent.length, 1, "only one agent worked");
 	assert.match(a!, /answer 1/);
 	for (const copy of [b!, c!]) assert.match(copy, /^Already asked in this turn: explore-1 answered it, and no agent was started for this copy[\s\S]*answer 1/);
-	const again = callDelegateTool({ need: "mira como se arma el apk", agent: "explore-2" }, options);
+	const again = callDelegateTool({ need: "mira como se arma el apk", agent: "explore-1" }, options);
 	await finish();
 	assert.match(say(await again), /answer 2/, "asked once more on purpose, it runs");
 	assert.deepEqual(records.map((record) => [record.kind, record.labels]), [["run", []], ["held", ["repeat"]], ["held", ["repeat"]], ["run", []]]);

@@ -38,6 +38,7 @@ import type {
 	TrainingPolicy,
 } from "../routing-advisor.js";
 import { parseCodexMcpEntries } from "../worker-capsule.js";
+import { readPackageVersion } from "../version.js";
 import { readJsonAtomicWithIntegrity, writeJsonAtomic } from "./stores.js";
 
 export type EcosystemCapabilityDomain =
@@ -836,7 +837,7 @@ function buildBuiltinExtensibleContracts(now: string): EcosystemCapabilityEntry[
 			projectScopes: ["*"],
 			applicableHarnesses: ["*"],
 			provenance: baseProvenance,
-			version: "2.4.0",
+			version: readPackageVersion(),
 			utility: {
 				description: "Optional parent orchestrator with persistent worker sessions and coordinated Engram writes.",
 				taskClasses: ["architecture", "large_impl", "multi_module"],

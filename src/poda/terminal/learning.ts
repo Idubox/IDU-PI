@@ -3,7 +3,9 @@
  * how each agent has done lately, and what auditors found in the work of others. Pure views over the record: nothing here
  * starts, moves or allows anything. The orchestrator is told, and decides.
  */
-import type { PodaDelegationLabel, PodaDelegationRecord, PodaShadowChoice } from "./delegations.js";
+import type { ArmarioRecord } from "./armario.js";
+import { outcomeOf, type PodaDelegationLabel, type PodaDelegationRecord, type PodaRunOutcome, type PodaShadowChoice } from "./delegations.js";
+import { accountWork } from "./token-accounting.js";
 
 export { readPodaDelegations } from "./delegations.js";
 
@@ -21,40 +23,50 @@ export const LATELY_DAYS = 30;
 const HALF_LIFE_DAYS = 15;
 /** An audit is about the last work done in the same screen within this time. */
 const AUDIT_LINK_MS = 6 * 60 * 60 * 1000;
-const DAY_MS = 24 * 60 * 60 * 1000;
+export const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** The role of a slot: `work-1` is `work`. */
 export function roleOf(slot: string): string {
 	return slot.replace(/-\d+$/, "").toLowerCase();
 }
 
-/** Tokens a run read and wrote, or null when its CLI did not say. */
-export function spentBy(record: Pick<PodaDelegationRecord, "tokens">): number | null {
+/** Tokens of work a run did (new input, cache written, output with reasoning), or null when its CLI did not say. */
+export function spentBy(record: Pick<PodaDelegationRecord, "tokens" | "accounting">): number | null {
+	if (record.accounting) return accountWork(record.accounting);
 	const tokens = record.tokens;
 	if (!tokens || (tokens.input === null && tokens.output === null)) return null;
 	return (tokens.input ?? 0) + (tokens.output ?? 0);
 }
 
-function median(values: readonly number[]): number {
+/** How its numbers were measured: 0 for old records, the accounting version for new ones. */
+const measureVersion = (record: Pick<PodaDelegationRecord, "accounting">): number => record.accounting?.version ?? 0;
+
+export function median(values: readonly number[]): number {
 	const sorted = [...values].sort((a, b) => a - b);
 	const mid = Math.floor(sorted.length / 2);
 	return sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
-const ranSlotOf = (record: PodaDelegationRecord): string | null => record.ranSlot ?? record.slot;
+export const ranSlotOf = (record: PodaDelegationRecord): string | null => record.ranSlot ?? record.slot;
 
 /**
  * What a run of this role on this CLI usually spends, from the last runs that went well; null while there are too few. Each
  * CLI counts tokens its own way, so runs are only compared with runs of the same CLI.
  */
-export function usualSpend(history: readonly PodaDelegationRecord[], role: string, harness: string): number | null {
+export function usualSpend(history: readonly PodaDelegationRecord[], role: string, harness: string, version?: number): number | null {
 	const samples: number[] = [];
+	let target = version;
 	for (let index = history.length - 1; index >= 0 && samples.length < USUAL_WINDOW; index--) {
 		const record = history[index]!;
 		const slot = ranSlotOf(record);
-		if (record.kind !== "run" || record.ok !== true || !slot || roleOf(slot) !== role || record.harness !== harness) continue;
+		if (record.kind !== "run" || outcomeOf(record) !== "finished" || !slot || roleOf(slot) !== role || record.harness !== harness) continue;
 		const spent = spentBy(record);
-		if (spent !== null && spent > 0) samples.push(spent);
+		if (spent === null || spent <= 0) continue;
+		// Old records and new ones measure differently: each run is only compared with its own measure version.
+		const measured = measureVersion(record);
+		if (target === undefined) target = measured;
+		if (measured !== target) continue;
+		samples.push(spent);
 	}
 	return samples.length >= MIN_SAMPLES ? median(samples) : null;
 }
@@ -71,13 +83,26 @@ const SEVERITY = /^(critical|high|medium|cr[ií]tic[oa]s?|alt[oa]s?|medi[oa]s?|g
 const LEAD = /^(?:[\s>#|*•·\-–—_`[\]()\uFE0F]|\p{Extended_Pictographic}|\d+[.)](?=\s))*/u;
 const NOTHING = /^(?:\*\*)?\s*(?:none|n\/a|0|nothing|ninguno|ninguna|nada|-)?\s*(?:\*\*)?\s*\.?$/i;
 
-/**
- * The problems an auditor reported, counted from lines that start with their severity followed by what it is: "- **High —
- * …", "1. Critical: …", "| MEDIUM | …", "[P1] High: …", "**Severity: High**". Low ones and nits do not count, and neither do
- * "High: none", a heading such as "## Critical (0)" or "Medium confidence".
- */
-export function countDefects(text: string): number {
-	let count = 0;
+/** File references cited by a line: a path with an extension and, optionally, a line or range. */
+const CITED_FILE = /[A-Za-z0-9_.-]+(?:[\\/][A-Za-z0-9_.-]+)*\.[A-Za-z][A-Za-z0-9]{0,7}(?::\d+(?:-\d+)?)?/g;
+const pathKey = (value: string): string => value.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+
+function citedFiles(line: string): string[] {
+	const found = new Set<string>();
+	for (const match of line.matchAll(CITED_FILE)) {
+		const path = match[0].replace(/:\d+(?:-\d+)?$/, "");
+		if (path) found.add(pathKey(path));
+	}
+	return [...found];
+}
+
+interface DefectEntry {
+	/** Normalized files the line cites. */
+	readonly files: readonly string[];
+}
+
+function defectEntries(text: string): DefectEntry[] {
+	const found: DefectEntry[] = [];
 	for (const line of text.split(/\r?\n/)) {
 		let start = line.replace(LEAD, "").replace(/^\[?p\d\]?\s*/i, "");
 		const labelled = /^severity\s*[:=]?\s*/i.test(start);
@@ -91,9 +116,34 @@ export function countDefects(text: string): number {
 		if (separator && NOTHING.test(rest)) continue;
 		// "| Critical | 2 |": a row of a table of counts, whose problems are on their own lines.
 		if (separator === "|" && /^\d+\s*\|?\s*$/.test(rest)) continue;
-		count += 1;
+		found.push({ files: citedFiles(line) });
 	}
-	return count;
+	return found;
+}
+
+/**
+ * The problems an auditor reported, counted from lines that start with their severity followed by what it is: "- **High —
+ * …", "1. Critical: …", "| MEDIUM | …", "[P1] High: …", "**Severity: High**". Low ones and nits do not count, and neither do
+ * "High: none", a heading such as "## Critical (0)" or "Medium confidence".
+ */
+export function countDefects(text: string): number {
+	return defectEntries(text).length;
+}
+
+/** A line that says outright that nothing was found: "No serious problems found.", "Sin hallazgos", "Verdict: no issues". */
+const CLEAN = new RegExp(
+	"^(?:(?:verdict|result|conclusion|veredicto|resultado|conclusión)\\W+)?(?:" +
+		"(?:i |we )?(?:found )?(?:no|zero|0) (?:(?:new|remaining|further|other|serious|significant|critical|high|medium|blocking|actionable|or|and)[ ,/-]+)*(?:problems?|issues?|defects?|findings?|bugs?)(?: (?:were )?(?:found|identified|detected|remain))?" +
+		"|(?:sin|no (?:hay|encontré|encontramos|detecté|se encontraron|se detectaron)|ningún) (?:nuevos? )?(?:problemas?|defectos?|hallazgos?)(?: (?:nuevos?|graves?|pendientes?|encontrados?))*" +
+		")\\s*(?:\\*\\*)?(?:[.,;:!)]|$)",
+	"iu",
+);
+/** Something that the auditor says it did not look at: then nothing found is not evidence. */
+const UNSEEN = /\b(?:could(?: not|n['’]t)|can(?:not|['’]t)|unable to|did(?: not|n['’]t) (?:review|check|verify|read|run)|not (?:reviewed|checked|verified)|no (?:pude|pudimos|se pudo|revisé|verifiqué|comprobé)|sin (?:acceso|revisar|verificar|comprobar))(?![\p{L}])/iu;
+
+/** Whether an audit is evidence that the work is right: no problem reported, said so in words, and nothing left unseen. */
+export function saysClean(text: string): boolean {
+	return countDefects(text) === 0 && !UNSEEN.test(text) && text.split(/\r?\n/).some((line) => CLEAN.test(line.replace(LEAD, "")));
 }
 
 /** The screen of a delegation: its parent without the turn. */
@@ -104,35 +154,143 @@ export function screenOf(parent: string | null | undefined): string | null {
 }
 
 /**
- * The work an audit started now is about, when that is clear: the run of an agent that could write, in this screen, that
- * ended before the audit started, lately, and since the last audit here. The request may name it, by its run or its slot;
- * otherwise it must be the only one. Two candidates and no name: nobody is blamed.
+ * The work an audit started at `startedMs` is about, when that is clear: the run of an agent that could write, in this screen, that
+ * ended lately and before the audit started. A request that names its run says which, whoever else is at work. Otherwise it must be the
+ * only one since the last work that was audited, or the only one there of the slot that the request names, and nobody may have been
+ * writing (`writerBusy`). Several, or one that did not leave an answer to review: nobody is blamed.
  */
-export function auditedRun(history: readonly PodaDelegationRecord[], parent: string | null | undefined, startedMs: number, need = ""): PodaDelegationRecord | null {
+export function auditedRun(history: readonly PodaDelegationRecord[], parent: string | null | undefined, startedMs: number, need = "", writerBusy = false): PodaDelegationRecord | null {
 	const screen = screenOf(parent);
 	if (!screen) return null;
-	const candidates: PodaDelegationRecord[] = [];
-	for (let index = history.length - 1; index >= 0; index--) {
-		const record = history[index]!;
-		if (screenOf(record.parent) !== screen) continue;
+	const inTime = (record: PodaDelegationRecord): boolean => {
 		const at = Date.parse(record.at);
 		// Work that ended after the audit started was not what it was asked to review.
-		if (at > startedMs) continue;
-		if (startedMs - at > AUDIT_LINK_MS) break;
-		// What an earlier audit here reviewed was already judged.
-		if (record.kind === "run" && record.audited) break;
-		if (record.kind === "run" && record.wrote === true && record.ok === true && record.runId) candidates.push(record);
-	}
-	const lower = need.toLowerCase();
-	const names = (record: PodaDelegationRecord): boolean => {
-		const slot = (record.ranSlot ?? record.slot ?? "").toLowerCase();
-		return lower.includes(record.runId!.toLowerCase()) || (slot !== "" && new RegExp(`(^|[^a-z0-9-])${slot.replace(/[^a-z0-9-]/g, "")}($|[^a-z0-9-])`).test(lower));
+		return record.kind === "run" && at <= startedMs && startedMs - at <= AUDIT_LINK_MS;
 	};
-	const named = candidates.filter(names);
-	if (named.length === 1) return named[0]!;
+	// One that failed or was stopped halfway may have written too: what is on disk may be its work, so it is one more to tell apart.
+	const worked = history.filter((record) => inTime(record) && record.wrote === true && screenOf(record.parent) === screen && outcomeOf(record) !== "not_started");
+	const answered = (record: PodaDelegationRecord): PodaDelegationRecord | null => (record.runId && ["finished", "incomplete"].includes(outcomeOf(record)) ? record : null);
+	const lower = need.toLowerCase();
+	const byId = worked.filter((record) => record.runId && lower.includes(record.runId.toLowerCase()));
+	if (byId.length === 1) return answered(byId[0]!);
+	if (byId.length > 1 || writerBusy) return null;
+	// What an earlier audit reviewed was already judged, and what came before it was left behind. The work that ended while that audit
+	// went on was not: its place is after the work reviewed, not after the audit.
+	const judged = new Set(history.filter((record) => inTime(record) && record.audited).map((record) => record.audited));
+	const candidates = worked.slice(worked.map((record) => Boolean(record.runId && judged.has(record.runId))).lastIndexOf(true) + 1);
+	const named = candidates.filter((record) => {
+		const slot = (ranSlotOf(record) ?? "").toLowerCase().replace(/[^a-z0-9-]/g, "");
+		return slot !== "" && new RegExp(`(^|[^a-z0-9-])${slot}($|[^a-z0-9-])`).test(lower);
+	});
+	if (named.length === 1) return answered(named[0]!);
 	// The request names a run or an agent that is not among them: whatever it reviewed, it was not this work.
 	if (named.length === 0 && /\bidu-\d{8,}|\b[a-z]+-\d+\b/i.test(need)) return null;
-	return candidates.length === 1 ? candidates[0]! : null;
+	return candidates.length === 1 ? answered(candidates[0]!) : null;
+}
+
+const changesCited = (changed: readonly string[], cited: string): boolean =>
+	changed.some((path) => {
+		const have = pathKey(path);
+		return have === cited || have.endsWith(`/${cited}`) || cited.endsWith(`/${have}`);
+	});
+
+export interface PodaAuditAttribution {
+	/** Problems attributed to each run that changed a cited file. */
+	readonly attributed: Readonly<Record<string, number>>;
+	/** Problems in files that the orchestrator edited directly with the user's `/manos` permission. */
+	readonly orchestrator: number;
+	/** Problems that no run could be blamed for: several changed the file, none did, or no file was cited. */
+	readonly unattributed: number;
+	/** Slots of the runs an unattributed problem may belong to. */
+	readonly slots: readonly string[];
+}
+
+/**
+ * Attributes each problem an auditor reported to the run whose files it cites. A run id named in the request decides all of
+ * them; otherwise a file cited must have been changed by exactly one candidate run (wrote in the same screen and lately), and
+ * all the files of a problem must point to that same run. Anything else is counted as unattributed, never blamed. Records from
+ * before change tracking fall back to `auditedRun`.
+ */
+export function attributeDefects(history: readonly PodaDelegationRecord[], parent: string | null | undefined, startedMs: number, need: string, text: string, writerBusy = false): PodaAuditAttribution {
+	const entries = defectEntries(text);
+	if (entries.length === 0) return { attributed: {}, orchestrator: 0, unattributed: 0, slots: [] };
+	const screen = screenOf(parent);
+	const candidates = !screen
+		? []
+		: history.filter((record) => {
+				const at = Date.parse(record.at);
+				return record.kind === "run" && Boolean(record.runId) && record.wrote === true && screenOf(record.parent) === screen && at <= startedMs && startedMs - at <= AUDIT_LINK_MS && outcomeOf(record) !== "not_started";
+			});
+	const slotsOf = (records: readonly PodaDelegationRecord[]): string[] =>
+		[...new Set(records.flatMap((record) => {
+			const slot = ranSlotOf(record);
+			return slot ? [slot] : [];
+		}))];
+	const onlyUnattributed = (): PodaAuditAttribution => ({ attributed: {}, orchestrator: 0, unattributed: entries.length, slots: slotsOf(candidates) });
+	// A run id cited in the request decides all defects only when it names one unambiguous candidate of this screen.
+	const lower = need.toLowerCase();
+	const citedIds = new Set<string>();
+	for (const match of lower.matchAll(/\bidu-[a-z0-9]+(?:-[a-z0-9]+)*/g)) citedIds.add(match[0]);
+	const knownCited = history.filter((record) => record.kind === "run" && record.runId && lower.includes(record.runId.toLowerCase()));
+	for (const record of knownCited) if (record.runId) citedIds.add(record.runId.toLowerCase());
+	if (citedIds.size > 0) {
+		if (citedIds.size !== 1) return onlyUnattributed();
+		const cited = [...citedIds][0]!;
+		const match = history.filter((record) => record.kind === "run" && record.runId?.toLowerCase() === cited);
+		if (match.length !== 1 || !candidates.includes(match[0]!)) return onlyUnattributed();
+		return { attributed: { [match[0]!.runId!]: entries.length }, orchestrator: 0, unattributed: 0, slots: [] };
+	}
+	const directFiles = !screen
+		? []
+		: history
+				.filter((record) => {
+					const at = Date.parse(record.at);
+					return record.kind === "direct" && (record.direct === "edit" || record.direct === "undo") && Array.isArray(record.changed) && screenOf(record.parent) === screen && at <= startedMs && startedMs - at <= AUDIT_LINK_MS;
+				})
+				.flatMap((record) => record.changed ?? []);
+	const tracked = candidates.filter((record) => Array.isArray(record.changed));
+	const hasUntracked = candidates.some((record) => !Array.isArray(record.changed));
+	const legacy = tracked.length === 0 && !writerBusy ? auditedRun(history, parent, startedMs, need, writerBusy) : null;
+	let orchestrator = 0;
+	let unattributed = 0;
+	const attributed: Record<string, number> = {};
+	const slots = new Set<string>();
+	for (const entry of entries) {
+		const matches = entry.files.map((file) => tracked.filter((record) => changesCited(record.changed ?? [], file)));
+		const possible = matches.flat();
+		const directHit = entry.files.length > 0 && entry.files.some((file) => directFiles.some((path) => changesCited([path], file)));
+		if (directHit) {
+			// The orchestrator and an agent left changes in the same cited file, or another writer is active: ambiguous.
+			if (possible.length > 0 || writerBusy || hasUntracked) {
+				unattributed += 1;
+				for (const slot of slotsOf(possible.length > 0 ? possible : candidates)) slots.add(slot);
+				continue;
+			}
+			orchestrator += 1;
+			continue;
+		}
+		if (legacy?.runId) {
+			attributed[legacy.runId] = (attributed[legacy.runId] ?? 0) + 1;
+			continue;
+		}
+		// Another active writer, or an older record whose changed files are unknown: file attribution is not certain.
+		if (writerBusy || hasUntracked || tracked.length === 0) {
+			unattributed += 1;
+			for (const slot of slotsOf(writerBusy || hasUntracked ? candidates : possible.length > 0 ? possible : candidates)) slots.add(slot);
+			continue;
+		}
+		if (entry.files.length > 0 && matches.every((matched) => matched.length === 1)) {
+			const targets = new Set(matches.map((matched) => matched[0]!.runId!));
+			if (targets.size === 1) {
+				const runId = [...targets][0]!;
+				attributed[runId] = (attributed[runId] ?? 0) + 1;
+				continue;
+			}
+		}
+		unattributed += 1;
+		for (const slot of slotsOf(possible.length > 0 ? possible : candidates)) slots.add(slot);
+	}
+	return { attributed, orchestrator, unattributed, slots: [...slots] };
 }
 
 /**
@@ -145,7 +303,9 @@ export function correctedRun(history: readonly PodaDelegationRecord[], parent: s
 	return blamedIn(history.filter((record) => record.kind === "run" && record.parent === parent));
 }
 
-function blamedIn(runs: readonly PodaDelegationRecord[]): PodaDelegationRecord | null {
+function blamedIn(turn: readonly PodaDelegationRecord[]): PodaDelegationRecord | null {
+	// One that never started did nothing that could be wrong.
+	const runs = turn.filter((record) => outcomeOf(record) !== "not_started");
 	const writers = runs.filter((record) => record.wrote === true);
 	if (writers.length === 1) return writers[0]!;
 	return writers.length === 0 && runs.length === 1 ? runs[0]! : null;
@@ -168,24 +328,47 @@ export function correctedRuns(history: readonly PodaDelegationRecord[]): Set<Pod
 }
 
 /** Problems auditors found in each run, by its id: several audits of the same work count the most any one found. */
-function defectsByRun(history: readonly PodaDelegationRecord[]): Map<string, number> {
+export function defectsByRun(history: readonly PodaDelegationRecord[]): Map<string, number> {
 	const found = new Map<string, number>();
 	for (const record of history) {
-		if (record.audited && (record.defects ?? 0) > 0) found.set(record.audited, Math.max(found.get(record.audited) ?? 0, record.defects ?? 0));
+		if (record.attributed) {
+			for (const [runId, count] of Object.entries(record.attributed)) if (count > 0) found.set(runId, Math.max(found.get(runId) ?? 0, count));
+		} else if (record.audited && (record.defects ?? 0) > 0) {
+			found.set(record.audited, Math.max(found.get(record.audited) ?? 0, record.defects ?? 0));
+		}
 	}
 	return found;
 }
 
+/** The runs with evidence that they are right: a finished audit found nothing and said so, no other found anything, and the user did not correct them. */
+export function verifiedRuns(history: readonly PodaDelegationRecord[]): Set<string> {
+	const defects = defectsByRun(history);
+	const corrected = new Set([...correctedRuns(history)].map((record) => record.runId));
+	return new Set(history.flatMap((record) => (record.audited && record.clean === true && outcomeOf(record) === "finished" && !defects.has(record.audited) && !corrected.has(record.audited) ? [record.audited] : [])));
+}
+
 export interface PodaAgentStanding {
 	readonly slot: string;
-	/** Runs lately, and those that went well: answered, within what is usual, nothing found by an auditor and not corrected by the user. */
+	/** Runs lately that say something of its quality (`judgedOf`), and those that went well: see `wentWell`. */
 	readonly runs: number;
 	readonly good: number;
+	/** Of those, the ones that left the task half done, and the ones an audit verified. */
+	readonly incomplete: number;
+	readonly verified: number;
+	/** Runs that say nothing of its quality: those that never started, those that were stopped and those nobody knows about. */
+	readonly notStarted: number;
+	readonly stopped: number;
+	readonly unknown: number;
+	/** Times in a row that it did not start, up to now: it may not be available. */
+	readonly notStartedInRow: number;
 	/** The chance the next one goes well, recent runs weighing more. */
 	readonly chance: number;
 	readonly usualTokens: number | null;
+	/** Runs that spent far more than usual: told, never held against it. */
 	readonly overconsumed: number;
 	readonly defects: number;
+	/** Problems an audit could not attribute that may belong to this agent: noted, never held against it. */
+	readonly unattributed: number;
 	/** Runs of it the user said were wrong. */
 	readonly corrected: number;
 	/** The Beta behind `chance`: runs that went well and those that did not, recent ones weighing more, from 1 and 1. */
@@ -193,73 +376,208 @@ export interface PodaAgentStanding {
 	readonly beta: number;
 }
 
-/** A run went well: it answered, within what is usual, nothing found by an auditor and not corrected by the user. */
-function wentWell(record: PodaDelegationRecord, defects: ReadonlyMap<string, number>, corrected: ReadonlySet<PodaDelegationRecord>): boolean {
-	const found = record.runId ? (defects.get(record.runId) ?? 0) : 0;
-	return record.ok === true && !record.labels.includes("overconsumed") && found === 0 && !corrected.has(record);
+/** What is known against each run: problems found by auditors, by its id, and corrections of the user. */
+interface Evidence {
+	readonly defects: ReadonlyMap<string, number>;
+	readonly corrected: ReadonlySet<PodaDelegationRecord>;
+}
+
+const evidenceOf = (history: readonly PodaDelegationRecord[]): Evidence => ({ defects: defectsByRun(history), corrected: correctedRuns(history) });
+const defectsOf = (record: PodaDelegationRecord, { defects }: Evidence): number => (record.runId ? (defects.get(record.runId) ?? 0) : 0);
+
+/**
+ * Whether a run says something of the quality of its agent. One that never started, that was stopped or that nobody knows about does
+ * not by itself; what an auditor or the user found wrong in it does.
+ */
+function judgedOf(record: PodaDelegationRecord, evidence: Evidence): boolean {
+	const outcome = outcomeOf(record);
+	if (outcome === "not_started") return false;
+	return (outcome !== "stopped" && outcome !== "unknown") || defectsOf(record, evidence) > 0 || evidence.corrected.has(record);
+}
+
+/** A run went well: it finished its task, no auditor found a problem in it and the user did not correct it. What it spent is another matter. */
+function wentWell(record: PodaDelegationRecord, evidence: Evidence): boolean {
+	return outcomeOf(record) === "finished" && defectsOf(record, evidence) === 0 && !evidence.corrected.has(record);
 }
 
 /** What the shadow choice would have done lately, as /aprendizaje says it; nothing when it never had a choice. */
 function shadowLines(history: readonly PodaDelegationRecord[], lately: readonly PodaDelegationRecord[]): string[] {
 	const even = lately.filter((record) => record.kind === "run" && record.shadow);
 	if (even.length === 0) return [];
-	const defects = defectsByRun(history);
-	const corrected = correctedRuns(history);
+	const evidence = evidenceOf(history);
 	// Where PODA would choose: requests for a role. And judged only where the agent asked for is the one that worked: a run
 	// idu-pi gave to another says nothing of the choice.
 	const decided = even.filter((record) => record.shadow!.byRole && (record.ranSlot ?? record.slot) === record.slot);
 	const agreed = decided.filter((record) => record.shadow!.pick === record.slot);
 	const differed = decided.filter((record) => record.shadow!.pick !== record.slot);
-	const well = (records: readonly PodaDelegationRecord[]): number => records.filter((record) => wentWell(record, defects, corrected)).length;
+	const well = (records: readonly PodaDelegationRecord[]): string => {
+		const judged = records.filter((record) => judgedOf(record, evidence));
+		return `${judged.filter((record) => wentWell(record, evidence)).length} de ${judged.length}`;
+	};
 	return [
 		"",
 		"Elección en sombra (PODA anota a quién habría elegido entre agentes parejos; todavía no cambia nada):",
 		`· ${even.length} veces había agentes parejos; en ${decided.length} se pidió un rol, donde PODA elegiría. Habría elegido el mismo agente en ${agreed.length}.`,
-		`· Cuando coincidieron salieron bien ${well(agreed)} de ${agreed.length}; cuando no, ${well(differed)} de ${differed.length}.`,
+		`· Cuando coincidieron salieron bien ${well(agreed)}; cuando no, ${well(differed)}.`,
 	];
+}
+
+export type ArmarioFamily = "codegraph" | "memoria" | "servers" | "skills";
+
+export interface ArmarioShadowTally {
+	readonly cases: number;
+	readonly hits: number;
+	readonly unused: number;
+	readonly misses: number;
+}
+
+export interface ArmarioShadowComparison {
+	readonly family: ArmarioFamily;
+	/** Decisions with a known outcome in both variants. */
+	readonly active: ArmarioShadowTally;
+	readonly shadow: ArmarioShadowTally;
+	/** Enough new cases and better without losing hits: still only a suggestion, never applied here. */
+	readonly ready: boolean;
+}
+
+/** Cases in a family needed before it can be called ready to activate. */
+export const SHADOW_READY_CASES = 30;
+
+function familyOfServer(name: string): Exclude<ArmarioFamily, "skills"> {
+	const lower = name.toLowerCase();
+	if (lower === "codegraph") return "codegraph";
+	if (lower === "engram" || lower === "memory" || lower === "memoria") return "memoria";
+	return "servers";
+}
+
+/**
+ * Compares the active predictor with the one kept in shadow, family by family: codegraph, memoria (Engram), the rest of the
+ * servers and skills. Only records that carry the shadow choice count, and an unknown outcome counts for neither variant.
+ * Pure: it decides nothing and activates nothing.
+ */
+export function compareArmarioShadow(records: readonly ArmarioRecord[]): ArmarioShadowComparison[] {
+	const tally = () => ({ active: { cases: 0, hits: 0, unused: 0, misses: 0 }, shadow: { cases: 0, hits: 0, unused: 0, misses: 0 } });
+	const byFamily = new Map<ArmarioFamily, ReturnType<typeof tally>>([
+		["codegraph", tally()],
+		["memoria", tally()],
+		["servers", tally()],
+		["skills", tally()],
+	]);
+	const lower = (names: readonly string[] | undefined): Set<string> => new Set((names ?? []).map((name) => name.toLowerCase()));
+	const bump = (family: ArmarioFamily, activeHas: boolean, shadowHas: boolean, needed: boolean): void => {
+		const entry = byFamily.get(family)!;
+		for (const [variant, has] of [["active", activeHas], ["shadow", shadowHas]] as const) {
+			const counts = entry[variant];
+			counts.cases += 1;
+			if (has) {
+				if (needed) counts.hits += 1;
+				else counts.unused += 1;
+			} else if (needed) counts.misses += 1;
+		}
+	};
+	for (const record of records) {
+		if (!record.shadow) continue;
+		const shadowDelivered = lower(record.shadow.delivered);
+		const activePredicted = lower(record.predicted);
+		const delivered = lower(record.delivered);
+		const used = lower(record.used);
+		const unknown = lower(record.unknown);
+		const asked = lower(record.asked);
+		const requested = lower(record.requested);
+		const servers = new Set<string>([
+			...record.predicted,
+			...record.delivered,
+			...record.used,
+			...record.unknown,
+			...record.asked,
+			...(record.requested ?? []),
+			...(record.shadow.delivered ?? []),
+		].map((name) => name.toLowerCase()));
+		for (const name of servers) {
+			const server = name;
+			const needed = used.has(name) || asked.has(name) || requested.has(name);
+			if (unknown.has(name) && !needed) continue;
+			const actualUnused = delivered.has(name) && !needed && !unknown.has(name);
+			// A shadow-only prediction never actually handed over nor asked for has an unknown outcome: it does not count.
+			if (!needed && !actualUnused) continue;
+			bump(familyOfServer(server), activePredicted.has(name), shadowDelivered.has(name), needed);
+		}
+		if (record.brokered) {
+			const shadowSkills = lower(record.shadow.skills);
+			const suggested = lower(record.suggestedSkills);
+			const read = lower(record.readSkills);
+			const skills = new Set<string>([...(record.suggestedSkills ?? []), ...(record.shadow.skills ?? []), ...(record.readSkills ?? [])].map((name) => name.toLowerCase()));
+			for (const name of skills) {
+				const needed = read.has(name);
+				const actualUnused = suggested.has(name) && record.ok && !needed;
+				if (!needed && !actualUnused) continue;
+				bump("skills", suggested.has(name), shadowSkills.has(name), needed);
+			}
+		}
+	}
+	return (["codegraph", "memoria", "servers", "skills"] as const).map((family) => {
+		const entry = byFamily.get(family)!;
+		return {
+			family,
+			active: entry.active,
+			shadow: entry.shadow,
+			ready: entry.active.cases >= SHADOW_READY_CASES && entry.shadow.hits >= entry.active.hits && entry.shadow.unused < entry.active.unused,
+		};
+	});
 }
 
 /** How each agent did lately, by the slot that really ran. */
 export function agentStandings(history: readonly PodaDelegationRecord[], nowMs: number): Map<string, PodaAgentStanding> {
-	const defects = defectsByRun(history);
-	const corrected = correctedRuns(history);
-	const tally = new Map<string, { runs: number; good: number; a: number; b: number; spent: number[]; overconsumed: number; defects: number; corrected: number }>();
+	const evidence = evidenceOf(history);
+	const verified = verifiedRuns(history);
+	const fresh = { runs: 0, good: 0, a: 1, b: 1, spent: [] as number[], overconsumed: 0, defects: 0, unattributed: 0, corrected: 0, incomplete: 0, verified: 0, notStarted: 0, stopped: 0, unknown: 0, notStartedInRow: 0 };
+	const tally = new Map<string, typeof fresh>();
+	const unattributedBySlot = new Map<string, number>();
+	for (const record of history) {
+		const count = record.unattributed ?? 0;
+		if (count <= 0) continue;
+		const age = (nowMs - Date.parse(record.at)) / DAY_MS;
+		if (!(age >= 0 && age <= LATELY_DAYS)) continue;
+		for (const slot of record.unattributedSlots ?? []) unattributedBySlot.set(slot, (unattributedBySlot.get(slot) ?? 0) + count);
+	}
 	for (const record of history) {
 		const slot = ranSlotOf(record);
 		if (record.kind !== "run" || !slot) continue;
 		const age = (nowMs - Date.parse(record.at)) / DAY_MS;
 		if (!(age >= 0 && age <= LATELY_DAYS)) continue;
-		const found = record.runId ? (defects.get(record.runId) ?? 0) : 0;
-		const pinched = record.labels.includes("overconsumed");
-		const wrong = corrected.has(record);
-		const good = wentWell(record, defects, corrected);
+		const entry = tally.get(slot) ?? { ...fresh, spent: [] };
+		tally.set(slot, entry);
+		const outcome = outcomeOf(record);
+		if (outcome === "not_started") {
+			entry.notStarted += 1;
+			entry.notStartedInRow += 1;
+			continue;
+		}
+		if (outcome !== "unknown") entry.notStartedInRow = 0;
+		if (outcome === "stopped" || outcome === "unknown") entry[outcome] += 1;
+		if (record.labels.includes("overconsumed")) entry.overconsumed += 1;
+		if (!judgedOf(record, evidence)) continue;
+		const good = wentWell(record, evidence);
 		const weight = 0.5 ** (age / HALF_LIFE_DAYS);
-		const entry = tally.get(slot) ?? { runs: 0, good: 0, a: 1, b: 1, spent: [], overconsumed: 0, defects: 0, corrected: 0 };
 		entry.runs += 1;
 		if (good) entry.good += 1;
 		if (good) entry.a += weight;
 		else entry.b += weight;
-		if (pinched) entry.overconsumed += 1;
-		entry.defects += found;
-		if (wrong) entry.corrected += 1;
+		if (outcome === "incomplete") entry.incomplete += 1;
+		if (record.runId && outcome === "finished" && verified.has(record.runId)) entry.verified += 1;
+		entry.defects += defectsOf(record, evidence);
+		if (evidence.corrected.has(record)) entry.corrected += 1;
 		const spent = spentBy(record);
-		if (record.ok === true && spent !== null && spent > 0) entry.spent.push(spent);
+		if (outcome === "finished" && spent !== null && spent > 0) entry.spent.push(spent);
+	}
+	for (const [slot, count] of unattributedBySlot) {
+		const entry = tally.get(slot) ?? { ...fresh, spent: [] };
+		entry.unattributed = count;
 		tally.set(slot, entry);
 	}
 	const standings = new Map<string, PodaAgentStanding>();
-	for (const [slot, entry] of tally) {
-		standings.set(slot, {
-			slot,
-			runs: entry.runs,
-			good: entry.good,
-			chance: entry.a / (entry.a + entry.b),
-			usualTokens: entry.spent.length >= 3 ? median(entry.spent) : null,
-			overconsumed: entry.overconsumed,
-			defects: entry.defects,
-			corrected: entry.corrected,
-			alpha: entry.a,
-			beta: entry.b,
-		});
+	for (const [slot, { a, b, spent, ...counts }] of tally) {
+		standings.set(slot, { slot, ...counts, chance: a / (a + b), usualTokens: spent.length >= 3 ? median(spent) : null, alpha: a, beta: b });
 	}
 	return standings;
 }
@@ -273,6 +591,8 @@ export function shortTokens(value: number): string {
 
 /** Runs an agent needs lately before what it did is said. */
 const MIN_RUNS_TO_SAY = 3;
+/** Times in a row without starting before that is said: once may be anything. */
+export const MIN_START_FAILURES_TO_SAY = 2;
 /** Agents of a role whose chances are closer than this are even: neither is clearly better. */
 export const TIE_MARGIN = 0.15;
 
@@ -360,11 +680,13 @@ function sampleGamma(shape: number, random: () => number): number {
 	return shape;
 }
 
-/** What PODA learned of one agent, for the listing, or "" when it knows too little. */
+/** What PODA learned of one agent, for the listing, or "" when it knows too little. That it does not start is said apart: it is not its quality. */
 export function standingNote(standing: PodaAgentStanding | undefined): string {
-	if (!standing || standing.runs < MIN_RUNS_TO_SAY) return "";
+	if (!standing) return "";
 	const usual = standing.usualTokens !== null ? `, usually ${shortTokens(standing.usualTokens)} tokens` : "";
-	return ` · lately ${standing.good} of ${standing.runs} went well${usual}`;
+	const quality = standing.runs >= MIN_RUNS_TO_SAY ? ` · lately ${standing.good} of ${standing.runs} went well${usual}` : "";
+	const unattributed = standing.unattributed > 0 ? ` · ${standing.unattributed} problem${standing.unattributed === 1 ? "" : "s"} unattributed` : "";
+	return `${quality}${unattributed}${standing.notStartedInRow >= MIN_START_FAILURES_TO_SAY ? ` · did not start the last ${standing.notStartedInRow} times` : ""}`;
 }
 
 /**
@@ -373,14 +695,16 @@ export function standingNote(standing: PodaAgentStanding | undefined): string {
  */
 export function bestByRole(slots: readonly string[], standings: ReadonlyMap<string, PodaAgentStanding>): string[] {
 	const byRole = new Map<string, PodaAgentStanding[]>();
+	const unclear = new Set<string>();
 	for (const slot of slots) {
 		const standing = standings.get(slot);
+		if (standing && standing.unattributed > 0) unclear.add(roleOf(slot));
 		if (!standing || standing.runs < MIN_RUNS_TO_SAY) continue;
 		byRole.set(roleOf(slot), [...(byRole.get(roleOf(slot)) ?? []), standing]);
 	}
 	const lines: string[] = [];
 	for (const [role, known] of [...byRole].sort(([a], [b]) => a.localeCompare(b))) {
-		if (known.length < 2) continue;
+		if (known.length < 2 || unclear.has(role)) continue;
 		const sorted = [...known].sort((a, b) => b.chance - a.chance);
 		const [best, next] = sorted;
 		if (best!.chance - next!.chance < TIE_MARGIN) continue;
@@ -389,50 +713,87 @@ export function bestByRole(slots: readonly string[], standings: ReadonlyMap<stri
 	return lines;
 }
 
+/** The shadow predictor comparison, in a few lines; nothing when there are no new cases to compare. */
+function armarioShadowLines(armario: readonly ArmarioRecord[]): string[] {
+	const compared = compareArmarioShadow(armario).filter((entry) => entry.active.cases > 0);
+	if (compared.length === 0) return [];
+	const label: Record<ArmarioFamily, string> = { codegraph: "codegraph", memoria: "memoria", servers: "resto de servidores", skills: "skills" };
+	return [
+		"Predictor en sombra (evidencia combinada; la activa sigue siendo la de palabra más fuerte y nada se activa solo):",
+		...compared.map((entry) => {
+			const show = (counts: ArmarioShadowTally): string => `${counts.hits} aciertos, ${counts.unused} sin uso, ${counts.misses} omisiones`;
+			return `· ${label[entry.family]}: ${entry.active.cases} casos · activa ${show(entry.active)} · sombra ${show(entry.shadow)}${entry.ready ? " · lista para activar" : ""}`;
+		}),
+	];
+}
+
 /** What PODA learned lately, as /aprendizaje says it. */
-export function learningSummary(history: readonly PodaDelegationRecord[], nowMs: number): string {
+export function learningSummary(history: readonly PodaDelegationRecord[], nowMs: number, armario: readonly ArmarioRecord[] = []): string {
 	const lately = history.filter((record) => {
 		const age = nowMs - Date.parse(record.at);
 		return age >= 0 && age <= LATELY_DAYS * DAY_MS;
 	});
-	if (lately.length === 0) return "PODA todavía no aprendió nada: no hay delegaciones de los últimos 30 días.";
-	const runs = lately.filter((record) => record.kind === "run");
+	if (lately.length === 0) {
+		const shadow = armarioShadowLines(armario);
+		return ["PODA todavía no aprendió nada: no hay delegaciones de los últimos 30 días.", ...(shadow.length ? ["", ...shadow] : [])].join("\n");
+	}
+	const sent = lately.filter((record) => record.kind === "run");
+	const ended = (outcome: PodaRunOutcome): number => sent.filter((record) => outcomeOf(record) === outcome).length;
+	const runs = sent.filter((record) => outcomeOf(record) !== "not_started");
+	const [notStarted, stopped, unknown] = [ended("not_started"), ended("stopped"), ended("unknown")];
+	const checked = verifiedRuns(history);
+	const verified = sent.filter((record) => record.runId && checked.has(record.runId)).length;
 	const held = lately.filter((record) => record.kind === "held");
 	const count = (label: PodaDelegationLabel): number => lately.filter((record) => record.labels.includes(label)).length;
 	const repeats = held.filter((record) => record.labels.includes("repeat")).length;
 	const recalls = held.filter((record) => record.labels.includes("recall")).length;
-	const audits = lately.filter((record) => record.audited);
+	const audits = lately.filter((record) => record.audited || record.attributed || record.unattributed || record.orchestrator);
+	const fromOrchestrator = audits.reduce((sum, record) => sum + (record.orchestrator ?? 0), 0);
 	// Several audits of the same work count the most any one of them found, as for each agent.
 	const found = [...defectsByRun(audits).values()].reduce((sum, value) => sum + value, 0);
+	const unattributedFound = audits.reduce((sum, record) => sum + (record.unattributed ?? 0), 0);
 	// Only turns where agents worked: a correction of an answer the orchestrator gave alone says nothing of them.
-	const worked = new Set(history.filter((record) => record.kind === "run" && record.parent).map((record) => record.parent!));
+	const worked = new Set(history.filter((record) => record.kind === "run" && record.parent && outcomeOf(record) !== "not_started").map((record) => record.parent!));
 	const corrections = new Set(lately.filter((record) => record.kind === "correction" && record.parent && worked.has(record.parent)).map((record) => record.parent!));
 	// Blamed from the whole record: the run of a turn corrected lately may be older than the window, and is still that run.
 	const blamed = [...corrections].filter((turn) => correctedRun(history, turn)).length;
 	const lines = [
 		`Lo que PODA aprendió en los últimos ${LATELY_DAYS} días:`,
 		`· ${runs.length} delegaciones trabajaron; ${held.length} las respondió PODA sin agente (${repeats} repetidas en el mismo turno, ${recalls} con su memoria).`,
+		...(notStarted + stopped + unknown > 0 ? [`· ${notStarted} no arrancaron, ${stopped} se detuvieron y de ${unknown} no se sabe cómo acabaron: por sí solo, eso no cuenta contra el agente.`] : []),
 		`· ${count("rerouted")} pasaron a otro agente porque el elegido no tenía cuota o estaba bloqueado.`,
-		`· ${count("overconsumed")} gastaron ${OVERCONSUMED_RATIO} veces o más de lo usual en su rol (pellizco).`,
-		`· ${audits.length} auditorías revisaron trabajo de agentes y encontraron ${found} problemas.`,
+		`· ${count("overconsumed")} gastaron ${OVERCONSUMED_RATIO} veces o más de lo usual en su rol (pellizco): se anota, no cuenta contra el agente.`,
+		`· ${audits.length} auditorías revisaron trabajo de agentes y encontraron ${found + unattributedFound + fromOrchestrator} problemas${unattributedFound ? `, ${unattributedFound} sin atribuir` : ""}${fromOrchestrator ? `, ${fromOrchestrator} del orquestador` : ""}; ${verified} trabajos quedaron verificados.`,
 		`· ${corrections.size} veces dijiste que el resultado de un turno estaba mal; ${blamed} se pudieron atribuir a un agente.`,
 	];
 	const known = agentStandings(history, nowMs);
 	const standings = [...known.values()].sort((a, b) => b.runs - a.runs);
 	if (standings.length) {
-		lines.push("", "Por agente (ejecuciones, bien, gasto usual, pellizcos, problemas que encontraron los auditores, correcciones tuyas):");
+		lines.push("", "Por agente (ejecuciones que cuentan, bien, gasto usual, pellizcos, problemas que encontraron los auditores, correcciones tuyas):");
 		for (const standing of standings) {
+			const apart = [
+				[standing.incomplete, "incompletas"],
+				[standing.verified, "verificadas"],
+				[standing.notStarted, "sin arrancar"],
+				[standing.stopped, "detenidas"],
+				[standing.unknown, "sin saberse"],
+			].flatMap(([times, what]) => (times ? [` · ${times} ${what}`] : []));
+			const unattributed = standing.unattributed > 0 ? ` · ${standing.unattributed} problem${standing.unattributed === 1 ? "" : "s"} unattributed` : "";
 			lines.push(
-				`${standing.slot.padEnd(11)} ${String(standing.runs).padStart(3)} · ${standing.good} bien · ${standing.usualTokens !== null ? `${shortTokens(standing.usualTokens)} tokens` : "gasto sin datos"} · ${standing.overconsumed} pellizcos · ${standing.defects} problemas · ${standing.corrected} correcciones`,
+				`${standing.slot.padEnd(11)} ${String(standing.runs).padStart(3)} · ${standing.good} bien · ${standing.usualTokens !== null ? `${shortTokens(standing.usualTokens)} tokens` : "gasto sin datos"} · ${standing.overconsumed} pellizcos · ${standing.defects} problemas · ${standing.corrected} correcciones${unattributed}${apart.join("")}`,
 			);
 		}
 	}
+	const absent = standings.filter((standing) => standing.notStartedInRow >= MIN_START_FAILURES_TO_SAY);
+	if (absent.length) lines.push("", "Disponibilidad (no es calidad):", ...absent.map((standing) => `· ${standing.slot} no arrancó las últimas ${standing.notStartedInRow} veces.`));
 	const best = bestByRole(
 		standings.map((standing) => standing.slot),
 		known,
 	);
 	if (best.length) lines.push("", "Lo que el orquestador ve al elegir:", ...best.map((line) => `· ${line}`));
 	lines.push(...shadowLines(history, lately));
+	const armarioShadow = armarioShadowLines(armario);
+	if (armarioShadow.length > 0) lines.push("", ...armarioShadow);
 	lines.push("", "Nada de esto cambia a quién se envía ni qué se permite: el orquestador lo ve y decide.");
 	return lines.join("\n");
 }

@@ -8,7 +8,7 @@ import { buildWorkerArgs } from "../src/cmdline.js";
 import { missingMcpsDecision } from "../src/process-manager.js";
 import type { IduConfig, IduProfile } from "../src/types.js";
 import { cleanupWorkerCapsule, prepareWorkerCapsule, resolveWorkerMcpLaunch } from "../src/worker-capsule.js";
-import { attributeUse, chooseSkills, needWords, predictArmario, predictSkills, type ArmarioRecord } from "../src/poda/terminal/armario.js";
+import { attributeUse, chooseSkills, needWords, predictArmario, predictSkills, predictSkillsShadow, type ArmarioRecord } from "../src/poda/terminal/armario.js";
 import { listWorkerMcpOffer } from "../src/worker-capsule.js";
 import {
 	ARMARIO_PI_TOOLS,
@@ -260,6 +260,11 @@ test("armario: what the worker asked for while it worked is a miss of the decide
 	const ignored = record({ words: ["publicar"], brokered: true, suggestedSkills: ["release"], readSkills: [] });
 	assert.deepEqual(chooseSkills(predictSkills({ words: ["publicar"], skills: ["release"], harness: "opencode", history: [read, read, ignored] })), []);
 	assert.deepEqual(chooseSkills(predictSkills({ words: ["publicar"], skills: ["release"], harness: "opencode", history: [read, read, { ...ignored, brokered: false }] })), ["release"]);
+	// Skills keep the old active variant and the pooled one in shadow, as servers do.
+	const split = ["uno", "dos", "tres"].map((word) => record({ words: [word], brokered: true, readSkills: ["release"] }));
+	const skills = { words: ["uno", "dos", "tres"], skills: ["release"], harness: "opencode", history: split };
+	assert.deepEqual(chooseSkills(predictSkills(skills)), []);
+	assert.deepEqual(chooseSkills(predictSkillsShadow(skills)), ["release"]);
 });
 
 const AGENTS: readonly PodaAgentInfo[] = [

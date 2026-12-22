@@ -209,7 +209,7 @@ function readCodexToken(): { token: string; accountId: string | null } | null {
 export const codexQuotaSource: QuotaSource = {
 	id: "codex",
 	harness: "codex",
-	available: () => readCodexToken() !== null,
+	available: () => hasCodexCredentials(),
 	async read(now = Date.now()) {
 		const auth = readCodexToken();
 		if (!auth) return unknownSnapshot("codex", "codex", REASON_UNREADABLE_AUTH, now);
@@ -463,6 +463,60 @@ function readClaudeOAuthToken(now: number): { token: string; plan: string | null
 	}
 }
 
+/** Whether this machine has the credentials file of Claude Code. Never reads or returns a token. */
+export function hasClaudeCredentials(home = homedir()): boolean {
+	return existsSync(join(home, ".claude", ".credentials.json"));
+}
+
+/** Whether this machine has the auth file of Codex. Never reads or returns a token. */
+export function hasCodexCredentials(home = homedir()): boolean {
+	return existsSync(join(home, ".codex", "auth.json"));
+}
+
+/** Whether this machine has Antigravity credentials. Never reads or returns a token. */
+export function hasAntigravityCredentials(home = homedir()): boolean {
+	return existsSync(join(home, ".gemini"));
+}
+
+/** Only the plan name that Claude's local credentials state, if any. Never returns a token. */
+export function readClaudeLocalPlan(): string | null {
+	const path = join(homedir(), ".claude", ".credentials.json");
+	if (!existsSync(path)) return null;
+	try {
+		const root = asRecord(JSON.parse(readFileSync(path, "utf8")));
+		const oauth = asRecord(root?.claudeAiOauth);
+		const plan = oauth?.subscriptionType;
+		return typeof plan === "string" && plan.trim() ? plan.trim().slice(0, 40) : null;
+	} catch {
+		return null;
+	}
+}
+
+/** Only the plan name that Codex's local auth states or carries in its token claim. Never returns a token or account id. */
+export function readCodexLocalPlan(): string | null {
+	const path = join(homedir(), ".codex", "auth.json");
+	if (!existsSync(path)) return null;
+	try {
+		const root = asRecord(JSON.parse(readFileSync(path, "utf8")));
+		if (typeof root?.plan_type === "string" && root.plan_type.trim()) return root.plan_type.trim().slice(0, 40);
+		const tokens = asRecord(root?.tokens);
+		for (const raw of [tokens?.id_token, tokens?.access_token]) {
+			if (typeof raw !== "string") continue;
+			try {
+				const claims = asRecord(JSON.parse(Buffer.from(raw.split(".")[1] ?? "", "base64url").toString()));
+				const auth = asRecord(claims?.["https://api.openai.com/auth"]);
+				const plan = auth?.chatgpt_plan_type ?? auth?.plan_type ?? claims?.chatgpt_plan_type ?? claims?.plan_type;
+				if (typeof plan === "string" && plan.trim()) return plan.trim().slice(0, 40);
+			} catch {
+				// A token that is not a JWT, or without a plan claim, gives no plan.
+			}
+		}
+	} catch {
+		// Unreadable credentials give no plan.
+	}
+	return null;
+}
+
 /** Free HTTPS-only quota read for Claude Code OAuth subscriptions (never spawns the CLI or spends quota). */
 export async function readClaudeOAuthQuota(now = Date.now(), fetchImpl: typeof fetch = fetch): Promise<QuotaSnapshot | null> {
 	const auth = readClaudeOAuthToken(now);
@@ -487,7 +541,7 @@ export async function readClaudeOAuthQuota(now = Date.now(), fetchImpl: typeof f
 export const claudeQuotaSource: QuotaSource = {
 	id: "claude",
 	harness: "claude",
-	available: () => existsSync(join(homedir(), ".claude")),
+	available: () => hasClaudeCredentials(),
 	async read(now = Date.now()) {
 		const oauth = await readClaudeOAuthQuota(now);
 		if (oauth) return oauth;
@@ -566,7 +620,7 @@ function slug(label: string): string {
 export const agyQuotaSource: QuotaSource = {
 	id: "agy",
 	harness: "antigravity",
-	available: () => existsSync(join(homedir(), ".gemini")),
+	available: () => hasAntigravityCredentials(),
 	async read(now = Date.now()) {
 		const text = await runProbe("antigravity", ["-p", "/usage"]);
 		return text === null ? unknownSnapshot("agy", "antigravity", REASON_NO_QUOTA_LINES, now) : parseAgyUsageTsv(text, now);
@@ -738,7 +792,7 @@ const FREE_TO_ASK = new Set(["codex", "commandcode"]);
  */
 export async function readHarnessQuota(
 	harness: string,
-	options: { cachePath?: string; now?: number; sources?: QuotaSource[] } = {},
+	options: { cachePath?: string; now?: number; sources?: QuotaSource[]; fresh?: boolean } = {},
 ): Promise<QuotaSnapshot | null> {
 	const now = options.now ?? Date.now();
 	const cachePath = options.cachePath ?? QUOTA_CACHE_PATH;
@@ -746,7 +800,7 @@ export async function readHarnessQuota(
 	const snapshots = file?.version === 1 && Array.isArray(file.snapshots) ? file.snapshots.filter(isUsableSnapshot) : [];
 	const last = snapshots.find((snap) => snap.harness === harness && !snap.unknownReason) ?? null;
 	const age = last ? now - Date.parse(last.capturedAt) : Number.POSITIVE_INFINITY;
-	if (age >= 0 && age < QUOTA_CACHE_TTL_MS) return last;
+	if (options.fresh !== true && age >= 0 && age < QUOTA_CACHE_TTL_MS) return last;
 
 	// Unit tests run with the real user folder and must not call real accounts.
 	const sources = options.sources ?? (process.env.NODE_TEST_CONTEXT ? [] : QUOTA_SOURCES);

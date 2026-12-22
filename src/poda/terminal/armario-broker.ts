@@ -9,9 +9,11 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { unwrapCmdExecutable } from "../../cmdline.js";
+import { redactSecretsInText, scanFileContent } from "../../security-scan.js";
 import { resolveWorkerMcpLaunch, type WorkerMcpLaunch } from "../../worker-capsule.js";
 import { MEMORIA_SERVER, memoriaLaunch } from "../memory/memoria-launch.js";
 import { killProcessTreeAsync } from "./process-kill.js";
+import { checkedMochilaServerLaunch, mochilaItemFor } from "./mochila.js";
 
 export const ARMARIO_SERVER = "poda";
 export const ARMARIO_TOOL_NAME = "armario";
@@ -41,6 +43,8 @@ const INSTRUCTION_FILES = ["AGENTS.md", "CLAUDE.md", "GEMINI.md"];
 const MAX_TEXT_CHARS = 60_000;
 const MAX_LINE_CHARS = 64 * 1024 * 1024;
 const START_TIMEOUT_MS = 120_000;
+/** A tool call made through the armario cannot hold the orchestrator for ever. */
+const TOOL_CALL_TIMEOUT_MS = 120_000;
 const MAX_LISTED_SKILLS = 60;
 /** A file the armario reads is read up to here: what it returns is cut shorter still. */
 const MAX_READ_BYTES = 256 * 1024;
@@ -88,7 +92,7 @@ export interface ArmarioBrokerSpec {
 	readonly logPath: string;
 	/** MCP servers the agent may start through the armario. */
 	readonly servers: readonly string[];
-	/** Skills PODA predicts this task needs: listed first. */
+	/** Skills and mochila servers PODA predicts this task needs: listed first and marked as suggested. */
 	readonly suggested: readonly string[];
 	/** A read-only agent: tools that say they write are refused. */
 	readonly readOnly: boolean;
@@ -102,7 +106,7 @@ export interface ArmarioRequest {
 	readonly tool?: string;
 }
 
-function frontmatter(text: string): { name?: string; description?: string } {
+export function frontmatter(text: string): { name?: string; description?: string } {
 	const block = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text);
 	if (!block) return {};
 	const lines = block[1].split(/\r?\n/);
@@ -124,10 +128,11 @@ function frontmatter(text: string): { name?: string; description?: string } {
 	return { name: field("name"), description: field("description") };
 }
 
-/** The skills of the project and of the user's harnesses, project first, one per name. Reads only `SKILL.md` heads. */
-export function listArmarioSkills(workingDir: string, homeDir: string = homedir()): ArmarioSkill[] {
+/** The skills of the project, of PODA's mochila and of the user's harnesses, project first, one per name. Reads only `SKILL.md` heads. */
+export function listArmarioSkills(workingDir: string, homeDir: string = homedir(), iduHome?: string): ArmarioSkill[] {
 	const found = new Map<string, ArmarioSkill>();
-	const roots = [...SKILL_DIRS_PROJECT.map((dir) => join(workingDir, dir)), ...SKILL_DIRS_HOME.map((dir) => join(homeDir, dir))];
+	const mochilaRoot = join(iduHome ?? (process.env.IDU_HOME || join(homeDir, ".idu")), "poda", "mochila", "skills");
+	const roots = [...SKILL_DIRS_PROJECT.map((dir) => join(workingDir, dir)), mochilaRoot, ...SKILL_DIRS_HOME.map((dir) => join(homeDir, dir))];
 	for (const root of roots) {
 		let entries: string[];
 		try {
@@ -213,15 +218,15 @@ export function parseArmarioBrokerArgs(argv: readonly string[]): ArmarioBrokerSp
 	};
 }
 
-interface ToolInfo {
+export interface ToolInfo {
 	readonly name: string;
 	readonly description?: string;
 	readonly inputSchema?: unknown;
 	readonly annotations?: { readonly readOnlyHint?: boolean; readonly destructiveHint?: boolean };
 }
 
-/** One of the user's MCP servers, started on the first request and kept until the agent ends. */
-class McpChild {
+/** One MCP server, started on the first request and kept until the agent ends. */
+export class McpChild {
 	private readonly proc: ChildProcess;
 	private nextId = 1;
 	private readonly waiting = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
@@ -233,7 +238,14 @@ class McpChild {
 
 	public constructor(launch: WorkerMcpLaunch, env: NodeJS.ProcessEnv, cwd: string) {
 		const command = unwrapCmdExecutable(launch.command, launch.args);
-		this.proc = spawn(command.command, command.args, { cwd: launch.cwd ?? cwd, env, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+		this.proc = spawn(command.command, command.args, {
+			cwd: launch.cwd ?? cwd,
+			env,
+			stdio: ["pipe", "pipe", "ignore"],
+			windowsHide: true,
+			// On POSIX the server leads its own group, so ending it can end the processes it started too.
+			...(process.platform !== "win32" ? { detached: true } : {}),
+		});
 		this.proc.stdout?.setEncoding("utf8");
 		this.proc.stdout?.on("data", (chunk: string) => this.read(chunk));
 		this.proc.stdin?.on("error", (err) => this.fail(`its input failed: ${err.message}`));
@@ -331,13 +343,124 @@ class McpChild {
 			// Already gone.
 		}
 		if (this.proc.exitCode === null && this.proc.signalCode === null) {
-			if (process.platform === "win32") await killProcessTreeAsync(this.proc.pid);
-			else this.proc.kill();
+			await killProcessTreeAsync(this.proc.pid);
 		}
 		let timer: NodeJS.Timeout | undefined;
 		await Promise.race([this.gone, new Promise<void>((done) => (timer = setTimeout(done, STOP_GRACE_MS)))]);
 		if (timer) clearTimeout(timer);
 	}
+}
+
+/** A tool as `inspectServer` reports it. */
+export interface InspectedTool {
+	readonly name: string;
+	readonly readOnly: boolean;
+}
+
+/** A promise that rejects after `ms`: a server that hangs must not hold the caller. */
+function withDeadline<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+	return new Promise((resolve, reject) => {
+		const timer = setTimeout(() => reject(new Error(message)), Math.max(1, ms));
+		timer.unref?.();
+		promise.then(
+			(value) => {
+				clearTimeout(timer);
+				resolve(value);
+			},
+			(err: unknown) => {
+				clearTimeout(timer);
+				reject(err);
+			},
+		);
+	});
+}
+
+/**
+ * Starts a server as the armario does, lists its tools within `timeoutMs`, says which only read, and stops it completely.
+ * On timeout, failure or abort it rejects; nothing is left running.
+ */
+export async function inspectServer(launch: WorkerMcpLaunch, env: NodeJS.ProcessEnv, cwd: string, timeoutMs = 60_000, signal?: AbortSignal): Promise<InspectedTool[]> {
+	if (signal?.aborted) throw new Error("Cancelled.");
+	const child = new McpChild({ ...launch, ...(launch.cwd === undefined ? { cwd } : {}) }, env, cwd);
+	const deadline = Date.now() + timeoutMs;
+	const left = (): number => deadline - Date.now();
+	let stopping: Promise<void> | null = null;
+	const stopChild = (): Promise<void> => (stopping ??= child.stop());
+	let aborting = false;
+	let abortHandler: (() => void) | null = null;
+	const aborted = signal
+		? new Promise<never>((_, reject) => {
+				abortHandler = () => {
+					aborting = true;
+					// Start ending the process tree now; the rejection itself does not wait for it.
+					void stopChild().catch(() => undefined);
+					reject(new Error("Cancelled."));
+				};
+				signal.addEventListener("abort", abortHandler, { once: true });
+			})
+		: null;
+	aborted?.catch(() => undefined);
+	const work = (async (): Promise<InspectedTool[]> => {
+		await withDeadline(child.ready, left(), "it did not start in time");
+		const tools: ToolInfo[] = [];
+		let cursor: string | undefined;
+		for (let page = 0; page < MAX_TOOL_PAGES; page++) {
+			const listed = (await withDeadline(child.request("tools/list", cursor ? { cursor } : {}, Math.max(1, left())), left(), "it did not list its tools in time")) as { tools?: unknown; nextCursor?: unknown } | undefined;
+			if (Array.isArray(listed?.tools)) for (const tool of listed.tools) if (tool && typeof tool === "object" && typeof (tool as ToolInfo).name === "string") tools.push(tool as ToolInfo);
+			cursor = typeof listed?.nextCursor === "string" && listed.nextCursor ? listed.nextCursor : undefined;
+			if (!cursor) break;
+		}
+		if (signal?.aborted) throw new Error("Cancelled.");
+		return tools.map((tool) => ({ name: tool.name, readOnly: tool.annotations?.readOnlyHint === true && tool.annotations?.destructiveHint !== true }));
+	})();
+	work.catch(() => undefined);
+	try {
+		return await (aborted ? Promise.race([work, aborted]) : work);
+	} finally {
+		if (abortHandler) signal?.removeEventListener("abort", abortHandler);
+		if (aborting || signal?.aborted) void stopChild().catch(() => undefined);
+		else await stopChild();
+	}
+}
+
+const SECRET_ENV_KEY = /(?:^|_)(?:API_?KEY|ACCESS_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PWD|CREDENTIALS?|AUTH|PRIVATE_?KEY|SIGNING_?KEY|ENCRYPTION_?KEY|SESSION_?KEY|KEYS?)(?:_|$)/i;
+
+/** The same detector as manos/security-scan: text that looks like a key, token or assignment of one. */
+export function looksLikeSecretText(text: string): boolean {
+	if (!text) return false;
+	return redactSecretsInText(text) !== text || /\[REDACTED(?:_[A-Z_]+)?\]|[A-Za-z0-9]{4}\*{4}[A-Za-z0-9]{4}/.test(text) || scanFileContent("env", text, { includeTests: true }).some((finding) => finding.category === "secret");
+}
+
+/** Whether an environment entry would carry a key or token to a third-party server. */
+export function secretEnvEntry(key: string, value: string | undefined): boolean {
+	if (value === undefined || value === "") return false;
+	if (SECRET_ENV_KEY.test(key)) return true;
+	return looksLikeSecretText(value) || looksLikeSecretText(`${key}=${value}`);
+}
+
+/** System variables a program needs to run. Nothing of the user's keys or PODA's variables is here. */
+const WINDOWS_SERVER_ENV = new Set(
+	[
+		"SystemRoot", "windir", "SystemDrive", "COMSPEC", "PATH", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+		"APPDATA", "LOCALAPPDATA", "ProgramData", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "NoDefaultCurrentDirectoryInExePath",
+	].map((name) => name.toUpperCase()),
+);
+const POSIX_SERVER_ENV = new Set(["PATH", "HOME", "TMPDIR", "LANG", "SHELL", "USER", "LOGNAME"]);
+
+/** The minimal environment a server of the mochila gets: only the system variables a program needs to run. */
+export function cleanServerEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+	const clean: NodeJS.ProcessEnv = {};
+	const windows = process.platform === "win32";
+	for (const [key, value] of Object.entries(baseEnv)) {
+		if (value === undefined) continue;
+		if (windows) {
+			const upper = key.toUpperCase();
+			if (WINDOWS_SERVER_ENV.has(upper) || upper.startsWith("PROGRAMFILES")) clean[key] = value;
+		} else if (POSIX_SERVER_ENV.has(key) || key.startsWith("LC_")) {
+			clean[key] = value;
+		}
+	}
+	return clean;
 }
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
@@ -391,7 +514,11 @@ export class ArmarioBroker {
 		return this.spec.servers.find((server) => server.toLowerCase() === name.toLowerCase());
 	}
 
-	/** The child's environment: the user's own home, even when the CLI's capsule moved it. */
+	private iduHome(): string {
+		return process.env.IDU_HOME || join(this.spec.homeDir, ".idu");
+	}
+
+	/** The environment of the user's own servers, engram and memoria: exactly what it was, with the user's own home. */
 	private childEnv(launch: WorkerMcpLaunch): NodeJS.ProcessEnv {
 		const env: NodeJS.ProcessEnv = { ...process.env };
 		const movedHome = env.HOME !== undefined && resolve(env.HOME) !== resolve(this.spec.homeDir);
@@ -401,12 +528,30 @@ export class ArmarioBroker {
 		return { ...env, ...(launch.env ?? {}) };
 	}
 
+	/** The environment of a server of the mochila: only the system variables a program needs, plus the item's env. */
+	private mochilaChildEnv(launch: WorkerMcpLaunch): NodeJS.ProcessEnv {
+		return { ...cleanServerEnv(process.env), ...(launch.env ?? {}) };
+	}
+
 	private async child(name: string): Promise<McpChild> {
 		let child = this.children.get(name);
 		if (!child) {
-			const launch = this.launchOf(name);
-			if (!launch) throw new Error(`${name} cannot be started from here`);
-			child = new McpChild(launch, this.childEnv(launch), this.spec.workingDir);
+			const item = mochilaItemFor(name, this.iduHome());
+			let launch: WorkerMcpLaunch | null;
+			let env: NodeJS.ProcessEnv;
+			if (item && item.kind === "server") {
+				// The same validation runs again every time it is about to be started.
+				const checked = checkedMochilaServerLaunch(name, this.iduHome());
+				if (!checked) throw new Error(`${name} is no longer in PODA's mochila`);
+				if (!checked.ok) throw new Error(`${name} cannot be started: ${checked.reason}`);
+				launch = checked.launch;
+				env = this.mochilaChildEnv(launch);
+			} else {
+				launch = this.launchOf(name);
+				if (!launch) throw new Error(`${name} cannot be started from here`);
+				env = this.childEnv(launch);
+			}
+			child = new McpChild(launch, env, this.spec.workingDir);
 			this.children.set(name, child);
 			child.ready.catch(() => this.children.delete(name));
 		}
@@ -427,12 +572,13 @@ export class ArmarioBroker {
 
 	private catalog(): string {
 		const lines = ["PODA's armario: what you can ask for, besides what you already have."];
+		const suggested = new Set(this.spec.suggested.map((name) => name.toLowerCase()));
+		const servers = [...this.spec.servers].sort((a, b) => Number(suggested.has(b.toLowerCase())) - Number(suggested.has(a.toLowerCase())) || a.localeCompare(b));
 		lines.push(
-			this.spec.servers.length
-				? `MCP servers: ${this.spec.servers.join(", ")}. Call with \`server\` to see its tools, then with \`server\`, \`tool\` and \`arguments\` to use one.`
+			servers.length
+				? `MCP servers: ${servers.map((name) => `${name}${suggested.has(name.toLowerCase()) ? " (suggested)" : ""}`).join(", ")}. Call with \`server\` to see its tools, then with \`server\`, \`tool\` and \`arguments\` to use one.`
 				: "MCP servers: none.",
 		);
-		const suggested = new Set(this.spec.suggested.map((name) => name.toLowerCase()));
 		const skills = [...this.skills()].sort((a, b) => Number(suggested.has(b.name.toLowerCase())) - Number(suggested.has(a.name.toLowerCase())));
 		if (skills.length) {
 			lines.push("Skills (call with `skill`):");
@@ -479,7 +625,7 @@ export class ArmarioBroker {
 				if (this.spec.readOnly && !this.readable(name, tool))
 					return textResult(`${name}.${toolName} does not say it only reads, and this agent only reads.`, true);
 				const toolArgs = typeof input.arguments === "object" && input.arguments !== null && !Array.isArray(input.arguments) ? input.arguments : {};
-				const result = (await child.request("tools/call", { name: toolName, arguments: toolArgs })) as ToolResult;
+				const result = (await child.request("tools/call", { name: toolName, arguments: toolArgs }, TOOL_CALL_TIMEOUT_MS)) as ToolResult;
 				// A tool that answered with an error did not do what was asked: it teaches nothing.
 				if (result?.isError !== true) this.log({ kind: "server", name, tool: toolName });
 				return result;

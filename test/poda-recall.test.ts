@@ -67,7 +67,8 @@ test("idu_do: asked without an agent about earlier work, it gives what PODA reme
 	const { dir, options, sent } = setup();
 	try {
 		const listed = (await callDelegateTool({ need: "retomar lo que estábamos haciendo" }, options)).content[0]!.text;
-		assert.match(listed, /What PODA remembers of earlier conversations[\s\S]*User: resolvamos lo pendiente y el basurero de la burbuja\nAnswer: Pide \/escritura y lo hago\.[\s\S]*Agents \(slot/);
+		assert.match(listed, /What PODA remembers of earlier conversations[\s\S]*User: resolvamos lo pendiente y el basurero de la burbuja\nAnswer: Pide \/escritura y lo hago\./);
+		assert.doesNotMatch(listed, /Agents \(slot/, "a need without an agent now gives predictions, not the whole table");
 		const plain = (await callDelegateTool({}, options)).content[0]!.text;
 		assert.doesNotMatch(plain, /remembers/, "a listing without a request about the past stays short");
 		assert.deepEqual(sent, []);

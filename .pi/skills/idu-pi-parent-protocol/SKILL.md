@@ -8,7 +8,7 @@ description: |
   Antigravity, Command Code) to manage tasks with the IDU Cross-CLI harness.
 ---
 
-# idu-pi Parent Protocol (v2.4.0)
+# idu-pi Parent Protocol (v2.5.0)
 
 > **Audience**: Parent / orchestrator model (Claude Code, OpenCode, Pi, Codex, Antigravity).
 > **Role**: You are the orchestrator and implementer. Execute code and native SDD workflows locally. IDU-PI is your quality gate, pre/post-flight auditor, decision ledger, and consultative arnés.

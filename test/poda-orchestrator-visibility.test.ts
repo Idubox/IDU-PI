@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { activityOfLine, runActivity } from "../src/poda/terminal/activity.js";
 import type { PodaAgentCall, PodaAgentInfo, PodaAgentPort, PodaAgentReply } from "../src/poda/terminal/agents.js";
@@ -36,12 +38,58 @@ test("activity: what an agent did is read the same way from every CLI, whole mes
 test("orchestrator: what it thinks before it answers or delegates is shown, for Claude and for Pi", () => {
 	const claude = newClaudeStreamState();
 	assert.equal(readClaudeStreamLine(claude, '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Esto lo sabe PODA: no delego."}]}}'), "· piensa: Esto lo sabe PODA: no delego.");
-	assert.match(readClaudeStreamLine(claude, '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__idu-pi__idu_do","input":{"agent":"explore"}}]}}') ?? "", /^idu_do agent=explore/);
+	assert.match(readClaudeStreamLine(claude, '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__idu-pi__idu_do","input":{"agent":"explore"}}]}}') ?? "", /^idu_do explore/);
+	// Text blocks of assistant events are progress while the turn lasts, never the answer yet.
+	assert.equal(readClaudeStreamLine(claude, '{"type":"assistant","message":{"content":[{"type":"text","text":"Voy a revisar\\n  el archivo"}]}}'), "· dice: Voy a revisar el archivo");
+	assert.equal(claude.text, null, "only result is the answer");
+	assert.doesNotMatch(readClaudeStreamLine(newClaudeStreamState(), '{"type":"assistant","message":{"content":[{"type":"text","text":"usa sk-abcdefghijklmnopqrstuvwxyz123456"}]}}') ?? "", /abcdefghijklmnopqrstuvwxyz123456/);
+	assert.equal(readClaudeStreamLine(claude, JSON.stringify({ type: "result", subtype: "success", result: "Voy a revisar el archivo", session_id: "s-1" })), null);
+	assert.equal(claude.text, "Voy a revisar el archivo");
 	const pi = newClaudeStreamState();
 	assert.equal(readPiStreamLine(pi, '{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Delego la revisión"},{"type":"text","text":"Voy"}]}}'), "· piensa: Delego la revisión");
 });
 
 const AGENTS: readonly PodaAgentInfo[] = [{ slot: "explore-1", harness: "opencode", model: "flash", effort: "", role: "Exploración", canWrite: false }];
+
+test("idu_do: the real server over stdio keeps action and run in its schema, and so does the tool the orchestrator sees", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "poda-tools-"));
+	let child: ReturnType<typeof spawn> | null = null;
+	try {
+		child = spawn(process.execPath, [fileURLToPath(new URL("../src/poda/terminal/delegate-server.js", import.meta.url))], {
+			env: { ...process.env, IDU_HOME: root, PODA_DO_CWD: root },
+			stdio: ["pipe", "pipe", "ignore"],
+			windowsHide: true,
+		});
+		let output = "";
+		const listed = await new Promise<string>((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error(`no tools/list answer: ${output}`)), 10_000);
+			child!.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
+				output += chunk;
+				const line = output.split(/\r?\n/).find((candidate) => candidate.includes('"id":2') && candidate.includes('"result"'));
+				if (!line) return;
+				clearTimeout(timer);
+				const reply = JSON.parse(line) as { result: { tools: { name: string; inputSchema: { properties: Record<string, { type?: string; enum?: string[] }> } }[] } };
+				resolve(JSON.stringify(reply.result.tools.find((tool) => tool.name === "idu_do")!));
+			});
+			child!.once("error", (err) => {
+				clearTimeout(timer);
+				reject(err);
+			});
+			child!.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })}\n${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`);
+		});
+		const tool = JSON.parse(listed) as { inputSchema: { properties: Record<string, { type?: string; enum?: string[] }> } };
+		assert.deepEqual(tool.inputSchema.properties.action?.enum, ["start", "list", "check", "wait", "stop", "edit", "undo", "test", "add", "remove"]);
+		assert.equal(tool.inputSchema.properties.run?.type, "string");
+		assert.deepEqual(tool.inputSchema, PODA_DO_TOOL.inputSchema);
+		assert.deepEqual(podaDoTool({ workingDir: root }).inputSchema, PODA_DO_TOOL.inputSchema);
+	} finally {
+		if (child) {
+			child.kill();
+			await new Promise((done) => child!.once("close", done));
+		}
+		rmSync(root, { recursive: true, force: true });
+	}
+});
 
 test("idu_do: the orchestrator learns where the project is, that the tool is all it has, and which conversation this is", async () => {
 	const tool = podaDoTool({ workingDir: "C:\\Users\\u\\proyecto" });
@@ -101,7 +149,7 @@ test("activity: a key is hidden after the JSON is decoded, and a strange value n
 	assert.ok(line && !line.includes("abcdefghijklmnopqrstuvwxyz123456"), line);
 	assert.doesNotMatch(readClaudeStreamLine(newClaudeStreamState(), '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"le paso la clave sk-abcdefghijklmnopqrstuvwxyz123456"}]}}') ?? "", /abcdefghijklmnopqrstuvwxyz123456/);
 	assert.deepEqual(activityOfLine('{"type":"item.started","item":{"type":"mcp_tool_call","server":{"toString":1},"tool":"x"}}'), ["→ mcp.x"]);
-	assert.deepEqual(activityOfLine('{"type":"tool_execution_start","toolName":"read","args":{"path":[{"toString":1}]}}'), ['→ read: {"toString":1}']);
+	assert.deepEqual(activityOfLine('{"type":"tool_execution_start","toolName":"read","args":{"path":[{"toString":1}]}}'), ["→ read"]);
 });
 
 test("agents' tokens: the cache counts as input once, whichever way the CLI reports it, and reasoning reported apart counts as output", () => {
@@ -114,7 +162,7 @@ test("agents' tokens: the cache counts as input once, whichever way the CLI repo
 	// A cache larger than the input of an unknown CLI can only be apart.
 	assert.deepEqual(podaRunTokens("qwen", usage({ inputTokens: 100, outputTokens: 1, cacheReadTokens: 5000 }, "additive_disjoint")), { input: 5100, output: 1, cached: 5000 });
 	// What idu-pi measured wins: reasoning already inside the output is not added again.
-	assert.deepEqual(podaRunTokens("opencode", { ...usage({ inputTokens: 100, outputTokens: 300, reasoningTokens: 200 }), reasoningAccountingMode: "inclusive_in_output" }), { input: 100, output: 300, cached: 0 });
+	assert.deepEqual(podaRunTokens("opencode", { ...usage({ inputTokens: 100, outputTokens: 300, reasoningTokens: 200 }), reasoningAccountingMode: "inclusive_in_output" }), { input: 100, output: 300, cached: null });
 	assert.equal(podaRunTokens("codex", undefined), null);
 });
 
@@ -122,12 +170,13 @@ test("orchestrator: whatever its session shows on screen is hidden when it holds
 	const { idupiOrchestratorPort } = await import("../src/poda/terminal/orchestrator.js");
 	const seen: string[] = [];
 	const script = [
-		'{"type":"system","subtype":"init","session_id":"S","tools":["mcp__idu-pi__idu_do"],"mcp_servers":[{"name":"idu-pi","status":"connected"}]}',
+		'{"type":"system","subtype":"init","session_id":"S","tools":["mcp__idu-pi__idu_do"],"mcp_servers":[{"name":"idu-pi","status":"connected"}],"slash_commands":[],"skills":[],"plugins":[]}',
 		'{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__idu-pi__idu_do","input":{"agent":"explore","need":"usa sk-abcdefghijklmnopqrstuvwxyz123456"}}]}}',
 	];
 	const port = idupiOrchestratorPort({ launcher: () => ({ command: process.execPath, args: ["-e", `for (const l of ${JSON.stringify(script)}) console.log(l)`] }) });
 	const call = port.send({ config: { cli: "claude", profile: "principal", model: "sonnet", effort: "auto" }, text: "hola", sessionId: null, workingDir: process.cwd(), onActivity: ({ text }) => void seen.push(text) });
 	const reply = await call.done;
+	assert.equal(reply.violation, undefined, `the clean inventory is not a violation: ${reply.text}`);
 	// When nothing was seen, the reply says why: the CLI may not have started at all.
 	assert.ok(seen.length > 0 && seen.every((line) => !line.includes("abcdefghijklmnopqrstuvwxyz123456")), seen.join("\n") || `nothing seen: ${reply.text}`);
 });
@@ -182,6 +231,82 @@ test("idu_do: `look` shows a folder or a file of the project at once, starts no 
 	}
 	assert.equal((await callDelegateTool({ look: "no-esta.txt" }, options)).isError, true);
 	assert.equal((await callDelegateTool({ look: ".", agent: "work-1" }, options)).isError, true, "look is PODA's own: an agent is not sent for it");
+});
+
+test("idu_do: `look` reads numbered ranges, around a line and literal searches, and redacts secrets", async (t) => {
+	const project = mkdtempSync(join(tmpdir(), "poda-look-ranges-"));
+	t.after(() => rmSync(project, { recursive: true, force: true }));
+	const port: PodaAgentPort = { list: () => [], send: () => assert.fail("look never starts an agent") };
+	const options = { port, workingDir: project, clean: true };
+	const say = async (args: unknown) => (await callDelegateTool(args, options)).content[0]!.text;
+	const many = Array.from({ length: 200 }, (_, index) => `line ${index + 1} here`).join("\n");
+	writeFileSync(join(project, "many.txt"), `${many}\n`);
+	const range = await say({ look: "many.txt:120-123" });
+	assert.match(range, /many\.txt:120-123/);
+	assert.match(range, /\n120: line 120 here\n121: line 121 here\n122: line 122 here\n123: line 123 here$/);
+	assert.doesNotMatch(range, /\b119: /);
+	const around = await say({ look: "many.txt:120" });
+	assert.match(around, /\n90: line 90 here\n/);
+	assert.match(around, /\n120: line 120 here\n/);
+	assert.match(around, /\n149: line 149 here/);
+	assert.doesNotMatch(around, /\n150: /);
+	assert.match(around, /lines 90-149/);
+	// Literal, case-insensitive search with two lines of context and at most 40 matches.
+	const searchable = Array.from({ length: 80 }, (_, index) => (index % 2 === 0 ? `Needle ${index + 1}` : `filler ${index + 1}`)).join("\n");
+	writeFileSync(join(project, "search.txt"), `${searchable}\n`);
+	const found = await say({ look: "search.txt?NEEDLE" });
+	assert.match(found, /\n1: Needle 1\n2: filler 2\n3: Needle 3\n/);
+	assert.match(found, /\n2: filler 2\n/);
+	assert.equal([...found.matchAll(/Needle/g)].length, 40, "at most 40 matches");
+	assert.match(found, /40 matches/);
+	// A path that exists exactly as written wins over the syntax; a Windows drive path is not split.
+	const nested = join(project, "nested.txt");
+	writeFileSync(nested, "first line\nsecond line\n");
+	assert.match(await say({ look: nested }), /first line\nsecond line/);
+	if (process.platform !== "win32") writeFileSync(join(project, "odd:1-2"), "literal name\n");
+	if (process.platform !== "win32") assert.match(await say({ look: "odd:1-2" }), /literal name/);
+	// Secrets in .env and key files are redacted, and the answer says so.
+	const secret = `${"sk-proj-"}${"abcdefghijklmnopqrstuvwxyz1234567890"}`;
+	writeFileSync(join(project, ".env"), `OPENAI_API_KEY=${secret}\nDB_PASSWORD=supersecretvalue123\nPORT=3000\n`);
+	const env = await say({ look: ".env" });
+	assert.equal(env.includes(secret), false);
+	assert.equal(env.includes("supersecretvalue123"), false);
+	assert.match(env, /\[secrets redacted\]/);
+	assert.match(env, /PORT=3000/);
+	const searchedSecret = await say({ look: ".env?PASSWORD" });
+	assert.equal(searchedSecret.includes("supersecretvalue123"), false);
+	assert.match(searchedSecret, /\[secrets redacted\]/);
+	// Same containment checks with the range syntax.
+	assert.equal((await callDelegateTool({ look: "../fuera.txt:1-2" }, options)).isError, true);
+});
+
+test("idu_do: `look` summarises a large file with its first 80 lines, a declaration index and the range syntax, and reads beyond 60 kB", async (t) => {
+	const project = mkdtempSync(join(tmpdir(), "poda-look-large-"));
+	t.after(() => rmSync(project, { recursive: true, force: true }));
+	const port: PodaAgentPort = { list: () => [], send: () => assert.fail("look never starts an agent") };
+	const options = { port, workingDir: project, clean: true };
+	const say = async (args: unknown) => (await callDelegateTool(args, options)).content[0]!.text;
+	const source = Array.from({ length: 1000 }, (_, index) => `export const value${index} = "${"x".repeat(60)}";`).join("\n");
+	assert.ok(source.length > 60_000);
+	writeFileSync(join(project, "big.ts"), `${source}\n`);
+	const summary = await say({ look: "big.ts" });
+	assert.match(summary, /large file: first 80 lines/);
+	assert.match(summary, /\n1: export const value0/);
+	assert.match(summary, /\n80: export const value79/);
+	assert.doesNotMatch(summary, /\n81: export const value80/);
+	assert.match(summary, /Top-level declarations:\n1: value0\n/);
+	assert.match(summary, /look "big\.ts:120-180" for a line range, "big\.ts:120" around a line, or "big\.ts\?text" to search/);
+	const far = await say({ look: "big.ts:990-992" });
+	assert.match(far, /\n990: export const value989/);
+	assert.match(far, /\n992: export const value991/);
+	const py = Array.from({ length: 300 }, (_, index) => `def fn_${index}():  # ${"y".repeat(60)}\n    return ${index}`).join("\n");
+	writeFileSync(join(project, "big.py"), `${py}\n`);
+	const pySummary = await say({ look: "big.py" });
+	assert.match(pySummary, /Top-level declarations:\n1: fn_0\n/);
+	const md = Array.from({ length: 300 }, (_, index) => `# Heading ${index}\n${"text ".repeat(20)}`).join("\n");
+	writeFileSync(join(project, "big.md"), `${md}\n`);
+	const mdSummary = await say({ look: "big.md" });
+	assert.match(mdSummary, /Top-level declarations:\n1: Heading 0\n/);
 });
 
 test("idu_do: the free listing shows the project as it is, so an empty folder is not sent to an agent to find out", async (t) => {
@@ -275,4 +400,73 @@ test("idu_do: supports explicit skills, maxSeconds budget timeout, and compact a
 	const badBudget = await callDelegateTool({ agent: "explore-1", need: "revisa", maxSeconds: 1 }, { port, workingDir: root, clean: true });
 	assert.equal(badBudget.isError, true);
 	assert.match(badBudget.content[0]!.text, /maxSeconds/);
+});
+
+test("idu_do: `look` redacts the whole file before selecting lines and a search never confirms a secret", async (t) => {
+	const project = mkdtempSync(join(tmpdir(), "poda-look-secret-"));
+	t.after(() => rmSync(project, { recursive: true, force: true }));
+	const port: PodaAgentPort = { list: () => [], send: () => assert.fail("look never starts an agent") };
+	const options = { port, workingDir: project, clean: true };
+	const say = async (args: unknown) => (await callDelegateTool(args, options)).content[0]!.text;
+	const key = `${"sk-proj-"}${"abcdefghijklmnopqrstuvwxyz1234567890"}`;
+	const pemPart = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+	writeFileSync(
+		join(project, "secret.pem"),
+		["before", "-----BEGIN PRIVATE KEY-----", pemPart, `${pemPart}MORE`, "-----END PRIVATE KEY-----", `OPENAI_API_KEY=${key}`, "after"].join("\n") + "\n",
+	);
+	const range = await say({ look: "secret.pem:1-7" });
+	assert.equal(range.includes(key), false);
+	assert.equal(range.includes(pemPart), false);
+	assert.match(range, /\n5: \n6: OPENAI_API_KEY=/);
+	assert.match(range, /\n7: after\n/);
+	const inside = await say({ look: "secret.pem:2-3" });
+	assert.equal(inside.includes(pemPart), false);
+	assert.match(inside, /2: \[REDACTED_PRIVATE_KEY\]/);
+	const searched = await say({ look: `secret.pem?${pemPart}` });
+	assert.equal(searched.includes(pemPart), false);
+	assert.match(searched, /no line contains/);
+	const searchedKey = await say({ look: `secret.pem?${key}` });
+	assert.equal(searchedKey.includes(key), false);
+});
+
+test("idu_do: `look` says when a range or search only covered the partial bytes read of a huge file", async (t) => {
+	const project = mkdtempSync(join(tmpdir(), "poda-look-partial-"));
+	t.after(() => rmSync(project, { recursive: true, force: true }));
+	const port: PodaAgentPort = { list: () => [], send: () => assert.fail("look never starts an agent") };
+	const options = { port, workingDir: project, clean: true };
+	const say = async (args: unknown) => (await callDelegateTool(args, options)).content[0]!.text;
+	const line = (index: number) => `filler ${index} ${"x".repeat(990)}`;
+	const lines = Array.from({ length: 2100 }, (_, index) => line(index + 1));
+	lines[2099] = "TAIL_NEEDLE_AFTER_LIMIT";
+	writeFileSync(join(project, "huge.txt"), `${lines.join("\n")}\n`);
+	const range = await say({ look: "huge.txt:2100-2100" });
+	assert.match(range, /partial read/);
+	assert.match(range, /first 2000000 B/);
+	assert.doesNotMatch(range, /the file has 2100 lines/);
+	const search = await say({ look: "huge.txt?TAIL_NEEDLE" });
+	assert.match(search, /partial read/);
+	assert.match(search, /first 2000000 B/);
+	assert.doesNotMatch(search, /^huge\.txt: no line contains/);
+	const around = await say({ look: "huge.txt:2095" });
+	assert.match(around, /partial read/);
+});
+
+test("partial token reports keep unknown fields null and sum only measured values", () => {
+	const usage = (tokens: Record<string, number | null>) => ({ harness: "x", tokens: { inputTokens: null, outputTokens: null, reasoningTokens: null, cacheReadTokens: null, cacheWriteTokens: null, totalTokens: null, ...tokens }, reportedCostUsd: null, captured: true, incomplete: false });
+	assert.deepEqual(podaRunTokens("claude", usage({ inputTokens: 10 })), { input: 10, output: null, cached: null });
+	assert.deepEqual(podaRunTokens("claude", usage({ cacheReadTokens: 50 })), { input: 50, output: null, cached: 50 });
+	assert.deepEqual(podaRunTokens("codex", usage({ inputTokens: 100 })), { input: 100, output: null, cached: null });
+	const claude = newClaudeStreamState();
+	readClaudeStreamLine(claude, JSON.stringify({ type: "result", subtype: "success", result: "ok", session_id: "s", usage: { input_tokens: 4 } }));
+	assert.deepEqual(claude.tokens, { input: 4, output: null });
+	const claudeOutput = newClaudeStreamState();
+	readClaudeStreamLine(claudeOutput, JSON.stringify({ type: "result", subtype: "success", result: "ok", session_id: "s", usage: { output_tokens: 7 } }));
+	assert.deepEqual(claudeOutput.tokens, { input: null, output: 7 });
+	const pi = newClaudeStreamState();
+	readPiStreamLine(pi, JSON.stringify({ type: "message_end", message: { role: "assistant", usage: { output: 5 }, content: [] } }));
+	assert.deepEqual(pi.tokens, { input: null, output: 5 });
+	const piSum = newClaudeStreamState();
+	readPiStreamLine(piSum, JSON.stringify({ type: "message_end", message: { role: "assistant", usage: { input: 10 }, content: [] } }));
+	readPiStreamLine(piSum, JSON.stringify({ type: "message_end", message: { role: "assistant", usage: { cacheRead: 5 }, content: [] } }));
+	assert.deepEqual(piSum.tokens, { input: 15, output: null });
 });

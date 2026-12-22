@@ -26,6 +26,7 @@ import {
 import type { McpSecurityCore } from "../mcp-security-core.js";
 import type { IduConfig, IduProfile } from "../types.js";
 import { cleanupWorkerCapsule, prepareWorkerCapsule } from "../worker-capsule.js";
+import { readPackageVersion } from "../version.js";
 import type {
 	CacheWarmthState,
 	PodaExecutorAdapter,
@@ -86,7 +87,7 @@ export class DryRunPlanningExecutorAdapter implements PodaExecutorAdapter {
 				timeoutMs: 60_000,
 			};
 			const minimalConfig: IduConfig = {
-				version: "2.4.0",
+				version: readPackageVersion(),
 				oneOrchestratorRule: {
 					enabled: true,
 					allowRecursiveDelegation: false,

@@ -43,6 +43,7 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { buildWorkerArgs, unwrapCmdExecutable } from "../cmdline.js";
+import { readPackageVersion } from "../version.js";
 import { killProcessTree } from "../process-utils.js";
 import { codexQuotaSource } from "../quota.js";
 import { buildWorkerSpawnEnv } from "../runner.js";
@@ -2592,7 +2593,7 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 			timeoutMs: this.config.reactiveLimits.maxWallClockMs,
 		};
 		const minimalConfig: IduConfig = {
-			version: "2.4.0",
+			version: readPackageVersion(),
 			oneOrchestratorRule: { enabled: true, allowRecursiveDelegation: false },
 			defaultTimeoutMs: this.config.reactiveLimits.maxWallClockMs,
 			maxConcurrentWorkers: 1,

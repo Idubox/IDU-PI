@@ -6,25 +6,37 @@
  * data tier and starts the CLI. The text is sent exactly as it was typed.
  */
 import { execFile } from "node:child_process";
+import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadIduConfig } from "../../config.js";
 import { inferProfileRole, listFleets, resolveEffectiveFleet } from "../../fleets.js";
-import { CrossCliProcessManager } from "../../process-manager.js";
+import { CrossCliProcessManager, isSafeLogPath, RunStartCancelledError } from "../../process-manager.js";
+import { redactSecretsInText } from "../../security-scan.js";
+import { extractCleanSummary } from "../../summary.js";
+import { extractUsage } from "../../usage.js";
 import { routeFleetByTier } from "../../tier-routing.js";
 import { accountQuota, quotaSource, slotProblem } from "../../slot-availability.js";
 import { resolveDelegationSlot } from "../../fleets.js";
 import { listWorkerMcpOffer, resolveWorkerMcpLaunch, takesExtraMcps } from "../../worker-capsule.js";
 import { MEMORIA_PI_TOOLS, MEMORIA_SERVER, memoriaAvailable, memoriaLaunch, withMemoria } from "../memory/memoria-launch.js";
-import { killRecordedProcess } from "./process-kill.js";
+import { logToolUsage, runActivity } from "./activity.js";
+import { readBounded } from "./info.js";
+import { endRun, STOP_CONFIRM_MS, stopMemory, within, type PodaStopOutcome } from "./run-stop.js";
+import { spentAny, type PodaRunOutcome } from "./delegations.js";
+import { stoppedByUser } from "./user-stops.js";
 import { ARMARIO_PI_TOOLS, ARMARIO_SERVER, armarioBrokerArgs, listArmarioSkills } from "./armario-broker.js";
+import { readMochila, withMochila } from "./mochila.js";
 import { canonicalHarnessName } from "../../session-policy.js";
-import type { DelegateResult, IduProfile, QuotaSnapshot, UsageReport } from "../../types.js";
+import { accountInput, accountOutput, tokenAccount, type TokenAccount } from "./token-accounting.js";
+import type { DelegateResult, IduProfile, QuotaSnapshot, RunRecord, UsageReport } from "../../types.js";
 
 /** How long a listing waits for the quota of the fleet, and how long one reading serves the next listings. */
 const AVAILABILITY_WAIT_MS = 3_000;
 const AVAILABILITY_REUSE_MS = 30_000;
+/** A CLI that ends with an error before this, having done nothing, never got to work. */
+const START_FAILURE_MS = 1_000;
 let availabilityCache: { readonly workingDir: string; readonly at: number; readonly problems: Map<string, { reason: string; blocks: boolean }>; readonly checks: Promise<void> } | null = null;
 
 export interface PodaAgentInfo {
@@ -35,6 +47,8 @@ export interface PodaAgentInfo {
 	readonly role: string;
 	/** False: the agent can only read. */
 	readonly canWrite: boolean;
+	/** The measurable quota account behind its profile, when it has one. */
+	readonly account?: string | null;
 }
 
 export interface PodaAgentReply {
@@ -46,6 +60,8 @@ export interface PodaAgentReply {
 	readonly sessionId: string | null;
 	readonly durationMs: number;
 	readonly tokens: { readonly input: number | null; readonly output: number | null } | null;
+	/** Disjoint categories, when its CLI reported usage. */
+	readonly account?: TokenAccount | null;
 	/** What idu-pi decided on the way: data tier, a change of agent or of effort. */
 	readonly notes: readonly string[];
 	/** The log of the run, where its tool calls are. */
@@ -58,6 +74,26 @@ export interface PodaAgentReply {
 	readonly ranSlot?: string;
 	/** What idu-pi said about this run itself (a change of agent or effort, a notice). `notes` may also hold what others said at the same time. */
 	readonly own?: readonly string[];
+	/** After a `cancel`, or a stop of the user: what became of the agent. Without it, nobody confirmed that it ended. */
+	readonly stop?: PodaStopOutcome;
+	/** The user stopped it from PODA's screen: it did not fail. */
+	readonly stoppedBy?: "user";
+	/** How the run ended by itself, as idu-pi's record says. */
+	readonly outcome?: PodaRunOutcome;
+	/** What it had written when it was stopped. */
+	readonly partial?: string;
+}
+
+export { endRun, type PodaStopOutcome } from "./run-stop.js";
+
+/** What an agent at work is doing, read when it is asked for. */
+export interface PodaAgentGlance {
+	/** When it last wrote something, in milliseconds. */
+	readonly lastActivityAt: number | null;
+	/** The last lines of its activity, as `runActivity` gives them. */
+	readonly activity: readonly string[];
+	/** What it has used so far, when its CLI says so while it works. */
+	readonly tokens: PodaAgentReply["tokens"];
 }
 
 /** The armario tool a clean agent carries, to ask for more while it works. */
@@ -66,6 +102,8 @@ export interface PodaArmarioTool {
 	readonly harness: string;
 	readonly servers: readonly string[];
 	readonly suggested: readonly string[];
+	/** Mochila servers chosen for this task: listed as suggested in the armario, never handed directly. */
+	readonly suggestedServers?: readonly string[];
 	/** Where the agent's requests are written. */
 	readonly logPath: string;
 	readonly readOnly: boolean;
@@ -74,9 +112,24 @@ export interface PodaArmarioTool {
 const ARMARIO_BROKER_SCRIPT = fileURLToPath(new URL("./armario-broker.js", import.meta.url));
 
 export interface PodaAgentCall {
+	/** Stops this agent and no other. `done` then says, in `stop`, whether it was confirmed. */
 	cancel(): void;
 	readonly done: Promise<PodaAgentReply>;
+	/** What it is doing now. Null when that cannot be read. */
+	glance?(): PodaAgentGlance | null;
+	/** Tries again to stop an agent whose stop was not confirmed. One that had ended by itself comes with its answer. */
+	retryStop?(): Promise<PodaStopRetry>;
 }
+
+export interface PodaStopRetry {
+	readonly outcome: PodaStopOutcome;
+	/** Only when it had ended without this stop, and what it left could be read. */
+	readonly reply?: PodaAgentReply;
+}
+
+/** A log is read up to here, from its end, to tell what an agent at work is doing. */
+const GLANCE_LOG_BYTES = 4_000_000;
+const GLANCE_ACTIVITY = 60;
 
 export interface PodaAgentPort {
 	list(workingDir: string): readonly PodaAgentInfo[];
@@ -130,12 +183,9 @@ export interface PodaAgentPort {
  * What a run produced, reasoning included. OpenCode keeps reasoning apart from its output (its own code: output = visible
  * tokens), and so does any run whose reasoning was measured as separate. Codex and Pi already count it inside the output.
  */
-export function podaReplyTokens(usage: UsageReport | undefined): PodaAgentReply["tokens"] {
-	if (!usage?.captured) return null;
-	const { inputTokens, outputTokens, reasoningTokens } = usage.tokens;
-	const separate = canonicalHarnessName(usage.harness) === "opencode" || usage.reasoningAccountingMode === "additive_disjoint";
-	const output = outputTokens !== null && separate && reasoningTokens ? outputTokens + reasoningTokens : outputTokens;
-	return { input: inputTokens, output };
+export function podaReplyTokens(usage: UsageReport | undefined, harness = usage?.harness ?? ""): PodaAgentReply["tokens"] {
+	const account = tokenAccount(harness, usage);
+	return account ? { input: accountInput(account), output: accountOutput(account) } : null;
 }
 
 const HARNESS_ALIASES: Readonly<Record<string, string>> = {
@@ -212,7 +262,15 @@ export function captureConsole(): { readonly notes: string[]; release(): void } 
 /** idu-pi's own command line, from this build: it takes its turn to save the fleet like any other idu-pi command. */
 const IDUPI_CLI = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "cli.js");
 
-export function idupiAgentPort(): PodaAgentPort {
+/** What the port needs of idu-pi to run an agent, and how long it waits. Tests give their own. */
+export interface PodaPortDeps {
+	readonly manager?: Pick<CrossCliProcessManager, "delegate" | "getStatus" | "getResult" | "waitForCompletion">;
+	/** How long a cancelled agent that is still starting is waited for. */
+	readonly startMs?: number;
+	readonly end?: typeof endRun;
+}
+
+export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 	return {
 		setModel: ({ slot, model, workingDir, previous }) =>
 			new Promise((done) => {
@@ -368,24 +426,64 @@ export function idupiAgentPort(): PodaAgentPort {
 				effort: effortOf(profile.effort),
 				role: inferProfileRole(slot, profile),
 				canWrite: profile.permissions === "workspace",
+				account: quotaSource(profile),
 			}));
 		},
-		// A CLI that takes PODA's own servers reads PODA's memoria instead of the user's Engram.
-		offer: (harness) => withMemoria(listWorkerMcpOffer(harness), takesExtraMcps(harness) && memoriaAvailable()),
-		brokerable: (harness) => withMemoria(listWorkerMcpOffer(harness).filter((name) => resolveWorkerMcpLaunch(harness, name) !== null), takesExtraMcps(harness) && memoriaAvailable()),
+		// A CLI that takes PODA's own servers reads PODA's memoria instead of the user's Engram, and the servers of PODA's mochila.
+		offer: (harness) => withMochila(withMemoria(listWorkerMcpOffer(harness), takesExtraMcps(harness) && memoriaAvailable()), takesExtraMcps(harness)),
+		brokerable: (harness) => withMochila(withMemoria(listWorkerMcpOffer(harness).filter((name) => resolveWorkerMcpLaunch(harness, name) !== null), takesExtraMcps(harness) && memoriaAvailable()), takesExtraMcps(harness)),
 		skills: (workingDir) => listArmarioSkills(workingDir).map((skill) => skill.name),
 		send: ({ slot, text, sessionId, clean, workingDir, onProgress, contextFiles, parent, fleet, resources, armario }) => {
-			const manager = CrossCliProcessManager.getInstance();
+			const manager = deps.manager ?? CrossCliProcessManager.getInstance();
 			const startedAt = Date.now();
 			let runId: string | null = null;
 			let cancelled = false;
 			// Memoria is PODA's, not one of the user's servers: it goes to the capsule as PODA's own, and the rest as the user's.
 			const wantsMemoria = clean && (resources ?? []).some((name) => name.toLowerCase() === MEMORIA_SERVER);
-			const userResources = (resources ?? []).filter((name) => name.toLowerCase() !== MEMORIA_SERVER);
-			const stop = (): void => {
-				const record = runId ? manager.getStatus(runId) : null;
-				if (record) for (const pid of new Set([record.pid, record.runnerPid])) if (pid) void killRecordedProcess(pid, record.startedAt);
+			// Servers of the mochila are never handed to a CLI: they are only reachable through PODA's armario.
+			const mochilaNames = new Set(clean ? readMochila().filter((item) => item.kind === "server").map((item) => item.name.toLowerCase()) : []);
+			const userResources = (resources ?? []).filter((name) => name.toLowerCase() !== MEMORIA_SERVER && !mochilaNames.has(name.toLowerCase()));
+			/** Aborted by a cancel: idu-pi then starts no process, unless it already had. */
+			const starting = new AbortController();
+			/** Resolves when the run has an id or it is known that it will have none. */
+			let startKnown: () => void = () => {};
+			const startSettled = new Promise<void>((done) => (startKnown = done));
+			/** How the start ended when no process came of it: cancelled in time, or by its own error. */
+			let neverRan: "stopped" | "finished" | null = null;
+			let startError = "";
+			let askCancel: () => void = () => {};
+			const cancelAsked = new Promise<void>((done) => (askCancel = done));
+			const memory = stopMemory();
+			const tryStop = async (): Promise<PodaStopOutcome> => {
+				if (!runId) await within(startSettled, deps.startMs ?? STOP_CONFIRM_MS);
+				const id = runId;
+				if (id) return (deps.end ?? endRun)({ read: () => manager.getStatus(id), memory });
+				// Still starting: nobody knows yet whether something will run.
+				return neverRan ?? "unconfirmed";
 			};
+			/** The stop going on, or the last one: two at a time would only get in each other's way. */
+			let ending: Promise<PodaStopOutcome> | null = null;
+			let endingNow = false;
+			const stop = (again = false): Promise<PodaStopOutcome> => {
+				if (!ending || (again && !endingNow)) {
+					endingNow = true;
+					ending = tryStop()
+						.catch((): PodaStopOutcome => "unconfirmed")
+						.finally(() => (endingNow = false));
+				}
+				return ending;
+			};
+			const logOf = (): { readonly record: RunRecord; readonly log: string; readonly whole: boolean } | null => {
+				const record = runId ? manager.getStatus(runId) : null;
+				if (!record) return null;
+				const { text: log, whole } = isSafeLogPath(record.logPath) ? readBounded(record.logPath, "end", GLANCE_LOG_BYTES) : { text: "", whole: false };
+				return { record, log, whole };
+			};
+			const accountIn = (read: { readonly record: RunRecord; readonly log: string; readonly whole: boolean }): TokenAccount | null => {
+				const harness = read.record.profile.harness;
+				return tokenAccount(harness, read.record.usage ?? (read.whole ? extractUsage(read.log, harness) : undefined));
+			};
+			const tokensIn = (read: { readonly record: RunRecord; readonly log: string; readonly whole: boolean }): PodaAgentReply["tokens"] => podaReplyTokens(read.record.usage ?? (read.whole ? extractUsage(read.log, read.record.profile.harness) : undefined), read.record.profile.harness);
 			const known = (): { harness: string; model: string } => {
 				try {
 					const profile = resolveEffectiveFleet({ workingDir }).config.profiles[slot];
@@ -395,7 +493,7 @@ export function idupiAgentPort(): PodaAgentPort {
 				}
 			};
 			// A run that failed or was stopped says nothing of what its capsule got: nothing is counted as handed over.
-			const failed = (message: string, notes: readonly string[] = []): PodaAgentReply => ({
+			const failed = (message: string, notes: readonly string[] = [], outcome: PodaRunOutcome = runId ? "unknown" : "not_started"): PodaAgentReply => ({
 				ok: false,
 				text: message,
 				slot,
@@ -406,16 +504,58 @@ export function idupiAgentPort(): PodaAgentPort {
 				notes,
 				delivered: [],
 				runId,
+				outcome,
 			});
+			/** Whether a run that failed ever got to work: no token, no tool and no thought, and ended at once or refused by its provider. */
+			const neverWorked = (result: DelegateResult): boolean => {
+				if (spentAny(podaReplyTokens(result.usage))) return false;
+				try {
+					const read = logOf();
+					if (read && runActivity(read.log, 1).length > 0) return false;
+					return (result.durationMs ?? Number.POSITIVE_INFINITY) < START_FAILURE_MS || read?.record.failureOrigin === "provider_or_account";
+				} catch {
+					return false;
+				}
+			};
+			const roleOfSlot = (name: string): string => name.replace(/-\d+$/, "").toLowerCase();
+			const toolUsageOf = (result: DelegateResult): { readonly reported: boolean; readonly used: boolean } => {
+				try {
+					if (!result.logPath) return { reported: false, used: false };
+					return logToolUsage(readBounded(result.logPath, "end", GLANCE_LOG_BYTES).text);
+				} catch {
+					return { reported: false, used: false };
+				}
+			};
+			const idleTimeout = (result: DelegateResult): boolean => result.status === "timeout" && (result.errorClass === "IDLE_TIMEOUT" || /\b(?:inactivity|idle limit)\b/i.test(result.error ?? ""));
+			const outcomeOfResult = (result: DelegateResult): PodaRunOutcome => {
+				const role = roleOfSlot(result.profile || slot);
+				if (result.status === "completed" && !result.error) {
+					if (result.partial) return "incomplete";
+					if (role === "audit" || role === "explore") {
+						const usage = toolUsageOf(result);
+						if (usage.reported && !usage.used) return "incomplete";
+					}
+					return "finished";
+				}
+				if (result.status === "timeout") {
+					if (result.partial) return "incomplete";
+					// An inactivity cut that produced nothing is availability, not a bad result.
+					if (idleTimeout(result)) return "not_started";
+					return neverWorked(result) ? "not_started" : "failed";
+				}
+				return neverWorked(result) ? "not_started" : "failed";
+			};
 			const fromResult = (result: DelegateResult, notes: readonly string[]): PodaAgentReply => ({
 				ok: result.status === "completed" && !result.error,
+				outcome: outcomeOfResult(result),
 				text: result.status === "completed" ? result.summary : result.error || result.summary || `La ejecución terminó como ${result.status}.`,
 				slot,
 				harness: result.harness,
 				model: result.model ?? "",
 				sessionId: result.sessionId,
 				durationMs: result.durationMs ?? Date.now() - startedAt,
-				tokens: podaReplyTokens(result.usage),
+				tokens: podaReplyTokens(result.usage, result.harness),
+				account: tokenAccount(result.harness, result.usage),
 				runId: result.runId ?? runId,
 				...(result.profile ? { ranSlot: result.profile } : {}),
 				own: [result.fallback, result.effortNote, result.notice].filter((note): note is string => typeof note === "string" && note !== ""),
@@ -423,8 +563,8 @@ export function idupiAgentPort(): PodaAgentPort {
 				// Without the capsule's manifest, nothing is confirmed as handed over.
 				delivered: [
 					...(result.capsule?.resolvedMcps ?? []),
-					// PODA's own servers are not in the manifest: memoria arrived if the CLI that ran takes them.
-					...(wantsMemoria && result.capsule && takesExtraMcps(canonicalHarnessName(result.harness ?? "")) ? [MEMORIA_SERVER] : []),
+					// PODA's own memoria is not in the manifest: it arrived if the CLI that ran takes extra servers.
+					...(result.capsule && takesExtraMcps(canonicalHarnessName(result.harness ?? "")) && wantsMemoria ? [MEMORIA_SERVER] : []),
 				],
 				// idu-pi already said most of this on stderr: only what it did not say is added.
 				notes: [
@@ -432,24 +572,68 @@ export function idupiAgentPort(): PodaAgentPort {
 					...[result.fallback, result.effortNote, result.notice].filter((note): note is string => note !== undefined && note !== "" && !notes.some((known) => known.includes(note))),
 				],
 			});
+			/** What one that did not finish had written, and what it had used. */
+			const leftBehind = (): Partial<PodaAgentReply> => {
+				try {
+					const read = logOf();
+					return read ? { partial: redactSecretsInText(extractCleanSummary(read.log, read.record.profile.harness)).trim(), tokens: tokensIn(read), account: accountIn(read), logPath: read.record.logPath } : {};
+				} catch {
+					// What it left cannot be read: the stop is still said.
+					return {};
+				}
+			};
+			/** The answer of a run that is over. For idu-pi, one that the user stopped is one more that failed: only the screen knows. */
+			const endedReply = async (result: DelegateResult, notes: readonly string[]): Promise<PodaAgentReply> => {
+				const reply = fromResult(result, notes);
+				if (result.status === "completed" || !reply.runId || !(await stoppedByUser(reply.runId))) return reply;
+				const left = leftBehind();
+				return { ...reply, ...left, tokens: left.tokens ?? reply.tokens, ok: false, text: `Lo detuviste tú.${left.partial ? `\n\nLo que había escrito:\n${left.partial}` : ""}`, stop: "stopped", stoppedBy: "user", outcome: "stopped" };
+			};
+			/** The answer of one that ended without this call stopping it, or null when it cannot be read. */
+			const finishedReply = async (notes: readonly string[]): Promise<PodaAgentReply | null> => {
+				if (!runId) return neverRan === "finished" ? { ...failed(startError, notes), stop: "finished" } : null;
+				try {
+					const result = manager.getResult(runId);
+					return result ? { stop: "finished", ...(await endedReply(result, notes)) } : null;
+				} catch {
+					return null;
+				}
+			};
 			const done = (async (): Promise<PodaAgentReply> => {
 				const { notes, release } = captureConsole();
 				// A stop is only reported when the run really ended: killing a process can fail.
 				const stopped = async (): Promise<PodaAgentReply> => {
-					for (let wait = 0; wait < 20; wait++) {
-						const record = runId ? manager.getStatus(runId) : null;
-						if (!runId || (record && record.status !== "running" && record.status !== "pending")) return failed("Cancelado.", notes);
-						await new Promise((resume) => setTimeout(resume, 500));
-					}
-					return failed(`No pude confirmar que ${slot} se detuviera (ejecución ${runId}). Puede seguir trabajando y gastando: cancélala con idu-pi.`, notes);
+					const outcome = await stop();
+					const own = outcome === "finished" ? await finishedReply(notes) : null;
+					if (own) return own;
+					// The user and the orchestrator may have stopped it at once: that the user did is what must be known.
+					const byUser = outcome === "stopped" && runId !== null && (await stoppedByUser(runId));
+					return {
+						...failed(outcome === "unconfirmed" ? `No pude confirmar que ${slot} se detuviera (${runId ? `ejecución ${runId}` : "aún estaba arrancando"}). Puede seguir trabajando y gastando: cancélala con idu-pi.` : "Cancelado.", notes),
+						...leftBehind(),
+						stop: outcome,
+						outcome: outcome === "stopped" ? "stopped" : "unknown",
+						...(byUser ? { stoppedBy: "user" } : {}),
+					};
 				};
 				try {
-					const extraMcps = {
-						...(clean && armario
+					const armarioLaunch =
+						clean && armario
+							? {
+									command: process.execPath,
+									args: armarioBrokerArgs(ARMARIO_BROKER_SCRIPT, {
+										...armario,
+										suggested: [...armario.suggested, ...(armario.suggestedServers ?? [])],
+										homeDir: homedir(),
+										workingDir,
+									}),
+								}
+							: null;
+					const extraMcps: Record<string, { command: string; args: string[]; env?: Record<string, string>; cwd?: string; tools?: string[]; preapproved?: boolean }> = {
+						...(armarioLaunch && armario
 							? {
 									[ARMARIO_SERVER]: {
-										command: process.execPath,
-										args: armarioBrokerArgs(ARMARIO_BROKER_SCRIPT, { ...armario, homeDir: homedir(), workingDir }),
+										...armarioLaunch,
 										tools: [...ARMARIO_PI_TOOLS],
 										// The armario of a read-only agent refuses whatever does not only read, so Codex need not ask for it.
 										// A writing agent's Codex already runs without approvals.
@@ -461,31 +645,76 @@ export function idupiAgentPort(): PodaAgentPort {
 						...(wantsMemoria ? { [MEMORIA_SERVER]: { ...memoriaLaunch(workingDir), tools: [...MEMORIA_PI_TOOLS], preapproved: true } } : {}),
 					};
 					const broker = Object.keys(extraMcps).length ? { extraMcps } : {};
-					const first = await manager.delegate(
+					const delegating = manager.delegate(
 						{ task: text, profile: slot, profileExplicit: true, workingDir, sessionId: sessionId ?? undefined, parentOrchestrator: parent ?? "poda-terminal", stock: clean, ...(clean && userResources.length ? { allowedMcps: [...userResources], optionalMcps: true } : {}), ...broker, ...(fleet ? { fleet } : {}), ...(contextFiles?.length ? { contextFiles: [...contextFiles] } : {}) },
 						true,
+						{
+							signal: starting.signal,
+							onSpawn: (id) => {
+								runId = id;
+								startKnown();
+							},
+						},
 					);
-					runId = first.runId;
-					if (cancelled) stop();
+					// It may end long after nobody waits for it: a run that it still started is then known, and can be stopped.
+					const started = delegating.then(
+						(first) => {
+							const late = cancelled && !runId;
+							runId = first.runId;
+							startKnown();
+							if (late) void stop(true);
+						},
+						(err: unknown) => {
+							if (!runId) neverRan = err instanceof RunStartCancelledError ? "stopped" : "finished";
+							startError = err instanceof Error ? err.message : String(err);
+							startKnown();
+							throw err;
+						},
+					);
+					// A cancel does not wait for a start that never ends.
+					await Promise.race([started, cancelAsked.then(() => stop())]);
+					if (cancelled) return await stopped();
 					for (;;) {
-						const result = await manager.waitForCompletion(runId, 1500);
+						const result = await manager.waitForCompletion(runId!, 1500);
 						if (cancelled) return await stopped();
 						if (!result) return failed("idu-pi perdió el registro de esta ejecución.", notes);
 						onProgress({ elapsedMs: Date.now() - startedAt, bytes: result.bytesEmitted ?? 0 });
-						if (!result.stillRunning) return fromResult(result, notes);
+						if (!result.stillRunning) return await endedReply(result, notes);
 					}
 				} catch (err) {
-					return failed(err instanceof Error ? err.message : String(err), notes);
+					if (cancelled) return await stopped();
+					const message = err instanceof Error ? err.message : String(err);
+					// idu-pi failed after its process began: nobody would follow that agent, so it is not left alone.
+					return { ...failed(message, notes, runId && !startError ? "unknown" : "not_started"), ...(runId && startError ? { stop: await stop() } : {}) };
 				} finally {
 					release();
 				}
 			})();
 			return {
 				cancel: () => {
+					if (cancelled) return;
 					cancelled = true;
-					stop();
+					starting.abort();
+					void stop();
+					askCancel();
 				},
 				done,
+				glance: () => {
+					const read = logOf();
+					if (!read) return null;
+					let written = Date.parse(read.record.lastActivityAt ?? "");
+					try {
+						written = Math.max(Number.isFinite(written) ? written : 0, statSync(read.record.logPath).mtimeMs);
+					} catch {
+						// Only what the record says.
+					}
+					return { lastActivityAt: Number.isFinite(written) ? written : null, activity: runActivity(read.log, GLANCE_ACTIVITY), tokens: tokensIn(read) };
+				},
+				retryStop: async () => {
+					const outcome = await stop(true);
+					const reply = outcome === "finished" ? await finishedReply([]) : null;
+					return { outcome: reply?.stoppedBy === "user" ? "stopped" : outcome, ...(reply ? { reply } : {}) };
+				},
 			};
 		},
 	};

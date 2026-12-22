@@ -319,6 +319,8 @@ export interface P07FakeStreamingRequest {
 	readonly model?: string;
 	readonly capabilityToken: string;
 	readonly signal?: AbortSignal;
+	/** Called once for each content chunk as it arrives from the stream. */
+	readonly onChunk?: (chunk: string) => void;
 }
 
 export interface P07FakeStreamingResult {
@@ -425,7 +427,10 @@ export async function requestP07FakeInference(
 							};
 						}
 						const content = parsed.choices?.[0]?.delta?.content;
-						if (typeof content === "string") chunks.push(content);
+						if (typeof content === "string") {
+							chunks.push(content);
+							request.onChunk?.(content);
+						}
 						if (parsed.usage) {
 							usage = {
 								inputTokens: parsed.usage.prompt_tokens ?? 0,
@@ -517,10 +522,13 @@ export async function runP07FakeInferenceTransportDemo(): Promise<P07FakeTranspo
 			prompt: "cancel this fictitious stream",
 			capabilityToken: workerToken,
 			signal: ac.signal,
+			// Abort once the first chunk is already in the worker's hands, never on a timer that races the stream.
+			onChunk: () => {
+				if (!ac.signal.aborted) ac.abort();
+			},
 		});
-		setTimeout(() => ac.abort(), 35);
 		const cancelled = await cancelledPromise;
-		const cancelDeadline = Date.now() + 2_000;
+		const cancelDeadline = Date.now() + 5_000;
 		while (!broker.accounting.some((r) => r.status === "cancelled") && Date.now() < cancelDeadline) {
 			await new Promise((r) => setTimeout(r, 10));
 		}

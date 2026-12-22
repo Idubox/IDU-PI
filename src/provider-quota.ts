@@ -29,6 +29,7 @@ const REASON_NETWORK = "falló la consulta de red";
 const REASON_NO_QUOTA_DATA = "la respuesta no trajo datos de cuota";
 const REASON_NO_READER = "sin lector de cuota público para este proveedor";
 const REASON_NO_KEY = "sin clave utilizable";
+const REASON_NO_BASE_URL = "sin URL base del proveedor";
 
 export type ProviderAuthSource = "poda-keys" | "opencode-db" | "opencode-auth" | "opencode-config" | "pi-auth" | "commandcode-auth" | "env";
 
@@ -149,6 +150,7 @@ function canonicalProviderId(raw: string): string {
 	if (id === "kimi-for-coding" || id === "kimi-coding") return "kimi-coding";
 	if (id === "zai-coding-plan" || id === "zai-coding-cn") return "zai-coding";
 	if (id === "vercel-ai-gateway" || id === "ai-gateway") return "vercel";
+	if (/^open[-_]?design(?:[-_.].*)?$/i.test(id)) return "opendesign";
 	return id;
 }
 
@@ -833,7 +835,10 @@ async function fetchProviderReading(entry: InternalProviderKey, now: number, fet
 
 	if (entry.provider === "opendesign") {
 		const candidate = entry.candidates.find((c) => c.baseUrl);
-		if (!candidate?.baseUrl) return unknownReading(entry, REASON_NO_KEY, now);
+		if (!candidate?.baseUrl) {
+			const fallback = entry.candidates[0];
+			return unknownReading(fallback ? { ...entry, source: fallback.source } : entry, REASON_NO_BASE_URL, now);
+		}
 		try {
 			const res = await fetchImpl(`${candidate.baseUrl}/models`, {
 				headers: { Authorization: `Bearer ${candidate.key}`, Accept: "application/json" },
