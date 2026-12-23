@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { blockingChecks, capabilityReportFor, checkCliCapabilities, contractHash, failedChecks, loadCapabilityReports, saveCapabilityReport, trustedUsage, type CapabilityReport } from "../src/cli-capabilities.js";
+import { blockingChecks, capabilityReportFor, checkCliCapabilities, contractHash, failedChecks, installedCapabilityFor, installedCapabilityFrom, loadCapabilityReports, saveCapabilityReport, trustedUsage, type CapabilityReport } from "../src/cli-capabilities.js";
 import { checkChangedCli, loadFingerprintRegistry } from "../src/cli-changed.js";
 import { startFakeProvider, toolArguments } from "../src/fake-provider.js";
 import type { UsageReport } from "../src/types.js";
@@ -229,6 +229,39 @@ test("the installed Codex reads and still cannot write in read-only mode", async
 	assert.equal(byId.get("readonly")?.state, "ok", JSON.stringify(report.checks));
 	assert.equal(byId.get("tools")?.state, "ok", JSON.stringify(report.checks));
 	assert.deepEqual(blockingChecks(report), []);
+});
+
+test("the saved report says whether the installed CLI works; missing or other versions are not checked", () => {
+	const { dir, cleanup } = folder();
+	try {
+		assert.deepEqual(installedCapabilityFrom({}, "qwen", "0.14.5"), { state: "not-checked", reason: "not checked" });
+		saveCapabilityReport(
+			{
+				harness: "qwen",
+				version: "0.14.5",
+				sha: "s",
+				contract: "c",
+				at: "",
+				tookMs: 1,
+				checks: [{ id: "start", state: "failed", detail: "it did not finish a task with PODA's flags (code 0)" }],
+			},
+			dir,
+		);
+		assert.deepEqual(installedCapabilityFor("qwen", "0.14.5", dir), { state: "not-operational", reason: "it did not finish a task with PODA's flags (code 0)" });
+		assert.equal(installedCapabilityFor("qwen", "0.15.0", dir).state, "not-checked", "a report of another version says nothing of this one");
+		saveCapabilityReport(
+			{ harness: "opencode", version: "opencode v2.6.6", sha: "s", contract: "c", at: "", tookMs: 1, checks: [{ id: "start", state: "ok", detail: "" }] },
+			dir,
+		);
+		assert.equal(installedCapabilityFor("opencode", "2.6.6", dir).state, "works", "the version in a banner still matches the package version");
+		saveCapabilityReport(
+			{ harness: "pi", version: "1.11.0", sha: "s", contract: "c", at: "", tookMs: 1, checks: [{ id: "start", state: "unknown", detail: "" }] },
+			dir,
+		);
+		assert.equal(installedCapabilityFor("pi", "1.11.0", dir).state, "not-checked");
+	} finally {
+		cleanup();
+	}
 });
 
 test("figures that this version gives wrong are left unknown, and only those", () => {

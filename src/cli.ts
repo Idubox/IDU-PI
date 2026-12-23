@@ -316,7 +316,7 @@ async function main(): Promise<void> {
 			}
 			const all = args.includes("--all");
 			if (args.includes("--json")) {
-				const shown = all ? items : items.filter((i) => i.updateAvailable === true || i.status === "broken");
+				const shown = all ? items : items.filter((i) => i.updateAvailable === true || i.status === "broken" || i.capability?.state === "not-operational");
 				console.log(JSON.stringify({ items: shown, tracked: items.length }, null, 2));
 			} else {
 				console.log(formatInventory(items, { all }));

@@ -12,7 +12,7 @@
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { capabilityReportFor, checkCliCapabilities, failedChecks, localCheckSupported, saveCapabilityReport, type CapabilityCheck, type CapabilityReport } from "./cli-capabilities.js";
+import { capabilityReportFor, checkCliCapabilities, failedChecks, installedCapabilityFor, localCheckSupported, saveCapabilityReport, type CapabilityCheck, type CapabilityReport, type InstalledCapability } from "./cli-capabilities.js";
 import { captureCliFingerprint } from "./cli-fingerprint.js";
 import { unwrapCmdExecutable } from "./cmdline.js";
 import { getIduHome } from "./config-defaults.js";
@@ -40,6 +40,8 @@ export interface UpdatePreview {
 	regressions?: CapabilityCheck[];
 	/** How many capabilities of the new version were tried; absent when it has no local check or could not start uninstalled. */
 	tried?: number;
+	/** Whether the installed version itself works, read from its saved capability report only. */
+	installedCapability?: InstalledCapability;
 }
 
 export interface PreviewDeps extends Pick<InventoryDeps, "run" | "fetchJson" | "which"> {
@@ -53,6 +55,8 @@ export interface PreviewDeps extends Pick<InventoryDeps, "run" | "fetchJson" | "
 	now(): Date;
 	/** Tries a CLI whole without a model (`cli-capabilities.ts`); null when it has no local check. */
 	tryCli?(harness: string, command: string, which: "installed" | "candidate"): Promise<CapabilityReport | null>;
+	/** Reads the installed CLI's saved capability report; never starts a process. */
+	installedCapability?(harness: string, version: string | null): InstalledCapability;
 }
 
 export function defaultLessonsPath(): string {
@@ -108,6 +112,7 @@ export function defaultPreviewDeps(base: InventoryDeps, runIn: PreviewDeps["runI
 			saveCapabilityReport(report);
 			return report;
 		},
+		installedCapability: (harness, version) => installedCapabilityFor(harness, version),
 	};
 }
 
@@ -115,6 +120,8 @@ export async function previewUpdate(it: InventoryItem, deps: PreviewDeps): Promi
 	const preview: UpdatePreview = { id: it.id, from: it.installed, to: it.latest, verdict: "unchecked", missing: [], notInHelp: [], checked: 0, breaking: [], reason: "", at: deps.now().toISOString() };
 	const contract = it.source === "npm" ? contractForPackage(it.name) : undefined;
 	const used = contract ? [...contract.subcommands, ...contract.flags] : [];
+	const harness = contract?.cases[0];
+	if (harness) preview.installedCapability = deps.installedCapability?.(harness, it.installed) ?? { state: "not-checked", reason: "not checked" };
 
 	const notes = await readReleaseNotes(it, deps);
 	preview.breaking = breakingLines(notes.text, used);
@@ -135,7 +142,8 @@ export async function previewUpdate(it: InventoryItem, deps: PreviewDeps): Promi
 	}
 
 	const dir = deps.makeTempDir();
-	let installedStarts = true;
+	let installedStarts: boolean | null = preview.installedCapability?.state === "works" ? true : preview.installedCapability?.state === "not-operational" ? false : null;
+	let candidateWorks: boolean | null = null;
 	try {
 		// Its own package.json keeps npm from climbing to a parent folder that has one.
 		deps.writeText(join(dir, "package.json"), JSON.stringify({ name: "idu-update-preview", private: true }));
@@ -156,17 +164,18 @@ export async function previewUpdate(it: InventoryItem, deps: PreviewDeps): Promi
 			preview.checked++;
 			if (!helpMentions(after, flag)) preview.missing.push(flag);
 		}
-		const harness = contract.cases[0]!;
-		const candidate = (await deps.tryCli?.(harness, candidateBin, "candidate")) ?? null;
+		const candidate = (await deps.tryCli?.(harness!, candidateBin, "candidate")) ?? null;
 		// One that does not start may only lack its install scripts, which are not run here: its help already said what it could.
 		if (candidate?.checks.some((check) => check.id === "start" && check.state === "ok")) {
 			preview.tried = candidate.checks.length;
 			const failed = failedChecks(candidate);
-			const installed = failed.length ? ((await deps.tryCli?.(harness, installedBin, "installed")) ?? null) : null;
+			const installed = failed.length ? ((await deps.tryCli?.(harness!, installedBin, "installed")) ?? null) : null;
 			// What the installed version does not do either is not news of this update.
 			const already = new Set(installed ? failedChecks(installed).map((check) => check.id) : []);
 			preview.regressions = failed.filter((check) => !already.has(check.id));
-			installedStarts = !already.has("start");
+			if (already.has("start")) installedStarts = false;
+			else if (installedStarts === null && installed) installedStarts = true;
+			candidateWorks = failed.length === 0;
 		}
 	} finally {
 		deps.removeDir(dir);
@@ -174,12 +183,19 @@ export async function previewUpdate(it: InventoryItem, deps: PreviewDeps): Promi
 
 	const relevant = preview.breaking.filter((b) => b.relevant);
 	const regressions = preview.regressions ?? [];
-	preview.verdict = preview.missing.length === 0 && relevant.length === 0 && regressions.length === 0 ? "compatible" : "review";
+	const installedBroken = preview.installedCapability?.state === "not-operational";
+	// No regressions against a broken installed version is not proof that the new one works.
+	const compatible = preview.missing.length === 0 && relevant.length === 0 && regressions.length === 0 && !(installedBroken && candidateWorks !== true);
+	preview.verdict = compatible ? "compatible" : "review";
+	const brokenPart = installedBroken
+		? `the installed version is not operational (${preview.installedCapability!.reason})${candidateWorks === true ? "" : candidateWorks === false ? "; this one still fails" : "; this one did not start here either"}`
+		: "";
 	preview.reason =
 		preview.verdict === "compatible"
-			? `all ${preview.checked} flags and subcommands idu-pi uses are still documented, and no breaking change names them${preview.tried ? `; it did a whole task here without a model (${preview.tried} checks)` : ""}`
+			? `all ${preview.checked} flags and subcommands idu-pi uses are still documented, and no breaking change names them${preview.tried ? `; it did a whole task here without a model (${preview.tried} checks)` : ""}${installedBroken ? `; the installed version is not operational (${preview.installedCapability!.reason})` : ""}`
 			: [
-					regressions.length ? `tried here, ${installedStarts ? "it no longer does what the installed one does" : "it starts and the installed one does not, but it still fails"}: ${regressions.map((check) => `${check.id} (${check.detail})`).join(", ")}` : "",
+					brokenPart,
+					regressions.length ? `tried here, ${installedStarts === false ? "it starts and the installed one does not, but it still fails" : "it no longer does what the installed one does"}: ${regressions.map((check) => `${check.id} (${check.detail})`).join(", ")}` : "",
 					preview.missing.length ? `no longer documented: ${preview.missing.join(", ")}` : "",
 					relevant.length ? `${relevant.length} breaking-change line(s) name something idu-pi uses` : "",
 				]
@@ -218,6 +234,10 @@ export function readLessons(path: string = defaultLessonsPath()): UpdatePreview[
 
 export function formatPreview(p: UpdatePreview): string {
 	const lines = [`${p.id}: ${p.from ?? "?"} -> ${p.to ?? "?"}  ${p.verdict.toUpperCase()}`, `  ${p.reason}`];
+	if (p.installedCapability) {
+		const cap = p.installedCapability;
+		lines.push(`  installed: ${cap.state === "not-operational" ? `not operational (${cap.reason})` : cap.state === "works" ? "works" : "not checked"}`);
+	}
 	if (p.notInHelp.length) lines.push(`  not in the installed help (not compared): ${p.notInHelp.join(", ")}`);
 	for (const b of p.breaking.filter((x) => x.relevant)) lines.push(`  ! ${b.line}`);
 	const other = p.breaking.filter((x) => !x.relevant).length;

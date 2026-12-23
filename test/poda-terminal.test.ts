@@ -3334,6 +3334,28 @@ test("PODA terminal: /actualizaciones lists what is pending, opens an item's act
 	assert.equal(h.count().quits, 1);
 });
 
+test("PODA terminal: /actualizaciones shows an installed CLI that does not work, with its reason, and never calls it operational", async () => {
+	const broken = UPDATE({ capability: { state: "not-operational", reason: "it did not finish a task with PODA's flags (code 0)" } });
+	const fake = fakeUpdates([broken], { checkedAt: new Date().toISOString() });
+	const h = harness({ updates: fake.port });
+	await h.say("/actualizaciones");
+	const item = h.chat().picker!.items.find((row) => row.id === "npm:@qwen-code/qwen-code")!;
+	assert.match(item.detail, /no operativa: it did not finish a task with PODA's flags/);
+	assert.equal(item.tone, "warn");
+	const parsed = podaUpdateItems([{ id: "npm:@qwen-code/qwen-code", name: "@qwen-code/qwen-code", installed: "0.14.5", latest: "0.30.6", capability: broken.capability }]);
+	assert.deepEqual(parsed[0]!.capability, broken.capability);
+
+	const notChecked = UPDATE({ capability: { state: "not-checked", reason: "not checked" } });
+	const unchecked = fakeUpdates([notChecked], { checkedAt: new Date().toISOString() });
+	const uh = harness({ updates: unchecked.port });
+	await uh.say("/actualizaciones");
+	assert.match(uh.chat().picker!.items.find((row) => row.id === "npm:@qwen-code/qwen-code")!.detail, /sin comprobar/);
+
+	const notOperationalWithoutUpdate = UPDATE({ updateAvailable: false, latest: "0.14.5", capability: { state: "not-operational", reason: "x" } });
+	const updater = new PodaUpdater(fakeUpdates([notOperationalWithoutUpdate], { checkedAt: new Date().toISOString() }).port, () => undefined, () => undefined, { ownPid: 1 });
+	assert.equal(updater.pending().length, 1);
+});
+
 test("PODA terminal: a newer version does not inherit the verdict of the one that was checked", async () => {
 	const fake = fakeUpdates([UPDATE()], { verdict: "compatible", auto: true, checkedAt: new Date(Date.now() - 5 * 3600_000).toISOString() });
 	fake.state.processes = [PROC(10, "node.exe", "node C:/npm/node_modules/@qwen-code/qwen-code/cli.js")];

@@ -1547,11 +1547,24 @@ export class PodaConversation {
 			...pending.map((item): PodaPickerItem => {
 				const state = updates.state(item.id);
 				const text = podaUpdateStateText(state) || (updates.queued(item.id) ? "en cola" : !planPodaUpdate(item) ? "a mano" : "");
+				const capability =
+					item.capability?.state === "not-operational"
+						? `no operativa: ${item.capability.reason}`
+						: item.capability?.state === "works"
+							? "operativa"
+							: item.capability
+								? "sin comprobar"
+								: "";
 				return {
 					id: item.id,
 					label: `${item.name}  ${item.installed ?? "?"} → ${item.latest ?? "?"}`,
-					detail: [item.status === "broken" ? "roto" : item.kind, item.usedBy.length ? `lo usa: ${item.usedBy.join(", ")}` : "", text].filter(Boolean).join(" · "),
-					tone: item.status === "broken" || state?.kind === "failed" ? "warn" : state?.kind === "applied" || (state?.kind === "verdict" && state.verdict === "compatible") ? "good" : "plain",
+					detail: [item.status === "broken" ? "roto" : item.kind, capability, item.usedBy.length ? `lo usa: ${item.usedBy.join(", ")}` : "", text].filter(Boolean).join(" · "),
+					tone:
+						item.status === "broken" || item.capability?.state === "not-operational" || state?.kind === "failed"
+							? "warn"
+							: state?.kind === "applied" || (state?.kind === "verdict" && state.verdict === "compatible")
+								? "good"
+								: "plain",
 				};
 			}),
 		];

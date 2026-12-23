@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CapabilityReport } from "../src/cli-capabilities.js";
 import type { InventoryItem } from "../src/inventory.js";
-import { breakingLines, previewUpdate, readLessons, type PreviewDeps } from "../src/update-preview.js";
+import { breakingLines, formatPreview, previewUpdate, readLessons, type PreviewDeps } from "../src/update-preview.js";
 
 const OLD_HELP = "Usage: opencode run [message]\n  --auto  x\n  --fork  x\n  --format  x\n  --model  x\n  --session  x\n  --standalone  x\nrun  start";
 const codexItem = (over: Partial<InventoryItem> = {}): InventoryItem => ({
@@ -114,6 +114,39 @@ test("preview tries the new version whole: only what the installed one does bett
 		// Its install scripts are not run for the comparison: one that cannot start is judged by its help alone.
 		const cannotStart = await preview(["start"], []);
 		assert.deepEqual([cannotStart.verdict, cannotStart.tried], ["compatible", undefined]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("preview separates no regressions from the installed CLI working, and never calls a broken install compatible", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "idu-preview-test-"));
+	try {
+		const report = (failed: string[]): CapabilityReport =>
+			({ harness: "opencode", version: "1", sha: "s", contract: "c", at: "", tookMs: 1, checks: ["start", "tokens"].map((id) => ({ id, state: failed.includes(id) ? "failed" : "ok", detail: `about ${id}` })) }) as CapabilityReport;
+		const broken = { state: "not-operational" as const, reason: "it did not finish a task with PODA's flags (code 0)" };
+		const withCap = (candidate: string[], installed: string[]) =>
+			previewUpdate(codexItem(), {
+				...deps(dir, OLD_HELP),
+				installedCapability: () => broken,
+				tryCli: async (_harness, _command, which) => report(which === "candidate" ? candidate : installed),
+			});
+		const cannotStart = await withCap(["start"], []);
+		assert.equal(cannotStart.verdict, "review", "both broken is not compatible");
+		assert.deepEqual(cannotStart.installedCapability, broken);
+		assert.match(cannotStart.reason, /the installed version is not operational \(it did not finish/);
+		assert.match(formatPreview(cannotStart), /installed: not operational \(it did not finish/);
+
+		const fixed = await withCap([], []);
+		assert.equal(fixed.verdict, "compatible");
+		assert.match(fixed.reason, /the installed version is not operational/);
+
+		const unchecked = await previewUpdate(codexItem(), {
+			...deps(dir, OLD_HELP),
+			installedCapability: () => ({ state: "not-checked", reason: "not checked" }),
+		});
+		assert.match(formatPreview(unchecked), /installed: not checked/);
+		assert.doesNotMatch(formatPreview(unchecked), /installed: works/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

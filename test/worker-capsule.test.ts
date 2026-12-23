@@ -110,7 +110,9 @@ test("Codex stock capsule (S0 and S1): --ignore-user-config, selective -c MCP, s
 			capsuleCodexMcpOverrides: s0.codexMcpOverrides,
 		});
 		assert.ok(s0Built.args.includes("--ignore-user-config"));
-		assert.ok(!s0Built.args.includes("-c"));
+		assert.equal(s0Built.args.some((arg) => arg.startsWith("mcp_servers.")), false, "S0 injects no MCP");
+		assert.ok(s0Built.args.includes('approval_policy="never"'), "read-only Codex keeps approval off");
+		assert.ok(s0Built.args.includes('windows.sandbox="mxc"') === (process.platform === "win32"));
 
 		// S1: request codegraph + engram + idu-pi (idu-pi must be stripped!)
 		const s1 = prepareWorkerCapsule({

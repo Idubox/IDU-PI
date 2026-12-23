@@ -18,6 +18,8 @@ import { basename, join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import { collectDoctorReport, compareVersions, defaultDoctorDeps, findOnPath, githubRepoOf, runCommand, type RunResult, type ToolStatus } from "./doctor.js";
 import { getIduConfigPath } from "./config-defaults.js";
+import { installedCapabilityFrom, loadCapabilityReports, type CapabilityReport, type InstalledCapability } from "./cli-capabilities.js";
+import { contractForPackage } from "./harness-contract.js";
 
 export type InventoryKind = "family" | "cli" | "mcp" | "app";
 export type InventorySource = "repo" | "go-module" | "npm" | "npm-pin" | "pypi" | "winget" | "script" | "remote" | "binary" | "missing";
@@ -39,6 +41,8 @@ export interface InventoryItem {
 	/** Where its release notes live (a GitHub releases page when known), for "ver novedades". */
 	notesUrl: string | null;
 	notes: string[];
+	/** Functional state of the installed CLI, read from its saved capability report only. */
+	capability?: InstalledCapability;
 }
 
 export interface InventoryDeps {
@@ -53,6 +57,8 @@ export interface InventoryDeps {
 	doctor(offline: boolean): Promise<ToolStatus[]>;
 	/** Extra winget ids to watch, from `updates.wingetWatch` in ~/.idu/config.json. */
 	wingetWatch: string[];
+	/** Saved capability reports of the installed CLIs (read from disk, never newly checked). */
+	capabilityReports?: Record<string, CapabilityReport>;
 }
 
 export interface InventoryOptions {
@@ -121,6 +127,7 @@ export function defaultInventoryDeps(): InventoryDeps {
 		},
 		doctor: (offline) => collectDoctorReport(doctorDeps, { offline }),
 		wingetWatch: readWingetWatch(),
+		capabilityReports: loadCapabilityReports(),
 	};
 }
 
@@ -401,6 +408,7 @@ export async function collectInventory(deps: InventoryDeps = defaultInventoryDep
 		const needsScripts = ["preinstall", "install", "postinstall"].some((s) => typeof scripts[s] === "string");
 		const latestRaw = asRecord(outdated[name])?.latest;
 		const latest = typeof latestRaw === "string" ? latestRaw : version;
+		const contract = contractForPackage(name);
 		add(
 			item({
 				id: `npm:${name}`,
@@ -412,6 +420,7 @@ export async function collectInventory(deps: InventoryDeps = defaultInventoryDep
 				updateAvailable: newer(version, latest),
 				update: ["npm", "install", "-g", `${name}@${latest ?? "latest"}`, ...(needsScripts ? [`--allow-scripts=${name}`] : [])],
 				notesUrl: releaseNotesUrl(manifest.repository) ?? `https://www.npmjs.com/package/${name}?activeTab=versions`,
+				...(contract ? { capability: installedCapabilityFrom(deps.capabilityReports ?? {}, contract.cases[0]!, version) } : {}),
 			}),
 		);
 	}
@@ -587,14 +596,28 @@ export async function readReleaseNotes(it: InventoryItem, deps: Pick<InventoryDe
 
 // ---------------------------------------------------------------- output
 
+const capabilityLabel = (capability: InstalledCapability | undefined): string =>
+	!capability ? "" : capability.state === "works" ? "works" : capability.state === "not-operational" ? "not operational" : "not checked";
+
 export function formatInventory(items: InventoryItem[], options: { all?: boolean } = {}): string {
-	const shown = items.filter((i) => options.all || i.updateAvailable === true || i.status === "broken");
+	const shown = items.filter((i) => options.all || i.updateAvailable === true || i.status === "broken" || i.capability?.state === "not-operational");
 	if (shown.length === 0) return `All ${items.length} tracked items are current. Use --all to list them.`;
-	const rows = shown.map((i) => [i.name, i.kind, i.installed ?? "-", i.latest ?? "-", i.status === "broken" ? "broken" : i.updateAvailable === true ? "update" : i.updateAvailable === false ? "current" : "unknown", i.usedBy.join("; ")]);
-	const header = ["item", "kind", "installed", "latest", "state", "used by"];
+	const rows = shown.map((i) => [
+		i.name,
+		i.kind,
+		i.installed ?? "-",
+		i.latest ?? "-",
+		i.status === "broken" ? "broken" : i.updateAvailable === true ? "update" : i.updateAvailable === false ? "current" : "unknown",
+		capabilityLabel(i.capability),
+		i.usedBy.join("; "),
+	]);
+	const header = ["item", "kind", "installed", "latest", "state", "works", "used by"];
 	const widths = header.map((h, c) => Math.max(h.length, ...rows.map((r) => r[c].length)));
 	const line = (r: string[]) => r.map((v, c) => v.padEnd(widths[c])).join("  ").trimEnd();
-	const notes = shown.flatMap((i) => i.notes.map((n) => `  ${i.name}: ${n}`));
+	const notes = shown.flatMap((i) => [
+		...i.notes.map((n) => `  ${i.name}: ${n}`),
+		...(i.capability?.state === "not-operational" ? [`  ${i.name}: not operational: ${i.capability.reason}`] : []),
+	]);
 	const hidden = items.length - shown.length;
 	return [line(header), ...rows.map(line), ...notes, ...(hidden > 0 ? [`(${hidden} current items hidden; --all lists them)`] : [])].join("\n");
 }

@@ -14,6 +14,7 @@ import {
 	type InventoryDeps,
 } from "../src/inventory.js";
 import type { ToolStatus } from "../src/doctor.js";
+import type { CapabilityReport } from "../src/cli-capabilities.js";
 
 const HOME = "/home/u";
 const NPM_ROOT = "/home/u/npm/node_modules";
@@ -197,6 +198,30 @@ test("collectInventory finds updates across the family, npm globals, MCP pins an
 	assert.match(shown, /playwright.*broken/);
 	assert.doesNotMatch(shown, /ccstatusline/, "current items stay hidden by default");
 	assert.match(formatInventory(items, { all: true }), /ccstatusline/);
+});
+
+test("inventory tells a CLI that does not work from one never checked, reading only the saved report", async () => {
+	const report: CapabilityReport = {
+		harness: "gentle-shell",
+		version: "5.1.0",
+		sha: "s",
+		contract: "c",
+		at: "",
+		tookMs: 1,
+		checks: [{ id: "start", state: "failed", detail: "it did not finish a task with PODA's flags (code 0)" }],
+	};
+	const items = await collectInventory(fakeDeps({ capabilityReports: { "gentle-shell": report } }), { offline: true });
+	const broken = items.find((i) => i.id === "npm:gentle-pi")!;
+	assert.deepEqual(broken.capability, { state: "not-operational", reason: "it did not finish a task with PODA's flags (code 0)" });
+	const list = formatInventory(items);
+	assert.match(list, /gentle-pi: not operational: it did not finish a task with PODA's flags/);
+	assert.match(list, /not operational/);
+
+	const unchecked = await collectInventory(fakeDeps(), { offline: true });
+	const never = unchecked.find((i) => i.id === "npm:gentle-pi")!;
+	assert.deepEqual(never.capability, { state: "not-checked", reason: "not checked" });
+	assert.match(formatInventory(unchecked), /not checked/);
+	assert.equal(JSON.parse(JSON.stringify(never)).capability.state, "not-checked");
 });
 
 test("collectInventory honours a configured winget watch list and works offline", async () => {

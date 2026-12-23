@@ -586,6 +586,38 @@ export function saveCapabilityReport(report: CapabilityReport, iduHome?: string)
 	}
 }
 
+export type InstalledCapabilityState = "works" | "not-operational" | "not-checked";
+
+export interface InstalledCapability {
+	readonly state: InstalledCapabilityState;
+	readonly reason: string;
+}
+
+const versionNumber = (value: string | null | undefined): string | null => {
+	if (!value) return null;
+	const match = /(?:^|[^\d])(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/.exec(value);
+	return match?.[1] ?? null;
+};
+
+/** Whether the saved report says the installed version itself works; reads only the saved report. */
+export function installedCapabilityFrom(reports: Record<string, CapabilityReport>, harness: string, version: string | null): InstalledCapability {
+	const name = canonicalHarnessName(harness.trim().toLowerCase());
+	const report = reports[name];
+	if (!report) return { state: "not-checked", reason: "not checked" };
+	const installed = versionNumber(version);
+	const reported = versionNumber(report.version);
+	if (!installed || !reported || installed !== reported) return { state: "not-checked", reason: "not checked for this version" };
+	const start = report.checks.find((check) => check.id === "start");
+	if (start?.state === "failed") return { state: "not-operational", reason: start.detail };
+	if (start?.state === "ok") return { state: "works", reason: "" };
+	return { state: "not-checked", reason: "its start was not checked" };
+}
+
+/** Reads the saved report of the installed CLI; never starts a process or runs a check. */
+export function installedCapabilityFor(harness: string, version: string | null, iduHome?: string): InstalledCapability {
+	return installedCapabilityFrom(loadCapabilityReports(iduHome), harness, version);
+}
+
 /** The remembered result, only if it is about this same program and about what PODA asks today. */
 export function capabilityReportFor(harness: string, fingerprint: CliBinaryFingerprint, iduHome?: string): CapabilityReport | null {
 	const name = canonicalHarnessName(harness.trim().toLowerCase());
