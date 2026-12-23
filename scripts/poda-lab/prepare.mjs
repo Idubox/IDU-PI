@@ -13,6 +13,12 @@ export async function prepare(argv) {
 	const runDir = runDirOf({ taskId: task.id, arm: args.arm, rep: args.rep, series: args.series, runs: args.runs });
 	const workspace = join(runDir, "proyecto");
 	if (existsSync(workspace) || existsSync(runDir)) fail(`Ya existe ${runDir}: no lo toco.`);
+	await makeWorkspace({ dir, task, workspace });
+	process.stdout.write(`workspace: ${workspace}\n`);
+}
+
+/** The project of a task as an assistant finds it: base files, setup and one base commit. */
+export async function makeWorkspace({ dir, task, workspace }) {
 	mkdirSync(workspace, { recursive: true });
 	const base = join(dir, "base");
 	if (existsSync(base)) cpSync(base, workspace, { recursive: true });
@@ -31,5 +37,4 @@ export async function prepare(argv) {
 	// After the setup, so that what it writes (a lock file) is not counted as a change of the assistant.
 	git(["add", "-A"], workspace);
 	git(["commit", "-q", "--allow-empty", "-m", "base"], workspace);
-	process.stdout.write(`workspace: ${workspace}\n`);
 }

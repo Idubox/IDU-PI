@@ -528,6 +528,10 @@ test("poda-lab: retry en ambos brazos reanuda la sesion con texto fijo, resta el
 		const retry = lab(["run", "--retry", ...taskArgs, "--spend"], f.iduHome, { ...base, FAKE_EDIT_RETRY: "1", FAKE_RETRY_CUMULATIVE: "1" });
 		assert.equal(retry.status, 0, retry.stderr);
 		const attempt2Dir = join(runDir, "registro", "intento-2");
+		const savedFiles = (dir: string): string[] => JSON.parse(readFileSync(join(dir, "codigo", "manifest.json"), "utf8")).files.map((file: { path: string }) => file.path);
+		assert.deepEqual(savedFiles(join(runDir, "registro")), [], "la copia del primer intento es de antes del reintento");
+		assert.deepEqual(savedFiles(attempt2Dir), ["suma.mjs"]);
+		assert.equal(readFileSync(join(attempt2Dir, "codigo", "archivos", "suma.mjs"), "utf8"), "export function suma(){ return 4; }\n");
 		for (const file of ["stream.jsonl", "stderr.txt", "resultado.json", "metrics.json"]) assert.equal(existsSync(join(attempt2Dir, file)), true, `${arm}: falta ${file}`);
 		const m2 = JSON.parse(readFileSync(join(attempt2Dir, "metrics.json"), "utf8"));
 		assert.equal(m2.attempt, 2);

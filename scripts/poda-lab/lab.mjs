@@ -6,6 +6,8 @@ import { freezeCommand } from "./freeze.mjs";
 import { judgeCommand } from "./judge.mjs";
 import { planCommand } from "./plan.mjs";
 import { prepare } from "./prepare.mjs";
+import { forensicsCommand } from "./forensics.mjs";
+import { rejudgeCommand, validateCommand } from "./rejudge.mjs";
 import { reportCommand } from "./report.mjs";
 
 const [, , command, ...rest] = process.argv;
@@ -15,12 +17,15 @@ const commands = {
 	run: runCommand,
 	context: contextCommand,
 	judge: judgeCommand,
+	validate: validateCommand,
+	rejudge: rejudgeCommand,
+	forensics: forensicsCommand,
 	report: reportCommand,
 	plan: planCommand,
 };
 
 if (!command || !Object.hasOwn(commands, command)) {
-	fail("Uso: node scripts/poda-lab/lab.mjs prepare|freeze|run|context|judge|report|plan ...");
+	fail("Uso: node scripts/poda-lab/lab.mjs prepare|freeze|run|context|judge|validate|rejudge|forensics|report|plan ...");
 }
 
 try {

@@ -1,11 +1,12 @@
 // report: Markdown table in Spanish by task and arm, medians, totals and cost per correctly finished task.
-import { existsSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { accountInput, accountOutput } from "../../dist/src/poda/terminal/token-accounting.js";
 import { agentRows, turnTotals, workSplit } from "../../dist/src/poda/terminal/turn-usage.js";
 import { fail, median, parseArgs, readJson, runsRoot, sumKnown } from "./common.mjs";
 import { FROZEN_LEARNING_NAME } from "./freeze.mjs";
 import { FINGERPRINT_FIELDS } from "./fingerprint.mjs";
+import { REJUDGE_NAME } from "./rejudge.mjs";
 
 const SIN_DATO = "sin dato";
 
@@ -13,7 +14,12 @@ const fmtNum = (value) => (typeof value === "number" && Number.isFinite(value) ?
 const fmtSec = (ms) => (typeof ms === "number" && Number.isFinite(ms) ? `${(ms / 1000).toFixed(1)} s` : SIN_DATO);
 const fmtUsd = (value) => (typeof value === "number" && Number.isFinite(value) ? `$${value.toFixed(4)}` : SIN_DATO);
 const fmtShare = (value) => (typeof value === "number" && Number.isFinite(value) ? `${(value * 100).toFixed(1)} %` : SIN_DATO);
-const fmtPassed = (value) => (value === true ? "sí" : value === false ? "no" : SIN_DATO);
+const UNVERIFIABLE = "no verificable";
+const fmtPassed = (value) => (value === true ? "sí" : value === false ? "no" : value === UNVERIFIABLE ? UNVERIFIABLE : SIN_DATO);
+const passedOf = (metrics) => (typeof metrics.judge?.ok === "boolean" ? metrics.judge.ok : metrics.judge?.unverifiable ? UNVERIFIABLE : null);
+/** An attempt that nobody can judge is not a failed one: it is told apart, and no cost per correct task comes out of it. */
+const unverifiableIn = (runs) => runs.filter((run) => run.passed === UNVERIFIABLE).length;
+const fmtApproved = (runs) => `${runs.filter((run) => run.passed === true).length}/${runs.length}${unverifiableIn(runs) > 0 ? ` (${unverifiableIn(runs)} no verificable)` : ""}`;
 
 const finiteNumber = (value) => (typeof value === "number" && Number.isFinite(value) ? value : null);
 
@@ -163,7 +169,7 @@ function figuresOf(metrics) {
 		title: metrics.task?.title ?? "",
 		arm: metrics.arm,
 		rep: metrics.rep,
-		passed: metrics.judge?.ok === true ? true : metrics.judge?.ok === false ? false : null,
+		passed: passedOf(metrics),
 		wallMs: metrics.wallMs ?? null,
 		startContext: usage?.start?.total ?? null,
 		peakContext: usage?.peakContext ?? null,
@@ -192,7 +198,6 @@ function mediansTable(rows) {
 	lines.push("|---|---|---:|---:|---:|---:|---:|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|");
 	for (const row of rows) {
 		const runs = row.runs;
-		const passed = runs.filter((run) => run.passed === true).length;
 		const orq = {
 			newInput: medianOf(runs, (run) => run.claudeOrch.newInput),
 			cacheWrite: medianOf(runs, (run) => run.claudeOrch.cacheWrite),
@@ -213,7 +218,7 @@ function mediansTable(rows) {
 		};
 		const missingOther = runs.reduce((sum, run) => sum + (run.otherCostMissing ?? 0), 0);
 		lines.push(
-			`| ${row.task} | ${row.arm} | ${runs.length} | ${passed}/${runs.length} | ${fmtSec(medianOf(runs, (run) => run.wallMs))} | ${fmtNum(medianOf(runs, (run) => run.startContext))} | ${fmtNum(medianOf(runs, (run) => run.peakContext))} | ${fmtNum(medianOf(runs, (run) => run.requests))} | ${quad([orq.newInput, orq.cacheWrite, orq.cacheRead, orq.output])} | ${quad([ag.newInput, ag.cacheWrite, ag.cacheRead, ag.output])} | ${quad([total.newInput, total.cacheWrite, total.cacheRead, total.output])} | ${fmtNum(medianOf(runs, (run) => run.otherTokens))} | ${fmtNum(medianOf(runs, (run) => run.totalTokens))} | ${fmtUsd(medianOf(runs, (run) => run.claudeUsd))} | ${fmtUsd(medianOf(runs, (run) => run.otherUsd))} (sin costo: ${missingOther}) | ${fmtShare(medianOf(runs, (run) => run.waitShare))} | ${fmtNum(medianOf(runs, (run) => run.agentsStarted))} | ${fmtNum(medianOf(runs, (run) => run.nativeSubagents))} | ${fmtNum(medianOf(runs, (run) => run.compactions))} |`,
+			`| ${row.task} | ${row.arm} | ${runs.length} | ${fmtApproved(runs)} | ${fmtSec(medianOf(runs, (run) => run.wallMs))} | ${fmtNum(medianOf(runs, (run) => run.startContext))} | ${fmtNum(medianOf(runs, (run) => run.peakContext))} | ${fmtNum(medianOf(runs, (run) => run.requests))} | ${quad([orq.newInput, orq.cacheWrite, orq.cacheRead, orq.output])} | ${quad([ag.newInput, ag.cacheWrite, ag.cacheRead, ag.output])} | ${quad([total.newInput, total.cacheWrite, total.cacheRead, total.output])} | ${fmtNum(medianOf(runs, (run) => run.otherTokens))} | ${fmtNum(medianOf(runs, (run) => run.totalTokens))} | ${fmtUsd(medianOf(runs, (run) => run.claudeUsd))} | ${fmtUsd(medianOf(runs, (run) => run.otherUsd))} (sin costo: ${missingOther}) | ${fmtShare(medianOf(runs, (run) => run.waitShare))} | ${fmtNum(medianOf(runs, (run) => run.agentsStarted))} | ${fmtNum(medianOf(runs, (run) => run.nativeSubagents))} | ${fmtNum(medianOf(runs, (run) => run.compactions))} |`,
 		);
 	}
 	return lines;
@@ -223,7 +228,7 @@ function totalsTable(arm, runs) {
 	const lines = [];
 	lines.push("| brazo | corridas | aprobadas | tokens total | USD Claude | USD otros | corridas sin costo otros | USD por tarea correcta | tokens por tarea correcta |");
 	lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|");
-	const passed = runs.filter((run) => run.passed === true).length;
+	const passed = unverifiableIn(runs) > 0 ? 0 : runs.filter((run) => run.passed === true).length;
 	const tokens = sumKnown(runs.map((run) => run.totalTokens));
 	const claudeUsd = sumKnown(runs.map((run) => run.claudeUsd));
 	const otherUsd = sumKnown(runs.map((run) => run.otherUsd));
@@ -236,7 +241,7 @@ function totalsTable(arm, runs) {
 	const usdPer = passed === 0 || totalCost === null ? null : totalCost / passed;
 	const tokensPer = passed === 0 || totalTokensAll === null ? null : totalTokensAll / passed;
 	lines.push(
-		`| ${arm} | ${runs.length} | ${passed}/${runs.length} | ${fmtNum(tokens)} | ${fmtUsd(claudeUsd)} | ${fmtUsd(otherUsd)} | ${missingOther} | ${usdPer === null ? SIN_DATO : fmtUsd(usdPer)} | ${tokensPer === null ? SIN_DATO : fmtNum(tokensPer)} |`,
+		`| ${arm} | ${runs.length} | ${fmtApproved(runs)} | ${fmtNum(tokens)} | ${fmtUsd(claudeUsd)} | ${fmtUsd(otherUsd)} | ${missingOther} | ${usdPer === null ? SIN_DATO : fmtUsd(usdPer)} | ${tokensPer === null ? SIN_DATO : fmtNum(tokensPer)} |`,
 	);
 	return lines;
 }
@@ -298,7 +303,8 @@ function rowsFromAgentRecords(metrics) {
 
 function turnTimesOf(metrics) {
 	const records = bRecords(metrics);
-	if (records.length === 0) {
+	// Looks and edits also leave records: without a run there was no agent, and its time is a known zero.
+	if (!records.some((record) => (record?.kind ?? "run") === "run")) {
 		if (metrics.arm === "B" && metrics.agentsStarted === 0 && metrics.turnRecord) return { agentsMs: 0, agentsUnionMs: 0, parallelSavedMs: 0 };
 		return { agentsMs: null, agentsUnionMs: null, parallelSavedMs: null };
 	}
@@ -397,8 +403,8 @@ function firstRetrySection(entries) {
 	for (const entry of entries) {
 		const first = entry.attempts[0];
 		const last = entry.attempts[entry.attempts.length - 1];
-		const firstPassed = first.metrics.judge?.ok === true ? true : first.metrics.judge?.ok === false ? false : null;
-		const finalPassed = last.metrics.judge?.ok === true ? true : last.metrics.judge?.ok === false ? false : null;
+		const firstPassed = passedOf(first.metrics);
+		const finalPassed = passedOf(last.metrics);
 		const elapsedMs = sumStrict(entry.attempts.map((attempt) => finiteNumber(attempt.metrics.wallMs)));
 		const firstCost = attemptTotalCost(first.metrics);
 		const firstTokens = first.figures.totalTokens;
@@ -427,12 +433,13 @@ function firstRetrySection(entries) {
 			const last = entry.attempts[entry.attempts.length - 1].metrics;
 			return last.judge?.ok === true;
 		}).length;
+		const firstShare = armEntries.some((entry) => passedOf(entry.attempts[0].metrics) === UNVERIFIABLE) ? null : firstPassed / armEntries.length;
 		const totalCost = sumStrict(armEntries.map((entry) => runTotalCost(entry)));
 		const totalTokens = sumStrict(armEntries.map((entry) => runTotalTokens(entry)));
 		const usdPer = finalPassed > 0 && totalCost !== null ? totalCost / finalPassed : null;
 		const tokensPer = finalPassed > 0 && totalTokens !== null ? totalTokens / finalPassed : null;
 		lines.push(
-			`| ${arm} | ${armEntries.length} | ${fmtShare(firstPassed / armEntries.length)} | ${fmtShare(finalPassed / armEntries.length)} | ${fmtUsd(totalCost)} | ${fmtNum(totalTokens)} | ${usdPer === null ? SIN_DATO : fmtUsd(usdPer)} | ${tokensPer === null ? SIN_DATO : fmtNum(tokensPer)} |`,
+			`| ${arm} | ${armEntries.length} | ${fmtShare(firstShare)} | ${fmtShare(finalPassed / armEntries.length)} | ${fmtUsd(totalCost)} | ${fmtNum(totalTokens)} | ${usdPer === null ? SIN_DATO : fmtUsd(usdPer)} | ${tokensPer === null ? SIN_DATO : fmtNum(tokensPer)} |`,
 		);
 	}
 	return lines;
@@ -659,21 +666,56 @@ function withResultado(metrics, registroDir) {
 	};
 }
 
+/** The verdict of a later re-judging, when there is one. The record of the run keeps its own; only the report changes. */
+function withRejudge(metrics, rejudge, name, attempt) {
+	const entry = rejudge?.entries?.find((item) => item.run === name && item.attempt === attempt);
+	if (!entry) return metrics;
+	return { ...metrics, judge: entry.verifiable ? entry.judge : { ok: null, unverifiable: true } };
+}
+
+function rejudgeSection(rejudge, entries) {
+	const score = (judge) => (judge ? `${fmtPassed(judge.ok)} (${judge.passed}/${judge.total})` : SIN_DATO);
+	const lines = ["## Recalificación", ""];
+	lines.push("El juez se corrigió después de las corridas: ahora cada evaluación tiene su propio `IDU_HOME` vacío. No se volvió a ejecutar ningún modelo y los registros originales siguen como estaban. Todo este informe usa la calificación nueva.", "");
+	lines.push("| corrida | intento | calificación original | calificación nueva | de dónde sale el código | pruebas que fallan ahora |");
+	lines.push("|---|---:|---|---|---|---|");
+	for (const item of rejudge.entries) {
+		const now = item.verifiable ? score(item.judge) : UNVERIFIABLE;
+		const from = item.verifiable ? `${item.codeKind}: ${item.source}` : item.reason;
+		lines.push(`| ${item.run} | ${item.attempt} | ${score(item.original)} | ${now} | ${String(from).replace(/\|/g, "/")} | ${(item.judge?.failedTests ?? []).join("; ").replace(/\|/g, "/") || "—"} |`);
+	}
+	const needless = entries.filter((entry) => entry.attempts.length > 1 && passedOf(entry.attempts[0].metrics) === true);
+	if (needless.length > 0) {
+		lines.push("", `Reintentos que no hacían falta (el primer intento ya pasaba): ${needless.map((entry) => entry.name).join(", ")}. Su gasto es real, pero lo causó el juez, no el brazo: para comparar A y B usa las tablas del primer intento.`);
+	}
+	return lines;
+}
+
 export async function reportCommand(argv) {
-	const args = parseArgs(argv, { values: ["series", "runs"] });
+	const args = parseArgs(argv, { values: ["series", "runs", "out"] });
+	// Node writes the file itself: a PowerShell pipeline decodes the output with the console's code page and breaks the accents.
+	const deliver = (lines) => {
+		if (!args.out) return void process.stdout.write(`${lines.join("\n")}\n`);
+		const path = resolve(args.out);
+		if (existsSync(path)) fail(`Ya existe ${path}: no lo sobrescribo.`);
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, `\uFEFF${lines.join("\n")}\n`, "utf8");
+		process.stdout.write(`informe: ${path}\n`);
+	};
 	if (!args.series || !/^[A-Za-z0-9._-]+$/.test(args.series)) fail("report necesita --series <name>");
 	const root = join(runsRoot(args.runs), args.series);
 	if (!existsSync(root)) fail(`No existe la serie ${root}`);
 	const entries = [];
+	const rejudge = readJson(join(root, `${REJUDGE_NAME}.json`));
 	for (const name of readdirSync(root)) {
 		if (name === FROZEN_LEARNING_NAME) continue;
 		const dir = join(root, name);
 		const rootMetricsRaw = readJson(join(dir, "registro", "metrics.json"));
 		if (!rootMetricsRaw) continue;
 		if (rootMetricsRaw.series !== args.series) continue;
-		const rootMetrics = withResultado(rootMetricsRaw, join(dir, "registro"));
+		const rootMetrics = withRejudge(withResultado(rootMetricsRaw, join(dir, "registro")), rejudge, name, 1);
 		const retryMetricsRaw = readJson(join(dir, "registro", "intento-2", "metrics.json"));
-		const retryMetrics = retryMetricsRaw && retryMetricsRaw.series === args.series ? withResultado(retryMetricsRaw, join(dir, "registro", "intento-2")) : null;
+		const retryMetrics = retryMetricsRaw && retryMetricsRaw.series === args.series ? withRejudge(withResultado(retryMetricsRaw, join(dir, "registro", "intento-2")), rejudge, name, 2) : null;
 		const attempts = [{ n: 1, metrics: rootMetrics, figures: figuresOf(rootMetrics) }];
 		if (retryMetrics) attempts.push({ n: 2, metrics: retryMetrics, figures: figuresOf(retryMetrics) });
 		entries.push({ name, rootMetrics, retryMetrics, attempts });
@@ -690,7 +732,7 @@ export async function reportCommand(argv) {
 	lines.push(`# Informe de la serie ${args.series}`, "");
 	if (all.length === 0) {
 		lines.push("Sin corridas con metrics.json.");
-		process.stdout.write(`${lines.join("\n")}\n`);
+		deliver(lines);
 		return;
 	}
 	const configWarnings = fingerprintWarnings(entries);
@@ -705,6 +747,7 @@ export async function reportCommand(argv) {
 		}
 	}
 	if (runWarnings.length > 0) lines.push(...runWarnings, "");
+	if (Array.isArray(rejudge?.entries)) lines.push(...rejudgeSection(rejudge, entries), "");
 	lines.push("## Corridas", "");
 	lines.push("Esta tabla, las medianas y los totales que siguen son del primer intento; los reintentos se suman en «Primer intento y reintentos».", "");
 	lines.push("| tarea | brazo | rep | pasa | tiempo (s) | contexto inicio | pico contexto | peticiones | Claude orq (n/e/l/s) | Claude agentes (n/e/l/s) | Claude total (n/e/l/s) | otros tokens | tokens total | USD Claude | USD otros | espera % entrada | agentes | subagentes nativos | compactaciones |");
@@ -748,5 +791,5 @@ export async function reportCommand(argv) {
 		...accountingSection(entries),
 	);
 	lines.push("", "Las corridas fallidas, inválidas o agotadas cuentan en el gasto y en las medianas cuando tienen el dato. `sin dato` no es cero.");
-	process.stdout.write(`${lines.join("\n")}\n`);
+	deliver(lines);
 }

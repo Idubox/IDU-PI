@@ -31,6 +31,7 @@ import {
 	runsRoot,
 	writeJson,
 } from "./common.mjs";
+import { CODE_DIR, saveCode } from "./code-copy.mjs";
 import { copyFrozenLearning, copyLearningSnapshot, FROZEN_LEARNING_NAME, frozenLearningHash, verifyFreeze } from "./freeze.mjs";
 import { runFingerprint } from "./fingerprint.mjs";
 
@@ -559,6 +560,8 @@ async function retryRun({ args, task, taskDir, workspace, runDir, registro, limi
 		retryDryRun({ arm: args.arm, workspace, attempt2Dir, sessionId, terminalId, learningDir, limitMs, fakePath });
 		return;
 	}
+	// The retry works over the same folder: without this copy the first solution could never be judged again.
+	saveCode(workspace, join(registro, CODE_DIR));
 	mkdirSync(attempt2Dir, { recursive: true });
 	const quotaBefore = await readClaudeQuota();
 	const result =
@@ -604,6 +607,7 @@ async function retryRun({ args, task, taskDir, workspace, runDir, registro, limi
 	});
 	const metrics = buildMetrics({ task, series: args.series, arm: args.arm, rep: args.rep, taskDir, result, quota, config, attempt: 2 });
 	writeJson(attempt2Path, metrics);
+	saveCode(workspace, join(attempt2Dir, CODE_DIR));
 	process.stdout.write(
 		`${metrics.arm} · ${task.id} · rep ${metrics.rep} · intento 2: ${metrics.status}${metrics.valid ? "" : " (inválida)"} · ${(metrics.wallMs / 1000).toFixed(1)} s · ${metrics.usage?.requests ?? "sin dato"} peticiones\n`,
 	);
@@ -698,6 +702,7 @@ export async function runCommand(argv) {
 	const config = runFingerprint({ workspace, fakePath, claudeVersion: result.claudeVersion ?? null, learningHash: verifiedFreezeHash });
 	const metrics = buildMetrics({ task, series: args.series, arm: args.arm, rep: args.rep, taskDir: dir, result, quota, config });
 	writeJson(join(registro, "metrics.json"), metrics);
+	saveCode(workspace, join(registro, CODE_DIR));
 	process.stdout.write(
 		`${metrics.arm} · ${task.id} · rep ${metrics.rep}: ${metrics.status}${metrics.valid ? "" : " (inválida)"} · ${(metrics.wallMs / 1000).toFixed(1)} s · ${metrics.usage?.requests ?? "sin dato"} peticiones\n`,
 	);

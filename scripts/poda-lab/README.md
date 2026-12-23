@@ -35,7 +35,10 @@ node scripts/poda-lab/lab.mjs run --task <dir> --arm A|B --rep N --series <nombr
 node scripts/poda-lab/lab.mjs judge --run <carpeta-de-corrida>
 node scripts/poda-lab/lab.mjs run --retry --task <dir> --arm A|B --rep N --series <nombre> [--runs <dir>] [--limit-min 45] --spend
 node scripts/poda-lab/lab.mjs judge --run <carpeta-de-corrida>
-node scripts/poda-lab/lab.mjs report --series <nombre> [--runs <dir>]
+node scripts/poda-lab/lab.mjs report --series <nombre> [--runs <dir>] [--out <archivo.md>]
+node scripts/poda-lab/lab.mjs validate --task <dir> | --series <nombre> [--runs <dir>] [--out <archivo.json>]
+node scripts/poda-lab/lab.mjs rejudge --series <nombre> [--runs <dir>]
+node scripts/poda-lab/lab.mjs forensics --series <nombre> [--runs <dir>] [--out <carpeta>]
 node scripts/poda-lab/lab.mjs plan --tasks <dir> --reps N --series <nombre>
 ```
 
@@ -46,6 +49,17 @@ El aprendizaje de PODA está en sombra: registra lo que elegiría y no cambia na
 `prepare` copia `base/` a un workspace nuevo, hace `git init` con un commit base de identidad local `lab` y ejecuta `setup`; nunca copia `juez/`, la solución ni el prompt al workspace. `run` guarda el stream crudo y `metrics.json` en la carpeta hermana `registro`, fuera del workspace, con límite de tiempo y cancelación del árbol de procesos. `judge` copia el workspace a una carpeta aparte, aplica `juez/` y ejecuta `judge`; escribe aprobadas/total, cambios contra el commit base y contaminación en `metrics.json` del último intento. `run --retry` solo actúa si el último intento está juzgado y falló; si pasó o ya hay 2 intentos no arranca nada. Reanuda la misma sesión (A con `--resume <sessionId>` en lugar de `--session-id`, el resto de argumentos iguales; B con el mismo `sessionId`, `terminalId` y `turnId` `"2"` y la misma carpeta de aprendizaje de esa corrida), usa el mismo workspace y el mismo texto fijo para ambos brazos, y guarda todo en `registro/intento-2/` con `attempt: 2`. Como la sesión se reanuda, los reintentos aprovechan su caché. Al reanudar, `result.usage` es solo del intento, pero `modelUsage` y `total_cost_usd` son acumulados de la sesión: el costo y el gasto por modelo del intento 2 se calculan restando los eventos `result` crudos del intento 1; si el intento 1 no tuvo evento `result`, el costo propio del intento 2 es desconocido (`sin dato`) y el acumulado es el total. Nunca son negativos ni se cuentan dos veces.
 
 `run --spend` no repite ni sobrescribe una corrida ya hecha: si ya existe `registro/metrics.json`, se niega y pide usar otro `--rep` o `run --retry`.
+
+## Calificar, recalificar y mirar en qué se fue el gasto
+
+Nada de esto llama a un modelo.
+
+- **Aislamiento.** Cada evaluación tiene su propia copia del proyecto y su propio `IDU_HOME` vacío, que se borran al terminar, igual que `scripts/run-tests-isolated.mjs`. Sin eso, el código que lee `~/.idu` ve la flota de quien califica. El juez compara los hashes de la configuración real antes y después y avisa si cambió. La salida completa queda en `juez-salida.txt`.
+- **`validate`** califica la tarea sin arreglar y después con `solucion.patch`: solo es válida si la primera falla y la segunda pasa entera. Hazlo antes de gastar en una tarea nueva, y mira que las pruebas que fallan sean las del defecto.
+- **Copia de cada intento.** `run` guarda en `registro/codigo/` (y `registro/intento-2/codigo/`) los bytes de cada archivo cambiado y un manifiesto con sus hashes. El reintento trabaja sobre la misma carpeta y no arranca sin la copia del primero.
+- **`rejudge`** califica otra vez cada intento y escribe `<serie>/recalificacion.json`; nunca toca `metrics.json`. Distingue el código `original` (la copia guardada, o el proyecto en disco si es el último intento) de una `reconstrucción`, que solo acepta si repetir las ediciones de los dos intentos da byte por byte el proyecto que hay en disco, coinciden las líneas cambiadas que se registraron y nada más pudo escribir durante el reintento. Si falta algo de eso, el intento es `no verificable`. `report` usa la calificación nueva y muestra las dos.
+- **`forensics`** lee los `stream.jsonl` y separa, por petición, contexto, caché, herramientas, tamaño de los resultados y lecturas repetidas, y compara A con B. Marca con `≈` lo estimado y con `sin dato` lo desconocido.
+- **Acentos.** Usa `report --out`: Node escribe el archivo en UTF-8. Con `>` o `|`, Windows PowerShell vuelve a codificar la salida y daña los acentos.
 
 ## Qué no se congela
 
