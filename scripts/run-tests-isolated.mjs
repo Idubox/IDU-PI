@@ -66,16 +66,14 @@ for (const key of Object.keys(testEnv)) {
 	if (key.toUpperCase() === "IDU_WORKER") delete testEnv[key];
 }
 
+const res = spawnSync(process.execPath, ["--test", ...files], {
+	stdio: "inherit",
+	env: testEnv,
+});
+// Before leaving: `process.exit` inside a `try` never gets to its `finally`, and each run left its home, with a copy of Node, in the temporary folder.
 try {
-	const res = spawnSync(process.execPath, ["--test", ...files], {
-		stdio: "inherit",
-		env: testEnv,
-	});
-	process.exit(res.status === null ? 1 : res.status);
-} finally {
-	try {
-		rmSync(isolatedHome, { recursive: true, force: true });
-	} catch {
-		// A temp directory left behind is a nuisance, not a failure.
-	}
+	rmSync(isolatedHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+} catch {
+	// A temp directory left behind is a nuisance, not a failure.
 }
+process.exit(res.status === null ? 1 : res.status);
