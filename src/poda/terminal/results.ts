@@ -91,7 +91,7 @@ function spanOf(records: readonly PodaDelegationRecord[], measure: string | null
 }
 
 /** A duration said briefly: 30 s, 4 min, 1.5 h. */
-function shortDuration(ms: number): string {
+export function shortDuration(ms: number): string {
 	const minutes = ms / 60_000;
 	if (minutes < 1) return `${Math.max(0, Math.round(ms / 1000))} s`;
 	if (minutes < 60) return `${Math.round(minutes)} min`;
@@ -100,7 +100,7 @@ function shortDuration(ms: number): string {
 }
 
 /** Token count in Spanish: 38k, 2,1M. */
-function shortTurnTokens(value: number): string {
+export function shortTurnTokens(value: number): string {
 	if (Math.round(value / 1_000) >= 1_000) return `${(value / 1_000_000).toFixed(1).replace(".", ",").replace(/,0$/, "")}M`;
 	if (value >= 1_000) return `${Math.round(value / 1_000)}k`;
 	return String(Math.round(value));
@@ -202,7 +202,7 @@ function armarioTotals(records: readonly ArmarioRecord[]): { delivered: number; 
 }
 
 /** Wraps a labelled line by words so every line fits a 100-column terminal. */
-function wrapped(prefix: string, body: string): string[] {
+export function wrapped(prefix: string, body: string): string[] {
 	const words = body.split(/\s+/).filter(Boolean);
 	const indent = " ".repeat(prefix.length);
 	const lines: string[] = [];

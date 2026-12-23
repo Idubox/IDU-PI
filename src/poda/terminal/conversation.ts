@@ -10,6 +10,7 @@ import { runSigns, shortDuration } from "./agent-runs.js";
 import { PodaTurnOutbox, type PodaHeldMessage } from "./user-inbox.js";
 import { correctedRun, learningSummary, readPodaDelegations } from "./learning.js";
 import { resultsSummary } from "./results.js";
+import { taskDetail, tasksSummary } from "./task-view.js";
 import { readArmario, type ArmarioRecord } from "./armario.js";
 import { listArmarioInstructions } from "./armario-broker.js";
 import { mochilaSummary, readMochila, removeMochilaItem, userMessageSources } from "./mochila.js";
@@ -197,7 +198,7 @@ export const PODA_COMMANDS: readonly (readonly [string, string])[] = [
 	["/uso", "Número de sesión, contexto, costo y consumo de los agentes"],
 	["/limite", "Plan, cuota restante y máximo por turno por cuenta; /limite <cuenta> <porcentaje|no>"],
 	["/aprendizaje", "Lo que PODA aprendió de las delegaciones: pellizcos, auditorías, repeticiones, cómo le va a cada agente"],
-	["/resultados", "Eficiencia, eficacia y calidad de lo que hizo PODA"],
+	["/resultados", "Eficiencia, calidad, costo y tareas recientes; /resultados <número> abre el desglose de una"],
 	["/recargar", "Volver a leer flota, CLIs, cambios y agentes"],
 	["/principal", "Volver a hablar con el orquestador"],
 	["/capsula", "Ver la sesión limpia"],
@@ -1870,8 +1871,12 @@ export class PodaConversation {
 			case "aprendizaje":
 			case "aprendido":
 				return this.say("system", learningSummary((this.deps.learning ?? readPodaDelegations)(), Date.now(), (this.deps.armario ?? readArmario)()));
-			case "resultados":
-				return this.say("system", resultsSummary((this.deps.learning ?? readPodaDelegations)(), (this.deps.armario ?? readArmario)(), Date.now()));
+			case "resultados": {
+				const history = (this.deps.learning ?? readPodaDelegations)();
+				const which = args.trim();
+				if (which) return this.say("system", (/^\d{1,2}$/.test(which) ? taskDetail(history, Number(which)) : null) ?? "Uso: /resultados, o /resultados <número> con una de las tareas que lista.");
+				return this.say("system", `${resultsSummary(history, (this.deps.armario ?? readArmario)(), Date.now())}\n${tasksSummary(history, Date.now())}`);
+			}
 			case "misiones":
 				return this.host.openMissions();
 			case "claves":

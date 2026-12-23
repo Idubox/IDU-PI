@@ -61,6 +61,16 @@ or retries another with everything in it. Each piece has one reason. A fix insid
 **Main model.** `main` is everything the orchestrator's model did, in any function: its share of the cost, and of the new tokens. It says
 how much was left to others, not what the task would have cost without them: that needs a comparison.
 
+## In the screen (step 3)
+
+`/resultados` adds the cost of the last week by function and the six latest tasks; `/resultados 2` opens the second one. Code:
+`src/poda/terminal/task-view.ts`. It shows the share of the cost and the share of the new tokens as two columns, and money and
+subscription in lines of their own. In front of a figure, `≥` is the least that is known and `~` holds an estimate. What has no
+figures, and the accounts without a reading, are named.
+
+**Finished is not verified.** A task says how its last turn ended and, apart, what backs it: a clean audit of everything it wrote, tests
+that pass after its last change, problems found, a correction of the user, or nothing. The word of the agent that did it is not evidence.
+
 ## Limits
 
 - Use of the same account outside PODA cannot be seen, so `observed` is not proof of exclusive use.
