@@ -74,3 +74,9 @@ Rama `feat/poda-turn-ledger`, mismo entorno limpio descrito arriba (sin variable
 - Suite completa: 2031 tests, 1958 pasan, 0 fallan, 73 omitidos (192 s en total, 177 s de tests).
 - No hubo ningún fallo que reportar.
 - El `EPERM` de `poda-need-prediction` se reprodujo antes del arreglo en 7 de 48 corridas en paralelo (siempre al borrar `poda-need-*` en la prueba del armario) y dejó de aparecer en 48 de 48 corridas después de esperar en `stopAllRuns` el cierre del broker que se descartaba. El de `poda-sandbox` no se reprodujo en 114 corridas dirigidas; no se le añadió reintento a ciegas.
+
+## Causa del fallo de `poda-manos` (2026-12-23)
+
+No era lentitud: con 8 s de margen en lugar de 4 fallaba igual. La prueba mataba el árbol 300 ms después de arrancarlo, cuando `npm` todavía creaba sus hijos; un proceso nacido mientras `taskkill` recorre el árbol se escapa y mantiene abierta la salida, así que el aviso `stop not confirmed` era cierto. Falló 3 de 3 suites seguidas; la prueba espera ahora 5 s, con el árbol completo, y la suite siguiente pasó: 2043 tests, 1970 pasan, 0 fallan, 73 omitidos.
+
+Queda como límite conocido: parar una prueba en su primer segundo puede dejar vivo un proceso suyo. PODA lo dice y lo sigue intentando.
