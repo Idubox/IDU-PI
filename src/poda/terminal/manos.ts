@@ -563,16 +563,15 @@ const looksRedacted = (text: string): boolean =>
 const seemsSecret = (rel: string, text: string): boolean =>
 	redactSecretsInText(text) !== text || scanFileContent(rel, text, { includeTests: true }).some((finding) => finding.category === "secret");
 
-function lineDiff(rel: string, oldText: string, newText: string): string {
-	const lines = (text: string): string[] => (text === "" ? [] : text.replace(/\r\n|\r/g, "\n").replace(/\n$/, "").split("\n"));
-	const before = lines(oldText);
-	const after = lines(newText);
-	const shownBefore = before.slice(0, 20);
-	const shownAfter = after.slice(0, 20);
-	const cut = before.length - shownBefore.length + after.length - shownAfter.length;
-	const body = [...shownBefore.map((line) => `-${redactSecretsInText(line)}`), ...shownAfter.map((line) => `+${redactSecretsInText(line)}`)];
-	if (cut > 0) body.push(`… (${cut} more lines)`);
-	return [`edited ${rel} (+${after.length} -${before.length})`, "@@", ...body].join("\n");
+/**
+ * What an edit answers: where the new text is and how many lines changed, never the text, which the model just wrote.
+ * `file:from-to` is what `look` takes, so the content is one call away when it is really needed.
+ */
+function editedLine(rel: string, textBefore: string, oldText: string, newText: string): string {
+	const count = (text: string): number => (text === "" ? 0 : text.replace(/\r\n|\r/g, "\n").replace(/\n$/, "").split("\n").length);
+	const added = count(newText);
+	const from = textBefore.split(/\r\n|\r|\n/).length;
+	return `edited ${rel}:${from}${added > 1 ? `-${from + added - 1}` : ""} (+${added} -${count(oldText)})`;
 }
 
 function detectEol(text: string): string {
@@ -682,7 +681,7 @@ async function directEdit(input: Record<string, unknown>, options: PodaDirectOpt
 
 	let beforeRaw: Buffer | null = null;
 	let afterRaw: Buffer;
-	let oldForDiff = "";
+	let textBefore = "";
 	if (old === "") {
 		if (existsSync(target)) return fail(`${rel} already exists: use \`old\` text to edit it.`);
 		const parent = dirname(target);
@@ -720,7 +719,7 @@ async function directEdit(input: Record<string, unknown>, options: PodaDirectOpt
 		const next = body.indexOf(oldText, at + 1);
 		if (next >= 0) return fail(`\`edit.old\` appears more than once in ${rel}: include more context.`);
 		const newBody = `${body.slice(0, at)}${withEol(replacement, eol)}${body.slice(at + oldText.length)}`;
-		oldForDiff = old;
+		textBefore = body.slice(0, at);
 		afterRaw = Buffer.concat([...(bom ? [bom] : []), Buffer.from(newBody, "utf8")]);
 		options.beforeEditWrite?.(target);
 		let now: Buffer;
@@ -740,7 +739,7 @@ async function directEdit(input: Record<string, unknown>, options: PodaDirectOpt
 	state.history.push({ target, rel, before: beforeRaw, after: afterRaw });
 	recordDirect(options, { direct: "edit", ok: true, file: rel });
 	const warning = basename(rel).toLowerCase() === "package.json" ? "\nNote: package.json changed; /pruebas approvals of its scripts may need approving again." : "";
-	return okay(`${lineDiff(rel, oldForDiff, replacement)}${warning}`);
+	return okay(`${editedLine(rel, textBefore, old, replacement)}${warning}`);
 }
 
 function directUndo(options: PodaDirectOptions): ManosReply {

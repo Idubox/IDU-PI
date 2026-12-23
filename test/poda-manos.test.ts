@@ -228,8 +228,7 @@ test("manos: edit creates and replaces exact text once, preserving CRLF and BOM,
 	const created = await callDelegateTool(edit("nuevo.txt", "", "uno\ndos\n"), options);
 	assert.equal(created.isError, undefined);
 	assert.equal(readFileSync(join(dir, "nuevo.txt"), "utf8"), "uno\ndos\n");
-	assert.match(resultText(created), /\+uno/);
-	assert.match(resultText(created), /edited nuevo\.txt/);
+	assert.equal(resultText(created), "edited nuevo.txt:1-2 (+2 -0)", "it does not repeat what was just written");
 	const exists = await callDelegateTool(edit("nuevo.txt", "", "otra"), options);
 	assert.equal(exists.isError, true);
 
@@ -252,7 +251,27 @@ test("manos: edit creates and replaces exact text once, preserving CRLF and BOM,
 	writeFileSync(join(dir, "package.json"), '{"name":"x"}');
 	const pkg = await callDelegateTool(edit("package.json", '"x"', '"y"'), options);
 	assert.equal(pkg.isError, undefined);
-	assert.match(resultText(pkg), /pruebas/);
+	assert.match(resultText(pkg), /^edited package\.json:1 \(\+1 -1\)\nNote: .*pruebas/);
+});
+
+test("manos: an edit answers where the change is, whatever its size, and `look` gives the content back from there", async (t) => {
+	withHome(t);
+	const dir = folder(t);
+	const options = base(dir);
+	writeFileSync(join(dir, "a.ts"), "uno\r\ndos\r\ntres\r\ncuatro\r\n");
+	const long = Array.from({ length: 60 }, (_, n) => `const linea${n} = ${n};`).join("\n");
+	const grown = resultText(await callDelegateTool(edit("a.ts", "dos\ntres", long), options));
+	assert.equal(grown, "edited a.ts:2-61 (+60 -2)");
+	const seen = resultText(await callDelegateTool({ look: /^edited (\S+)/.exec(grown)![1]! }, options));
+	assert.match(seen, /2: const linea0 = 0;/);
+	assert.match(seen, /61: const linea59 = 59;/);
+	assert.doesNotMatch(seen, /uno|cuatro/, "exactly what was written");
+	// A removal has no new lines: the line that is left there.
+	assert.equal(resultText(await callDelegateTool(edit("a.ts", "cuatro\n", ""), options)), "edited a.ts:62 (+0 -1)");
+	// What went wrong is still said in full, and undo works the same.
+	assert.match(resultText(await callDelegateTool(edit("a.ts", "no está", "x"), options)), /was not found in a\.ts/);
+	assert.match(resultText(await callDelegateTool({ action: "undo" }, options)), /^undid the direct edit of a\.ts/);
+	assert.match(readFileSync(join(dir, "a.ts"), "utf8"), /cuatro\r\n$/);
 });
 
 test("manos: every forbidden route is refused and junction paths leaving the project are refused", async (t) => {

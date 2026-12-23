@@ -139,7 +139,8 @@ its reader never processes. The rule is that no message is lost in silence and n
 shows its state. It travels to the `idu_do` server of every CLI as `PODA_DO_MANOS` in the turn environment; a model or a file of
 the project cannot turn it on. Without it, `edit`, `undo` and `test` answer in one sentence that the user can enable it with
 `/manos`. With it, `action: "edit"` replaces exact text once (`old` empty creates a file), keeps CRLF/LF and BOM, writes atomically
-inside the project with links/junctions and the parent resolved, and returns a short diff. There is no limit of lines per change
+inside the project with links/junctions and the parent resolved, and answers one line, `edited file:from-to (+n -m)`, without repeating
+the text just sent: that `file:from-to` is what `look` takes, for when the content is needed. There is no limit of lines per change
 or of changes per turn: running out half way would leave the project broken. It refuses `.git`, `.env*`, keys/credentials, `.idu`, `node_modules`, `dist`, lockfiles and config that runs code
 for other tools (`.claude`, `.mcp*`, `.husky`, `.github/workflows`, hooks), except `package.json` with a warning that `/pruebas`
 approvals may change; it also refuses a new secret, an `old` copied from redacted `look` output, a file changed between read and
