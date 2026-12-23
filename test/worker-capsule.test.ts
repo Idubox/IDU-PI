@@ -33,6 +33,30 @@ function makeSandbox(): { root: string; homeDir: string; iduHome: string; cleanu
 	};
 }
 
+test("the isolated Pi copy asks for session headers with Command Code, and only with it", () => {
+	const sb = makeSandbox();
+	try {
+		const providerIn = (runId: string, baseUrl: string): Record<string, unknown> => {
+			const capsule = prepareWorkerCapsule({
+				harness: "pi",
+				runId,
+				homeDir: sb.homeDir,
+				iduHome: sb.iduHome,
+				isolatePiAgentDir: true,
+				piAgentProviderConfig: { providerId: "seller", baseUrl, api: "openai-completions", apiKeyEnvVar: "SELLER_KEY", models: [{ id: "m" }] },
+			});
+			const dir = capsule.envOverrides.PI_CODING_AGENT_DIR;
+			assert.ok(dir);
+			return JSON.parse(readFileSync(join(dir, "models.json"), "utf8")).providers.seller;
+		};
+		assert.deepEqual(providerIn("run-pi-cc", "https://api.commandcode.ai/provider/v1").compat, { sendSessionAffinityHeaders: true });
+		assert.equal("compat" in providerIn("run-pi-other", "https://api.commandcode.ai.example.com/v1"), false);
+		assert.equal("compat" in providerIn("run-pi-bad", "not a url"), false);
+	} finally {
+		sb.cleanup();
+	}
+});
+
 test("Codex stock capsule (S0 and S1): --ignore-user-config, selective -c MCP, strips idu-pi, enforces read-only engram", () => {
 	const sb = makeSandbox();
 	try {

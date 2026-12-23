@@ -81,6 +81,14 @@ export interface PrepareWorkerCapsuleOptions {
 	};
 }
 
+function isCommandCodeUrl(url: string): boolean {
+	try {
+		return new URL(url).hostname === "api.commandcode.ai";
+	} catch {
+		return false;
+	}
+}
+
 export interface PreparedWorkerCapsule {
 	/** Ephemeral or session-scoped capsule directory under `<iduHome>/runtime/capsules/<id>`, when created. */
 	capsuleDir?: string;
@@ -1279,6 +1287,8 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 						baseUrl: pCfg.baseUrl,
 						api: pCfg.api,
 						apiKey: `$${pCfg.apiKeyEnvVar}`,
+						// Command Code answers 400 session_id_required without a session header since 2026-12-23; Pi sends its own only when told to.
+						...(isCommandCodeUrl(pCfg.baseUrl) ? { compat: { sendSessionAffinityHeaders: true } } : {}),
 						models: pCfg.models,
 					};
 				}
