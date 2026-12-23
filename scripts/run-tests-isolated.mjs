@@ -19,7 +19,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, readdirSync, existsSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -44,13 +44,24 @@ if (files.length === 0) {
 }
 
 const isolatedHome = mkdtempSync(join(tmpdir(), "idu-test-home-"));
+// The tests live under a temporary IDU_HOME, but the pilots' own Pi 1.10.0 stays in the
+// real one: pass that place explicitly and read only from it.
+const realIduHome = process.env.IDU_HOME || join(process.env.USERPROFILE || homedir(), ".idu");
+const pilotsPiPackage = join(
+	realIduHome,
+	"pi-pilots",
+	"1.10.0",
+	"node_modules",
+	"@earendil-works",
+	"pi-coding-agent",
+);
 
 // A fleet worker runs this suite with IDU_WORKER=true. Passing it through made
 // the tests that exercise the orchestrator-side MCP tools fail under the worker
 // guard, which pushed workers to clear IDU_WORKER themselves, and they must
 // never change it. Only the test child loses it; the worker's shell keeps it.
 // Windows env names are case-insensitive, so match the key that way.
-const testEnv = { ...process.env, IDU_HOME: isolatedHome };
+const testEnv = { ...process.env, IDU_HOME: isolatedHome, IDU_PI_PILOTS_PACKAGE_DIR: pilotsPiPackage };
 for (const key of Object.keys(testEnv)) {
 	if (key.toUpperCase() === "IDU_WORKER") delete testEnv[key];
 }

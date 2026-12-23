@@ -24,6 +24,15 @@ import {
 import { runDocker } from "../src/lab.js";
 import { OBSERVER_UNIT_FILES } from "./fixtures/poda-observer-units.js";
 import { podaDockerProbe } from "./poda-docker-probe.js";
+import { resolvePilotsPiPackageDir } from "../src/poda/pi-pilots.js";
+
+const pilotPiPackageDir = (() => {
+	try {
+		return resolvePilotsPiPackageDir();
+	} catch {
+		return "<PI_PACKAGE_DIR>";
+	}
+})();
 
 const AT = "2026-12-16T00:00:00.000Z";
 const usage = (newTokens: number): PodaProjectUsage => ({
@@ -258,7 +267,7 @@ test("the preparation script plans only the pending units, starts from the real 
 			"prepare", "--approved-revision", revision, "--checkpoint", join(root, "checkpoint"),
 			"--checkpoint-sha256", saved.manifestSha256, "--ledger", ledger, "--cap-gross", "1000000", "--cap-new", capNew,
 			"--operator", "operator-test", "--authorize", authorize, "--output", join(root, output),
-			"--pi-package", "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+			"--pi-package", pilotPiPackageDir,
 		);
 	const ledgerBefore = readFileSync(ledger, "utf8");
 	const ran = prepare("step-1", "300000");
@@ -313,7 +322,7 @@ test("the preparation script plans only the pending units, starts from the real 
 			"prepare", "--approved-revision", revision, "--checkpoint", join(root, checkpoint), "--checkpoint-sha256", sha,
 			"--ledger", ledger, "--cap-gross", "1000000", "--cap-new", "300000", "--operator", "operator-test", "--authorize", "STEP-2",
 			"--output", join(root, output), "--failed-mission-dir", missionDir, ...extra,
-			"--pi-package", "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+			"--pi-package", pilotPiPackageDir,
 		);
 	assert.match(again("step-4", "own", own.manifestSha256, "--diagnosis", "too many reads").stderr, /--plan-change/);
 	const reasons = ["--diagnosis", "too many reads", "--plan-change", "files listed first"];

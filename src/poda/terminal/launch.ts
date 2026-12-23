@@ -15,6 +15,7 @@ import { getIduHome } from "../../config-defaults.js";
 import { buildPodaV01DemoMission } from "../p07-5-mission-fixtures.js";
 import type { PodaV01MissionSpec } from "../p07-5-mission-runtime.js";
 import { podaMissionSandboxAvailable } from "../sandbox/windows-sandbox.js";
+import { resolvePilotsPiPackageDir } from "../pi-pilots.js";
 import type { PodaPreparedMission, PodaTerminalEvent } from "./model.js";
 
 /** Folder of this copy of PODA: `dist/src/poda/terminal` is four levels below. */
@@ -89,7 +90,7 @@ const stamp = (): string => new Date().toISOString().replace(/\D/g, "").slice(0,
 
 /** A scripted mission: real isolation (PODA's sandbox where it exists, Docker otherwise), real Pi and real checks, with no model and no key. */
 export function preparePodaRehearsal(home = join(getIduHome(), "poda")): { readonly missionId: string; readonly args: readonly string[] } {
-	const piPackageDir = process.env.PODA_PI_PACKAGE_DIR ?? join(process.env.APPDATA ?? "", "npm", "node_modules", "@earendil-works", "pi-coding-agent");
+	const piPackageDir = process.env.PODA_PI_PACKAGE_DIR ?? resolvePilotsPiPackageDir();
 	if (!existsSync(piPackageDir)) throw new Error(`Falta Pi en ${piPackageDir}`);
 	const root = join(home, "terminal", "rehearsals");
 	mkdirSync(root, { recursive: true });

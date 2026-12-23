@@ -9,19 +9,20 @@ import type { PodaBrokerScriptStep } from "../src/poda/p07-5-operational-broker.
 import { PodaSandboxPiExecutor } from "../src/poda/p07-5-sandbox-pi-executor.js";
 import { writePodaSandboxNode } from "../src/poda/sandbox/sandbox-node.js";
 import { podaSandboxAvailable, podaSandboxShell } from "../src/poda/sandbox/windows-sandbox.js";
+import { resolvePilotsPiPackageDir } from "../src/poda/pi-pilots.js";
 import type { PodaExecutorPlan } from "../src/poda/types.js";
 
 const model = "deepseek/deepseek-v4.1-flash";
 const sandbox = process.platform === "win32" && podaSandboxAvailable() && podaSandboxShell() !== null;
 
-/** The installed Pi package, wherever npm keeps it on this machine; null when Pi is not installed. */
+/** The pilots' Pi 1.10 package; null when neither the pilots' copy nor a global 1.10.0 is there. */
 function piPackage(): string | null {
 	if (process.platform !== "win32") return null;
-	const root = spawnSync("npm.cmd", ["root", "-g"], { encoding: "utf8", shell: true, timeout: 30_000 });
-	const dir = join((root.stdout ?? "").trim(), "@earendil-works", "pi-coding-agent");
-	if (root.status !== 0 || !existsSync(join(dir, "package.json"))) return null;
-	const version = (JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as { version?: string }).version;
-	return version === "1.10.0" ? dir : null;
+	try {
+		return resolvePilotsPiPackageDir();
+	} catch {
+		return null;
+	}
 }
 
 const pi = sandbox ? piPackage() : null;

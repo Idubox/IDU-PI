@@ -10,6 +10,15 @@ import {
 	PODA_OBSERVER_WORKSPACE_PLAN,
 	buildPodaObserverFirstMissionSpec,
 } from "../src/poda/p07-5-first-mission.js";
+import { resolvePilotsPiPackageDir } from "../src/poda/pi-pilots.js";
+
+const pilotPiPackageDir = (() => {
+	try {
+		return resolvePilotsPiPackageDir();
+	} catch {
+		return "<PI_PACKAGE_DIR>";
+	}
+})();
 
 const spec = buildPodaObserverFirstMissionSpec({
 	verifierRepoRoot: process.cwd(),
@@ -20,7 +29,7 @@ const spec = buildPodaObserverFirstMissionSpec({
 	observerAcceptanceArtifactPath: "src/poda/verifier/p07-5-observer-acceptance.cjs",
 	observerWorkerArtifactPath: "src/poda/verifier/p07-5-observer-candidate-worker.cjs",
 	observerObservationArtifactPath: "src/poda/verifier/p07-5-observer-observation.cjs",
-	piPackageDir: "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+	piPackageDir: pilotPiPackageDir,
 	dependencySourceDir: join(process.cwd(), "node_modules"),
 	workspaceSourceDir: process.cwd(),
 	operatorId: "operator-test",

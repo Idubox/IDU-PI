@@ -30,6 +30,7 @@ import {
 	type P043ACommandCodeBillingCheck,
 	type P043AModalityMode,
 } from "./p04-3-a-pilot.js";
+import { resolvePilotsPiPackageDir } from "./pi-pilots.js";
 import { EXPLICIT_LIVE_AUTH_TOKEN, PiRealStockExecutorAdapter } from "./real-executor.js";
 import {
 	assertShadowPredictionFrozenAndValid,
@@ -254,22 +255,33 @@ export async function runP043A2PiPreflight(deps: P043A2PiPreflightDeps = {}): Pr
 	const capturedAt = new Date().toISOString();
 	const blockingReasons: string[] = [];
 
+	let piProbeError: string | null = null;
 	const piCliVersion = deps.getPiVersion
 		? deps.getPiVersion()
 		: (() => {
 				try {
-					const r = spawnSync("pi", ["--version"], {
+					const piPackageDir = resolvePilotsPiPackageDir();
+					const pkg = JSON.parse(readFileSync(join(piPackageDir, "package.json"), "utf8")) as {
+						bin?: { pi?: string };
+					};
+					const entry = join(piPackageDir, pkg.bin?.pi ?? "dist/bundle/cli.js");
+					const r = spawnSync(process.execPath, [entry, "--version"], {
 						encoding: "utf8",
 						timeout: 8000,
-						shell: process.platform === "win32",
+						shell: false,
 					});
-					return r.status === 0 ? r.stdout.trim() : null;
-				} catch {
+					return r.status === 0 ? (r.stdout ?? "").trim() || null : null;
+				} catch (err) {
+					piProbeError = err instanceof Error ? err.message : String(err);
 					return null;
 				}
 			})();
 	if (!piCliVersion) {
-		blockingReasons.push("Pi CLI (`pi --version`) unavailable.");
+		blockingReasons.push(
+			piProbeError
+				? `Pi CLI (\`pi --version\`) unavailable. ${piProbeError}`
+				: "Pi CLI (`pi --version`) unavailable.",
+		);
 	}
 
 	const defaultFetch = async (

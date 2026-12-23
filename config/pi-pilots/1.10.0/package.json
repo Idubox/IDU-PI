@@ -1,0 +1,9 @@
+{
+  "name": "idu-pi-pilots-1.10.0",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pinned Pi 1.10.0 for PODA isolated pilots (see scripts/install-pi-pilots.mjs)",
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0"
+  }
+}

@@ -43,34 +43,43 @@ import {
 } from "../src/poda/stores.js";
 import type { PodaOperationalState } from "../src/poda/types.js";
 import { cleanupWorkerCapsule, prepareWorkerCapsule } from "../src/worker-capsule.js";
+import { resolvePilotsPiPackageDir } from "../src/poda/pi-pilots.js";
 
 function makeTempDir(prefix: string): string {
 	return mkdtempSync(join(tmpdir(), prefix));
 }
 
-function resolveInstalledPiDistRoot(): string | null {
-	const candidates = [
-		join(process.env.APPDATA ?? "", "npm", "node_modules", "@earendil-works", "pi-coding-agent", "dist"),
-		"/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist",
-	];
-	for (const c of candidates) {
-		if (c && existsSync(join(c, "core", "session-manager.js"))) return c;
+function resolveInstalledPiPackageRoot(): string | null {
+	try {
+		const dir = resolvePilotsPiPackageDir();
+		return existsSync(join(dir, "dist", "core", "session-manager.js")) ? dir : null;
+	} catch {
+		return null;
 	}
-	return null;
+}
+
+function resolveInstalledPiDistRoot(): string | null {
+	const root = resolveInstalledPiPackageRoot();
+	return root ? join(root, "dist") : null;
+}
+
+function pilotPiEntry(packageRoot: string): string {
+	const pkg = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")) as { bin?: { pi?: string } };
+	return join(packageRoot, pkg.bin?.pi ?? "dist/bundle/cli.js");
 }
 
 test("P05.1 Section 1: Installed Pi v1.10.0 SessionManager --session-dir continuity, native ID separation, and mutable resume args", async (t) => {
-	const piDist = resolveInstalledPiDistRoot();
-	if (!piDist) {
+	const piRoot = resolveInstalledPiPackageRoot();
+	if (!piRoot) {
 		t.skip("Installed @earendil-works/pi-coding-agent dist not present in test environment");
 		return;
 	}
+	const piDist = join(piRoot, "dist");
 	const root = makeTempDir("poda-p051-pi-sm-");
 	try {
-		const verOut = spawnSync("pi", ["--version"], {
+		const verOut = spawnSync(process.execPath, [pilotPiEntry(piRoot), "--version"], {
 			encoding: "utf8",
 			timeout: 8000,
-			shell: process.platform === "win32",
 		});
 		assert.equal(verOut.status, 0);
 		assert.match(verOut.stdout.trim(), /^1\.10\.0\b/);

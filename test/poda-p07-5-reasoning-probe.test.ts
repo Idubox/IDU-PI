@@ -11,6 +11,15 @@ import {
 	PODA_REASONING_PROBE_MISSION_ID,
 	PODA_REASONING_WRITE_PROBE_ACCEPTANCE_SCRIPT,
 } from "../src/poda/p07-5-first-mission.js";
+import { resolvePilotsPiPackageDir } from "../src/poda/pi-pilots.js";
+
+const pilotPiPackageDir = (() => {
+	try {
+		return resolvePilotsPiPackageDir();
+	} catch {
+		return "<PI_PACKAGE_DIR>";
+	}
+})();
 
 function sha256(value: Buffer | string): string {
 	return createHash("sha256").update(value).digest("hex");
@@ -35,7 +44,7 @@ test("Phase G independent D0 probe mission has programming acceptance, reduced e
 		approvedRevisionSha: "a".repeat(40),
 		candidateExecutorArtifactPath: "src/poda/verifier/p07-5-candidate-executor.cjs",
 		evaluatorArtifactPath: "src/poda/verifier/p07-5-protected-evaluator.cjs",
-		piPackageDir: "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+		piPackageDir: pilotPiPackageDir,
 		workspaceSourceDir: workspace,
 		operatorId: "operator-probe",
 		authorizationReference: "P07.5-REASONING-PROBE",
@@ -120,7 +129,7 @@ test("Phase G low reasoning effort probe keeps endpoint acceptance unknown witho
 		approvedRevisionSha: "b".repeat(40),
 		candidateExecutorArtifactPath: "src/poda/verifier/p07-5-candidate-executor.cjs",
 		evaluatorArtifactPath: "src/poda/verifier/p07-5-protected-evaluator.cjs",
-		piPackageDir: "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+		piPackageDir: pilotPiPackageDir,
 		workspaceSourceDir: workspace,
 		operatorId: "operator-probe-low",
 		authorizationReference: "P07.5-REASONING-PROBE-LOW",
@@ -154,7 +163,7 @@ test("Phase G prepare-reasoning-probe writes inactive operator-linked mission, a
 			"--source",
 			process.cwd(),
 			"--pi-package",
-			"C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+			pilotPiPackageDir,
 			"--operator",
 			"operator-probe-prepare",
 			"--authorize",

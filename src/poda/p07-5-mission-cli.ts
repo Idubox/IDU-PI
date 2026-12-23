@@ -53,7 +53,19 @@ import {
 	createCommandCodeQuotaReaderFromKey,
 } from "./p05-1-continuity-pilot.js";
 import type { P051CommandCodeBillingGateResult } from "./p05-1-continuity-pilot.js";
+import { resolvePilotsPiPackageDir } from "./pi-pilots.js";
 import type { QuotaSnapshot } from "../types.js";
+
+/** `--pi-package` wins; otherwise the pilots' own Pi 1.10.0, or the inactive-plan placeholder. */
+function pilotsPiPackageOption(args: string[]): string {
+	const explicit = getOpt(args, "--pi-package");
+	if (explicit) return explicit;
+	try {
+		return resolvePilotsPiPackageDir();
+	} catch {
+		return "<PI_PACKAGE_DIR>";
+	}
+}
 
 /**
  * Where a prepared mission runs: `--isolation docker|poda-sandbox`. By default PODA's own sandbox, wherever it is
@@ -409,13 +421,7 @@ function prepareFirstMission(args: string[]): number {
 	}
 	const planFile = join(outputDir, "poda-first-selfdev-readonly-observer.plan.json");
 	const missionFile = join(outputDir, "poda-first-selfdev-readonly-observer.mission.json");
-	const appData = process.env.APPDATA ?? "";
-	const detectedPiPackage = appData
-		? join(appData, "npm", "node_modules", "@earendil-works", "pi-coding-agent")
-		: "";
-	const piPackageDir =
-		getOpt(args, "--pi-package")
-		?? (detectedPiPackage && existsSync(detectedPiPackage) ? detectedPiPackage : "<PI_PACKAGE_DIR>");
+	const piPackageDir = pilotsPiPackageOption(args);
 	const dependencySourceDir = resolve(getOpt(args, "--dependencies") ?? join(sourceRepo, "node_modules"));
 	const operatorId = getOpt(args, "--operator")?.trim() || "PENDING_OPERATOR";
 	const authorizationReference = getOpt(args, "--authorize")?.trim() || "PENDING_AUTHORIZATION";
@@ -646,13 +652,7 @@ function prepareMinimalLiveMission(args: string[]): number {
 		console.error("prepare-live requires --approved-revision <sha> for the protected verifier artifacts");
 		return 2;
 	}
-	const appData = process.env.APPDATA ?? "";
-	const detectedPiPackage = appData
-		? join(appData, "npm", "node_modules", "@earendil-works", "pi-coding-agent")
-		: "";
-	const piPackageDir =
-		getOpt(args, "--pi-package")
-		?? (detectedPiPackage && existsSync(detectedPiPackage) ? detectedPiPackage : "<PI_PACKAGE_DIR>");
+	const piPackageDir = pilotsPiPackageOption(args);
 	const workspace = join(outputDir, "live-workspace");
 	mkdirSync(workspace, { recursive: true });
 	const nonce = randomBytes(8).toString("hex");
@@ -757,15 +757,7 @@ function prepareReasoningProbeMission(args: string[]): number {
 		"PODA independent D0 reasoning/write probe workspace. Only temperature.mjs is authorized. Synthetic data only.\n",
 		"utf8",
 	);
-	const appData = process.env.APPDATA ?? "";
-	const detectedPiPackage = appData
-		? join(appData, "npm", "node_modules", "@earendil-works", "pi-coding-agent")
-		: "";
-	const piPackageDir =
-		getOpt(args, "--pi-package") ??
-		(detectedPiPackage && existsSync(detectedPiPackage)
-			? detectedPiPackage
-			: "<PI_PACKAGE_DIR>");
+	const piPackageDir = pilotsPiPackageOption(args);
 	const spec = withIsolation(isolation, buildPodaReasoningWriteProbeMissionSpec({
 		verifierRepoRoot: verifierRepo,
 		approvedRevisionRef: approvedRevision,
@@ -906,15 +898,7 @@ function prepareContinuityProbeMission(args: string[]): number {
 	const operatorLinked =
 		operatorId !== "PENDING_OPERATOR" &&
 		authorizationReference !== "PENDING_AUTHORIZATION";
-	const appData = process.env.APPDATA ?? "";
-	const detectedPiPackage = appData
-		? join(appData, "npm", "node_modules", "@earendil-works", "pi-coding-agent")
-		: "";
-	const piPackageDir =
-		getOpt(args, "--pi-package") ??
-		(detectedPiPackage && existsSync(detectedPiPackage)
-			? detectedPiPackage
-			: "<PI_PACKAGE_DIR>");
+	const piPackageDir = pilotsPiPackageOption(args);
 	const spec = withIsolation(isolation, buildPodaEconomicContinuityProbeMissionSpec({
 		verifierRepoRoot: verifierRepo,
 		approvedRevisionRef: approvedRevision,

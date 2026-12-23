@@ -9,6 +9,7 @@ import { spawnSync } from "node:child_process";
 import { buildPodaMinimalLiveMissionSpec } from "../src/poda/p07-5-first-mission.js";
 import { aggregatePodaPiUsage } from "../src/poda/p07-5-docker-pi-executor.js";
 import { derivePodaNegativeProbePassed } from "../src/poda/p07-5-two-phase-verifier.js";
+import { resolvePilotsPiPackageDir } from "../src/poda/pi-pilots.js";
 
 const require = createRequire(import.meta.url);
 
@@ -24,7 +25,13 @@ function liveSpec(nonce = "00bf6555abd1f975") {
 		approvedRevisionSha: "453e15ef170deb51aa431f16d5df7060825660f2",
 		candidateExecutorArtifactPath: "src/poda/verifier/p07-5-candidate-executor.cjs",
 		evaluatorArtifactPath: "src/poda/verifier/p07-5-protected-evaluator.cjs",
-		piPackageDir: "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+		piPackageDir: (() => {
+			try {
+				return resolvePilotsPiPackageDir();
+			} catch {
+				return "<PI_PACKAGE_DIR>";
+			}
+		})(),
 		workspaceSourceDir: workspace,
 		nonce,
 		operatorId: "operator",

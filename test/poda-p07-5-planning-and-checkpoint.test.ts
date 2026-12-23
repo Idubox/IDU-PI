@@ -26,6 +26,15 @@ import {
 	materializePodaUntrustedCandidateCheckpoint,
 	validatePodaUntrustedCandidateCheckpoint,
 } from "../src/poda/p07-5-untrusted-candidate-checkpoint.js";
+import { resolvePilotsPiPackageDir } from "../src/poda/pi-pilots.js";
+
+const pilotPiPackageDir = (() => {
+	try {
+		return resolvePilotsPiPackageDir();
+	} catch {
+		return "<PI_PACKAGE_DIR>";
+	}
+})();
 
 test("incremental planning partial criteria are evaluated separately from final acceptance and reject path escape", () => {
 	const workspace = mkdtempSync(join(tmpdir(), "poda-partial-criteria-"));
@@ -238,7 +247,7 @@ test("prepare-continuity-probe prepares one small inactive reduced-budget econom
 			"--source",
 			process.cwd(),
 			"--pi-package",
-			"C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+			pilotPiPackageDir,
 			"--operator",
 			"operator-continuity-prepare",
 			"--authorize",
@@ -394,7 +403,7 @@ test("observer prepare accepts --r5-checkpoint, materializes the untrusted candi
 			"--dependencies",
 			join(process.cwd(), "node_modules"),
 			"--pi-package",
-			"C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+			pilotPiPackageDir,
 			"--operator",
 			"operator-r6-test",
 			"--authorize",
@@ -467,7 +476,7 @@ test("observer prepare accepts --r5-checkpoint, materializes the untrusted candi
 			"--dependencies",
 			join(process.cwd(), "node_modules"),
 			"--pi-package",
-			"C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+			pilotPiPackageDir,
 			"--r5-checkpoint",
 			badCheckpointDir,
 			"--output",

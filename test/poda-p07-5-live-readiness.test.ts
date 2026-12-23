@@ -35,6 +35,15 @@ import { validatePodaMissionContract } from "../src/poda/poda-mission-contract.j
 import { runDocker } from "../src/lab.js";
 import type { QuotaSnapshot } from "../src/types.js";
 import { podaDockerProbe } from "./poda-docker-probe.js";
+import { resolvePilotsPiPackageDir } from "../src/poda/pi-pilots.js";
+
+const pilotPiPackageDir = (() => {
+	try {
+		return resolvePilotsPiPackageDir();
+	} catch {
+		return "<PI_PACKAGE_DIR>";
+	}
+})();
 
 const require = createRequire(import.meta.url);
 
@@ -98,7 +107,7 @@ function liveSpec() {
 		approvedRevisionSha: verifier.sha,
 		candidateExecutorArtifactPath: "src/poda/verifier/p07-5-candidate-executor.cjs",
 		evaluatorArtifactPath: "src/poda/verifier/p07-5-protected-evaluator.cjs",
-		piPackageDir: "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+		piPackageDir: pilotPiPackageDir,
 		workspaceSourceDir: workspace,
 		nonce: "test-nonce-0001",
 		operatorId: "operator-test",
@@ -275,7 +284,7 @@ test("P07.5 first mission contract is executable in shape but inactive, and the 
 		observerAcceptanceArtifactPath: "src/poda/verifier/p07-5-observer-acceptance.cjs",
 		observerWorkerArtifactPath: "src/poda/verifier/p07-5-observer-candidate-worker.cjs",
 		observerObservationArtifactPath: "src/poda/verifier/p07-5-observer-observation.cjs",
-		piPackageDir: "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+		piPackageDir: pilotPiPackageDir,
 		dependencySourceDir: join(process.cwd(), "node_modules"),
 		workspaceSourceDir: workspace,
 		operatorId: "operator-test",
@@ -327,7 +336,7 @@ test("P07.5 observer mission prepare aligns copied docs/allowlist and verificati
 			"--dependencies",
 			join(process.cwd(), "node_modules"),
 			"--pi-package",
-			"C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+			pilotPiPackageDir,
 			"--output",
 			output,
 			"--json",
@@ -527,7 +536,7 @@ test("H09 observer prepare links operator/authorization, emits activation templa
 			"--dependencies",
 			join(process.cwd(), "node_modules"),
 			"--pi-package",
-			"C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+			pilotPiPackageDir,
 			"--operator",
 			"operator-h09",
 			"--authorize",

@@ -9,6 +9,15 @@ import {
 } from "../src/poda/p07-5-first-mission.js";
 import { readPodaWorkingContext } from "../src/poda/p07-5-working-context.js";
 import { OBSERVER_UNIT_FILES } from "./fixtures/poda-observer-units.js";
+import { resolvePilotsPiPackageDir } from "../src/poda/pi-pilots.js";
+
+const pilotPiPackageDir = (() => {
+	try {
+		return resolvePilotsPiPackageDir();
+	} catch {
+		return "<PI_PACKAGE_DIR>";
+	}
+})();
 
 test("observer work-unit read ranges stay anchored to the real contract files", () => {
 	for (const [name, range] of Object.entries(PODA_OBSERVER_READ_RANGES)) {
@@ -33,7 +42,7 @@ const observerSpec = () =>
 		observerAcceptanceArtifactPath: "src/poda/verifier/p07-5-observer-acceptance.cjs",
 		observerWorkerArtifactPath: "src/poda/verifier/p07-5-observer-candidate-worker.cjs",
 		observerObservationArtifactPath: "src/poda/verifier/p07-5-observer-observation.cjs",
-		piPackageDir: "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+		piPackageDir: pilotPiPackageDir,
 		dependencySourceDir: join(process.cwd(), "node_modules"),
 		workspaceSourceDir: process.cwd(),
 		operatorId: "operator-test",
