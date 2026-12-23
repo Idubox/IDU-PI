@@ -217,6 +217,20 @@ test("the installed OpenCode keeps a read-only worker read-only and reading in a
 	assert.deepEqual(blockingChecks(report), []);
 });
 
+test("the installed Codex reads and still cannot write in read-only mode", async (t) => {
+	const probe = spawnSync(process.platform === "win32" ? "where" : "which", ["codex"], { encoding: "utf8", windowsHide: true });
+	if (probe.status !== 0) {
+		t.skip("codex CLI not installed on this runner");
+		return;
+	}
+	const report = await checkCliCapabilities("codex");
+	const byId = new Map(report.checks.map((check) => [check.id, check]));
+	assert.equal(byId.get("read")?.state, "ok", JSON.stringify(report.checks));
+	assert.equal(byId.get("readonly")?.state, "ok", JSON.stringify(report.checks));
+	assert.equal(byId.get("tools")?.state, "ok", JSON.stringify(report.checks));
+	assert.deepEqual(blockingChecks(report), []);
+});
+
 test("figures that this version gives wrong are left unknown, and only those", () => {
 	const { dir, cleanup } = folder();
 	try {

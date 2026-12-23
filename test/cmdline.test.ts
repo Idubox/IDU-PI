@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { resolveWindowsShim, unwrapCmdExecutable } from "../src/cmdline.js";
+import { buildWorkerArgs, resolveWindowsShim, unwrapCmdExecutable } from "../src/cmdline.js";
+import { DEFAULT_CONFIG } from "../src/config-defaults.js";
+import type { IduProfile } from "../src/types.js";
 import { spawnSync } from "node:child_process";
 
 // These cases build their own PATH entry instead of trusting whichever npm
@@ -143,6 +145,30 @@ test("Windows npm-style variable shim resolves its literal SET script and forwar
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("read-only Codex keeps approval off and the Windows sandbox; resume sets read-only without -s", () => {
+	const hasPair = (args: string[], flag: string, value: string): boolean => args.some((arg, index) => arg === flag && args[index + 1] === value);
+	const profile: IduProfile = { harness: "codex", model: "gpt-6.3-astra", permissions: "read-only" };
+	const fresh = buildWorkerArgs(profile, "inspect", [], DEFAULT_CONFIG, { stock: true }).args;
+	assert.deepEqual(fresh.slice(0, 5), ["exec", "--json", "--skip-git-repo-check", "-s", "read-only"]);
+	assert.ok(hasPair(fresh, "-c", 'approval_policy="never"'));
+	assert.equal(hasPair(fresh, "-c", 'windows.sandbox="mxc"'), process.platform === "win32");
+
+	for (const options of [
+		{ isResumed: true, nativeSessionId: "0195a0e0-0000-7000-8000-000000000001", sessionId: "0195a0e0-0000-7000-8000-000000000001" },
+		{ fork: true, parentNativeSessionId: "0195a0e0-0000-7000-8000-000000000001" },
+	]) {
+		const resumed = buildWorkerArgs(profile, "more", [], DEFAULT_CONFIG, { stock: true, ...options }).args;
+		assert.equal(resumed.includes("-s"), false, "resume/fork do not take -s");
+		assert.ok(hasPair(resumed, "-c", 'sandbox_mode="read-only"'));
+		assert.ok(hasPair(resumed, "-c", 'approval_policy="never"'));
+		assert.equal(hasPair(resumed, "-c", 'windows.sandbox="mxc"'), process.platform === "win32");
+	}
+
+	const writing = buildWorkerArgs({ ...profile, permissions: "workspace" }, "write", [], DEFAULT_CONFIG, { stock: true }).args;
+	assert.ok(writing.includes("--dangerously-bypass-approvals-and-sandbox"));
+	assert.equal(writing.includes('approval_policy="never"'), false);
 });
 
 test("Windows variable shim without a matching literal SET target is still refused", () => {

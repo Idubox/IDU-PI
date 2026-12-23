@@ -409,9 +409,19 @@ export function buildWorkerArgs(
 			args.push("--json", "--skip-git-repo-check");
 			if (hasWorkspacePermissions(profile)) {
 				args.push("--dangerously-bypass-approvals-and-sandbox");
-			} else if (!isFork && !isResume) {
-				// `codex exec resume/fork` do not accept `-s`; only initial `exec` takes it.
-				args.push("-s", "read-only");
+			} else {
+				if (!isFork && !isResume) {
+					// `codex exec resume/fork` do not accept `-s`; only initial `exec` takes it.
+					args.push("-s", "read-only");
+				} else {
+					args.push("-c", 'sandbox_mode="read-only"');
+				}
+				// Codex 0.180 asks a human or rejects reads when approval/windows sandbox config is missing;
+				// --ignore-user-config drops the user's `windows.sandbox = "mxc"`.
+				args.push("-c", 'approval_policy="never"');
+				if (process.platform === "win32") {
+					args.push("-c", 'windows.sandbox="mxc"');
+				}
 			}
 			if (profile.provider === "nan") {
 				args.push(
