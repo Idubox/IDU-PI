@@ -235,8 +235,8 @@ waits for the user.
 
 `idu-pi updates --check [cli ...] [--json]` runs an installed CLI (Pi, Gentle Shell, OpenCode, Codex, Claude Code or Qwen) with the same
 command line and clean settings PODA uses, against a fake provider on this machine: a temporary home, a fake key and no way out to the
-network. No model is called. It takes from 2 to 21 s and says `ok`, `failed` or `unknown` for: start, answer, tools, resume, readonly,
-stop, tokens, cost, session id, isolation and MCP. Code: `src/cli-capabilities.ts` and `src/fake-provider.ts`.
+network. No model is called. It takes from 2 to 21 s and says `ok`, `failed` or `unknown` for: start, answer, tools, resume, read
+(an agent that may only read can read), readonly (and cannot write), stop, tokens, cost, session id, isolation and MCP. Code: `src/cli-capabilities.ts` and `src/fake-provider.ts`.
 
 PODA runs it by itself only before the first agent of a CLI whose file, version or PODA contract changed (`src/cli-changed.ts`). Nothing
 runs at start. The result is kept in `<IDU_HOME>/cli-capabilities.json` and used until one of those three changes again.

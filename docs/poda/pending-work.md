@@ -16,11 +16,26 @@ Registrados el 2026-12-23. Cada uno se aborda por separado y ninguno está empez
 
 | Hallazgo | Qué falta |
 | --- | --- |
-| OpenCode no impone el modo de solo lectura | Un agente de OpenCode que solo debe leer puede escribir: lo frenan sus instrucciones, no la CLI. Estudiar `permission: deny` en su configuración limpia. `updates --check` lo muestra como `unknown`. |
+| OpenCode no imponía el modo de solo lectura | Resuelto: todo está denegado salvo leer, buscar y los MCP que se le entregan, y la configuración del proyecto no se carga. Pierde la consola, los subagentes y la web; recibe el contexto de git desde PODA. De un MCP entregado se confía en que solo lea. `updates --check` lo prueba con la CLI real. |
+| Codex 0.180.0 no podía leer en solo lectura | Resuelto con `approval_policy="never"` y, en Windows, `windows.sandbox="mxc"`. Probado solo con esa versión y en Windows 11. La opción del esfuerzo que usa PODA sale como obsoleta: pasar a `--effort` cuando no haga falta la anterior. |
 | Los pilotos aislados exigen Pi 1.10.0 exacto | Resuelto: tienen su propia copia en `<IDU_HOME>/pi-pilots/1.10.0`, instalada sin tocar el Pi global con `node scripts/install-pi-pilots.mjs` desde `config/pi-pilots/1.10.0/`. Las pruebas usan esa copia y el Pi global 1.11.0 sigue igual para los agentes normales. En una máquina nueva hay que ejecutar primero el instalador. |
-| Qwen Code 0.14.5 no termina una tarea con Node 26 | La 0.31.0 sí, pero no reanuda la sesión que PODA le pide y sus tokens no cuadran con los enviados. Adaptar PODA antes de actualizar. Ningún agente de la flota la usa. |
+| Qwen Code 0.14.5 no termina una tarea con Node 26 | La 0.31.0 sí, pero no reanuda la sesión que PODA le pide y sus tokens no cuadran con los enviados. Adaptar PODA antes de actualizar. Ningún agente de la flota la usa. La vista de actualizaciones la muestra como no operativa. |
 | Cuotas, modelos de la cuenta y sandbox real de cada proveedor | La comprobación local no los cubre: necesitan la cuenta real. |
 | Actualizaciones automáticas | Siguen desactivadas hasta evaluar la fiabilidad de la comprobación local. |
+| Precio de cada ejecución | Propuesta en `spend-telemetry.md`: guardar la tarifa usada. Espera aprobación; hoy las estimaciones antiguas cambian si cambian los precios. |
+| El agente que se ve al esperar tras un cambio de suplente | Si un agente no arranca y entra otro, `wait` sigue mostrando el primero hasta que termina. |
+
+## Rendimiento
+
+Hecho y medido en `performance-2026-12.md`. Por orden de impacto esperado, queda:
+
+1. Las pruebas de la sandbox copian `node.exe` (95 MB) varias veces por corrida: casi 1 GB que Defender analiza.
+2. Una predicción de recursos lanza entre 7 y 17 veces `git`.
+3. Al terminar cada delegación, un PowerShell lista todos los procesos.
+4. La comprobación de actualizaciones se repite cada 60 s mientras falla.
+5. El registro de una sesión activa se reescribe cada 10 s, y la cola de su log se vuelve a leer.
+6. La lectura de cuota descifra credenciales con una llamada que bloquea la pantalla.
+7. El proceso que acompaña a un agente no comprueba si PODA sigue abierta: puede dejar huérfanos.
 
 ## Comprobaciones de Command Code con una solicitud real
 
