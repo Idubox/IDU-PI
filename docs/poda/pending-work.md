@@ -26,15 +26,12 @@ Registrados el 2026-12-23. Cada uno se aborda por separado y ninguno está empez
 
 ## Rendimiento
 
-Hecho y medido en `performance-2026-12.md`. Por orden de impacto esperado, queda:
+Hecho y medido en `performance-2026-12.md`, también la segunda etapa. Queda:
 
-1. Las pruebas de la sandbox copian `node.exe` (95 MB) varias veces por corrida: casi 1 GB que Defender analiza.
-2. Una predicción de recursos lanza entre 7 y 17 veces `git`.
-3. Al terminar cada delegación, un PowerShell lista todos los procesos.
-4. La comprobación de actualizaciones se repite cada 60 s mientras falla.
-5. El registro de una sesión activa se reescribe cada 10 s, y la cola de su log se vuelve a leer.
-6. La lectura de cuota descifra credenciales con una llamada que bloquea la pantalla.
-7. El proceso que acompaña a un agente no comprueba si PODA sigue abierta: puede dejar huérfanos.
+1. El registro de una sesión activa se reescribe cada 10 s, y la cola de su log se vuelve a leer.
+2. Un Job Object de Windows por ejecución, para garantizar que al pararla no sobreviva nada. Los límites actuales están en ese documento.
+3. Las carpetas `idu-*` y `poda-*` que las pruebas dejaron en la carpeta temporal de Windows: 42 158 y unos 7,5 GB el 2026-12-23. Las corridas nuevas ya no las acumulan. Borrarlas con PODA y los agentes cerrados.
+4. La mochila, las claves y el estado de actualizaciones reemplazan su archivo sin reintentar si Windows lo tiene ocupado. Dan un error, no pierden nada en silencio.
 
 ## Comprobaciones de Command Code con una solicitud real
 

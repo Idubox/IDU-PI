@@ -79,4 +79,11 @@ Rama `feat/poda-turn-ledger`, mismo entorno limpio descrito arriba (sin variable
 
 No era lentitud: con 8 s de margen en lugar de 4 fallaba igual. La prueba mataba el árbol 300 ms después de arrancarlo, cuando `npm` todavía creaba sus hijos; un proceso nacido mientras `taskkill` recorre el árbol se escapa y mantiene abierta la salida, así que el aviso `stop not confirmed` era cierto. Falló 3 de 3 suites seguidas; la prueba espera ahora 5 s, con el árbol completo, y la suite siguiente pasó: 2043 tests, 1970 pasan, 0 fallan, 73 omitidos.
 
-Queda como límite conocido: parar una prueba en su primer segundo puede dejar vivo un proceso suyo. PODA lo dice y lo sigue intentando.
+Resuelto después en el código, no en la prueba: parar vuelve a mirar el árbol hasta que no aparece nada nuevo, y la prueba para otra vez a los 300 ms.
+
+## Fallos intermitentes con la máquina cargada (2026-12-23)
+
+- `poda-manos` «edits have no quota» y `poda-terminal` «project memory keeps 20 full messages»: Windows tenía el archivo abierto en el momento de reemplazarlo. Era un fallo de PODA, que perdía la edición o el turno. Ahora se reintenta.
+- `poda-p03-1-offline` «Defect #4» (`Postflight PS stderr`): una vez en una suite; pasa 3 de 3 sola. Sin causa probada.
+- `poda-p07-5-reservation-model` «a broker that dies with a request in flight»: una vez, con `--test-concurrency=6`. Sin causa probada.
+- `lightweight-core` · OpenCode `--standalone debug config`: sigue fallando solo dentro de un worker de PODA, por el entorno que hereda.

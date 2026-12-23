@@ -83,12 +83,56 @@ Defender (`MsMpEng`) y Windows Search (`SearchIndexer`) suben a la vez que la su
 
 Vigilancia de la carpeta temporal del sistema y de `~/.idu` durante la corrida completa (2035 pruebas, 1962 aprobadas, 73 omitidas, 0 falladas, 186 s): unas 8391 creaciones y 958 MB en la carpeta temporal, dominadas por copias de `node.exe` de 95 MB que hacen las pruebas de la sandbox (varias copias por corrida) y por `typescript` en las verificaciones; en `~/.idu` solo 10 archivos y 44 KB (sesión y algunos archivos de pruebas). Los archivos que se crean y borran entre dos eventos pueden faltar en el conteo.
 
+## Segunda etapa: estabilidad y latencia (2026-12-23)
+
+Mismo equipo. Ninguna medida llamó a un modelo.
+
+| Medida | Antes | Después |
+| --- | ---: | ---: |
+| Parar una ejecución que está creando procesos: intentos con supervivientes | 15 de 15 (41 procesos) | 0 de 15 |
+| Parar esa ejecución, mediana / máx | 144 / 181 ms | 1124 / 1291 ms |
+| Parar un árbol quieto de 3 procesos, mediana | 117 ms | 771 ms |
+| Comprobación al terminar una delegación sin servidores de lenguaje | 2275 ms, 1,58 s de CPU | 482 ms, 0,09 s de CPU |
+| Pantalla detenida al abrir una clave para leer la cuota | 251 a 271 ms | 16 a 22 ms |
+| Comprobaciones de actualizaciones en 24 h sin red | 1440 | 12 |
+| Predicción de archivos: procesos de git | 6 a 17 | 5 |
+| Predicción de archivos, mediana / p95 | 988 / 1449 ms | 371 / 585 ms |
+| Memoria con un grupo abierto de 800 acciones | 135 MB | 15 MB |
+| Reemplazar un archivo que otro programa tiene abierto unos 100 ms | falla 10 de 10 | falla 0 de 10 |
+
+- **Parar es más lento y ya no deja procesos en la prueba.** `taskkill /T` mira el árbol una sola vez, y lo que nace mientras tanto se escapa. Ahora se vuelve a mirar hasta que no aparece nada nuevo. Ocurre en segundo plano: la pantalla no espera.
+- **Si PODA desaparece, sus delegaciones terminan.** Cada una comprueba cada 3 s que PODA siga abierta. Las que se lanzan sin PODA (`idu-pi delegate`, `idu_delegate`) siguen como antes.
+- **La predicción da lo mismo.** Con 12 pedidos y sin límite de tiempo, archivos, orden, línea, motivo y puntuación son iguales a los de antes. Con el límite de 1,5 s, los pedidos largos ya no se quedan cortados.
+- **La memoria de la pantalla crecía con el cuadrado de las acciones de un turno.** Se guardaba cada tamaño que había tenido el grupo. Una conversación de 1500 a 2000 mensajes con cuatro delegaciones simuladas, 3000 pasos y 120 selecciones termina en 23 MB; 2000 fotogramas más sin mensajes nuevos suman 0,3 MB. Todo lo escrito, desplazado y copiado fue lo esperado, y los fotogramas comparados son idénticos a uno dibujado desde cero.
+- **Un turno podía perderse de la memoria del proyecto sin aviso.** Windows no deja reemplazar un archivo que otro programa tiene abierto. Ahora se reintenta durante medio segundo como mucho, ahí y en las ediciones directas.
+
+### Suite de pruebas
+
+| Medida | Antes | Después |
+| --- | ---: | ---: |
+| Duración | 186 s (2035 pruebas) | 192 s (2053 pruebas) |
+| CPU media | 99,7 % | 83,1 % |
+| Defender (`MsMpEng`), media | 298 % | 221 % |
+| Windows Search, media | 74 % | 60 % |
+| Procesos, media / máx | 335 / 356 | 371 / 413 |
+| Memoria libre mínima | sin dato | 3200 MB |
+| Carpetas `idu-*` y `poda-*` que deja | unas 400 (estimado leyendo las pruebas) | 1 |
+
+La duración no mejora: las copias de `node.exe` pesaban en Defender, no en el tiempo. La escritura temporal no se puede comparar: antes se midieron 958 MB con otro método, y después 1273 MB, de los que unos 570 MB son enlaces que no ocupan disco. Ejecutar menos pruebas a la vez tampoco ayuda: con 6 tarda 227 s y con 8, 204 s, así que se queda el valor de Node.
+
+### Límites conocidos
+
+- Un proceso intermedio que nace, lanza otro y termina entre dos miradas deja a su hijo sin rastro. No ocurrió en las 15 pruebas. Descartarlo del todo exige un Job Object de Windows por ejecución.
+- Si Windows da el número de PODA a otro programa en menos de 3 s, la ejecución no nota que PODA se cerró y sigue hasta su propio límite de tiempo.
+- `workSnapshot` lee la configuración de git dos veces por foto: unos 70 ms en total en una delegación que dura minutos. No se cambió.
+
+Para repetirlo: `node --expose-gc scripts/poda-bench/long-session-bench.mjs` y `node scripts/poda-bench/need-bench.mjs`.
+
 ## Qué queda y por qué
 
 - La primera llamada a `runs()` sigue leyendo los 400 registros porque necesita saber de quién es cada uno; hacerlo persistente abriría la puerta a dueños viejos.
 - El fotograma sigue construyendo todas las filas de la pantalla y pintando las visibles; la caché evita el trabajo caro (Markdown, ajuste de línea y recálculo de anchuras), no la copia de filas. Bajar de aquí exigiría diferenciar filas o pintar de forma incremental.
 - Cada delegación sigue arrancando el runner, el CLI, dos PowerShell de identidad y un listado de procesos al cerrar; `tasklist` se sigue llamando una vez a los 15 s y luego cada minuto.
-- Las pruebas de sandbox copian `node.exe` (95 MB) en cada carpeta temporal; ahorrar esa copia es otra tarea y no se cambió aquí.
 - Defender y SearchIndexer siguen el trabajo de la suite y de `updates --json`; no se cambió su configuración ni se añadieron exclusiones.
 
 ## Cómo repetir
