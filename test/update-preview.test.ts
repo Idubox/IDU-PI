@@ -105,6 +105,9 @@ test("preview tries the new version whole: only what the installed one does bett
 		assert.equal(worse.verdict, "review");
 		assert.match(worse.reason, /tokens \(about tokens\)/);
 		assert.doesNotMatch(worse.reason, /about cost/);
+		const repaired = await preview(["tokens"], ["start"]);
+		assert.equal(repaired.verdict, "review");
+		assert.match(repaired.reason, /it starts and the installed one does not, but it still fails: tokens/);
 		asked.length = 0;
 		await preview([], []);
 		assert.deepEqual(asked, ["candidate"], "the installed one is not tried when nothing failed");

@@ -135,6 +135,7 @@ export async function previewUpdate(it: InventoryItem, deps: PreviewDeps): Promi
 	}
 
 	const dir = deps.makeTempDir();
+	let installedStarts = true;
 	try {
 		// Its own package.json keeps npm from climbing to a parent folder that has one.
 		deps.writeText(join(dir, "package.json"), JSON.stringify({ name: "idu-update-preview", private: true }));
@@ -165,6 +166,7 @@ export async function previewUpdate(it: InventoryItem, deps: PreviewDeps): Promi
 			// What the installed version does not do either is not news of this update.
 			const already = new Set(installed ? failedChecks(installed).map((check) => check.id) : []);
 			preview.regressions = failed.filter((check) => !already.has(check.id));
+			installedStarts = !already.has("start");
 		}
 	} finally {
 		deps.removeDir(dir);
@@ -177,7 +179,7 @@ export async function previewUpdate(it: InventoryItem, deps: PreviewDeps): Promi
 		preview.verdict === "compatible"
 			? `all ${preview.checked} flags and subcommands idu-pi uses are still documented, and no breaking change names them${preview.tried ? `; it did a whole task here without a model (${preview.tried} checks)` : ""}`
 			: [
-					regressions.length ? `tried here, it no longer does what the installed one does: ${regressions.map((check) => `${check.id} (${check.detail})`).join(", ")}` : "",
+					regressions.length ? `tried here, ${installedStarts ? "it no longer does what the installed one does" : "it starts and the installed one does not, but it still fails"}: ${regressions.map((check) => `${check.id} (${check.detail})`).join(", ")}` : "",
 					preview.missing.length ? `no longer documented: ${preview.missing.join(", ")}` : "",
 					relevant.length ? `${relevant.length} breaking-change line(s) name something idu-pi uses` : "",
 				]
