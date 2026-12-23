@@ -44,6 +44,26 @@ export type PodaRunOutcome = "not_started" | "incomplete" | "finished" | "failed
 /** Who stopped a run: the user from the screen, the orchestrator, its `maxSeconds`, or the end of the turn. */
 export type PodaStoppedBy = "user" | "orchestrator" | "budget" | "turn_end";
 
+/** The list price that applied to a record when it was written, in USD per million tokens. */
+export interface PodaAppliedRate {
+	/** Where the list came from, and whose prices they are. */
+	readonly source: "models.dev" | "commandcode-catalog";
+	readonly list: string;
+	/** False: the one who served the model publishes no price, so it is that of another seller. */
+	readonly own: boolean;
+	readonly model: string;
+	/** When it was applied. */
+	readonly at: string;
+	readonly in: number;
+	readonly out: number;
+	readonly read: number | null;
+	/** Absent, as `write1h` and `over`, when the list has none. */
+	readonly write?: number;
+	readonly write1h?: number;
+	/** Requests with more input than this cost more than these rates. */
+	readonly over?: number;
+}
+
 export type PodaAuditVerdict = "clean" | "defects" | "partial" | "inconclusive" | "blocked";
 
 export interface PodaDelegationRecord {
@@ -103,6 +123,8 @@ export interface PodaDelegationRecord {
 	readonly tokens?: { readonly input: number | null; readonly output: number | null } | null;
 	/** Disjoint token categories and cost; records from before this lack it and are only read through `tokens`. */
 	readonly accounting?: TokenAccount;
+	/** Only when its cost is an estimate, so that a later price does not change it. Records from before it lack it and are not filled in. */
+	readonly rate?: PodaAppliedRate;
 	/** Calls to native subagents whose spend the CLI did not report (for example OpenCode/Command Code). */
 	readonly unreported?: number;
 	readonly delivered?: readonly string[];

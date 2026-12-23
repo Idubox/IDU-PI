@@ -15,6 +15,7 @@ import { createHash } from "node:crypto";
 import { idupiAgentPort, type PodaAgentCall, type PodaAgentPort } from "./agents.js";
 import { callDelegateTool, markAnswerDelivered, namedSlotsFromEnv, PODA_DO_TOOL, podaConversationName, podaDoTool, sourcesFromEnv, stopAllRuns, type DelegateToolOptions } from "./delegate-server.js";
 import { filePodaProjectMemory } from "./project-memory.js";
+import { pricedLedger } from "./costs.js";
 import { filePodaDelegationLedger } from "./delegations.js";
 import { takeUserInbox } from "./user-inbox.js";
 
@@ -395,7 +396,7 @@ export default function podaIduDoExtension(pi: PiApi, _context?: unknown, port: 
 		needPredictions: new Map(),
 		predictionHits: new Set(),
 		armarioTurn: {},
-		ledger: filePodaDelegationLedger(),
+		ledger: pricedLedger(filePodaDelegationLedger()),
 		namedSlots: namedSlotsFromEnv(env),
 		sources,
 		manos,

@@ -20,6 +20,7 @@ import { MOUSE_OFF, MOUSE_ON, PodaInputSplitter, type PodaMouseEvent } from "./i
 import { claudeInsightPort, type PodaInsightPort } from "./insight.js";
 import { idupiUpdatesPort, PodaUpdater, type PodaUpdatesPort } from "./updates.js";
 import { filePodaProjectMemory, type PodaProjectMemory } from "./project-memory.js";
+import { pricedLedger } from "./costs.js";
 import { filePodaDelegationLedger, type PodaDelegationLedger } from "./delegations.js";
 import { newPodaLayout, renderPodaTerminal, type PodaLayout } from "./render.js";
 import { PODA_APPROVAL_WORD, podaTabItems, renderPodaTerminalSafely, type PodaChatState, type PodaHomeTab, type PodaTerminalState } from "./render.js";
@@ -715,7 +716,7 @@ export async function runPodaTerminalCli(args: readonly string[]): Promise<numbe
 			info: idupiInfoPort(),
 			insight: claudeInsightPort(),
 			memory: filePodaProjectMemory(process.cwd()),
-			delegations: filePodaDelegationLedger(),
+			delegations: pricedLedger(filePodaDelegationLedger()),
 			updates: idupiUpdatesPort(),
 			branch: podaGitBranch(process.cwd()),
 			workingDir: process.cwd(),

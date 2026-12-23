@@ -137,7 +137,9 @@ function table(title: string, rows: readonly CostRow[], nameOf: (key: string) =>
 function coverage(cost: CostBreakdown): string {
 	const { total } = cost;
 	if (total.usd === null) return `sin costo conocido en ${total.jobs} ${total.jobs === 1 ? "trabajo" : "trabajos"}`;
-	const parts = [money(total), `informado ${amount(Math.max(0, total.usd - total.estimatedUsd))}`, `estimado ${amount(total.estimatedUsd)}`];
+	// An estimate of a record that kept no price changes when the lists do.
+	const today = total.todayUsd === 0 ? "" : total.todayUsd === total.estimatedUsd ? " con tarifa de hoy" : ` (${amount(total.todayUsd)} con tarifa de hoy)`;
+	const parts = [money(total), `informado ${amount(Math.max(0, total.usd - total.estimatedUsd))}`, `estimado ${amount(total.estimatedUsd)}${today}`];
 	parts.push(total.unpriced > 0 ? `faltan ${total.unpriced} de ${total.jobs} trabajos, sin cifras de su CLI o sin precio` : "todos los trabajos con costo");
 	return parts.join(" · ");
 }

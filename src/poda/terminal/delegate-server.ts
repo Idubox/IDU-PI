@@ -33,6 +33,7 @@ import { agentRun, describeRun, type AgentRun } from "./agent-runs.js";
 import { restoreParentEnv } from "./parent-env.js";
 import { accountWork, formatTokenAccount, type TokenAccount } from "./token-accounting.js";
 import { accountOfAgent, checkAccountLimit, freshQuotaReading, measureDelegation, orchestratorAccountFromEnv, quotaAccountLines, QUOTA_LIST_TIMEOUT_MS, readAccountQuota, type PodaQuotaReading, type QuotaReaderDeps } from "./limits.js";
+import { pricedLedger } from "./costs.js";
 import { accountReadingOf, freeToRead, readSpendQuota, spendSource, type PodaAccountReading } from "./spend.js";
 import { MANOS_ACTIONS, containedPath, manosEnabled, runManosAction, testInProgress } from "./manos.js";
 import { auditEvidence, type AuditEvidence } from "./audit-evidence.js";
@@ -2688,7 +2689,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 			floor: process.env.PODA_DO_FLOOR === "critico" ? "critico" : "normal",
 			conversation: podaConversationName(process.env),
 			memory: { recent: () => filePodaProjectMemory(workingDir).recent?.() ?? [], current: { cli: process.env.PODA_ORCH_CLI, id: process.env.PODA_ORCH_SESSION } },
-			ledger: filePodaDelegationLedger(),
+			ledger: pricedLedger(filePodaDelegationLedger()),
 			namedSlots: namedSlotsFromEnv(process.env),
 			sources,
 			manos,

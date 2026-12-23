@@ -52,7 +52,7 @@ figures, or requests that may have passed the size where the price goes up. With
 - Codex gives the tokens of the whole conversation when it resumes one. A resumed turn or run counts the difference with the total
   before it; when that total is not known, its tokens stay unknown.
 - Cache read, cache written for five minutes and for one hour each have their rate, and cache already inside the input is not charged twice.
-- Prices are those of the lists on this machine today (models.dev and the Command Code catalog), also for old work.
+- Prices are those of the lists on this machine (models.dev and the Command Code catalog) when the work was recorded; see below.
 
 **By function.** `orchestrator`, `explore`, `work`, `audit`, `other` (design, consulting and so on) and `aux`. Every record is in one, a
 run written twice counts once, and each breakdown (function, model, provider) adds up to the total.
@@ -73,21 +73,21 @@ figures, and the accounts without a reading, are named.
 **Finished is not verified.** A task says how its last turn ended and, apart, what backs it: a clean audit of everything it wrote, tests
 that pass after its last change, problems found, a correction of the user, or nothing. The word of the agent that did it is not evidence.
 
-## Prices of old work (proposal, not done)
+## The price of each run
 
-What a CLI reported is kept in the record and never changes. An estimate is worked out each time with today's list, so a new price
-changes the cost of old work without saying it. The record keeps the tokens, not the price.
-
-Proposal: write in each new record the price that applied when it ended, only when its cost is an estimate:
+What a CLI reported is kept in the record and never changes. When the cost is an estimate, the record also keeps the price that applied
+when it was written (`pricedLedger` in `costs.ts`), so a new list does not change what old work cost:
 
 ```json
-"rate": { "list": "vercel", "own": true, "at": "2026-12-23", "in": 0.14, "out": 0.28, "read": 0.014, "write": null, "write1h": null }
+"rate": { "source": "models.dev", "list": "vercel", "own": false, "model": "open-design/deepseek-v4.1-flash", "at": "2026-12-23T18:00:00.000Z", "in": 0.3, "out": 1.2, "read": 0.007 }
 ```
 
-- About 120 bytes per record, per million tokens, from the lists already on this machine: no request, no model call.
-- A turn with several models keeps one rate for each model that the CLI did not price.
-- `workCost` uses that rate when it is there. Records without it go on with today's list and say so (`~` and "tarifa de hoy").
-- Old records are not filled in: nobody knows which price they had.
+- USD per million tokens. `list` is whose price it is, `own` whether that is who served the model, and `at` when it was applied, not when
+  the list was published. `write`, `write1h` and `over` (the size from which a request costs more) only when the list has them.
+- It comes from the lists already on this machine: no request, no model call.
+- One rate per record: a turn is estimated whole at the price of its main model, or not estimated when its CLI priced every model.
+- Records from before this, or without a price then, go on with today's list, and `/resultados` says how much is "con tarifa de hoy".
+  They are not filled in: nobody knows which price they had.
 
 ## Limits
 

@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { costBreakdown, costParts, modelName, priceBook, recordsOfTask, workCost, type PriceBook } from "../src/poda/terminal/costs.js";
+import { costBreakdown, costParts, modelName, priceBook, pricedLedger, recordsOfTask, workCost, type PriceBook } from "../src/poda/terminal/costs.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
 import { tokenAccount, type TokenAccount } from "../src/poda/terminal/token-accounting.js";
 import { readTurnUsage, type TurnUsage } from "../src/poda/terminal/turn-usage.js";
@@ -161,6 +161,39 @@ test("breakdown: every record is in one function, the parts add up to the total 
 	assert.equal(cost.main?.workShare, 11, "of the new tokens it did little");
 	assert.deepEqual([cost.recovery.jobs, cost.recovery.usd], [0, null]);
 	assert.equal(cost.total.ms, 100_000 + 5 * 60_000);
+});
+
+test("cost: a new record keeps the price that applied to it, and a later one does not change it", (t) => {
+	const prices = book(t);
+	const written: PodaDelegationRecord[] = [];
+	const ledger = pricedLedger({ record: (entry) => void written.push(entry), history: () => written }, prices);
+	const tokens = { input: 100_000, output: 10_000, cacheRead: 1_000_000, cacheWrite: 0 };
+	const estimated = run("IDU-1", "work-1", "opencode", OPEN_DESIGN, account("opencode", tokens, 0));
+	const audited = turn(P, "codex", "gpt-6.3-astra", usageOf(account("codex", { input: 100_000, output: 0, cacheRead: 0, cacheWrite: 0 }), { model: "gpt-6.3-astra" }));
+	const untouched = [
+		run("IDU-2", "work-1", "opencode", VERCEL, account("opencode", tokens, 0.04)),
+		run("IDU-3", "work-1", "acme", "unheard-of", account("acme", tokens)),
+		run("IDU-4", "work-1", "opencode", VERCEL, null),
+	];
+	for (const entry of [estimated, audited, ...untouched]) ledger.record(entry);
+	const { at, ...rate } = written[0]!.rate!;
+	assert.ok(Number.isFinite(Date.parse(at)));
+	assert.deepEqual(rate, { source: "models.dev", list: "vercel", own: false, model: OPEN_DESIGN, in: 0.3, out: 1.2, read: 0.007 });
+	assert.deepEqual([written[1]!.rate?.list, written[1]!.rate?.write, written[1]!.rate?.over], ["openai", 10, 272_000]);
+	assert.deepEqual(written.slice(2), untouched, "what its CLI reported, what has no price and what has no tokens go as they were");
+
+	// The lists go up ten times: only what kept no price moves, and it says so.
+	const dearer: PriceBook = { find: (provider, model) => { const found = prices.find(provider, model); return found && { ...found, price: { ...found.price, inputPer1M: found.price.inputPer1M * 10 } }; } };
+	assert.deepEqual(costParts([written[0]!], [], dearer)[0]!.cost, { usd: 0.049, kind: "estimated", list: "vercel", reference: true });
+	assert.deepEqual(costParts([estimated], [], dearer)[0]!.cost, { usd: 0.319, kind: "estimated", list: "vercel", reference: true, today: true });
+	const total = costBreakdown([written[0]!, { ...estimated, runId: "IDU-9" }], [], prices).total;
+	assert.deepEqual([total.estimatedUsd, total.todayUsd], [0.098, 0.049]);
+
+	const broken = { ...written[0]!, rate: { ...written[0]!.rate!, in: "x" as unknown as number } };
+	assert.equal(costParts([broken], [], prices)[0]!.cost.today, true, "a price that cannot be read is no price");
+	const failing = pricedLedger({ record: (entry) => void written.push(entry) }, { find: () => { throw new Error("no lists"); } });
+	failing.record(estimated);
+	assert.equal(written.at(-1), estimated, "the record is not lost");
 });
 
 test("breakdown: recovery is part of the total, with one reason for each piece", (t) => {

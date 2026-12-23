@@ -22,7 +22,6 @@ Registrados el 2026-12-23. Cada uno se aborda por separado y ninguno está empez
 | Qwen Code 0.14.5 no termina una tarea con Node 26 | La 0.31.0 sí, pero no reanuda la sesión que PODA le pide y sus tokens no cuadran con los enviados. Adaptar PODA antes de actualizar. Ningún agente de la flota la usa. La vista de actualizaciones la muestra como no operativa. |
 | Cuotas, modelos de la cuenta y sandbox real de cada proveedor | La comprobación local no los cubre: necesitan la cuenta real. |
 | Actualizaciones automáticas | Siguen desactivadas hasta evaluar la fiabilidad de la comprobación local. |
-| Precio de cada ejecución | Propuesta en `spend-telemetry.md`: guardar la tarifa usada. Espera aprobación; hoy las estimaciones antiguas cambian si cambian los precios. |
 | El agente que se ve al esperar tras un cambio de suplente | Si un agente no arranca y entra otro, `wait` sigue mostrando el primero hasta que termina. |
 
 ## Rendimiento

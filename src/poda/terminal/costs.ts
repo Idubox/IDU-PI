@@ -8,7 +8,7 @@
 import { homedir } from "node:os";
 import { getIduHome } from "../../config-defaults.js";
 import { loadModelsDevJson, lookupModelPrice, type ModelPrice } from "../../optimizer/plan-economics.js";
-import { outcomeOf, type PodaDelegationRecord } from "./delegations.js";
+import { outcomeOf, type PodaDelegationLedger, type PodaDelegationRecord } from "./delegations.js";
 import { ranSlotOf, roleOf } from "./learning.js";
 import { accountUse, BALANCE, sourceOf, tasksOf, type AccountUse, type PodaSpendSource } from "./spend.js";
 import { accountInput, accountOutput, type TokenAccount } from "./token-accounting.js";
@@ -109,6 +109,77 @@ export function sharedPriceBook(now: number = Date.now()): PriceBook {
 	};
 }
 
+// ------------------------------------------------------------ the price kept with a record
+
+const rateOk = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
+
+/** The price that a record kept, as the lists give it. Null for one from before that, or that cannot be read. */
+function keptPrice(record: PodaDelegationRecord): FoundPrice | null {
+	const { rate } = record;
+	if (!rate || !rateOk(rate.in) || !rateOk(rate.out)) return null;
+	return {
+		price: {
+			inputPer1M: rate.in,
+			outputPer1M: rate.out,
+			cacheReadPer1M: rateOk(rate.read) ? rate.read : null,
+			...(rateOk(rate.write) ? { cacheWritePer1M: rate.write } : {}),
+			...(rateOk(rate.write1h) ? { cacheWrite1hPer1M: rate.write1h } : {}),
+			...(rateOk(rate.over) ? { longContextOver: rate.over } : {}),
+			source: rate.source,
+		},
+		list: rate.list,
+		own: rate.own,
+	};
+}
+
+/** The record with the price that applies to it now, when its cost is an estimate. Any other goes as it is. */
+export function withRate(record: PodaDelegationRecord, book: PriceBook): PodaDelegationRecord {
+	if (record.rate || (!record.accounting && !record.turn?.usage)) return record;
+	let used: { readonly model: string; readonly found: FoundPrice } | null = null;
+	const noting: PriceBook = {
+		find: (provider, model) => {
+			const found = book.find(provider, model);
+			if (found) used = { model, found };
+			return found;
+		},
+	};
+	if (!costParts([record], [], noting).some((part) => part.cost.kind === "estimated") || !used) return record;
+	const { model, found } = used as { readonly model: string; readonly found: FoundPrice };
+	const { price } = found;
+	return {
+		...record,
+		rate: {
+			source: price.source,
+			list: found.list,
+			own: found.own,
+			model,
+			at: new Date().toISOString(),
+			in: price.inputPer1M,
+			out: price.outputPer1M,
+			read: price.cacheReadPer1M,
+			...(price.cacheWritePer1M !== undefined ? { write: price.cacheWritePer1M } : {}),
+			...(price.cacheWrite1hPer1M !== undefined ? { write1h: price.cacheWrite1hPer1M } : {}),
+			...(price.longContextOver !== undefined ? { over: price.longContextOver } : {}),
+		},
+	};
+}
+
+/** A ledger that keeps with each new record the price that applied to it. Without a price the record is written all the same. */
+export function pricedLedger(ledger: PodaDelegationLedger, book?: PriceBook): PodaDelegationLedger {
+	return {
+		...ledger,
+		record: (entry) => {
+			let priced = entry;
+			try {
+				priced = withRate(entry, book ?? sharedPriceBook());
+			} catch {
+				// A record without its price is better than none.
+			}
+			ledger.record(priced);
+		},
+	};
+}
+
 // ------------------------------------------------------------ the cost of one piece of work
 
 export interface WorkCost {
@@ -120,6 +191,8 @@ export interface WorkCost {
 	/** For an estimate: whose price, and whether it is of another seller. */
 	readonly list?: string;
 	readonly reference?: true;
+	/** For an estimate of a record that kept no price: it is at the one of today, not at the one it had. */
+	readonly today?: true;
 	readonly why?: "no_tokens" | "no_price";
 }
 
@@ -262,6 +335,9 @@ export function costParts(records: readonly PodaDelegationRecord[], history: rea
 		const lost = outcome === "failed" || outcome === "incomplete" || outcome === "stopped" || (record.kind !== "run" && (turn ? !turn.ok : record.aux === "specialist" && record.ok === false));
 		const recovery: RecoveryReason | null = record.aux === "suggestion" ? null : lost ? "failed" : record.retry ? "retry" : ((record.parent && links.get(record.parent)) || null);
 		const shared = { record, fn, provider, recovery };
+		const kept = keptPrice(record);
+		const prices: PriceBook = kept ? { find: () => kept } : book;
+		const dated = (cost: WorkCost): WorkCost => (kept || cost.kind !== "estimated" ? cost : { ...cost, today: true });
 		if (turn) {
 			const ms = Number.isFinite(turn.wallMs) ? turn.wallMs : null;
 			const models = turn.usage && !ofWholeSession(turn.cli, turn.usage, turn.resumed) ? Object.entries(turn.usage.models ?? {}) : [];
@@ -273,7 +349,7 @@ export function costParts(records: readonly PodaDelegationRecord[], history: rea
 				continue;
 			}
 			const account = turn.usage ? (ofWholeSession(turn.cli, turn.usage, turn.resumed) ? turn.usage.account : (turn.usage.everyone ?? turn.usage.account)) : null;
-			parts.push({ ...shared, model: modelName(asked), ...tokensOf(account), cost: turnCost(turn, source, book), ms });
+			parts.push({ ...shared, model: modelName(asked), ...tokensOf(account), cost: dated(turnCost(turn, source, prices)), ms });
 			continue;
 		}
 		const account = record.accounting ?? null;
@@ -281,7 +357,7 @@ export function costParts(records: readonly PodaDelegationRecord[], history: rea
 			...shared,
 			model: modelName(asked),
 			...tokensOf(account),
-			cost: workCost(account, { provider, model: asked, free: source?.free === true, incomplete: (record.unreported ?? 0) > 0 }, book),
+			cost: dated(workCost(account, { provider, model: asked, free: source?.free === true, incomplete: (record.unreported ?? 0) > 0 }, prices)),
 			ms: typeof record.durationMs === "number" && Number.isFinite(record.durationMs) && record.durationMs >= 0 ? record.durationMs : null,
 		});
 	}
@@ -298,6 +374,8 @@ export interface CostRow extends CostTokens {
 	readonly usd: number | null;
 	/** How much of `usd` is an estimate. */
 	readonly estimatedUsd: number;
+	/** How much of `estimatedUsd` is at the price of today, because its record kept none. */
+	readonly todayUsd: number;
 	readonly atLeast: boolean;
 	/** Pieces without a known cost: they are missing from `usd` and from the shares. */
 	readonly unpriced: number;
@@ -344,6 +422,7 @@ function rowOf(key: string, parts: readonly CostPart[], all: readonly CostPart[]
 		output: sum(parts.map((part) => part.output)),
 		usd: usd === null ? null : round6(usd),
 		estimatedUsd: round6(sum(parts.map((part) => (part.cost.kind === "estimated" ? part.cost.usd : null))) ?? 0),
+		todayUsd: round6(sum(parts.map((part) => (part.cost.today ? part.cost.usd : null))) ?? 0),
 		atLeast: parts.some((part) => part.cost.atLeast === true),
 		unpriced: parts.filter((part) => part.cost.usd === null).length,
 		ms: sum(parts.map((part) => part.ms)),

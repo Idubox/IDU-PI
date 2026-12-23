@@ -59,7 +59,7 @@ test("task view: the list groups the turns of a task, newest first, and every li
 	for (const line of out.split("\n")) assert.ok(line.length <= 100, `${line.length}: ${line}`);
 	const text = flat(out);
 	assert.match(text, /no es lo que cobró tu plan/);
-	assert.match(text, /Total ≥\$3,50 · informado \$0,500 · estimado \$3,00 · faltan 1 de 5 trabajos/);
+	assert.match(text, /Total ≥\$3,50 · informado \$0,500 · estimado \$3,00 con tarifa de hoy · faltan 1 de 5 trabajos/);
 	assert.match(text, /Orquestador ~\$3,00 85,7 % 300k 50 % 0 3 6 min/, "its share of the cost and of the tokens are two figures");
 	assert.match(text, /Implementación \$0,500 14,3 % 300k 50 % 1M 1 1 min/);
 	assert.match(text, /Otros agentes sin dato — sin dato/);
@@ -85,7 +85,7 @@ test("task view: the breakdown keeps API cost, money and subscription apart, and
 	for (const line of out.split("\n")) assert.ok(line.length <= 100, `${line.length}: ${line}`);
 	const text = flat(out);
 	assert.match(text, /^TAREA 1 · .+ · terminada, sin verificar/, "the failed run also wrote and nobody reviewed it");
-	assert.match(text, /Costo API ~\$2,10 · informado \$1,00 · estimado \$1,10 · todos los trabajos con costo/);
+	assert.match(text, /Costo API ~\$2,10 · informado \$1,00 · estimado \$1,10 con tarifa de hoy · todos los trabajos con costo/);
 	assert.match(text, /Recuperación \$1,00 en 2 trabajos \((fallidos|reintentos) \$0,500, (fallidos|reintentos) \$0,500\) · ya está dentro del total/);
 	assert.match(text, /Dinero real vercel \$0,010 observado/);
 	assert.match(text, /Suscripción codex semana 2 % observado/);
