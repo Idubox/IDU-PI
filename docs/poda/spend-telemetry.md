@@ -49,6 +49,8 @@ figures, or requests that may have passed the size where the price goes up. With
 - OpenCode says 0 for a model whose price it does not know, such as those of OpenDesign. With tokens spent, that is not taken as a cost.
 - Claude Code gives the total of the whole session when it resumes one. That is not the cost of the turn, which is estimated. Records
   from before PODA told them apart are read the same way, and the cost at the top of the screen no longer adds it at every turn.
+- Codex gives the tokens of the whole conversation when it resumes one. A resumed turn or run counts the difference with the total
+  before it; when that total is not known, its tokens stay unknown.
 - Cache read, cache written for five minutes and for one hour each have their rate, and cache already inside the input is not charged twice.
 - Prices are those of the lists on this machine today (models.dev and the Command Code catalog), also for old work.
 

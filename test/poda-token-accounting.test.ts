@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { accountInput, accountOutput, accountWork, formatTokenAccount, tokenAccount, TOKEN_ACCOUNTING_VERSION, TOKEN_ACCOUNTING_WITH_SUBAGENTS } from "../src/poda/terminal/token-accounting.js";
+import { usageOfRun } from "../src/usage.js";
+import { accountInput, accountOutput, accountSince, accountWork, formatTokenAccount, tokenAccount, TOKEN_ACCOUNTING_VERSION, TOKEN_ACCOUNTING_WITH_SUBAGENTS } from "../src/poda/terminal/token-accounting.js";
 import { agentStandings, usualSpend } from "../src/poda/terminal/learning.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
 import type { ReasoningAccountingMode, UsageReport } from "../src/types.js";
@@ -33,6 +34,20 @@ test("token accounting: cache apart for Claude/OpenCode/Pi/gentle-shell and insi
 	const cmdc = tokenAccount("commandcode", usage("commandcode", { inputTokens: 126_421, outputTokens: 3271, cacheReadTokens: 106_496 }))!;
 	assert.deepEqual([cmdc.newInput, cmdc.cacheRead, cmdc.outputVisible], [19_925, 106_496, 3271]);
 	assert.equal(accountInput(cmdc), 126_421);
+});
+
+test("a run of a CLI that counts the whole conversation is what it added, or unknown when an earlier run is", () => {
+	const first = usage("codex", { inputTokens: 3600, cacheReadTokens: 3000, outputTokens: 120, totalTokens: 3720 });
+	const total = usage("codex", { inputTokens: 4800, cacheReadTokens: 4000, outputTokens: 160, totalTokens: 4960 });
+	const own = usageOfRun(total, [first]);
+	assert.deepEqual([own.tokens.inputTokens, own.tokens.cacheReadTokens, own.tokens.outputTokens, own.tokens.reasoningTokens, own.captured], [1200, 1000, 40, null, true]);
+	assert.equal(usageOfRun(total, []), total);
+	assert.equal(usageOfRun(total, [undefined]).captured, false);
+	assert.equal(usageOfRun(first, [total]).captured, false, "more before than in total: the figures are not of the same conversation");
+
+	const since = accountSince(tokenAccount("codex", total)!, tokenAccount("codex", first)!)!;
+	assert.deepEqual([since.newInput, since.cacheRead, accountInput(since), accountOutput(since)], [200, 1000, 1200, 40]);
+	assert.equal(accountSince(tokenAccount("codex", first)!, tokenAccount("codex", total)!), null);
 });
 
 test("token accounting: null stays null, unknown semantics do not subtract, and a cache larger than input is apart", () => {

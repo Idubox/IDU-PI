@@ -21,7 +21,8 @@ import { isCorrection, turnLink } from "./intent.js";
 import { within } from "./run-stop.js";
 import { sharedPriceBook, turnCost as turnCostOf } from "./costs.js";
 import { freeToRead, readSpendQuota, spendSource, type PodaAccountReading, type PodaSpendSource } from "./spend.js";
-import type { TokenAccount } from "./token-accounting.js";
+import { accountInput, accountOutput, accountSince, type TokenAccount } from "./token-accounting.js";
+import { COUNTS_WHOLE_SESSION } from "../../usage.js";
 import { randomBytes } from "node:crypto";
 import { detectDataFloor } from "../../data-tiers.js";
 import { SPLASH_BOB_MS, SPLASH_MS } from "./duck.js";
@@ -247,6 +248,8 @@ export class PodaConversation {
 	/** Session of each specialist, so that it remembers the conversation. */
 	private readonly sessions = new Map<string, string>();
 	private orchestratorSession: string | null = null;
+	/** The last total of a CLI that counts the whole conversation, and of which conversation it is. */
+	private sessionTotal: { readonly session: string; readonly account: TokenAccount } | null = null;
 	private call: { cancel(): void } | null = null;
 	private callDone: Promise<unknown> | null = null;
 	/** Written in every run that this screen or its orchestrator starts: a run is this screen's because it says so, not because of its time. */
@@ -2232,6 +2235,21 @@ export class PodaConversation {
 		}
 	}
 
+	/**
+	 * Codex says in each answer what the whole conversation has spent: what a turn spent is the difference with the answer before. The
+	 * first turn after resuming a conversation of another day has nothing to compare with, and stays unknown.
+	 */
+	private ownFigures<Reply extends Pick<PodaOrchestratorReply, "sessionId" | "tokens" | "turnUsage">>(cli: string, reply: Reply, resumedFrom: string | null): Reply {
+		const total = reply.turnUsage?.account;
+		if (!COUNTS_WHOLE_SESSION.has(cli) || !total) return reply;
+		const earlier = resumedFrom !== null && this.sessionTotal?.session === resumedFrom ? this.sessionTotal.account : null;
+		const session = reply.sessionId ?? resumedFrom;
+		this.sessionTotal = session ? { session, account: total } : null;
+		if (resumedFrom === null) return reply;
+		const own = earlier ? accountSince(total, earlier) : null;
+		return { ...reply, tokens: own ? { input: accountInput(own), output: accountOutput(own) } : null, turnUsage: { ...reply.turnUsage, account: own, everyone: null, models: null } };
+	}
+
 	private askOrchestrator(text: string): void {
 		const config = this.chat.orchestrator;
 		const generation = this.generation;
@@ -2251,7 +2269,8 @@ export class PodaConversation {
 		this.live = live;
 		// Anything the user said that asks for paid models only holds for what the orchestrator delegates afterwards.
 		const startedAt = Date.now();
-		const resumed = this.orchestratorSession !== null;
+		const asked = this.orchestratorSession;
+		const resumed = asked !== null;
 		const beforeQuota = this.freshQuotaAt(accountOfOrchestrator(config.cli, config.model), startedAt);
 		const source = spendSource({ harness: config.cli, model: config.model });
 		let askedBefore: PodaAccountReading | null = null;
@@ -2286,8 +2305,9 @@ export class PodaConversation {
 		this.callDone = call.done;
 		void call.done
 			.catch((err) => ({ ok: false, text: message(err), slot: config.cli, harness: config.cli, model: config.model, sessionId: null, durationMs: 0, tokens: null, notes: [] as string[], contextTokens: null, contextLimit: null, modelId: null, cacheTokens: null as number | null, costUsd: null as number | null }))
-			.then((reply) => {
+			.then((whole) => {
 				this.call = null;
+				const reply = this.ownFigures(config.cli, whole, asked);
 				const violated = "violation" in reply && reply.violation === true;
 				this.closeTurn({ parent, task, link, source, config, reply, resumed, before: beforeQuota, askedBefore: () => askedBefore, cancelled: this.cancelledTurn === turnId, startedAt, endedAt: Date.now() });
 				// Nothing of what follows waits, so a message is either among these or written when the turn is over.

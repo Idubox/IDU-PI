@@ -317,7 +317,7 @@ test("delegation: the same request after one that did not end well is a retry, a
 
 // ------------------------------------------------------------ the conversation
 
-function conversation(limits?: QuotaReaderDeps) {
+function conversation(limits?: QuotaReaderDeps, cli: "claude" | "codex" = "claude") {
 	let chat: PodaChatState;
 	const records: PodaDelegationRecord[] = [];
 	let answer: ((reply: PodaOrchestratorReply) => void) | null = null;
@@ -328,7 +328,7 @@ function conversation(limits?: QuotaReaderDeps) {
 			list: () => AGENTS,
 			send: ({ slot }) => ({ cancel: () => {}, done: Promise.resolve({ ok: true, text: "hola", slot, harness: "opencode", model: "deepseek-v4.1-flash-1214", sessionId: null, durationMs: 5, tokens: null, notes: [], runId: "IDU-9", outcome: "finished", profile: { harness: "opencode", model: "vercel/deepseek/deepseek-v4.1-flash-1214" } } satisfies PodaAgentReply) }),
 		},
-		orchestrator: { clis: () => [{ name: "claude", available: true, clean: true }], send: () => ({ cancel: () => {}, done: new Promise<PodaOrchestratorReply>((done) => void (answer = done)) }) },
+		orchestrator: { clis: () => [{ name: cli, available: true, clean: true }], send: () => ({ cancel: () => {}, done: new Promise<PodaOrchestratorReply>((done) => void (answer = done)) }) },
 		info: { status: async () => [], sessions: () => [], quota: async () => [], runs: () => [], runOutput: () => ({ status: "completed", text: "" }), stopRuns: async () => [], changes: async () => [], diff: async () => "", list: async () => "", copy: async () => true, cliSessions: () => [], sessionTail: () => [] },
 		insight: { ask: () => ({ cancel: () => {}, done: new Promise<PodaInsight | null>((done) => void (suggest = done)) }) },
 		workingDir: "C:/proyecto", branch: null, isSecret: () => false, guardOk: () => true,
@@ -338,6 +338,7 @@ function conversation(limits?: QuotaReaderDeps) {
 	};
 	const port = new PodaConversation(host, deps);
 	chat = port.initialChat();
+	if (cli !== chat.orchestrator.cli) chat = { ...chat, orchestrator: { ...chat.orchestrator, cli } };
 	const settle = async (): Promise<void> => {
 		for (let tries = 0; tries < 4; tries++) await new Promise((done) => setImmediate(done));
 	};
@@ -401,6 +402,16 @@ test("conversation: the cost at the top does not add the whole session again at 
 	await c.say("dos");
 	await c.reply({ costUsd: 1.5, turnUsage: turnUsage(1.5, true) });
 	assert.equal(c.cost(), 1, "1.5 is of both turns, and the model has no price to estimate its own");
+});
+
+test("conversation: a resumed Codex turn counts its own tokens, not those of the whole conversation", async () => {
+	const c = conversation(undefined, "codex");
+	const turnUsage = (input: number, output: number, resumed: boolean) => readTurnUsage("codex", [JSON.stringify({ type: "turn.completed", usage: { input_tokens: input, cached_input_tokens: 0, output_tokens: output } })], { resumed });
+	await c.say("uno");
+	await c.reply({ slot: "codex", harness: "codex", turnUsage: turnUsage(1000, 50, false) });
+	await c.say("dos");
+	await c.reply({ slot: "codex", harness: "codex", turnUsage: turnUsage(2200, 90, true) });
+	assert.deepEqual(c.turns().map((record) => record.turn?.usage?.account?.newInput), [1000, 1200]);
 });
 
 test("conversation: a turn waits for its last reading without holding the answer, and closing PODA does not lose it", async () => {

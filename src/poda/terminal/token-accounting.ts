@@ -102,6 +102,22 @@ export function tokenAccount(harness: string, usage: UsageReport | undefined): T
 	};
 }
 
+/** What was spent between two totals of the same conversation; null when they do not fit together. A figure missing in one stays unknown. */
+export function accountSince(total: TokenAccount, earlier: TokenAccount): TokenAccount | null {
+	const since = (now: number | null, before: number | null): number | null => (now === null || before === null ? null : now - before);
+	const own = {
+		newInput: since(total.newInput, earlier.newInput),
+		inputTotal: since(total.inputTotal, earlier.inputTotal),
+		cacheRead: since(total.cacheRead, earlier.cacheRead),
+		cacheWrite: since(total.cacheWrite, earlier.cacheWrite),
+		outputVisible: since(total.outputVisible, earlier.outputVisible),
+		reasoning: since(total.reasoning, earlier.reasoning),
+	};
+	if (Object.values(own).some((value) => value !== null && value < 0)) return null;
+	const { cacheWrite1h: _hour, ...rest } = total;
+	return { ...rest, ...own, costUsd: null, costOrigin: null };
+}
+
 const sumOf = (values: readonly (number | null)[]): number | null => {
 	const known = values.filter((value): value is number => value !== null);
 	return known.length === 0 ? null : known.reduce((sum, value) => sum + value, 0);
