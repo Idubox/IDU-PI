@@ -7,7 +7,7 @@
  */
 import type { UsageReport } from "../../types.js";
 import { extractUsage } from "../../usage.js";
-import type { PodaDelegationRecord } from "./delegations.js";
+import { outcomeOf, type PodaDelegationRecord, type PodaRunOutcome, type PodaStoppedBy } from "./delegations.js";
 import { accountInput, accountOutput, tokenAccount, type TokenAccount } from "./token-accounting.js";
 
 export interface TurnUsageStart {
@@ -36,6 +36,20 @@ export interface TurnModelUsage {
 	/** Reasoning included. */
 	readonly output: number | null;
 	readonly costUsd: number | null;
+}
+
+/** Wall-clock intervals measured from the arrival of the stream lines. All null when no timestamps were given. */
+export interface TurnUsageTimes {
+	/** Union of [tool call, tool result] intervals; parallel calls overlap and count once. */
+	readonly toolsMs: number | null;
+	/** Union of intervals of `idu_do` calls that block on agents: `wait`, and `need` without `action: "start"`. */
+	readonly waitingMs: number | null;
+	/** Wall time minus `toolsMs`; null when wall time is unknown. */
+	readonly modelMs: number | null;
+	/** Sum of native subagent call intervals (Agent/Task), for plain Claude Code. */
+	readonly subagentsMs: number | null;
+	/** Union of native subagent call intervals (Agent/Task), for plain Claude Code. */
+	readonly subagentsUnionMs: number | null;
 }
 
 export interface TurnUsage {
@@ -68,6 +82,13 @@ export interface TurnUsage {
 	/** True when no terminal result/event was seen: totals come from the requests observed so far. */
 	readonly partial: boolean;
 	readonly resumed: boolean | null;
+	/** Wall-clock intervals measured from line arrival; every field is null when no timestamps were passed. */
+	readonly times: TurnUsageTimes;
+	/**
+	 * True when the CLI's result totals (`modelUsage`, `total_cost_usd`) cover the whole resumed session and not only
+	 * this turn: they were not used (they would count earlier turns again).
+	 */
+	readonly accumulated?: boolean;
 }
 
 export interface TurnUsageOptions {
@@ -78,6 +99,17 @@ export interface TurnUsageOptions {
 interface CallInfo {
 	readonly key: string;
 	readonly waitEligible: boolean;
+	/** `idu_do` call that holds the orchestrator while it waits for an agent. */
+	readonly blocking: boolean;
+}
+
+interface TimedCall {
+	readonly id: string;
+	readonly key: string;
+	readonly blocking: boolean;
+	readonly subagent: boolean;
+	readonly startMs: number | null;
+	endMs: number | null;
 }
 
 interface RequestEntry {
@@ -163,12 +195,17 @@ function callInfoOf(nameRaw: string, input: unknown): CallInfo {
 	const name = nameRaw.trim();
 	if (isIduDoName(name)) {
 		const parsed = actionOf(input);
-		return { key: `idu_do:${parsed.action}`, waitEligible: parsed.explicit && WAIT_ACTIONS.has(parsed.action) };
+		const raw = parseArguments(input);
+		const rawAction = isRecord(raw) && typeof raw.action === "string" ? raw.action.trim().toLowerCase() : "";
+		const hasNeed = isRecord(raw) && typeof raw.need === "string" && raw.need.trim() !== "";
+		// `wait` always blocks; `need` without `action` (or any action but `start`) blocks too.
+		const blocking = parsed.action === "wait" || (hasNeed && rawAction !== "start");
+		return { key: `idu_do:${parsed.action}`, waitEligible: parsed.explicit && WAIT_ACTIONS.has(parsed.action), blocking };
 	}
 	const lower = name.toLowerCase();
 	const mcp = /^mcp__(.+?)__(.+)$/.exec(lower);
 	const normalized = (mcp ? `${mcp[1]!.replace(/[-_]+/g, "-")}.${mcp[2]!}` : lower.replace(/^idu[-_]?pi[._]/, "")).replace(/[^a-z0-9_.:-]+/g, "_").slice(0, 60) || "unknown";
-	return { key: normalized, waitEligible: false };
+	return { key: normalized, waitEligible: false, blocking: false };
 }
 
 interface ToolBlock {
@@ -213,12 +250,25 @@ export class TurnUsageReader {
 	private contextWindow: number | null = null;
 	private numTurns: number | null = null;
 	private apiDurationMs: number | null = null;
+	private readonly timedCalls: TimedCall[] = [];
+	private readonly timedById = new Map<string, TimedCall>();
+	private timingSeq = 0;
+	private timed = false;
+	private lastAtMs: number | null = null;
 
 	public constructor(readonly cli: string) {}
 
-	/** Feeds one raw line of the CLI stream. Never throws; lines that are not JSON are ignored. */
-	public read(line: string): void {
+	/**
+	 * Feeds one raw line of the CLI stream. Never throws; lines that are not JSON are ignored.
+	 * `atMs` is when the line arrived: without it (on every line) `times` stays all null.
+	 */
+	public read(line: string, atMs?: number): void {
 		if (typeof line !== "string" || !line.trim()) return;
+		const at = typeof atMs === "number" && Number.isFinite(atMs) && atMs >= 0 ? atMs : null;
+		if (at !== null) {
+			this.timed = true;
+			this.lastAtMs = at;
+		}
 		let event: unknown;
 		try {
 			event = JSON.parse(line) as unknown;
@@ -227,7 +277,7 @@ export class TurnUsageReader {
 		}
 		if (!isRecord(event)) return;
 		if (this.cli !== "claude") this.lines.push(line);
-		this.handle(event, line);
+		this.handle(event, line, at);
 	}
 
 	private rememberModel(value: unknown): void {
@@ -250,22 +300,64 @@ export class TurnUsageReader {
 		entry.context = account ? accountInput(account) : null;
 	}
 
-	private recordCall(nameRaw: string, input: unknown, options: { readonly blockId?: string | null; readonly fallbackBase?: string | null; readonly request?: RequestEntry | null } = {}): CallInfo | null {
+	private startTiming(id: string | null, rawName: string, info: CallInfo, at: number | null): void {
+		if (id && this.timedById.has(id)) return;
+		const call: TimedCall = {
+			id: id ?? `anon:${++this.timingSeq}`,
+			key: info.key,
+			blocking: info.blocking,
+			subagent: this.cli === "claude" && /^(agent|task)$/i.test(rawName.trim()),
+			startMs: at,
+			endMs: null,
+		};
+		this.timedCalls.push(call);
+		if (id) this.timedById.set(id, call);
+	}
+
+	private closeTiming(id: string | null, at: number | null): void {
+		if (!id) return;
+		const call = this.timedById.get(id);
+		if (!call || call.endMs !== null) return;
+		call.endMs = at;
+	}
+
+	private startTimingFor(nameRaw: string, input: unknown, id: string | null, at: number | null): void {
+		this.startTiming(id, nameRaw, callInfoOf(nameRaw, input), at);
+	}
+
+	private recordCall(
+		nameRaw: string,
+		input: unknown,
+		options: {
+			readonly blockId?: string | null;
+			readonly fallbackBase?: string | null;
+			readonly request?: RequestEntry | null;
+			readonly at?: number | null;
+			readonly timingId?: string | null;
+			readonly start?: boolean;
+			readonly close?: boolean;
+		} = {},
+	): CallInfo | null {
 		const info = callInfoOf(nameRaw, input);
+		const timingId = options.timingId !== undefined ? options.timingId : options.blockId ?? null;
+		if (options.start) this.startTiming(timingId, nameRaw, info, options.at ?? null);
+		if (options.close) this.closeTiming(timingId, options.at ?? null);
+		let duplicate = false;
 		if (options.blockId) {
-			if (this.seenCallIds.has(options.blockId)) return null;
-			this.seenCallIds.add(options.blockId);
+			if (this.seenCallIds.has(options.blockId)) duplicate = true;
+			else this.seenCallIds.add(options.blockId);
 		} else if (options.fallbackBase) {
 			const key = `${options.fallbackBase}:${info.key}`;
-			if (this.seenFallback.has(key)) return null;
-			this.seenFallback.add(key);
+			if (this.seenFallback.has(key)) duplicate = true;
+			else this.seenFallback.add(key);
 		}
+		if (duplicate) return null;
 		this.calls[info.key] = (this.calls[info.key] ?? 0) + 1;
 		if (options.request) options.request.calls.push(info);
 		return info;
 	}
 
-	private handle(event: Record<string, unknown>, line: string): void {
+	private handle(event: Record<string, unknown>, line: string, at: number | null): void {
 		this.rememberModel(event.model);
 		const type = typeof event.type === "string" ? event.type : "";
 		const inner = type === "event" && isRecord(event.event) ? event.event : null;
@@ -276,6 +368,23 @@ export class TurnUsageReader {
 				const key = typeof event.uuid === "string" && event.uuid ? event.uuid : line;
 				this.compactKeys.add(key);
 			}
+			return;
+		}
+
+		if (type === "user" && isRecord(event.message)) {
+			const content = event.message.content;
+			if (Array.isArray(content)) {
+				for (const block of content) {
+					if (isRecord(block) && (block.type === "tool_result" || block.type === "toolResult") && typeof block.tool_use_id === "string") {
+						this.closeTiming(block.tool_use_id, at);
+					}
+				}
+			}
+			return;
+		}
+
+		if (type === "tool_result" && typeof event.tool_use_id === "string") {
+			this.closeTiming(event.tool_use_id, at);
 			return;
 		}
 
@@ -319,7 +428,12 @@ export class TurnUsageReader {
 		}
 
 		if (type === "assistant" && isRecord(event.message)) {
-			this.handleAssistant(event, line);
+			this.handleAssistant(event, line, at);
+			return;
+		}
+
+		if (type === "message_end" && isRecord(event.message) && typeof event.message.toolCallId === "string") {
+			this.closeTiming(event.message.toolCallId, at);
 			return;
 		}
 
@@ -330,14 +444,20 @@ export class TurnUsageReader {
 			this.main.push(request);
 			if (isRecord(event.message.usage)) this.applyReport(request, this.reportOf(line));
 			const blocks = toolBlocksOf(event.message.content);
-			for (const block of blocks) this.recordCall(block.name, block.input, { blockId: block.id, fallbackBase: block.id ? null : `pi:${this.piSeq}:${block.index}`, request });
+			for (const block of blocks) this.recordCall(block.name, block.input, { blockId: block.id, fallbackBase: block.id ? null : `pi:${this.piSeq}:${block.index}`, request, at, start: true });
 			this.lastPiRequest = request;
 			return;
 		}
 
 		if (type === "tool_execution_start" && typeof event.toolName === "string") {
-			const call = this.recordCall(event.toolName, event.args, { blockId: typeof event.toolCallId === "string" ? event.toolCallId : null });
+			const id = typeof event.toolCallId === "string" ? event.toolCallId : null;
+			const call = this.recordCall(event.toolName, event.args, { blockId: id, at, start: true });
 			if (call && this.lastPiRequest) this.lastPiRequest.calls.push(call);
+			return;
+		}
+
+		if (type === "tool_execution_end") {
+			this.closeTiming(typeof event.toolCallId === "string" ? event.toolCallId : null, at);
 			return;
 		}
 
@@ -352,7 +472,10 @@ export class TurnUsageReader {
 			if (!tool) return;
 			const input = isRecord(part.state) ? part.state.input : undefined;
 			this.rememberModel(part.model);
-			const call = this.recordCall(tool, input, { blockId: typeof part.id === "string" ? part.id : null });
+			const id = typeof part.id === "string" ? part.id : null;
+			const status = isRecord(part.state) && typeof part.state.status === "string" ? part.state.status.toLowerCase() : "";
+			const running = status === "pending" || status === "running";
+			const call = this.recordCall(tool, input, { blockId: id, at, start: true, close: !running });
 			if (call) this.pendingOpenCalls.push(call);
 			return;
 		}
@@ -382,12 +505,25 @@ export class TurnUsageReader {
 				this.commandMessageSeq += 1;
 				const blocks = Array.isArray(inner.content) ? inner.content : [];
 				for (const block of toolBlocksOf(blocks)) {
-					this.recordCall(block.name, block.input, { blockId: block.id, fallbackBase: block.id ? null : `cmdc:${this.commandMessageSeq}:${block.index}`, request: this.lastCommandRequest });
+					this.recordCall(block.name, block.input, { blockId: block.id, fallbackBase: block.id ? null : `cmdc:${this.commandMessageSeq}:${block.index}`, request: this.lastCommandRequest, at, start: true });
 				}
 				return;
 			}
+			if ((innerType === "tool_queued" || innerType === "tool_running") && typeof inner.toolName === "string") {
+				const id = typeof inner.toolCallId === "string" ? inner.toolCallId : null;
+				this.startTimingFor(inner.toolName, inner.input ?? inner.args ?? inner.arguments, id, at);
+				return;
+			}
+			if ((innerType === "tool_completed" || innerType === "tool_errored" || innerType === "subagent_stop") && typeof inner.toolCallId === "string") {
+				this.closeTiming(inner.toolCallId, at);
+				return;
+			}
 			if (innerType === "tool_execution_start" && typeof inner.toolName === "string") {
-				this.recordCall(inner.toolName, inner.args ?? inner.arguments ?? inner.input, { blockId: typeof inner.toolCallId === "string" ? inner.toolCallId : null, request: this.lastCommandRequest });
+				this.recordCall(inner.toolName, inner.args ?? inner.arguments ?? inner.input, { blockId: typeof inner.toolCallId === "string" ? inner.toolCallId : null, request: this.lastCommandRequest, at, start: true });
+				return;
+			}
+			if (innerType === "tool_execution_end" || innerType === "tool_result") {
+				this.closeTiming(typeof inner.toolCallId === "string" ? inner.toolCallId : null, at);
 				return;
 			}
 			return;
@@ -398,21 +534,22 @@ export class TurnUsageReader {
 			if (type !== "item.started" && type !== "item.completed") return;
 			const itemType = typeof item.type === "string" ? item.type : "";
 			const blockId = typeof item.id === "string" ? `item:${item.id}` : null;
+			const timing = { blockId, at, start: type === "item.started", close: type === "item.completed" };
 			if (itemType === "command_execution") {
-				this.recordCall("shell", undefined, { blockId });
+				this.recordCall("shell", undefined, timing);
 			} else if (itemType === "mcp_tool_call") {
 				const server = typeof item.server === "string" ? item.server : "mcp";
 				const tool = typeof item.tool === "string" ? item.tool : "?";
-				this.recordCall(`${server}.${tool}`, item.arguments, { blockId });
+				this.recordCall(`${server}.${tool}`, item.arguments, timing);
 			} else if (itemType === "web_search") {
-				this.recordCall("web_search", undefined, { blockId });
+				this.recordCall("web_search", undefined, timing);
 			} else if (itemType === "file_change") {
-				this.recordCall("file_change", undefined, { blockId });
+				this.recordCall("file_change", undefined, timing);
 			} else if (itemType === "tool_call") {
 				const call = isRecord(item.toolCall) ? item.toolCall : null;
 				const fn = call && isRecord(call.function) ? call.function : null;
 				const name = typeof call?.name === "string" ? call.name : typeof fn?.name === "string" ? fn.name : typeof item.name === "string" ? item.name : typeof item.tool === "string" ? item.tool : null;
-				if (name && name.trim().toLowerCase() !== "exec") this.recordCall(name, call?.arguments ?? call?.input ?? fn?.arguments ?? item.arguments, { blockId });
+				if (name && name.trim().toLowerCase() !== "exec") this.recordCall(name, call?.arguments ?? call?.input ?? fn?.arguments ?? item.arguments, timing);
 			}
 			return;
 		}
@@ -425,13 +562,13 @@ export class TurnUsageReader {
 		if (event.role === "assistant") {
 			this.rememberModel(event.model);
 			const blocks = toolBlocksOf(event.content);
-			for (const block of blocks) this.recordCall(block.name, block.input, { blockId: block.id });
+			for (const block of blocks) this.recordCall(block.name, block.input, { blockId: block.id, at, start: true });
 			if (Array.isArray(event.tool_calls)) {
 				for (const item of event.tool_calls) {
 					if (!isRecord(item)) continue;
 					const fn = isRecord(item.function) ? item.function : null;
 					const name = typeof fn?.name === "string" ? fn.name : typeof item.name === "string" ? item.name : null;
-					if (name) this.recordCall(name, fn?.arguments ?? item.arguments, { blockId: typeof item.id === "string" ? item.id : null });
+					if (name) this.recordCall(name, fn?.arguments ?? item.arguments, { blockId: typeof item.id === "string" ? item.id : null, at, start: true });
 				}
 			}
 			if (isRecord(event.usage)) {
@@ -442,7 +579,7 @@ export class TurnUsageReader {
 		}
 	}
 
-	private handleAssistant(event: Record<string, unknown>, line: string): void {
+	private handleAssistant(event: Record<string, unknown>, line: string, at: number | null): void {
 		const message = event.message as Record<string, unknown>;
 		this.rememberModel(message.model);
 		const parent = typeof event.parent_tool_use_id === "string" && event.parent_tool_use_id ? event.parent_tool_use_id : null;
@@ -473,8 +610,8 @@ export class TurnUsageReader {
 		if (request && hasUsage) this.applyReport(request, this.reportOf(line));
 		const blocks = toolBlocksOf(message.content);
 		if (blocks.length > 0) {
-			const base = messageId ?? `assistant:${this.aonSeq}`;
-			for (const block of blocks) this.recordCall(block.name, block.input, { blockId: block.id, fallbackBase: block.id ? null : `${base}:${block.index}`, request });
+			const base = messageId ?? `assistant:${++this.aonSeq}`;
+			for (const block of blocks) this.recordCall(block.name, block.input, { blockId: block.id, fallbackBase: block.id ? null : `${base}:${block.index}`, request, at, start: true });
 		}
 	}
 
@@ -487,8 +624,13 @@ export class TurnUsageReader {
 	public finish(options: TurnUsageOptions = {}): TurnUsage {
 		const mainReports = this.main.map((entry) => entry.report).filter((report): report is UsageReport => report !== null);
 		const subReports = this.sub.map((entry) => entry.report).filter((report): report is UsageReport => report !== null);
+		// A resumed Claude session reports `result.usage` for this run only, but `modelUsage` and `total_cost_usd`
+		// for the whole session. Using them would count earlier turns again, so they are marked and left out.
+		const resumedClaude = this.cli === "claude" && options.resumed === true;
+		const accumulated = resumedClaude && (this.models !== null || (this.terminalReport?.reportedCostUsd ?? null) !== null);
 		let account: TokenAccount | null = null;
-		if (this.terminalReport) account = tokenAccount(this.cli, this.terminalReport);
+		const accountReport = this.terminalReport && accumulated ? { ...this.terminalReport, reportedCostUsd: null } : this.terminalReport;
+		if (accountReport) account = tokenAccount(this.cli, accountReport);
 		if (!account && mainReports.length > 0) {
 			const summed = sumReports(mainReports);
 			if (summed) account = tokenAccount(this.cli, summed);
@@ -542,6 +684,7 @@ export class TurnUsageReader {
 		const compactions = this.cli === "claude" || this.compactKeys.size > 0 ? this.compactKeys.size : null;
 		const costUsd = account?.costUsd ?? null;
 		const costOrigin = account?.costOrigin ?? null;
+		const wallMs = measured(options.wallMs) ?? null;
 		return {
 			requests,
 			start,
@@ -551,13 +694,13 @@ export class TurnUsageReader {
 			model: this.model,
 			contextWindow: this.contextWindow,
 			account,
-			models: this.models,
-			everyone: this.everyone(costUsd),
+			models: accumulated ? null : this.models,
+			everyone: accumulated ? null : this.everyone(costUsd),
 			costUsd,
 			costOrigin,
 			numTurns: this.numTurns,
 			apiDurationMs: this.apiDurationMs,
-			wallMs: measured(options.wallMs) ?? null,
+			wallMs,
 			calls,
 			waiting: this.waiting(),
 			subagentRequests: this.cli === "claude" ? this.sub.length : null,
@@ -565,7 +708,58 @@ export class TurnUsageReader {
 			subagentsInResult,
 			partial: !this.terminalSeen,
 			resumed: typeof options.resumed === "boolean" ? options.resumed : null,
+			times: this.timesOf(wallMs),
+			...(accumulated ? { accumulated: true } : {}),
 		};
+	}
+
+	/** Union of the given closed intervals; zero when there are none. */
+	private unionMs(intervals: readonly { readonly start: number; readonly end: number }[]): number {
+		if (intervals.length === 0) return 0;
+		const sorted = [...intervals].sort((a, b) => a.start - b.start || a.end - b.end);
+		let total = 0;
+		let start = sorted[0]!.start;
+		let end = sorted[0]!.end;
+		for (let index = 1; index < sorted.length; index++) {
+			const next = sorted[index]!;
+			if (next.start <= end) {
+				if (next.end > end) end = next.end;
+			} else {
+				total += end - start;
+				start = next.start;
+				end = next.end;
+			}
+		}
+		return total + (end - start);
+	}
+
+	private timesOf(wallMs: number | null): TurnUsageTimes {
+		if (!this.timed) return { toolsMs: null, waitingMs: null, modelMs: null, subagentsMs: null, subagentsUnionMs: null };
+		const endAt = this.lastAtMs;
+		const intervals = (filter: (call: TimedCall) => boolean): { readonly start: number; readonly end: number }[] => {
+			const found: { readonly start: number; readonly end: number }[] = [];
+			for (const call of this.timedCalls) {
+				if (!filter(call)) continue;
+				const start = call.startMs;
+				const end = call.endMs ?? endAt;
+				if (start === null || end === null || end < start) continue;
+				found.push({ start, end });
+			}
+			return found;
+		};
+		const all = intervals(() => true);
+		const waiting = intervals((call) => call.blocking);
+		const toolsMs = this.unionMs(all);
+		const waitingMs = this.unionMs(waiting);
+		const modelMs = wallMs === null ? null : Math.max(0, wallMs - toolsMs);
+		let subagentsMs: number | null = null;
+		let subagentsUnionMs: number | null = null;
+		if (this.cli === "claude") {
+			const subs = intervals((call) => call.subagent);
+			subagentsMs = subs.reduce((sum, interval) => sum + (interval.end - interval.start), 0);
+			subagentsUnionMs = this.unionMs(subs);
+		}
+		return { toolsMs, waitingMs, modelMs, subagentsMs, subagentsUnionMs };
 	}
 
 	/** The breakdown by model added up, only when somebody besides the main agent worked. */
@@ -662,19 +856,52 @@ export interface PodaTurnTotals {
 	readonly wallMs: number | null;
 	/** Sum of the wall durations reported by the agents of that turn (known ones only). */
 	readonly agentsMs: number | null;
+	/** Union of the agents' [start, end] intervals of that turn (old records use `at - durationMs` as start). */
+	readonly agentsUnionMs: number | null;
+	/** `agentsMs - agentsUnionMs`: time not lost by running agents in parallel. */
+	readonly parallelSavedMs: number | null;
 	readonly waiting: TurnUsageWaiting | null;
 	readonly calls: Readonly<Record<string, number>>;
 	readonly partial: boolean | null;
 }
 
+/** A run recorded twice (same non-null runId) counts once, keeping the last record. */
+function uniqueRuns(records: readonly PodaDelegationRecord[]): PodaDelegationRecord[] {
+	const last = new Map<string, number>();
+	records.forEach((record, index) => {
+		if (record.runId) last.set(record.runId, index);
+	});
+	return records.filter((record, index) => !record.runId || last.get(record.runId) === index);
+}
+
+function unionLength(intervals: readonly { readonly start: number; readonly end: number }[]): number {
+	if (intervals.length === 0) return 0;
+	const sorted = [...intervals].sort((a, b) => a.start - b.start || a.end - b.end);
+	let total = 0;
+	let start = sorted[0]!.start;
+	let end = sorted[0]!.end;
+	for (let index = 1; index < sorted.length; index++) {
+		const next = sorted[index]!;
+		if (next.start <= end) {
+			if (next.end > end) end = next.end;
+		} else {
+			total += end - start;
+			start = next.start;
+			end = next.end;
+		}
+	}
+	return total + (end - start);
+}
+
 /**
  * Orchestrator plus its agents of one turn: token categories, reported API cost (and how many runs lack it),
  * wall time and waiting. Unknown values stay null and are counted apart, never turned into zero.
+ * Real elapsed time, orchestrator waiting and accumulated agent time are different views and never added together.
  */
 export function turnTotals(history: readonly PodaDelegationRecord[], parent: string): PodaTurnTotals {
 	const turnRecords = history.filter((record) => record.kind === "turn" && record.parent === parent);
 	const turn = turnRecords[turnRecords.length - 1]?.turn ?? null;
-	const runs = history.filter((record) => record.kind === "run" && record.parent === parent);
+	const runs = uniqueRuns(history.filter((record) => record.kind === "run" && record.parent === parent));
 	const accounts: TokenAccount[] = [];
 	const own = turn?.usage?.everyone ?? turn?.usage?.account ?? null;
 	if (own) accounts.push(own);
@@ -684,8 +911,10 @@ export function turnTotals(history: readonly PodaDelegationRecord[], parent: str
 	const addCost = (value: number | null): void => {
 		if (value !== null) costUsd = (costUsd ?? 0) + value;
 	};
-	if (turn?.usage?.account) addCost(turn.usage.account.costUsd);
+	// Orchestrator and agents are different work: each cost is added once, and `own` already picks account or everyone.
+	if (own) addCost(own.costUsd);
 	let agentsMs: number | null = null;
+	const agentIntervals: { readonly start: number; readonly end: number }[] = [];
 	for (const run of runs) {
 		let hasCost = false;
 		if (run.accounting) {
@@ -698,8 +927,22 @@ export function turnTotals(history: readonly PodaDelegationRecord[], parent: str
 			runsWithoutAccounting += 1;
 		}
 		if (!hasCost) runsWithoutCost += 1;
-		if (typeof run.durationMs === "number" && Number.isFinite(run.durationMs) && run.durationMs >= 0) agentsMs = (agentsMs ?? 0) + run.durationMs;
+		if (typeof run.durationMs === "number" && Number.isFinite(run.durationMs) && run.durationMs >= 0) {
+			agentsMs = (agentsMs ?? 0) + run.durationMs;
+			let start: number | null = null;
+			if (typeof run.startedAt === "string") {
+				const parsed = Date.parse(run.startedAt);
+				if (Number.isFinite(parsed)) start = parsed;
+			}
+			if (start === null) {
+				const at = Date.parse(run.at);
+				if (Number.isFinite(at)) start = at - run.durationMs;
+			}
+			if (start !== null) agentIntervals.push({ start, end: start + run.durationMs });
+		}
 	}
+	const agentsUnionMs = agentIntervals.length > 0 ? unionLength(agentIntervals) : null;
+	const parallelSavedMs = agentsMs !== null && agentsUnionMs !== null ? agentsMs - agentsUnionMs : null;
 	const sum = (pick: (account: TokenAccount) => number | null): number | null => sumKnown(accounts.map(pick));
 	return {
 		found: turn !== null || runs.length > 0,
@@ -716,8 +959,101 @@ export function turnTotals(history: readonly PodaDelegationRecord[], parent: str
 		runsWithoutAccounting,
 		wallMs: turn?.usage?.wallMs ?? null,
 		agentsMs,
+		agentsUnionMs,
+		parallelSavedMs,
 		waiting: turn?.usage?.waiting ?? null,
 		calls: turn?.usage?.calls ?? {},
 		partial: turn?.usage?.partial ?? null,
 	};
+}
+
+export interface PodaAgentRow {
+	readonly runId: string | null;
+	/** Slot the orchestrator asked for. */
+	readonly slot: string | null;
+	readonly ranSlot: string | null;
+	readonly cli: string | null;
+	readonly model: string | null;
+	readonly startedAt: string | null;
+	readonly durationMs: number | null;
+	readonly newInput: number | null;
+	readonly cacheRead: number | null;
+	readonly cacheWrite: number | null;
+	readonly output: number | null;
+	readonly costUsd: number | null;
+	readonly costKnown: boolean;
+	readonly outcome: PodaRunOutcome;
+	readonly stoppedBy: PodaStoppedBy | null;
+	/** Calls to native subagents whose spend the CLI did not report; null when not marked. */
+	readonly unreported: number | null;
+}
+
+/** One row per run of a turn, pure view over the record; unknown values stay null. */
+export function agentRows(history: readonly PodaDelegationRecord[], parent: string): PodaAgentRow[] {
+	return uniqueRuns(history.filter((record) => record.kind === "run" && record.parent === parent)).map((record) => {
+		const account = record.accounting ?? null;
+		const tokens = record.tokens ?? null;
+		const output = account ? accountOutput(account) : typeof tokens?.output === "number" && Number.isFinite(tokens.output) ? tokens.output : null;
+		return {
+			runId: record.runId ?? null,
+			slot: record.slot ?? null,
+			ranSlot: record.ranSlot ?? record.slot ?? null,
+			cli: record.harness ?? null,
+			model: record.model ?? null,
+			startedAt: record.startedAt ?? null,
+			durationMs: typeof record.durationMs === "number" && Number.isFinite(record.durationMs) && record.durationMs >= 0 ? record.durationMs : null,
+			newInput: account ? account.newInput : null,
+			cacheRead: account ? account.cacheRead : null,
+			cacheWrite: account ? account.cacheWrite : null,
+			output,
+			costUsd: account ? account.costUsd : null,
+			costKnown: account ? account.costUsd !== null : false,
+			outcome: outcomeOf(record),
+			stoppedBy: record.stoppedBy ?? null,
+			unreported: typeof record.unreported === "number" && Number.isFinite(record.unreported) && record.unreported >= 0 ? record.unreported : null,
+		};
+	});
+}
+
+export interface PodaWorkSplit {
+	/** Direct work of the orchestrator: edits, undos, tests, armario/mochila uses and looks. */
+	readonly direct: number;
+	/** Of `direct`, how many were looks (`idu_do` look). */
+	readonly looks: number;
+	readonly avoidedByMemory: number;
+	readonly avoidedByRepeat: number;
+	/** Held recalls followed in the same turn by a run with the same needHash: they did not avoid an agent. */
+	readonly recallNotEnough: number;
+	readonly delegated: number;
+	readonly notStarted: number;
+}
+
+const DIRECT_WORK = new Set(["edit", "undo", "test", "armario", "add", "remove"]);
+
+/** Who did the work of a turn (or of the whole history passed when `parent` is null). Pure. */
+export function workSplit(history: readonly PodaDelegationRecord[], parent: string | null, calls: Readonly<Record<string, number>> | null = null): PodaWorkSplit {
+	const scoped = parent === null ? history : history.filter((record) => record.parent === parent);
+	const looks = Math.max(0, Math.floor(typeof calls?.["idu_do:look"] === "number" && Number.isFinite(calls["idu_do:look"]) ? calls["idu_do:look"] : 0));
+	let directActions = 0;
+	let avoidedByMemory = 0;
+	let avoidedByRepeat = 0;
+	let recallNotEnough = 0;
+	for (let index = 0; index < scoped.length; index++) {
+		const record = scoped[index]!;
+		if (record.kind === "direct" && typeof record.direct === "string" && DIRECT_WORK.has(record.direct)) directActions += 1;
+		if (record.kind !== "held") continue;
+		if (record.labels.includes("repeat")) avoidedByRepeat += 1;
+		if (record.labels.includes("recall")) {
+			const followed = scoped.slice(index + 1).some((later) => later.kind === "run" && later.parent === record.parent && later.needHash === record.needHash);
+			if (followed) recallNotEnough += 1;
+			else avoidedByMemory += 1;
+		}
+	}
+	let delegated = 0;
+	let notStarted = 0;
+	for (const run of uniqueRuns(scoped.filter((record) => record.kind === "run"))) {
+		if (outcomeOf(run) === "not_started") notStarted += 1;
+		else delegated += 1;
+	}
+	return { direct: directActions + looks, looks, avoidedByMemory, avoidedByRepeat, recallNotEnough, delegated, notStarted };
 }

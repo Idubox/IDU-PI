@@ -11,8 +11,11 @@ import { dirname, join } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
 import { redactSecretsInText } from "../../security-scan.js";
 import type { PodaQuotaReading } from "./limits.js";
+import { podaLearningDir } from "../learning-dir.js";
 import type { TokenAccount } from "./token-accounting.js";
 import type { TurnUsage } from "./turn-usage.js";
+
+export { podaLearningDir } from "../learning-dir.js";
 
 /** Why a delegation teaches something without anyone saying it. */
 export type PodaDelegationLabel =
@@ -77,10 +80,14 @@ export interface PodaDelegationRecord {
 	readonly outcome?: PodaRunOutcome;
 	/** Only when `outcome` is `stopped`. */
 	readonly stoppedBy?: PodaStoppedBy;
+	/** ISO time when the run started (from the server's startedMs). */
+	readonly startedAt?: string;
 	readonly durationMs?: number;
 	readonly tokens?: { readonly input: number | null; readonly output: number | null } | null;
 	/** Disjoint token categories and cost; records from before this lack it and are only read through `tokens`. */
 	readonly accounting?: TokenAccount;
+	/** Calls to native subagents whose spend the CLI did not report (for example OpenCode/Command Code). */
+	readonly unreported?: number;
 	readonly delivered?: readonly string[];
 	/** What idu-pi said on the way, cut and without secrets. */
 	readonly notes?: readonly string[];
@@ -162,7 +169,7 @@ export function outcomeOf(record: PodaDelegationRecord): PodaRunOutcome {
 }
 
 export function podaDelegationsPath(iduHome: string = getIduHome()): string {
-	return join(iduHome, "poda", "delegations.jsonl");
+	return join(podaLearningDir(iduHome), "delegations.jsonl");
 }
 
 /** The request as it is compared: case, accents and spacing do not make it another one. */

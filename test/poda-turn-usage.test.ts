@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { IDU_LOGS_DIR } from "../src/config-defaults.js";
 import { summarizeDelegationTokens } from "../src/provider-quota.js";
-import type { UsageReport } from "../src/types.js";
+import type { DelegateResult, RunRecord, UsageReport } from "../src/types.js";
+import { idupiAgentPort, type PodaAgentInfo, type PodaAgentReply, type PodaPortDeps } from "../src/poda/terminal/agents.js";
 import { callDelegateTool } from "../src/poda/terminal/delegate-server.js";
 import { filePodaDelegationLedger, readPodaDelegations, type PodaDelegationLedger, type PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
 import { idupiOrchestratorPort, type PodaOrchestratorPort, type PodaOrchestratorReply } from "../src/poda/terminal/orchestrator.js";
@@ -14,8 +16,8 @@ import { cachedQuotaReading, freshQuotaReading, quotaReadingOf, type PodaQuotaRe
 import { agentStandings, correctedRun, correctedRuns, learningSummary, usualSpend, verifiedRuns } from "../src/poda/terminal/learning.js";
 import { resultsSummary, turnTotals } from "../src/poda/terminal/results.js";
 import type { PodaChatState } from "../src/poda/terminal/render.js";
-import { tokenAccount, type TokenAccount } from "../src/poda/terminal/token-accounting.js";
-import { readTurnUsage, type TurnUsage } from "../src/poda/terminal/turn-usage.js";
+import { tokenAccount, TOKEN_ACCOUNTING_VERSION, TOKEN_ACCOUNTING_WITH_SUBAGENTS, type TokenAccount } from "../src/poda/terminal/token-accounting.js";
+import { agentRows, readTurnUsage, TurnUsageReader, workSplit, type TurnUsage } from "../src/poda/terminal/turn-usage.js";
 
 const NOW = Date.now();
 const ago = (minutes: number): string => new Date(NOW - minutes * 60_000).toISOString();
@@ -44,6 +46,10 @@ function assistant(id: string, usage: Record<string, unknown> | null, content: u
 
 function result(usage: Record<string, unknown>, extra: Record<string, unknown> = {}): string {
 	return claude({ type: "result", subtype: "success", is_error: false, session_id: "s", result: "listo", usage, total_cost_usd: 0.25, num_turns: 4, duration_api_ms: 1234, modelUsage: { "claude-sonnet-5-5": { contextWindow: 200000 } }, ...extra });
+}
+
+function toolResult(...ids: string[]): string {
+	return claude({ type: "user", message: { role: "user", content: ids.map((tool_use_id) => ({ type: "tool_result", tool_use_id, content: "ok" })) } });
 }
 
 const baseUsage = (newInput: number, cacheWrite: number, cacheRead: number, output: number, cost: number | null = null): TokenAccount =>
@@ -156,7 +162,9 @@ test("turn usage: native subagents stay apart and result.usage does not include 
 	// What the subagents spent is only in the breakdown by model.
 	assert.deepEqual([usage.everyone?.newInput, usage.everyone?.cacheWrite, usage.everyone?.cacheRead, usage.everyone?.outputVisible, usage.everyone?.costUsd], [17, 130, 120, 60, 0.25]);
 	assert.equal(usage.models?.["claude-haiku-5-5"]?.costUsd, 0.05);
-	assert.equal(turnTotals([turnRecord("p", usage)], "p").newInput, 17);
+	const totals = turnTotals([turnRecord("p", usage)], "p");
+	assert.equal(totals.newInput, 17);
+	assert.equal(totals.costUsd, 0.25, "the orchestrator cost is counted once, not account plus everyone");
 });
 
 test("turn usage: a cut turn uses requests seen, marks partial and leaves what the CLI did not say null", () => {
@@ -557,7 +565,7 @@ test("consumers: a turn record in the middle never counts as a run, correction, 
 		const start = lines.findIndex((line) => line.startsWith("Orquestador "));
 		if (start < 0) return text;
 		let end = start + 1;
-		while (end < lines.length && !lines[end]!.startsWith("Eficacia")) end += 1;
+		while (end < lines.length && !lines[end]!.startsWith("Reparto") && !lines[end]!.startsWith("Eficacia")) end += 1;
 		return [...lines.slice(0, start), ...lines.slice(end)].join("\n");
 	};
 	assert.equal(strip(resultsSummary(withTurn, [], NOW)), resultsSummary(without, [], NOW));
@@ -616,7 +624,7 @@ test("turnTotals: orchestrator plus its agents, unknown stays apart and cost cou
 	assert.equal(sparse.costUsd, null);
 });
 
-function resultadosTurn(over: { work: number; cache: number; start: number; waitShare: number; cost: number }, at: string, parent: string): PodaDelegationRecord {
+function resultadosTurn(over: { work: number; cache: number; start: number; waitShare: number; cost: number; waitMs?: number }, at: string, parent: string): PodaDelegationRecord {
 	const account = baseUsage(1000, over.work - 1000 - 27_000, over.cache, 27_000, over.cost);
 	const input = accountInputFor(account);
 	const waited = Math.round(input * over.waitShare);
@@ -645,6 +653,7 @@ function resultadosTurn(over: { work: number; cache: number; start: number; wait
 		subagentsInResult: null,
 		partial: false,
 		resumed: false,
+		times: { toolsMs: null, waitingMs: over.waitMs ?? null, modelMs: null, subagentsMs: null, subagentsUnionMs: null },
 	};
 	return turnRecord(parent, usage, at);
 }
@@ -654,15 +663,16 @@ function accountInputFor(account: TokenAccount): number {
 }
 
 test("/resultados: adds the Orquestador line only with data, in Spanish grammar and with the previous week in brackets", () => {
-	const current = Array.from({ length: 12 }, (_, index) => resultadosTurn({ work: 38_000, cache: 2_100_000, start: 14_000, waitShare: 0.31, cost: 0.42 }, ago(60 + index), `poda-terminal:t:${index}`));
-	const previous = Array.from({ length: 3 }, (_, index) => resultadosTurn({ work: 30_000, cache: 1_800_000, start: 12_000, waitShare: 0.25, cost: 0.38 }, ago(8 * 24 * 60 + index), `poda-terminal:p:${index}`));
+	const current = Array.from({ length: 12 }, (_, index) => resultadosTurn({ work: 38_000, cache: 2_100_000, start: 14_000, waitShare: 0.31, cost: 0.42, waitMs: 60_000 }, ago(60 + index), `poda-terminal:t:${index}`));
+	const previous = Array.from({ length: 3 }, (_, index) => resultadosTurn({ work: 30_000, cache: 1_800_000, start: 12_000, waitShare: 0.25, cost: 0.38, waitMs: 30_000 }, ago(8 * 24 * 60 + index), `poda-terminal:p:${index}`));
 	const out = resultsSummary([...current, ...previous], [], NOW);
 	const text = flat(out);
 	assert.match(text, /Eficiencia pocos datos/);
 	assert.match(
 		text,
-		/Orquestador 12 turnos · 38k tokens de trabajo y 2,1M de caché por turno \(30k tokens y 1,8M de caché\) · arranca con 14k \(12k\) · esperar costó 31 % de su entrada \(25 %\) · ~\$0,42 API por turno \(~\$0,38\)/,
+		/Orquestador 12 turnos · 38k tokens de trabajo y 2,1M de caché por turno \(30k tokens y 1,8M de caché\) · arranca con 14k \(12k\) · esperar costó 31 % de su entrada \(25 %\) · esperó 1 min por turno \(30 s\) · ~\$0,42 API por turno \(~\$0,38\)/,
 	);
+	assert.match(text, /Reparto pocos datos/);
 	for (const line of out.split("\n")) assert.ok(line.length <= 100, `line is ${line.length}: ${line}`);
 	assert.doesNotMatch(resultsSummary([], [], NOW), /Orquestador/);
 	// Under three cases it says pocos datos and never a percentage.
@@ -670,10 +680,287 @@ test("/resultados: adds the Orquestador line only with data, in Spanish grammar 
 	const fewText = flat(few);
 	assert.match(fewText, /Orquestador 2 turnos · pocos datos · arranca con pocos datos · esperar: pocos datos · costo API: pocos datos/);
 	assert.doesNotMatch(fewText, /%/);
+	assert.doesNotMatch(fewText, /esperó/);
 	assert.match(flat(resultsSummary(current.slice(0, 1), [], NOW)), /Orquestador 1 turno ·/);
 	// No previous week in brackets becomes pocos datos where it fits.
 	const onlyCurrent = flat(resultsSummary(current.slice(0, 3), [], NOW));
 	assert.match(onlyCurrent, /38k tokens de trabajo y 2,1M de caché por turno \(pocos datos\)/);
+	assert.match(onlyCurrent, /esperó 1 min por turno \(pocos datos\)/);
+});
+
+test("times: tool, waiting and subagent intervals are unions measured from line arrival", () => {
+	const lines = [
+		assistant("m1", { input_tokens: 1 }, [
+			{ type: "tool_use", id: "t1", name: "Read", input: {} },
+			{ type: "tool_use", id: "t2", name: "Read", input: {} },
+		]),
+		assistant("m2", { input_tokens: 1 }, [
+			{ type: "tool_use", id: "w1", name: "mcp__idu-pi__idu_do", input: { action: "wait", run: "r1" } },
+			{ type: "tool_use", id: "w2", name: "mcp__idu-pi__idu_do", input: { action: "wait", run: "r2" } },
+		]),
+		assistant("m3", { input_tokens: 1 }, [
+			{ type: "tool_use", id: "n1", name: "mcp__idu-pi__idu_do", input: { need: "haz algo" } },
+			{ type: "tool_use", id: "s1", name: "mcp__idu-pi__idu_do", input: { action: "start", need: "otra cosa" } },
+		]),
+		assistant("m4", { input_tokens: 1 }, [
+			{ type: "tool_use", id: "a1", name: "Agent", input: {} },
+			{ type: "tool_use", id: "a2", name: "Task", input: {} },
+		]),
+		toolResult("t1"),
+		toolResult("w1"),
+		toolResult("t2"),
+		toolResult("w2"),
+		toolResult("n1"),
+		toolResult("s1"),
+		toolResult("a1"),
+		toolResult("a2"),
+		result({ input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 5 }),
+	];
+	const at = [0, 100, 200, 300, 1000, 2000, 3000, 4000, 4500, 4600, 5000, 6000, 8000];
+	const reader = new TurnUsageReader("claude");
+	lines.forEach((line, index) => reader.read(line, at[index]!));
+	const usage = reader.finish({ wallMs: 10_000 });
+	// Parallel calls overlap: t1/t2 and w1/w2 are each counted once.
+	assert.equal(usage.times.toolsMs, 6000);
+	assert.equal(usage.times.waitingMs, 4400, "two waits overlap and `action: start` does not block");
+	assert.equal(usage.times.modelMs, 4000);
+	assert.equal(usage.times.subagentsMs, 10_400, "4700 + 5700");
+	assert.equal(usage.times.subagentsUnionMs, 5700);
+	// A call without result closes at the end of the turn.
+	const openReader = new TurnUsageReader("claude");
+	openReader.read(assistant("m1", { input_tokens: 1 }, [{ type: "tool_use", id: "open", name: "mcp__idu-pi__idu_do", input: { action: "wait", run: "r" } }]), 1000);
+	openReader.read(result({ input_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 1 }), 5000);
+	const open = openReader.finish({ wallMs: 6000 });
+	assert.equal(open.times.toolsMs, 4000);
+	assert.equal(open.times.waitingMs, 4000);
+	assert.equal(open.times.modelMs, 2000);
+	// Without arrival times every field is null.
+	const untimed = readTurnUsage("claude", lines, { wallMs: 10_000 });
+	assert.deepEqual(untimed.times, { toolsMs: null, waitingMs: null, modelMs: null, subagentsMs: null, subagentsUnionMs: null });
+});
+
+test("times: Pi and Command Code tool intervals come from their separate start/end events", () => {
+	const piLines = [
+		claude({ type: "message_end", message: { role: "assistant", model: "m", usage: { input: 1, output: 1 }, content: [{ type: "toolCall", id: "call1", name: "idu_do", arguments: { action: "wait", run: "r" } }] } }),
+		claude({ type: "tool_execution_start", toolCallId: "call1", toolName: "idu_do", args: { action: "wait", run: "r" } }),
+		claude({ type: "tool_execution_end", toolCallId: "call1", toolName: "idu_do", result: {} }),
+		claude({ type: "agent_settled" }),
+	];
+	const piReader = new TurnUsageReader("pi");
+	[0, 100, 500, 1200].forEach((at, index) => piReader.read(piLines[index]!, at));
+	const pi = piReader.finish({ wallMs: 2000 });
+	assert.deepEqual(pi.times, { toolsMs: 500, waitingMs: 500, modelMs: 1500, subagentsMs: null, subagentsUnionMs: null });
+
+	const cmdcLines = [
+		claude({ type: "event", event: { type: "message_end", content: [{ type: "tool_use", id: "a1", name: "agent", input: {} }] } }),
+		claude({ type: "event", event: { type: "tool_queued", toolCallId: "a1", toolName: "agent", input: {} } }),
+		claude({ type: "event", event: { type: "tool_completed", toolCallId: "a1", toolName: "agent", result: {} } }),
+		claude({ type: "result", subtype: "success", is_error: false, usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 } }),
+	];
+	const cmdcReader = new TurnUsageReader("commandcode");
+	[0, 100, 500, 1000].forEach((at, index) => cmdcReader.read(cmdcLines[index]!, at));
+	const cmdc = cmdcReader.finish({ wallMs: 1000 });
+	assert.deepEqual(cmdc.times, { toolsMs: 500, waitingMs: 0, modelMs: 500, subagentsMs: null, subagentsUnionMs: null });
+});
+
+test("turnTotals: repeated runId counts once (last), parallel agents sum 20 min and union 12 min", () => {
+	const parent = "poda-terminal:t:parallel";
+	const startA = new Date(NOW - 12 * 60_000).toISOString();
+	const startB = new Date(NOW - 10 * 60_000).toISOString();
+	const duplicate = runRecord(parent, "work-1", { runId: "IDU-a", startedAt: startA, durationMs: 1000, accounting: baseUsage(999, 0, 0, 0), at: ago(5) });
+	const a = runRecord(parent, "work-1", { runId: "IDU-a", startedAt: startA, durationMs: 10 * 60_000, accounting: baseUsage(100, 0, 0, 0), at: ago(5) });
+	const b = runRecord(parent, "work-2", { runId: "IDU-b", startedAt: startB, durationMs: 10 * 60_000, accounting: baseUsage(200, 0, 0, 0), at: ago(5) });
+	const held = { ...runRecord(parent, "work-9", { runId: "IDU-held", accounting: baseUsage(500, 0, 0, 0) }), kind: "held" as const, labels: ["recall" as const] };
+	const totals = turnTotals([duplicate, a, b, held], parent);
+	assert.equal(totals.runs, 2);
+	assert.equal(totals.newInput, 300, "the duplicate's 999 and the held record are not counted");
+	assert.equal(totals.agentsMs, 20 * 60_000);
+	assert.equal(totals.agentsUnionMs, 12 * 60_000);
+	assert.equal(totals.parallelSavedMs, 8 * 60_000);
+	// Old records without startedAt use `at - durationMs`.
+	const oldParent = "poda-terminal:t:old";
+	const oldA = runRecord(oldParent, "work-1", { runId: "IDU-old-a", durationMs: 4 * 60_000, at: new Date(NOW - 2 * 60_000).toISOString() });
+	const oldB = runRecord(oldParent, "work-2", { runId: "IDU-old-b", durationMs: 4 * 60_000, at: new Date(NOW - 4 * 60_000).toISOString() });
+	const old = turnTotals([oldA, oldB], oldParent);
+	assert.equal(old.agentsMs, 8 * 60_000);
+	assert.equal(old.agentsUnionMs, 6 * 60_000);
+	assert.equal(old.parallelSavedMs, 2 * 60_000);
+});
+
+test("agentRows: one row per run with unknown values null", () => {
+	const parent = "poda-terminal:t:rows";
+	const history = [
+		runRecord(parent, "work-1", { runId: "IDU-1", startedAt: new Date(NOW - 9000).toISOString(), durationMs: 4000, accounting: baseUsage(1, 0, 0, 0, 0.01), stoppedBy: "user", outcome: "stopped", unreported: 9, model: "m1-old", harness: "claude" }),
+		runRecord(parent, "work-2", { runId: "IDU-2", durationMs: 1000, accounting: undefined, tokens: { input: 50, output: 5 }, harness: "opencode", model: "m2", outcome: "finished", stoppedBy: undefined }),
+		runRecord(parent, "work-3", { runId: null, outcome: "not_started", accounting: undefined, tokens: null, durationMs: undefined, startedAt: undefined }),
+		runRecord("poda-terminal:t:other", "work-4", { runId: "IDU-other" }),
+		runRecord(parent, "work-1", { runId: "IDU-1", startedAt: new Date(NOW - 5000).toISOString(), durationMs: 4000, accounting: baseUsage(100, 10, 200, 20, 0.5), stoppedBy: "user", outcome: "stopped", unreported: 2, model: "m1-last", harness: "claude" }),
+	];
+	const rows = agentRows(history, parent);
+	assert.equal(rows.length, 3);
+	const first = rows.find((row) => row.runId === "IDU-1")!;
+	assert.equal(first.model, "m1-last", "the last record with the same runId wins");
+	assert.equal(first.startedAt, new Date(NOW - 5000).toISOString());
+	assert.deepEqual([first.newInput, first.cacheRead, first.cacheWrite, first.output, first.costUsd, first.costKnown], [100, 200, 10, 20, 0.5, true]);
+	assert.equal(first.unreported, 2);
+	const old = rows.find((row) => row.runId === "IDU-2")!;
+	assert.deepEqual([old.newInput, old.cacheRead, old.cacheWrite, old.output, old.costUsd, old.costKnown], [null, null, null, 5, null, false]);
+	const notStarted = rows.find((row) => row.runId === null)!;
+	assert.deepEqual([notStarted.startedAt, notStarted.durationMs, notStarted.outcome, notStarted.stoppedBy, notStarted.unreported], [null, null, "not_started", null, null]);
+});
+
+test("workSplit: direct work, looks, avoided recalls/repeats, recallNotEnough and delegated/notStarted", () => {
+	const parent = "poda-terminal:t:split";
+	const direct = (action: string): PodaDelegationRecord => ({ v: 1, at: ago(10), kind: "direct", parent, asked: "", slot: null, words: [], needHash: "", files: 0, labels: [], direct: action as PodaDelegationRecord["direct"] });
+	const held = (labels: PodaDelegationRecord["labels"], needHash: string): PodaDelegationRecord => ({ v: 1, at: ago(9), kind: "held", parent, asked: "explore-1", slot: "explore-1", words: [], needHash, files: 0, labels });
+	const history: PodaDelegationRecord[] = [
+		direct("edit"),
+		direct("undo"),
+		direct("test"),
+		direct("armario"),
+		direct("add"),
+		direct("remove"),
+		direct("predict"),
+		direct("hit"),
+		held(["recall"], "same"),
+		held(["recall"], "memory"),
+		held(["repeat"], "repeat"),
+		runRecord(parent, "explore-1", { runId: "IDU-same", needHash: "same", outcome: "finished" }),
+		runRecord(parent, "explore-2", { runId: "IDU-no", needHash: "no", outcome: "not_started" }),
+		{ ...direct("edit"), parent: "poda-terminal:t:other" },
+	];
+	assert.deepEqual(workSplit(history, parent, { "idu_do:look": 2 }), {
+		direct: 8,
+		looks: 2,
+		avoidedByMemory: 1,
+		avoidedByRepeat: 1,
+		recallNotEnough: 1,
+		delegated: 1,
+		notStarted: 1,
+	});
+});
+
+test("resumed Claude: result.usage is this turn while modelUsage/total_cost_usd are accumulated and marked", () => {
+	const lines = [
+		assistant("m1", { input_tokens: 5, cache_creation_input_tokens: 10, cache_read_input_tokens: 100, output_tokens: 2 }),
+		assistant("s1", { input_tokens: 1, cache_creation_input_tokens: 5, cache_read_input_tokens: 0, output_tokens: 3 }, [], { parent_tool_use_id: "toolu_1" }),
+		result(
+			{ input_tokens: 12, cache_creation_input_tokens: 37053, cache_read_input_tokens: 1550284, output_tokens: 4767 },
+			{
+				total_cost_usd: 4.2560958,
+				modelUsage: { "claude-opus-5-5": { inputTokens: 70, cacheCreationInputTokens: 260446, cacheReadInputTokens: 6052639, outputTokens: 48086, costUSD: 4.2560958 } },
+			},
+		),
+	];
+	const resumed = readTurnUsage("claude", lines, { resumed: true, wallMs: 1000 });
+	assert.equal(resumed.resumed, true);
+	assert.equal(resumed.accumulated, true);
+	assert.deepEqual([resumed.account?.newInput, resumed.account?.cacheWrite, resumed.account?.cacheRead, resumed.account?.outputVisible], [12, 37053, 1550284, 4767]);
+	assert.equal(resumed.account?.version, TOKEN_ACCOUNTING_VERSION, "accumulated runs stay version 1");
+	assert.deepEqual([resumed.account?.costUsd, resumed.costUsd, resumed.costOrigin], [null, null, null]);
+	assert.deepEqual([resumed.models, resumed.everyone], [null, null]);
+	const totals = turnTotals([turnRecord("p", resumed), runRecord("p", "work-1", { runId: "IDU-r", accounting: baseUsage(10, 0, 0, 0, 0.2) })], "p");
+	assert.equal(totals.newInput, 22);
+	assert.equal(totals.costUsd, 0.2, "the accumulated session cost is not added");
+	// A non-resumed run of the same shape uses the model breakdown normally.
+	const fresh = readTurnUsage("claude", lines, { resumed: false });
+	assert.equal(fresh.accumulated, undefined);
+	assert.equal(fresh.everyone?.newInput, 70);
+	assert.equal(fresh.costUsd, 4.2560958);
+});
+
+async function replyWithLog(params: { readonly harness: string; readonly lines: readonly string[]; readonly usage?: UsageReport; readonly isResumed?: boolean; readonly t: TestContext }): Promise<PodaAgentReply> {
+	mkdirSync(IDU_LOGS_DIR, { recursive: true });
+	const logPath = join(IDU_LOGS_DIR, `poda-turn-subagent-${process.pid}-${Math.random().toString(36).slice(2)}.log`);
+	writeFileSync(logPath, `${params.lines.join("\n")}\n`, "utf8");
+	params.t.after(() => rmSync(logPath, { force: true }));
+	const full = {
+		runId: "IDU-9",
+		status: "completed",
+		summary: "ok",
+		harness: params.harness,
+		model: "m",
+		sessionId: "s",
+		exitCode: 0,
+		durationMs: 1000,
+		logPath,
+		...(params.usage ? { usage: params.usage } : {}),
+		...(params.isResumed !== undefined ? { isResumed: params.isResumed } : {}),
+	} as DelegateResult;
+	const record = { runId: "IDU-9", status: "completed", logPath, profile: { harness: params.harness }, ...(params.isResumed !== undefined ? { isResumed: params.isResumed } : {}) } as unknown as RunRecord;
+	const manager: NonNullable<PodaPortDeps["manager"]> = {
+		delegate: async () => ({ runId: "IDU-9" }) as DelegateResult,
+		getStatus: () => record,
+		getResult: () => full,
+		waitForCompletion: async () => full,
+	};
+	return idupiAgentPort({ manager }).send({ slot: "work-1", text: "t", sessionId: null, clean: false, workingDir: tmpdir(), onProgress: () => {} }).done;
+}
+
+test("subagent accounting: Claude whole log uses everyone (subagents included) and tokens agree; OpenCode/Command Code mark unreported calls", async (t) => {
+	const claudeLines = [
+		assistant("m1", { input_tokens: 15, cache_creation_input_tokens: 100, cache_read_input_tokens: 100, output_tokens: 20 }),
+		assistant("s1", { input_tokens: 1, cache_creation_input_tokens: 20, cache_read_input_tokens: 0, output_tokens: 3 }, [], { parent_tool_use_id: "toolu_1" }),
+		result(
+			{ input_tokens: 15, cache_creation_input_tokens: 100, cache_read_input_tokens: 100, output_tokens: 20 },
+			{
+				modelUsage: {
+					"claude-opus-5-5": { contextWindow: 1000000, inputTokens: 15, cacheCreationInputTokens: 100, cacheReadInputTokens: 100, outputTokens: 20, costUSD: 0.2 },
+					"claude-haiku-5-5": { contextWindow: 200000, inputTokens: 2, cacheCreationInputTokens: 30, cacheReadInputTokens: 20, outputTokens: 40, costUSD: 0.05 },
+				},
+			},
+		),
+	];
+	const claudeReply = await replyWithLog({ harness: "claude", lines: claudeLines, t });
+	assert.deepEqual(
+		[claudeReply.account?.newInput, claudeReply.account?.cacheWrite, claudeReply.account?.cacheRead, claudeReply.account?.outputVisible, claudeReply.account?.costUsd],
+		[17, 130, 120, 60, 0.25],
+	);
+	assert.deepEqual(claudeReply.tokens, { input: 267, output: 60 });
+	assert.equal(claudeReply.unreported, undefined, "Claude reports subagent spend in modelUsage");
+	assert.equal(claudeReply.account?.version, TOKEN_ACCOUNTING_WITH_SUBAGENTS, "a Claude run read from its whole log is version 2");
+
+	const opencodeReply = await replyWithLog({
+		harness: "opencode",
+		lines: [claude({ type: "tool_use", part: { id: "c1", tool: "subagent", state: { status: "completed", input: {} } } })],
+		usage: report("opencode", { inputTokens: 10, cacheReadTokens: 3, outputTokens: 2 }),
+		t,
+	});
+	assert.equal(opencodeReply.unreported, 1);
+	assert.equal(opencodeReply.account?.version, TOKEN_ACCOUNTING_VERSION, "OpenCode records stay version 1");
+	assert.deepEqual(opencodeReply.tokens, { input: 13, output: 2 });
+
+	const cmdcReply = await replyWithLog({
+		harness: "commandcode",
+		lines: [claude({ type: "event", event: { type: "message_end", content: [{ type: "tool_use", id: "a1", name: "agent", input: {} }] } })],
+		usage: report("commandcode", { inputTokens: 10, cacheReadTokens: 2, outputTokens: 3 }),
+		t,
+	});
+	assert.equal(cmdcReply.unreported, 1);
+	assert.deepEqual(cmdcReply.tokens, { input: 10, output: 3 });
+});
+
+test("delegate-server: run records carry startedAt and unreported", async () => {
+	const agents: PodaAgentInfo[] = [{ slot: "work-1", harness: "opencode", model: "m", effort: null, role: "Trabajo", canWrite: true }];
+	const records: PodaDelegationRecord[] = [];
+	const before = Date.now();
+	const result = await callDelegateTool(
+		{ need: "haz algo", agent: "work-1" },
+		{
+			port: {
+				list: () => agents,
+				send: () => ({ cancel: () => {}, done: Promise.resolve({ ok: true, text: "hecho", slot: "work-1", harness: "opencode", model: "m", sessionId: null, durationMs: 1000, tokens: null, notes: [], runId: "IDU-x", unreported: 2 }) }),
+			},
+			workingDir: tmpdir(),
+			clean: false,
+			parent: "poda-terminal:t:record",
+			ledger: { record: (entry) => void records.push(entry), history: () => records },
+		},
+	);
+	assert.equal(result.isError, undefined);
+	const run = records.find((entry) => entry.kind === "run")!;
+	assert.ok(run.startedAt && Date.parse(run.startedAt) >= before - 5 && Date.parse(run.startedAt) <= Date.now() + 5);
+	assert.equal(run.unreported, 2);
 });
 
 test("orchestrator: the reply carries the turn usage, also when the CLI ends with an error", async () => {
@@ -713,7 +1000,13 @@ test("orchestrator: the reply carries the turn usage, also when the CLI ends wit
 	assert.equal(reply.turnUsage?.calls["idu_do:wait"], 1);
 	assert.equal(reply.turnUsage?.waiting?.requests, 1);
 	assert.deepEqual([reply.turnUsage?.account?.newInput, reply.turnUsage?.account?.cacheWrite, reply.turnUsage?.account?.cacheRead], [20, 100, 50]);
-	assert.equal(reply.turnUsage?.costUsd, 0.1);
+	// A resumed Claude session's total_cost_usd/modelUsage are accumulated: marked and not counted as this turn.
+	assert.equal(reply.turnUsage?.accumulated, true);
+	assert.equal(reply.turnUsage?.costUsd, null);
+	assert.equal(reply.turnUsage?.everyone, null);
+	assert.equal(typeof reply.turnUsage?.times.toolsMs, "number", "the orchestrator passes Date.now() for line arrival");
+	assert.equal(typeof reply.turnUsage?.times.waitingMs, "number");
+	assert.equal(typeof reply.turnUsage?.times.modelMs, "number");
 
 	// An error after a line keeps what was seen, with partial true.
 	const failing = lines.slice(0, 2);

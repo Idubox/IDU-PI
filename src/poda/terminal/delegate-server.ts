@@ -18,7 +18,7 @@ import { resolveWorkerMcpLaunch, takesExtraMcps } from "../../worker-capsule.js"
 import { MEMORIA_SERVER, memoriaLaunch } from "../memory/memoria-launch.js";
 import { filePodaProjectMemory } from "./project-memory.js";
 import { asksAboutConversations, recallText, wantsRecall, type PodaRememberedSession } from "./recall.js";
-import { cleanNotes, filePodaDelegationLedger, needHash, needKey, outcomeOf, wordHashes, type PodaDelegationLabel, type PodaDelegationLedger, type PodaDelegationRecord, type PodaShadowChoice, type PodaStoppedBy } from "./delegations.js";
+import { cleanNotes, filePodaDelegationLedger, needHash, needKey, outcomeOf, podaLearningDir, wordHashes, type PodaDelegationLabel, type PodaDelegationLedger, type PodaDelegationRecord, type PodaShadowChoice, type PodaStoppedBy } from "./delegations.js";
 import { agentStandings, attributeDefects, auditedRun, bestByRole, countDefects, overconsumption, couldBeEven, roleOf, saysClean, screenOf, shadowChoice, shortTokens, spentBy, standingNote, usualSpend, type PodaAgentStanding } from "./learning.js";
 import { PodaLineBuffer } from "./process-kill.js";
 import { idupiAgentPort, type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, type PodaAgentReply, type PodaArmarioTool, type PodaStopOutcome, resolvePodaAgent } from "./agents.js";
@@ -143,11 +143,15 @@ function recordQuietly(ledger: PodaDelegationLedger | undefined, entry: PodaDele
 	}
 }
 
+export function podaArmarioRequestLogPath(iduHome: string = getIduHome()): string {
+	return join(podaLearningDir(iduHome), "requests", `${Date.now()}-${randomUUID()}.jsonl`);
+}
+
 const defaultArmarioStore: ArmarioStore = {
 	history: () => readArmario(),
 	record: (record) => recordArmario(record),
 	readLog: readLogTail,
-	requestLog: () => join(getIduHome(), "poda", "requests", `${Date.now()}-${randomUUID()}.jsonl`),
+	requestLog: () => podaArmarioRequestLogPath(),
 	takeRequests: (path) => {
 		try {
 			return readArmarioRequests(path);
@@ -1933,7 +1937,7 @@ async function runAgent(params: {
 	const record: typeof params.record = (fields) => {
 		if (recorded) return;
 		recorded = true;
-		params.record(fields);
+		params.record({ ...fields, run: { startedAt: new Date(startedMs).toISOString(), ...fields.run } });
 	};
 	// As idu-pi resolved it: where the run may write and the slot's own profile may not, no agent of the list is like it.
 	const shadow = shadowStart({ options, agents: params.agents, agent: { slot: agent.slot, canWrite: params.writes }, byRole: params.byRole });
@@ -2248,6 +2252,7 @@ PODA: ${limitNote}.`;
 				durationMs: reply.durationMs,
 				tokens: reply.tokens,
 				...(reply.account ? { accounting: reply.account } : {}),
+				...(reply.unreported !== undefined ? { unreported: reply.unreported } : {}),
 				delivered: reply.delivered ?? [],
 				notes,
 				wrote: params.writes,

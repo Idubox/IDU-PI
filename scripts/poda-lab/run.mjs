@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { unwrapCmdExecutable } from "../../dist/src/cmdline.js";
+import { podaLearningDir } from "../../dist/src/poda/learning-dir.js";
 import { killProcessTreeAsync } from "../../dist/src/poda/terminal/process-kill.js";
 import { TurnUsageReader, readTurnUsage } from "../../dist/src/poda/terminal/turn-usage.js";
 import {
@@ -30,9 +31,12 @@ import {
 	runsRoot,
 	writeJson,
 } from "./common.mjs";
+import { copyFrozenLearning, copyLearningSnapshot, FROZEN_LEARNING_NAME, frozenLearningHash, verifyFreeze } from "./freeze.mjs";
+import { runFingerprint } from "./fingerprint.mjs";
 
 const RUNNER = join(LAB_DIR, "turn-runner.mjs");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+export const RETRY_PROMPT = "El trabajo todavía no cumple todo lo pedido. Revisa los criterios de la tarea original, corrige lo que falte y vuelve a comprobarlo.";
 
 function invSummary(inventory) {
 	if (!inventory?.present) return null;
@@ -57,9 +61,10 @@ function subagentCount(usage) {
 	return { calls: count, requests: typeof usage.subagentRequests === "number" ? usage.subagentRequests : null };
 }
 
-async function runArmA({ workspace, registro, prompt, limitMs, fakePath }) {
-	const sessionId = randomUUID();
-	const args = armAArgs({ prompt, sessionId });
+async function runArmA({ workspace, registro, prompt, limitMs, fakePath, resumeSessionId = null }) {
+	const resumed = resumeSessionId !== null && resumeSessionId !== undefined;
+	const sessionId = resumeSessionId ?? randomUUID();
+	const args = armAArgs({ prompt, sessionId, resume: resumed });
 	const display = claudeCommand(args, fakePath);
 	let spawnCmd;
 	try {
@@ -121,7 +126,7 @@ async function runArmA({ workspace, registro, prompt, limitMs, fakePath }) {
 		const clean = line.endsWith("\r") ? line.slice(0, -1) : line;
 		if (!clean.trim()) return;
 		try {
-			reader.read(clean);
+			reader.read(clean, Date.now());
 		} catch {
 			// a line the reader cannot use does not end the run
 		}
@@ -160,7 +165,7 @@ async function runArmA({ workspace, registro, prompt, limitMs, fakePath }) {
 	closeSync(errFd);
 	const endedAt = Date.now();
 	const wallMs = Math.max(0, endedAt - startedAt);
-	const usage = reader.finish({ wallMs, resumed: false });
+	const usage = reader.finish({ wallMs, resumed });
 	if (!inventory) violations.push("sin inventario");
 	const valid = violations.length === 0;
 	let status;
@@ -181,6 +186,7 @@ async function runArmA({ workspace, registro, prompt, limitMs, fakePath }) {
 		timedOut,
 		exitCode,
 		inventory: invSummary(inventory),
+		claudeVersion: inventory?.claudeVersion ?? null,
 		usage,
 		reply: {
 			ok: status === "ok",
@@ -199,7 +205,7 @@ async function runArmA({ workspace, registro, prompt, limitMs, fakePath }) {
 	};
 }
 
-async function runArmB({ workspace, registro, prompt, limitMs, fakePath, taskMeta }) {
+async function runArmB({ workspace, registro, prompt, limitMs, fakePath, taskMeta, learningDir = null, resumeSessionId = null, terminalId = null, turnId = null, earlierPromptPath = null }) {
 	mkdirSync(registro, { recursive: true });
 	const promptPath = join(registro, "prompt.txt");
 	writeFileSync(promptPath, prompt, "utf8");
@@ -215,9 +221,15 @@ async function runArmB({ workspace, registro, prompt, limitMs, fakePath, taskMet
 		"--limit-ms", String(limitMs),
 		"--model", MODEL,
 		"--effort", EFFORT,
+		...(resumeSessionId ? ["--session-id", resumeSessionId] : []),
+		...(terminalId ? ["--terminal-id", terminalId] : []),
+		...(turnId ? ["--turn-id", String(turnId)] : []),
+		...(earlierPromptPath ? ["--earlier-prompt-file", earlierPromptPath] : []),
 		...(fakePath ? ["--fake-claude", fakePath] : []),
 	];
 	const env = armBEnv(process.env);
+	// armBEnv drops PODA_*: the fresh learning copy is set afterwards and inherited by everything turn-runner starts.
+	if (learningDir) env.PODA_LEARNING_DIR = learningDir;
 	const startedAt = Date.now();
 	const errFd = openSync(stderrPath, "w");
 	const child = spawn(process.execPath, runnerArgs, {
@@ -251,8 +263,13 @@ async function runArmB({ workspace, registro, prompt, limitMs, fakePath, taskMet
 	const endedAt = Date.now();
 	const wallMs = Math.max(0, endedAt - startedAt);
 	const result = readJson(resultPath);
+	const envShown = {
+		IDU_HOME: env.IDU_HOME ?? "(por defecto del usuario)",
+		...(learningDir ? { PODA_LEARNING_DIR: learningDir } : {}),
+		heredado: "sin IDU_WORKER/IDU_FLEET/IDU_PARENT/PODA_*/CLAUDECODE/CLAUDE_CODE_*",
+	};
 	if (!result) {
-		const usage = existsSync(streamPath) ? readTurnUsage("claude", readFileSync(streamPath, "utf8").split(/\r?\n/), { wallMs, resumed: false }) : null;
+		const usage = existsSync(streamPath) ? readTurnUsage("claude", readFileSync(streamPath, "utf8").split(/\r?\n/), { wallMs, resumed: Boolean(resumeSessionId) }) : null;
 		return {
 			startedAt: new Date(startedAt).toISOString(),
 			endedAt: new Date(endedAt).toISOString(),
@@ -264,16 +281,19 @@ async function runArmB({ workspace, registro, prompt, limitMs, fakePath, taskMet
 			timedOut: hardTimedOut,
 			exitCode,
 			inventory: null,
+			claudeVersion: null,
 			usage,
 			reply: { ok: false, text: stderrTail.trim().slice(-600), sessionId: null, durationMs: wallMs, costUsd: null, violation: false },
 			terminalId: null,
 			parent: null,
 			turnRecord: null,
 			agentRuns: [],
+			agentRecords: [],
 			agentLogs: [],
+			terminalRunIds: null,
 			stop: { stopped: [], unconfirmed: [] },
 			command: formatCommand(process.execPath, runnerArgs),
-			env: Object.fromEntries(Object.entries(env).filter(([name]) => /^IDU_HOME$/i.test(name) || /^CLAUDE_CODE_DISABLE_CLAUDE_MDS$/i.test(name))),
+			env: envShown,
 			streamPath,
 		};
 	}
@@ -300,32 +320,37 @@ async function runArmB({ workspace, registro, prompt, limitMs, fakePath, taskMet
 		timedOut: Boolean(result.timedOut || hardTimedOut),
 		exitCode,
 		inventory: invSummary(inventory),
+		claudeVersion: result.claudeVersion ?? inventory?.claudeVersion ?? null,
 		usage: result.usage ?? null,
 		reply: result.reply ?? null,
 		terminalId: result.terminalId ?? null,
 		parent,
 		turnRecord,
 		agentRuns: result.agentRuns ?? [],
+		agentRecords: result.agentRecords ?? [],
 		agentLogs: result.agentLogs ?? [],
+		terminalRunIds: result.terminalRunIds ?? result.terminalRuns ?? [],
 		stop: result.stop ?? { stopped: [], unconfirmed: [] },
 		stderrTail: stderrTail.trim().slice(-600),
 		command: formatCommand(process.execPath, runnerArgs),
-		env: { IDU_HOME: env.IDU_HOME ?? "(por defecto del usuario)", heredado: "sin IDU_WORKER/IDU_FLEET/IDU_PARENT/PODA_*/CLAUDECODE/CLAUDE_CODE_*" },
+		env: envShown,
 		streamPath,
 	};
 }
 
-function buildMetrics({ task, series, arm, rep, taskDir, result, quota }) {
+function buildMetrics({ task, series, arm, rep, taskDir, result, quota, config = null, attempt = null }) {
 	const usage = result.usage ?? null;
 	const turnRecord = arm === "B" && result.turnRecord ? { ...result.turnRecord, turn: { ...result.turnRecord.turn, quota } } : null;
 	const agentRuns = arm === "B" ? result.agentRuns ?? [] : [];
 	return {
 		version: 1,
+		...(attempt ? { attempt } : {}),
 		task,
 		taskDir,
 		series,
 		arm,
 		rep: String(rep),
+		config,
 		startedAt: result.startedAt,
 		endedAt: result.endedAt,
 		wallMs: result.wallMs,
@@ -341,8 +366,10 @@ function buildMetrics({ task, series, arm, rep, taskDir, result, quota }) {
 		reply: result.reply ?? null,
 		turnRecord,
 		agentRuns,
+		agentRecords: arm === "B" ? result.agentRecords ?? [] : [],
 		agentLogs: result.agentLogs ?? [],
 		terminalId: result.terminalId ?? null,
+		terminalRunIds: arm === "B" ? result.terminalRunIds ?? null : null,
 		agentsStarted: arm === "B" ? (result.turnRecord ? agentRuns.length : null) : 0,
 		nativeSubagents: subagentCount(usage),
 		stop: result.stop ?? null,
@@ -355,8 +382,237 @@ function buildMetrics({ task, series, arm, rep, taskDir, result, quota }) {
 	};
 }
 
+const measured = (value) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null);
+
+function lastResultEvent(streamPath) {
+	if (!streamPath || !existsSync(streamPath)) return null;
+	let last = null;
+	for (const raw of readFileSync(streamPath, "utf8").split(/\r?\n/)) {
+		const line = raw.trim();
+		if (!line) continue;
+		try {
+			const event = JSON.parse(line);
+			if (event && typeof event === "object" && event.type === "result") last = event;
+		} catch {
+			// ignore non JSON lines
+		}
+	}
+	return last;
+}
+
+function normalizeModelUsage(value) {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+	const out = {};
+	for (const [id, entry] of Object.entries(value)) {
+		if (!entry || typeof entry !== "object") continue;
+		out[id] = {
+			newInput: measured(entry.inputTokens),
+			cacheRead: measured(entry.cacheReadInputTokens),
+			cacheWrite: measured(entry.cacheCreationInputTokens),
+			output: measured(entry.outputTokens),
+			costUsd: measured(entry.costUSD),
+		};
+	}
+	return out;
+}
+
+function diffNumber(curEntry, prevEntry, field) {
+	if (curEntry && curEntry[field] === null) return null;
+	if (prevEntry && prevEntry[field] === null) return null;
+	const cur = curEntry ? (curEntry[field] ?? 0) : 0;
+	const prev = prevEntry ? (prevEntry[field] ?? 0) : 0;
+	if (cur < prev) return null;
+	const diff = cur - prev;
+	// Dollars are reported with a few decimals: avoid 0.03 - 0.01 = 0.019999999999999997.
+	return field === "costUsd" ? Math.round(diff * 1e9) / 1e9 : diff;
+}
+
+/**
+ * A resumed Claude result reports `result.usage` for this attempt only, while modelUsage and total_cost_usd are
+ * cumulative for the session. Subtract attempt 1's cumulative result event; if it had none, the attempt's own cost and
+ * models are unknown and the cumulative stays available as the total.
+ */
+export function adjustRetryUsage(usage, prevEvent, curEvent) {
+	const adjusted = { ...(usage ?? {}) };
+	const prevCost = measured(prevEvent?.total_cost_usd);
+	const curCost = measured(curEvent?.total_cost_usd);
+	const prevModels = prevEvent ? normalizeModelUsage(prevEvent.modelUsage) : null;
+	const curModels = curEvent ? normalizeModelUsage(curEvent.modelUsage) : null;
+	const diffCost =
+		// A session total that went down is not a total: unknown, and the report says so.
+		prevEvent && curEvent && prevCost !== null && curCost !== null && curCost >= prevCost ? Math.round((curCost - prevCost) * 1e9) / 1e9 : null;
+	let diffModels = null;
+	if (prevEvent && curEvent && prevModels && curModels) {
+		diffModels = {};
+		for (const id of new Set([...Object.keys(prevModels), ...Object.keys(curModels)])) {
+			const curEntry = curModels[id] ?? null;
+			const prevEntry = prevModels[id] ?? null;
+			diffModels[id] = {
+				newInput: diffNumber(curEntry, prevEntry, "newInput"),
+				cacheRead: diffNumber(curEntry, prevEntry, "cacheRead"),
+				cacheWrite: diffNumber(curEntry, prevEntry, "cacheWrite"),
+				output: diffNumber(curEntry, prevEntry, "output"),
+				costUsd: diffNumber(curEntry, prevEntry, "costUsd"),
+			};
+		}
+	}
+	const account = adjusted.account ?? null;
+	const harness = account?.harness ?? "claude";
+	adjusted.account = account ? { ...account, costUsd: diffCost, costOrigin: diffCost === null ? null : harness } : null;
+	adjusted.costUsd = diffCost;
+	adjusted.costOrigin = diffCost === null ? null : harness;
+	adjusted.models = diffModels;
+	adjusted.everyone = null;
+	if (diffModels && (Object.keys(diffModels).length > 1 || (adjusted.subagentRequests ?? 0) > 0)) {
+		const entries = Object.values(diffModels);
+		const sumField = (field) => {
+			const values = entries.map((entry) => entry[field]);
+			if (values.some((value) => value === null)) return null;
+			return values.length === 0 ? null : values.reduce((total, value) => total + value, 0);
+		};
+		const newInput = sumField("newInput");
+		const cacheRead = sumField("cacheRead");
+		const cacheWrite = sumField("cacheWrite");
+		const output = sumField("output");
+		if (newInput !== null || cacheRead !== null || cacheWrite !== null || output !== null) {
+			adjusted.everyone = {
+				version: 1,
+				harness,
+				newInput,
+				inputTotal: newInput !== null && cacheRead !== null && cacheWrite !== null ? newInput + cacheRead + cacheWrite : null,
+				cacheRead,
+				cacheWrite,
+				outputVisible: output,
+				reasoning: null,
+				costUsd: diffCost,
+				costOrigin: diffCost === null ? null : harness,
+				cacheAccounting: "separate",
+				reasoningAccounting: "inclusive",
+			};
+		}
+	}
+	adjusted.cumulativeCostUsd = curCost;
+	adjusted.cumulativeModels = curModels;
+	adjusted.previousCumulativeCostUsd = prevCost;
+	return adjusted;
+}
+
+function retryDryRun({ arm, workspace, attempt2Dir, sessionId, terminalId, learningDir, limitMs, fakePath }) {
+	const args = armAArgs({ prompt: RETRY_PROMPT, sessionId, resume: true });
+	if (arm === "A") {
+		process.stdout.write(`ARM A · reintento (intento 2) · sin --spend: no arranco nada.\n`);
+		process.stdout.write(`workspace: ${workspace}\nregistro: ${attempt2Dir}\n`);
+		const shown = fakePath ? [fakePath, ...args] : args;
+		process.stdout.write(`comando: ${formatCommand(fakePath ? process.execPath : "claude", shown)}\n`);
+		process.stdout.write(`entorno: CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 (y sin IDU_*, PODA_*, CLAUDECODE, CLAUDE_CODE_*)\n`);
+		return;
+	}
+	const runnerArgs = [
+		RUNNER,
+		"--workspace", workspace,
+		"--prompt-file", join(attempt2Dir, "prompt.txt"),
+		"--stream", join(attempt2Dir, "stream.jsonl"),
+		"--result", join(attempt2Dir, "resultado.json"),
+		"--limit-ms", String(limitMs),
+		"--model", MODEL,
+		"--effort", EFFORT,
+		"--session-id", sessionId,
+		"--terminal-id", terminalId,
+		"--turn-id", "2",
+		"--earlier-prompt-file", join(attempt2Dir, "..", "prompt.txt"),
+		...(fakePath ? ["--fake-claude", fakePath] : []),
+	];
+	process.stdout.write(`ARM B · reintento (intento 2) · sin --spend: no arranco nada.\n`);
+	process.stdout.write(`workspace: ${workspace}\nregistro: ${attempt2Dir}\n`);
+	process.stdout.write(`comando: ${formatCommand(process.execPath, runnerArgs)}\n`);
+	process.stdout.write(`entorno: limpio (sin IDU_WORKER/IDU_FLEET/IDU_PARENT/PODA_*/CLAUDECODE/CLAUDE_CODE_*), conserva IDU_HOME y PODA_LEARNING_DIR=${learningDir}\n`);
+}
+
+async function retryRun({ args, task, taskDir, workspace, runDir, registro, limitMs, fakePath, seriesFreezeHash }) {
+	const attempt1Path = join(registro, "metrics.json");
+	const attempt2Dir = join(registro, "intento-2");
+	const attempt2Path = join(attempt2Dir, "metrics.json");
+	const attempt1 = readJson(attempt1Path);
+	if (!attempt1) fail(`No existe ${attempt1Path}: corre run y judge del primer intento antes de reintentar.`);
+	const attempt2 = readJson(attempt2Path);
+	const last = attempt2 ?? attempt1;
+	const lastAttempt = attempt2 ? 2 : 1;
+	if (!last.judge || typeof last.judge !== "object") fail("El último intento todavía no está juzgado: corre judge antes de reintentar.");
+	if (last.judge.ok === true) {
+		process.stdout.write("El último intento ya pasó: no hay nada que reintentar.\n");
+		return;
+	}
+	if (lastAttempt >= 2) {
+		process.stdout.write("Ya se hicieron los 2 intentos permitidos: no hay más reintentos.\n");
+		return;
+	}
+	const sessionId =
+		attempt1.reply?.sessionId ??
+		(lastResultEvent(join(registro, "stream.jsonl"))?.session_id ?? null);
+	if (typeof sessionId !== "string" || !sessionId) fail("No sé qué sesión retomar: falta sessionId en metrics.json del primer intento.");
+	const terminalId = attempt1.terminalId ?? null;
+	if (args.arm === "B" && !terminalId) fail("No sé qué terminal retomar: falta terminalId en metrics.json del primer intento.");
+	const learningDir = join(runDir, "aprendizaje");
+	if (args.arm === "B" && !existsSync(learningDir)) fail(`Falta el aprendizaje de la corrida ${learningDir}: el primer intento no lo dejó.`);
+
+	if (!args.spend) {
+		retryDryRun({ arm: args.arm, workspace, attempt2Dir, sessionId, terminalId, learningDir, limitMs, fakePath });
+		return;
+	}
+	mkdirSync(attempt2Dir, { recursive: true });
+	const quotaBefore = await readClaudeQuota();
+	const result =
+		args.arm === "A"
+			? await runArmA({ workspace, registro: attempt2Dir, prompt: RETRY_PROMPT, limitMs, fakePath, resumeSessionId: sessionId })
+			: await runArmB({
+					workspace,
+					registro: attempt2Dir,
+					prompt: RETRY_PROMPT,
+					limitMs,
+					fakePath,
+					taskMeta: task,
+					learningDir,
+					resumeSessionId: sessionId,
+					terminalId,
+					turnId: "2",
+					earlierPromptPath: join(registro, "prompt.txt"),
+				});
+	const quotaAfter = await readClaudeQuota();
+	const quota = quotaBefore || quotaAfter ? { before: quotaBefore, after: quotaAfter } : null;
+	const prevEvent = lastResultEvent(join(registro, "stream.jsonl"));
+	const curEvent = lastResultEvent(join(attempt2Dir, "stream.jsonl"));
+	const adjustedUsage = adjustRetryUsage(result.usage, prevEvent, curEvent);
+	result.usage = adjustedUsage;
+	if (result.reply) result.reply = { ...result.reply, costUsd: adjustedUsage.costUsd ?? result.reply.costUsd ?? null };
+	if (args.arm === "B") {
+		if (result.turnRecord?.turn) result.turnRecord = { ...result.turnRecord, turn: { ...result.turnRecord.turn, usage: adjustedUsage, resumed: true } };
+		const rawPath = join(attempt2Dir, "resultado.json");
+		const raw = readJson(rawPath);
+		if (raw) {
+			raw.usage = adjustedUsage;
+			if (raw.turnRecord?.turn) raw.turnRecord = { ...raw.turnRecord, turn: { ...raw.turnRecord.turn, usage: adjustedUsage, resumed: true } };
+			writeJson(rawPath, raw);
+		}
+	} else {
+		writeJson(join(attempt2Dir, "resultado.json"), result);
+	}
+	const config = runFingerprint({
+		workspace,
+		fakePath,
+		claudeVersion: result.claudeVersion ?? null,
+		learningHash: attempt1.config?.learningSha256 ?? seriesFreezeHash,
+	});
+	const metrics = buildMetrics({ task, series: args.series, arm: args.arm, rep: args.rep, taskDir, result, quota, config, attempt: 2 });
+	writeJson(attempt2Path, metrics);
+	process.stdout.write(
+		`${metrics.arm} · ${task.id} · rep ${metrics.rep} · intento 2: ${metrics.status}${metrics.valid ? "" : " (inválida)"} · ${(metrics.wallMs / 1000).toFixed(1)} s · ${metrics.usage?.requests ?? "sin dato"} peticiones\n`,
+	);
+	if (metrics.invalidReason) process.stdout.write(`motivo: ${metrics.invalidReason}\n`);
+	process.stdout.write(`metrics: ${attempt2Path}\n`);
+}
+
 export async function runCommand(argv) {
-	const args = parseArgs(argv, { flags: ["spend"], values: ["task", "arm", "rep", "series", "runs", "limit-min"] });
+	const args = parseArgs(argv, { flags: ["spend", "retry"], values: ["task", "arm", "rep", "series", "runs", "limit-min"] });
 	if (!args.task) fail("run necesita --task <dir>");
 	if (args.arm !== "A" && args.arm !== "B") fail("run necesita --arm A|B");
 	if (!args.series || !/^[A-Za-z0-9._-]+$/.test(args.series)) fail("run necesita --series <name>");
@@ -372,6 +628,13 @@ export async function runCommand(argv) {
 	const limitMs = Math.round(limitMin * 60_000);
 	const fakePath = fakeClaudeFromEnv();
 	if (args.arm === "B" && process.env.IDU_WORKER) fail("ARM B se niega a arrancar con IDU_WORKER en el entorno.");
+	const freezeDir = join(runsRoot(args.runs), args.series, FROZEN_LEARNING_NAME);
+	const seriesFreezeHash = frozenLearningHash(freezeDir);
+
+	if (args.retry) {
+		await retryRun({ args, task, taskDir: dir, workspace, runDir, registro, limitMs, fakePath, seriesFreezeHash });
+		return;
+	}
 
 	if (!args.spend) {
 		if (args.arm === "A") {
@@ -400,18 +663,40 @@ export async function runCommand(argv) {
 			process.stdout.write(`ARM B · sin --spend: no arranco nada.\n`);
 			process.stdout.write(`workspace: ${workspace}\nregistro: ${registro}\n`);
 			process.stdout.write(`comando: ${formatCommand(process.execPath, runnerArgs)}\n`);
-			process.stdout.write(`entorno: limpio (sin IDU_WORKER/IDU_FLEET/IDU_PARENT/PODA_*/CLAUDECODE/CLAUDE_CODE_*), conserva IDU_HOME\n`);
+			process.stdout.write(`entorno: limpio (sin IDU_WORKER/IDU_FLEET/IDU_PARENT/PODA_*/CLAUDECODE/CLAUDE_CODE_*), conserva IDU_HOME y PODA_LEARNING_DIR=${join(runDir, "aprendizaje")}\n`);
 		}
 		return;
 	}
 
+	if (existsSync(join(registro, "metrics.json"))) fail(`Esta corrida ya está hecha (${registro}): no la repito ni la sobrescribo. Usa otro --rep, o run --retry.`);
+	let learningDir = null;
+	let verifiedFreezeHash = seriesFreezeHash;
+	if (args.arm === "B") {
+		if (!existsSync(join(freezeDir, "manifest.json"))) {
+			fail(`No hay aprendizaje congelado para la serie ${args.series}: corre freeze --series ${args.series} antes de run --arm B --spend.`);
+		}
+		try {
+			const verified = verifyFreeze(freezeDir);
+			verifiedFreezeHash = verified.hash;
+		} catch (err) {
+			fail(err instanceof Error ? err.message : String(err));
+		}
+		learningDir = join(runDir, "aprendizaje");
+		try {
+			copyFrozenLearning(freezeDir, learningDir);
+		} catch (err) {
+			fail(err instanceof Error ? err.message : String(err));
+		}
+	}
+
 	mkdirSync(registro, { recursive: true });
 	const quotaBefore = await readClaudeQuota();
-	const runnerArgs = { workspace, registro, prompt, limitMs, fakePath, taskMeta: task };
+	const runnerArgs = { workspace, registro, prompt, limitMs, fakePath, taskMeta: task, learningDir };
 	const result = args.arm === "A" ? await runArmA(runnerArgs) : await runArmB(runnerArgs);
 	const quotaAfter = await readClaudeQuota();
 	const quota = quotaBefore || quotaAfter ? { before: quotaBefore, after: quotaAfter } : null;
-	const metrics = buildMetrics({ task, series: args.series, arm: args.arm, rep: args.rep, taskDir: dir, result, quota });
+	const config = runFingerprint({ workspace, fakePath, claudeVersion: result.claudeVersion ?? null, learningHash: verifiedFreezeHash });
+	const metrics = buildMetrics({ task, series: args.series, arm: args.arm, rep: args.rep, taskDir: dir, result, quota, config });
 	writeJson(join(registro, "metrics.json"), metrics);
 	process.stdout.write(
 		`${metrics.arm} · ${task.id} · rep ${metrics.rep}: ${metrics.status}${metrics.valid ? "" : " (inválida)"} · ${(metrics.wallMs / 1000).toFixed(1)} s · ${metrics.usage?.requests ?? "sin dato"} peticiones\n`,
@@ -472,6 +757,7 @@ export async function contextCommand(argv) {
 				process.stdout.write(`ARM B · context · sin --spend: no arranco nada.\n`);
 				process.stdout.write(`workspace vacío: ${workspace}\n`);
 				process.stdout.write(`comando: ${formatCommand(process.execPath, runnerArgs)}\n`);
+				process.stdout.write(`entorno: limpio, conserva IDU_HOME y PODA_LEARNING_DIR=${join(runDir, "aprendizaje")} (copia temporal)\n`);
 			}
 		}
 		return;
@@ -484,12 +770,20 @@ export async function contextCommand(argv) {
 		mkdirSync(workspace, { recursive: true });
 		mkdirSync(registro, { recursive: true });
 		const prompt = CONTEXT_PROMPT;
+		let learningDir = null;
+		let learningHash = null;
+		if (arm === "B") {
+			learningDir = join(runDir, "aprendizaje");
+			const snapshot = copyLearningSnapshot(podaLearningDir(), learningDir, { manifest: false });
+			learningHash = snapshot.hash;
+		}
 		const result =
 			arm === "A"
 				? await runArmA({ workspace, registro, prompt, limitMs, fakePath })
-				: await runArmB({ workspace, registro, prompt, limitMs, fakePath, taskMeta: { id: "context" } });
+				: await runArmB({ workspace, registro, prompt, limitMs, fakePath, taskMeta: { id: "context" }, learningDir });
 		const task = { id: "context", title: "contexto inicial", difficulty: null, source: null };
-		const metrics = buildMetrics({ task, series: "context", arm, rep: "0", taskDir: null, result, quota: null });
+		const config = runFingerprint({ workspace, fakePath, claudeVersion: result.claudeVersion ?? null, learningHash });
+		const metrics = buildMetrics({ task, series: "context", arm, rep: "0", taskDir: null, result, quota: null, config });
 		writeJson(join(registro, "metrics.json"), metrics);
 		out[arm] = contextSummary(arm, result);
 	}

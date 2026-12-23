@@ -21,17 +21,21 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function main() {
 	const args = parseArgs(process.argv.slice(2), {
-		values: ["workspace", "prompt-file", "stream", "result", "limit-ms", "model", "effort", "fake-claude"],
+		values: ["workspace", "prompt-file", "stream", "result", "limit-ms", "model", "effort", "fake-claude", "session-id", "terminal-id", "turn-id", "earlier-prompt-file"],
 	});
 	if (!args.workspace || !args["prompt-file"] || !args.stream || !args.result) fail("turn-runner: faltan argumentos");
 	if (process.env.IDU_WORKER) fail("ARM B no arranca con IDU_WORKER en el entorno.");
 	const workspace = args.workspace;
 	const text = readFileSync(args["prompt-file"], "utf8");
+	// As in the terminal, the data floor and the sources come from everything the user said in the conversation.
+	const said = args["earlier-prompt-file"] ? [readFileSync(args["earlier-prompt-file"], "utf8"), text] : [text];
 	const limitMs = Number(args["limit-ms"] ?? 45 * 60_000);
 	const model = args.model ?? "claude-opus-5-6";
 	const effort = args.effort ?? "high";
-	const terminalId = randomBytes(4).toString("hex");
-	const turnId = "1";
+	const terminalId = args["terminal-id"] ?? randomBytes(4).toString("hex");
+	const turnId = args["turn-id"] ?? "1";
+	const resumeSessionId = args["session-id"] ?? null;
+	const resumed = resumeSessionId !== null;
 	const parent = `poda-terminal:${terminalId}:${turnId}`;
 
 	const port = idupiOrchestratorPort(
@@ -44,6 +48,7 @@ async function main() {
 	const usageFallback = new TurnUsageReader("claude");
 	let lineCount = 0;
 	let inventory = null;
+	let claudeVersion = null;
 	let cancelled = false;
 	let timedOut = false;
 	let stops = Promise.resolve();
@@ -79,16 +84,16 @@ async function main() {
 	const call = port.send({
 		config: { cli: "claude", profile: "principal", model, effort },
 		text,
-		sessionId: null,
+		sessionId: resumeSessionId,
 		workingDir: workspace,
 		cleanSpecialists: true,
 		terminalId,
 		turnId,
-		dataFloor: detectDataFloor({ task: text }).tier === "critico" ? "critico" : "normal",
+		dataFloor: said.some((message) => detectDataFloor({ task: message }).tier === "critico") ? "critico" : "normal",
 		inbox: outbox.address,
 		manos: isManosOn(workspace),
 		namedSlots: namedAgentSlots(text, agentSlots),
-		sources: userMessageSources([text]),
+		sources: userMessageSources(said),
 		onLine: (line) => {
 			lineCount += 1;
 			try {
@@ -96,9 +101,12 @@ async function main() {
 			} catch {
 				// The stream file is a record, not a reason to stop the turn.
 			}
-			if (!inventory) inventory = parseInitEvent(line);
+			if (!inventory) {
+				inventory = parseInitEvent(line);
+				if (inventory?.claudeVersion && !claudeVersion) claudeVersion = inventory.claudeVersion;
+			}
 			try {
-				usageFallback.read(line);
+				usageFallback.read(line, Date.now());
 			} catch {
 				// ignore a line the reader cannot use
 			}
@@ -138,9 +146,15 @@ async function main() {
 	await sleep(300);
 
 	const wallMs = Math.max(0, Date.now() - startedAt);
-	const usage = reply.turnUsage ?? usageFallback.finish({ wallMs, resumed: false });
+	const usage = reply.turnUsage ?? usageFallback.finish({ wallMs, resumed });
 	const records = readPodaDelegations().filter((record) => record.parent === parent);
 	const runs = records.filter((record) => record.kind === "run");
+	let terminalRunIds = [];
+	try {
+		terminalRunIds = info.runs(terminalId).map((run) => run.runId).filter((runId) => typeof runId === "string" && runId);
+	} catch {
+		terminalRunIds = [];
+	}
 	const logsDir = join(getIduHome(), "logs");
 	const agentLogs = runs
 		.map((record) => record.runId)
@@ -165,7 +179,7 @@ async function main() {
 			ok: reply.ok === true,
 			cancelled,
 			violation: reply.violation === true,
-			resumed: false,
+			resumed,
 			wallMs,
 			usage,
 			quota: null,
@@ -180,12 +194,15 @@ async function main() {
 		wallMs,
 		lineCount,
 		inventory,
+		claudeVersion,
 		reply,
 		usage,
 		turnRecord,
 		agentRuns: runs,
 		agentRecords: records,
 		agentLogs,
+		terminalRunIds,
+		terminalRuns: terminalRunIds,
 		stop: { stopped: [...stopResults.stopped], unconfirmed: [...stopResults.unconfirmed] },
 	});
 }

@@ -10,12 +10,14 @@ import type { ReasoningAccountingMode, UsageReport } from "../../types.js";
 
 /** Bumps only when the categories change meaning: old records are not compared with new ones. */
 export const TOKEN_ACCOUNTING_VERSION = 1 as const;
+/** Same categories, but the run's native subagents and helper models are in: a Claude run read from its whole log. */
+export const TOKEN_ACCOUNTING_WITH_SUBAGENTS = 2 as const;
 
 export type CacheAccountingMode = "separate" | "inclusive" | "unknown";
 export type VisibleReasoningMode = "separate" | "inclusive" | "unknown";
 
 export interface TokenAccount {
-	readonly version: typeof TOKEN_ACCOUNTING_VERSION;
+	readonly version: typeof TOKEN_ACCOUNTING_VERSION | typeof TOKEN_ACCOUNTING_WITH_SUBAGENTS;
 	readonly harness: string;
 	/** Input that is not a cache read; null when an inclusive cache made it unknown. */
 	readonly newInput: number | null;

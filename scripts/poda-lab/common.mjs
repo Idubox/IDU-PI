@@ -194,7 +194,7 @@ export function formatCommand(command, args = []) {
 	return [command, ...args].map(shellQuote).join(" ");
 }
 
-export function armAArgs({ prompt, sessionId }) {
+export function armAArgs({ prompt, sessionId, resume = false }) {
 	return [
 		"-p", prompt,
 		"--model", MODEL,
@@ -205,7 +205,7 @@ export function armAArgs({ prompt, sessionId }) {
 		"--disable-slash-commands",
 		"--permission-mode", "bypassPermissions",
 		"--output-format", "stream-json", "--verbose",
-		"--session-id", sessionId,
+		...(resume ? ["--resume", sessionId] : ["--session-id", sessionId]),
 	];
 }
 
@@ -259,6 +259,7 @@ export function parseInitEvent(line) {
 		fields[field] = Array.isArray(event[field]);
 	}
 	const plugins = Array.isArray(event.plugins) ? event.plugins.filter((plugin) => !plugin || typeof plugin !== "object" || plugin.path !== "builtin") : [];
+	const version = event.claude_code_version ?? event.cli_version ?? event.cliVersion ?? (typeof event.version === "string" ? event.version : null);
 	return {
 		present: true,
 		fields,
@@ -270,6 +271,7 @@ export function parseInitEvent(line) {
 		mcpNames: names(event.mcp_servers, "name"),
 		skillNames: Array.isArray(event.skills) ? event.skills.map(String) : [],
 		pluginNames: plugins.map((plugin) => String(plugin?.name ?? plugin?.path ?? "?")),
+		claudeVersion: typeof version === "string" && version.trim() ? version.trim() : null,
 	};
 }
 

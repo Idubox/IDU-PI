@@ -2,7 +2,10 @@
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { accountInput, accountOutput } from "../../dist/src/poda/terminal/token-accounting.js";
+import { agentRows, turnTotals, workSplit } from "../../dist/src/poda/terminal/turn-usage.js";
 import { fail, median, parseArgs, readJson, runsRoot, sumKnown } from "./common.mjs";
+import { FROZEN_LEARNING_NAME } from "./freeze.mjs";
+import { FINGERPRINT_FIELDS } from "./fingerprint.mjs";
 
 const SIN_DATO = "sin dato";
 
@@ -11,6 +14,8 @@ const fmtSec = (ms) => (typeof ms === "number" && Number.isFinite(ms) ? `${(ms /
 const fmtUsd = (value) => (typeof value === "number" && Number.isFinite(value) ? `$${value.toFixed(4)}` : SIN_DATO);
 const fmtShare = (value) => (typeof value === "number" && Number.isFinite(value) ? `${(value * 100).toFixed(1)} %` : SIN_DATO);
 const fmtPassed = (value) => (value === true ? "sí" : value === false ? "no" : SIN_DATO);
+
+const finiteNumber = (value) => (typeof value === "number" && Number.isFinite(value) ? value : null);
 
 function quad(values) {
 	if (values.every((value) => value === null)) return SIN_DATO;
@@ -69,12 +74,21 @@ function waitingShare(usage) {
 	return waited / input;
 }
 
+function uniqueRunsById(records) {
+	if (!Array.isArray(records)) return [];
+	const last = new Map();
+	records.forEach((record, index) => {
+		if (record && typeof record.runId === "string" && record.runId) last.set(record.runId, index);
+	});
+	return records.filter((record, index) => !record || typeof record.runId !== "string" || !record.runId || last.get(record.runId) === index);
+}
+
 function figuresOf(metrics) {
 	const usage = metrics.usage ?? null;
-	const orchAccount = usage ? (usage.everyone ?? usage.account ?? null) : null;
+	const orchAccount = usage ? usage.everyone ?? usage.account ?? null : null;
 	const orchFields = accountFields(orchAccount);
 	const orchCost = orchAccount?.costUsd ?? usage?.costUsd ?? null;
-	const agentRuns = metrics.arm === "B" && Array.isArray(metrics.agentRuns) ? metrics.agentRuns : [];
+	const agentRuns = metrics.arm === "B" && Array.isArray(metrics.agentRuns) ? uniqueRunsById(metrics.agentRuns) : [];
 	const agentsKnown = metrics.arm === "A" ? true : metrics.agentsStarted !== null && metrics.agentsStarted !== undefined;
 	const claudeAgentRecords = metrics.arm === "B" ? agentRuns.filter(isClaudeRecord) : [];
 	const otherRecords = metrics.arm === "B" ? agentRuns.filter((record) => !isClaudeRecord(record)) : [];
@@ -227,20 +241,450 @@ function totalsTable(arm, runs) {
 	return lines;
 }
 
+function fingerprintWarnings(entries) {
+	const configs = entries.map((entry) => entry.rootMetrics.config).filter((config) => config && typeof config === "object");
+	if (configs.length < 2) return [];
+	const lines = [];
+	for (const [key, label] of FINGERPRINT_FIELDS) {
+		const distinct = [];
+		for (const config of configs) {
+			const value = config[key] ?? null;
+			const text = JSON.stringify(value);
+			if (!distinct.some((item) => item.text === text)) distinct.push({ text, value });
+		}
+		if (distinct.length <= 1) continue;
+		const shown = distinct.map(({ value }) => {
+			if (value === null || value === undefined) return SIN_DATO;
+			if (typeof value === "string") return value.length > 16 ? `${value.slice(0, 12)}…` : value;
+			return String(value);
+		});
+		lines.push(`Aviso: la serie no comparte toda la configuración; cambió ${label}: ${shown.join(" → ")}.`);
+	}
+	return lines;
+}
+
+function sumStrict(values, emptyValue = null) {
+	if (values.length === 0) return emptyValue;
+	if (values.some((value) => typeof value !== "number" || !Number.isFinite(value))) return null;
+	return values.reduce((total, value) => total + value, 0);
+}
+
+function bRecords(metrics) {
+	if (Array.isArray(metrics.agentRecords) && metrics.agentRecords.length > 0) return metrics.agentRecords;
+	if (Array.isArray(metrics.agentRuns)) return metrics.agentRuns;
+	return [];
+}
+
+function parentOf(metrics, records) {
+	if (typeof metrics.turnRecord?.parent === "string") return metrics.turnRecord.parent;
+	const fromRecord = records.find((record) => record && record.kind === "run" && typeof record.parent === "string");
+	if (fromRecord) return fromRecord.parent;
+	if (metrics.terminalId) return `poda-terminal:${metrics.terminalId}:${metrics.attempt === 2 ? "2" : "1"}`;
+	return null;
+}
+
+function rowsFromAgentRecords(metrics) {
+	const records = bRecords(metrics);
+	if (records.length === 0) return [];
+	const parent = parentOf(metrics, records);
+	const marker = parent ?? "__lab__";
+	const hasParent = parent && records.some((record) => record && record.parent === parent);
+	const normalized = (hasParent ? records : records.map((record) => ({ ...record, parent: record?.parent ?? marker }))).map((record) => ({
+		...record,
+		kind: record?.kind ?? "run",
+	}));
+	return agentRows(normalized, hasParent ? parent : marker);
+}
+
+function turnTimesOf(metrics) {
+	const records = bRecords(metrics);
+	if (records.length === 0) {
+		if (metrics.arm === "B" && metrics.agentsStarted === 0 && metrics.turnRecord) return { agentsMs: 0, agentsUnionMs: 0, parallelSavedMs: 0 };
+		return { agentsMs: null, agentsUnionMs: null, parallelSavedMs: null };
+	}
+	const parent = parentOf(metrics, records);
+	if (parent && records.every((record) => !record?.parent || record.parent === parent)) {
+		const normalized = records.map((record) => (record?.parent ? record : { ...record, kind: record?.kind ?? "run", parent }));
+		const totals = turnTotals(normalized, parent);
+		return { agentsMs: totals.agentsMs, agentsUnionMs: totals.agentsUnionMs, parallelSavedMs: totals.parallelSavedMs };
+	}
+	const marker = "__lab__";
+	const normalized = records.map((record) => ({ ...record, kind: record?.kind ?? "run", parent: marker }));
+	const totals = turnTotals(normalized, marker);
+	return { agentsMs: totals.agentsMs, agentsUnionMs: totals.agentsUnionMs, parallelSavedMs: totals.parallelSavedMs };
+}
+
+function orchCostOf(metrics) {
+	return finiteNumber(metrics.usage?.costUsd) ?? finiteNumber(metrics.usage?.account?.costUsd);
+}
+
+function agentCostOf(metrics) {
+	const runs = uniqueRunsById(metrics.agentRuns);
+	if (runs.length === 0) return 0;
+	let total = 0;
+	for (const run of runs) {
+		const cost = finiteNumber(run?.accounting?.costUsd);
+		if (cost === null) return null;
+		total += cost;
+	}
+	return total;
+}
+
+function attemptTotalCost(metrics) {
+	const orch = orchCostOf(metrics);
+	if (metrics.arm === "A") return orch;
+	const agents = agentCostOf(metrics);
+	if (orch === null || agents === null) return null;
+	return orch + agents;
+}
+
+/** Total cost of all attempts of one run, using cumulative session cost when attempt 1 had no result event. */
+function runTotalCost(entry) {
+	const orchValues = entry.attempts.map((attempt) => orchCostOf(attempt.metrics));
+	let orchTotal = null;
+	const lastMetrics = entry.attempts[entry.attempts.length - 1].metrics;
+	const lastCumulative = finiteNumber(lastMetrics.usage?.cumulativeCostUsd);
+	if (entry.attempts.length > 1 && orchValues[0] === null && orchCostOf(lastMetrics) === null && lastCumulative !== null) {
+		orchTotal = lastCumulative;
+	} else {
+		orchTotal = sumStrict(orchValues);
+	}
+	if (entry.rootMetrics.arm === "A") return orchTotal;
+	const agentCosts = entry.attempts.map((attempt) => agentCostOf(attempt.metrics));
+	const agentsTotal = sumStrict(agentCosts);
+	if (orchTotal === null || agentsTotal === null) return null;
+	return orchTotal + agentsTotal;
+}
+
+function runTotalTokens(entry) {
+	return sumStrict(entry.attempts.map((attempt) => attempt.figures.totalTokens));
+}
+
+function wastedAgentsOf(metrics) {
+	const runs = uniqueRunsById(metrics.agentRuns);
+	const bad = runs.filter((record) => {
+		const outcome = record?.outcome ?? (record?.ok === true ? "finished" : record?.ok === false ? "failed" : "unknown");
+		return outcome === "failed" || outcome === "incomplete" || outcome === "stopped" || outcome === "not_started";
+	});
+	if (bad.length === 0) return { costUsd: 0, tokens: 0 };
+	let cost = 0;
+	let tokens = 0;
+	let costKnown = true;
+	let tokensKnown = true;
+	for (const record of bad) {
+		const account = record?.accounting;
+		if (!account || typeof account !== "object") {
+			costKnown = false;
+			tokensKnown = false;
+			continue;
+		}
+		const value = finiteNumber(account.costUsd);
+		if (value === null) costKnown = false;
+		else cost += value;
+		const fields = accountFields(account);
+		const values = [fields.newInput, fields.cacheWrite, fields.cacheRead, fields.output];
+		if (values.some((item) => item === null)) tokensKnown = false;
+		else tokens += values.reduce((total, item) => total + item, 0);
+	}
+	return { costUsd: costKnown ? cost : null, tokens: tokensKnown ? tokens : null };
+}
+
+function firstRetrySection(entries) {
+	const lines = [];
+	lines.push("## Primer intento y reintentos", "");
+	lines.push("| tarea | brazo | rep | pasa 1.º | resultado final | intentos | tiempo total (s) | costo 1.º | tokens 1.º | costo reintentos | tokens reintentos | B costo agentes fallidos/perdidos | B tokens agentes fallidos/perdidos |");
+	lines.push("|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+	for (const entry of entries) {
+		const first = entry.attempts[0];
+		const last = entry.attempts[entry.attempts.length - 1];
+		const firstPassed = first.metrics.judge?.ok === true ? true : first.metrics.judge?.ok === false ? false : null;
+		const finalPassed = last.metrics.judge?.ok === true ? true : last.metrics.judge?.ok === false ? false : null;
+		const elapsedMs = sumStrict(entry.attempts.map((attempt) => finiteNumber(attempt.metrics.wallMs)));
+		const firstCost = attemptTotalCost(first.metrics);
+		const firstTokens = first.figures.totalTokens;
+		const retryAttempts = entry.attempts.slice(1);
+		const retryCost = retryAttempts.length === 0 ? 0 : sumStrict(retryAttempts.map((attempt) => attemptTotalCost(attempt.metrics)));
+		const retryTokens = retryAttempts.length === 0 ? 0 : sumStrict(retryAttempts.map((attempt) => attempt.figures.totalTokens));
+		let wastedCost = null;
+		let wastedTokens = null;
+		if (entry.rootMetrics.arm === "B") {
+			const perAttempt = entry.attempts.map((attempt) => wastedAgentsOf(attempt.metrics));
+			wastedCost = sumStrict(perAttempt.map((item) => item.costUsd));
+			wastedTokens = sumStrict(perAttempt.map((item) => item.tokens));
+		}
+		lines.push(
+			`| ${first.figures.task} | ${first.figures.arm} | ${first.figures.rep} | ${fmtPassed(firstPassed)} | ${fmtPassed(finalPassed)} | ${entry.attempts.length} | ${fmtSec(elapsedMs)} | ${fmtUsd(firstCost)} | ${fmtNum(firstTokens)} | ${fmtUsd(retryCost)} | ${fmtNum(retryTokens)} | ${fmtUsd(wastedCost)} | ${fmtNum(wastedTokens)} |`,
+		);
+	}
+	lines.push("", "### Totales por brazo (incluye reintentos)", "");
+	lines.push("| brazo | corridas | % correcto 1.º intento | % correcto al final | costo total con reintentos | tokens totales con reintentos | USD por tarea correcta | tokens por tarea correcta |");
+	lines.push("|---|---:|---:|---:|---:|---:|---:|---:|");
+	for (const arm of ["A", "B"]) {
+		const armEntries = entries.filter((entry) => entry.rootMetrics.arm === arm);
+		if (armEntries.length === 0) continue;
+		const firstPassed = armEntries.filter((entry) => entry.attempts[0].metrics.judge?.ok === true).length;
+		const finalPassed = armEntries.filter((entry) => {
+			const last = entry.attempts[entry.attempts.length - 1].metrics;
+			return last.judge?.ok === true;
+		}).length;
+		const totalCost = sumStrict(armEntries.map((entry) => runTotalCost(entry)));
+		const totalTokens = sumStrict(armEntries.map((entry) => runTotalTokens(entry)));
+		const usdPer = finalPassed > 0 && totalCost !== null ? totalCost / finalPassed : null;
+		const tokensPer = finalPassed > 0 && totalTokens !== null ? totalTokens / finalPassed : null;
+		lines.push(
+			`| ${arm} | ${armEntries.length} | ${fmtShare(firstPassed / armEntries.length)} | ${fmtShare(finalPassed / armEntries.length)} | ${fmtUsd(totalCost)} | ${fmtNum(totalTokens)} | ${usdPer === null ? SIN_DATO : fmtUsd(usdPer)} | ${tokensPer === null ? SIN_DATO : fmtNum(tokensPer)} |`,
+		);
+	}
+	return lines;
+}
+
+function timesSection(entries) {
+	const lines = [];
+	lines.push("## Tiempos", "");
+	lines.push("| tarea | brazo | rep | intentos | tiempo real (s) | espera orquestador (s) | agentes suma (s) | agentes unión (s) | ahorro paralelismo (s) | subagentes nativos suma (s) | subagentes nativos unión (s) |");
+	lines.push("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+	for (const entry of entries) {
+		const first = entry.attempts[0];
+		const elapsedMs = sumStrict(entry.attempts.map((attempt) => finiteNumber(attempt.metrics.wallMs)));
+		const waitingMs = sumStrict(entry.attempts.map((attempt) => finiteNumber(attempt.metrics.usage?.times?.waitingMs)));
+		let agentsMs = null;
+		let agentsUnionMs = null;
+		let parallelSavedMs = null;
+		if (entry.rootMetrics.arm === "B") {
+			const perAttempt = entry.attempts.map((attempt) => turnTimesOf(attempt.metrics));
+			agentsMs = sumStrict(perAttempt.map((item) => item.agentsMs));
+			agentsUnionMs = sumStrict(perAttempt.map((item) => item.agentsUnionMs));
+			parallelSavedMs = sumStrict(perAttempt.map((item) => item.parallelSavedMs));
+		}
+		const subagentsMs = sumStrict(entry.attempts.map((attempt) => finiteNumber(attempt.metrics.usage?.times?.subagentsMs)));
+		const subagentsUnionMs = sumStrict(entry.attempts.map((attempt) => finiteNumber(attempt.metrics.usage?.times?.subagentsUnionMs)));
+		if (entry.rootMetrics.arm === "A" && parallelSavedMs === null && subagentsMs !== null && subagentsUnionMs !== null) {
+			parallelSavedMs = subagentsMs - subagentsUnionMs;
+		}
+		lines.push(
+			`| ${first.figures.task} | ${first.figures.arm} | ${first.figures.rep} | ${entry.attempts.length} | ${fmtSec(elapsedMs)} | ${fmtSec(waitingMs)} | ${fmtSec(agentsMs)} | ${fmtSec(agentsUnionMs)} | ${fmtSec(parallelSavedMs)} | ${fmtSec(subagentsMs)} | ${fmtSec(subagentsUnionMs)} |`,
+		);
+	}
+	lines.push("", "Estas columnas son vistas distintas y nunca se suman: tiempo real transcurrido, espera del orquestador, suma del tiempo de los agentes, unión de sus intervalos y ahorro por paralelismo miden cosas diferentes.");
+	return lines;
+}
+
+function agentsSection(entries) {
+	const lines = [];
+	lines.push("## Agentes", "");
+	lines.push("| tarea | brazo | rep | intento | slot | CLI | modelo | duración (s) | entrada nueva | escritura caché | lectura caché | salida | costo equivalente | resultado | subagentes nativos no informados |");
+	lines.push("|---|---|---|---:|---|---|---|---:|---:|---:|---:|---:|---:|---|---:|");
+	for (const entry of entries) {
+		for (const attempt of entry.attempts) {
+			const metrics = attempt.metrics;
+			const task = metrics.task?.id ?? "?";
+			const arm = metrics.arm;
+			const rep = metrics.rep;
+			const usage = metrics.usage;
+			if (arm === "B") {
+				for (const row of rowsFromAgentRecords(metrics)) {
+					const slot = row.ranSlot && row.slot && row.ranSlot !== row.slot ? `${row.slot}→${row.ranSlot}` : row.ranSlot ?? row.slot ?? SIN_DATO;
+					const result = row.outcome ? `${row.outcome}${row.stoppedBy ? ` (${row.stoppedBy})` : ""}` : SIN_DATO;
+					const unreported = row.unreported === null || row.unreported === undefined ? SIN_DATO : row.unreported > 0 ? `no informado (${row.unreported})` : "0";
+					lines.push(
+						`| ${task} | ${arm} | ${rep} | ${attempt.n} | ${slot} | ${row.cli ?? SIN_DATO} | ${row.model ?? SIN_DATO} | ${fmtSec(row.durationMs)} | ${fmtNum(row.newInput)} | ${fmtNum(row.cacheWrite)} | ${fmtNum(row.cacheRead)} | ${fmtNum(row.output)} | ${fmtUsd(row.costUsd)} | ${result} | ${unreported} |`,
+					);
+				}
+			}
+			const models = usage?.models && typeof usage.models === "object" && !Array.isArray(usage.models) ? usage.models : null;
+			if (models) {
+				for (const [modelId, model] of Object.entries(models)) {
+					if (!model || typeof model !== "object") continue;
+					const cli = usage?.costOrigin ?? (arm === "A" || arm === "B" ? "claude" : null);
+					const duration = usage?.wallMs ?? metrics.wallMs ?? null;
+					lines.push(
+						`| ${task} | ${arm} | ${rep} | ${attempt.n} | modelo (principal + subagentes) | ${cli ?? SIN_DATO} | ${modelId} | ${fmtSec(duration)} | ${fmtNum(model.newInput ?? null)} | ${fmtNum(model.cacheWrite ?? null)} | ${fmtNum(model.cacheRead ?? null)} | ${fmtNum(model.output ?? null)} | ${fmtUsd(model.costUsd ?? null)} | ${metrics.status ?? SIN_DATO} | ${SIN_DATO} |`,
+					);
+				}
+			}
+		}
+	}
+	return lines;
+}
+
+function workSplitOfMetrics(metrics) {
+	const records = bRecords(metrics);
+	const calls = metrics.turnRecord?.turn?.usage?.calls ?? null;
+	const parent = parentOf(metrics, records);
+	let scoped = records;
+	let useParent = parent;
+	if (!parent) {
+		useParent = null;
+	} else if (!records.some((record) => record && record.parent === parent)) {
+		const marker = "__lab__";
+		scoped = records.map((record) => ({ ...record, kind: record?.kind ?? "run", parent: marker }));
+		useParent = marker;
+	}
+	return workSplit(scoped, useParent, calls);
+}
+
+function workSplitSection(entries) {
+	const lines = [];
+	lines.push("## Reparto del trabajo", "");
+	lines.push("| tarea | brazo | rep | directo | miradas | evitado por memoria | evitado por repetición | recuerdo no bastó | delegado | no arrancó |");
+	lines.push("|---|---|---|---:|---:|---:|---:|---:|---:|---:|");
+	const bEntries = entries.filter((entry) => entry.rootMetrics.arm === "B");
+	for (const entry of bEntries) {
+		const combined = { direct: 0, looks: 0, avoidedByMemory: 0, avoidedByRepeat: 0, recallNotEnough: 0, delegated: 0, notStarted: 0 };
+		for (const attempt of entry.attempts) {
+			const split = workSplitOfMetrics(attempt.metrics);
+			for (const key of Object.keys(combined)) combined[key] += split[key] ?? 0;
+		}
+		const first = entry.attempts[0];
+		lines.push(
+			`| ${first.figures.task} | B | ${first.figures.rep} | ${combined.direct} | ${combined.looks} | ${combined.avoidedByMemory} | ${combined.avoidedByRepeat} | ${combined.recallNotEnough} | ${combined.delegated} | ${combined.notStarted} |`,
+		);
+	}
+	if (bEntries.length === 0) lines.push("", "Sin corridas del brazo B.");
+	return lines;
+}
+
+function modelCostCheck(metrics) {
+	const usage = metrics.usage ?? null;
+	const models = usage?.models && typeof usage.models === "object" && !Array.isArray(usage.models) ? usage.models : null;
+	const total = finiteNumber(usage?.costUsd) ?? finiteNumber(usage?.account?.costUsd);
+	let sumModels = null;
+	if (models) {
+		const entries = Object.values(models).filter((entry) => entry && typeof entry === "object");
+		if (entries.length === 0) sumModels = 0;
+		else if (entries.every((entry) => finiteNumber(entry.costUsd) !== null)) sumModels = entries.reduce((sum, entry) => sum + entry.costUsd, 0);
+	}
+	if (sumModels === null || total === null) return { sumModels, total, diff: null, ok: null };
+	const diff = sumModels - total;
+	const tolerance = Math.max(Math.abs(total) * 0.01, 1e-9);
+	return { sumModels, total, diff, ok: Math.abs(diff) <= tolerance };
+}
+
+function ledgerCheckOf(entry) {
+	const counts = new Map();
+	for (const attempt of entry.attempts) {
+		const metrics = attempt.metrics;
+		const records = Array.isArray(metrics.agentRecords) ? metrics.agentRecords : Array.isArray(metrics.agentRuns) ? metrics.agentRuns : [];
+		for (const record of records) {
+			if (!record || record.kind !== "run" || typeof record.runId !== "string" || !record.runId) continue;
+			counts.set(record.runId, (counts.get(record.runId) ?? 0) + 1);
+		}
+	}
+	const knownIds = new Set();
+	let knownAvailable = false;
+	for (const attempt of entry.attempts) {
+		const metrics = attempt.metrics;
+		const candidates = metrics.terminalRunIds ?? metrics.terminalRuns ?? metrics.knownRunIds ?? metrics.runsKnown;
+		if (Array.isArray(candidates)) {
+			knownAvailable = true;
+			for (const id of candidates) if (typeof id === "string" && id) knownIds.add(id);
+		}
+	}
+	if (!knownAvailable) return { knownAvailable: false, ledgerIds: counts, knownIds, missing: [], repeated: [], extra: [] };
+	const missing = [...knownIds].filter((id) => !counts.has(id));
+	const repeated = [...counts.entries()].filter(([, count]) => count > 1).map(([id]) => id);
+	const extra = [...counts.keys()].filter((id) => !knownIds.has(id));
+	return { knownAvailable: true, ledgerIds: counts, knownIds, missing, repeated, extra };
+}
+
+function accountingSection(entries) {
+	const lines = [];
+	const warnings = [];
+	lines.push("## Comprobación de la contabilidad", "");
+	lines.push("### Modelos y costo total", "");
+	lines.push("| tarea | brazo | rep | intento | suma usage.models | costo total | diferencia | estado |");
+	lines.push("|---|---|---|---:|---:|---:|---:|---|");
+	for (const entry of entries) {
+		for (const attempt of entry.attempts) {
+			const metrics = attempt.metrics;
+			const check = modelCostCheck(metrics);
+			const status = check.ok === null ? SIN_DATO : check.ok ? "ok" : "revisar";
+			lines.push(
+				`| ${metrics.task?.id ?? "?"} | ${metrics.arm} | ${metrics.rep} | ${attempt.n} | ${fmtUsd(check.sumModels)} | ${fmtUsd(check.total)} | ${fmtUsd(check.diff)} | ${status} |`,
+			);
+			const before = finiteNumber(metrics.usage?.previousCumulativeCostUsd);
+			const after = finiteNumber(metrics.usage?.cumulativeCostUsd);
+			if (before !== null && after !== null && after < before) {
+				warnings.push(`Aviso: ${metrics.task?.id ?? "?"} ${metrics.arm} rep ${metrics.rep} intento ${attempt.n}: el acumulado de la sesión bajó (${fmtUsd(before)} → ${fmtUsd(after)}); el costo del reintento queda sin dato.`);
+			}
+			if (check.ok === false) {
+				warnings.push(
+					`Aviso: ${metrics.task?.id ?? "?"} ${metrics.arm} rep ${metrics.rep} intento ${attempt.n}: la suma de usage.models (${fmtUsd(check.sumModels)}) no coincide con el costo total (${fmtUsd(check.total)}); diferencia ${fmtUsd(check.diff)}.`,
+				);
+			}
+		}
+	}
+	const bEntries = entries.filter((entry) => entry.rootMetrics.arm === "B");
+	if (bEntries.length > 0) {
+		lines.push("", "### Registro de agentes del brazo B", "");
+		lines.push("| tarea | brazo | rep | ids en ledger | ids conocidos | faltan | repetidos | sobran | estado |");
+		lines.push("|---|---|---|---:|---:|---|---|---|---|");
+		for (const entry of bEntries) {
+			const check = ledgerCheckOf(entry);
+			const first = entry.attempts[0];
+			if (!check.knownAvailable) {
+				lines.push(`| ${first.figures.task} | B | ${first.figures.rep} | ${check.ledgerIds.size} | ${SIN_DATO} | ${SIN_DATO} | ${SIN_DATO} | ${SIN_DATO} | ${SIN_DATO} |`);
+				continue;
+			}
+			const problems = check.missing.length > 0 || check.repeated.length > 0 || check.extra.length > 0;
+			lines.push(
+				`| ${first.figures.task} | B | ${first.figures.rep} | ${check.ledgerIds.size} | ${check.knownIds.size} | ${check.missing.join(", ") || "—"} | ${check.repeated.join(", ") || "—"} | ${check.extra.join(", ") || "—"} | ${problems ? "revisar" : "ok"} |`,
+			);
+			if (problems) {
+				const parts = [];
+				if (check.missing.length > 0) parts.push(`faltan en el ledger: ${check.missing.join(", ")}`);
+				if (check.repeated.length > 0) parts.push(`repetidos: ${check.repeated.join(", ")}`);
+				if (check.extra.length > 0) parts.push(`sobran: ${check.extra.join(", ")}`);
+				warnings.push(`Aviso: ${first.figures.task} B rep ${first.figures.rep}: ${parts.join("; ")}.`);
+			}
+		}
+	}
+	if (warnings.length > 0) lines.push("", ...warnings);
+	return lines;
+}
+
+function withResultado(metrics, registroDir) {
+	if (!metrics) return metrics;
+	const resultado = readJson(join(registroDir, "resultado.json"));
+	if (!resultado) return metrics;
+	const needRecords = !Array.isArray(metrics.agentRecords) || metrics.agentRecords.length === 0;
+	const needTerminal = !Array.isArray(metrics.terminalRunIds) && !Array.isArray(metrics.terminalRuns);
+	if (!needRecords && !needTerminal) return metrics;
+	return {
+		...metrics,
+		...(needRecords && Array.isArray(resultado.agentRecords) ? { agentRecords: resultado.agentRecords } : {}),
+		...(needTerminal && (Array.isArray(resultado.terminalRunIds) || Array.isArray(resultado.terminalRuns))
+			? { terminalRunIds: resultado.terminalRunIds ?? resultado.terminalRuns }
+			: {}),
+	};
+}
+
 export async function reportCommand(argv) {
 	const args = parseArgs(argv, { values: ["series", "runs"] });
 	if (!args.series || !/^[A-Za-z0-9._-]+$/.test(args.series)) fail("report necesita --series <name>");
 	const root = join(runsRoot(args.runs), args.series);
 	if (!existsSync(root)) fail(`No existe la serie ${root}`);
-	const all = [];
+	const entries = [];
 	for (const name of readdirSync(root)) {
+		if (name === FROZEN_LEARNING_NAME) continue;
 		const dir = join(root, name);
-		const metrics = readJson(join(dir, "registro", "metrics.json"));
-		if (!metrics) continue;
-		if (metrics.series !== args.series) continue;
-		all.push(figuresOf(metrics));
+		const rootMetricsRaw = readJson(join(dir, "registro", "metrics.json"));
+		if (!rootMetricsRaw) continue;
+		if (rootMetricsRaw.series !== args.series) continue;
+		const rootMetrics = withResultado(rootMetricsRaw, join(dir, "registro"));
+		const retryMetricsRaw = readJson(join(dir, "registro", "intento-2", "metrics.json"));
+		const retryMetrics = retryMetricsRaw && retryMetricsRaw.series === args.series ? withResultado(retryMetricsRaw, join(dir, "registro", "intento-2")) : null;
+		const attempts = [{ n: 1, metrics: rootMetrics, figures: figuresOf(rootMetrics) }];
+		if (retryMetrics) attempts.push({ n: 2, metrics: retryMetrics, figures: figuresOf(retryMetrics) });
+		entries.push({ name, rootMetrics, retryMetrics, attempts });
 	}
-	all.sort((a, b) => a.task.localeCompare(b.task) || a.arm.localeCompare(b.arm) || Number(a.rep) - Number(b.rep));
+	entries.sort(
+		(a, b) =>
+			(a.rootMetrics.task?.id ?? "").localeCompare(b.rootMetrics.task?.id ?? "") ||
+			(a.rootMetrics.arm ?? "").localeCompare(b.rootMetrics.arm ?? "") ||
+			Number(a.rootMetrics.rep) - Number(b.rootMetrics.rep),
+	);
+	const all = entries.map((entry) => entry.attempts[0].figures);
 
 	const lines = [];
 	lines.push(`# Informe de la serie ${args.series}`, "");
@@ -249,7 +693,20 @@ export async function reportCommand(argv) {
 		process.stdout.write(`${lines.join("\n")}\n`);
 		return;
 	}
+	const configWarnings = fingerprintWarnings(entries);
+	if (configWarnings.length > 0) lines.push(...configWarnings, "");
+	const runWarnings = [];
+	for (const { attempts } of entries) {
+		for (const { n, metrics } of attempts) {
+			const where = `${metrics.task?.id ?? "?"} ${metrics.arm} rep ${metrics.rep} intento ${n}`;
+			if (metrics.valid === false) runWarnings.push(`Aviso: ${where}: corrida inválida (${metrics.invalidReason ?? SIN_DATO}); no sirve para comparar.`);
+			if (metrics.contaminated === true) runWarnings.push(`Aviso: ${where}: contaminada; un agente miró fuera de su carpeta (${metrics.contaminationLines?.length ?? SIN_DATO} veces). Repítela.`);
+			if (!metrics.judge) runWarnings.push(`Aviso: ${where}: sin calificar; corre judge.`);
+		}
+	}
+	if (runWarnings.length > 0) lines.push(...runWarnings, "");
 	lines.push("## Corridas", "");
+	lines.push("Esta tabla, las medianas y los totales que siguen son del primer intento; los reintentos se suman en «Primer intento y reintentos».", "");
 	lines.push("| tarea | brazo | rep | pasa | tiempo (s) | contexto inicio | pico contexto | peticiones | Claude orq (n/e/l/s) | Claude agentes (n/e/l/s) | Claude total (n/e/l/s) | otros tokens | tokens total | USD Claude | USD otros | espera % entrada | agentes | subagentes nativos | compactaciones |");
 	lines.push("|---|---|---|---|---:|---:|---:|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|");
 	for (const run of all) {
@@ -278,6 +735,18 @@ export async function reportCommand(argv) {
 		else totalsHeader = true;
 		lines.push(...table);
 	}
+	lines.push(
+		"",
+		...firstRetrySection(entries),
+		"",
+		...timesSection(entries),
+		"",
+		...agentsSection(entries),
+		"",
+		...workSplitSection(entries),
+		"",
+		...accountingSection(entries),
+	);
 	lines.push("", "Las corridas fallidas, inválidas o agotadas cuentan en el gasto y en las medianas cuando tienen el dato. `sin dato` no es cero.");
 	process.stdout.write(`${lines.join("\n")}\n`);
 }

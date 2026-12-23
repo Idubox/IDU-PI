@@ -1,21 +1,35 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const LAB = join(REPO_ROOT, "scripts", "poda-lab", "lab.mjs");
 
 const FAKE_CLAUDE = String.raw`
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
 const at = Math.max(args.indexOf("--session-id"), args.indexOf("--resume"));
 const session = at >= 0 ? args[at + 1] : "s";
 const isB = args.includes("--allowedTools");
+const resume = args.includes("--resume");
+const promptAt = args.indexOf("-p");
+const prompt = promptAt >= 0 ? args[promptAt + 1] : "";
+const mcpAt = args.indexOf("--mcp-config");
+let floor = null;
+if (mcpAt >= 0 && args[mcpAt + 1] && !args[mcpAt + 1].trim().startsWith("{")) {
+  try {
+    const config = JSON.parse(readFileSync(args[mcpAt + 1], "utf8"));
+    floor = config?.mcpServers?.["idu-pi"]?.env?.PODA_DO_FLOOR ?? null;
+  } catch {}
+}
 const out = (event) => process.stdout.write(JSON.stringify(event) + "\n");
+if (process.env.FAKE_ARGS_LOG) appendFileSync(process.env.FAKE_ARGS_LOG, JSON.stringify({ args, resume, prompt, session, floor }) + "\n");
 if (process.env.FAKE_MARKER) appendFileSync(process.env.FAKE_MARKER, "started\n");
 if (process.env.FAKE_LEAK) out({ type: "assistant", message: { id: "leak", model: "claude-opus-5-6", content: [{ type: "text", text: "nombra " + process.env.FAKE_LEAK }, { type: "tool_use", id: "t-leak", name: "Read", input: { file_path: process.env.FAKE_LEAK } }] } });
 if (process.env.FAKE_MODE === "bad") {
@@ -28,12 +42,17 @@ if (process.env.FAKE_MODE === "sleep") {
   await new Promise((resolve) => setTimeout(resolve, 60_000));
   process.exit(0);
 }
+if (process.env.FAKE_NO_RESULT && !resume) process.exit(0);
 out(isB
   ? { type: "system", subtype: "init", session_id: session, tools: ["mcp__idu-pi__idu_do"], mcp_servers: [{ name: "idu-pi" }], slash_commands: [], skills: [], plugins: [] }
   : { type: "system", subtype: "init", session_id: session, tools: ["Bash", "Read"], mcp_servers: [], slash_commands: [], skills: [], plugins: [] });
 out({ type: "assistant", message: { id: "m1", model: "claude-opus-5-6", usage: { input_tokens: 10, cache_creation_input_tokens: 100, cache_read_input_tokens: 0, output_tokens: 5 }, content: [] } });
-if (process.env.FAKE_EDIT) writeFileSync("suma.mjs", "export function suma(){ return 4; }\n");
-out({ type: "result", subtype: "success", is_error: false, result: "listo", session_id: session, usage: { input_tokens: 10, cache_creation_input_tokens: 100, cache_read_input_tokens: 0, output_tokens: 5 }, total_cost_usd: 0.01, num_turns: 1, duration_api_ms: 100, modelUsage: { "claude-opus-5-6": { contextWindow: 200000, costUSD: 0.01, inputTokens: 10, cacheCreationInputTokens: 100, cacheReadInputTokens: 0, outputTokens: 5 } } });
+if (process.env.FAKE_EDIT || (resume && process.env.FAKE_EDIT_RETRY)) writeFileSync("suma.mjs", "export function suma(){ return 4; }\n");
+if (resume && process.env.FAKE_RETRY_CUMULATIVE) {
+  out({ type: "result", subtype: "success", is_error: false, result: "listo", session_id: session, usage: { input_tokens: 20, cache_creation_input_tokens: 50, cache_read_input_tokens: 100, output_tokens: 7 }, total_cost_usd: 0.03, num_turns: 1, duration_api_ms: 100, modelUsage: { "claude-opus-5-6": { contextWindow: 200000, costUSD: 0.03, inputTokens: 30, cacheCreationInputTokens: 150, cacheReadInputTokens: 100, outputTokens: 12 } } });
+} else {
+  out({ type: "result", subtype: "success", is_error: false, result: "listo", session_id: session, usage: { input_tokens: 10, cache_creation_input_tokens: 100, cache_read_input_tokens: 0, output_tokens: 5 }, total_cost_usd: 0.01, num_turns: 1, duration_api_ms: 100, modelUsage: { "claude-opus-5-6": { contextWindow: 200000, costUSD: 0.01, inputTokens: 10, cacheCreationInputTokens: 100, cacheReadInputTokens: 0, outputTokens: 5 } } });
+}
 `;
 
 function makeFixture(t: { after(fn: () => void): void }): { root: string; taskDir: string; tasksDir: string; runs: string; iduHome: string; fake: string } {
@@ -168,6 +187,7 @@ test("poda-lab: ARM B falsa escribe turn en metrics.json, no en el ledger, y se 
 	assert.equal(existsSync(marker), false);
 	assert.match(dry.stdout, /turn-runner\.mjs/);
 	assert.match(dry.stdout, /--model claude-opus-5-6/);
+	assert.equal(lab(["freeze", "--series", "sB", "--runs", f.runs], f.iduHome).status, 0);
 	const runDir = join(f.runs, "sB", "t1-B-1");
 	const ran = lab(["run", "--task", f.taskDir, "--arm", "B", "--rep", "1", "--series", "sB", "--runs", f.runs, "--spend"], f.iduHome, { ...base, FAKE_EDIT: "1" });
 	assert.equal(ran.status, 0, ran.stderr);
@@ -220,11 +240,16 @@ test("poda-lab: inventario invalido mata la corrida al instante y el limite de t
 	assert.equal(m.valid, false);
 	assert.match(m.invalidReason, /servidores MCP|skills/);
 
+	const again = lab(["run", "--task", f.taskDir, "--arm", "A", "--rep", "1", "--series", "sI", "--runs", f.runs, "--spend"], f.iduHome, { PODA_LAB_FAKE_CLAUDE: f.fake });
+	assert.notEqual(again.status, 0, "una corrida hecha no se repite ni se sobrescribe");
+	assert.match(again.stderr, /ya está hecha/);
+	assert.equal(metricsOf(join(f.runs, "sI", "t1-A-1")).status, "invalid");
+	assert.equal(lab(["prepare", "--task", f.taskDir, "--arm", "A", "--rep", "2", "--series", "sI", "--runs", f.runs], f.iduHome).status, 0);
 	const timedStart = Date.now();
-	const timed = lab(["run", "--task", f.taskDir, "--arm", "A", "--rep", "1", "--series", "sI", "--runs", f.runs, "--spend", "--limit-min", "0.01"], f.iduHome, { IDU_HOME: f.iduHome, PODA_LAB_FAKE_CLAUDE: f.fake, FAKE_MODE: "sleep" });
+	const timed = lab(["run", "--task", f.taskDir, "--arm", "A", "--rep", "2", "--series", "sI", "--runs", f.runs, "--spend", "--limit-min", "0.01"], f.iduHome, { IDU_HOME: f.iduHome, PODA_LAB_FAKE_CLAUDE: f.fake, FAKE_MODE: "sleep" });
 	assert.equal(timed.status, 0, timed.stderr);
 	assert.ok(Date.now() - timedStart < 12_000);
-	const tMetrics = metricsOf(join(f.runs, "sI", "t1-A-1"));
+	const tMetrics = metricsOf(join(f.runs, "sI", "t1-A-2"));
 	assert.equal(tMetrics.timedOut, true);
 	assert.equal(tMetrics.status, "timeout");
 	assert.ok(tMetrics.wallMs < 10_000);
@@ -373,4 +398,400 @@ test("poda-lab: plan alterna el orden entre tareas y lo invierte en la repeticio
 	assert.equal(out.status, 0, out.stderr);
 	const lines = out.stdout.trim().split("\n").slice(1);
 	assert.deepEqual(lines, ["1. rep 1 · t1 · A B", "2. rep 1 · t2 · B A", "3. rep 2 · t1 · B A", "4. rep 2 · t2 · A B"]);
+});
+
+test("poda-lab: freeze copia el aprendizaje con manifiesto, instantánea memoria.db abierta, se niega si existe y rechaza un hash alterado", (t) => {
+	const f = makeFixture(t);
+	const learning = join(f.iduHome, "poda");
+	mkdirSync(join(learning, "requests"), { recursive: true });
+	mkdirSync(join(learning, "terminal", "projects"), { recursive: true });
+	const original: Record<string, string> = {
+		"delegations.jsonl": `{"v":1,"at":"2026-01-01T00:00:00.000Z","kind":"run","parent":"p","asked":"a","slot":"work-1","words":[],"needHash":"h","files":0,"labels":[],"labels":["x"]}\n`,
+		"delegations.jsonl.1": `{"v":1,"at":"2026-01-01T00:00:00.000Z","kind":"run","parent":"p","asked":"a","slot":"work-2","words":[],"needHash":"h","files":0,"labels":[]}\n`,
+		"armario.jsonl": `{"slot":"work-1","harness":"opencode","words":[],"offered":[],"predicted":[],"asked":[],"delivered":[],"used":[],"unknown":[],"tools":{},"ok":true}\n`,
+		"armario.jsonl.1": `{"slot":"work-2","harness":"opencode","words":[],"offered":[],"predicted":[],"asked":[],"delivered":[],"used":[],"unknown":[],"tools":{},"ok":true}\n`,
+		"requests/a.jsonl": `{"kind":"server","name":"x"}\n`,
+		"terminal/projects/p.json": `{"sessions":[]}\n`,
+	};
+	for (const [rel, content] of Object.entries(original)) writeFileSync(join(learning, rel), content, "utf8");
+	const dbPath = join(learning, "memoria.db");
+	const db = new DatabaseSync(dbPath);
+	db.exec("CREATE TABLE notes(text)");
+	db.exec("INSERT INTO notes VALUES ('hola')");
+	t.after(() => {
+		try {
+			db.close();
+		} catch {
+			// already closed
+		}
+	});
+	const before = new Map(Object.keys(original).map((rel) => [rel, readFileSync(join(learning, rel))]));
+	const frozen = lab(["freeze", "--series", "F", "--runs", f.runs], f.iduHome);
+	assert.equal(frozen.status, 0, frozen.stderr);
+	const frozenDir = join(f.runs, "F", "aprendizaje-inicial");
+	const manifest = JSON.parse(readFileSync(join(frozenDir, "manifest.json"), "utf8"));
+	assert.equal(typeof manifest.date, "string");
+	const byPath = new Map<string, { path: string; bytes: number; sha256: string; date: string }>(manifest.files.map((entry: { path: string; bytes: number; sha256: string; date: string }) => [entry.path, entry]));
+	for (const rel of [...Object.keys(original), "memoria.db"]) {
+		assert.ok(byPath.has(rel), `falta ${rel} en manifest.json`);
+		const entry = byPath.get(rel)!;
+		const bytes = readFileSync(join(frozenDir, rel));
+		assert.equal(entry.bytes, bytes.length);
+		assert.equal(entry.sha256, createHash("sha256").update(bytes).digest("hex"));
+		assert.equal(typeof entry.date, "string");
+	}
+	for (const [rel, content] of before) assert.deepEqual(readFileSync(join(learning, rel)), content, `el origen ${rel} no debe cambiar`);
+	const snapshot = new DatabaseSync(join(frozenDir, "memoria.db"), { readOnly: true });
+	try {
+		assert.equal((snapshot.prepare("SELECT text FROM notes").get() as { text: string }).text, "hola");
+	} finally {
+		snapshot.close();
+	}
+	const again = lab(["freeze", "--series", "F", "--runs", f.runs], f.iduHome);
+	assert.notEqual(again.status, 0);
+	assert.match(again.stderr, /Ya existe/);
+	// Altering a frozen file makes the next ARM B run refuse before starting anything.
+	writeFileSync(join(frozenDir, "delegations.jsonl"), "alterado\n", "utf8");
+	assert.equal(lab(["prepare", "--task", f.taskDir, "--arm", "B", "--rep", "1", "--series", "F", "--runs", f.runs], f.iduHome).status, 0);
+	const marker = join(f.root, "alterado-marker.txt");
+	const refused = lab(["run", "--task", f.taskDir, "--arm", "B", "--rep", "1", "--series", "F", "--runs", f.runs, "--spend"], f.iduHome, { PODA_LAB_FAKE_CLAUDE: f.fake, FAKE_MARKER: marker });
+	assert.notEqual(refused.status, 0);
+	assert.match(refused.stderr, /congelado|cambió/i);
+	assert.equal(existsSync(marker), false);
+	for (const [rel, content] of before) assert.deepEqual(readFileSync(join(learning, rel)), content);
+	db.close();
+});
+
+test("poda-lab: sin congelado B se niega; dos corridas B reciben copias frescas iguales y el origen queda byte a byte igual", (t) => {
+	const f = makeFixture(t);
+	for (const rep of ["1", "2"]) {
+		assert.equal(lab(["prepare", "--task", f.taskDir, "--arm", "B", "--rep", rep, "--series", "copia", "--runs", f.runs], f.iduHome).status, 0);
+	}
+	const base = { IDU_HOME: f.iduHome, PODA_LAB_FAKE_CLAUDE: f.fake };
+	const marker = join(f.root, "sin-freeze.txt");
+	const noFreeze = lab(["run", "--task", f.taskDir, "--arm", "B", "--rep", "1", "--series", "copia", "--runs", f.runs, "--spend"], f.iduHome, { ...base, FAKE_MARKER: marker });
+	assert.notEqual(noFreeze.status, 0);
+	assert.match(noFreeze.stderr, /congelado|freeze/i);
+	assert.equal(existsSync(marker), false);
+	const learning = join(f.iduHome, "poda");
+	mkdirSync(join(learning, "requests"), { recursive: true });
+	mkdirSync(join(learning, "terminal", "projects"), { recursive: true });
+	const original: Record<string, string> = {
+		"delegations.jsonl": `{"v":1,"at":"2026-01-01T00:00:00.000Z","kind":"run","parent":"p","asked":"a","slot":"work-1","words":[],"needHash":"h","files":0,"labels":[]}\n`,
+		"armario.jsonl": `{"slot":"work-1","harness":"opencode","words":[],"offered":[],"predicted":[],"asked":[],"delivered":[],"used":[],"unknown":[],"tools":{},"ok":true}\n`,
+		"requests/a.jsonl": `{"kind":"server","name":"x"}\n`,
+		"terminal/projects/p.json": `{"sessions":[]}\n`,
+	};
+	for (const [rel, content] of Object.entries(original)) writeFileSync(join(learning, rel), content, "utf8");
+	const before = new Map(Object.keys(original).map((rel) => [rel, readFileSync(join(learning, rel))]));
+	assert.equal(lab(["freeze", "--series", "copia", "--runs", f.runs], f.iduHome).status, 0);
+	const manifest = JSON.parse(readFileSync(join(f.runs, "copia", "aprendizaje-inicial", "manifest.json"), "utf8"));
+	const run1 = lab(["run", "--task", f.taskDir, "--arm", "B", "--rep", "1", "--series", "copia", "--runs", f.runs, "--spend"], f.iduHome, base);
+	assert.equal(run1.status, 0, run1.stderr);
+	const copy1 = join(f.runs, "copia", "t1-B-1", "aprendizaje");
+	assert.equal(readFileSync(join(copy1, "delegations.jsonl"), "utf8"), original["delegations.jsonl"]);
+	// Whatever a run did to its own copy must not leak into the next repetition.
+	writeFileSync(join(copy1, "delegations.jsonl"), "modificado por la repeticion 1\n", "utf8");
+	assert.equal(lab(["run", "--task", f.taskDir, "--arm", "B", "--rep", "2", "--series", "copia", "--runs", f.runs, "--spend"], f.iduHome, base).status, 0);
+	const copy2 = join(f.runs, "copia", "t1-B-2", "aprendizaje");
+	assert.equal(readFileSync(join(copy2, "delegations.jsonl"), "utf8"), original["delegations.jsonl"], "la repeticion 2 empieza igual que el congelado");
+	for (const [rel, content] of before) assert.deepEqual(readFileSync(join(learning, rel)), content, `el origen ${rel} queda intacto`);
+	for (const rep of ["1", "2"]) {
+		const metrics = metricsOf(join(f.runs, "copia", `t1-B-${rep}`));
+		assert.equal(metrics.config.learningSha256, manifest.hash);
+	}
+});
+
+test("poda-lab: retry en ambos brazos reanuda la sesion con texto fijo, resta el costo acumulado y no reintenta si paso", (t) => {
+	const RETRY_TEXT = "El trabajo todavía no cumple todo lo pedido. Revisa los criterios de la tarea original, corrige lo que falte y vuelve a comprobarlo.";
+	for (const arm of ["A", "B"]) {
+		const f = makeFixture(t);
+		const series = `retry${arm}`;
+		const taskArgs = ["--task", f.taskDir, "--arm", arm, "--rep", "1", "--series", series, "--runs", f.runs];
+		assert.equal(lab(["prepare", ...taskArgs], f.iduHome).status, 0);
+		if (arm === "B") assert.equal(lab(["freeze", "--series", series, "--runs", f.runs], f.iduHome).status, 0);
+		const argsLog = join(f.root, `args-${arm}.log`);
+		const base = { IDU_HOME: f.iduHome, PODA_LAB_FAKE_CLAUDE: f.fake, FAKE_ARGS_LOG: argsLog };
+		const runDir = join(f.runs, series, `t1-${arm}-1`);
+		assert.equal(lab(["run", ...taskArgs, "--spend"], f.iduHome, base).status, 0);
+		const m1 = metricsOf(runDir);
+		const sessionId = m1.reply.sessionId;
+		assert.equal(lab(["judge", "--run", runDir], f.iduHome).status, 0);
+		assert.equal(metricsOf(runDir).judge.ok, false);
+		const learningDir = join(runDir, "aprendizaje");
+		if (arm === "B") writeFileSync(join(learningDir, "centinela.txt"), "misma carpeta\n", "utf8");
+		const marker = join(f.root, `retry-marker-${arm}.txt`);
+		const dry = lab(["run", "--retry", ...taskArgs], f.iduHome, { ...base, FAKE_MARKER: marker });
+		assert.equal(dry.status, 0, dry.stderr);
+		assert.match(dry.stdout, /intento 2/);
+		assert.equal(existsSync(marker), false);
+		const retry = lab(["run", "--retry", ...taskArgs, "--spend"], f.iduHome, { ...base, FAKE_EDIT_RETRY: "1", FAKE_RETRY_CUMULATIVE: "1" });
+		assert.equal(retry.status, 0, retry.stderr);
+		const attempt2Dir = join(runDir, "registro", "intento-2");
+		for (const file of ["stream.jsonl", "stderr.txt", "resultado.json", "metrics.json"]) assert.equal(existsSync(join(attempt2Dir, file)), true, `${arm}: falta ${file}`);
+		const m2 = JSON.parse(readFileSync(join(attempt2Dir, "metrics.json"), "utf8"));
+		assert.equal(m2.attempt, 2);
+		assert.equal(m2.usage.costUsd, 0.02, "0.03 acumulado menos 0.01 del intento 1");
+		assert.deepEqual([m2.usage.models["claude-opus-5-6"].costUsd, m2.usage.models["claude-opus-5-6"].newInput, m2.usage.models["claude-opus-5-6"].cacheWrite, m2.usage.models["claude-opus-5-6"].cacheRead, m2.usage.models["claude-opus-5-6"].output], [0.02, 20, 50, 100, 7]);
+		if (arm === "B") {
+			assert.equal(m2.turnRecord.parent, `poda-terminal:${m1.terminalId}:2`);
+			assert.equal(existsSync(join(learningDir, "centinela.txt")), true, "el reintento usa la misma carpeta de aprendizaje");
+		}
+		const calls = readFileSync(argsLog, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+		assert.equal(calls.length, 2);
+		assert.equal(calls[0].resume, false);
+		assert.equal(calls[1].resume, true);
+		assert.equal(calls[1].session, calls[0].session);
+		assert.equal(calls[1].session, sessionId);
+		assert.equal(calls[1].prompt, RETRY_TEXT);
+		const normalize = (args: string[]) => {
+			const copy = [...args];
+			const p = copy.indexOf("-p");
+			if (p >= 0) copy.splice(p, 2);
+			const mcp = copy.indexOf("--mcp-config");
+			if (mcp >= 0) copy[mcp + 1] = "--mcp";
+			const s = Math.max(copy.indexOf("--session-id"), copy.indexOf("--resume"));
+			if (s >= 0) copy[s] = "--session";
+			return copy;
+		};
+		assert.deepEqual(normalize(calls[1].args), normalize(calls[0].args), "solo cambian el prompt y --session-id por --resume");
+		const judged = lab(["judge", "--run", runDir], f.iduHome);
+		assert.equal(judged.status, 0, judged.stderr);
+		assert.match(judged.stdout, /PASS \(1\/1\)/);
+		assert.equal(metricsOf(runDir).judge.ok, false, "el primer intento no se toca");
+		assert.equal(JSON.parse(readFileSync(join(attempt2Dir, "metrics.json"), "utf8")).judge.ok, true, "judge escribe en el último intento");
+		const passedMarker = join(f.root, `passed-marker-${arm}.txt`);
+		const passed = lab(["run", "--retry", ...taskArgs, "--spend"], f.iduHome, { ...base, FAKE_MARKER: passedMarker });
+		assert.equal(passed.status, 0, passed.stderr);
+		assert.match(passed.stdout, /nada que reintentar/);
+		assert.equal(existsSync(passedMarker), false);
+	}
+});
+
+test("poda-lab: retry exige juez y no pasa de dos intentos", (t) => {
+	const f = makeFixture(t);
+	const taskArgs = ["--task", f.taskDir, "--arm", "A", "--rep", "1", "--series", "max", "--runs", f.runs];
+	assert.equal(lab(["prepare", ...taskArgs], f.iduHome).status, 0);
+	const base = { IDU_HOME: f.iduHome, PODA_LAB_FAKE_CLAUDE: f.fake };
+	const runDir = join(f.runs, "max", "t1-A-1");
+	assert.equal(lab(["run", ...taskArgs, "--spend"], f.iduHome, base).status, 0);
+	const marker = join(f.root, "max-marker.txt");
+	const unjudged = lab(["run", "--retry", ...taskArgs, "--spend"], f.iduHome, { ...base, FAKE_MARKER: marker });
+	assert.notEqual(unjudged.status, 0);
+	assert.match(unjudged.stderr, /juzgad/i);
+	assert.equal(existsSync(marker), false);
+	assert.equal(lab(["judge", "--run", runDir], f.iduHome).status, 0);
+	assert.equal(lab(["run", "--retry", ...taskArgs, "--spend"], f.iduHome, base).status, 0);
+	assert.equal(lab(["judge", "--run", runDir], f.iduHome).status, 0);
+	assert.equal(JSON.parse(readFileSync(join(runDir, "registro", "intento-2", "metrics.json"), "utf8")).judge.ok, false);
+	const third = lab(["run", "--retry", ...taskArgs, "--spend"], f.iduHome, { ...base, FAKE_MARKER: marker });
+	assert.equal(third.status, 0, third.stderr);
+	assert.match(third.stdout, /2 intentos/);
+	assert.equal(existsSync(marker), false);
+});
+
+test("poda-lab: report agrega primer intento/reintentos, tiempos, agentes, reparto, contabilidad y avisos", (t) => {
+	const f = makeFixture(t);
+	const baseAccount = (cost: number, newInput = 10, cacheWrite = 90, cacheRead = 0, output = 5) => ({
+		version: 1,
+		harness: "claude",
+		newInput,
+		inputTotal: newInput,
+		cacheRead,
+		cacheWrite,
+		outputVisible: output,
+		reasoning: 0,
+		costUsd: cost,
+		costOrigin: "claude",
+		cacheAccounting: "separate",
+		reasoningAccounting: "inclusive",
+	});
+	const usageOf = (cost: number, modelCost: number, extra: Record<string, unknown> = {}) => ({
+		requests: 2,
+		start: { newInput: 10, cacheWrite: 90, cacheRead: 0, total: 100 },
+		peakContext: 150,
+		lastContext: 150,
+		compactions: 0,
+		model: "claude-opus-5-6",
+		contextWindow: 200000,
+		account: baseAccount(cost),
+		everyone: null,
+		costUsd: cost,
+		costOrigin: "claude",
+		models: { "claude-opus-5-6": { newInput: 10, cacheWrite: 90, cacheRead: 0, output: 5, costUsd: modelCost } },
+		numTurns: 1,
+		apiDurationMs: 100,
+		wallMs: 2000,
+		calls: {},
+		waiting: null,
+		subagentRequests: 0,
+		subagentTokens: null,
+		subagentsInResult: null,
+		partial: false,
+		resumed: false,
+		times: { toolsMs: 0, waitingMs: 100, modelMs: 1900, subagentsMs: 600, subagentsUnionMs: 500 },
+		...extra,
+	});
+	const writeRun = (series: string, name: string, extraPath: string, metrics: Record<string, unknown>) => {
+		const dir = join(f.runs, series, name, "registro", ...extraPath.split("/").filter(Boolean));
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "metrics.json"), JSON.stringify(metrics), "utf8");
+	};
+	const config = {
+		podaCommit: "abc123",
+		podaDirty: false,
+		distSrcSha256: "dist-1",
+		fleetSha256: "flota-1",
+		mochilaSha256: "mochila-1",
+		claudeVersion: "1.0.0",
+		nodeVersion: "v1",
+		learningSha256: "aprendizaje-1",
+	};
+	const common = {
+		version: 1,
+		series: "nueva",
+		task: { id: "t1", title: "X", difficulty: "baja", source: "test" },
+		config,
+		agentsStarted: 0,
+		nativeSubagents: { calls: 0, requests: 0 },
+		status: "ok",
+	};
+	writeRun("nueva", "t1-A-1", "", {
+		...common,
+		arm: "A",
+		rep: "1",
+		wallMs: 1000,
+		usage: usageOf(0.01, 0.01),
+		agentRuns: [],
+		judge: { passed: 0, total: 1, ok: false, outputTail: "" },
+	});
+	writeRun("nueva", "t1-A-1", "intento-2", {
+		...common,
+		arm: "A",
+		rep: "1",
+		attempt: 2,
+		wallMs: 2000,
+		usage: usageOf(0.02, 0.02),
+		agentRuns: [],
+		judge: { passed: 1, total: 1, ok: true, outputTail: "" },
+	});
+	const parent = "poda-terminal:term-1:1";
+	const start = "2026-01-01T00:00:00.000Z";
+	const startB = "2026-01-01T00:02:00.000Z";
+	const runRecord = (runId: string, slot: string, startedAt: string, cost: number, extra: Record<string, unknown> = {}) => ({
+		v: 1,
+		at: startedAt,
+		kind: "run",
+		parent,
+		asked: slot,
+		slot,
+		ranSlot: slot,
+		words: [],
+		needHash: extra.needHash ?? `h-${runId}`,
+		files: 0,
+		labels: [],
+		harness: "opencode",
+		model: `modelo-${slot}`,
+		ok: true,
+		outcome: "finished",
+		runId,
+		startedAt,
+		durationMs: 10 * 60_000,
+		accounting: baseAccount(cost, 100, 0, 0, 20),
+		...extra,
+	});
+	const agentRecords = [
+		{ v: 1, at: start, kind: "held", parent, asked: "explore-1", slot: "explore-1", words: [], needHash: "h1", files: 0, labels: ["recall"] },
+		{ v: 1, at: start, kind: "held", parent, asked: "explore-1", slot: "explore-1", words: [], needHash: "h2", files: 0, labels: ["recall"] },
+		{ v: 1, at: start, kind: "held", parent, asked: "explore-1", slot: "explore-1", words: [], needHash: "r", files: 0, labels: ["repeat"] },
+		{ v: 1, at: start, kind: "direct", parent, asked: "", slot: null, words: [], needHash: "", files: 0, labels: [], direct: "edit" },
+		runRecord("IDU-a", "work-1", start, 0.99, { needHash: "h1", durationMs: 10 * 60_000 }),
+		runRecord("IDU-a", "work-1", start, 0.05, { needHash: "h1", durationMs: 10 * 60_000 }),
+		runRecord("IDU-b", "work-2", startB, 0.04, { needHash: "hb", outcome: "failed", ok: false, unreported: 3, durationMs: 10 * 60_000 }),
+	];
+	writeRun("nueva", "t1-B-1", "", {
+		...common,
+		arm: "B",
+		rep: "1",
+		wallMs: 60_000,
+		usage: usageOf(0.2, 0.1, { times: { toolsMs: 0, waitingMs: 1000, modelMs: 59_000, subagentsMs: 0, subagentsUnionMs: 0 } }),
+		agentsStarted: 2,
+		agentRecords,
+		agentRuns: agentRecords.filter((record) => record.kind === "run"),
+		terminalId: "term-1",
+		terminalRunIds: ["IDU-a", "IDU-b", "IDU-missing"],
+		turnRecord: { v: 1, at: start, kind: "turn", parent, asked: "", slot: null, words: [], needHash: "", files: 0, labels: [], turn: { cli: "claude", model: "claude-opus-5-6", effort: "high", ok: true, cancelled: false, violation: false, resumed: false, wallMs: 60_000, usage: { calls: { "idu_do:look": 2 } }, quota: null } },
+		judge: { passed: 1, total: 1, ok: true, outputTail: "" },
+	});
+	writeRun("nueva", "aprendizaje-inicial", "", { ...common, task: { id: "NO-DEBE", title: "x" }, arm: "A", rep: "1", wallMs: 1, usage: usageOf(1, 1), judge: { ok: true } });
+	const out = lab(["report", "--series", "nueva", "--runs", f.runs], f.iduHome);
+	assert.equal(out.status, 0, out.stderr);
+	const headings = ["## Primer intento y reintentos", "## Tiempos", "## Agentes", "## Reparto del trabajo", "## Comprobación de la contabilidad"];
+	for (const heading of headings) assert.ok(out.stdout.includes(heading), `falta la sección ${heading}\n${out.stdout}`);
+	assert.doesNotMatch(out.stdout, /NO-DEBE/);
+	assert.match(out.stdout, /\| t1 \| A \| 1 \| no \| sí \| 2 \| 3\.0 s \| \$0\.0100 \| 105 \| \$0\.0200 \| 105 \|/);
+	assert.match(out.stdout, /1200\.0 s \| 720\.0 s \| 480\.0 s/, "10+10 min solapados 8: suma 20, union 12, ahorro 8");
+	assert.match(out.stdout, /modelo \(principal \+ subagentes\)/);
+	assert.match(out.stdout, /no informado \(3\)/);
+	assert.match(out.stdout, /Aviso: t1 B rep 1: faltan en el ledger: IDU-missing/);
+	assert.match(out.stdout, /Aviso: .*usage\.models.*no coincide con el costo total/);
+	assert.match(out.stdout, /\| t1 \| B \| 1 \| 3 \| 2 \| 1 \| 1 \| 1 \| 2 \| 0 \|/, "reparto directo+miradas, memoria, repeticion, recuerdo, delegados");
+	const agentLines = out.stdout.split("\n").filter((line) => line.startsWith("| t1 | B | 1 | 1 | work-1 |"));
+	assert.equal(agentLines.length, 1);
+	const config2 = { ...config, claudeVersion: "2.0.0" };
+	writeRun("huella", "t1-A-1", "", { ...common, series: "huella", arm: "A", rep: "1", config, wallMs: 1000, usage: usageOf(0.01, 0.01), judge: { ok: true } });
+	writeRun("huella", "t1-A-2", "", { ...common, series: "huella", arm: "A", rep: "2", config: config2, wallMs: 1000, usage: usageOf(0.01, 0.01), judge: { ok: true } });
+	const fingerprint = lab(["report", "--series", "huella", "--runs", f.runs], f.iduHome);
+	assert.equal(fingerprint.status, 0, fingerprint.stderr);
+	assert.match(fingerprint.stdout, /Aviso: .*versión de Claude \(claudeVersion\).*1\.0\.0.*2\.0\.0/);
+});
+
+test("poda-lab: adjustRetryUsage deja el costo sin dato si el intento 1 no tuvo result y no resta un acumulado que baja", async () => {
+	const { adjustRetryUsage } = await import(pathToFileURL(join(REPO_ROOT, "scripts", "poda-lab", "run.mjs")).href);
+	const usage = { account: { version: 1, harness: "claude", costUsd: 0.03 }, costUsd: 0.03, models: { "claude-opus-5-6": { newInput: 1, cacheWrite: 2, cacheRead: 3, output: 4, costUsd: 0.03 } } };
+	const noPrev = adjustRetryUsage(usage, null, { total_cost_usd: 0.03, modelUsage: { "claude-opus-5-6": { costUSD: 0.03, inputTokens: 1, cacheCreationInputTokens: 2, cacheReadInputTokens: 3, outputTokens: 4 } } });
+	assert.equal(noPrev.costUsd, null);
+	assert.equal(noPrev.account.costUsd, null);
+	assert.equal(noPrev.cumulativeCostUsd, 0.03);
+	const lower = adjustRetryUsage(usage, { total_cost_usd: 0.05, modelUsage: { "claude-opus-5-6": { costUSD: 0.05, inputTokens: 1, cacheCreationInputTokens: 2, cacheReadInputTokens: 3, outputTokens: 4 } } }, { total_cost_usd: 0.03, modelUsage: { "claude-opus-5-6": { costUSD: 0.03, inputTokens: 1, cacheCreationInputTokens: 2, cacheReadInputTokens: 3, outputTokens: 4 } } });
+	assert.equal(lower.costUsd, null);
+	assert.notEqual(lower.costUsd, 0);
+	assert.equal(lower.account.costUsd, null);
+	assert.equal(lower.cumulativeCostUsd, 0.03);
+	assert.equal(lower.previousCumulativeCostUsd, 0.05);
+});
+
+test("poda-lab: report avisa de corridas contaminadas y sin calificar", (t) => {
+	const f = makeFixture(t);
+	const writeRun = (name: string, metrics: Record<string, unknown>) => {
+		const dir = join(f.runs, "avisos", name, "registro");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "metrics.json"), JSON.stringify({ version: 1, series: "avisos", task: { id: "t1", title: "Suma" }, arm: "A", wallMs: 1000, ...metrics }), "utf8");
+	};
+	writeRun("t1-A-1", { rep: "1", contaminated: true, contaminationLines: ["linea-a", "linea-b"], judge: { passed: 1, total: 1, ok: true } });
+	writeRun("t1-A-2", { rep: "2", contaminated: false, judge: null });
+	const out = lab(["report", "--series", "avisos", "--runs", f.runs], f.iduHome);
+	assert.equal(out.status, 0, out.stderr);
+	assert.match(out.stdout, /Aviso: t1 A rep 1 intento 1: contaminada; .*2 veces/);
+	assert.match(out.stdout, /Aviso: t1 A rep 2 intento 1: sin calificar; corre judge\./);
+});
+
+test("poda-lab: un reintento B con «pago» en el prompt original mantiene el piso critico", (t) => {
+	const f = makeFixture(t);
+	writeFileSync(join(f.taskDir, "prompt.md"), "Haz que suma devuelva 4. Revisa el pago del usuario.\n", "utf8");
+	const taskArgs = ["--task", f.taskDir, "--arm", "B", "--rep", "1", "--series", "piso", "--runs", f.runs];
+	assert.equal(lab(["prepare", ...taskArgs], f.iduHome).status, 0);
+	assert.equal(lab(["freeze", "--series", "piso", "--runs", f.runs], f.iduHome).status, 0);
+	const argsLog = join(f.root, "args-piso.log");
+	const base = { IDU_HOME: f.iduHome, PODA_LAB_FAKE_CLAUDE: f.fake, FAKE_ARGS_LOG: argsLog };
+	const runDir = join(f.runs, "piso", "t1-B-1");
+	assert.equal(lab(["run", ...taskArgs, "--spend"], f.iduHome, base).status, 0);
+	assert.equal(lab(["judge", "--run", runDir], f.iduHome).status, 0);
+	assert.equal(metricsOf(runDir).judge.ok, false);
+	const retry = lab(["run", "--retry", ...taskArgs, "--spend"], f.iduHome, base);
+	assert.equal(retry.status, 0, retry.stderr);
+	const calls = readFileSync(argsLog, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+	assert.equal(calls.length, 2);
+	assert.equal(calls[0].floor, "critico");
+	assert.equal(calls[1].floor, "critico", "el piso critico del mensaje original sigue en el reintento");
 });

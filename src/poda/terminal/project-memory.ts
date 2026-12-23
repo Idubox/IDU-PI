@@ -6,8 +6,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { getIduHome } from "../../config-defaults.js";
 import { redactSecretsInText } from "../../security-scan.js";
+import { podaLearningDir } from "./delegations.js";
 import type { PodaCliSession, PodaSessionMessage } from "./info.js";
 import type { PodaOrchestratorConfig } from "./orchestrator.js";
 import type { PodaRememberedSession } from "./recall.js";
@@ -118,7 +118,7 @@ export function trimSessionMessages(messages: readonly PodaSessionMessage[], max
 }
 
 export function podaProjectMemoryRoot(): string {
-	return join(getIduHome(), "poda", "terminal", "projects");
+	return join(podaLearningDir(), "terminal", "projects");
 }
 
 function projectKey(dir: string): string {

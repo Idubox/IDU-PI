@@ -2,6 +2,7 @@
 // Measuring lab: ARM A (plain clean Claude Code) against ARM B (PODA).
 import { contextCommand, runCommand } from "./run.mjs";
 import { fail } from "./common.mjs";
+import { freezeCommand } from "./freeze.mjs";
 import { judgeCommand } from "./judge.mjs";
 import { planCommand } from "./plan.mjs";
 import { prepare } from "./prepare.mjs";
@@ -10,6 +11,7 @@ import { reportCommand } from "./report.mjs";
 const [, , command, ...rest] = process.argv;
 const commands = {
 	prepare,
+	freeze: freezeCommand,
 	run: runCommand,
 	context: contextCommand,
 	judge: judgeCommand,
@@ -18,7 +20,7 @@ const commands = {
 };
 
 if (!command || !Object.hasOwn(commands, command)) {
-	fail("Uso: node scripts/poda-lab/lab.mjs prepare|run|context|judge|report|plan ...");
+	fail("Uso: node scripts/poda-lab/lab.mjs prepare|freeze|run|context|judge|report|plan ...");
 }
 
 try {

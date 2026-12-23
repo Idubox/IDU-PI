@@ -29,7 +29,8 @@ import { stoppedByUser } from "./user-stops.js";
 import { ARMARIO_PI_TOOLS, ARMARIO_SERVER, armarioBrokerArgs, listArmarioSkills } from "./armario-broker.js";
 import { readMochila, withMochila } from "./mochila.js";
 import { canonicalHarnessName } from "../../session-policy.js";
-import { accountInput, accountOutput, tokenAccount, type TokenAccount } from "./token-accounting.js";
+import { TOKEN_ACCOUNTING_WITH_SUBAGENTS, accountInput, accountOutput, tokenAccount, type TokenAccount } from "./token-accounting.js";
+import { readTurnUsage } from "./turn-usage.js";
 import type { DelegateResult, IduProfile, QuotaSnapshot, RunRecord, UsageReport } from "../../types.js";
 
 /** How long a listing waits for the quota of the fleet, and how long one reading serves the next listings. */
@@ -62,6 +63,8 @@ export interface PodaAgentReply {
 	readonly tokens: { readonly input: number | null; readonly output: number | null } | null;
 	/** Disjoint categories, when its CLI reported usage. */
 	readonly account?: TokenAccount | null;
+	/** Calls to native subagents whose spend the CLI did not report. */
+	readonly unreported?: number;
 	/** What idu-pi decided on the way: data tier, a change of agent or of effort. */
 	readonly notes: readonly string[];
 	/** The log of the run, where its tool calls are. */
@@ -184,8 +187,36 @@ export interface PodaAgentPort {
  * tokens), and so does any run whose reasoning was measured as separate. Codex and Pi already count it inside the output.
  */
 export function podaReplyTokens(usage: UsageReport | undefined, harness = usage?.harness ?? ""): PodaAgentReply["tokens"] {
-	const account = tokenAccount(harness, usage);
+	return tokensOfAccount(tokenAccount(harness, usage));
+}
+
+function tokensOfAccount(account: TokenAccount | null): PodaAgentReply["tokens"] {
 	return account ? { input: accountInput(account), output: accountOutput(account) } : null;
+}
+
+/**
+ * What one run spent, once: Claude's whole log gives `modelUsage` (native subagents and helper models included)
+ * through `everyone`; without a whole log, or for other CLIs, the CLI's own usage report is used as before.
+ */
+function accountOfRun(params: { readonly harness: string; readonly usage?: UsageReport | null; readonly log: string; readonly whole: boolean; readonly resumed?: boolean | null }): TokenAccount | null {
+	const { harness, usage, log, whole } = params;
+	if (canonicalHarnessName(harness.trim().toLowerCase()) === "claude" && whole) {
+		const turn = readTurnUsage("claude", log.split(/\r?\n/), { resumed: typeof params.resumed === "boolean" ? params.resumed : null });
+		const all = turn.everyone ?? turn.account;
+		// Older Claude records left the subagents out: another version keeps them out of the same average.
+		if (all) return turn.accumulated ? all : { ...all, version: TOKEN_ACCOUNTING_WITH_SUBAGENTS };
+	}
+	return tokenAccount(harness, usage ?? (whole ? extractUsage(log, harness) : undefined));
+}
+
+/** Native subagent calls whose spend the CLI does not report (OpenCode `subagent`/`task`, Command Code `agent`). */
+function unreportedSubagentsIn(harness: string, log: string, whole: boolean): number | undefined {
+	if (!whole || !log) return undefined;
+	const name = canonicalHarnessName(harness.trim().toLowerCase());
+	if (name !== "opencode" && name !== "commandcode") return undefined;
+	const calls = readTurnUsage(name, log.split(/\r?\n/)).calls;
+	const count = name === "opencode" ? (calls["subagent"] ?? 0) + (calls["task"] ?? 0) : calls["agent"] ?? 0;
+	return count > 0 ? count : undefined;
 }
 
 const HARNESS_ALIASES: Readonly<Record<string, string>> = {
@@ -473,17 +504,30 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 				}
 				return ending;
 			};
+			const logData = (path: string | undefined): { readonly log: string; readonly whole: boolean } => {
+				if (!path || !isSafeLogPath(path)) return { log: "", whole: false };
+				try {
+					const { text, whole } = readBounded(path, "end", GLANCE_LOG_BYTES);
+					return { log: text, whole };
+				} catch {
+					return { log: "", whole: false };
+				}
+			};
 			const logOf = (): { readonly record: RunRecord; readonly log: string; readonly whole: boolean } | null => {
 				const record = runId ? manager.getStatus(runId) : null;
 				if (!record) return null;
-				const { text: log, whole } = isSafeLogPath(record.logPath) ? readBounded(record.logPath, "end", GLANCE_LOG_BYTES) : { text: "", whole: false };
+				const { log, whole } = logData(record.logPath);
 				return { record, log, whole };
 			};
-			const accountIn = (read: { readonly record: RunRecord; readonly log: string; readonly whole: boolean }): TokenAccount | null => {
-				const harness = read.record.profile.harness;
-				return tokenAccount(harness, read.record.usage ?? (read.whole ? extractUsage(read.log, harness) : undefined));
-			};
-			const tokensIn = (read: { readonly record: RunRecord; readonly log: string; readonly whole: boolean }): PodaAgentReply["tokens"] => podaReplyTokens(read.record.usage ?? (read.whole ? extractUsage(read.log, read.record.profile.harness) : undefined), read.record.profile.harness);
+			const accountIn = (read: { readonly record: RunRecord; readonly log: string; readonly whole: boolean }): TokenAccount | null =>
+				accountOfRun({
+					harness: read.record.profile.harness,
+					usage: read.record.usage,
+					log: read.log,
+					whole: read.whole,
+					resumed: typeof read.record.isResumed === "boolean" ? read.record.isResumed : null,
+				});
+			const tokensIn = (read: { readonly record: RunRecord; readonly log: string; readonly whole: boolean }): PodaAgentReply["tokens"] => tokensOfAccount(accountIn(read));
 			const known = (): { harness: string; model: string } => {
 				try {
 					const profile = resolveEffectiveFleet({ workingDir }).config.profiles[slot];
@@ -545,38 +589,58 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 				}
 				return neverWorked(result) ? "not_started" : "failed";
 			};
-			const fromResult = (result: DelegateResult, notes: readonly string[]): PodaAgentReply => ({
-				ok: result.status === "completed" && !result.error,
-				outcome: outcomeOfResult(result),
-				text: result.status === "completed" ? result.summary : result.error || result.summary || `La ejecución terminó como ${result.status}.`,
-				slot,
-				harness: result.harness,
-				model: result.model ?? "",
-				sessionId: result.sessionId,
-				durationMs: result.durationMs ?? Date.now() - startedAt,
-				tokens: podaReplyTokens(result.usage, result.harness),
-				account: tokenAccount(result.harness, result.usage),
-				runId: result.runId ?? runId,
-				...(result.profile ? { ranSlot: result.profile } : {}),
-				own: [result.fallback, result.effortNote, result.notice].filter((note): note is string => typeof note === "string" && note !== ""),
-				...(result.logPath ? { logPath: result.logPath } : {}),
-				// Without the capsule's manifest, nothing is confirmed as handed over.
-				delivered: [
-					...(result.capsule?.resolvedMcps ?? []),
-					// PODA's own memoria is not in the manifest: it arrived if the CLI that ran takes extra servers.
-					...(result.capsule && takesExtraMcps(canonicalHarnessName(result.harness ?? "")) && wantsMemoria ? [MEMORIA_SERVER] : []),
-				],
-				// idu-pi already said most of this on stderr: only what it did not say is added.
-				notes: [
-					...notes,
-					...[result.fallback, result.effortNote, result.notice].filter((note): note is string => note !== undefined && note !== "" && !notes.some((known) => known.includes(note))),
-				],
-			});
+			const fromResult = (result: DelegateResult, notes: readonly string[]): PodaAgentReply => {
+				const read = logData(result.logPath);
+				const account = accountOfRun({
+					harness: result.harness,
+					usage: result.usage,
+					log: read.log,
+					whole: read.whole,
+					resumed: typeof result.isResumed === "boolean" ? result.isResumed : runId ? manager.getStatus(runId)?.isResumed ?? null : null,
+				});
+				const unreported = unreportedSubagentsIn(result.harness, read.log, read.whole);
+				return {
+					ok: result.status === "completed" && !result.error,
+					outcome: outcomeOfResult(result),
+					text: result.status === "completed" ? result.summary : result.error || result.summary || `La ejecución terminó como ${result.status}.`,
+					slot,
+					harness: result.harness,
+					model: result.model ?? "",
+					sessionId: result.sessionId,
+					durationMs: result.durationMs ?? Date.now() - startedAt,
+					tokens: tokensOfAccount(account),
+					account,
+					...(unreported !== undefined ? { unreported } : {}),
+					runId: result.runId ?? runId,
+					...(result.profile ? { ranSlot: result.profile } : {}),
+					own: [result.fallback, result.effortNote, result.notice].filter((note): note is string => typeof note === "string" && note !== ""),
+					...(result.logPath ? { logPath: result.logPath } : {}),
+					// Without the capsule's manifest, nothing is confirmed as handed over.
+					delivered: [
+						...(result.capsule?.resolvedMcps ?? []),
+						// PODA's own memoria is not in the manifest: it arrived if the CLI that ran takes extra servers.
+						...(result.capsule && takesExtraMcps(canonicalHarnessName(result.harness ?? "")) && wantsMemoria ? [MEMORIA_SERVER] : []),
+					],
+					// idu-pi already said most of this on stderr: only what it did not say is added.
+					notes: [
+						...notes,
+						...[result.fallback, result.effortNote, result.notice].filter((note): note is string => note !== undefined && note !== "" && !notes.some((known) => known.includes(note))),
+					],
+				};
+			};
 			/** What one that did not finish had written, and what it had used. */
 			const leftBehind = (): Partial<PodaAgentReply> => {
 				try {
 					const read = logOf();
-					return read ? { partial: redactSecretsInText(extractCleanSummary(read.log, read.record.profile.harness)).trim(), tokens: tokensIn(read), account: accountIn(read), logPath: read.record.logPath } : {};
+					if (!read) return {};
+					const unreported = unreportedSubagentsIn(read.record.profile.harness, read.log, read.whole);
+					return {
+						partial: redactSecretsInText(extractCleanSummary(read.log, read.record.profile.harness)).trim(),
+						tokens: tokensIn(read),
+						account: accountIn(read),
+						...(unreported !== undefined ? { unreported } : {}),
+						logPath: read.record.logPath,
+					};
 				} catch {
 					// What it left cannot be read: the stop is still said.
 					return {};

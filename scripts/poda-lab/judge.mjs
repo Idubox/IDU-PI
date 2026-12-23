@@ -188,9 +188,11 @@ export async function judgeCommand(argv) {
 		runDir = dirname(runDir);
 	}
 	const registro = join(runDir, "registro");
-	const metricsPath = join(registro, "metrics.json");
+	const retryMetricsPath = join(registro, "intento-2", "metrics.json");
+	const metricsPath = existsSync(retryMetricsPath) ? retryMetricsPath : join(registro, "metrics.json");
 	const metrics = readJson(metricsPath);
 	if (!metrics) fail(`No existe ${metricsPath}: corre run con --spend primero.`);
+	const streamPath = join(dirname(metricsPath), "stream.jsonl");
 	const taskDir = metrics.taskDir;
 	if (!taskDir) fail("No sé de qué carpeta de tarea vienen las pruebas (falta taskDir en metrics.json).");
 	const { task } = readTask(taskDir);
@@ -250,7 +252,7 @@ export async function judgeCommand(argv) {
 	const changes = workspaceChanges(workspace);
 	const needles = contaminationNeedles(taskDir);
 	const matches = [];
-	scanFile(join(registro, "stream.jsonl"), "stream.jsonl", needles, matches);
+	scanFile(streamPath, basename(dirname(streamPath)) === "intento-2" ? join("intento-2", "stream.jsonl") : "stream.jsonl", needles, matches);
 	if (metrics.arm === "B" && Array.isArray(metrics.agentLogs)) {
 		for (const entry of metrics.agentLogs) {
 			const path = typeof entry === "string" ? entry : entry?.path;

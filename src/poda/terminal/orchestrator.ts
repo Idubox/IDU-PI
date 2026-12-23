@@ -309,7 +309,9 @@ export function sweepIduDoConfigs(dir = configDir()): void {
 export function writeIduDoMcpConfig(dir = configDir(), options: IduDoPolicy = {}): string {
 	mkdirSync(dir, { recursive: true });
 	const path = join(dir, `mcp-idu-do-${process.pid}-${randomBytes(6).toString("hex")}.json`);
+	const learningDir = process.env.PODA_LEARNING_DIR?.trim();
 	const env: Record<string, string> = {
+		...(learningDir ? { PODA_LEARNING_DIR: learningDir } : {}),
 		PODA_DO_CWD: options.workingDir ?? process.cwd(),
 		PODA_DO_CLEAN: options.cleanSpecialists === false ? "0" : "1",
 		PODA_DO_FLOOR: options.dataFloor === "critico" ? "critico" : "normal",
@@ -566,7 +568,9 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 			};
 			/** A CLI opened by a recipe of clean-clis.ts: its stream is read with the readers that idu-pi already has for it. */
 			const runRecipe = (recipe: (typeof CLEAN_RECIPES)[string]): Promise<PodaOrchestratorReply> => {
+				const learningDir = process.env.PODA_LEARNING_DIR?.trim();
 				const policy: Record<string, string> = {
+					...(learningDir ? { PODA_LEARNING_DIR: learningDir } : {}),
 					PODA_DO_CWD: workingDir,
 					PODA_DO_CLEAN: cleanSpecialists === false ? "0" : "1",
 					PODA_DO_FLOOR: dataFloor === "critico" ? "critico" : "normal",
@@ -634,7 +638,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 						onLine?.(line);
 						stdout += `${line}\n`;
 						try {
-							turnUsage.read(line);
+							turnUsage.read(line, Date.now());
 						} catch {
 							// A line the reader cannot use is not a reason to stop the turn.
 						}
@@ -709,7 +713,9 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 				// Claude reaches idu_do through an MCP server; Pi has it in its own process, from the extension.
 				const orchestratorAccount = accountOfOrchestrator(config.cli, config.model);
 				const mcpConfigPath = isPi ? null : writeIduDoMcpConfig(undefined, { workingDir, cleanSpecialists, terminalId, turnId, dataFloor, orchestratorCli: config.cli, orchestratorSession: id, ...(orchestratorAccount ? { orchestratorAccount } : {}), ...(inbox ? { inbox } : {}), ...(namedSlots ? { namedSlots } : {}), ...(sources ? { sources } : {}), ...(manos ? { manos } : {}) });
+				const learningDir = process.env.PODA_LEARNING_DIR?.trim();
 				const policy: Record<string, string> = {
+					...(learningDir ? { PODA_LEARNING_DIR: learningDir } : {}),
 					PODA_DO_CWD: workingDir,
 					PODA_DO_CLEAN: cleanSpecialists === false ? "0" : "1",
 					PODA_DO_FLOOR: dataFloor === "critico" ? "critico" : "normal",
@@ -774,7 +780,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					const readLine = (line: string): void => {
 						onLine?.(line);
 						try {
-							turnUsage.read(line);
+							turnUsage.read(line, Date.now());
 						} catch {
 							// A line the reader cannot use is not a reason to close the screen.
 						}

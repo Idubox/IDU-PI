@@ -39,7 +39,7 @@ export function spentBy(record: Pick<PodaDelegationRecord, "tokens" | "accountin
 }
 
 /** How its numbers were measured: 0 for old records, the accounting version for new ones. */
-const measureVersion = (record: Pick<PodaDelegationRecord, "accounting">): number => record.accounting?.version ?? 0;
+export const measureVersion = (record: Pick<PodaDelegationRecord, "accounting">): number => record.accounting?.version ?? 0;
 
 export function median(values: readonly number[]): number {
 	const sorted = [...values].sort((a, b) => a - b);
@@ -530,7 +530,7 @@ export function compareArmarioShadow(records: readonly ArmarioRecord[]): Armario
 export function agentStandings(history: readonly PodaDelegationRecord[], nowMs: number): Map<string, PodaAgentStanding> {
 	const evidence = evidenceOf(history);
 	const verified = verifiedRuns(history);
-	const fresh = { runs: 0, good: 0, a: 1, b: 1, spent: [] as number[], overconsumed: 0, defects: 0, unattributed: 0, corrected: 0, incomplete: 0, verified: 0, notStarted: 0, stopped: 0, unknown: 0, notStartedInRow: 0 };
+	const fresh = { runs: 0, good: 0, a: 1, b: 1, spent: [] as { readonly tokens: number; readonly measure: string }[], overconsumed: 0, defects: 0, unattributed: 0, corrected: 0, incomplete: 0, verified: 0, notStarted: 0, stopped: 0, unknown: 0, notStartedInRow: 0 };
 	const tally = new Map<string, typeof fresh>();
 	const unattributedBySlot = new Map<string, number>();
 	for (const record of history) {
@@ -568,7 +568,7 @@ export function agentStandings(history: readonly PodaDelegationRecord[], nowMs: 
 		entry.defects += defectsOf(record, evidence);
 		if (evidence.corrected.has(record)) entry.corrected += 1;
 		const spent = spentBy(record);
-		if (outcome === "finished" && spent !== null && spent > 0) entry.spent.push(spent);
+		if (outcome === "finished" && spent !== null && spent > 0) entry.spent.push({ tokens: spent, measure: `${measureVersion(record)}:${record.harness ?? ""}` });
 	}
 	for (const [slot, count] of unattributedBySlot) {
 		const entry = tally.get(slot) ?? { ...fresh, spent: [] };
@@ -577,7 +577,9 @@ export function agentStandings(history: readonly PodaDelegationRecord[], nowMs: 
 	}
 	const standings = new Map<string, PodaAgentStanding>();
 	for (const [slot, { a, b, spent, ...counts }] of tally) {
-		standings.set(slot, { slot, ...counts, chance: a / (a + b), usualTokens: spent.length >= 3 ? median(spent) : null, alpha: a, beta: b });
+		// Old accounting counted the cache as spend, and each CLI counts its own way: only runs measured like the last one are usual.
+		const alike = spent.filter((item) => item.measure === spent[spent.length - 1]!.measure).map((item) => item.tokens);
+		standings.set(slot, { slot, ...counts, chance: a / (a + b), usualTokens: alike.length >= 3 ? median(alike) : null, alpha: a, beta: b });
 	}
 	return standings;
 }
