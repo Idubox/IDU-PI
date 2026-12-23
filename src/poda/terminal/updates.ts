@@ -205,6 +205,9 @@ export class PodaUpdater {
 	/** The name of what is being installed now. */
 	public busyWith: string | null = null;
 	private lastRecheck = 0;
+	/** Checks that failed in a row, and when PODA may try by itself again. What the user asks for does not wait. */
+	private failures = 0;
+	private retryAt = 0;
 	/** Each read of the list is numbered when it starts: one that started earlier never replaces one that started later. */
 	private feedSeq = 0;
 	private takenSeq = 0;
@@ -284,7 +287,7 @@ export class PodaUpdater {
 		if (this.stopped) return;
 		const now = this.now();
 		const age = this.feed ? now - Date.parse(this.feed.checkedAt) : Number.POSITIVE_INFINITY;
-		if (!this.checking && !(age < this.refreshMs)) await this.check(true);
+		if (!this.checking && !(age < this.refreshMs) && now >= this.retryAt) await this.check(true);
 		if (this.queue.length > 0 && now - this.lastRecheck >= this.recheckMs) await this.drain();
 	}
 
@@ -296,9 +299,14 @@ export class PodaUpdater {
 		const before = new Set(this.pending().map((item) => `${item.id}@${item.latest}`));
 		try {
 			await this.read();
+			this.failures = 0;
+			this.retryAt = 0;
 			const fresh = this.pending().filter((item) => !before.has(`${item.id}@${item.latest}`));
 			if (!quiet || fresh.length > 0) this.onEvent(`Actualizaciones: ${this.pending().length} pendientes de ${this.feed!.tracked} cosas que usa PODA.${quiet && fresh.length ? ` Nuevas: ${fresh.map((item) => item.name).join(", ")}.` : ""} /actualizaciones para verlas.`, "system");
 		} catch (err) {
+			// Each try starts npm, winget and git: without network, one a minute is work for nothing.
+			this.failures += 1;
+			this.retryAt = this.now() + Math.min(this.refreshMs, 60_000 * 2 ** this.failures);
 			if (!quiet) this.onEvent(`No pude buscar actualizaciones: ${shortError(err)}`, "error");
 			return;
 		} finally {
