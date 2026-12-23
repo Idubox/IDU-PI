@@ -73,6 +73,22 @@ figures, and the accounts without a reading, are named.
 **Finished is not verified.** A task says how its last turn ended and, apart, what backs it: a clean audit of everything it wrote, tests
 that pass after its last change, problems found, a correction of the user, or nothing. The word of the agent that did it is not evidence.
 
+## Prices of old work (proposal, not done)
+
+What a CLI reported is kept in the record and never changes. An estimate is worked out each time with today's list, so a new price
+changes the cost of old work without saying it. The record keeps the tokens, not the price.
+
+Proposal: write in each new record the price that applied when it ended, only when its cost is an estimate:
+
+```json
+"rate": { "list": "vercel", "own": true, "at": "2026-12-23", "in": 0.14, "out": 0.28, "read": 0.014, "write": null, "write1h": null }
+```
+
+- About 120 bytes per record, per million tokens, from the lists already on this machine: no request, no model call.
+- A turn with several models keeps one rate for each model that the CLI did not price.
+- `workCost` uses that rate when it is there. Records without it go on with today's list and say so (`~` and "tarifa de hoy").
+- Old records are not filled in: nobody knows which price they had.
+
 ## Limits
 
 - Use of the same account outside PODA cannot be seen, so `observed` is not proof of exclusive use.

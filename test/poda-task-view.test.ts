@@ -93,7 +93,7 @@ test("task view: the breakdown keeps API cost, money and subscription apart, and
 	assert.match(text, /work-1 deepseek-v4\.1-flash-1214 · 1 min · \$0,500 · falló/);
 	assert.match(text, /work-2 .+ · terminó, reintento, auditado sin problemas/);
 	assert.match(text, /audit-2 gpt-6\.3-astra · 1 min · ~\$0,100 · terminó, no encontró problemas/);
-	assert.match(text, /Principal gpt-6\.3-astra: 52,4 % del costo conocido/);
+	assert.match(text, /Principal gpt-6\.3-astra, en todas sus funciones: 52,4 % del costo conocido/);
 	assert.equal(taskDetail(history, 2, book), null);
 	assert.equal(taskDetail(history, 0, book), null);
 });

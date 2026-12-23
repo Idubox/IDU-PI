@@ -180,7 +180,7 @@ function accounts(cost: CostBreakdown, records: readonly PodaDelegationRecord[])
 function mainModel(cost: CostBreakdown): string[] {
 	const { main } = cost;
 	if (!main) return [];
-	return wrapped("Principal    ", `${main.key}: ${share(main.share)} del costo conocido y ${share(main.workShare)} de los tokens nuevos`);
+	return wrapped("Principal    ", `${main.key}, en todas sus funciones: ${share(main.share)} del costo conocido y ${share(main.workShare)} de los tokens nuevos`);
 }
 
 const MONTHS = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
