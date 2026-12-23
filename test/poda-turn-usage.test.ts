@@ -375,12 +375,12 @@ test("ledger quota readings: compact, timed, fresh-only and read from the existi
 		stale: false,
 		unknownReason: null,
 	};
-	assert.deepEqual(quotaReadingOf(snapshot as never), { at: "2026-12-22T10:00:00.000Z", windows: { "5h": 80, week: 50 } });
+	assert.deepEqual(quotaReadingOf(snapshot as never), { at: "2026-12-22T10:00:00.000Z", windows: { "5h": 80.04, week: 50 } }, "hundredths are kept: a small run moves no more than that");
 	assert.equal(quotaReadingOf({ ...snapshot, unknownReason: "no respondio" } as never), null);
 	const cachePath = join(dir, "quota-cache.json");
 	writeFileSync(cachePath, JSON.stringify({ version: 1, cachedAt: snapshot.capturedAt, snapshots: [snapshot] }));
 	const reading = cachedQuotaReading("codex", { cachePath });
-	assert.deepEqual(reading, { at: "2026-12-22T10:00:00.000Z", windows: { "5h": 80, week: 50 } });
+	assert.deepEqual(reading, { at: "2026-12-22T10:00:00.000Z", windows: { "5h": 80.04, week: 50 } });
 	assert.equal(freshQuotaReading(reading, Date.parse("2026-12-22T10:00:30.000Z")), true);
 	assert.equal(freshQuotaReading(reading, Date.parse("2026-12-22T10:02:00.000Z")), false);
 	assert.equal(freshQuotaReading(reading, Date.parse("2026-12-22T09:59:59.000Z")), false, "a reading from the future is not fresh");

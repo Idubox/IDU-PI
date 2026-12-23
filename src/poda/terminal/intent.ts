@@ -1,6 +1,9 @@
 /**
- * What a message says, told by its words, not by a model: whether it corrects the last result.
+ * What a message says, told by its words, not by a model: whether it corrects the last result or goes on with it.
  */
+
+/** Why a turn belongs to the task of the one before. */
+export type PodaTurnLink = "continuation" | "correction" | "retry";
 
 const plain = (text: string): string =>
 	`${text
@@ -57,4 +60,25 @@ export function isCorrection(message: string): boolean {
 		if (REQUEST.test(rest)) return false;
 	}
 	return CORRECTION.some((cue) => new RegExp(`(^|[^a-z'])(?<!\\b(?:no|nothing|nada)(?: l[oa]s?)? |(?:^|¿)que |\\bwhat )${cue.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}($|[^a-z])`).test(text));
+}
+
+/** Said around the rest without changing what it asks. */
+const BEFORE = /^(?:(?:ok|okay|si|yes|dale|vale|bueno|bien|perfecto|genial|gracias|thanks|please|por favor|porfa|porfavor) )+/;
+const AFTER = /(?: (?:please|por favor|porfa|porfavor|gracias|thanks))+$/;
+/** A yes to what was just proposed. */
+const YES = /^(?:ok|okay|si|yes|dale|vale|adelante|procede|hazlo|hagamoslo|go ahead|do it|proceed)$/;
+const AGAIN = /^(?:reintenta(?:lo)?|intentalo (?:de nuevo|otra vez|nuevamente)|vuelve a intentar(?:lo)?|prueba (?:de nuevo|otra vez)|hazlo (?:de nuevo|otra vez)|de nuevo|otra vez|retry|try again|again)$/;
+const GO_ON =
+	/^(?:continua|continue|continuemos|sigue|sigamos|prosigue|go on|keep going|carry on)(?: (?:(?:desde |por |en )?donde (?:quedaste|quedamos|lo dejaste|estabas|ibas)|con (?:eso|esto|lo mismo|lo pendiente|lo que estabas|lo que falta|la tarea|el trabajo)|where you left off|with (?:it|that)))?$/;
+
+/**
+ * How a message is tied to the last answer, or null. The whole message must say it: "continúa" does, and "continúa con el
+ * login" may well be another task. A doubt keeps the turns apart. `repeated`: the message is, word for word, the last one.
+ */
+export function turnLink(message: string, repeated = false): PodaTurnLink | null {
+	if (isCorrection(message)) return "correction";
+	const words = plain(message).replace(/[^a-z0-9ñ' ]+/g, " ").replace(/ +/g, " ").trim();
+	const core = words.replace(AFTER, "").replace(BEFORE, "");
+	if (YES.test(core) || GO_ON.test(core)) return "continuation";
+	return repeated || AGAIN.test(core) ? "retry" : null;
 }

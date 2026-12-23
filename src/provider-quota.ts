@@ -107,6 +107,8 @@ export interface ReadProviderQuotaOptions extends ProviderQuotaDiscoveryOptions 
 	readonly cachePath?: string;
 	readonly now?: number;
 	readonly fetchImpl?: typeof fetch;
+	/** Asks only this provider, live, and leaves the shared cache of all of them as it is. */
+	readonly only?: string;
 }
 
 const PROVIDER_LABELS: Readonly<Record<string, string>> = {
@@ -144,7 +146,12 @@ const LIVE_READER_PROVIDERS = new Set([
 	"opendesign",
 ]);
 
-function canonicalProviderId(raw: string): string {
+/** Whether a provider says over free HTTPS how much was used. OpenDesign answers, but only that its key works. */
+export function hasUsageReader(provider: string): boolean {
+	return LIVE_READER_PROVIDERS.has(provider) && provider !== "opendesign";
+}
+
+export function canonicalProviderId(raw: string): string {
 	const id = raw.trim().toLowerCase();
 	if (id === "cmdc") return "commandcode";
 	if (id === "kimi-for-coding" || id === "kimi-coding") return "kimi-coding";
@@ -921,12 +928,12 @@ export async function readProviderQuotaReadings(options: ReadProviderQuotaOption
 	const ttlMs = options.ttlMs ?? PROVIDER_QUOTA_CACHE_TTL_MS;
 	const cachePath = options.cachePath ?? PROVIDER_QUOTA_CACHE_PATH;
 
-	if (!options.fresh) {
+	if (!options.fresh && options.only === undefined) {
 		const cached = readProviderQuotaCacheIfFresh(cachePath, now, ttlMs);
 		if (cached) return cached;
 	}
 
-	const keys = discoverInternalKeys(options);
+	const keys = discoverInternalKeys(options).filter((entry) => options.only === undefined || entry.provider === options.only);
 	if (keys.length === 0) return [];
 
 	// Unit tests must never hit real vendor accounts unless fetchImpl is injected.
@@ -940,7 +947,7 @@ export async function readProviderQuotaReadings(options: ReadProviderQuotaOption
 		}),
 	);
 
-	writeProviderQuotaCache(cachePath, readings, now);
+	if (options.only === undefined) writeProviderQuotaCache(cachePath, readings, now);
 	return readings;
 }
 

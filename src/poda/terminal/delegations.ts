@@ -10,7 +10,9 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readSync, r
 import { dirname, join } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
 import { redactSecretsInText } from "../../security-scan.js";
+import type { PodaTurnLink } from "./intent.js";
 import type { PodaQuotaReading } from "./limits.js";
+import type { PodaSpendSource } from "./spend.js";
 import { podaLearningDir } from "../learning-dir.js";
 import type { TokenAccount } from "./token-accounting.js";
 import type { TurnUsage } from "./turn-usage.js";
@@ -52,8 +54,21 @@ export interface PodaDelegationRecord {
 	 * in `parent` was wrong; which run that blames is decided when the record is read (`correctedRun`). `direct`: the
 	 * orchestrator edited, undid or tested with the user's `/manos` permission and no agent ran. `turn`: the orchestrator's
 	 * own turn ended; its spend and quota reading live in `turn`, never counted as a run, correction, start failure or edit.
+	 * `aux`: a model worked outside of that: only what it spent is kept, and nothing is learned from it.
 	 */
-	readonly kind: "run" | "held" | "correction" | "direct" | "turn";
+	readonly kind: "run" | "held" | "correction" | "direct" | "turn" | "aux";
+	/** For `aux`: the line and the suggestion after an answer, or an agent the user spoke to with `@`. */
+	readonly aux?: "suggestion" | "specialist";
+	/** Who pays for this work. For `run`, `turn` and `aux`; records from before it lack it. */
+	readonly source?: PodaSpendSource;
+	/** For a run: what its account had left before and after. What that proves is decided when it is read (`quotaUseOf`). */
+	readonly quota?: PodaTurnQuota;
+	/** For a run: the same request was sent before from this screen, to which run (null when it got no id) and how that one ended. */
+	readonly retry?: { readonly of: string | null; readonly after: PodaRunOutcome };
+	/** For a turn: the turn that opened its task, itself when it opens one. The rest of the turn's records join it by `parent`. */
+	readonly task?: string;
+	/** For a turn that goes on with the task of an earlier one: which one, and what the user's words said. */
+	readonly link?: { readonly kind: PodaTurnLink; readonly turn: string };
 	/** For `direct`: which action the user allowed or what PODA learned (prediction, hit, armario use, mochila add/remove). */
 	readonly direct?: "edit" | "undo" | "test" | "predict" | "hit" | "armario" | "add" | "remove";
 	/** For `direct` edit or undo: the file, also listed in `changed`. For a direct `hit`: the predicted file used. */
@@ -128,6 +143,8 @@ export interface PodaDelegationRecord {
 export interface PodaTurnQuota {
 	readonly before: PodaQuotaReading | null;
 	readonly after: PodaQuotaReading | null;
+	/** Known when it was written: other work was on the same quota at the same time. */
+	readonly concurrent?: true;
 }
 
 export interface PodaTurnRecord {

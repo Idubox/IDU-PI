@@ -32,7 +32,8 @@ import { namesInText, removalWarning, topLevelDeclarationName, type SnapshotName
 import { agentRun, describeRun, type AgentRun } from "./agent-runs.js";
 import { restoreParentEnv } from "./parent-env.js";
 import { accountWork, formatTokenAccount, type TokenAccount } from "./token-accounting.js";
-import { accountOfAgent, checkAccountLimit, measureDelegation, orchestratorAccountFromEnv, quotaAccountLines, QUOTA_LIST_TIMEOUT_MS, readAccountQuota, type QuotaReaderDeps } from "./limits.js";
+import { accountOfAgent, checkAccountLimit, freshQuotaReading, measureDelegation, orchestratorAccountFromEnv, quotaAccountLines, QUOTA_LIST_TIMEOUT_MS, readAccountQuota, type PodaQuotaReading, type QuotaReaderDeps } from "./limits.js";
+import { accountReadingOf, freeToRead, readSpendQuota, spendSource, type PodaAccountReading } from "./spend.js";
 import { MANOS_ACTIONS, containedPath, manosEnabled, runManosAction, testInProgress } from "./manos.js";
 import { auditEvidence, type AuditEvidence } from "./audit-evidence.js";
 import { predictFiles, type PredictedFile } from "./need-prediction.js";
@@ -297,6 +298,34 @@ function pastOf(options: DelegateToolOptions): readonly PodaDelegationRecord[] {
 	} catch {
 		return [];
 	}
+}
+
+/**
+ * The earlier run of this same request, word for word, on this screen: in this turn, or in another one where it did not end
+ * well. Sent again after a good answer of another turn, it is a new round of the work, not a retry.
+ */
+function retryOf(options: DelegateToolOptions, hash: string): PodaDelegationRecord["retry"] {
+	const screen = screenOf(options.parent);
+	if (!screen) return undefined;
+	const past = pastOf(options);
+	for (let index = past.length - 1; index >= 0; index--) {
+		const earlier = past[index]!;
+		if (earlier.kind !== "run" || earlier.needHash !== hash || screenOf(earlier.parent) !== screen) continue;
+		const after = outcomeOf(earlier);
+		return earlier.parent === options.parent || after !== "finished" ? { of: earlier.runId ?? null, after } : undefined;
+	}
+	return undefined;
+}
+
+/** The last reading of each quota taken in this turn: the one after a run serves as the one before the next. */
+const TURN_READINGS = new WeakMap<DelegateToolOptions, Map<string, PodaAccountReading>>();
+function turnReadingsOf(options: DelegateToolOptions): Map<string, PodaAccountReading> {
+	let readings = TURN_READINGS.get(options);
+	if (!readings) {
+		readings = new Map();
+		TURN_READINGS.set(options, readings);
+	}
+	return readings;
 }
 
 const fallbackAccountSpend = new WeakMap<DelegateToolOptions, Map<string, number>>();
@@ -1733,6 +1762,7 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	// For a hint to the agent, only the files named in the hint are recorded as predicted.
 	if (hint) recordPredictedPaths(options, hint.state, hint.files);
 	for (const file of inside as string[]) recordPredictionHit(options, file);
+	const retry = retryOf(options, needHash(need));
 	const run = startRun({
 		options,
 		found: found.agent,
@@ -1755,7 +1785,7 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 		byRole: !agents.some((agent) => agent.slot.toLowerCase() === agentRef.toLowerCase()) && agents.some((agent) => agent.slot.toLowerCase().startsWith(`${agentRef.toLowerCase()}-`)),
 		// An audit sent while work is still being written cannot say which work it reviewed, unless its request names the run.
 		writerBusy: (options.writing?.count ?? 0) > 0 || [...(options.busy?.keys() ?? [])].some((slot) => agents.find((agent) => agent.slot === slot)?.canWrite === true),
-		record: (fields) => ledger.record({ ...base(found.agent.slot, fields.labels), ...fields.run, kind: "run" }),
+		record: (fields) => ledger.record({ ...base(found.agent.slot, fields.labels), ...(retry ? { retry } : {}), ...fields.run, kind: "run" }),
 		// A run that could not start gives back its place in the turn.
 		unstarted: () => {
 			started.count = Math.max(0, started.count - 1);
@@ -2093,6 +2123,23 @@ async function runAgent(params: {
 	}
 	run.call = call;
 	options.active?.add(call);
+	// What the account had left as the run started. Asked with the run already going, so that nothing waits for it: a recent
+	// reading serves, and only an account that answers for free is asked for a new one.
+	const askedSource = spendSource({ harness: agent.harness, model: agent.model });
+	const readsQuota = !process.env.NODE_TEST_CONTEXT || options.limits?.readQuota !== undefined || options.limits?.readProvider !== undefined;
+	const readings = turnReadingsOf(options);
+	const knownBefore = (group: string): PodaAccountReading | null => {
+		const turn = readings.get(group);
+		if (turn && freshQuotaReading(turn.reading, startedMs)) return turn;
+		const measured = [...beforeByAccount].find(([name]) => name === group.split(":")[0]);
+		return measured?.[1] ? accountReadingOf(measured[1], group) : (turn ?? null);
+	};
+	const atStart = (async (): Promise<PodaAccountReading | null> => {
+		if (!askedSource || !readsQuota) return null;
+		const known = knownBefore(askedSource.group);
+		if (freshQuotaReading(known?.reading, Date.now()) || !freeToRead(askedSource.group)) return known;
+		return (await readSpendQuota(askedSource.group, options.limits)) ?? known;
+	})().catch(() => null);
 	let freed = false;
 	let pendingAccountEnd: (() => void) | null = null;
 	run.free = () => {
@@ -2176,9 +2223,21 @@ async function runAgent(params: {
 		const measuredBefore = measuredAccount
 			? beforeByAccount.get(measuredAccount) ?? (measuredAccount === account ? beforeQuota : null)
 			: null;
+		// Who was paid is what idu-pi's record says that ran; without it, the agent of the list.
+		const ranProfile = reply.profile ?? (changedAgent ? { harness: reportedHarness, model: actualAgent?.model ?? reply.model } : { harness: agent.harness, model: agent.model });
+		const ranSource = spendSource(ranProfile);
+		const worked = reply.ok || Boolean(reply.runId);
+		const endedAt = Date.now();
+		let afterRead: PodaAccountReading | null | undefined;
+		if (ranSource && readsQuota && worked && freeToRead(ranSource.group)) {
+			afterRead = (await within(readSpendQuota(ranSource.group, options.limits), QUOTA_LIST_TIMEOUT_MS)) ?? null;
+			if (afterRead) readings.set(ranSource.group, afterRead);
+		}
 		if (measuredAccount && measuredBefore) {
 			try {
 				await measureDelegation({
+					// Read once for both: the account is not asked again.
+					...(afterRead !== undefined && ranSource?.group === measuredAccount ? { after: afterRead?.snapshot ?? null } : {}),
 					slot: ranSlot,
 					account: measuredAccount,
 					harness: reply.harness || agent.harness,
@@ -2193,6 +2252,16 @@ async function runAgent(params: {
 				// A measurement that fails is not a measurement.
 			}
 		}
+		const beforeRead = !ranSource || !readsQuota ? null : ranSource.group === askedSource?.group ? ((await within(atStart, 1_000)) ?? null) : knownBefore(ranSource.group);
+		// A reading from before the end, such as the last one kept of an account that is never asked, says nothing of this run;
+		// neither does one taken while the run may still be going.
+		const afterReading: PodaQuotaReading | null = outcome !== "unconfirmed" && afterRead?.reading && Date.parse(afterRead.reading.at) >= endedAt ? afterRead.reading : null;
+		const withOrchestrator = ranSource !== null && (options.orchestratorAccount ?? orchestratorAccountFromEnv()) === ranSource.group.split(":")[0];
+		const billing = afterRead?.billing ?? beforeRead?.billing ?? null;
+		const spending: Partial<PodaDelegationRecord> = {
+			...(ranSource ? { source: billing ? { ...ranSource, billing } : ranSource } : {}),
+			...(worked && (beforeRead?.reading || afterReading) ? { quota: { before: beforeRead?.reading ?? null, after: afterReading, ...(concurrent || withOrchestrator ? { concurrent: true as const } : {}) } } : {}),
+		};
 		// A port that does not say how the run ended says at least whether it answered, and whether there was a run.
 		let ended = outcome === "stopped" ? "stopped" : outcome === "unconfirmed" ? "unknown" : (reply.outcome ?? (reply.ok ? "finished" : reply.runId ? "failed" : "not_started"));
 		// An audit or explore that answered without calling any tool, when its CLI log reports tools, did not do its job.
@@ -2284,6 +2353,7 @@ PODA: ${limitNote}.`;
 				tokens: reply.tokens,
 				...(reply.account ? { accounting: reply.account } : {}),
 				...(reply.unreported !== undefined ? { unreported: reply.unreported } : {}),
+				...spending,
 				delivered: reply.delivered ?? [],
 				notes,
 				wrote: params.writes,
@@ -2313,6 +2383,7 @@ PODA: ${limitNote}.`;
 			run: {
 				ok: false,
 				outcome: "unknown",
+				...(askedSource ? { source: askedSource } : {}),
 				wrote: params.writes,
 				...(changed !== undefined ? { changed, ...dirtyOf(changed) } : {}),
 				...(params.writes ? { exclusive } : {}),

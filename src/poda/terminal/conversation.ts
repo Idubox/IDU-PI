@@ -15,8 +15,11 @@ import { listArmarioInstructions } from "./armario-broker.js";
 import { mochilaSummary, readMochila, removeMochilaItem, userMessageSources } from "./mochila.js";
 import { getIduHome } from "../../config-defaults.js";
 import { redactSecretsInText } from "../../security-scan.js";
-import { outcomeOf, type PodaDelegationLedger, type PodaDelegationRecord, type PodaTurnRecord } from "./delegations.js";
-import { isCorrection } from "./intent.js";
+import { needHash, outcomeOf, type PodaDelegationLedger, type PodaDelegationRecord, type PodaTurnRecord } from "./delegations.js";
+import { isCorrection, turnLink } from "./intent.js";
+import { within } from "./run-stop.js";
+import { freeToRead, readSpendQuota, spendSource, type PodaAccountReading, type PodaSpendSource } from "./spend.js";
+import type { TokenAccount } from "./token-accounting.js";
 import { randomBytes } from "node:crypto";
 import { detectDataFloor } from "../../data-tiers.js";
 import { SPLASH_BOB_MS, SPLASH_MS } from "./duck.js";
@@ -29,7 +32,7 @@ import type { PodaMouseEvent } from "./input.js";
 import { trimSessionMessages, type PodaProjectMemory } from "./project-memory.js";
 import { estimateTurnCostUsd } from "./model-catalog.js";
 import { approveTest, approvedScripts, isManosOn, readPackageScripts, setManos } from "./manos.js";
-import { accountOfOrchestrator, freshQuotaReading, limitAccountOf, limitsPathFor, QUOTA_ACCOUNTS, quotaLimitsReport, updateQuotaLimit, type PodaQuotaReading, type QuotaReaderDeps } from "./limits.js";
+import { accountOfOrchestrator, freshQuotaReading, limitAccountOf, limitsPathFor, QUOTA_ACCOUNTS, QUOTA_LIST_TIMEOUT_MS, quotaLimitsReport, updateQuotaLimit, type PodaQuotaReading, type QuotaReaderDeps } from "./limits.js";
 import { editorSelectionFromPoints, selectedText, type PodaChatEntry, type PodaChatState, type PodaHeldState, type PodaHitAction, type PodaLayout, type PodaMenu, type PodaPaneName, type PodaPicker, type PodaPickerItem, type PodaPoint, type PodaProgress, type PodaSelection } from "./render.js";
 
 export interface PodaConversationKey {
@@ -251,7 +254,9 @@ export class PodaConversation {
 	private turn = 0;
 	private currentTurn: string | null = null;
 	/** The last turn of the orchestrator, the one a correction of the user is about. */
-	private lastOrchestratorTurn: { readonly parent: string; readonly epoch: number } | null = null;
+	private lastOrchestratorTurn: { readonly parent: string; readonly epoch: number; readonly task: string; readonly said: string } | null = null;
+	/** Writes the record of a turn that ended and still waits for its last quota reading. */
+	private flushTurn: (() => void) | null = null;
 	/** Grows when another conversation starts (/nueva, a resumed session); /limpia keeps the conversation. */
 	private conversationEpoch = 0;
 	private cancelledTurn: string | null = null;
@@ -626,10 +631,14 @@ export class PodaConversation {
 
 	/** Stops what runs and waits until it really ended, or until it says it could not confirm it. */
 	public async cancelAndWait(): Promise<void> {
+		this.flushTurn?.();
 		this.stopInsight();
 		if (this.call) {
 			this.cancel();
 			await this.callDone?.catch(() => undefined);
+			// PODA is closing: the turn is written with the readings there are.
+			await Promise.resolve();
+			this.flushTurn?.();
 			// The orchestrator is gone now, so nothing new starts: a second look catches what began as it died.
 			this.chainStop(this.cancelledTurn);
 		}
@@ -926,8 +935,12 @@ export class PodaConversation {
 		const asked = ++this.insightAsked;
 		const call = port.ask(safe);
 		this.insightCall = call;
+		const startedAt = Date.now();
+		const parent = this.lastOrchestratorTurn?.parent ?? null;
 		void call.done.then((insight) => {
 			if (this.insightCall === call) this.insightCall = null;
+			// One that was cut, or whose answer could not be read, spent something that nobody reported.
+			this.recordAux("suggestion", parent, startedAt, { harness: "claude", model: "haiku", ok: insight !== null, account: insight?.account ?? null });
 			if (!insight) return;
 			if (insight.costUsd) this.host.setChat({ cost: this.chat.cost + insight.costUsd });
 			// A newer answer, a conversation that was cleared, or suggestions turned off make this one old.
@@ -2093,9 +2106,84 @@ export class PodaConversation {
 		return reading && freshQuotaReading(reading, atMs) ? reading : null;
 	}
 
+	/** What a model spent outside of the orchestrator and its agents. Nothing is learned from it. A failed write is only a record lost. */
+	private recordAux(
+		aux: "suggestion" | "specialist",
+		parent: string | null,
+		startedAt: number,
+		ran: { readonly harness: string; readonly model: string; readonly ok: boolean; readonly account: TokenAccount | null; readonly source?: PodaSpendSource | null; readonly reply?: Awaited<PodaAgentCall["done"]> },
+	): void {
+		try {
+			const { reply } = ran;
+			const source = ran.source ?? spendSource({ harness: ran.harness, model: ran.model });
+			this.deps.delegations?.record({
+				v: 1,
+				at: new Date().toISOString(),
+				kind: "aux",
+				aux,
+				parent,
+				asked: "",
+				slot: reply?.slot ?? null,
+				words: [],
+				needHash: "",
+				files: 0,
+				labels: [],
+				harness: ran.harness,
+				model: ran.model,
+				ok: ran.ok,
+				startedAt: new Date(startedAt).toISOString(),
+				durationMs: Math.max(0, Date.now() - startedAt),
+				...(ran.account ? { accounting: ran.account } : {}),
+				...(source ? { source } : {}),
+				...(reply ? { runId: reply.runId ?? null, ...(reply.ranSlot ? { ranSlot: reply.ranSlot } : {}), ...(reply.outcome ? { outcome: reply.outcome } : {}), ...(reply.unreported !== undefined ? { unreported: reply.unreported } : {}) } : {}),
+			});
+		} catch {
+			// A record lost is better than an answer lost.
+		}
+	}
+
+	/** Whether PODA may ask an account for its quota here: unit tests only do it with a reader of their own. */
+	private get readsQuota(): boolean {
+		return !process.env.NODE_TEST_CONTEXT || this.deps.limits?.readQuota !== undefined || this.deps.limits?.readProvider !== undefined;
+	}
+
+	/**
+	 * What the orchestrator's account has left, over free HTTPS and without anybody waiting for it. Null for one that only
+	 * answers through a model.
+	 */
+	private askQuota(source: PodaSpendSource | null): Promise<PodaAccountReading | null> | null {
+		if (!this.deps.delegations || !source || !this.readsQuota || !freeToRead(source.group)) return null;
+		return within(readSpendQuota(source.group, this.deps.limits), QUOTA_LIST_TIMEOUT_MS).then((read) => read ?? null, () => null);
+	}
+
+	/**
+	 * Records the turn once its last quota reading is there, at once when there is nobody to ask. Closing PODA or sending another
+	 * message writes it as it is, so that no turn is lost for a reading.
+	 */
+	private closeTurn(params: Omit<Parameters<PodaConversation["recordTurn"]>[0], "asked">): void {
+		const write = (asked: PodaAccountReading | null): void => {
+			if (this.flushTurn !== flush) return;
+			this.flushTurn = null;
+			this.recordTurn({ ...params, asked });
+		};
+		const flush = (): void => write(null);
+		this.flushTurn?.();
+		this.flushTurn = flush;
+		const asking = this.askQuota(params.source);
+		if (asking) void asking.then(write);
+		else flush();
+	}
+
 	/** One `turn` record per finished orchestrator turn, whatever its end. A failed write never breaks the turn. */
 	private recordTurn(params: {
 		readonly parent: string;
+		readonly task: string;
+		readonly link: PodaDelegationRecord["link"];
+		readonly source: PodaSpendSource | null;
+		/** Asked as the turn started and as it ended, when there was no recent reading. */
+		readonly askedBefore: () => PodaAccountReading | null;
+		readonly asked: PodaAccountReading | null;
+		readonly endedAt: number;
 		readonly config: PodaChatState["orchestrator"];
 		readonly reply: PodaOrchestratorReply;
 		readonly resumed: boolean;
@@ -2107,15 +2195,20 @@ export class PodaConversation {
 		if (!ledger) return;
 		try {
 			const account = accountOfOrchestrator(params.config.cli, params.config.model);
-			const afterRaw = this.quotaReading(account);
-			const endedAt = Date.now();
+			const { endedAt } = params;
+			const before = params.before ?? params.askedBefore()?.reading ?? null;
+			// Only a reading from after the end closes the turn; the last one that PODA happened to have may leave out its final part.
+			const asked = params.asked?.reading && Date.parse(params.asked.reading.at) >= endedAt ? params.asked.reading : null;
+			const afterRaw = asked ?? this.quotaReading(account);
 			const afterAt = afterRaw ? Date.parse(afterRaw.at) : Number.NaN;
 			const after =
-				afterRaw && freshQuotaReading(afterRaw, endedAt) && afterAt >= params.startedAt && (params.before === null || afterAt > Date.parse(params.before.at))
+				afterRaw && (asked !== null || freshQuotaReading(afterRaw, Date.now())) && afterAt >= params.startedAt && (before === null || afterAt > Date.parse(before.at))
 					? afterRaw
 					: null;
 			const usage = params.reply.turnUsage ?? null;
-			const quota = params.before || after ? { before: params.before, after } : null;
+			const quota = before || after ? { before, after } : null;
+			const billing = params.asked?.billing ?? params.askedBefore()?.billing ?? null;
+			const source = params.source && billing ? { ...params.source, billing } : params.source;
 			const reportedMs = params.reply.durationMs;
 			const wallMs = typeof reportedMs === "number" && Number.isFinite(reportedMs) && reportedMs > 0 ? reportedMs : Math.max(0, endedAt - params.startedAt);
 			const turn: PodaTurnRecord = {
@@ -2130,7 +2223,7 @@ export class PodaConversation {
 				usage,
 				quota,
 			};
-			ledger.record({ v: 1, at: new Date().toISOString(), kind: "turn", parent: params.parent, asked: "", slot: null, words: [], needHash: "", files: 0, labels: [], turn });
+			ledger.record({ v: 1, at: new Date().toISOString(), kind: "turn", parent: params.parent, task: params.task, ...(params.link ? { link: params.link } : {}), ...(source ? { source } : {}), asked: "", slot: null, words: [], needHash: "", files: 0, labels: [], turn });
 		} catch {
 			// A record lost is better than a turn lost.
 		}
@@ -2139,17 +2232,27 @@ export class PodaConversation {
 	private askOrchestrator(text: string): void {
 		const config = this.chat.orchestrator;
 		const generation = this.generation;
+		this.flushTurn?.();
 		this.noteCorrection(text);
 		const turnId = String(++this.turn);
 		this.currentTurn = turnId;
 		const parent = `poda-terminal:${this.terminalId}:${turnId}`;
-		this.lastOrchestratorTurn = { parent, epoch: this.conversationEpoch };
+		// The task goes on only when the words say it; otherwise this turn opens one of its own.
+		const last = this.lastOrchestratorTurn?.epoch === this.conversationEpoch ? this.lastOrchestratorTurn : null;
+		const said = needHash(text);
+		const tied = last ? turnLink(text, said === last.said) : null;
+		const link = last && tied ? { kind: tied, turn: last.parent } : undefined;
+		const task = link ? last!.task : parent;
+		this.lastOrchestratorTurn = { parent, epoch: this.conversationEpoch, task, said };
 		const live = { turnId, outbox: new PodaTurnOutbox() };
 		this.live = live;
 		// Anything the user said that asks for paid models only holds for what the orchestrator delegates afterwards.
 		const startedAt = Date.now();
 		const resumed = this.orchestratorSession !== null;
 		const beforeQuota = this.freshQuotaAt(accountOfOrchestrator(config.cli, config.model), startedAt);
+		const source = spendSource({ harness: config.cli, model: config.model });
+		let askedBefore: PodaAccountReading | null = null;
+		if (!beforeQuota) void this.askQuota(source)?.then((read) => void (askedBefore = read));
 		this.orchestratorProgress = null;
 		this.host.setChat({ pending: { slot: config.cli, startedAt, bytes: 0 }, progress: null });
 		this.refreshProgress(startedAt);
@@ -2183,7 +2286,7 @@ export class PodaConversation {
 			.then((reply) => {
 				this.call = null;
 				const violated = "violation" in reply && reply.violation === true;
-				this.recordTurn({ parent, config, reply, resumed, before: beforeQuota, cancelled: this.cancelledTurn === turnId, startedAt });
+				this.closeTurn({ parent, task, link, source, config, reply, resumed, before: beforeQuota, askedBefore: () => askedBefore, cancelled: this.cancelledTurn === turnId, startedAt, endedAt: Date.now() });
 				// Nothing of what follows waits, so a message is either among these or written when the turn is over.
 				const undelivered = live.outbox.withdraw();
 				this.live = null;
@@ -2247,13 +2350,14 @@ export class PodaConversation {
 		// What the user says next is about this agent, which PODA does not record: a correction then blames nobody.
 		this.lastOrchestratorTurn = null;
 		this.currentTurn = String(++this.turn);
+		const parent = `poda-terminal:${this.terminalId}:${this.currentTurn}`;
 		this.orchestratorProgress = null;
 		this.host.setChat({ pending: { slot, startedAt, bytes: 0 }, progress: null });
 		this.refreshProgress(startedAt);
 		const call: PodaAgentCall = this.deps.agents.send({
 			slot,
 			text,
-			parent: `poda-terminal:${this.terminalId}:${this.currentTurn}`,
+			parent,
 			sessionId: this.sessions.get(slot) ?? null,
 			clean: this.chat.clean,
 			workingDir: this.deps.workingDir,
@@ -2269,6 +2373,8 @@ export class PodaConversation {
 			.then((reply) => {
 				this.call = null;
 				if (reply.ok && reply.sessionId && generation === this.generation) this.sessions.set(slot, reply.sessionId);
+				// One that idu-pi could not start spent nothing.
+				if (reply.ok || reply.runId) this.recordAux("specialist", parent, startedAt, { harness: reply.harness, model: reply.model, ok: reply.ok, account: reply.account ?? null, source: reply.profile ? spendSource(reply.profile) : null, reply });
 				const tokens = reply.tokens ? ` · ${reply.tokens.input ?? "?"} de entrada, ${reply.tokens.output ?? "?"} de salida` : "";
 				if (!reply.ok && reply.text.startsWith("No pude confirmar")) this.unconfirmedStops.push(reply.text);
 				this.finish(slot, reply.ok, reply.text, reply.notes, `${[reply.harness, reply.model].filter(Boolean).join(" · ")} · ${Math.max(1, Math.round(reply.durationMs / 1000))} s${tokens}`, generation, this.currentTurn);

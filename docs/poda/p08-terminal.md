@@ -161,6 +161,10 @@ over, or more than fits in one request (24,000 characters on Windows, where the 
 and the answer says what to do. The record keeps a `verdict`: `clean`, `defects`, `partial`, `inconclusive` or `blocked`; only `clean`
 verifies work. Details, limits and measurements: [compact-edits-and-audit-evidence.md](compact-edits-and-audit-evidence.md).
 
+**Who spent what.** The delegation ledger keeps, for each turn and run, the task, the provider, an opaque account and what its quota had
+left before and after, read without calling any model. What those readings prove and what stays unknown:
+[spend-telemetry.md](spend-telemetry.md).
+
 ## The screen
 
 - **Mouse.** The screen takes the mouse, as Pi does in full screen. Dragging selects text inside one window only (the conversation, the

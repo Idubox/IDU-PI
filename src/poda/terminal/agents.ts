@@ -65,6 +65,8 @@ export interface PodaAgentReply {
 	readonly account?: TokenAccount | null;
 	/** Calls to native subagents whose spend the CLI did not report. */
 	readonly unreported?: number;
+	/** The profile that ran, as idu-pi's record keeps it: `model` alone does not say which provider served it. */
+	readonly profile?: { readonly harness: string; readonly provider?: string; readonly model?: string };
 	/** What idu-pi decided on the way: data tier, a change of agent or of effort. */
 	readonly notes: readonly string[];
 	/** The log of the run, where its tool calls are. */
@@ -561,6 +563,15 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 					return false;
 				}
 			};
+			/** Only the three fields that say who is paid; nothing when idu-pi's record cannot be read. */
+			const profileRan = (id: string | null): Pick<PodaAgentReply, "profile"> => {
+				try {
+					const ran = id ? manager.getStatus(id)?.profile : undefined;
+					return ran ? { profile: { harness: ran.harness, ...(ran.provider ? { provider: ran.provider } : {}), ...(ran.model ? { model: ran.model } : {}) } } : {};
+				} catch {
+					return {};
+				}
+			};
 			const roleOfSlot = (name: string): string => name.replace(/-\d+$/, "").toLowerCase();
 			const toolUsageOf = (result: DelegateResult): { readonly reported: boolean; readonly used: boolean } => {
 				try {
@@ -611,6 +622,7 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 					tokens: tokensOfAccount(account),
 					account,
 					...(unreported !== undefined ? { unreported } : {}),
+					...profileRan(result.runId ?? runId),
 					runId: result.runId ?? runId,
 					...(result.profile ? { ranSlot: result.profile } : {}),
 					own: [result.fallback, result.effortNote, result.notice].filter((note): note is string => typeof note === "string" && note !== ""),
@@ -639,6 +651,7 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 						tokens: tokensIn(read),
 						account: accountIn(read),
 						...(unreported !== undefined ? { unreported } : {}),
+						...profileRan(runId),
 						logPath: read.record.logPath,
 					};
 				} catch {
