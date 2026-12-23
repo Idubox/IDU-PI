@@ -466,6 +466,65 @@ test("OpenCode stock capsule: isolates config/plugins/MCPs, preserves real OPENC
 	}
 });
 
+test("OpenCode read-only capsule denies writing and overrides the user's permission; writing keeps it", () => {
+	const sb = makeSandbox();
+	try {
+		const ocCfgDir = join(sb.homeDir, ".config", "opencode");
+		mkdirSync(ocCfgDir, { recursive: true });
+		const userPermission = { "*": "allow", edit: "allow", bash: "allow" };
+		const userMcps = {
+			servers: {
+				codegraph: { type: "local", command: ["codegraph", "serve", "--mcp"] },
+				engram: { type: "local", command: ["engram", "mcp", "--tools=agent"] },
+			},
+		};
+		writeFileSync(join(ocCfgDir, "opencode.json"), JSON.stringify({ permission: userPermission, provider: { nan: { name: "NaN" } }, mcp: userMcps }), "utf8");
+
+		const writing = prepareWorkerCapsule({ harness: "opencode", runId: "run-oc-writing", homeDir: sb.homeDir, iduHome: sb.iduHome });
+		const writingCfg = JSON.parse(readFileSync(writing.mcpConfigPath!, "utf8"));
+		assert.deepEqual(writingCfg.permission, userPermission, "the writing profile keeps the user's permission");
+		assert.equal(writing.envOverrides.OPENCODE_DISABLE_PROJECT_CONFIG, undefined);
+		assert.equal(writing.envOverrides.OPENCODE_CONFIG_CONTENT, undefined);
+
+		const readOnly = prepareWorkerCapsule({
+			harness: "opencode",
+			runId: "run-oc-readonly",
+			allowedMcps: ["codegraph", "engram"],
+			allowEngramWrite: false,
+			readOnly: true,
+			homeDir: sb.homeDir,
+			iduHome: sb.iduHome,
+		});
+		const cfg = JSON.parse(readFileSync(readOnly.mcpConfigPath!, "utf8"));
+		for (const tool of ["*", "edit", "write", "patch", "apply_patch", "multiedit", "bash", "shell", "execute", "subagent", "task", "webfetch", "websearch", "skill", "question"]) {
+			assert.equal(cfg.permission[tool], "deny", `${tool} must be denied`);
+		}
+		for (const tool of ["read", "grep", "glob", "list"]) assert.equal(cfg.permission[tool], "allow", `${tool} must be allowed`);
+		assert.equal(cfg.permission["codegraph_*"], "allow");
+		assert.equal(cfg.permission["engram_*"], "allow");
+		assert.equal(cfg.permission.engram_mem_save, "deny");
+		const keys = Object.keys(cfg.permission);
+		assert.ok(keys.indexOf("engram_*") < keys.indexOf("engram_mem_save"), "Engram writes are denied after the server allow");
+		assert.deepEqual(cfg.agent.build.permission, cfg.permission);
+		assert.equal(readOnly.envOverrides.OPENCODE_DISABLE_PROJECT_CONFIG, "1");
+		const content = JSON.parse(readOnly.envOverrides.OPENCODE_CONFIG_CONTENT);
+		assert.deepEqual(content.permission, cfg.permission);
+		assert.deepEqual(content.agent.build.permission, cfg.permission);
+
+		const spawnEnv = buildWorkerSpawnEnv(
+			{ harness: "opencode", args: ["run", "--standalone"], env: { ...readOnly.envOverrides, IDU_WORKER: "true", IDU_WORKER_ENGRAM_WRITE: "false" } },
+			{},
+			sb.homeDir,
+			sb.iduHome,
+		);
+		const merged = JSON.parse(spawnEnv.OPENCODE_CONFIG_CONTENT || "{}");
+		assert.equal(merged.permission["*"], "deny");
+		assert.equal(merged.tools.engram_mem_save, false);
+	} finally {
+		sb.cleanup();
+	}
+});
+
 test("CommandCode reports partial isolation (fail-closed on S1) and unsupported harnesses fail-closed", () => {
 	const sb = makeSandbox();
 	try {

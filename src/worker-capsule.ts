@@ -7,7 +7,7 @@ import { findPiMcpAdapterPath } from "./cmdline.js";
 import { getIduHome } from "./config-defaults.js";
 import { canonicalHarnessName } from "./session-policy.js";
 import { linkDirWithoutReading, linkFileWithoutReading } from "./poda/terminal/clean-clis.js";
-import { ENGRAM_READ_ONLY_TOOLS_CSV } from "./worker-memory.js";
+import { ENGRAM_READ_ONLY_TOOLS_CSV, ENGRAM_WRITE_TOOLS } from "./worker-memory.js";
 import type { WorkerCapsuleManifest } from "./types.js";
 
 /** MCP server names that must never be exposed inside a delegated worker capsule. */
@@ -58,6 +58,8 @@ export interface PrepareWorkerCapsuleOptions {
 	preserveForResume?: boolean;
 	/** Isolate OpenCode `XDG_DATA_HOME` & `OPENCODE_DB` inside capsule dir so host `auth.json`/`opencode.db` are bypassed. */
 	isolateOpenCodeDataHome?: boolean;
+	/** Profile is read-only: deny every tool that writes or runs commands (currently OpenCode). */
+	readOnly?: boolean;
 	/** Isolate Pi `PI_CODING_AGENT_DIR` inside capsule dir (minimal `settings.json` + sanitized `models.json`, zero `auth.json`/`mcp.json`/`AGENTS.md`). */
 	isolatePiAgentDir?: boolean;
 	/** Dedicated authorized Pi `--session-dir` / `PI_CODING_AGENT_SESSION_DIR` kept separate from temporary `PI_CODING_AGENT_DIR` capsule. */
@@ -214,6 +216,39 @@ function findCaseInsensitiveKey(
 	if (Object.prototype.hasOwnProperty.call(map, target)) return target;
 	const lower = target.toLowerCase();
 	return Object.keys(map).find((k) => k.toLowerCase() === lower);
+}
+
+const OPENCODE_READ_TOOLS = ["read", "glob", "grep", "list"] as const;
+
+/**
+ * Deny-by-default permission map for a read-only OpenCode worker. OpenCode
+ * evaluates the last matching rule, so read tools and handed-over MCP servers
+ * are allowed after the default deny, and Engram writes stay denied last.
+ */
+function openCodeReadOnlyPermission(serverNames: readonly string[]): Record<string, string> {
+	const permission: Record<string, string> = {
+		"*": "deny",
+		edit: "deny",
+		write: "deny",
+		patch: "deny",
+		apply_patch: "deny",
+		multiedit: "deny",
+		bash: "deny",
+		shell: "deny",
+		execute: "deny",
+		subagent: "deny",
+		task: "deny",
+		webfetch: "deny",
+		websearch: "deny",
+		skill: "deny",
+		question: "deny",
+	};
+	for (const tool of OPENCODE_READ_TOOLS) permission[tool] = "allow";
+	for (const name of serverNames) permission[`${name}_*`] = "allow";
+	if (serverNames.some((name) => name.toLowerCase() === "engram")) {
+		for (const tool of ENGRAM_WRITE_TOOLS) permission[`engram_${tool}`] = "deny";
+	}
+	return permission;
 }
 
 function isEngramName(name: string): boolean {
@@ -1459,6 +1494,13 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 				sanitized.mcp = { servers: selectedServers };
 			}
 
+			const readOnlyPermission = options.readOnly ? openCodeReadOnlyPermission(Object.keys(selectedServers)) : null;
+			if (readOnlyPermission) {
+				// Overwrite any permission/agent key copied from the user's global config.
+				sanitized.permission = readOnlyPermission;
+				sanitized.agent = { build: { permission: readOnlyPermission } };
+			}
+
 			const isolatedCfgPath = join(ocCfgDir, "opencode.json");
 			writeFileSync(isolatedCfgPath, JSON.stringify(sanitized, null, 2), "utf8");
 
@@ -1483,11 +1525,22 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 				OPENCODE_DB: isolateDataHome
 					? join(isolatedOpenCodeDataDir, "opencode.db")
 					: join(homeDir, ".local", "share", "opencode", "opencode.db"),
+				...(readOnlyPermission
+					? {
+							// A hostile project config/agent/plugin in the folder must not weaken the worker.
+							OPENCODE_DISABLE_PROJECT_CONFIG: "1",
+							// Loads after project and user config, and replaces any inherited content.
+							OPENCODE_CONFIG_CONTENT: JSON.stringify({
+								permission: readOnlyPermission,
+								agent: { build: { permission: readOnlyPermission } },
+							}),
+						}
+					: {}),
 			};
 			const configHash = computeConfigHash({
 				harness,
 				mode,
-				flags: ["--standalone", "--agent", "build"],
+				flags: ["--standalone", "--agent", "build", ...(options.readOnly ? ["read-only"] : [])],
 				sanitized,
 			});
 

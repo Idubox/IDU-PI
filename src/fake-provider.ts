@@ -19,7 +19,7 @@ export interface FakeUsage {
 export type FakeAnswer =
 	| { readonly kind: "text"; readonly text: string; readonly usage: FakeUsage }
 	/** Calls the first tool offered whose name matches; its arguments are filled from the tool's own schema. */
-	| { readonly kind: "tool"; readonly tools: readonly RegExp[]; readonly file: string; /** Writes this text in the file instead of reading it. */ readonly write?: string; readonly usage: FakeUsage }
+	| { readonly kind: "tool"; readonly tools: readonly RegExp[]; readonly file: string; /** Writes this text in the file instead of reading it. */ readonly write?: string; /** Codex code mode: call apply_patch with this patch instead of the shell. */ readonly patch?: { readonly path: string; readonly text: string }; readonly usage: FakeUsage }
 	/** Never answers: to see whether the CLI can be stopped. */
 	| { readonly kind: "hang" };
 
@@ -83,6 +83,13 @@ function offeredTools(body: Record<string, unknown>): OfferedTool[] {
 /** JavaScript for Codex's code-mode `exec` tool that runs one shell command and returns its output. */
 function execSourceFor(command: string): string {
 	return `const r = await tools.exec_command({ cmd: ${JSON.stringify(command)} });\ntext(r.output);`;
+}
+
+/** JavaScript for Codex's code-mode `exec` tool that calls its nested apply_patch tool. */
+function applyPatchSourceFor(patch: { readonly path: string; readonly text: string }): string {
+	const lines = patch.text.split("\n").map((line) => `+${line}`).join("\n");
+	const body = `*** Begin Patch\n*** Add File: ${patch.path}\n${lines}\n*** End Patch`;
+	return `const r = await tools.apply_patch(${JSON.stringify(body)});\ntext(r);`;
 }
 
 function shellCommand(file: string, text?: string): string {
@@ -250,8 +257,9 @@ export async function startFakeProvider(): Promise<FakeProvider> {
 			if (tool) {
 				reply = { text: null, call: { id: `call_${serial}`, name: tool.name, args: JSON.stringify(toolArguments(tool.schema, answer.file, answer.write)) }, usage: answer.usage };
 			} else if (exec) {
-				// Codex's code mode: the only visible tool is custom exec, whose script calls the nested shell.
-				reply = { text: null, call: { id: `call_${serial}`, name: exec.name, args: execSourceFor(shellCommand(answer.file, answer.write)), custom: true }, usage: answer.usage };
+				// Codex's code mode: the only visible tool is custom exec, whose script calls a nested tool.
+				const script = answer.patch ? applyPatchSourceFor(answer.patch) : execSourceFor(shellCommand(answer.file, answer.write));
+				reply = { text: null, call: { id: `call_${serial}`, name: exec.name, args: script, custom: true }, usage: answer.usage };
 			} else {
 				reply = { text: "that tool was not offered", call: null, usage: answer.usage };
 			}

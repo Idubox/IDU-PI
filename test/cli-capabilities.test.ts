@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +19,7 @@ interface Faults {
 	readonly doublesInput?: boolean;
 	readonly noSessionHeader?: boolean;
 	readonly writesReadOnly?: boolean;
+	readonly cannotReadWhenReadOnly?: boolean;
 }
 
 /** A small CLI with Pi's flags and events: it talks to the provider of its models.json, runs its tools and keeps its conversations. */
@@ -41,7 +43,7 @@ if (faults.loadsOwnInstructions) saved.messages.push({ role: "system", content: 
 saved.messages.push({ role: "user", content: after("-p") });
 const readOnly = args.includes("--tools") && !faults.writesReadOnly;
 const tool = (name, extra) => ({ type: "function", function: { name, parameters: { type: "object", properties: { path: { type: "string" }, ...extra }, required: ["path", ...Object.keys(extra)] } } });
-const tools = [tool("read", {}), ...(readOnly ? [] : [tool("write", { content: { type: "string" } })])];
+const tools = [...(faults.cannotReadWhenReadOnly && args.includes("--tools") ? [] : [tool("read", {})]), ...(readOnly ? [] : [tool("write", { content: { type: "string" } })])];
 const say = (event) => console.log(JSON.stringify(event));
 say({ type: "session", id });
 for (;;) {
@@ -84,7 +86,7 @@ test("a CLI that does all PODA needs passes every local check", async () => {
 	try {
 		const report = await checkCliCapabilities("pi", { command: fakePi(dir) });
 		assert.deepEqual(failedChecks(report), []);
-		assert.deepEqual(states(report), { start: "ok", answer: "ok", tools: "ok", resume: "ok", readonly: "ok", stop: "ok", tokens: "ok", cost: "ok", session: "ok", isolation: "ok" });
+		assert.deepEqual(states(report), { start: "ok", answer: "ok", tools: "ok", resume: "ok", read: "ok", readonly: "ok", stop: "ok", tokens: "ok", cost: "ok", session: "ok", isolation: "ok" });
 	} finally {
 		cleanup();
 	}
@@ -94,6 +96,7 @@ test("each fault is found by its own check, and only the unsafe ones stop the CL
 	const cases: Array<[Faults, string[], string[]]> = [
 		[{ loadsOwnInstructions: true }, ["isolation"], ["isolation"]],
 		[{ writesReadOnly: true }, ["readonly"], ["readonly"]],
+		[{ cannotReadWhenReadOnly: true }, ["read"], []],
 		[{ noSessionHeader: true }, ["session"], []],
 		[{ doublesInput: true }, ["tokens"], []],
 	];
@@ -197,6 +200,21 @@ test("an unsafe version is stopped every time without being tried again; one wit
 	} finally {
 		cleanup();
 	}
+});
+
+test("the installed OpenCode keeps a read-only worker read-only and reading in a hostile project", async (t) => {
+	const probe = spawnSync(process.platform === "win32" ? "where" : "which", ["opencode"], { encoding: "utf8", windowsHide: true });
+	if (probe.status !== 0) {
+		t.skip("opencode CLI not installed on this runner");
+		return;
+	}
+	const report = await checkCliCapabilities("opencode");
+	const byId = new Map(report.checks.map((check) => [check.id, check]));
+	assert.equal(byId.get("read")?.state, "ok", JSON.stringify(report.checks));
+	assert.equal(byId.get("readonly")?.state, "ok", JSON.stringify(report.checks));
+	assert.equal(byId.get("isolation")?.state, "ok", JSON.stringify(report.checks));
+	assert.equal(byId.get("mcp")?.state, "ok", JSON.stringify(report.checks));
+	assert.deepEqual(blockingChecks(report), []);
 });
 
 test("figures that this version gives wrong are left unknown, and only those", () => {

@@ -297,15 +297,16 @@ export function buildWorkerArgs(
 		}
 
 		case "opencode": {
+			const readOnly = !hasWorkspacePermissions(profile);
 			const autoArgs = hasWorkspacePermissions(profile) ? ["--auto"] : [];
 			args.push("run", "--format", "json", ...autoArgs);
-			if (!sessionOptions.allowEngramWrite || sessionOptions.stock) {
+			if (!sessionOptions.allowEngramWrite || sessionOptions.stock || readOnly) {
 				// OpenCode v2 defaults to attaching to the shared background service
 				// (`opencode service`), which ignores worker-scoped OPENCODE_CONFIG_CONTENT,
 				// OPENCODE_CONFIG, and PATH overrides. `--standalone` isolates the worker's private server.
 				args.push("--standalone");
 			}
-			if (sessionOptions.stock) {
+			if (sessionOptions.stock || readOnly) {
 				args.push("--agent", "build");
 			}
 			if (profile.model) {

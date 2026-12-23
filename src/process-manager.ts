@@ -511,12 +511,12 @@ export class CrossCliProcessManager {
 		const allowEngramWrite = request.allowEngramWrite === true;
 		const canonicalHarness = canonicalHarnessName(profile.harness.trim().toLowerCase());
 		let baseTask = request.task;
-		// For shell-less read-only workers (`pi` / `gentle-shell`), auto-inject
+		// For shell-less read-only workers (`pi` / `gentle-shell` / `opencode`), auto-inject
 		// compact host-side git metadata ($0) when the task mentions git/commits
 		// so they never burn 500k+ tokens manually parsing `.git/logs/HEAD`.
 		if (
 			profile.permissions !== "workspace" &&
-			(canonicalHarness === "pi" || canonicalHarness === "gentle-shell") &&
+			(canonicalHarness === "pi" || canonicalHarness === "gentle-shell" || canonicalHarness === "opencode") &&
 			!baseTask.includes("Git Context (host-provided") &&
 			/\b(?:commit|merge|diff|branch|rama|git\s+show|[0-9a-f]{7,40})\b/i.test(baseTask)
 		) {
@@ -542,6 +542,7 @@ export class CrossCliProcessManager {
 				runId,
 				allowedMcps: request.allowedMcps,
 				allowEngramWrite,
+				readOnly: profile.permissions !== "workspace",
 				...(extraMcps ? { extraMcps } : {}),
 			});
 			if (capsule.manifest.isolation === "unsupported") {
