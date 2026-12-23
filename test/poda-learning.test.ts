@@ -127,7 +127,7 @@ test("learning: an audit after work in the same screen counts its problems again
 	await finish();
 	await work;
 	await new Promise((resume) => setTimeout(resume, 5));
-	const audit = callDelegateTool({ need: "audita el cambio del botón", agent: "audit-1" }, options);
+	const audit = callDelegateTool({ need: "audita el botón", agent: "audit-1" }, options);
 	await finish();
 	const answer = say(await audit);
 	const worked = records.find((record) => record.slot === "work-1")!;
@@ -492,14 +492,14 @@ test("learning: the 5/8/7 audits attribute by cited files and keep the other 15 
 		await finish();
 		return say(await pending);
 	};
-	const first = await audit("audita el cambio del boton");
+	const first = await audit("audita el boton");
 	assert.match(first, /\nPODA: 5 problems reported in the work of work-1 \(run IDU-w1\); counted against it\./);
 	const firstRecord = records.at(-1)!;
 	assert.deepEqual([firstRecord.audited, firstRecord.defects, firstRecord.attributed], ["IDU-w1", 5, { "IDU-w1": 5 }]);
-	const second = await audit("audita el segundo cambio");
+	const second = await audit("audita el segundo boton");
 	assert.match(second, /\nPODA: 8 problems could not be attributed to any run; name the runId in the request to attribute them\./);
 	assert.deepEqual([records.at(-1)!.unattributed, records.at(-1)!.audited], [8, undefined]);
-	const third = await audit("audita el tercer cambio");
+	const third = await audit("audita el tercer boton");
 	assert.match(third, /\nPODA: 7 problems could not be attributed to any run; name the runId in the request to attribute them\./);
 	assert.deepEqual([records.at(-1)!.unattributed, [...(records.at(-1)!.unattributedSlots ?? [])].sort()], [7, ["work-2", "work-3"]]);
 	const history = [...past, ...records];

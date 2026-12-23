@@ -4,7 +4,7 @@
  * starts, moves or allows anything. The orchestrator is told, and decides.
  */
 import type { ArmarioRecord } from "./armario.js";
-import { outcomeOf, type PodaDelegationLabel, type PodaDelegationRecord, type PodaRunOutcome, type PodaShadowChoice } from "./delegations.js";
+import { outcomeOf, type PodaAuditVerdict, type PodaDelegationLabel, type PodaDelegationRecord, type PodaRunOutcome, type PodaShadowChoice } from "./delegations.js";
 import { accountWork } from "./token-accounting.js";
 
 export { readPodaDelegations } from "./delegations.js";
@@ -144,6 +144,26 @@ const UNSEEN = /\b(?:could(?: not|n['’]t)|can(?:not|['’]t)|unable to|did(?: 
 /** Whether an audit is evidence that the work is right: no problem reported, said so in words, and nothing left unseen. */
 export function saysClean(text: string): boolean {
 	return countDefects(text) === 0 && !UNSEEN.test(text) && text.split(/\r?\n/).some((line) => CLEAN.test(line.replace(LEAD, "")));
+}
+
+/** An audit that says it could not be done, at the start of a line: a review may also speak of blocked audits. */
+const BLOCKED = /^(?:(?:verdict|veredicto)\W+)?(?:the |la )?(?:auditoría|auditoria|revisión|audit|review)(?:\s+(?:está|queda|is|was))?\s+(?:bloqueada|blocked)(?!\p{L})/iu;
+const NO_EVIDENCE = /evidencia suficiente para (?:emitir|dar|concluir)|(?:insufficient|not enough) evidence (?:to|for a) (?:verdict|give|reach|issue|conclude)/iu;
+const saysBlocked = (text: string): boolean => NO_EVIDENCE.test(text) || text.split(/\r?\n/).some((line) => BLOCKED.test(line.replace(LEAD, "")));
+
+/** Verdicts that say nothing of whether the work is right. */
+const UNPROVEN: ReadonlySet<PodaAuditVerdict> = new Set<PodaAuditVerdict>(["partial", "inconclusive", "blocked"]);
+
+/**
+ * What came of an audit, for the record. `coverage` is how much of the changes PODA gave it, or null when it was not about
+ * changes: of those only a block is said, because nothing else can be told. Only `clean` may verify work.
+ */
+export function auditVerdict(text: string, finished: boolean, coverage: "full" | "partial" | "none" | null): PodaAuditVerdict | null {
+	if (countDefects(text) > 0) return coverage === null ? null : "defects";
+	if (saysBlocked(text)) return "blocked";
+	if (coverage === null) return null;
+	if (!finished || coverage === "none" || !saysClean(text)) return "inconclusive";
+	return coverage === "full" ? "clean" : "partial";
 }
 
 /** The screen of a delegation: its parent without the turn. */
@@ -746,11 +766,14 @@ export function learningSummary(history: readonly PodaDelegationRecord[], nowMs:
 	const [notStarted, stopped, unknown] = [ended("not_started"), ended("stopped"), ended("unknown")];
 	const checked = verifiedRuns(history);
 	const verified = sent.filter((record) => record.runId && checked.has(record.runId)).length;
-	const held = lately.filter((record) => record.kind === "held");
+	// An audit PODA did not start because it had no changes to give was not answered by PODA either.
+	const held = lately.filter((record) => record.kind === "held" && !record.verdict);
+	const unproven = lately.filter((record) => record.verdict && UNPROVEN.has(record.verdict));
+	const notStartedAudits = unproven.filter((record) => record.kind === "held").length;
 	const count = (label: PodaDelegationLabel): number => lately.filter((record) => record.labels.includes(label)).length;
 	const repeats = held.filter((record) => record.labels.includes("repeat")).length;
 	const recalls = held.filter((record) => record.labels.includes("recall")).length;
-	const audits = lately.filter((record) => record.audited || record.attributed || record.unattributed || record.orchestrator);
+	const audits = lately.filter((record) => !unproven.includes(record) && (record.audited || record.attributed || record.unattributed || record.orchestrator));
 	const fromOrchestrator = audits.reduce((sum, record) => sum + (record.orchestrator ?? 0), 0);
 	// Several audits of the same work count the most any one of them found, as for each agent.
 	const found = [...defectsByRun(audits).values()].reduce((sum, value) => sum + value, 0);
@@ -767,6 +790,7 @@ export function learningSummary(history: readonly PodaDelegationRecord[], nowMs:
 		`· ${count("rerouted")} pasaron a otro agente porque el elegido no tenía cuota o estaba bloqueado.`,
 		`· ${count("overconsumed")} gastaron ${OVERCONSUMED_RATIO} veces o más de lo usual en su rol (pellizco): se anota, no cuenta contra el agente.`,
 		`· ${audits.length} auditorías revisaron trabajo de agentes y encontraron ${found + unattributedFound + fromOrchestrator} problemas${unattributedFound ? `, ${unattributedFound} sin atribuir` : ""}${fromOrchestrator ? `, ${fromOrchestrator} del orquestador` : ""}; ${verified} trabajos quedaron verificados.`,
+		...(unproven.length ? [`· ${unproven.length} auditorías no prueban nada: ${unproven.length - notStartedAudits} bloqueadas, inconclusas o parciales y ${notStartedAudits} que no se lanzaron porque PODA no podía darles los cambios.`] : []),
 		`· ${corrections.size} veces dijiste que el resultado de un turno estaba mal; ${blamed} se pudieron atribuir a un agente.`,
 	];
 	const known = agentStandings(history, nowMs);

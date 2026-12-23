@@ -18,8 +18,8 @@ import { resolveWorkerMcpLaunch, takesExtraMcps } from "../../worker-capsule.js"
 import { MEMORIA_SERVER, memoriaLaunch } from "../memory/memoria-launch.js";
 import { filePodaProjectMemory } from "./project-memory.js";
 import { asksAboutConversations, recallText, wantsRecall, type PodaRememberedSession } from "./recall.js";
-import { cleanNotes, filePodaDelegationLedger, needHash, needKey, outcomeOf, podaLearningDir, wordHashes, type PodaDelegationLabel, type PodaDelegationLedger, type PodaDelegationRecord, type PodaShadowChoice, type PodaStoppedBy } from "./delegations.js";
-import { agentStandings, attributeDefects, auditedRun, bestByRole, countDefects, overconsumption, couldBeEven, roleOf, saysClean, screenOf, shadowChoice, shortTokens, spentBy, standingNote, usualSpend, type PodaAgentStanding } from "./learning.js";
+import { cleanNotes, filePodaDelegationLedger, needHash, needKey, outcomeOf, podaLearningDir, wordHashes, type PodaAuditVerdict, type PodaDelegationLabel, type PodaDelegationLedger, type PodaDelegationRecord, type PodaShadowChoice, type PodaStoppedBy } from "./delegations.js";
+import { agentStandings, attributeDefects, auditedRun, auditVerdict, bestByRole, countDefects, overconsumption, couldBeEven, roleOf, saysClean, screenOf, shadowChoice, shortTokens, spentBy, standingNote, usualSpend, type PodaAgentStanding } from "./learning.js";
 import { PodaLineBuffer } from "./process-kill.js";
 import { idupiAgentPort, type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, type PodaAgentReply, type PodaArmarioTool, type PodaStopOutcome, resolvePodaAgent } from "./agents.js";
 import { within } from "./run-stop.js";
@@ -34,6 +34,7 @@ import { restoreParentEnv } from "./parent-env.js";
 import { accountWork, formatTokenAccount, type TokenAccount } from "./token-accounting.js";
 import { accountOfAgent, checkAccountLimit, measureDelegation, orchestratorAccountFromEnv, quotaAccountLines, QUOTA_LIST_TIMEOUT_MS, readAccountQuota, type QuotaReaderDeps } from "./limits.js";
 import { MANOS_ACTIONS, containedPath, manosEnabled, runManosAction, testInProgress } from "./manos.js";
+import { auditEvidence, type AuditEvidence } from "./audit-evidence.js";
 import { predictFiles, type PredictedFile } from "./need-prediction.js";
 import { addMochilaItem, readMochila, removeMochilaItem } from "./mochila.js";
 
@@ -1623,10 +1624,17 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	const askedSkills = [...new Set(((input.skills as string[] | undefined) ?? []).map((name) => name.trim()))];
 	const found = resolvePodaAgent(agentRef, agents);
 	if ("error" in found) return text(`${found.error}\n\n${agentTable(agents)}`, true);
+	// An audit of changes gets them from PODA. When there are none to give, that is said now, before anything is spent.
+	const prepared = roleOf(found.agent.slot) === "audit" ? auditEvidence({ workingDir: options.workingDir, need, files: inside as string[], history: pastOf(options), parent: options.parent, used: need.length + handoffContext.length }) : null;
+	if (prepared?.kind === "blocked") {
+		ledger.record({ ...base(found.agent.slot, []), kind: "held", verdict: "blocked" });
+		return text(`Audit not started, and nothing was spent: ${prepared.reason}`, true);
+	}
+	const evidence = prepared?.kind === "ready" ? prepared : null;
 	// The profile that counts is the one that will really run: idu-pi may send this task to another fleet, where the same slot can write.
 	let canWrite = found.agent.canWrite;
 	const floorFleet = floorOf(options) === "critico" ? "critico" : undefined;
-	const final = options.port.resolveProfile?.({ slot: found.agent.slot, task: need, files: inside as string[], ...(floorFleet ? { fleet: floorFleet } : {}), workingDir: options.workingDir });
+	const final = options.port.resolveProfile?.({ slot: found.agent.slot, task: evidence ? `${need}\n\n${evidence.text}` : need, files: inside as string[], ...(floorFleet ? { fleet: floorFleet } : {}), workingDir: options.workingDir });
 	if (final) {
 		if ("error" in final) return text(final.error, true);
 		canWrite = final.canWrite;
@@ -1679,9 +1687,9 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	// The same request to an agent that reads, sent this turn: its answer, without starting another. Copies sent together all
 	// wait for the one that runs and get its answer; when none did, the first copy sent after the answer gets it too. The copy
 	// after that was sent on purpose, and goes.
-	// The same request is the one that would give the same answer: same agent, context, files, budget and things handed over.
+	// The same request is the one that would give the same answer: same agent, context, files, changes to review, budget and things handed over.
 	const names = (list: readonly string[]): string[] => list.map((name) => name.toLowerCase()).sort();
-	const key = JSON.stringify([needKey(need), found.agent.slot, handoffContext, [...(inside as string[])].sort(), names(canonicalAsked), names(canonicalSkills), maxSeconds ?? null]);
+	const key = JSON.stringify([needKey(need), found.agent.slot, handoffContext, [...(inside as string[])].sort(), names(canonicalAsked), names(canonicalSkills), maxSeconds ?? null, evidence ? createHash("sha256").update(evidence.text).digest("hex") : null]);
 	const earlier = canWrite ? undefined : options.answered?.get(key);
 	const reusable = earlier && (earlier.run.finished ? earlier.run.finished.isError !== true && !earlier.servedAgain : !earlier.run.stopping);
 	if (earlier && reusable) {
@@ -1730,6 +1738,7 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 		found: found.agent,
 		need: handoffContext ? `[Context]\n${handoffContext}\n\n[Task]\n${need}` : need,
 		...(guessSuffix ? { guessSuffix } : {}),
+		...(evidence ? { evidence } : {}),
 		inside: inside as string[],
 		choice,
 		tool,
@@ -1781,6 +1790,13 @@ function startRun(params: Omit<Parameters<typeof runAgent>[0], "run">): Delegate
 	return run;
 }
 
+/** What the orchestrator is told of an audit that proves nothing, so that it is not taken for a good one. */
+const VERDICT_NOTES: Partial<Record<PodaAuditVerdict, string>> = {
+	blocked: "this audit could not review the changes: recorded as blocked, it verifies nothing.",
+	inconclusive: "this audit is inconclusive (it left something unchecked, or did not say that it found no problem): it verifies nothing.",
+	partial: "no problem in what it was shown, but part of the changes was not: recorded as partial, it does not verify the work.",
+};
+
 /**
  * What one finished run teaches against the record: whether it spent far more than its kind usually does, and, for an audit,
  * how many problems it found in the last work done in this screen. Said to the orchestrator and kept. Never throws.
@@ -1795,6 +1811,8 @@ function learnFromPast(params: {
 	readonly writerBusy: boolean;
 	/** Whether it finished its task: half an audit verifies nothing. */
 	readonly finished: boolean;
+	/** What came of an audit of changes, when it was one. */
+	readonly verdict: PodaAuditVerdict | null;
 }): { labels: PodaDelegationLabel[]; lines: string[]; fields: Partial<PodaDelegationRecord> } {
 	const labels: PodaDelegationLabel[] = [];
 	const lines: string[] = [];
@@ -1818,10 +1836,11 @@ function learnFromPast(params: {
 			const defects = countDefects(reply.text);
 			const work = auditedRun(past, params.options.parent, params.startedMs, params.need, params.writerBusy);
 			if (defects === 0) {
-				if (work?.runId) {
+				// An audit that was blocked judged nothing: the work is still to be audited.
+				if (work?.runId && params.verdict !== "blocked") {
 					fields.audited = work.runId;
 					fields.defects = 0;
-					if (params.finished && saysClean(reply.text)) fields.clean = true;
+					if (params.finished && (params.verdict ?? "clean") === "clean" && saysClean(reply.text)) fields.clean = true;
 				}
 			} else {
 				const split = attributeDefects(past, params.options.parent, params.startedMs, params.need, reply.text, params.writerBusy);
@@ -1922,6 +1941,8 @@ async function runAgent(params: {
 	readonly maxSeconds?: number;
 	/** One short line with the files PODA predicts, appended to the task sent to the agent. */
 	readonly guessSuffix?: string;
+	/** For an audit of changes: what PODA read of them, sent after the request. */
+	readonly evidence?: Extract<AuditEvidence, { kind: "ready" }>;
 	readonly record: (fields: { readonly labels: PodaDelegationLabel[]; readonly run: Partial<PodaDelegationRecord> }) => void;
 	readonly unstarted: () => void;
 	readonly signal?: AbortSignal;
@@ -1942,6 +1963,11 @@ async function runAgent(params: {
 	// As idu-pi resolved it: where the run may write and the slot's own profile may not, no agent of the list is like it.
 	const shadow = shadowStart({ options, agents: params.agents, agent: { slot: agent.slot, canWrite: params.writes }, byRole: params.byRole });
 	const workBefore = params.writes ? workSnapshot(options.workingDir) : null;
+	/** Of the files a run changed, those that already had uncommitted changes when it started. */
+	const dirtyOf = (changed: readonly string[]): { dirty?: string[] } => {
+		const dirty = changed.filter((path) => workBefore?.has(path));
+		return dirty.length > 0 ? { dirty } : {};
+	};
 	const writerAtStart = (options.writing?.count ?? 0) > 0;
 	const busy = options.busy;
 	busy?.set(agent.slot, (busy.get(agent.slot) ?? 0) + 1);
@@ -2036,7 +2062,7 @@ async function runAgent(params: {
 		return beforeStartFail(params.signal?.aborted ? "Cancelled before it started." : "The orchestrator is gone: nothing was started.");
 	}
 	if (params.writes && testInProgress(options)) return beforeStartFail("A test is running right now: start the agent when it finishes.");
-	const sendText = `${need}${params.guessSuffix ?? ""}`;
+	const sendText = `${need}${params.evidence ? `\n\n${params.evidence.text}` : ""}${params.guessSuffix ?? ""}`;
 
 	let call: PodaAgentCall;
 	try {
@@ -2178,6 +2204,9 @@ async function runAgent(params: {
 				// Without its log nothing is inferred from the absence of tool calls.
 			}
 		}
+		// An audit that could not see the changes did not do its task, however well it ended.
+		const verdict = !cut && reply.ok && roleOf(ranSlot) === "audit" ? auditVerdict(reply.text, ended === "finished", params.evidence?.coverage ?? null) : null;
+		if (verdict === "blocked" && ended === "finished") ended = "incomplete";
 		const stoppedBy = ended !== "stopped" ? undefined : run.stoppedByUser ? "user" : run.stopping ? STOPPED_BY[run.stopping] : undefined;
 		// idu-pi could not start it: nothing worked, so the turn keeps its place and the note is still to be said.
 		if (!reply.ok && !reply.runId && outcome !== "unconfirmed") params.unstarted();
@@ -2189,7 +2218,9 @@ async function runAgent(params: {
 		if (limitNote) head += `
 PODA: ${limitNote}.`;
 		for (const note of notes) head += `\nidu-pi: ${note}`;
-		const learnedHere = learnFromPast({ options, agent, reply, startedMs, need, writerBusy: params.writerBusy, finished: ended === "finished" });
+		const learnedHere = learnFromPast({ options, agent, reply, startedMs, need, writerBusy: params.writerBusy, finished: ended === "finished", verdict });
+		if (params.evidence) head += `\nPODA: ${params.evidence.note}.`;
+		if (verdict && VERDICT_NOTES[verdict]) head += `\nPODA: ${VERDICT_NOTES[verdict]}`;
 		labels.push(...learnedHere.labels);
 		for (const line of learnedHere.lines) head += `\nPODA: ${line}`;
 		let preReadLog: string | null = null;
@@ -2256,9 +2287,10 @@ PODA: ${limitNote}.`;
 				delivered: reply.delivered ?? [],
 				notes,
 				wrote: params.writes,
-				...(changed !== undefined ? { changed } : {}),
+				...(changed !== undefined ? { changed, ...dirtyOf(changed) } : {}),
 				...(params.writes ? { exclusive } : {}),
 				...learnedHere.fields,
+				...(verdict ? { verdict } : {}),
 				...(shadowPick ? { shadow: shadowPick } : {}),
 			},
 		});
@@ -2282,7 +2314,7 @@ PODA: ${limitNote}.`;
 				ok: false,
 				outcome: "unknown",
 				wrote: params.writes,
-				...(changed !== undefined ? { changed } : {}),
+				...(changed !== undefined ? { changed, ...dirtyOf(changed) } : {}),
 				...(params.writes ? { exclusive } : {}),
 				...(shadowPick ? { shadow: shadowPick } : {}),
 			},

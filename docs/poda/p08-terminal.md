@@ -152,6 +152,15 @@ status, duration and only failures or the last 40 lines, redacted and capped at 
 the user. Every direct edit and test appears in the screen activity and in the delegation ledger as `direct`, never as a
 delegation or an agent run; an audit that later cites a directly edited file counts the problem on the orchestrator, not an agent.
 
+**Audits of changes.** When the request to an `audit-*` agent speaks of changes, a diff or a commit, PODA reads them from git itself and
+sends them after the request: many read-only auditors cannot run git, and finding that out costs a whole run. It takes the commits or
+the range that the request names, or else what is not committed, new files included. Files that `edit` refuses are named and never
+shown, ignored files do not appear and secrets are taken out. By its own record of the screen PODA tells the changes of this task from
+earlier ones: those are left out and named, unless `files` names them, and a file with both is marked as such. With nothing to hand
+over, or more than fits in one request (24,000 characters on Windows, where the task travels in the command line), nobody is started
+and the answer says what to do. The record keeps a `verdict`: `clean`, `defects`, `partial`, `inconclusive` or `blocked`; only `clean`
+verifies work. Details, limits and measurements: [compact-edits-and-audit-evidence.md](compact-edits-and-audit-evidence.md).
+
 ## The screen
 
 - **Mouse.** The screen takes the mouse, as Pi does in full screen. Dragging selects text inside one window only (the conversation, the

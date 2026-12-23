@@ -487,6 +487,8 @@ interface DirectEdit {
 
 interface DirectState {
 	readonly history: DirectEdit[];
+	/** Files edited in this turn, and whether each had uncommitted changes before its first edit. */
+	readonly dirty: Map<string, boolean>;
 }
 
 const STATES = new WeakMap<object, DirectState>();
@@ -494,7 +496,7 @@ const STATES = new WeakMap<object, DirectState>();
 function stateOf(options: PodaDirectOptions): DirectState {
 	let state = STATES.get(options);
 	if (!state) {
-		state = { history: [] };
+		state = { history: [], dirty: new Map() };
 		STATES.set(options, state);
 	}
 	return state;
@@ -530,9 +532,19 @@ function writerBusy(options: PodaDirectOptions): boolean {
 	return [...busy.entries()].some(([slot, count]) => count > 0 && agents.some((agent) => agent.slot === slot && agent.canWrite));
 }
 
+/** Whether a file has uncommitted changes now. Without git, or when it does not answer, nothing is claimed. */
+function hasUncommitted(workingDir: string, rel: string): boolean {
+	try {
+		const out = execFileSync("git", ["--literal-pathspecs", "status", "--porcelain=v1", "--ignore-submodules=dirty", "--", rel], { cwd: workingDir, env: safeGitEnv(workingDir), encoding: "utf8", timeout: 3_000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+		return out.trim() !== "";
+	} catch {
+		return false;
+	}
+}
+
 function recordDirect(
 	options: PodaDirectOptions,
-	fields: { readonly direct: "edit" | "undo" | "test"; readonly ok: boolean; readonly file?: string; readonly testName?: string; readonly durationMs?: number },
+	fields: { readonly direct: "edit" | "undo" | "test"; readonly ok: boolean; readonly file?: string; readonly dirty?: boolean; readonly testName?: string; readonly durationMs?: number },
 ): void {
 	try {
 		options.ledger?.record({
@@ -548,7 +560,7 @@ function recordDirect(
 			labels: [],
 			direct: fields.direct,
 			ok: fields.ok,
-			...(fields.file ? { file: fields.file, changed: [fields.file], wrote: true } : {}),
+			...(fields.file ? { file: fields.file, changed: [fields.file], wrote: true, ...(fields.dirty ? { dirty: [fields.file] } : {}) } : {}),
 			...(fields.testName ? { testName: fields.testName } : {}),
 			...(fields.durationMs !== undefined ? { durationMs: fields.durationMs } : {}),
 		});
@@ -678,6 +690,8 @@ async function directEdit(input: Record<string, unknown>, options: PodaDirectOpt
 	if (seemsSecret(rel, replacement)) return fail("The new text looks like it contains a secret: not written.");
 	// No quota of edits or lines: stopping in the middle of a change leaves the project broken. What protects it is above.
 	const state = stateOf(options);
+	// Asked before the file is read, so that nothing slow stands between checking it and writing it.
+	if (!state.dirty.has(rel)) state.dirty.set(rel, hasUncommitted(options.workingDir, rel));
 
 	let beforeRaw: Buffer | null = null;
 	let afterRaw: Buffer;
@@ -737,7 +751,7 @@ async function directEdit(input: Record<string, unknown>, options: PodaDirectOpt
 		return fail(`Could not write ${rel}: ${err instanceof Error ? err.message : String(err)}`);
 	}
 	state.history.push({ target, rel, before: beforeRaw, after: afterRaw });
-	recordDirect(options, { direct: "edit", ok: true, file: rel });
+	recordDirect(options, { direct: "edit", ok: true, file: rel, ...(state.dirty.get(rel) ? { dirty: true } : {}) });
 	const warning = basename(rel).toLowerCase() === "package.json" ? "\nNote: package.json changed; /pruebas approvals of its scripts may need approving again." : "";
 	return okay(`${editedLine(rel, textBefore, old, replacement)}${warning}`);
 }

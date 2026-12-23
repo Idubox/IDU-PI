@@ -42,6 +42,8 @@ export type PodaRunOutcome = "not_started" | "incomplete" | "finished" | "failed
 /** Who stopped a run: the user from the screen, the orchestrator, its `maxSeconds`, or the end of the turn. */
 export type PodaStoppedBy = "user" | "orchestrator" | "budget" | "turn_end";
 
+export type PodaAuditVerdict = "clean" | "defects" | "partial" | "inconclusive" | "blocked";
+
 export interface PodaDelegationRecord {
 	readonly v: 1;
 	readonly at: string;
@@ -95,6 +97,8 @@ export interface PodaDelegationRecord {
 	readonly wrote?: boolean;
 	/** Files that changed while this run worked, relative to the project, when it could write and git was readable. */
 	readonly changed?: readonly string[];
+	/** Those of `changed` that already had uncommitted changes before this work touched them: not all of their diff is its own. */
+	readonly dirty?: readonly string[];
 	/** False when another agent that writes overlapped it in time. */
 	readonly exclusive?: boolean;
 	/** For an audit: the run of the work it reviewed, and the problems it reported in it. */
@@ -109,6 +113,12 @@ export interface PodaDelegationRecord {
 	readonly unattributedSlots?: readonly string[];
 	/** The audit was finished, reported no problem and said so in words: the only thing that verifies the work it reviewed. */
 	readonly clean?: true;
+	/**
+	 * What came of an audit of changes. `blocked`: it could not see them, or PODA had none to give and started nobody (`held`).
+	 * `inconclusive`: it left something unchecked or did not say that it found nothing. `partial`: nothing found, but some of the
+	 * changes were not shown to it. Only `clean` may verify work.
+	 */
+	readonly verdict?: PodaAuditVerdict;
 	/** Where agents of the role were close: the one PODA would have chosen. Recorded only, never acted on (shadow mode). */
 	readonly shadow?: PodaShadowChoice;
 	/** For kind `turn`: the orchestrator turn that ended, joined to its agents by `parent`. */
