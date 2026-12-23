@@ -10,6 +10,7 @@ import { DEFAULT_CONFIG } from "../src/config-defaults.js";
 import { buildWorkerSpawnEnv, cleanupFiles } from "../src/runner.js";
 import {
 	cleanupWorkerCapsule,
+	openCodeReadOnlyEnv,
 	parseCodexMcpEntries,
 	prepareWorkerCapsule,
 	sweepStaleCapsules,
@@ -522,6 +523,12 @@ test("OpenCode read-only capsule denies writing and overrides the user's permiss
 		const merged = JSON.parse(spawnEnv.OPENCODE_CONFIG_CONTENT || "{}");
 		assert.equal(merged.permission["*"], "deny");
 		assert.equal(merged.tools.engram_mem_save, false);
+
+		// Without a capsule it is held the same way, and only Engram stays open among the user's servers.
+		const bare = JSON.parse(openCodeReadOnlyEnv(["engram"], false).OPENCODE_CONFIG_CONTENT!);
+		assert.deepEqual([bare.permission["*"], bare.permission.edit, bare.permission.shell, bare.permission["codegraph_*"]], ["deny", "deny", "deny", undefined]);
+		assert.deepEqual([bare.permission["engram_*"], bare.permission.engram_mem_save], ["allow", "deny"]);
+		assert.equal(JSON.parse(openCodeReadOnlyEnv(["engram"], true).OPENCODE_CONFIG_CONTENT!).permission.engram_mem_save, undefined);
 	} finally {
 		sb.cleanup();
 	}

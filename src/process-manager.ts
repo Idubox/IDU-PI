@@ -44,7 +44,7 @@ import {
 	hasCodexEngramServer,
 	WORKER_ENGRAM_READONLY_DIRECTIVE,
 } from "./worker-memory.js";
-import { cleanupWorkerCapsule, prepareWorkerCapsule, takesExtraMcps, type PreparedWorkerCapsule } from "./worker-capsule.js";
+import { cleanupWorkerCapsule, openCodeReadOnlyEnv, prepareWorkerCapsule, takesExtraMcps, type PreparedWorkerCapsule } from "./worker-capsule.js";
 import { readQuotaSnapshots } from "./quota.js";
 import { fitOpenCodeEffort } from "./opencode-efforts.js";
 import { chooseAvailableSlot, slotProblem } from "./slot-availability.js";
@@ -727,7 +727,9 @@ export class CrossCliProcessManager {
 
 		// 9. Setup environment overrides with ONE ORCHESTRATOR RULE markers
 		const runnerEnv: Record<string, string> = {
-			...(capsule?.envOverrides ?? {}),
+			// Without a capsule only Engram's reading tools are known to be read-only among the user's servers.
+			...(capsule?.envOverrides ??
+				(canonicalHarness === "opencode" && profile.permissions !== "workspace" ? openCodeReadOnlyEnv(["engram"], allowEngramWrite) : {})),
 			IDU_WORKER: "true",
 			IDU_PARENT: request.parentOrchestrator || "idu-router",
 			IDU_ALLOW_DELEGATION: "false",

@@ -714,10 +714,14 @@ test("Universal Engram read-only harness enforcement covers Pi, Gentle Shell, Co
 		const ocProfile: IduProfile = { harness: "opencode", model: "MiniMax-M3", permissions: "read-only" };
 		const ocRoArgs = buildWorkerArgs(ocProfile, "Inspect repo", [], mockConfig).args;
 		assert.ok(ocRoArgs.includes("--standalone"), "OpenCode read-only worker must pass --standalone");
-		const ocWriteArgs = buildWorkerArgs(ocProfile, "Write notes", [], mockConfig, {
+		const ocWriteArgs = buildWorkerArgs({ ...ocProfile, permissions: "workspace" }, "Write notes", [], mockConfig, {
 			allowEngramWrite: true,
 		}).args;
 		assert.equal(ocWriteArgs.includes("--standalone"), false);
+		// The shared service would ignore what keeps a read-only worker from writing, whatever it may do in Engram.
+		const ocRoNotesArgs = buildWorkerArgs(ocProfile, "Write notes", [], mockConfig, { allowEngramWrite: true }).args;
+		assert.ok(ocRoNotesArgs.includes("--standalone"));
+		assert.equal(ocRoNotesArgs[ocRoNotesArgs.indexOf("--agent") + 1], "build");
 
 		// Pi read-only --tools allowlist keeps codegraph_explore + read-only Engram tools while excluding bash/edit/write/mem_save
 		const piRoAllowlist = buildPiReadOnlyToolsAllowlist();

@@ -225,7 +225,7 @@ const OPENCODE_READ_TOOLS = ["read", "glob", "grep", "list"] as const;
  * evaluates the last matching rule, so read tools and handed-over MCP servers
  * are allowed after the default deny, and Engram writes stay denied last.
  */
-function openCodeReadOnlyPermission(serverNames: readonly string[]): Record<string, string> {
+function openCodeReadOnlyPermission(serverNames: readonly string[], allowEngramWrite: boolean): Record<string, string> {
 	const permission: Record<string, string> = {
 		"*": "deny",
 		edit: "deny",
@@ -245,10 +245,22 @@ function openCodeReadOnlyPermission(serverNames: readonly string[]): Record<stri
 	};
 	for (const tool of OPENCODE_READ_TOOLS) permission[tool] = "allow";
 	for (const name of serverNames) permission[`${name}_*`] = "allow";
-	if (serverNames.some((name) => name.toLowerCase() === "engram")) {
+	if (!allowEngramWrite && serverNames.some((name) => name.toLowerCase() === "engram")) {
 		for (const tool of ENGRAM_WRITE_TOOLS) permission[`engram_${tool}`] = "deny";
 	}
 	return permission;
+}
+
+/**
+ * What makes a read-only OpenCode worker unable to write, with or without a capsule: the content loads after the config of
+ * the user, and that of the project, which could redefine the agent, is not loaded.
+ */
+export function openCodeReadOnlyEnv(serverNames: readonly string[], allowEngramWrite: boolean): Record<string, string> {
+	const permission = openCodeReadOnlyPermission(serverNames, allowEngramWrite);
+	return {
+		OPENCODE_DISABLE_PROJECT_CONFIG: "1",
+		OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission, agent: { build: { permission } } }),
+	};
 }
 
 function isEngramName(name: string): boolean {
@@ -1494,7 +1506,7 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 				sanitized.mcp = { servers: selectedServers };
 			}
 
-			const readOnlyPermission = options.readOnly ? openCodeReadOnlyPermission(Object.keys(selectedServers)) : null;
+			const readOnlyPermission = options.readOnly ? openCodeReadOnlyPermission(Object.keys(selectedServers), allowEngramWrite) : null;
 			if (readOnlyPermission) {
 				// Overwrite any permission/agent key copied from the user's global config.
 				sanitized.permission = readOnlyPermission;
@@ -1525,17 +1537,7 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 				OPENCODE_DB: isolateDataHome
 					? join(isolatedOpenCodeDataDir, "opencode.db")
 					: join(homeDir, ".local", "share", "opencode", "opencode.db"),
-				...(readOnlyPermission
-					? {
-							// A hostile project config/agent/plugin in the folder must not weaken the worker.
-							OPENCODE_DISABLE_PROJECT_CONFIG: "1",
-							// Loads after project and user config, and replaces any inherited content.
-							OPENCODE_CONFIG_CONTENT: JSON.stringify({
-								permission: readOnlyPermission,
-								agent: { build: { permission: readOnlyPermission } },
-							}),
-						}
-					: {}),
+				...(options.readOnly ? openCodeReadOnlyEnv(Object.keys(selectedServers), allowEngramWrite) : {}),
 			};
 			const configHash = computeConfigHash({
 				harness,
