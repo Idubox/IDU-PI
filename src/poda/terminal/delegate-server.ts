@@ -233,6 +233,8 @@ export interface DelegateToolOptions {
 export interface ArmarioTurnState {
 	broker?: ArmarioBroker;
 	brokers?: Map<ArmarioBroker, { active: number; discarded: boolean }>;
+	/** A broker discarded while closing; the turn still waits for it so no child outlives the answer. */
+	pendingClose?: Promise<void>;
 }
 
 export interface NeedPredictionState {
@@ -1417,7 +1419,8 @@ async function useArmario(input: Record<string, unknown>, options: DelegateToolO
 		if (stat.discarded && stat.active === 0) {
 			brokers.delete(active);
 			if (holder.broker === active) delete holder.broker;
-			void active.close().catch(() => undefined);
+			const closing = active.close().catch(() => undefined);
+			holder.pendingClose = Promise.all([holder.pendingClose ?? Promise.resolve(), closing]).then(() => undefined);
 		}
 	};
 	const discard = (): void => {
@@ -1476,9 +1479,11 @@ async function closeArmarioTurn(options: DelegateToolOptions): Promise<void> {
 	delete holder.broker;
 	for (const stat of holder.brokers?.values() ?? []) stat.discarded = true;
 	holder.brokers = new Map();
-	if (all.size === 0) return;
+	const pending = holder.pendingClose;
+	delete holder.pendingClose;
+	if (all.size === 0 && !pending) return;
 	try {
-		await Promise.allSettled([...all].map((broker) => broker.close()));
+		await Promise.allSettled([...all].map((broker) => broker.close()).concat(pending ? [pending] : []));
 	} catch {
 		// A broker that could not close its children leaves nothing else to wait for.
 	}

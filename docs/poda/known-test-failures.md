@@ -66,3 +66,11 @@ Rama `feat/poda-turn-ledger`, con entorno limpio (sin variables de worker ni de 
 - Único fallo de la suite completa: `poda-manos` · «manos: only approved scripts run, their fingerprint keeps them current, failures and redaction are bounded, and timeout kills the tree» (línea 356; falla la aserción de la línea 408): el mensaje dice `stop not confirmed; it may still be running` en lugar de `killed`. Ejecutado solo 3 veces con el mismo entorno limpio: 3/3 pasa (29 tests, 0 fallan; 10.4 s, 10.4 s y 10.2 s). Es un fallo intermitente por carga, no de la rama.
 - Los tests 1 y 2 de «Fallos observados» (`lightweight-core` · shim nativo engram y `lightweight-core` · OpenCode `--standalone debug config`) pasan en la suite completa con el entorno limpio; además, `lightweight-core` ejecutado solo 3 veces pasa 3/3 (19 tests, 0 fallan).
 - Conclusión: no hay ningún fallo causado por la rama; el único fallo de la suite completa no se reproduce solo (3/3 pasa).
+
+## Última comprobación (2026-12-23, con Pi 1.10.0 propio de los pilotos)
+
+Rama `feat/poda-turn-ledger`, mismo entorno limpio descrito arriba (sin variables de worker ni de PODA, sin el shim de engram en `PATH`, con `USERPROFILE`/`HOME` en `C:\Users\elmas` y el `IDU_HOME` temporal del aislamiento; el lugar real de los pilotos se pasa aparte con `IDU_PI_PILOTS_PACKAGE_DIR`). Se ejecutó el script `test` con pnpm 12.23.0 (en esta consola no estaba instalado el comando `corepack`).
+
+- Suite completa: 2031 tests, 1958 pasan, 0 fallan, 73 omitidos (192 s en total, 177 s de tests).
+- No hubo ningún fallo que reportar.
+- El `EPERM` de `poda-need-prediction` se reprodujo antes del arreglo en 7 de 48 corridas en paralelo (siempre al borrar `poda-need-*` en la prueba del armario) y dejó de aparecer en 48 de 48 corridas después de esperar en `stopAllRuns` el cierre del broker que se descartaba. El de `poda-sandbox` no se reprodujo en 114 corridas dirigidas; no se le añadió reintento a ciegas.
