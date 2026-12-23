@@ -944,6 +944,8 @@ function chatLines(chat: PodaChatState, nowMs: number, width: number): Rows {
 		const from = lines.length;
 		const header = draw() === true;
 		drawnEntries.set(entry, { key, lines: lines.slice(from), meta: meta.slice(from), header, ...(members ? { members: members.slice() } : {}) });
+		// A growing group has another last entry each time: without this, every size it had would stay in memory.
+		if (members) for (const member of members) if (member !== entry) drawnEntries.delete(member);
 		return header;
 	};
 	if (chat.fresh) {

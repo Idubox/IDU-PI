@@ -3,6 +3,8 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { IDU_LOGS_DIR, IDU_SESSIONS_DIR } from "../src/config-defaults.js";
 import { PodaTerminalApp, type PodaTerminalDeps } from "../src/poda/terminal/app.js";
 import { PodaConversation, type PodaConversationDeps, type PodaConversationHost } from "../src/poda/terminal/conversation.js";
@@ -138,6 +140,29 @@ test("PODA terminal speed: the rows kept for each entry match drawing new copies
 	drawBoth(state, layout, SIZE, "closed");
 	state = { ...state, chat: { ...state.chat, openCalls: ["t1#0"] } };
 	drawBoth(state, layout, SIZE, "other open");
+});
+
+test("PODA terminal speed: a long turn does not keep in memory every size its group of calls had", () => {
+	setFlagsFromString("--expose-gc");
+	const gc = runInNewContext("gc") as () => void;
+	const heap = (): number => {
+		gc();
+		return process.memoryUsage().heapUsed / 1024 / 1024;
+	};
+	const layout = newPodaLayout();
+	let entries: PodaChatEntry[] = [];
+	const grow = (until: number): number => {
+		while (entries.length < until) {
+			entries = [...entries, { kind: "tool", who: "PODA", at: AT, text: `→ idu_do: look src/file-${entries.length}.ts`, turnId: "t1" }];
+			renderPodaTerminal(stateWith(entries, { openCalls: ["t1#0"] }), SIZE, layout);
+		}
+		return heap();
+	};
+	// The first calls also pay for what is loaded once.
+	const start = grow(100);
+	const end = grow(700);
+	assert.ok(end - start < 25, `600 more calls kept ${(end - start).toFixed(1)} MB`);
+	assert.equal(entries.length, 700);
 });
 
 test("PODA terminal speed: the mouse reads the layout of the state it has now, not the last one drawn", () => {
