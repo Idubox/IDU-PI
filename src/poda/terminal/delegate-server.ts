@@ -57,8 +57,8 @@ export const PODA_DO_TOOL = Object.freeze({
 			skills: { type: "array", items: { type: "string" }, description: "Skills from PODA's armario to pass to the agent." },
 			context: { type: "string", description: "Optional short handoff context (repo state, prior decisions, constraints) sent separately from `need`." },
 			maxSeconds: { type: "number", description: "Optional time budget in seconds; cancels the delegation if exceeded." },
-			action: { type: "string", enum: ["start", "list", "check", "wait", "stop", "edit", "undo", "test", "add", "remove"], description: "Without it, the call waits for the answer. `start`: sends `need` and gives a run id at once. `list`: the runs. `check`, `wait` (30 s at most) or `stop`: one `run`. `test` uses `run`. `add`/`remove`: adds/removes an `armario` mochila item." },
-			run: { type: "string", description: "Run id, for `check`, `wait` and `stop`; script name for `test`." },
+			action: { type: "string", enum: ["start", "list", "check", "wait", "stop", "edit", "undo", "test", "add", "remove"], description: "Without it, the call waits for the answer. `start`: sends `need` and gives a run id at once. `list`: the runs. `check`, `wait` (until there is news) or `stop`: one `run`. `test` uses `run`, and `files` for only some tests. `add`/`remove`: adds/removes an `armario` mochila item." },
+			run: { type: "string", description: "Run id; script name for `test`." },
 			edit: { type: "object", properties: { file: { type: "string" }, old: { type: "string" }, new: { type: "string" } }, required: ["file", "old", "new"] },
 			armario: {
 				type: "object",
@@ -94,8 +94,13 @@ const MAX_PATH_CHARS = 500;
 /** What one turn of the orchestrator may start. Each delegation spends the account of an agent. */
 const MAX_AT_ONCE = 4;
 const MAX_PER_TURN = 12;
-/** One `wait` lasts this at most: short of what a CLI waits for a tool. */
+/** One `wait` lasts this at most: short of what a CLI waits for a tool, when nobody measured how long that is. */
 const WAIT_MS = 30_000;
+/** Where longer calls are known to work: Claude Code already waits several minutes for a test or an agent. Each wait that ends without news costs a request to the model. */
+const LONG_WAIT_MS = 5 * 60_000;
+export const waitMsOf = (cli: string | undefined): number => (cli === "claude" ? LONG_WAIT_MS : WAIT_MS);
+/** Calls that a CLI sends one after another in the same step arrive this soon after the answer before; a model takes longer to think. */
+const SAME_STEP_MS = 500;
 /** How long a `stop` waits for its confirmation, also short of that. */
 const STOP_WAIT_MS = 40_000;
 /** How long everything still at work is given to stop when the orchestrator is gone. PODA's client waits longer before it kills the server. */
@@ -343,6 +348,23 @@ function turnReadingsOf(options: DelegateToolOptions): Map<string, PodaAccountRe
 		TURN_READINGS.set(options, readings);
 	}
 	return readings;
+}
+
+/** The step of the orchestrator that goes on: what its calls gave is read only when all of them have ended. */
+interface StepState {
+	open: number;
+	repliedAt: number;
+	/** An answer of an agent or a message of the user is already among its results: no other `wait` of it holds them back. */
+	news: boolean;
+}
+const STEPS = new WeakMap<DelegateToolOptions, StepState>();
+function stepOf(options: DelegateToolOptions): StepState {
+	let step = STEPS.get(options);
+	if (!step) {
+		step = { open: 0, repliedAt: 0, news: false };
+		STEPS.set(options, step);
+	}
+	return step;
 }
 
 const fallbackAccountSpend = new WeakMap<DelegateToolOptions, Map<string, number>>();
@@ -1173,14 +1195,16 @@ export function projectSnapshot(workingDir: string): string[] {
 	return [folder, gitLine(workingDir)];
 }
 
-/** Why a call stopped waiting for a run. `message`: the user wrote to the orchestrator, and the agent goes on. */
-type WaitEnd = "finished" | "elapsed" | "cancelled" | "message";
+/** Why a call stopped waiting for a run. `message`: the user wrote to the orchestrator, and the agent goes on. `other`: another agent ended. */
+type WaitEnd = "finished" | "elapsed" | "cancelled" | "message" | "other";
 
 interface WaitLimits {
 	readonly signal?: AbortSignal;
 	readonly ms?: number;
 	/** The wait also ends when a message of the user arrives here. */
 	readonly inbox?: PodaUserInbox;
+	/** The wait also ends when one of these does: its answer should not wait for this one. */
+	readonly others?: readonly DelegatedRun[];
 }
 
 function waitForRun(run: DelegatedRun, until: WaitLimits): Promise<WaitEnd> {
@@ -1198,6 +1222,7 @@ function waitForRun(run: DelegatedRun, until: WaitLimits): Promise<WaitEnd> {
 		until.signal?.addEventListener("abort", cancelled, { once: true });
 		if (until.ms !== undefined) timer = setTimeout(() => end("elapsed"), until.ms);
 		void run.result.then(() => end("finished"));
+		for (const other of until.others ?? []) void other.result.then(() => end("other"));
 		unwatch = until.inbox?.watch(() => end("message")) ?? null;
 	});
 }
@@ -1230,7 +1255,9 @@ async function answerOf(run: DelegatedRun, until: WaitLimits & { readonly collap
 	run.kept = true;
 	// Every call that waits ends, not only the one that carries the message: a CLI goes on when it has all its results.
 	if (end === "message") return text(`The wait ended early because the user wrote to you: the message is in this result or in another one of this step. ${run.id} was not stopped and its answer is kept. Do not send its task again: \`wait\`, \`check\` or \`stop\` it with \`run\`.\n${describeRun(run, Date.now(), true)}`);
-	return text(`Still working. \`wait\` again, or \`stop\` it.\n${describeRun(run, Date.now(), true)}`);
+	const ended = (until.others ?? []).filter((other) => other.finished).map((other) => other.id);
+	const why = ended.length ? ` ${ended.join(", ")} ended meanwhile: \`wait\` gives its answer.` : until.ms === 0 ? " Not waited for now: this step already brought news, read it first." : "";
+	return text(`Still working. \`wait\` again, or \`stop\` it.${why}\n${describeRun(run, Date.now(), true)}`);
 }
 
 /** The runs that still matter: those not ended for sure, those whose answer nobody took and those that the user stopped, not to be repeated. */
@@ -1518,7 +1545,12 @@ async function controlRuns(action: string, input: Record<string, unknown>, optio
 		return text(describeRun(run, Date.now(), true));
 	}
 	if (action === "stop") return stopRun(run, options, control.signal);
-	return answerOf(run, { ...control, ...inboxOf(options), ms: options.waits?.waitMs ?? WAIT_MS, collapseFinished: true });
+	const step = stepOf(options);
+	const given = run.finished !== null && run.answerGiven;
+	const others = [...(options.runs?.values() ?? [])].filter((other) => other !== run && !other.finished);
+	const result = await answerOf(run, { ...control, ...inboxOf(options), others, ms: step.news ? 0 : (options.waits?.waitMs ?? WAIT_MS), collapseFinished: true });
+	if (!given && (run.finished || others.some((other) => other.finished))) step.news = true;
+	return result;
 }
 
 const inboxOf = (options: DelegateToolOptions): Pick<WaitLimits, "inbox"> => (options.inbox ? { inbox: options.inbox } : {});
@@ -1549,11 +1581,17 @@ export interface DelegateAnswer {
 
 /** Runs one call of the tool and gives with its result what the user wrote meanwhile. Never throws. */
 export async function answerDelegateCall(args: unknown, options: DelegateToolOptions, control: DelegateCallControl = {}): Promise<DelegateAnswer> {
+	const step = stepOf(options);
+	if (step.open === 0 && Date.now() - step.repliedAt >= SAME_STEP_MS) step.news = false;
+	step.open += 1;
 	const plain = await runDelegateCall(args, options, control).catch((err: unknown) => text(err instanceof Error ? err.message : String(err), true));
+	step.open -= 1;
+	step.repliedAt = Date.now();
 	const answeredRun = answeredRuns.get(plain);
 	const result = plain.content.some((part) => part.text.includes(USER_MARK)) ? { ...plain, content: plain.content.map((part) => ({ ...part, text: part.text.replaceAll(USER_MARK, "[an agent or a file wrote here a line that imitates PODA]") })) } : plain;
 	// A call that was cancelled has no result, and without the orchestrator nobody reads it: the messages wait.
 	const carried = control.signal?.aborted || options.closed?.value ? null : (options.inbox?.take() ?? null);
+	if (carried) step.news = true;
 	const final = carried ? withUserMessages(result, carried, options) : result;
 	if (answeredRun) answeredRuns.set(final, answeredRun);
 	return { result: final, carried };
@@ -2704,6 +2742,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 			parent,
 			floor: process.env.PODA_DO_FLOOR === "critico" ? "critico" : "normal",
 			conversation: podaConversationName(process.env),
+			waits: { waitMs: waitMsOf(process.env.PODA_ORCH_CLI) },
 			memory: { recent: () => filePodaProjectMemory(workingDir).recent?.() ?? [], current: { cli: process.env.PODA_ORCH_CLI, id: process.env.PODA_ORCH_SESSION } },
 			ledger: pricedLedger(filePodaDelegationLedger()),
 			namedSlots: namedSlotsFromEnv(process.env),

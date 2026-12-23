@@ -217,6 +217,9 @@ test("live messages: a call that waits for its agent ends at once with the messa
 	assert.deepEqual(outbox.collect().map((message) => message.text), ["mejor usa la rama dev"]);
 	// The orchestrator can look at it, wait again and get its answer, without hearing the message twice.
 	assert.doesNotMatch(say(await f.call({ action: "check", run: id })), /the user wrote/);
+	// Sent in the same step as the call that brought the message, a wait does not hold it back.
+	assert.match(say(await f.call({ action: "wait", run: id })), /^Still working[^\n]*this step already brought news/);
+	await settle(600);
 	const again = f.call({ action: "wait", run: id });
 	await settle(250);
 	f.agents[0]!.finish();

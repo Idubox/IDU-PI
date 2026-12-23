@@ -8,7 +8,7 @@ import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { agentRun, describeRun, IDLE_WARNING_MS, REPEATED_ACTION_WARNING, runWarnings } from "../src/poda/terminal/agent-runs.js";
 import { endRun, idupiAgentPort, type PodaPortDeps, type PodaStopRetry, type PodaAgentCall, type PodaAgentGlance, type PodaAgentInfo, type PodaAgentPort, type PodaAgentReply, type PodaStopOutcome } from "../src/poda/terminal/agents.js";
-import { callDelegateTool, PODA_DO_TOOL, podaDoTool, runDelegateServer, stopAllRuns, whenOwnerEnds, type DelegateCallControl, type DelegateToolOptions, type DelegateToolResult } from "../src/poda/terminal/delegate-server.js";
+import { callDelegateTool, PODA_DO_TOOL, podaDoTool, runDelegateServer, stopAllRuns, waitMsOf, whenOwnerEnds, type DelegateCallControl, type DelegateToolOptions, type DelegateToolResult } from "../src/poda/terminal/delegate-server.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
 import { createStdioMcpClient } from "../src/poda/terminal/mcp-client.js";
 import podaIduDoExtension from "../src/poda/terminal/pi-idu-do.js";
@@ -137,6 +137,32 @@ test("agent control: an agent started without waiting is listed, looked at, wait
 	assert.match(say(await f.call({ action: "list" })), /^No agent of this turn is working/);
 	assert.deepEqual(f.records.map((record) => [record.kind, record.ok]), [["run", true]]);
 	assert.equal(f.options.active!.size, 0);
+});
+
+test("agent control: a wait lasts until there is news, and what one wait of a step brought is not held back by the others", async () => {
+	assert.deepEqual([waitMsOf("claude"), waitMsOf("codex"), waitMsOf(undefined)], [300_000, 30_000, 30_000]);
+	const f = fleet();
+	const options = { ...f.options, waits: { waitMs: 60_000 } };
+	const call = (args: object) => callDelegateTool(args, options);
+	const [slow, quick, third] = [await f.start("larga", "explore-1"), await f.start("corta", "explore-2"), await f.start("otra", "work-1")];
+	let ended = false;
+	const waiting = call({ action: "wait", run: slow }).then((result) => ((ended = true), result));
+	await settle(60);
+	assert.equal(ended, false, "nothing to tell yet");
+	f.agents[1]!.finish();
+	assert.match(say(await waiting), new RegExp(`^Still working\\. .*${quick} ended meanwhile: \`wait\` gives its answer\\.\\n${slow} `));
+	// The rest of the same step: the answer that is ready is given, and nobody waits for the others.
+	assert.match(say(await call({ action: "wait", run: quick })), /respuesta 2$/);
+	assert.match(say(await call({ action: "wait", run: third })), /^Still working[^\n]*this step already brought news/);
+	assert.deepEqual(f.agents.map((agent) => agent.cancels), [0, 0, 0]);
+	// The next step waits again.
+	await settle(600);
+	const next = call({ action: "wait", run: third });
+	await settle(60);
+	f.agents[2]!.finish();
+	assert.match(say(await next), /respuesta 3$/);
+	f.agents[0]!.finish();
+	await settle();
 });
 
 test("agent control: activity counts from what the agent wrote last, and what looks wrong is said without stopping anyone", async () => {
