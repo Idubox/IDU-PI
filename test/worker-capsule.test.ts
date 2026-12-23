@@ -570,10 +570,20 @@ test("CommandCode reports partial isolation (fail-closed on S1) and unsupported 
 		writeFileSync(join(sb.homeDir, ".gitconfig"), "[user]\n\tname = Test\n", "utf8");
 		const ghDir = process.platform === "win32" ? join(sb.homeDir, "AppData", "Roaming", "GitHub CLI") : join(sb.homeDir, ".config", "gh");
 		mkdirSync(ghDir, { recursive: true });
-		const ocWithGitGh = prepareWorkerCapsule({ harness: "opencode", runId: "run-oc-git-gh", homeDir: sb.homeDir, iduHome: sb.iduHome });
-		assert.equal(ocWithGitGh.envOverrides.GIT_CONFIG_GLOBAL, join(sb.homeDir, ".gitconfig"));
-		assert.equal(ocWithGitGh.envOverrides.GH_CONFIG_DIR, ghDir);
-		assert.equal(ocWithGitGh.envOverrides.GIT_TERMINAL_PROMPT, "0");
+		const savedGit = [process.env.GIT_CONFIG_GLOBAL, process.env.GH_CONFIG_DIR, process.env.GIT_TERMINAL_PROMPT];
+		delete process.env.GIT_CONFIG_GLOBAL;
+		delete process.env.GH_CONFIG_DIR;
+		delete process.env.GIT_TERMINAL_PROMPT;
+		try {
+			const ocWithGitGh = prepareWorkerCapsule({ harness: "opencode", runId: "run-oc-git-gh", homeDir: sb.homeDir, iduHome: sb.iduHome });
+			assert.equal(ocWithGitGh.envOverrides.GIT_CONFIG_GLOBAL, join(sb.homeDir, ".gitconfig"));
+			assert.equal(ocWithGitGh.envOverrides.GH_CONFIG_DIR, ghDir);
+			assert.equal(ocWithGitGh.envOverrides.GIT_TERMINAL_PROMPT, "0");
+		} finally {
+			if (savedGit[0] !== undefined) process.env.GIT_CONFIG_GLOBAL = savedGit[0];
+			if (savedGit[1] !== undefined) process.env.GH_CONFIG_DIR = savedGit[1];
+			if (savedGit[2] !== undefined) process.env.GIT_TERMINAL_PROMPT = savedGit[2];
+		}
 
 		const unknown = prepareWorkerCapsule({
 			harness: "unknown-harness",
