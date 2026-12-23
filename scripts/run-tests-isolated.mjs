@@ -18,7 +18,7 @@
  * variable per-command is not portable to Windows, which is where this runs.
  */
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, readdirSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, readdirSync, existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -43,7 +43,13 @@ if (files.length === 0) {
 	process.exit(1);
 }
 
-const isolatedHome = mkdtempSync(join(tmpdir(), "idu-test-home-"));
+// One folder for all that the run writes: its IDU_HOME and the temporary folders of the tests. Many tests leave theirs
+// behind (some 400 per run, tens of thousands after some weeks), and removing this one removes them all.
+const runFolder = mkdtempSync(join(tmpdir(), "idu-test-run-"));
+const isolatedHome = join(runFolder, "home");
+const isolatedTemp = join(runFolder, "tmp");
+mkdirSync(isolatedHome);
+mkdirSync(isolatedTemp);
 // The tests live under a temporary IDU_HOME, but the pilots' own Pi 1.10.0 stays in the
 // real one: pass that place explicitly and read only from it.
 const realIduHome = process.env.IDU_HOME || join(process.env.USERPROFILE || homedir(), ".idu");
@@ -61,18 +67,20 @@ const pilotsPiPackage = join(
 // guard, which pushed workers to clear IDU_WORKER themselves, and they must
 // never change it. Only the test child loses it; the worker's shell keeps it.
 // Windows env names are case-insensitive, so match the key that way.
-const testEnv = { ...process.env, IDU_HOME: isolatedHome, IDU_PI_PILOTS_PACKAGE_DIR: pilotsPiPackage };
+const testEnv = { ...process.env };
 for (const key of Object.keys(testEnv)) {
-	if (key.toUpperCase() === "IDU_WORKER") delete testEnv[key];
+	if (["IDU_WORKER", "IDU_HOME", "TEMP", "TMP", "TMPDIR"].includes(key.toUpperCase())) delete testEnv[key];
 }
+Object.assign(testEnv, { IDU_HOME: isolatedHome, IDU_PI_PILOTS_PACKAGE_DIR: pilotsPiPackage, TEMP: isolatedTemp, TMP: isolatedTemp, TMPDIR: isolatedTemp });
 
-const res = spawnSync(process.execPath, ["--test", ...files], {
+// Options for `node --test` may follow the command, as in `--test-concurrency=6`.
+const res = spawnSync(process.execPath, ["--test", ...process.argv.slice(2), ...files], {
 	stdio: "inherit",
 	env: testEnv,
 });
-// Before leaving: `process.exit` inside a `try` never gets to its `finally`, and each run left its home, with a copy of Node, in the temporary folder.
+// Before leaving: `process.exit` inside a `try` never gets to its `finally`, and each run left its folder, with a copy of Node.
 try {
-	rmSync(isolatedHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+	rmSync(runFolder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 } catch {
 	// A temp directory left behind is a nuisance, not a failure.
 }
