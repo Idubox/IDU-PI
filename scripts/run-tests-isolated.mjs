@@ -20,7 +20,7 @@
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, readdirSync, existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, dirname } from "node:path";
+import { basename, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -33,10 +33,18 @@ if (!existsSync(testDir)) {
 
 // Listed explicitly rather than globbed: a shell glob is not portable to
 // Windows, and handing node the file list keeps the command identical on both.
-const files = readdirSync(testDir)
+const all = readdirSync(testDir)
 	.filter((name) => name.endsWith(".test.js"))
-	.sort()
-	.map((name) => join(testDir, name));
+	.sort();
+// Test files may follow the command, as in `test/quota.test.ts`: only those run. The rest are options for `node --test`.
+const isTestFile = (arg) => /\.test\.[jt]s$/.test(arg);
+const wanted = process.argv.slice(2).filter(isTestFile).map((arg) => basename(arg).replace(/\.ts$/, ".js"));
+const missing = wanted.filter((name) => !all.includes(name));
+if (missing.length > 0) {
+	console.error(`No such test: ${missing.join(", ")}.`);
+	process.exit(1);
+}
+const files = (wanted.length > 0 ? wanted : all).map((name) => join(testDir, name));
 
 if (files.length === 0) {
 	console.error(`No *.test.js files in ${testDir}.`);
@@ -74,7 +82,7 @@ for (const key of Object.keys(testEnv)) {
 Object.assign(testEnv, { IDU_HOME: isolatedHome, IDU_PI_PILOTS_PACKAGE_DIR: pilotsPiPackage, TEMP: isolatedTemp, TMP: isolatedTemp, TMPDIR: isolatedTemp });
 
 // Options for `node --test` may follow the command, as in `--test-concurrency=6`.
-const res = spawnSync(process.execPath, ["--test", ...process.argv.slice(2), ...files], {
+const res = spawnSync(process.execPath, ["--test", ...process.argv.slice(2).filter((arg) => !isTestFile(arg)), ...files], {
 	stdio: "inherit",
 	env: testEnv,
 });

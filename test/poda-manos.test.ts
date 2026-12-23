@@ -387,6 +387,24 @@ test("manos: an agent writing blocks direct actions, a new secret or redacted ol
 	assert.equal(existsSync(join(dir, "counter.txt")), false, "every edit of the turn can be undone");
 });
 
+test("manos: a test can run only some files, and nothing else reaches the script", async (t) => {
+	const home = withHome(t);
+	const dir = folder(t);
+	writeFileSync(join(dir, "show.mjs"), "console.log(`args=${JSON.stringify(process.argv.slice(2))}`);\n");
+	writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { show: "node show.mjs" } }));
+	mkdirSync(join(dir, "test"));
+	for (const name of ["a.test.ts", "b.test.ts", "con espacio.test.ts"]) writeFileSync(join(dir, "test", name), "");
+	approveTest(dir, "show", home);
+	const run = async (files?: unknown): Promise<string> => resultText(await callDelegateTool({ action: "test", run: "show", ...(files === undefined ? {} : { files }) }, base(dir)));
+	assert.match(await run(), /^test show: passed[\s\S]*args=\[\]/);
+	const some = await run(["test/a.test.ts", "test\\b.test.ts"]);
+	assert.match(some, /^test show \(only test\/a\.test\.ts, test\/b\.test\.ts\): passed/);
+	assert.ok(some.includes('args=["test/a.test.ts","test/b.test.ts"]'), some);
+	for (const bad of [["--test-reporter=x"], ["../fuera.test.ts"], ["test/no-existe.test.ts"], ["test"], ["show.mjs"], ["test/con espacio.test.ts"], [3], "test/a.test.ts", Array(21).fill("test/a.test.ts")]) {
+		assert.doesNotMatch(await run(bad), /^test show/, JSON.stringify(bad));
+	}
+});
+
 test("manos: only approved scripts run, their fingerprint keeps them current, failures and redaction are bounded, and timeout kills the tree", async (t) => {
 	const home = withHome(t);
 	const dir = folder(t);

@@ -23,6 +23,7 @@ import { killChildTreeAsync } from "./process-kill.js";
 export const MANOS_ENV = "PODA_DO_MANOS";
 export const MANOS_TEST_TIMEOUT_MS = 10 * 60 * 1000;
 export const MANOS_TEST_MAX_CHARS = 6_000;
+const MAX_TEST_FILES = 20;
 export const MANOS_ACTIONS: ReadonlySet<string> = new Set(["edit", "undo", "test"]);
 const MAX_PATH_CHARS = 500;
 const MAX_CAPTURE = 200_000;
@@ -825,10 +826,26 @@ function directUndo(options: PodaDirectOptions): ManosReply {
 	return okay(`undid the direct edit of ${last.rel}${last.before === null ? " (file removed)" : ""}`);
 }
 
-function testCommand(workingDir: string, name: string): { readonly command: string; readonly args: string[] } | { readonly error: string } {
+/** Test files of the project named in a call, as the script gets them, or why they are not taken. No option nor anything a shell reads gets through. */
+function testFiles(workingDir: string, given: unknown): { readonly files: readonly string[] } | { readonly error: string } {
+	if (isEmpty(given)) return { files: [] };
+	if (!Array.isArray(given) || given.length > MAX_TEST_FILES || given.some((file) => typeof file !== "string")) return { error: `\`files\` of \`test\` must be up to ${MAX_TEST_FILES} test files of the project.` };
+	const files: string[] = [];
+	for (const file of given as string[]) {
+		const target = containedPath(workingDir, file);
+		if (!target || !existsSync(target) || !statSync(target).isFile()) return { error: `There is no file ${file} in the project.` };
+		const rel = file.trim().replaceAll("\\", "/");
+		if (!/test|spec/i.test(rel)) return { error: `${file} is not a test file.` };
+		if (!/^[A-Za-z0-9_][A-Za-z0-9_./-]*$/.test(rel)) return { error: `${file} cannot be passed to the script: send it a path relative to the project, without spaces or symbols.` };
+		files.push(rel);
+	}
+	return { files };
+}
+
+function testCommand(workingDir: string, name: string, files: readonly string[]): { readonly command: string; readonly args: string[] } | { readonly error: string } {
 	const has = (file: string): boolean => existsSync(join(workingDir, file));
 	const manager = has("pnpm-lock.yaml") ? "pnpm" : has("yarn.lock") ? "yarn" : has("bun.lockb") || has("bun.lock") ? "bun" : "npm";
-	const args = ["run", name];
+	const args = ["run", name, ...(files.length > 0 && manager === "npm" ? ["--"] : []), ...files];
 	if (manager === "npm") {
 		const npmCli = join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
 		if (existsSync(npmCli)) return { command: process.execPath, args: [npmCli, ...args] };
@@ -844,14 +861,15 @@ function testCommand(workingDir: string, name: string): { readonly command: stri
 function pickOutput(text: string, failed: boolean): string {
 	const clean = redactSecretsInText(text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ""));
 	const all = clean.split(/\r?\n/).map((line) => line.trimEnd()).filter((line) => line !== "");
-	const failures = failed ? all.filter((line) => /(?:error|fail|exception|assert|expected|received|not ok|timed? ?out|✗)/i.test(line)) : [];
+	// A test that passed is not what failed, whatever its name says.
+	const failures = failed ? all.filter((line) => !/^\s*(?:✔|ok \d)/.test(line) && /(?:error|fail|exception|assert|expected|received|not ok|timed? ?out|✗|✖)/i.test(line)) : [];
 	const chosen = (failures.length > 0 ? failures : all).slice(-40);
 	return chosen.join("\n");
 }
 
 async function runApprovedTest(input: Record<string, unknown>, options: PodaDirectOptions, signal?: AbortSignal): Promise<ManosReply> {
-	const extra = Object.keys(input).filter((key) => key !== "action" && key !== "run" && !isEmpty(input[key]));
-	if (extra.length > 0) return fail(`\`test\` takes only \`run\`: ${extra.join(", ")} not expected.`);
+	const extra = Object.keys(input).filter((key) => key !== "action" && key !== "run" && key !== "files" && !isEmpty(input[key]));
+	if (extra.length > 0) return fail(`\`test\` takes only \`run\` and \`files\`: ${extra.join(", ")} not expected.`);
 	const name = typeof input.run === "string" ? input.run.trim() : "";
 	if (!name) return fail("`test` needs `run`: the name of a user-approved script of package.json.");
 	if (name.length > 200 || name.startsWith("-") || /[\x00-\x1f\x7f]/.test(name)) return fail("`run` must be a script name.");
@@ -870,7 +888,9 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 	}
 	if (testInProgress(options)) return fail(NO_TEST);
 	if (writerBusy(options)) return fail(NO_AGENT);
-	const resolved = testCommand(options.workingDir, name);
+	const only = testFiles(options.workingDir, input.files);
+	if ("error" in only) return fail(only.error);
+	const resolved = testCommand(options.workingDir, name, only.files);
 	if ("error" in resolved) return fail(`Could not run script "${name}": ${resolved.error}`);
 
 	const runId = `IDU-${new Date().toISOString().replace(/\D/g, "").slice(0, 14)}-poda-test-${randomBytes(4).toString("hex")}`;
@@ -1054,7 +1074,7 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 		: !result.treeStopped
 			? " · stop not confirmed; it may still be running"
 			: detail;
-	const header = `test ${name}: ${status} · ${seconds} s (${durationMs} ms)${stopNote}`;
+	const header = `test ${name}${only.files.length ? ` (only ${only.files.join(", ")})` : ""}: ${status} · ${seconds} s (${durationMs} ms)${stopNote}`;
 	const output = pickOutput(`${stdout}${stderr}`, !passed);
 	const full = output ? `${header}\n${output}` : header;
 	const text = full.length > MANOS_TEST_MAX_CHARS ? full.slice(0, MANOS_TEST_MAX_CHARS) : full;
