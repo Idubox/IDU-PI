@@ -83,7 +83,7 @@ Resuelto después en el código, no en la prueba: parar vuelve a mirar el árbol
 
 ## Fallos intermitentes con la máquina cargada (2026-12-23)
 
-- `poda-manos` «edits have no quota» y `poda-terminal` «project memory keeps 20 full messages»: Windows tenía el archivo abierto en el momento de reemplazarlo. Era un fallo de PODA, que perdía la edición o el turno. Ahora se reintenta.
+- `poda-manos` «edits have no quota» y `poda-terminal` «project memory keeps 20 full messages»: Windows tenía el archivo abierto en el momento de reemplazarlo. Era un fallo de PODA: la edición daba error y el turno se perdía sin aviso. Ahora se reintenta.
 - `poda-p03-1-offline` «Defect #4» (`Postflight PS stderr`): una vez en una suite; pasa 3 de 3 sola. Sin causa probada.
 - `poda-p07-5-reservation-model` «a broker that dies with a request in flight»: una vez, con `--test-concurrency=6`. Sin causa probada.
 - `lightweight-core` · OpenCode `--standalone debug config`: sigue fallando solo dentro de un worker de PODA, por el entorno que hereda.

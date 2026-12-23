@@ -78,6 +78,8 @@ const res = spawnSync(process.execPath, ["--test", ...process.argv.slice(2), ...
 	stdio: "inherit",
 	env: testEnv,
 });
+// A PowerShell that a test left starting makes its profile folders again up to a second after everything else ended.
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2_000);
 // Before leaving: `process.exit` inside a `try` never gets to its `finally`, and each run left its folder, with a copy of Node.
 try {
 	rmSync(runFolder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });

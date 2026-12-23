@@ -116,7 +116,7 @@ Mismo equipo. Ninguna medida llamó a un modelo.
 | Windows Search, media | 74 % | 60 % |
 | Procesos, media / máx | 335 / 356 | 371 / 413 |
 | Memoria libre mínima | sin dato | 3200 MB |
-| Carpetas `idu-*` y `poda-*` que deja | unas 400 (estimado leyendo las pruebas) | 1 |
+| Carpetas `idu-*` y `poda-*` que deja | unas 400 (estimado leyendo las pruebas) | 0 |
 
 La duración no mejora: las copias de `node.exe` pesaban en Defender, no en el tiempo. La escritura temporal no se puede comparar: antes se midieron 958 MB con otro método, y después 1273 MB, de los que unos 570 MB son enlaces que no ocupan disco. Ejecutar menos pruebas a la vez tampoco ayuda: con 6 tarda 227 s y con 8, 204 s, así que se queda el valor de Node.
 
