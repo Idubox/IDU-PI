@@ -8,7 +8,7 @@
  */
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
 import { safeGitEnv } from "../../git-safe.js";
@@ -477,6 +477,45 @@ export function forbiddenReason(workingDir: string, target: string): string | nu
 	if (realReason) return realReason;
 	if (shortNameChanges(realBase, real)) return "short names that resolve to another name";
 	return null;
+}
+
+/**
+ * The paths of the project (relative, with `/`) that may be edited: what `forbiddenReason` says of each one, asking the
+ * disk once per folder and not several times per file. What is not a plain file there (a link, a short name, a file that
+ * is gone) is asked whole. Nothing is kept for another call.
+ */
+export function allowedPaths(workingDir: string, paths: readonly string[], goOn: () => boolean = () => true): string[] {
+	const base = resolve(workingDir);
+	let realBase = base;
+	try {
+		realBase = realpathSync(base);
+	} catch {
+		// The same as `forbiddenReason`: the folder as it is written.
+	}
+	const folders = new Map<string, { readonly real: readonly string[]; readonly files: ReadonlySet<string> } | null>();
+	const read = (folder: string): { readonly real: readonly string[]; readonly files: ReadonlySet<string> } | null => {
+		try {
+			const at = join(base, folder);
+			const real = folder === "" ? [] : pathPartsOf(realBase, realpathSync(at));
+			if (!real || real.some((part) => /~\d/.test(part))) return null;
+			return { real, files: new Set(readdirSync(at, { withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => entry.name)) };
+		} catch {
+			return null;
+		}
+	};
+	const allowed: string[] = [];
+	for (const path of paths) {
+		if (!goOn()) break;
+		const written = path.split("/").filter(Boolean);
+		if (written.length === 0 || forbiddenInParts(written)) continue;
+		const name = written[written.length - 1]!;
+		const folder = written.slice(0, -1).join("/");
+		let known = folders.get(folder);
+		if (known === undefined) folders.set(folder, (known = read(folder)));
+		const plain = known?.files.has(name) === true && !written.some((part) => /~\d/.test(part));
+		if (plain ? forbiddenInParts([...known!.real, name]) === null : forbiddenReason(workingDir, join(base, path)) === null) allowed.push(path);
+	}
+	return allowed;
 }
 
 interface DirectEdit {
