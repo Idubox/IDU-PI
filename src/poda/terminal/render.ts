@@ -906,16 +906,45 @@ function tintedRow(bar: Color, bg: Rgb, content: readonly Span[], width: number)
 	return pad > 0 ? [prefix, ...body, { text: " ".repeat(pad), color: "plain", bg }] : [prefix, ...body];
 }
 
+interface DrawnEntry {
+	/** The width and the way it was drawn. */
+	readonly key: string;
+	readonly lines: readonly Line[];
+	readonly meta: readonly PodaPaneRow[];
+	/** Whether its first row is the header of a group of calls. */
+	readonly header: boolean;
+	/** For a group of calls: the entries whose rows those are. A group can change while its last entry stays the same. */
+	readonly members?: readonly PodaChatEntry[];
+}
+
+/** The rows of what was already drawn. An entry is never changed, only replaced by another, so its rows stay good at the same width. */
+const drawnEntries = new WeakMap<PodaChatEntry, DrawnEntry>();
+
 function chatLines(chat: PodaChatState, nowMs: number, width: number): Rows {
 	const lines: Line[] = [];
 	const meta: PodaPaneRow[] = [];
 	const callHeaders: { readonly line: number; readonly key: string }[] = [];
 	const add = (line: Line, gutter: number, continues: boolean, hard?: number): void => {
 		lines.push(line);
-		meta.push({ text: plainLine(line), gutter, continues, ...(hard !== undefined ? { hard } : {}) });
+		meta.push(shownAs({ text: plainLine(line), gutter, continues, ...(hard !== undefined ? { hard } : {}) }, width));
 	};
 	const blank = (): void => {
 		if (lines.length > 0 && plainLine(lines[lines.length - 1]!).trim() !== "") add([], 0, false);
+	};
+	/** Draws an entry, or puts the rows that it had. `draw` says whether its first row is the header of a group of calls. */
+	const once = (entry: PodaChatEntry, how: string, draw: () => boolean | void, members?: readonly PodaChatEntry[]): boolean => {
+		const key = `${width} ${how}`;
+		const known = drawnEntries.get(entry);
+		const sameMembers = !members || (known?.members?.length === members.length && members.every((member, index) => known.members![index] === member));
+		if (known?.key === key && sameMembers) {
+			for (const line of known.lines) lines.push(line);
+			for (const row of known.meta) meta.push(row);
+			return known.header;
+		}
+		const from = lines.length;
+		const header = draw() === true;
+		drawnEntries.set(entry, { key, lines: lines.slice(from), meta: meta.slice(from), header, ...(members ? { members: members.slice() } : {}) });
+		return header;
 	};
 	if (chat.fresh) {
 		for (const line of splashLines(width, nowMs, chat.splashAt)) add(line, 0, false);
@@ -924,7 +953,6 @@ function chatLines(chat: PodaChatState, nowMs: number, width: number): Rows {
 	const cardWidth = Math.max(10, width - 4);
 	const proseWidth = Math.max(10, width - 2);
 	const drawUser = (entry: PodaChatEntry): void => {
-		blank();
 		add(tintedRow("title", USER_BG, [], width), 2, false);
 		for (const paragraph of entry.text.split(/\r?\n/)) {
 			wrap(paragraph, cardWidth).forEach((piece, index) => {
@@ -943,7 +971,7 @@ function chatLines(chat: PodaChatState, nowMs: number, width: number): Rows {
 			});
 		}
 	};
-	const drawToolGroup = (entries: readonly PodaChatEntry[], key: string): void => {
+	const drawToolGroup = (entries: readonly PodaChatEntry[], open: boolean): boolean => {
 		const calls: string[] = [];
 		let notes = 0;
 		let lastNote: string | null = null;
@@ -957,16 +985,14 @@ function chatLines(chat: PodaChatState, nowMs: number, width: number): Rows {
 		}
 		if (calls.length <= 1 && notes <= 1) {
 			for (const entry of entries) drawToolText(entry.text);
-			return;
+			return false;
 		}
-		const open = chat.openCalls?.includes(key) === true;
 		const header = callHeaderText(calls, notes);
-		const line = lines.length;
 		add([span(open ? "  ▾ " : "  ▸ ", "title"), span(cut(header, Math.max(0, width - 4)), "dim")], 2, false);
-		callHeaders.push({ line, key });
 		if (open) {
 			for (const entry of entries) for (const text of entry.text.split(/\r?\n/)) drawToolText(text);
 		} else if (lastNote !== null) drawToolText(lastNote);
+		return true;
 	};
 	const pending: PodaChatEntry[] = [];
 	const entries: PodaChatEntry[] = [];
@@ -985,59 +1011,73 @@ function chatLines(chat: PodaChatState, nowMs: number, width: number): Rows {
 			const ordinal = ordinals.get(turn) ?? 0;
 			ordinals.set(turn, ordinal + 1);
 			if (prevKind !== "tool") blank();
-			drawToolGroup(entries.slice(index, end), `${turn}#${ordinal}`);
+			const group = entries.slice(index, end);
+			const key = `${turn}#${ordinal}`;
+			const open = chat.openCalls?.includes(key) === true;
+			const line = lines.length;
+			// Kept with its last entry, and only while every entry of the group is still the same one.
+			if (once(group[group.length - 1]!, `calls ${group.length} ${open}`, () => drawToolGroup(group, open), group)) callHeaders.push({ line, key });
 			prevKind = "tool";
 			index = end;
 			continue;
 		}
 		const colors = CHAT_KINDS[entry.kind];
 		if (entry.kind === "user") {
-			drawUser(entry);
+			blank();
+			once(entry, "user", () => drawUser(entry));
 			prevKind = "user";
 			index += 1;
 			continue;
 		}
 		if (entry.kind === "error") {
 			blank();
-			for (const paragraph of entry.text.split(/\r?\n/)) {
-				wrap(paragraph, cardWidth).forEach((piece, index) => {
-					add(tintedRow("bad", ERROR_BG, [{ text: piece, color: "bad" }], width), 2, index > 0);
-				});
-			}
+			once(entry, "error", () => {
+				for (const paragraph of entry.text.split(/\r?\n/)) {
+					wrap(paragraph, cardWidth).forEach((piece, index) => {
+						add(tintedRow("bad", ERROR_BG, [{ text: piece, color: "bad" }], width), 2, index > 0);
+					});
+				}
+			});
 			prevKind = "error";
 			index += 1;
 			continue;
 		}
 		if (entry.kind === "agent") {
 			blank();
-			add([{ text: "● ", color: colors.who }, { text: entry.who, color: colors.who, bold: true }, span(`  ${localTime(entry.at)}`, "dim")], 0, false);
-			for (const row of markdownRows(entry.text, proseWidth, podaTextWidth)) {
-				add([span("  ", "plain"), ...row.segments.map(markSpan)], 2, row.continues, row.hard);
-			}
+			once(entry, "agent", () => {
+				add([{ text: "● ", color: colors.who }, { text: entry.who, color: colors.who, bold: true }, span(`  ${localTime(entry.at)}`, "dim")], 0, false);
+				for (const row of markdownRows(entry.text, proseWidth, podaTextWidth)) {
+					add([span("  ", "plain"), ...row.segments.map(markSpan)], 2, row.continues, row.hard);
+				}
+			});
 			prevKind = "agent";
 			index += 1;
 			continue;
 		}
 		// Metadata footer appended directly after an agent reply (empty `who`).
 		if (entry.who === "" && prevKind === "agent") {
-			for (const paragraph of entry.text.split(/\r?\n/)) {
-				wrap(paragraph, proseWidth).forEach((piece, index) => {
-					add([span("  ", "dim"), span(piece, "dim")], 2, index > 0);
-				});
-			}
+			once(entry, "footer", () => {
+				for (const paragraph of entry.text.split(/\r?\n/)) {
+					wrap(paragraph, proseWidth).forEach((piece, index) => {
+						add([span("  ", "dim"), span(piece, "dim")], 2, index > 0);
+					});
+				}
+			});
 			prevKind = "system";
 			index += 1;
 			continue;
 		}
 		if (prevKind !== "system") blank();
-		let first = true;
-		const head = entry.who ? `${entry.who}  ` : "";
-		for (const paragraph of entry.text.split(/\r?\n/)) {
-			wrap(paragraph, Math.max(10, width - 2 - (first ? podaTextWidth(head) : 0))).forEach((piece, index) => {
-				add(first && head ? [span("  ", "dim"), span(head, "title"), span(piece, colors.text)] : [span("  ", "dim"), span(piece, colors.text)], 2, index > 0);
-				first = false;
-			});
-		}
+		once(entry, "system", () => {
+			let first = true;
+			const head = entry.who ? `${entry.who}  ` : "";
+			for (const paragraph of entry.text.split(/\r?\n/)) {
+				wrap(paragraph, Math.max(10, width - 2 - (first ? podaTextWidth(head) : 0))).forEach((piece, index) => {
+					add(first && head ? [span("  ", "dim"), span(head, "title"), span(piece, colors.text)] : [span("  ", "dim"), span(piece, colors.text)], 2, index > 0);
+					first = false;
+				});
+			}
+		});
 		prevKind = "system";
 		index += 1;
 	}
@@ -1047,7 +1087,10 @@ function chatLines(chat: PodaChatState, nowMs: number, width: number): Rows {
 		const size = chat.pending.bytes > 0 ? ` · ${(chat.pending.bytes / 1024).toFixed(1)} KB` : "";
 		add([span("  ● ", "agent"), span(chat.pending.slot, "agent"), span(`  trabajando… ${seconds} s${size}`, "dim")], 2, false);
 	}
-	for (const entry of pending) drawUser(entry);
+	for (const entry of pending) {
+		blank();
+		once(entry, "user", () => drawUser(entry));
+	}
 	return { lines, meta, calls: callHeaders };
 }
 
@@ -1516,7 +1559,7 @@ function chatScreen(state: PodaTerminalState, width: number, height: number, lay
 				layout.hits.push({ row: BODY_TOP, col: labelCol, width: labelWidth, action: { kind: "scroll_bottom" } });
 			}
 		}
-		layout.panes.push({ name: "chat", top: contentTop, left: 2, width: mainWidth - 4, height: rows, first, rows: all.meta.map((row) => shownAs(row, mainWidth - 4)) });
+		layout.panes.push({ name: "chat", top: contentTop, left: 2, width: mainWidth - 4, height: rows, first, rows: all.meta });
 	}
 	let side: string[] | null = null;
 	if (sideWidth > 0) {

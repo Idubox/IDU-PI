@@ -294,6 +294,8 @@ export class PodaConversation {
 		}
 	}
 	private lastSessions: readonly { id: string; origin: "sdk" | "cli" }[] = [];
+	/** Whether someone worked since the changes of the project were last read with nobody at work. */
+	private wasBusy = false;
 	private dragging: { pane: PodaPaneName; anchor: PodaPoint; moved: boolean; rows: readonly string[] } | null = null;
 	/** Call group whose opening anchored the view, while the user has not scrolled since. */
 	private callsAnchor: string | null = null;
@@ -480,7 +482,13 @@ export class PodaConversation {
 				// A run that cannot be read is not a reason to stop drawing.
 			}
 		}
-		if ((force || nowMs - this.lastChangesAt >= 6_000) && !this.readingChanges) {
+		// Each reading starts git twice: often while someone may be writing, and seldom while nobody works.
+		const busy = this.chat.pending !== null || this.chat.runs.some((run) => run.status === "running" || run.status === "pending");
+		if (busy) this.wasBusy = true;
+		// What was written at the end of the work is read at once.
+		const ended = this.wasBusy && !busy;
+		if ((force || ended || nowMs - this.lastChangesAt >= (busy ? 6_000 : 30_000)) && !this.readingChanges) {
+			this.wasBusy = busy;
 			this.lastChangesAt = nowMs;
 			this.readingChanges = true;
 			void this.deps.info
@@ -625,9 +633,14 @@ export class PodaConversation {
 		}
 	}
 
+	/** True while the duck moves. */
+	public splashing(nowMs: number): boolean {
+		return this.chat.fresh && nowMs - this.chat.splashAt < SPLASH_MS + SPLASH_BOB_MS + 200;
+	}
+
 	/** True while the screen has something that moves: the duck, an agent at work. */
 	public animating(nowMs: number): boolean {
-		return (this.chat.fresh && nowMs - this.chat.splashAt < SPLASH_MS + SPLASH_BOB_MS + 200) || this.chat.pending !== null || this.chat.runs.some((run) => run.status === "running" || run.status === "pending");
+		return this.splashing(nowMs) || this.chat.pending !== null || this.chat.runs.some((run) => run.status === "running" || run.status === "pending");
 	}
 
 	public unconfirmed(): readonly string[] {

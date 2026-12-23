@@ -322,11 +322,18 @@ async function runDaemon(): Promise<void> {
 			/* registry unavailable: worker execution proceeds */
 		}
 	};
+	// Asked once per process: on Windows each question starts a PowerShell, and its answer also says when the process began.
+	const identities = new Map<number, ReturnType<typeof captureProcessIdentity>>();
+	const identityOf = (pid: number): ReturnType<typeof captureProcessIdentity> => {
+		const asked = identities.get(pid) ?? captureProcessIdentity(pid);
+		identities.set(pid, asked);
+		return asked;
+	};
 	const claimEcosystemProcess = async (pid?: number, suffix?: string): Promise<void> => {
 		try {
 			const identity =
 				typeof pid === "number" && pid > 0
-					? (await captureProcessIdentity(pid)) ?? undefined
+					? (await identityOf(pid)) ?? undefined
 					: undefined;
 			const claim = addClaim({
 				sessionId: spec.sessionId,
@@ -434,7 +441,9 @@ async function runDaemon(): Promise<void> {
 	// the runner is this process, and the system keeps the number of a child until its parent knows that it ended.
 	const recordStart = async (pid: number, field: "pidStartedAt" | "runnerPidStartedAt"): Promise<void> => {
 		for (let attempt = 0; attempt < 3 && !isCompleted; attempt++) {
-			const began = await askStartTime(pid);
+			// Elsewhere the two are written in different ways, and asking costs little.
+			const known = attempt === 0 && process.platform === "win32" ? Date.parse((await identityOf(pid))?.startTime ?? "") : Number.NaN;
+			const began = Number.isFinite(known) ? known : await askStartTime(pid);
 			if (isCompleted) return;
 			if (began === null) continue;
 			record[field] = startText(began);
@@ -467,8 +476,7 @@ async function runDaemon(): Promise<void> {
 		lastKnownLogSize = statSync(spec.logPath).size;
 	} catch {}
 
-	// Child RSS footprint sampling rides the 3 s watchdog at every fifth tick
-	// (~15 s). It is deliberately sparse and fully best-effort: a failed OS
+	// Child RSS footprint sampling rides the 3 s watchdog, once a minute. It is deliberately sparse and fully best-effort: a failed OS
 	// probe must never alter, delay, or fail the run.
 	let watchdogTicks = 0;
 	let rssSamples = 0;
@@ -753,11 +761,12 @@ async function runDaemon(): Promise<void> {
 			}
 		}
 
-		// Sample the child's RSS every fifth 3 s tick (~15 s). Cheap, bounded,
-		// and wrapped so a platform probe failure never disrupts the run.
+		// Sample the child's RSS after ~15 s and then every minute: on Windows each
+		// sample starts a process. Wrapped so a platform probe failure never
+		// disrupts the run.
 		if (childPid) {
 			watchdogTicks += 1;
-			if (watchdogTicks % 5 === 0) {
+			if (watchdogTicks % 20 === 5) {
 				try {
 					const rss = sampleProcessRssBytes(childPid);
 					if (rss !== null && rss > 0) {

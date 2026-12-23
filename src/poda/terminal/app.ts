@@ -175,19 +175,38 @@ export class PodaTerminalApp {
 
 	/** A click, a drag or the wheel. Only the conversation answers the mouse for now. */
 	public mouse(event: PodaMouseEvent): void {
-		if (this.shutdown || this.paste !== null || this.state.screen.name !== "chat") return;
-		// What was clicked is read on the screen as it is now, not on the last frame that was drawn.
-		if (this.screenSize) renderPodaTerminal(this.state, this.screenSize, this.layout);
+		if (this.shutdown || this.paste !== null || this.state.screen.name !== "chat" || event.kind === "move") return;
+		// What was clicked is read on the screen as it is now, not on the last frame that was drawn, when they are not the same.
+		const size = this.screenSize;
+		if (size && (this.laidOut?.state !== this.state || this.laidOut.width !== size.width || this.laidOut.height !== size.height)) {
+			renderPodaTerminal(this.state, size, this.layout);
+			this.laidOut = { state: this.state, width: size.width, height: size.height };
+		}
 		this.conversation.mouse(event, this.layout);
 	}
 
 	/** The size of the screen, given by the host when it draws. */
 	public screenSize: { readonly width: number; readonly height: number } | null = null;
+	/** What `layout` was worked out for. */
+	private laidOut: { readonly state: PodaTerminalState; readonly width: number; readonly height: number } | null = null;
+
+	/** The rows of the screen as it is now. */
+	public frame(size: { readonly width: number; readonly height: number }): string[] {
+		this.screenSize = size;
+		this.laidOut = { state: this.state, width: size.width, height: size.height };
+		return renderPodaTerminalSafely(this.state, size, this.layout);
+	}
+
+	private animatedAt = 0;
 
 	public tick(): void {
 		const now = Date.now();
 		if (this.state.screen.name === "chat") this.conversation.poll(now);
-		if (this.state.live || this.conversation.animating(now)) this.set({});
+		// Only the first picture moves at every tick. While someone works what changes by itself are seconds.
+		if (this.conversation.splashing(now) || ((this.state.live || this.conversation.animating(now)) && now - this.animatedAt >= CLOCK_EVERY_MS)) {
+			this.animatedAt = now;
+			this.set({});
+		}
 	}
 
 	private refreshKeyDigests(): void {
@@ -560,6 +579,13 @@ export function podaFrameUpdate(shown: readonly string[] | null, next: readonly 
 	return out;
 }
 
+/** How often the seconds on the screen are drawn again while someone works. */
+const CLOCK_EVERY_MS = 250;
+/** Two frames are at least this far apart: more often than the screen shows them is only work. */
+const FRAME_MS = 16;
+/** The whole screen is written this often at most, to repair what something else wrote on it. */
+const WHOLE_EVERY_MS = 5_000;
+
 /** Straight to stderr: while an agent starts, idu-pi has the console and would take these in as its own notes. */
 export function printPodaShutdownWarnings(warnings: readonly string[]): void {
 	for (const warning of warnings) process.stderr.write(`PODA: ${warning}\n`);
@@ -614,19 +640,21 @@ export async function runPodaTerminalCli(args: readonly string[]): Promise<numbe
 		let shown: readonly string[] | null = null;
 		/** When the whole screen was last written. */
 		let wholeAt = 0;
+		/** When the last frame was drawn. */
+		let drawnAt = 0;
 		const draw = (): void => {
 			if (queued || ended) return;
 			queued = true;
-			setImmediate(() => {
+			const paintFrame = (): void => {
 				queued = false;
 				if (!app || ended) return;
-				app.screenSize = { width: stdout.columns, height: stdout.rows };
-				const frame = renderPodaTerminalSafely(app.state, app.screenSize, app.layout).slice(0, stdout.rows);
+				drawnAt = Date.now();
+				const frame = app.frame({ width: stdout.columns, height: stdout.rows }).slice(0, stdout.rows);
 				// Only the rows that changed: an animation used to rewrite the whole screen every 70 ms.
-				// The whole screen at most once a second: what something else wrote on it, or a character the terminal drew
+				// The whole screen now and then: what something else wrote on it, or a character the terminal drew
 				// wider than PODA counted, is repaired on its own, as when every frame was whole.
 				const now = Date.now();
-				if (now - wholeAt >= 1000) {
+				if (now - wholeAt >= WHOLE_EVERY_MS) {
 					shown = null;
 					wholeAt = now;
 				}
@@ -640,7 +668,10 @@ export async function runPodaTerminalCli(args: readonly string[]): Promise<numbe
 						if (!ended) app?.loadDeferred();
 					});
 				}
-			});
+			};
+			const early = FRAME_MS - (Date.now() - drawnAt);
+			if (early > 0) setTimeout(paintFrame, Math.min(early, FRAME_MS));
+			else setImmediate(paintFrame);
 		};
 		const end = (warnings: readonly string[] = []): void => {
 			if (ended) return;

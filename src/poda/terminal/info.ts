@@ -367,6 +367,18 @@ export function idupiInfoPort(options: {
 		live.set(record.runId, { bytes, atMs: Date.now(), tokens });
 		return tokens;
 	};
+	/** Who started each run: that never changes. */
+	const runOwners = new Map<string, string>();
+	/** The runs that ended, with the moment and size of the record they were read from. */
+	const endedRuns = new Map<string, { readonly stamp: string; readonly run: PodaRunInfo }>();
+	const stampOf = (path: string): string | null => {
+		try {
+			const stat = statSync(path);
+			return `${stat.mtimeMs} ${stat.size}`;
+		} catch {
+			return null;
+		}
+	};
 	return {
 		status: async (workingDir) => {
 			const result = await manager().getCapabilities({ projectPath: workingDir });
@@ -548,14 +560,27 @@ export function idupiInfoPort(options: {
 			const owner = `poda-terminal:${terminalId}:`;
 			// The name carries the time, so only the latest are opened; who owns a run is what its record says.
 			const since = Date.now() - 24 * 3_600_000;
+			if (runOwners.size > 2_000) runOwners.clear();
+			if (endedRuns.size > 2_000) endedRuns.clear();
 			for (const name of names.filter((candidate) => candidate.startsWith("IDU-") && candidate.endsWith(".json")).sort().reverse().slice(0, 400)) {
 				const started = name.endsWith(".json") ? runStart(name) : null;
 				if (started === null || started < since) continue;
+				// This is asked all the time: a run of another screen is not opened again, and one that ended only if its record changed.
+				const knownOwner = runOwners.get(name);
+				if (knownOwner !== undefined && !knownOwner.startsWith(owner)) continue;
+				const stamp = stampOf(join(IDU_SESSIONS_DIR, name));
+				const known = endedRuns.get(name);
+				if (known && stamp !== null && known.stamp === stamp) {
+					found.push(known.run);
+					continue;
+				}
 				const record = manager().getStatus(name.slice(0, -".json".length));
-				const parent = record?.request.parentOrchestrator;
-				if (!record || typeof parent !== "string" || !parent.startsWith(owner)) continue;
+				if (!record) continue;
+				const parent = record.request.parentOrchestrator;
+				runOwners.set(name, typeof parent === "string" ? parent : "");
+				if (typeof parent !== "string" || !parent.startsWith(owner)) continue;
 				const cost = record.usage?.reportedCostUsd;
-				found.push({
+				const run: PodaRunInfo = {
 					runId: record.runId,
 					slot: record.request.profile,
 					harness: record.profile.harness,
@@ -568,7 +593,9 @@ export function idupiInfoPort(options: {
 					tokens: record.status === "running" || record.status === "pending" ? liveTokens(record) : podaRunTokens(record.profile.harness, record.usage),
 					pids: [record.pid, record.runnerPid].filter((pid): pid is number => typeof pid === "number"),
 					lastActivityAt: record.status === "running" || record.status === "pending" ? lastActivityOf(record) : null,
-				});
+				};
+				if (stamp !== null && run.status !== "running" && run.status !== "pending") endedRuns.set(name, { stamp, run });
+				found.push(run);
 			}
 			return found.sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, 100);
 		},
@@ -602,6 +629,8 @@ export function idupiInfoPort(options: {
 		changes: async (workingDir) => {
 			const status = await runCapture("git", gitLooking(workingDir, "status", "--porcelain=v1", "-z", "-uall"), workingDir, 15_000);
 			if (status.code !== 0) throw new Error(status.err.trim() || "git no pudo leer el estado");
+			// With nothing changed there is nothing to count.
+			if (status.out === "") return [];
 			// Nul-separated, so that a name with spaces, arrows or quotes is a name. A rename carries two names.
 			const counts = new Map<string, { added: number | null; removed: number | null }>();
 			const numstat = await runCapture("git", gitLooking(workingDir, "diff", "HEAD", "--no-ext-diff", "--no-textconv", "--numstat", "-z"), workingDir, 15_000);
