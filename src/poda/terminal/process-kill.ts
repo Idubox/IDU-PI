@@ -32,14 +32,18 @@ function codeOf(command: string, args: readonly string[], deadlineMs: number): P
 	});
 }
 
-/** Resolves true when the process, and the tree under it on Windows, was reached or was already gone. Never rejects. */
-export async function killProcessTreeAsync(pid: number | undefined): Promise<boolean> {
+/**
+ * Resolves true when the process, and the tree under it on Windows, was reached or was already gone. Never rejects. `ours` says whether
+ * the number still belongs to the process that was meant: it is asked again before it is used a second time.
+ */
+export async function killProcessTreeAsync(pid: number | undefined, ours: () => boolean = () => true): Promise<boolean> {
 	if (!pid) return true;
 	if (process.platform === "win32") {
-		if (await strikeOnWindows(pid, null)) return true;
-		// 128: there is no such process. It was already gone.
-		const code = await codeOf("taskkill", ["/PID", String(pid), "/T", "/F"], TASKKILL_DEADLINE_MS);
-		return code === 0 || code === 128;
+		const struck = await strikeOnWindows(pid, null);
+		if (struck === "ended") return true;
+		if (struck === "stranger" || !ours()) return false;
+		// That there is no such process (128) is not an answer here: the first try may have ended it and left what it had started.
+		return (await codeOf("taskkill", ["/PID", String(pid), "/T", "/F"], TASKKILL_DEADLINE_MS)) === 0;
 	}
 	for (const target of [-pid, pid]) {
 		try {
@@ -88,17 +92,17 @@ export async function processStartTime(pid: number): Promise<ProcessStart | null
 /**
  * On Windows one command does it all: it opens the process, compares when it began and ends it while it still holds it open. The system
  * does not give the number to another process in the meantime, so what is ended is what was checked. `began` null: a child of this process
- * that has not ended, whose number is its own.
+ * that has not ended yet. One created after this was asked is another one, that got its number while the command started.
  *
  * Then what hangs from it, from the top down. `taskkill /T` lists the tree only once, and what one of its processes starts in the meantime
  * stays at work; here the system is asked again until it shows nothing new. A process is of the tree when one of the tree started it: it
  * has its number as parent and is not older, since an older one was started by someone who had that number before.
  */
-async function strikeOnWindows(pid: number, began: number | null): Promise<boolean> {
+async function strikeOnWindows(pid: number, began: number | null): Promise<"ended" | "stranger" | "unconfirmed"> {
 	const script = `$ErrorActionPreference='Stop'
 try { $root=[Diagnostics.Process]::GetProcessById(${pid}) } catch { if ($_.Exception.GetBaseException() -is [ArgumentException]) { exit 3 }; exit 4 }
 try { $h=$root.Handle; $t=($root.StartTime.ToUniversalTime()-(New-Object DateTime 1970,1,1,0,0,0,([DateTimeKind]::Utc))).TotalMilliseconds } catch { exit 4 }
-${began === null ? "" : `if ([Math]::Abs($t-(${began})) -gt ${SAME_START_MS}) { exit 5 }`}
+if (${began === null ? `$t -gt ${Date.now()}` : `[Math]::Abs($t-(${began})) -gt ${SAME_START_MS}`}) { exit 5 }
 if ($root.HasExited) { exit 3 }
 $ErrorActionPreference='Continue'
 $born=@{ ${pid}=$root.StartTime.ToString('yyyyMMddHHmmss.ffffff') }; $order=New-Object Collections.ArrayList; [void]$order.Add(${pid}); $gone=@{}; $held=@{ ${pid}=$root }
@@ -134,7 +138,7 @@ while ([DateTime]::UtcNow -lt $until) {
 exit 6`;
 	const code = await codeOf(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", script], STRIKE_DEADLINE_MS);
 	// 3: it was already gone. 5: the number is another process's now, which is left alone.
-	return code === 0 || code === 3;
+	return code === 0 || code === 3 ? "ended" : code === 5 ? "stranger" : "unconfirmed";
 }
 
 /**
@@ -145,19 +149,29 @@ exit 6`;
 export async function killRecordedProcess(pid: number, began: ProcessStart | null): Promise<boolean> {
 	if (!Number.isInteger(pid) || pid <= 0 || !mayExist(pid)) return true;
 	if (began === null) return false;
-	if (process.platform === "win32") return typeof began === "number" && Number.isFinite(began) && strikeOnWindows(pid, began);
+	if (process.platform === "win32") return typeof began === "number" && Number.isFinite(began) && (await strikeOnWindows(pid, began)) === "ended";
 	const found = await probeProcess(pid);
 	if (found.state !== "running") return found.state === "gone";
 	return sameStart(found.startedAt, began) === true && killProcessTreeAsync(pid);
 }
 
+/** The stops that have not finished, by child. */
+const striking = new WeakMap<object, Promise<boolean>>();
+
 /**
  * Ends a child of this process and what hangs from it. Once it ended nothing is sent: the system may have given its number to another.
- * While it has not, the number is its own; with the moment it began, that is checked again as it is ended. Never rejects.
+ * While it has not, the number is its own; with the moment it began, that is checked again as it is ended. Asked again while it is at it,
+ * it gives the same answer: that the child is gone does not say yet that what it started is. Never rejects.
  */
 export function killChildTreeAsync(child: Pick<ChildProcess, "pid" | "exitCode" | "signalCode"> | null, began: ProcessStart | null = null): Promise<boolean> {
-	if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
-	return began === null ? killProcessTreeAsync(child.pid) : killRecordedProcess(child.pid, began);
+	if (!child?.pid) return Promise.resolve(true);
+	const going = striking.get(child);
+	if (going) return going;
+	const alive = (): boolean => child.exitCode === null && child.signalCode === null;
+	if (!alive()) return Promise.resolve(true);
+	const strike = (began === null ? killProcessTreeAsync(child.pid, alive) : killRecordedProcess(child.pid, began)).finally(() => striking.delete(child));
+	striking.set(child, strike);
+	return strike;
 }
 
 /**

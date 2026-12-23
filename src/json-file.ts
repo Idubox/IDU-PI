@@ -56,10 +56,10 @@ export function writeTextAtomic(filePath: string, text: string): void {
 	}
 }
 
-const RENAME_PAUSES_MS = [5, 10, 20, 40, 80, 100];
+const RENAME_PAUSES_MS = [5, 10, 20, 40, 80, 160, 200];
 
 /**
- * Renames over a file, trying again for a quarter of a second at most when Windows says that it is in use: an antivirus
+ * Renames over a file, trying again for half a second at most when Windows says that it is in use: an antivirus
  * or the search index has it open for an instant after each write. Any other error, or that one until the end, is thrown.
  */
 export function renameOver(from: string, to: string, rename: (from: string, to: string) => void = renameSync): void {

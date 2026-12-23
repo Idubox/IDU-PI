@@ -488,10 +488,31 @@ test("agent control: a child that ended gets no signal, nor does a stranger that
 	assert.equal(await killChildTreeAsync({ pid: stranger.pid, exitCode: 0, signalCode: null }), true);
 	assert.equal(await killChildTreeAsync({ pid: stranger.pid, exitCode: null, signalCode: "SIGTERM" }, since), true);
 	assert.equal(await killChildTreeAsync({ pid: stranger.pid, exitCode: null, signalCode: null }, before(since)), false, "what was kept of it says that it is another");
+	if (process.platform === "win32") {
+		// The child ended and its number was given to another while the command that ends it was starting.
+		const clock = Date.now;
+		Date.now = () => Number(since) - 10_000;
+		let late: Promise<boolean>;
+		try {
+			late = killChildTreeAsync({ pid: stranger.pid, exitCode: null, signalCode: null });
+		} finally {
+			Date.now = clock;
+		}
+		assert.equal(await late, false, "what began after it was asked is another");
+	}
 	await settle(200);
 	assert.equal(stranger.alive(), true);
-	assert.equal(await killChildTreeAsync(stranger.child, since), true);
+	const stop = killChildTreeAsync(stranger.child, since);
 	await stranger.closed;
+	assert.equal(await stop, true);
+
+	// The child ends before what it started: asked again meanwhile, the answer is the one of the stop at work, not that the child is gone.
+	const child = { pid: 2 ** 30, exitCode: null as number | null, signalCode: null };
+	const first = killChildTreeAsync(child);
+	child.exitCode = 1;
+	assert.equal(killChildTreeAsync(child), first);
+	await first;
+	assert.equal(await killChildTreeAsync(child), true);
 });
 
 test("agent control: a run counts as stopped only when its record and all its processes say so", async () => {

@@ -984,7 +984,8 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 				});
 				retry = setTimeout(() => {
 					if (settled) return;
-					void Promise.resolve(stopTree(child)).then((reached) => {
+					// Once the child is gone there is no tree to find any more: a first try that was not confirmed stays so.
+					void killCheck!.then((first) => (first || child.exitCode !== null || child.signalCode !== null ? first : stopTree(child))).then((reached) => {
 						if (reached) {
 							treeStopped = true;
 							stopState.confirmed = true;

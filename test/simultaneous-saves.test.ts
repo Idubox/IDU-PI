@@ -59,7 +59,7 @@ test("a file in use for an instant is tried again, and what does not pass is sai
 	}
 	const always = failing("EPERM", Infinity);
 	assert.throws(() => renameOver("a", "b", always.rename), /EPERM/);
-	assert.equal(always.calls(), 7, "it does not try forever");
+	assert.equal(always.calls(), 8, "it does not try forever");
 	const gone = failing("ENOENT", 1);
 	assert.throws(() => renameOver("a", "b", gone.rename), /ENOENT/);
 	assert.equal(gone.calls(), 1, "another error does not change by waiting");

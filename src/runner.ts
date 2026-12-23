@@ -489,6 +489,7 @@ async function runDaemon(): Promise<void> {
 	if (childPid) void recordStart(childPid, "pidStartedAt");
 	let watchdogTimer: NodeJS.Timeout | null = null;
 	let fallbackTimer: NodeJS.Timeout | null = null;
+	let ending: Promise<void> = Promise.resolve();
 
 	const finalize = (
 		exitCode: number | null,
@@ -672,6 +673,8 @@ async function runDaemon(): Promise<void> {
 		cleanupFiles(spec);
 		// The result is already saved, so nobody waits for this.
 		void (async () => {
+			// What ends the tree is a child of this process, and would be cut short with it.
+			await ending;
 			const note = resolve(IDU_HOME, "leftovers.log");
 			try {
 				// Windows does not let anyone delete a folder that a process is in.
@@ -705,6 +708,18 @@ async function runDaemon(): Promise<void> {
 		})();
 	};
 
+	/** Ends the child with all that it started, trying again while it is there. The end of the child finishes the run; if it does not say it, this does. */
+	const endTree = (status: "failed" | "timeout", reason: string): void => {
+		ending = (async () => {
+			let ended = await killChildTreeAsync(child);
+			for (let tries = 0; tries < 2 && !ended && child?.exitCode === null && child.signalCode === null; tries++) {
+				await new Promise((done) => setTimeout(done, 1_000));
+				ended = await killChildTreeAsync(child);
+			}
+			fallbackTimer = setTimeout(() => finalize(null, status, ended ? reason : `${reason} Something that it started may still be running.`), 2_000);
+		})();
+	};
+
 	const triggerTimeout = (
 		reason: string,
 		timeoutClass: "HARD_CAP_TIMEOUT" | "IDLE_TIMEOUT" | "EXECUTION_TIMEOUT",
@@ -714,8 +729,8 @@ async function runDaemon(): Promise<void> {
 		record.errorClass = timeoutClass;
 		record.failureOrigin = "timeout";
 		record.error = `Execution timed out: ${reason}`;
-		if (process.platform === "win32") void killChildTreeAsync(child);
-		else if (childPid) killProcessTree(childPid, reason);
+		if (process.platform === "win32") return endTree("timeout", record.error);
+		if (childPid) killProcessTree(childPid, reason);
 
 		fallbackTimer = setTimeout(() => {
 			finalize(null, "timeout", `Execution timed out: ${reason}`);
@@ -729,9 +744,7 @@ async function runDaemon(): Promise<void> {
 		record.failureOrigin = "host_os";
 		record.error = reason;
 		if (watchdogTimer) clearInterval(watchdogTimer);
-		// The end of the child finishes the run; this is for a child that does not say it.
-		fallbackTimer = setTimeout(() => finalize(null, "failed", reason), 2 * DISK_SYNC_INTERVAL_MS);
-		void killChildTreeAsync(child);
+		endTree("failed", reason);
 	};
 
 	let lastDiskSync = Date.now();
