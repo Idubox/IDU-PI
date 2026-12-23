@@ -323,6 +323,7 @@ export function writeIduDoMcpConfig(dir = configDir(), options: IduDoPolicy = {}
 		PODA_DO_NAMED_SLOTS: namedSlotsValue(options.namedSlots),
 		PODA_DO_SOURCES: sourcesValue(options.sources),
 		PODA_DO_MANOS: options.manos ? "1" : "0",
+		PODA_DO_OWNER: String(process.pid),
 		...inboxEnv(options.inbox),
 		IDU_HOME: getIduHome(),
 		// idu_do runs in the clean Claude's environment; it puts the user's back, so that its Claude agents read the user's CLAUDE.md.
@@ -579,6 +580,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					PODA_ORCH_CLI: config.cli,
 					PODA_ORCH_SESSION: sessionId ?? "",
 					PODA_ORCH_ACCOUNT: accountOfOrchestrator(config.cli, config.model) ?? "",
+					PODA_DO_OWNER: String(process.pid),
 					PODA_DO_NAMED_SLOTS: namedSlotsValue(namedSlots),
 					PODA_DO_SOURCES: sourcesValue(sources),
 					PODA_DO_MANOS: manos ? "1" : "0",
@@ -725,6 +727,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					// Claude and Pi get their session from PODA, so it is known from the first turn.
 					PODA_ORCH_SESSION: id,
 					PODA_ORCH_ACCOUNT: orchestratorAccount ?? "",
+					PODA_DO_OWNER: String(process.pid),
 					PODA_DO_NAMED_SLOTS: namedSlotsValue(namedSlots),
 					PODA_DO_SOURCES: sourcesValue(sources),
 					PODA_DO_MANOS: manos ? "1" : "0",

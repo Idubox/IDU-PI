@@ -436,8 +436,8 @@ test("manos: only approved scripts run, their fingerprint keeps them current, fa
 	assert.ok(resultText(long).length <= 6_000);
 	approveTest(dir, "sleep", home);
 	const startedAt = Date.now();
-	// Late enough for the script to be running: a process born while `taskkill` walks the tree escapes it.
-	const timedOut = await callDelegateTool({ action: "test", run: "sleep" }, base(dir, { testTimeoutMs: 5_000 }));
+	// While npm is still starting what it runs: what is born during the stop ends too.
+	const timedOut = await callDelegateTool({ action: "test", run: "sleep" }, base(dir, { testTimeoutMs: 300 }));
 	const elapsed = Date.now() - startedAt;
 	assert.equal(timedOut.isError, true);
 	assert.match(resultText(timedOut), /timed out/);

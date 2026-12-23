@@ -20,7 +20,7 @@ import { filePodaProjectMemory } from "./project-memory.js";
 import { asksAboutConversations, recallText, wantsRecall, type PodaRememberedSession } from "./recall.js";
 import { cleanNotes, filePodaDelegationLedger, needHash, needKey, outcomeOf, podaLearningDir, wordHashes, type PodaAuditVerdict, type PodaDelegationLabel, type PodaDelegationLedger, type PodaDelegationRecord, type PodaShadowChoice, type PodaStoppedBy } from "./delegations.js";
 import { agentStandings, attributeDefects, auditedRun, auditVerdict, bestByRole, countDefects, overconsumption, couldBeEven, roleOf, saysClean, screenOf, shadowChoice, shortTokens, spentBy, standingNote, usualSpend, type PodaAgentStanding } from "./learning.js";
-import { PodaLineBuffer } from "./process-kill.js";
+import { mayExist, PodaLineBuffer } from "./process-kill.js";
 import { idupiAgentPort, type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, type PodaAgentReply, type PodaArmarioTool, type PodaStopOutcome, resolvePodaAgent } from "./agents.js";
 import { within } from "./run-stop.js";
 import { takeUserInbox, type PodaTakenMessages, type PodaUserInbox } from "./user-inbox.js";
@@ -101,6 +101,20 @@ const STOP_WAIT_MS = 40_000;
 /** How long everything still at work is given to stop when the orchestrator is gone. PODA's client waits longer before it kills the server. */
 const CLOSE_MS = 35_000;
 const CLOSE_PAUSE_MS = 500;
+const OWNER_CHECK_MS = 3_000;
+
+/** Calls `gone` once when the PODA that opened this process is no longer there. Its number is taken out of the environment: agents do not inherit it. */
+export function whenOwnerEnds(env: NodeJS.ProcessEnv, gone: () => void, everyMs = OWNER_CHECK_MS): void {
+	const owner = Number(env.PODA_DO_OWNER);
+	delete env.PODA_DO_OWNER;
+	if (!(owner > 0)) return;
+	const timer = setInterval(() => {
+		if (mayExist(owner)) return;
+		clearInterval(timer);
+		gone();
+	}, everyMs);
+	timer.unref();
+}
 /** An answer is cut here: the rest would only fill the context of the orchestrator. */
 const MAX_REPLY_CHARS = 60_000;
 const MAX_INPUT_CHARS = 2_000_000;
@@ -2676,6 +2690,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 	const manos = process.env.PODA_DO_MANOS === "1";
 	delete process.env.PODA_DO_SOURCES;
 	delete process.env.PODA_DO_MANOS;
+	// PODA can end without closing anything, and the CLI may then go on with its turn: nobody would see what the agents do.
+	whenOwnerEnds(process.env, () => process.stdin.destroy());
 	const workingDir = process.env.PODA_DO_CWD || process.cwd();
 	const parent = `poda-terminal:${process.env.PODA_TERMINAL_ID ?? "unknown"}:${process.env.PODA_TURN_ID ?? "unknown"}`;
 	void runDelegateServer({

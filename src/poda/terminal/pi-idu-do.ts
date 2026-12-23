@@ -13,7 +13,7 @@
  */
 import { createHash } from "node:crypto";
 import { idupiAgentPort, type PodaAgentCall, type PodaAgentPort } from "./agents.js";
-import { callDelegateTool, markAnswerDelivered, namedSlotsFromEnv, PODA_DO_TOOL, podaConversationName, podaDoTool, sourcesFromEnv, stopAllRuns, type DelegateToolOptions } from "./delegate-server.js";
+import { callDelegateTool, markAnswerDelivered, namedSlotsFromEnv, PODA_DO_TOOL, podaConversationName, podaDoTool, sourcesFromEnv, stopAllRuns, whenOwnerEnds, type DelegateToolOptions } from "./delegate-server.js";
 import { filePodaProjectMemory } from "./project-memory.js";
 import { pricedLedger } from "./costs.js";
 import { filePodaDelegationLedger } from "./delegations.js";
@@ -479,4 +479,5 @@ export default function podaIduDoExtension(pi: PiApi, _context?: unknown, port: 
 	});
 	// Pi waits for this before it leaves: until then an agent could go on alone.
 	pi.on("session_shutdown", () => stopAllRuns(options));
+	whenOwnerEnds(env, () => void stopAllRuns(options));
 }

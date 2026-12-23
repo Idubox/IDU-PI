@@ -11,44 +11,45 @@ const TASKKILL_DEADLINE_MS = 5_000;
 /** Checking who a process is, ending it and seeing it gone, all in one command. */
 const STRIKE_DEADLINE_MS = 10_000;
 
+/** Runs a program to its end and gives its code; null when it could not start or took too long. Never rejects. */
+function codeOf(command: string, args: readonly string[], deadlineMs: number): Promise<number | null> {
+	return new Promise((done) => {
+		try {
+			const killer = spawn(command, [...args], { stdio: "ignore", windowsHide: true });
+			const hung = setTimeout(() => {
+				killer.kill();
+				done(null);
+			}, deadlineMs);
+			hung.unref();
+			killer.once("error", () => done(null));
+			killer.once("close", (code) => {
+				clearTimeout(hung);
+				done(code);
+			});
+		} catch {
+			done(null);
+		}
+	});
+}
+
 /** Resolves true when the process, and the tree under it on Windows, was reached or was already gone. Never rejects. */
-export function killProcessTreeAsync(pid: number | undefined): Promise<boolean> {
-	if (!pid) return Promise.resolve(true);
+export async function killProcessTreeAsync(pid: number | undefined): Promise<boolean> {
+	if (!pid) return true;
 	if (process.platform === "win32") {
-		return new Promise((done) => {
-			let answered = false;
-			const answer = (reached: boolean): void => {
-				if (answered) return;
-				answered = true;
-				done(reached);
-			};
-			try {
-				const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
-				const hung = setTimeout(() => {
-					killer.kill();
-					answer(false);
-				}, TASKKILL_DEADLINE_MS);
-				hung.unref();
-				killer.once("error", () => answer(false));
-				// 128: there is no such process. It was already gone.
-				killer.once("close", (code) => {
-					clearTimeout(hung);
-					answer(code === 0 || code === 128);
-				});
-			} catch {
-				answer(false);
-			}
-		});
+		if (await strikeOnWindows(pid, null)) return true;
+		// 128: there is no such process. It was already gone.
+		const code = await codeOf("taskkill", ["/PID", String(pid), "/T", "/F"], TASKKILL_DEADLINE_MS);
+		return code === 0 || code === 128;
 	}
 	for (const target of [-pid, pid]) {
 		try {
 			process.kill(target, "SIGKILL");
-			return Promise.resolve(true);
+			return true;
 		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code === "ESRCH" && target === pid) return Promise.resolve(true);
+			if ((err as NodeJS.ErrnoException).code === "ESRCH" && target === pid) return true;
 		}
 	}
-	return Promise.resolve(false);
+	return false;
 }
 
 /** What the system says of a pid. `unknown`: it could not be asked, which is never the same as `gone`. */
@@ -86,36 +87,54 @@ export async function processStartTime(pid: number): Promise<ProcessStart | null
 
 /**
  * On Windows one command does it all: it opens the process, compares when it began and ends it while it still holds it open. The system
- * does not give the number to another process in the meantime, so what is ended is what was checked.
+ * does not give the number to another process in the meantime, so what is ended is what was checked. `began` null: a child of this process
+ * that has not ended, whose number is its own.
+ *
+ * Then what hangs from it, from the top down. `taskkill /T` lists the tree only once, and what one of its processes starts in the meantime
+ * stays at work; here the system is asked again until it shows nothing new. A process is of the tree when one of the tree started it: it
+ * has its number as parent and is not older, since an older one was started by someone who had that number before.
  */
-function strikeOnWindows(pid: number, began: number): Promise<boolean> {
+async function strikeOnWindows(pid: number, began: number | null): Promise<boolean> {
 	const script = `$ErrorActionPreference='Stop'
-try { $p=[Diagnostics.Process]::GetProcessById(${pid}) } catch { if ($_.Exception.GetBaseException() -is [ArgumentException]) { exit 3 }; exit 4 }
-try { $h=$p.Handle; $t=($p.StartTime.ToUniversalTime()-(New-Object DateTime 1970,1,1,0,0,0,([DateTimeKind]::Utc))).TotalMilliseconds } catch { exit 4 }
-if ([Math]::Abs($t-(${began})) -gt ${SAME_START_MS}) { exit 5 }
-if ($p.HasExited) { exit 3 }
+try { $root=[Diagnostics.Process]::GetProcessById(${pid}) } catch { if ($_.Exception.GetBaseException() -is [ArgumentException]) { exit 3 }; exit 4 }
+try { $h=$root.Handle; $t=($root.StartTime.ToUniversalTime()-(New-Object DateTime 1970,1,1,0,0,0,([DateTimeKind]::Utc))).TotalMilliseconds } catch { exit 4 }
+${began === null ? "" : `if ([Math]::Abs($t-(${began})) -gt ${SAME_START_MS}) { exit 5 }`}
+if ($root.HasExited) { exit 3 }
 $ErrorActionPreference='Continue'
-$null = & "$env:SystemRoot\\System32\\taskkill.exe" /PID ${pid} /T /F 2>&1
-if ($p.WaitForExit(3000)) { exit 0 }
+$born=@{ ${pid}=$root.StartTime.ToString('yyyyMMddHHmmss.ffffff') }; $order=New-Object Collections.ArrayList; [void]$order.Add(${pid}); $gone=@{}; $held=@{ ${pid}=$root }
+$list=New-Object Management.ManagementObjectSearcher 'SELECT ProcessId,ParentProcessId,CreationDate FROM Win32_Process'
+$until=[DateTime]::UtcNow.AddMilliseconds(${STRIKE_DEADLINE_MS - 2_500})
+while ([DateTime]::UtcNow -lt $until) {
+  $all=@{}
+  try { foreach ($o in $list.Get()) { if ($o.CreationDate) { $all[[int]$o.ProcessId]=@([int]$o.ParentProcessId,[string]$o.CreationDate) } } } catch { exit 6 }
+  do {
+    $more=$false
+    foreach ($id in @($all.Keys)) {
+      $by=$all[$id][0]; $at=$all[$id][1]
+      if ($id -eq $PID -or $born.ContainsKey($id) -or -not $born.ContainsKey($by) -or [string]::CompareOrdinal($at,$born[$by]) -lt 0) { continue }
+      if (-not $held.ContainsKey($by) -and $all.ContainsKey($by) -and $all[$by][1] -ne $born[$by] -and [string]::CompareOrdinal($at,$all[$by][1]) -ge 0) { continue }
+      $born[$id]=$at; [void]$order.Add($id); $more=$true
+    }
+  } while ($more)
+  $work=0
+  foreach ($id in $order) {
+    if ($gone.ContainsKey($id)) { continue }
+    $work++
+    if (-not $held.ContainsKey($id)) {
+      try { $one=[Diagnostics.Process]::GetProcessById($id) } catch { if ($_.Exception.GetBaseException() -is [ArgumentException]) { $gone[$id]=1 }; continue }
+      try { $h=$one.Handle; $same=$one.StartTime.ToString('mmss.ff') -eq $born[$id].Substring(10,7) } catch { continue }
+      if (-not $same) { $gone[$id]=1; continue }
+      $held[$id]=$one
+    }
+    try { $held[$id].Kill() } catch {}
+    try { if ($held[$id].WaitForExit(1000)) { $gone[$id]=1 } } catch {}
+  }
+  if ($work -eq 0) { exit 0 }
+}
 exit 6`;
-	return new Promise((done) => {
-		try {
-			const child = spawn(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", script], { stdio: "ignore", windowsHide: true });
-			const hung = setTimeout(() => {
-				child.kill();
-				done(false);
-			}, STRIKE_DEADLINE_MS);
-			hung.unref();
-			child.once("error", () => done(false));
-			child.once("close", (code) => {
-				clearTimeout(hung);
-				// 3: it was already gone. 5: the number is another process's now, which is left alone.
-				done(code === 0 || code === 3);
-			});
-		} catch {
-			done(false);
-		}
-	});
+	const code = await codeOf(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", script], STRIKE_DEADLINE_MS);
+	// 3: it was already gone. 5: the number is another process's now, which is left alone.
+	return code === 0 || code === 3;
 }
 
 /**

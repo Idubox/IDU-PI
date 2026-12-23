@@ -8,11 +8,11 @@ import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { agentRun, describeRun, IDLE_WARNING_MS, REPEATED_ACTION_WARNING, runWarnings } from "../src/poda/terminal/agent-runs.js";
 import { endRun, idupiAgentPort, type PodaPortDeps, type PodaStopRetry, type PodaAgentCall, type PodaAgentGlance, type PodaAgentInfo, type PodaAgentPort, type PodaAgentReply, type PodaStopOutcome } from "../src/poda/terminal/agents.js";
-import { callDelegateTool, PODA_DO_TOOL, podaDoTool, runDelegateServer, stopAllRuns, type DelegateCallControl, type DelegateToolOptions, type DelegateToolResult } from "../src/poda/terminal/delegate-server.js";
+import { callDelegateTool, PODA_DO_TOOL, podaDoTool, runDelegateServer, stopAllRuns, whenOwnerEnds, type DelegateCallControl, type DelegateToolOptions, type DelegateToolResult } from "../src/poda/terminal/delegate-server.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
 import { createStdioMcpClient } from "../src/poda/terminal/mcp-client.js";
 import podaIduDoExtension from "../src/poda/terminal/pi-idu-do.js";
-import { killChildTreeAsync, killRecordedProcess, probeProcess, processStartTime, recordedProcessEnded, type PodaProcessState } from "../src/poda/terminal/process-kill.js";
+import { killChildTreeAsync, killRecordedProcess, mayExist, probeProcess, processStartTime, recordedProcessEnded, type PodaProcessState } from "../src/poda/terminal/process-kill.js";
 import { stopMemory, type StoppableRecord } from "../src/poda/terminal/run-stop.js";
 import { RunStartCancelledError } from "../src/process-manager.js";
 import { linuxProcessStart, parseStart, sameStart, startText, type ProcessStart } from "../src/process-start.js";
@@ -721,6 +721,100 @@ test("agent control: the runner records when its processes began, and with that 
 	void closed.then(() => (over = true));
 	assert.equal(await endRun({ read: () => ({ ...record, status: over ? "failed" : "running" }) }), "stopped");
 	for (const pid of [record.pid, record.runnerPid!]) assert.deepEqual(await probeProcess(pid), { state: "gone" });
+});
+
+test("agent control: a stop also ends what the tree starts while it is being stopped, and nothing else", { skip: process.platform !== "win32" && "Windows only", timeout: 60_000 }, async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "poda-births-"));
+	const bystander = sleeper(t);
+	const sleep = "setTimeout(()=>{},60000)";
+	// Each one starts others on its own for as long as it lives, as npm and the CLIs do when they begin; `detached` so that they outlive it.
+	const born = join(dir, "born");
+	mkdirSync(born);
+	writeFileSync(join(dir, "tree.cjs"), `const { spawn } = require("node:child_process"); const { writeFileSync } = require("node:fs");
+const left = Number(process.argv[2]);
+const start = (args) => { const c = spawn(process.execPath, args, { detached: true, stdio: "ignore", windowsHide: true }); writeFileSync(${JSON.stringify(born)} + "/" + c.pid, ""); };
+if (left > 0) start([__filename, String(left - 1)]);
+let n = 0; const timer = setInterval(() => { start(["-e", ${JSON.stringify(sleep)}]); if (++n === 12) clearInterval(timer); }, 60);
+${sleep};`);
+	const pids = (): number[] => readdirSync(born).map(Number);
+	const root = spawn(process.execPath, [join(dir, "tree.cjs"), "2"], { stdio: "ignore", windowsHide: true });
+	const closed = new Promise((done) => root.once("close", done));
+	// The processes first: one that is left keeps the folder, and the output of the tests, open.
+	t.after(async () => {
+		root.kill();
+		for (const pid of pids()) try { process.kill(pid); } catch { /* gone */ }
+		await closed;
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+	});
+	await settle(300);
+	assert.equal(await killChildTreeAsync(root), true);
+	await closed;
+	await settle(300);
+	assert.ok(pids().length > 0);
+	assert.deepEqual(pids().filter((pid) => mayExist(pid)), [], `of ${pids().length} started`);
+	assert.equal(bystander.alive(), true);
+});
+
+test("agent control: a run whose owner is gone without stopping it ends by itself, and one without an owner goes on", { timeout: 60_000 }, async (t) => {
+	const { root, home, env } = lonelyHome(t);
+	const owner = sleeper(t);
+	const start = (runId: string, more: object) => {
+		const [sessionPath, specPath] = [join(home, "sessions", `${runId}.json`), join(home, "runtime", `${runId}.spec.json`)];
+		writeFileSync(specPath, JSON.stringify({ runId, sessionId: runId, harness: "pi", command: process.execPath, args: ["-e", "setInterval(()=>{},1000)"], workingDir: root, env: {}, logPath: join(home, "logs", `${runId}.log`), sessionPath, pidPath: join(home, "runtime", `${runId}.pid`), specPath, ...more }));
+		const runner = spawn(process.execPath, [resolve("dist", "src", "runner.js"), "--spec", specPath], { env, cwd: root, stdio: "ignore", windowsHide: true });
+		const closed = new Promise<void>((done) => runner.once("close", () => done()));
+		const read = (): RunRecord | null => {
+			try {
+				return JSON.parse(readFileSync(sessionPath, "utf8")) as RunRecord;
+			} catch {
+				return null;
+			}
+		};
+		return { closed, read, end: async () => (await killChildTreeAsync(runner), await closed) };
+	};
+	const [owned, alone] = [start("IDU-1", { ownerPid: owner.pid }), start("IDU-2", {})];
+	// Ended here and not in `t.after`: those go in order, and the first one removes the home where these work.
+	try {
+		for (let n = 0; n < 300 && !(owned.read()?.pid && alone.read()?.pid); n++) await settle(50);
+		const [mine, other] = [owned.read()!.pid!, alone.read()!.pid!];
+		assert.equal(mayExist(mine), true);
+		owner.child.kill();
+		await owned.closed;
+		assert.equal(mayExist(mine), false, "its CLI does not go on spending");
+		assert.deepEqual([owned.read()!.status, owned.read()!.error], ["failed", "The program that started this run is gone, so the run was ended."]);
+		assert.equal(mayExist(other), true, "a run started from outside PODA outlives who started it");
+		assert.equal(alone.read()!.status, "running");
+	} finally {
+		await Promise.all([owned.end(), alone.end()]);
+	}
+});
+
+test("agent control: PODA's server leaves when PODA is gone, although its CLI keeps it open", { timeout: 60_000 }, async (t) => {
+	let told = 0;
+	const [poda, crashed] = [sleeper(t), sleeper(t)];
+	const mark: NodeJS.ProcessEnv = { PODA_DO_OWNER: String(crashed.pid) };
+	whenOwnerEnds(mark, () => void (told += 1), 20);
+	whenOwnerEnds({}, () => assert.fail("it has no owner"), 20);
+	assert.deepEqual(mark, {}, "the agents do not inherit it");
+	await settle(100);
+	assert.equal(told, 0);
+	crashed.child.kill();
+	await crashed.closed;
+	await settle(200);
+	assert.equal(told, 1);
+
+	const { root, env } = lonelyHome(t);
+	const own = spawn(process.execPath, [resolve("dist", "src", "poda", "terminal", "delegate-server.js")], { env: { ...env, PODA_DO_CWD: root, PODA_DO_OWNER: String(poda.pid) }, cwd: root, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+	const left = new Promise((done) => own.once("close", done));
+	try {
+		own.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })}\n`);
+		await new Promise((done) => own.stdout.once("data", done));
+		poda.child.kill();
+		assert.equal(await Promise.race([left, settle(30_000)]), 0);
+	} finally {
+		own.kill();
+		await left;
+	}
 });
 
 test("agent control: a record that cannot be written costs no answer, is tried once and leaves no call waiting", async (t) => {

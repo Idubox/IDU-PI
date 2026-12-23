@@ -950,14 +950,14 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 							stopState.confirmed = true;
 						}
 					}).catch(() => false);
-				}, 1_000);
+				}, 3_000);
 				retry.unref?.();
 				fallback = setTimeout(() => {
 					child.stdout?.destroy();
 					child.stderr?.destroy();
 					treeStopped = false;
 					finish({ code: null, error: "process tree did not close after being stopped" });
-				}, 4_000);
+				}, 8_000);
 				fallback.unref?.();
 			};
 			const onAbort = (): void => {

@@ -726,6 +726,8 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 						{ task: text, profile: slot, profileExplicit: true, workingDir, sessionId: sessionId ?? undefined, parentOrchestrator: parent ?? "poda-terminal", stock: clean, ...(clean && userResources.length ? { allowedMcps: [...userResources], optionalMcps: true } : {}), ...broker, ...(fleet ? { fleet } : {}), ...(contextFiles?.length ? { contextFiles: [...contextFiles] } : {}) },
 						true,
 						{
+							// Nobody follows it once this process is gone: it must not go on spending alone.
+							ownerPid: process.pid,
 							signal: starting.signal,
 							onSpawn: (id) => {
 								runId = id;

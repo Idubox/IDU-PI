@@ -28,6 +28,7 @@ import {
 } from "./process-manager.js";
 import { closeLeftoverServers } from "./leftover-servers.js";
 import { isProcessAlive, killProcessTree, sampleProcessRssBytes } from "./process-utils.js";
+import { killChildTreeAsync } from "./poda/terminal/process-kill.js";
 import { cleanupRunTmp, prepareRunTmp, sweepStaleRunTmp } from "./run-tmp.js";
 import { shouldCountTurn, canonicalHarnessName } from "./session-policy.js";
 import { higherTier } from "./data-tiers.js";
@@ -675,7 +676,7 @@ async function runDaemon(): Promise<void> {
 			try {
 				// Windows does not let anyone delete a folder that a process is in.
 				process.chdir(dirname(fileURLToPath(import.meta.url)));
-				const closed = await closeLeftoverServers(spec.runId);
+				const closed = await closeLeftoverServers(spec.runId, startMs - 1_000);
 				if (closed.length > 0) appendFileSync(note, `${new Date().toISOString()} ${spec.runId} closed ${closed.join(", ")}\n`);
 			} catch {
 				// best effort
@@ -713,9 +714,8 @@ async function runDaemon(): Promise<void> {
 		record.errorClass = timeoutClass;
 		record.failureOrigin = "timeout";
 		record.error = `Execution timed out: ${reason}`;
-		if (childPid) {
-			killProcessTree(childPid, reason);
-		}
+		if (process.platform === "win32") void killChildTreeAsync(child);
+		else if (childPid) killProcessTree(childPid, reason);
 
 		fallbackTimer = setTimeout(() => {
 			finalize(null, "timeout", `Execution timed out: ${reason}`);
@@ -723,11 +723,26 @@ async function runDaemon(): Promise<void> {
 		fallbackTimer.unref();
 	};
 
+	/** Its owner ended without stopping it: PODA was closed by the system, or failed. */
+	const endWithoutOwner = (): void => {
+		const reason = "The program that started this run is gone, so the run was ended.";
+		record.failureOrigin = "host_os";
+		record.error = reason;
+		if (watchdogTimer) clearInterval(watchdogTimer);
+		// The end of the child finishes the run; this is for a child that does not say it.
+		fallbackTimer = setTimeout(() => finalize(null, "failed", reason), 2 * DISK_SYNC_INTERVAL_MS);
+		void killChildTreeAsync(child);
+	};
+
 	let lastDiskSync = Date.now();
 	let lastEcosystemHeartbeat = Date.now();
 
 	watchdogTimer = setInterval(() => {
 		if (isCompleted) return;
+		if (spec.ownerPid && !isProcessAlive(spec.ownerPid)) {
+			endWithoutOwner();
+			return;
+		}
 
 		const now = Date.now();
 		const elapsedTotal = now - startMs;

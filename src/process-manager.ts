@@ -201,6 +201,8 @@ export interface RunStartControl {
 	readonly signal?: AbortSignal;
 	/** Called as soon as the process of the run exists, before anything else can fail. */
 	readonly onSpawn?: (runId: string) => void;
+	/** The run ends when this process does. Without it, it goes on alone: whoever asks later finds its result. */
+	readonly ownerPid?: number;
 }
 
 export class CrossCliProcessManager {
@@ -780,6 +782,7 @@ export class CrossCliProcessManager {
 			noRules,
 			...(lab ? { lab } : {}),
 			...(capsule?.capsuleDir ? { capsuleDir: capsule.capsuleDir } : {}),
+			...(start.ownerPid ? { ownerPid: start.ownerPid } : {}),
 		};
 
 		// 11. Spawn detached runner daemon. Until it runs, only this process can free
