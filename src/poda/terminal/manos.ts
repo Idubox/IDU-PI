@@ -8,10 +8,11 @@
  */
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
 import { safeGitEnv } from "../../git-safe.js";
+import { renameOver } from "../../json-file.js";
 import { unwrapCmdExecutable } from "../../cmdline.js";
 import { buildWorkerSpawnEnv } from "../../runner.js";
 import { cleanupRunTmp, prepareRunTmp } from "../../run-tmp.js";
@@ -80,7 +81,7 @@ function atomicJson(path: string, value: unknown): void {
 	const temp = join(dirname(path), `.${basename(path)}.${process.pid}-${randomBytes(5).toString("hex")}.tmp`);
 	try {
 		writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
-		renameSync(temp, path);
+		renameOver(temp, path);
 	} finally {
 		try {
 			rmSync(temp, { force: true });
@@ -628,7 +629,7 @@ function atomicWrite(target: string, data: Buffer, beforeRename?: (target: strin
 			}
 			try {
 				beforeRename?.(target);
-				renameSync(temp, target);
+				renameOver(temp, target);
 			} catch (err) {
 				if (cleared) {
 					try {
@@ -649,7 +650,7 @@ function atomicWrite(target: string, data: Buffer, beforeRename?: (target: strin
 		} else {
 			writeFileSync(temp, data, { flag: "wx" });
 			beforeRename?.(target);
-			renameSync(temp, target);
+			renameOver(temp, target);
 		}
 	} catch (err) {
 		try {

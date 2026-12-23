@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { withHomeLock } from "../src/home-lock.js";
+import { renameOver } from "../src/json-file.js";
 import { assertFolderStaysInside, assertStaysInside } from "../src/project-paths.js";
 import { openAccountBreaker } from "../src/remediations.js";
 import { defaultDeliveryDeps, deliverToIdupi, readPendingDeliveries, retryPendingDeliveries } from "../src/delivery.js";
@@ -40,6 +41,29 @@ async function race(env: NodeJS.ProcessEnv, imports: string, body: string): Prom
 	});
 	assert.deepEqual((await Promise.all(ends)).filter(Boolean), [], "no save fails");
 }
+
+test("a file in use for an instant is tried again, and what does not pass is said", () => {
+	const failing = (code: string, times: number) => {
+		let calls = 0;
+		return {
+			calls: () => calls,
+			rename: () => {
+				if (++calls <= times) throw Object.assign(new Error(code), { code });
+			},
+		};
+	};
+	for (const code of ["EPERM", "EACCES", "EBUSY"]) {
+		const busy = failing(code, 3);
+		renameOver("a", "b", busy.rename);
+		assert.equal(busy.calls(), 4, code);
+	}
+	const always = failing("EPERM", Infinity);
+	assert.throws(() => renameOver("a", "b", always.rename), /EPERM/);
+	assert.equal(always.calls(), 7, "it does not try forever");
+	const gone = failing("ENOENT", 1);
+	assert.throws(() => renameOver("a", "b", gone.rename), /ENOENT/);
+	assert.equal(gone.calls(), 1, "another error does not change by waiting");
+});
 
 test("slots, pins and account breakers saved at the same time are all kept", async () => {
 	await withHome(async ({ root, home, env, read }) => {
