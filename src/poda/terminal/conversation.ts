@@ -18,6 +18,7 @@ import { redactSecretsInText } from "../../security-scan.js";
 import { needHash, outcomeOf, type PodaDelegationLedger, type PodaDelegationRecord, type PodaTurnRecord } from "./delegations.js";
 import { isCorrection, turnLink } from "./intent.js";
 import { within } from "./run-stop.js";
+import { sharedPriceBook, turnCost as turnCostOf } from "./costs.js";
 import { freeToRead, readSpendQuota, spendSource, type PodaAccountReading, type PodaSpendSource } from "./spend.js";
 import type { TokenAccount } from "./token-accounting.js";
 import { randomBytes } from "node:crypto";
@@ -2199,12 +2200,9 @@ export class PodaConversation {
 			const before = params.before ?? params.askedBefore()?.reading ?? null;
 			// Only a reading from after the end closes the turn; the last one that PODA happened to have may leave out its final part.
 			const asked = params.asked?.reading && Date.parse(params.asked.reading.at) >= endedAt ? params.asked.reading : null;
-			const afterRaw = asked ?? this.quotaReading(account);
-			const afterAt = afterRaw ? Date.parse(afterRaw.at) : Number.NaN;
-			const after =
-				afterRaw && (asked !== null || freshQuotaReading(afterRaw, Date.now())) && afterAt >= params.startedAt && (before === null || afterAt > Date.parse(before.at))
-					? afterRaw
-					: null;
+			const last = asked ? null : this.quotaReading(account);
+			const lastAt = last ? Date.parse(last.at) : Number.NaN;
+			const after = asked ?? (last && freshQuotaReading(last, Date.now()) && lastAt >= params.startedAt && (before === null || lastAt > Date.parse(before.at)) ? last : null);
 			const usage = params.reply.turnUsage ?? null;
 			const quota = before || after ? { before, after } : null;
 			const billing = params.asked?.billing ?? params.askedBefore()?.billing ?? null;
@@ -2291,7 +2289,11 @@ export class PodaConversation {
 				const undelivered = live.outbox.withdraw();
 				this.live = null;
 				this.markHeld(live.outbox.delivered, "delivered");
-				const turnCost = reply.costUsd ?? estimateTurnCostUsd(config.model, reply.tokens, reply.cacheTokens);
+				// Claude Code gives the cost of the whole session when it resumes one: added at every turn, it would count the past again.
+				const usage = "turnUsage" in reply ? (reply.turnUsage ?? null) : null;
+				const turnCost = usage
+					? turnCostOf({ cli: config.cli, model: config.model, resumed, usage }, source, sharedPriceBook()).usd
+					: (reply.costUsd ?? estimateTurnCostUsd(config.model, reply.tokens, reply.cacheTokens));
 				const nextCost = turnCost && turnCost > 0 ? this.chat.cost + turnCost : this.chat.cost;
 				if (reply.ok && reply.sessionId && generation === this.generation) {
 					this.orchestratorSession = reply.sessionId;

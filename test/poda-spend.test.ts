@@ -16,6 +16,7 @@ import { learningSummary } from "../src/poda/terminal/learning.js";
 import { quotaReadingOf, type PodaQuotaReading, type QuotaReaderDeps } from "../src/poda/terminal/limits.js";
 import type { PodaOrchestratorReply } from "../src/poda/terminal/orchestrator.js";
 import type { PodaChatState } from "../src/poda/terminal/render.js";
+import { readTurnUsage } from "../src/poda/terminal/turn-usage.js";
 import { accountUse, freeToRead, providerReadingOf, quotaUseOf, readSpendQuota, spendSource, tasksOf } from "../src/poda/terminal/spend.js";
 
 const T0 = Date.parse("2026-12-23T12:00:00Z");
@@ -349,7 +350,7 @@ function conversation(limits?: QuotaReaderDeps) {
 		answer!({ ok: true, text: "listo", slot: "claude", harness: "claude", model: "sonnet", sessionId: "s", durationMs: 10, tokens: null, notes: [], contextTokens: null, ...fields });
 		await settle();
 	};
-	return { port, records, say, reply, settle, suggest: async (value: PodaInsight | null) => (suggest!(value), settle()), turns: () => records.filter((record) => record.kind === "turn") };
+	return { port, records, say, reply, settle, cost: () => chat.cost, suggest: async (value: PodaInsight | null) => (suggest!(value), settle()), turns: () => records.filter((record) => record.kind === "turn") };
 }
 
 test("conversation: each message is a turn, and only words that tie it to the last one keep the task", async () => {
@@ -389,6 +390,17 @@ test("conversation: the suggestion and an agent of the user are kept apart, and 
 	assert.deepEqual(aux.map((record) => [record.aux, record.parent === null, record.source!.group, record.accounting?.newInput, record.ok]), [["suggestion", false, "claude", 900, true], ["suggestion", false, "claude", undefined, false], ["specialist", false, "vercel", undefined, true]]);
 	assert.deepEqual([aux[0]!.parent, aux[1]!.parent], c.turns().map((turn) => turn.parent), "each one with the turn it followed");
 	assert.equal(learningSummary(c.records, Date.now()), learningSummary([], Date.now()), "nothing is learned from them");
+});
+
+test("conversation: the cost at the top does not add the whole session again at every turn", async () => {
+	const c = conversation();
+	const turnUsage = (total: number, resumed: boolean) => readTurnUsage("claude", [JSON.stringify({ type: "result", total_cost_usd: total, usage: { input_tokens: 10, output_tokens: 5 }, modelUsage: { "claude-unlisted": { inputTokens: 10, outputTokens: 5, costUSD: total } } })], { resumed });
+	await c.say("uno");
+	await c.reply({ costUsd: 1, turnUsage: turnUsage(1, false) });
+	assert.equal(c.cost(), 1);
+	await c.say("dos");
+	await c.reply({ costUsd: 1.5, turnUsage: turnUsage(1.5, true) });
+	assert.equal(c.cost(), 1, "1.5 is of both turns, and the model has no price to estimate its own");
 });
 
 test("conversation: a turn waits for its last reading without holding the answer, and closing PODA does not lose it", async () => {

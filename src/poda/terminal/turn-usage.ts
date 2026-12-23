@@ -245,6 +245,7 @@ export class TurnUsageReader {
 	private commandMessageSeq = 0;
 	private terminalReport: UsageReport | null = null;
 	private terminalSeen = false;
+	private cacheWrite1h: number | null = null;
 	private models: Record<string, TurnModelUsage> | null = null;
 	private model: string | null = null;
 	private contextWindow: number | null = null;
@@ -397,7 +398,10 @@ export class TurnUsageReader {
 			if (report && thinking !== null && report.tokens.reasoningTokens === null) {
 				report = { ...report, tokens: { ...report.tokens, reasoningTokens: thinking } };
 			}
-			if (report) this.terminalReport = report;
+			if (report) {
+				this.terminalReport = report;
+				this.cacheWrite1h = isRecord(rawUsage?.cache_creation) ? measured(rawUsage.cache_creation.ephemeral_1h_input_tokens) : null;
+			}
 			this.numTurns = measured(event.num_turns) ?? this.numTurns;
 			this.apiDurationMs = measured(event.duration_api_ms) ?? this.apiDurationMs;
 			const modelUsage = isRecord(event.modelUsage) ? event.modelUsage : null;
@@ -631,6 +635,7 @@ export class TurnUsageReader {
 		let account: TokenAccount | null = null;
 		const accountReport = this.terminalReport && accumulated ? { ...this.terminalReport, reportedCostUsd: null } : this.terminalReport;
 		if (accountReport) account = tokenAccount(this.cli, accountReport);
+		if (account && this.cacheWrite1h !== null) account = { ...account, cacheWrite1h: this.cacheWrite1h };
 		if (!account && mainReports.length > 0) {
 			const summed = sumReports(mainReports);
 			if (summed) account = tokenAccount(this.cli, summed);

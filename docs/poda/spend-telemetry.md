@@ -1,7 +1,7 @@
-# Spend telemetry (step 1): who worked, on which account, and what it had left
+# Spend telemetry: who worked, on which account, and what it cost
 
-Step 1 only records facts. The breakdown in `/resultados`, the equivalent cost and any change of agent selection are later steps.
-Code: `src/poda/terminal/spend.ts`; the record is `PodaDelegationRecord` in `delegations.ts`. Every new field is optional, so old
+Step 1 records facts and step 2 turns them into costs. The breakdown in `/resultados` and any change of agent selection are later
+steps. Code: `src/poda/terminal/spend.ts` and `costs.ts`; the record is `PodaDelegationRecord` in `delegations.ts`. Every new field is optional, so old
 records stay valid.
 
 ## What a record keeps
@@ -34,6 +34,32 @@ only known later.
 | `unknown` | A reading is missing, the window renewed, or the figure went up. |
 
 `accountUse` counts overlapping work once and says `incomplete` when part of the work has no comparable readings.
+
+## What work cost (step 2)
+
+`costBreakdown(records, history)` reads the record; nothing more is written and no model is called. It gives three figures that are never
+added together: the equivalent API cost, the money that accounts paid by use say they lost (`cash`), and what was used of each
+subscription (`quota`).
+
+**Equivalent cost.** `reported` is what the CLI said. `estimated` is the tokens at the price of a list, `reference` when the list is of
+another seller of the same model. `atLeast` when something is missing: cache written for a time nobody says, native subagents without
+figures, or requests that may have passed the size where the price goes up. Without tokens or price it is `unknown` and counted in
+`unpriced`, never as zero.
+
+- OpenCode says 0 for a model whose price it does not know, such as those of OpenDesign. With tokens spent, that is not taken as a cost.
+- Claude Code gives the total of the whole session when it resumes one. That is not the cost of the turn, which is estimated. Records
+  from before PODA told them apart are read the same way, and the cost at the top of the screen no longer adds it at every turn.
+- Cache read, cache written for five minutes and for one hour each have their rate, and cache already inside the input is not charged twice.
+- Prices are those of the lists on this machine today (models.dev and the Command Code catalog), also for old work.
+
+**By function.** `orchestrator`, `explore`, `work`, `audit`, `other` (design, consulting and so on) and `aux`. Every record is in one, a
+run written twice counts once, and each breakdown (function, model, provider) adds up to the total.
+
+**Recovery** is part of the total, not on top of it: work that `failed` (also incomplete or stopped), a `retry`, or a turn that corrects
+or retries another with everything in it. Each piece has one reason. A fix inside the same turn that nobody named as such is not seen.
+
+**Main model.** `main` is everything the orchestrator's model did, in any function: its share of the cost, and of the new tokens. It says
+how much was left to others, not what the task would have cost without them: that needs a comparison.
 
 ## Limits
 

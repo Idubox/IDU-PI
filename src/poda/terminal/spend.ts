@@ -208,11 +208,29 @@ function spanOf(record: PodaDelegationRecord): Span | null {
 	return Number.isFinite(start) ? { start, end: Math.max(start + length, start) } : null;
 }
 
-/** The quota a record spent. Records from before this kept no source: it is worked out from the CLI and the model, or unknown. */
+const workedOut = new Map<string, PodaSpendSource | null>();
+
+/**
+ * Who was paid for a record. Those from before this kept no source: it is worked out from the CLI and the model, once for each
+ * pair, because telling a free model reads a price list of megabytes.
+ */
+export function sourceOf(record: PodaDelegationRecord): PodaSpendSource | null {
+	if (record.source) return record.source;
+	const harness = record.turn?.cli ?? record.harness ?? "";
+	const model = record.turn?.model ?? record.model ?? "";
+	const key = [getIduHome(), harness, model].join("\0");
+	let source = workedOut.get(key);
+	if (source === undefined) {
+		source = spendSource({ harness, model });
+		workedOut.set(key, source);
+	}
+	return source;
+}
+
+/** The quota a record spent, or null when nobody knows. */
 function groupOf(record: PodaDelegationRecord): string | null {
-	if (record.source) return record.source.group;
-	const source = spendSource({ harness: record.turn?.cli ?? record.harness ?? "", model: record.turn?.model ?? record.model ?? "" });
-	return source?.provider ? source.group : null;
+	const source = sourceOf(record);
+	return source?.provider ? source.group : (record.source?.group ?? null);
 }
 
 const sameWork = (a: PodaDelegationRecord, b: PodaDelegationRecord): boolean => a === b || (Boolean(a.runId) && a.runId === b.runId);

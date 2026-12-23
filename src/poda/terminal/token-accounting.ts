@@ -25,6 +25,8 @@ export interface TokenAccount {
 	readonly inputTotal: number | null;
 	readonly cacheRead: number | null;
 	readonly cacheWrite: number | null;
+	/** How much of `cacheWrite` is kept one hour, which costs more; absent when the CLI does not say. */
+	readonly cacheWrite1h?: number;
 	/** Output the user can see; reasoning is apart from it when separate, already inside it when inclusive. */
 	readonly outputVisible: number | null;
 	readonly reasoning: number | null;
