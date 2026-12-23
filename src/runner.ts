@@ -17,6 +17,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { IDU_HOME } from "./config.js";
 import type { FailureOrigin, RunnerSpec, RunRecord, SessionTreeEntry, StructuredErrorClass } from "./types.js";
+import { trustedUsage } from "./cli-capabilities.js";
 import { captureCliFingerprint, computeBriefHash } from "./cli-fingerprint.js";
 import { isNoRulesActive, recordRunOutcomeForRemediations } from "./remediations.js";
 import { removeLabSync } from "./lab.js";
@@ -32,7 +33,7 @@ import { shouldCountTurn, canonicalHarnessName } from "./session-policy.js";
 import { higherTier } from "./data-tiers.js";
 import { getSessionKey, extractNativeSessionId } from "./session-ids.js";
 import { describeOutcome, extractSummaryOutcome } from "./summary.js";
-import { extractUsage } from "./usage.js";
+import { COUNTS_WHOLE_SESSION, extractUsage, usageOfRun } from "./usage.js";
 import { redactSecretsInText } from "./security-scan.js";
 import { errorMessage } from "./errors.js";
 import { DISK_SYNC_INTERVAL_MS, STARTUP_GRACE_MS } from "./timeouts.js";
@@ -228,6 +229,18 @@ function parseArgs(): string {
 }
 
 let lastKnownSessionPath: string | null = null;
+
+/** What the earlier runs of this conversation spent, as their records say. One that failed without a figure spent nothing that is known. */
+function usageBefore(spec: RunnerSpec): (RunRecord["usage"] | undefined)[] {
+	try {
+		const runs = loadSessionTree()[getSessionKey(spec.workingDir, spec.sessionId)]?.runs ?? [];
+		const records = runs.filter((id) => id !== spec.runId).map((id) => JSON.parse(readFileSync(join(dirname(spec.sessionPath), `${id}.json`), "utf8")) as RunRecord);
+		const counted = records.filter((run) => run.usage?.captured || run.status === "completed").map((run) => run.usage);
+		return counted.length > 0 ? counted : [undefined];
+	} catch {
+		return [undefined];
+	}
+}
 
 async function runDaemon(): Promise<void> {
 	const specPath = parseArgs();
@@ -560,7 +573,8 @@ async function runDaemon(): Promise<void> {
 		// Persist token usage alongside the summary. This is the normal
 		// completion path, so it is where the numbers are normally captured;
 		// process-manager only has the recovery path.
-		const usage = extractUsage(fullOutput, spec.harness);
+		const reported = trustedUsage(extractUsage(fullOutput, spec.harness), spec.harness, cliFingerprint);
+		const usage = record.isResumed && COUNTS_WHOLE_SESSION.has(canonicalHarnessName(spec.harness)) ? usageOfRun(reported, usageBefore(spec)) : reported;
 		if (usage.captured) {
 			record.usage = usage;
 		}

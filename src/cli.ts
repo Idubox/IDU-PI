@@ -51,6 +51,7 @@ import { resolveEffectiveFleet } from "./fleets.js";
 import { readChangelog } from "./changelog.js";
 import { packageRoot, readPackageVersion } from "./version.js";
 import { ackPendingAction, collectDoctorReport, defaultDoctorDeps, defaultDoctorStatePath, findOnPath, formatDoctorReport, runCommand, type ToolName } from "./doctor.js";
+import { checkCliCapabilities, failedChecks, formatCapabilityReport, LOCAL_CHECK_CLIS, localCheckSupported, saveCapabilityReport } from "./cli-capabilities.js";
 import { collectInventory, defaultInventoryDeps, formatInventory, readReleaseNotes } from "./inventory.js";
 import { defaultPreviewDeps, formatPreview, previewUpdate, readLessons } from "./update-preview.js";
 import { formatUpdateSteps, runUpdate, UPDATE_TARGETS, type UpdateTarget } from "./update.js";
@@ -258,6 +259,25 @@ async function main(): Promise<void> {
 		}
 
 		case "updates": {
+			const checkIdx = args.indexOf("--check");
+			if (checkIdx !== -1) {
+				const asked = args.slice(checkIdx + 1).filter((arg) => !arg.startsWith("--"));
+				const unknown = asked.filter((name) => !localCheckSupported(name));
+				if (unknown.length) {
+					console.error(`No local check for ${unknown.join(", ")}. Usage: idu-pi updates --check [${LOCAL_CHECK_CLIS.join("|")} ...] [--json]`);
+					process.exit(1);
+				}
+				const reports = [];
+				for (const name of asked.length ? asked : LOCAL_CHECK_CLIS.filter((cli) => findOnPath(cli) !== null)) {
+					const report = await checkCliCapabilities(name);
+					saveCapabilityReport(report);
+					reports.push(report);
+					if (!args.includes("--json")) console.log(formatCapabilityReport(report));
+				}
+				if (args.includes("--json")) console.log(JSON.stringify({ reports }, null, 2));
+				if (reports.some((report) => failedChecks(report).length > 0)) process.exitCode = 1;
+				break;
+			}
 			const inventoryDeps = defaultInventoryDeps();
 			const items = await collectInventory(inventoryDeps, { offline: args.includes("--offline") });
 			if (args.includes("--lessons")) {
@@ -2048,6 +2068,7 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi --version, -V [--json]              Print the idu-pi version");
 	out("  idu-pi doctor [--json] [--offline] [--no-compat]  Installed tools (path, version, source, latest, pending restarts) and compatibility");
 	out("  idu-pi updates --preview <id|name> [--json]  Installs the new version in a temp folder and checks every flag idu-pi passes; verdict compatible|review, saved as a lesson");
+	out("  idu-pi updates --check [cli ...] [--json]  Tries the installed CLIs whole against a provider on this PC (flags, events, counts, tools, sessions, isolation); no model calls");
 	out("  idu-pi updates --lessons [--json]  Previous previews: what each update changed for idu-pi");
 	out("  idu-pi updates --notes <id|name> [--json]  Release notes between the installed and the latest version of one item");
 	out("  idu-pi updates [--all] [--json] [--offline]  Newer versions of everything the CLIs and MCP servers depend on (family, npm CLIs, MCP servers, anchored apps); current items stay hidden");

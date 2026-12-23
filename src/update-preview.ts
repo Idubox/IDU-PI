@@ -12,6 +12,9 @@
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { capabilityReportFor, checkCliCapabilities, failedChecks, localCheckSupported, saveCapabilityReport, type CapabilityCheck, type CapabilityReport } from "./cli-capabilities.js";
+import { captureCliFingerprint } from "./cli-fingerprint.js";
+import { unwrapCmdExecutable } from "./cmdline.js";
 import { getIduHome } from "./config-defaults.js";
 import type { RunResult } from "./doctor.js";
 import { contractForPackage, helpMentions, type HarnessCliContract } from "./harness-contract.js";
@@ -33,6 +36,10 @@ export interface UpdatePreview {
 	breaking: Array<{ line: string; relevant: boolean }>;
 	reason: string;
 	at: string;
+	/** What the installed version does and the new one was seen not to do, tried against a provider on this PC. */
+	regressions?: CapabilityCheck[];
+	/** How many capabilities of the new version were tried; absent when it has no local check or could not start uninstalled. */
+	tried?: number;
 }
 
 export interface PreviewDeps extends Pick<InventoryDeps, "run" | "fetchJson" | "which"> {
@@ -44,6 +51,8 @@ export interface PreviewDeps extends Pick<InventoryDeps, "run" | "fetchJson" | "
 	platform: NodeJS.Platform;
 	lessonsPath: string;
 	now(): Date;
+	/** Tries a CLI whole without a model (`cli-capabilities.ts`); null when it has no local check. */
+	tryCli?(harness: string, command: string, which: "installed" | "candidate"): Promise<CapabilityReport | null>;
 }
 
 export function defaultLessonsPath(): string {
@@ -89,6 +98,16 @@ export function defaultPreviewDeps(base: InventoryDeps, runIn: PreviewDeps["runI
 		platform: process.platform,
 		lessonsPath: defaultLessonsPath(),
 		now: () => new Date(),
+		tryCli: async (harness, command, which) => {
+			if (!localCheckSupported(harness)) return null;
+			if (which === "candidate") return checkCliCapabilities(harness, { command });
+			const program = unwrapCmdExecutable(command, []);
+			const saved = capabilityReportFor(harness, captureCliFingerprint(program.command, program.args));
+			if (saved) return saved;
+			const report = await checkCliCapabilities(harness, { command });
+			saveCapabilityReport(report);
+			return report;
+		},
 	};
 }
 
@@ -136,16 +155,29 @@ export async function previewUpdate(it: InventoryItem, deps: PreviewDeps): Promi
 			preview.checked++;
 			if (!helpMentions(after, flag)) preview.missing.push(flag);
 		}
+		const harness = contract.cases[0]!;
+		const candidate = (await deps.tryCli?.(harness, candidateBin, "candidate")) ?? null;
+		// One that does not start may only lack its install scripts, which are not run here: its help already said what it could.
+		if (candidate?.checks.some((check) => check.id === "start" && check.state === "ok")) {
+			preview.tried = candidate.checks.length;
+			const failed = failedChecks(candidate);
+			const installed = failed.length ? ((await deps.tryCli?.(harness, installedBin, "installed")) ?? null) : null;
+			// What the installed version does not do either is not news of this update.
+			const already = new Set(installed ? failedChecks(installed).map((check) => check.id) : []);
+			preview.regressions = failed.filter((check) => !already.has(check.id));
+		}
 	} finally {
 		deps.removeDir(dir);
 	}
 
 	const relevant = preview.breaking.filter((b) => b.relevant);
-	preview.verdict = preview.missing.length === 0 && relevant.length === 0 ? "compatible" : "review";
+	const regressions = preview.regressions ?? [];
+	preview.verdict = preview.missing.length === 0 && relevant.length === 0 && regressions.length === 0 ? "compatible" : "review";
 	preview.reason =
 		preview.verdict === "compatible"
-			? `all ${preview.checked} flags and subcommands idu-pi uses are still documented, and no breaking change names them`
+			? `all ${preview.checked} flags and subcommands idu-pi uses are still documented, and no breaking change names them${preview.tried ? `; it did a whole task here without a model (${preview.tried} checks)` : ""}`
 			: [
+					regressions.length ? `tried here, it no longer does what the installed one does: ${regressions.map((check) => `${check.id} (${check.detail})`).join(", ")}` : "",
 					preview.missing.length ? `no longer documented: ${preview.missing.join(", ")}` : "",
 					relevant.length ? `${relevant.length} breaking-change line(s) name something idu-pi uses` : "",
 				]

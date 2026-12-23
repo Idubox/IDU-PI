@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { CapabilityReport } from "../src/cli-capabilities.js";
 import type { InventoryItem } from "../src/inventory.js";
 import { breakingLines, previewUpdate, readLessons, type PreviewDeps } from "../src/update-preview.js";
 
@@ -84,6 +85,32 @@ test("preview asks for review when a flag disappears or a breaking change names 
 			[true, false],
 		);
 		assert.equal(readFileSync(join(dir, "lessons.jsonl"), "utf8").trim().split("\n").length, 2);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("preview tries the new version whole: only what the installed one does better is news", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "idu-preview-test-"));
+	try {
+		const report = (failed: string[]): CapabilityReport =>
+			({ harness: "opencode", version: "1", sha: "s", contract: "c", at: "", tookMs: 1, checks: ["start", "tokens", "cost"].map((id) => ({ id, state: failed.includes(id) ? "failed" : "ok", detail: `about ${id}` })) }) as CapabilityReport;
+		const asked: string[] = [];
+		const preview = (candidate: string[], installed: string[]) =>
+			previewUpdate(codexItem(), { ...deps(dir, OLD_HELP), tryCli: async (_harness, _command, which) => { asked.push(which); return report(which === "candidate" ? candidate : installed); } });
+		const same = await preview(["cost"], ["cost"]);
+		assert.equal(same.verdict, "compatible");
+		assert.equal(same.tried, 3);
+		const worse = await preview(["cost", "tokens"], ["cost"]);
+		assert.equal(worse.verdict, "review");
+		assert.match(worse.reason, /tokens \(about tokens\)/);
+		assert.doesNotMatch(worse.reason, /about cost/);
+		asked.length = 0;
+		await preview([], []);
+		assert.deepEqual(asked, ["candidate"], "the installed one is not tried when nothing failed");
+		// Its install scripts are not run for the comparison: one that cannot start is judged by its help alone.
+		const cannotStart = await preview(["start"], []);
+		assert.deepEqual([cannotStart.verdict, cannotStart.tried], ["compatible", undefined]);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

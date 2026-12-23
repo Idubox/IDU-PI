@@ -209,8 +209,9 @@ itself at start when the list is older than 4 h, and again every 4 h while it is
 
 Each item opens three actions:
 - **Ver novedades**: `idu-pi updates --notes <id>`.
-- **Comprobar compatibilidad**: `idu-pi updates --preview <id>` installs the new version in a temporary folder and checks every flag
-  idu-pi passes to that CLI. The verdict is compatible, review or unchecked.
+- **Comprobar compatibilidad**: `idu-pi updates --preview <id>` installs the new version in a temporary folder, checks every flag
+  idu-pi passes to that CLI and, for the CLIs below, tries it whole. Only what got worse than the installed version counts against it.
+  The verdict is compatible, review or unchecked.
 - **Aplicar**: only one of the three exact commands idu-pi emits, each bound to its own item, is run, without a shell. Anything else
   is done by hand:
   - `npm install -g <name>@<latest>`, optionally with `--allow-scripts=<name>`, under the same Node;
@@ -229,6 +230,24 @@ An install counts as applied only when the list, read again, no longer has that 
 
 **Automatic mode** (off by default) applies only what idu-pi checked as compatible, each item when nothing uses it. Everything else
 waits for the user.
+
+### When a CLI changed
+
+`idu-pi updates --check [cli ...] [--json]` runs an installed CLI (Pi, Gentle Shell, OpenCode, Codex, Claude Code or Qwen) with the same
+command line and clean settings PODA uses, against a fake provider on this machine: a temporary home, a fake key and no way out to the
+network. No model is called. It takes from 2 to 21 s and says `ok`, `failed` or `unknown` for: start, answer, tools, resume, readonly,
+stop, tokens, cost, session id, isolation and MCP. Code: `src/cli-capabilities.ts` and `src/fake-provider.ts`.
+
+PODA runs it by itself only before the first agent of a CLI whose file, version or PODA contract changed (`src/cli-changed.ts`). Nothing
+runs at start. The result is kept in `<IDU_HOME>/cli-capabilities.json` and used until one of those three changes again.
+
+| What failed | What PODA does |
+| --- | --- |
+| `cost` or `tokens` | That figure is unknown in every run of that CLI. The CLI goes on working. |
+| `isolation` or `readonly` | That version is not used, with the reason. The other CLIs go on. |
+| Anything else | A warning that names it. |
+
+Quota windows, the models of an account and a real sandboxed command of the provider are not covered: they need the real account.
 
 ## Typing
 

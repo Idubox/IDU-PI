@@ -3,15 +3,14 @@
  *
  * The ping uses the exact argv a read-only worker would get for that harness
  * and model, and the worker environment, so a pass means delegation would
- * reach the model. It is the version canary's probe (process-manager.ts)
- * pointed at a model instead of a binary. Results go to harness-ping-cache.
+ * reach the model. It sends the same minimal prompt as the local CLI check,
+ * but to a real model. Results go to harness-ping-cache.
  *
  * Pings only run when asked: `idu-pi fleet ping` and `fleet test-model`.
  */
 import { spawn } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
 import { redactErrorDetail } from "./arbitration.js";
-import { CANARY_MINIMAL_PROMPT } from "./cli-canary.js";
 import { buildWorkerArgs, unwrapCmdExecutable } from "./cmdline.js";
 import { loadIduConfig } from "./config.js";
 import { formatProfileFieldsForHarness, parseModelSpec } from "./fleets.js";
@@ -25,6 +24,7 @@ import type { IduConfig, IduProfile, StructuredErrorClass } from "./types.js";
 export const PING_TIMEOUT_MS = 45_000;
 const MAX_CAPTURE_BYTES = 256 * 1024;
 const MAX_REASON_CHARS = 200;
+const CANARY_MINIMAL_PROMPT = "Reply with OK";
 
 export interface PingProbeCall {
 	command: string;
@@ -71,7 +71,7 @@ export interface PingResult {
 	cached: boolean;
 }
 
-/** The worker env of the version canary: a worker that cannot delegate or write memory. */
+/** The worker env of a minimal probe: a worker that cannot delegate or write memory. */
 function pingEnv(): NodeJS.ProcessEnv {
 	return {
 		...process.env,
