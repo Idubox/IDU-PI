@@ -282,7 +282,7 @@ function harness(options: { readonly registered?: boolean; readonly mission?: Po
 	return { app, draw, mouse, insight, insightAsks, fake, goHome, say, answer, sent, asked, quitWarnings, orchestrate, chat, orchestratorCancels: () => orchestratorCancels, agentCancels: () => agentCancels, screen, calls, screens, type, settle, finish: () => finish({ status: "completed", reasons: [] }), count: () => ({ cancels, quits }), slow: () => ({ loads, reveals }) };
 }
 
-test("PODA terminal: the registered key is read back, replaced and removed, and never appears in its file", (t) => {
+test("PODA terminal: the registered key is read back, replaced and removed, and never appears in its file", async (t) => {
 	const filePath = join(folder(t), "poda", "keys.json");
 	const store = new PodaKeyStore({ filePath });
 	assert.equal(store.reveal("commandcode"), null);
@@ -296,12 +296,18 @@ test("PODA terminal: the registered key is read back, replaced and removed, and 
 		assert.equal(Buffer.from(sealed, "base64").includes(KEY), false);
 	}
 	assert.equal(new PodaKeyStore({ filePath }).reveal("commandcode"), KEY);
+	// The screen goes on while the key is opened for a quota.
+	let beats = 0;
+	const beat = setInterval(() => void (beats += 1), 5);
+	assert.equal(await store.revealLater("commandcode"), KEY);
+	clearInterval(beat);
+	if (process.platform === "win32") assert.ok(beats > 2, `${beats} beats`);
 	assert.equal(JSON.stringify(store.list()).includes(KEY), false);
 	assert.equal(store.remove("commandcode"), true);
 	assert.equal(store.reveal("commandcode"), null);
 });
 
-test("PODA terminal: a damaged key file is reported without quoting it, and a bad key does not replace the good one", (t) => {
+test("PODA terminal: a damaged key file is reported without quoting it, and a bad key does not replace the good one", async (t) => {
 	const filePath = join(folder(t), "keys.json");
 	const sealer = { protection: "owner-only-file", seal: (value: string) => Buffer.from(value).toString("base64"), open: (value: string) => Buffer.from(value, "base64").toString() } as const;
 	const store = new PodaKeyStore({ filePath, sealer });
@@ -310,6 +316,7 @@ test("PODA terminal: a damaged key file is reported without quoting it, and a ba
 	assert.throws(() => store.register("commandcode", "dos palabras muy largas"), /no parece una clave/);
 	assert.equal(store.reveal("commandcode"), KEY);
 	writeFileSync(filePath, `{"keys": ${KEY}`);
+	await assert.rejects(store.revealLater("commandcode"), /dañado/);
 	assert.throws(() => store.reveal("commandcode"), (err: Error) => /dañado/.test(err.message) && !err.message.includes(KEY));
 	assert.throws(() => store.register("commandcode", KEY), /dañado/);
 });
@@ -3290,6 +3297,27 @@ test("PODA terminal: automatic mode applies only what idu-pi found compatible, a
 	await new PodaUpdater(off.port, () => undefined, () => undefined, { ownPid: 1 }).tick();
 	assert.equal(off.state.runs.length, 0, "manual by default");
 	assert.equal(off.state.previews.length, 0);
+});
+
+test("PODA terminal: a check that fails waits longer each time, never more than between two that work, and one that the user asks for does not wait", async () => {
+	const fake = fakeUpdates([UPDATE()], { checkedAt: new Date(Date.now() - 5 * 3600_000).toISOString() });
+	const check = fake.port.check;
+	let network = false;
+	const tries: number[] = [];
+	let minute = 0;
+	const from = Date.now();
+	fake.port.check = async () => {
+		tries.push(minute);
+		if (!network) throw new Error("sin red");
+		return check();
+	};
+	const updater = new PodaUpdater(fake.port, () => undefined, () => undefined, { ownPid: 1, now: () => from + minute * 60_000 });
+	for (; minute < 24 * 60; minute++) await updater.tick();
+	assert.deepEqual(tries, [0, 2, 6, 14, 30, 62, 126, 254, 494, 734, 974, 1214]);
+	network = true;
+	await updater.check();
+	assert.equal(tries.length, 13);
+	assert.equal(updater.pending().length, 1);
 });
 
 test("PODA terminal: /actualizaciones lists what is pending, opens an item's actions, and leaving waits for an install instead of cutting it", async () => {

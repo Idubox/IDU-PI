@@ -342,6 +342,18 @@ export function idupiInfoPort(options: {
 		}
 		return { label, detail: "sin lectura ahora", tone: "warn" };
 	};
+	const readKeyQuotas = (): Promise<ProviderQuotaReading[]> => {
+		const keyStore = options.home ? new PodaKeyStore({ filePath: join(options.home, ".idu", "poda", "keys.json") }) : new PodaKeyStore();
+		return readProviderQuotaReadings({
+			homeDir: home,
+			fresh: false,
+			podaKeyProviders: PODA_KEY_PROVIDERS.map((entry) => entry.id),
+			readPodaKey: (provider) => {
+				const match = PODA_KEY_PROVIDERS.find((entry) => entry.id === provider);
+				return match ? keyStore.revealLater(match.id) : null;
+			},
+		});
+	};
 	const cliAccountExists = (harness: "codex" | "antigravity" | "claude"): boolean =>
 		harness === "claude" ? hasClaudeCredentials(home) : harness === "codex" ? hasCodexCredentials(home) : hasAntigravityCredentials(home);
 	/** What an agent at work has spent so far, read from its log: idu-pi writes the figures only when the run ends. */
@@ -396,18 +408,7 @@ export function idupiInfoPort(options: {
 				.map((entry) => `${entry.profile.padEnd(10)} ${entry.harness.padEnd(12)} ${String(entry.turnCount).padStart(3)} turnos · hace ${ago(entry.lastActiveAt)} · ${entry.workingDir.replace(homedir(), "~")}`),
 		quota: async () => {
 			const readCli = options.readCliQuotas ?? ((opts) => readQuotaSnapshots(opts));
-			const readProviders = options.readProviderQuotas ?? (() => {
-				const keyStore = options.home ? new PodaKeyStore({ filePath: join(options.home, ".idu", "poda", "keys.json") }) : new PodaKeyStore();
-				return readProviderQuotaReadings({
-					homeDir: home,
-					fresh: false,
-					podaKeyProviders: PODA_KEY_PROVIDERS.map((entry) => entry.id),
-					readPodaKey: (provider) => {
-						const match = PODA_KEY_PROVIDERS.find((entry) => entry.id === provider);
-						return match ? keyStore.reveal(match.id) : null;
-					},
-				});
-			});
+			const readProviders = options.readProviderQuotas ?? readKeyQuotas;
 			const readDelegations = options.readDelegations ?? (() => readPodaDelegations());
 			const [snapshots, providerReadings] = await Promise.all([
 				readCli({ fresh: false }),
@@ -434,18 +435,7 @@ export function idupiInfoPort(options: {
 		},
 		providerQuotas: async () => {
 			const now = options.now?.() ?? Date.now();
-			const readProviders = options.readProviderQuotas ?? (() => {
-				const keyStore = options.home ? new PodaKeyStore({ filePath: join(options.home, ".idu", "poda", "keys.json") }) : new PodaKeyStore();
-				return readProviderQuotaReadings({
-					homeDir: home,
-					fresh: false,
-					podaKeyProviders: PODA_KEY_PROVIDERS.map((entry) => entry.id),
-					readPodaKey: (provider) => {
-						const match = PODA_KEY_PROVIDERS.find((entry) => entry.id === provider);
-						return match ? keyStore.reveal(match.id) : null;
-					},
-				});
-			});
+			const readProviders = options.readProviderQuotas ?? readKeyQuotas;
 			const readHarness = options.readHarnessQuota ?? ((harness: string) => readHarnessQuota(harness));
 			const readClaudeOAuth = options.readClaudeOAuthQuota ?? ((at: number) => readClaudeOAuthQuota(at));
 			const summaries: PodaProviderQuotaSummary[] = [];
