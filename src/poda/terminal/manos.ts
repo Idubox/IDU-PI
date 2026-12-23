@@ -20,8 +20,6 @@ import type { PodaDelegationLedger } from "./delegations.js";
 import { killChildTreeAsync } from "./process-kill.js";
 
 export const MANOS_ENV = "PODA_DO_MANOS";
-export const MANOS_MAX_EDIT_LINES = 200;
-export const MANOS_MAX_EDITS_PER_TURN = 40;
 export const MANOS_TEST_TIMEOUT_MS = 10 * 60 * 1000;
 export const MANOS_TEST_MAX_CHARS = 6_000;
 export const MANOS_ACTIONS: ReadonlySet<string> = new Set(["edit", "undo", "test"]);
@@ -488,7 +486,6 @@ interface DirectEdit {
 }
 
 interface DirectState {
-	changes: number;
 	readonly history: DirectEdit[];
 }
 
@@ -497,7 +494,7 @@ const STATES = new WeakMap<object, DirectState>();
 function stateOf(options: PodaDirectOptions): DirectState {
 	let state = STATES.get(options);
 	if (!state) {
-		state = { changes: 0, history: [] };
+		state = { history: [] };
 		STATES.set(options, state);
 	}
 	return state;
@@ -559,13 +556,6 @@ function recordDirect(
 		// The record never decides an action.
 	}
 }
-
-const tooManyLines = (text: string): number => {
-	if (text === "") return 0;
-	const lines = text.replace(/\r\n|\r/g, "\n").split("\n");
-	if (lines[lines.length - 1] === "") lines.pop();
-	return lines.length;
-};
 
 const looksRedacted = (text: string): boolean =>
 	redactSecretsInText(text) !== text || /\[REDACTED(?:_[A-Z_]+)?\]|[A-Za-z0-9]{4}\*{4}[A-Za-z0-9]{4}/.test(text);
@@ -685,11 +675,10 @@ async function directEdit(input: Record<string, unknown>, options: PodaDirectOpt
 	const forbidden = forbiddenReason(options.workingDir, target);
 	if (forbidden) return fail(`Cannot edit ${file}: ${forbidden} paths are not allowed.`);
 	if (looksRedacted(old)) return fail("`edit.old` contains redacted text: read the real text again with `look` before editing.");
-	if (tooManyLines(old) > MANOS_MAX_EDIT_LINES || tooManyLines(replacement) > MANOS_MAX_EDIT_LINES) return fail(`An edit can change at most ${MANOS_MAX_EDIT_LINES} lines.`);
 	const rel = relative(resolve(options.workingDir), target).replace(/\\/g, "/");
 	if (seemsSecret(rel, replacement)) return fail("The new text looks like it contains a secret: not written.");
+	// No quota of edits or lines: stopping in the middle of a change leaves the project broken. What protects it is above.
 	const state = stateOf(options);
-	if (state.changes >= MANOS_MAX_EDITS_PER_TURN) return fail(`This turn already made ${MANOS_MAX_EDITS_PER_TURN} direct edits (maximum).`);
 
 	let beforeRaw: Buffer | null = null;
 	let afterRaw: Buffer;
@@ -748,7 +737,6 @@ async function directEdit(input: Record<string, unknown>, options: PodaDirectOpt
 	} catch (err) {
 		return fail(`Could not write ${rel}: ${err instanceof Error ? err.message : String(err)}`);
 	}
-	state.changes += 1;
 	state.history.push({ target, rel, before: beforeRaw, after: afterRaw });
 	recordDirect(options, { direct: "edit", ok: true, file: rel });
 	const warning = basename(rel).toLowerCase() === "package.json" ? "\nNote: package.json changed; /pruebas approvals of its scripts may need approving again." : "";

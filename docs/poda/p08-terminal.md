@@ -135,13 +135,12 @@ its reader never processes. The rule is that no message is lost in silence and n
   their own. Cancelling stops the runs of that turn, looks again when the orchestrator has ended, and says what it could not confirm.
   Before it ends a process it checks that the process began when the run did, since the system reuses numbers.
 
-**Direct edit and tests (`/manos`).** Off by default. The user turns it on for the screen with `/manos si` (only this session) or
-`/manos siempre` (this folder, saved in `<IDU_HOME>/poda/manos.json`, never in the project); `/manos no` removes it and `/manos`
+**Direct edit and tests (`/manos`).** On by default. `/manos no` turns it off in a folder, `/manos si` turns it on again and `/manos`
 shows its state. It travels to the `idu_do` server of every CLI as `PODA_DO_MANOS` in the turn environment; a model or a file of
 the project cannot turn it on. Without it, `edit`, `undo` and `test` answer in one sentence that the user can enable it with
 `/manos`. With it, `action: "edit"` replaces exact text once (`old` empty creates a file), keeps CRLF/LF and BOM, writes atomically
-inside the project with links/junctions and the parent resolved, and returns a short diff: at most 200 lines per change and 20
-changes per turn. It refuses `.git`, `.env*`, keys/credentials, `.idu`, `node_modules`, `dist`, lockfiles and config that runs code
+inside the project with links/junctions and the parent resolved, and returns a short diff. There is no limit of lines per change
+or of changes per turn: running out half way would leave the project broken. It refuses `.git`, `.env*`, keys/credentials, `.idu`, `node_modules`, `dist`, lockfiles and config that runs code
 for other tools (`.claude`, `.mcp*`, `.husky`, `.github/workflows`, hooks), except `package.json` with a warning that `/pruebas`
 approvals may change; it also refuses a new secret, an `old` copied from redacted `look` output, a file changed between read and
 write, or an agent that is writing now. `action: "undo"` restores the last direct edit of the turn only if the file is still as

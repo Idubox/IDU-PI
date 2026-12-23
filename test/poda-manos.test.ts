@@ -329,7 +329,7 @@ test("manos: a changed file is refused, undo restores only the last edit if it i
 	assert.equal(home.length > 0, true);
 });
 
-test("manos: an agent writing blocks direct actions, a new secret or redacted old is refused, and limits hold", async (t) => {
+test("manos: an agent writing blocks direct actions, a new secret or redacted old is refused, and edits have no quota", async (t) => {
 	withHome(t);
 	const dir = folder(t);
 	writeFileSync(join(dir, "a.txt"), "x\n");
@@ -352,20 +352,20 @@ test("manos: an agent writing blocks direct actions, a new secret or redacted ol
 	assert.match(resultText(redacted), /redacted/i);
 
 	const lines = (count: number): string => Array.from({ length: count }, (_, index) => `linea ${index}`).join("\n");
-	const big = await callDelegateTool(edit("big.txt", "", lines(201)), base(dir));
-	assert.equal(big.isError, true);
-	assert.match(resultText(big), /200 lines/);
-	const exact = await callDelegateTool(edit("big.txt", "", lines(200)), base(dir));
-	assert.equal(exact.isError, undefined);
+	const big = await callDelegateTool(edit("big.txt", "", lines(1_500)), base(dir));
+	assert.equal(big.isError, undefined);
+	assert.equal(readFileSync(join(dir, "big.txt"), "utf8"), lines(1_500));
+	assert.ok(resultText(big).length < 2_000, "a long edit still answers short");
 
+	// A quota that ran out half way left a change unfinished and the project broken.
 	const options = base(dir);
-	for (let n = 0; n < 40; n++) {
-		const result = await callDelegateTool(edit("counter.txt", n === 0 ? "" : String(n - 1), String(n)), options);
+	for (let n = 0; n < 120; n++) {
+		const result = await callDelegateTool(edit("counter.txt", n === 0 ? "" : `<${n - 1}>`, `<${n}>`), options);
 		assert.equal(result.isError, undefined, `edit ${n}`);
 	}
-	const over = await callDelegateTool(edit("counter.txt", "39", "40"), options);
-	assert.equal(over.isError, true);
-	assert.match(resultText(over), /40 direct edits/);
+	assert.equal(readFileSync(join(dir, "counter.txt"), "utf8"), "<119>");
+	for (let n = 0; n < 120; n++) assert.equal((await callDelegateTool({ action: "undo" }, options)).isError, undefined, `undo ${n}`);
+	assert.equal(existsSync(join(dir, "counter.txt")), false, "every edit of the turn can be undone");
 });
 
 test("manos: only approved scripts run, their fingerprint keeps them current, failures and redaction are bounded, and timeout kills the tree", async (t) => {
