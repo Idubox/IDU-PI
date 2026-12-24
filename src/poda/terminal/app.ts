@@ -542,7 +542,8 @@ export class PodaTerminalApp {
 }
 
 interface TerminalSettings {
-	readonly roots: readonly string[];
+	/** Missing when only another setting was saved. */
+	readonly roots?: readonly string[];
 }
 
 function settingsPath(): string {
@@ -552,15 +553,18 @@ function settingsPath(): string {
 /** Extra folders with missions. Given once with `--root` and remembered. */
 export function loadPodaTerminalRoots(added: readonly string[] = [], path = settingsPath()): readonly string[] {
 	let saved: readonly string[] = [];
+	let others: object = {};
 	if (existsSync(path)) {
 		const parsed = JSON.parse(readFileSync(path, "utf8")) as TerminalSettings;
-		if (!Array.isArray(parsed.roots) || parsed.roots.some((root) => typeof root !== "string")) throw new Error(`Ajustes dañados: ${path}`);
-		saved = parsed.roots;
+		const found = parsed.roots ?? [];
+		if (!Array.isArray(found) || found.some((root) => typeof root !== "string")) throw new Error(`Ajustes dañados: ${path}`);
+		saved = found;
+		others = parsed;
 	}
 	const roots = [...new Set([...saved, ...added.map((root) => resolve(root))])];
 	if (roots.length !== saved.length) {
 		mkdirSync(dirname(path), { recursive: true });
-		writeFileSync(path, `${JSON.stringify({ roots }, null, 2)}\n`, "utf8");
+		writeFileSync(path, `${JSON.stringify({ ...others, roots }, null, 2)}\n`, "utf8");
 	}
 	return roots;
 }

@@ -30,7 +30,7 @@ import { accountInput, accountOutput, tokenAccount } from "./token-accounting.js
 import { accountOfOrchestrator } from "./limits.js";
 import { extractNativeSessionId } from "../../session-ids.js";
 import { PODA_PARENT_ENV, parentEnvNote } from "./parent-env.js";
-import { inboxEnv, type PodaInboxAddress } from "./user-inbox.js";
+import { claudeLiveMessagesEnabled, inboxEnv, type PodaInboxAddress } from "./user-inbox.js";
 import { sweepStaleRunTmp } from "../../run-tmp.js";
 import { hasTurnUsage, TurnUsageReader, type TurnUsage } from "./turn-usage.js";
 
@@ -104,11 +104,31 @@ export interface PodaOrchestratorReply extends PodaAgentReply {
 	readonly violation?: boolean;
 	/** What this turn spent, read from the CLI stream; absent when nothing was seen. */
 	readonly turnUsage?: TurnUsage;
+	/** The version of the CLI that answered, when it said it. */
+	readonly cliVersion?: string;
 }
 
 export interface PodaOrchestratorCall {
 	cancel(): void;
 	readonly done: Promise<PodaOrchestratorReply>;
+	/** True when this turn delivers the user's messages through the CLI's stdin: fixed when the turn starts. */
+	readonly native?: boolean;
+	/** Native only: sends one message with its top-level uuid. False when nothing was written to stdin. */
+	deliver?(text: string, uuid: string): boolean;
+	/** Native only: stops accepting messages and closes stdin. */
+	closeInput?(): void;
+}
+
+/** With its input lost before it showed its inventory, how long Claude has to show it or to end. */
+const NATIVE_START_GRACE_MS = 2_000;
+
+/** A native Claude launch failed here: the rest of this process uses the old path. */
+let claudeNativeDown = false;
+export function claudeNativeFallbackActive(): boolean {
+	return claudeNativeDown;
+}
+export function resetClaudeNativeFallback(): void {
+	claudeNativeDown = false;
 }
 
 export interface PodaOrchestratorPort {
@@ -136,14 +156,16 @@ export interface PodaOrchestratorPort {
 		readonly manos?: boolean;
 		/** Every line that the CLI prints, as it is: what the user wrote during the turn is known to have arrived by its receipt in one of them. */
 		readonly onLine?: (line: string) => void;
+		/** Native only: a message that was attempted on stdin but certainly did not leave. */
+		readonly onUnsent?: (uuid: string) => void;
 	}): PodaOrchestratorCall;
 }
 
-/** Arguments that leave Claude Code with `idu_do` and nothing else. */
-export function claudeCleanArgs(params: { readonly config: PodaOrchestratorConfig; readonly text: string; readonly sessionId: string; readonly resumed: boolean; readonly mcpConfigPath: string }): string[] {
+/** Arguments that leave Claude Code with `idu_do` and nothing else. Native takes the user's text by stdin, not as an argument. */
+export function claudeCleanArgs(params: { readonly config: PodaOrchestratorConfig; readonly text: string; readonly sessionId: string; readonly resumed: boolean; readonly mcpConfigPath: string; readonly native?: boolean }): string[] {
 	const { config } = params;
 	return [
-		"-p", params.text,
+		...(params.native ? ["-p"] : ["-p", params.text]),
 		"--model", config.model,
 		...(config.effort !== "auto" ? ["--effort", config.effort] : []),
 		"--tools", "",
@@ -152,6 +174,7 @@ export function claudeCleanArgs(params: { readonly config: PodaOrchestratorConfi
 		"--disable-slash-commands",
 		"--setting-sources", "",
 		"--output-format", "stream-json", "--verbose",
+		...(params.native ? ["--input-format", "stream-json", "--replay-user-messages"] : []),
 		...(params.resumed ? ["--resume", params.sessionId] : ["--session-id", params.sessionId]),
 	];
 }
@@ -251,6 +274,8 @@ export interface IduDoPolicy {
 	/** The quota account the orchestrator itself consumes. Only its name. */
 	readonly orchestratorAccount?: string | null;
 	readonly manos?: boolean;
+	/** The user's messages arrive through Claude's stdin; `idu_do` never takes or pastes them. */
+	readonly nativeMessages?: boolean;
 }
 
 const namedSlotsValue = (slots: readonly string[] | undefined): string =>
@@ -323,6 +348,7 @@ export function writeIduDoMcpConfig(dir = configDir(), options: IduDoPolicy = {}
 		PODA_DO_NAMED_SLOTS: namedSlotsValue(options.namedSlots),
 		PODA_DO_SOURCES: sourcesValue(options.sources),
 		PODA_DO_MANOS: options.manos ? "1" : "0",
+		...(options.nativeMessages ? { PODA_DO_NATIVE_MSGS: "1" } : {}),
 		PODA_DO_OWNER: String(process.pid),
 		...inboxEnv(options.inbox),
 		IDU_HOME: getIduHome(),
@@ -356,10 +382,17 @@ export interface ClaudeStreamState {
 	/** Pi: the last text of an answer, and the error of the last request, until the run settles. */
 	draft: string | null;
 	lastError: string | null;
+	/** Native Claude: several `result` events are allowed, and every answer is kept in order. */
+	native: boolean;
+	answers: string[];
+	resultFailed: boolean[];
+	resultSessions: (string | null)[];
+	/** The version that the CLI said of itself, when it did. */
+	cliVersion?: string;
 }
 
-export function newClaudeStreamState(): ClaudeStreamState {
-	return { text: null, isError: false, sessionId: null, contextTokens: null, model: null, contextLimit: null, seenCompactions: new Set(), cacheTokens: null, tokens: null, violations: [], errors: [], initSeen: false, results: 0, costUsd: null, draft: null, lastError: null };
+export function newClaudeStreamState(native = false): ClaudeStreamState {
+	return { text: null, isError: false, sessionId: null, contextTokens: null, model: null, contextLimit: null, seenCompactions: new Set(), cacheTokens: null, tokens: null, violations: [], errors: [], initSeen: false, results: 0, costUsd: null, draft: null, lastError: null, native, answers: [], resultFailed: [], resultSessions: [] };
 }
 
 const measured = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null);
@@ -417,6 +450,7 @@ export function readClaudeStreamLine(state: ClaudeStreamState, line: string): st
 	if (event.type === "system" && event.subtype === "init") {
 		state.initSeen = true;
 		state.violations.push(...claudeInitViolations(event));
+		if (typeof event.claude_code_version === "string") state.cliVersion = event.claude_code_version.slice(0, 40);
 	} else if (event.type === "assistant") {
 		const message = isRecord(event.message) ? event.message : null;
 		if (message && typeof message.model === "string" && message.model.trim() && message.model.trim() !== "<synthetic>") state.model = message.model.trim();
@@ -439,18 +473,32 @@ export function readClaudeStreamLine(state: ClaudeStreamState, line: string): st
 		}
 		if (progress.length > 0) return progress.join("\n");
 	} else if (event.type === "result") {
-		// Order matters: the inventory comes first, and there is one result. Each result carries its own session.
+		// Order matters: the inventory comes first. Native Claude can run an internal second turn in the same process.
 		if (!state.initSeen) state.violations.push("resultado antes del inventario");
 		state.results += 1;
-		if (state.results > 1) state.violations.push("más de un resultado");
-		state.sessionId = typeof event.session_id === "string" ? event.session_id : null;
-		state.text = typeof event.result === "string" ? event.result : null;
-		state.isError = event.is_error === true || event.subtype !== "success" || state.text === null;
+		if (!state.native && state.results > 1) state.violations.push("más de un resultado");
+		const resultSession = typeof event.session_id === "string" ? event.session_id : null;
+		state.sessionId = resultSession;
+		const answer = typeof event.result === "string" ? event.result : null;
+		const failed = event.is_error === true || event.subtype !== "success" || answer === null;
+		if (state.native) {
+			state.resultSessions.push(resultSession);
+			if (answer !== null) state.answers.push(answer);
+			state.resultFailed.push(failed);
+			state.text = state.answers.length > 0 ? state.answers.join("\n\n") : null;
+			state.isError = state.resultFailed.some(Boolean);
+		} else {
+			state.text = answer;
+			state.isError = failed;
+		}
 		if (Array.isArray(event.errors)) state.errors.push(...event.errors.map((item) => String(item).slice(0, MAX_ACTIVITY)));
 		if (typeof event.subtype === "string" && event.subtype !== "success") state.errors.push(event.subtype);
 		state.costUsd = typeof event.total_cost_usd === "number" && Number.isFinite(event.total_cost_usd) && event.total_cost_usd >= 0 ? event.total_cost_usd : null;
 		const usage = isRecord(event.usage) ? event.usage : null;
-		if (usage) state.tokens = { input: sumMeasured([usage.input_tokens, usage.cache_creation_input_tokens, usage.cache_read_input_tokens]), output: measured(usage.output_tokens) };
+		if (usage) {
+			const resultTokens = { input: sumMeasured([usage.input_tokens, usage.cache_creation_input_tokens, usage.cache_read_input_tokens]), output: measured(usage.output_tokens) };
+			state.tokens = state.native && state.tokens ? { input: addMeasured(state.tokens.input, resultTokens.input), output: addMeasured(state.tokens.output, resultTokens.output) } : resultTokens;
+		}
 		const modelUsage = isRecord(event.modelUsage) ? event.modelUsage : null;
 		if (modelUsage) {
 			const entries = Object.entries(modelUsage).filter((entry): entry is [string, Record<string, unknown>] => isRecord(entry[1]));
@@ -539,7 +587,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 			}
 			return parsePiModels(table, defaults);
 		},
-		send: ({ config, text, sessionId, workingDir, onActivity: report, cleanSpecialists, terminalId, turnId, dataFloor, inbox, namedSlots, sources, manos, onLine }) => {
+		send: ({ config, text, sessionId, workingDir, onActivity: report, cleanSpecialists, terminalId, turnId, dataFloor, inbox, namedSlots, sources, manos, onLine, onUnsent }) => {
 			// Everything the screen shows of the session goes through here: a key that the model repeats is hidden, whichever CLI it is.
 			const onActivity = (activity: { readonly text: string }): void => report({ text: redactSecretsInText(activity.text) });
 			const startedAt = Date.now();
@@ -560,6 +608,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 			/** The one way a process ends here: the deadline starts first, so a kill that hangs cannot hold anything. */
 			const terminate = (): void => {
 				setTimeout(() => {
+					child?.stdin?.destroy();
 					child?.stdout?.destroy();
 					child?.stderr?.destroy();
 					child?.unref();
@@ -701,6 +750,9 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					});
 				});
 			};
+			const wantsNative = config.cli === "claude" && !CLEAN_RECIPES[config.cli] && claudeLiveMessagesEnabled() && !claudeNativeDown;
+			let deliverUser: (message: string, uuid: string) => boolean = () => false;
+			let closeUserInput: (() => void) | null = null;
 			const done = (async (): Promise<PodaOrchestratorReply> => {
 				// One orchestrator: a process that is already a worker of idu-pi does not open another.
 				if (process.env.IDU_WORKER === "true") return fail("PODA no abre un orquestador dentro de un trabajador de idu-pi (regla de un solo orquestador).");
@@ -714,7 +766,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 				const isPi = PI_CLIS.has(config.cli);
 				// Claude reaches idu_do through an MCP server; Pi has it in its own process, from the extension.
 				const orchestratorAccount = accountOfOrchestrator(config.cli, config.model);
-				const mcpConfigPath = isPi ? null : writeIduDoMcpConfig(undefined, { workingDir, cleanSpecialists, terminalId, turnId, dataFloor, orchestratorCli: config.cli, orchestratorSession: id, ...(orchestratorAccount ? { orchestratorAccount } : {}), ...(inbox ? { inbox } : {}), ...(namedSlots ? { namedSlots } : {}), ...(sources ? { sources } : {}), ...(manos ? { manos } : {}) });
+				const mcpConfigPath = isPi ? null : writeIduDoMcpConfig(undefined, { workingDir, cleanSpecialists, terminalId, turnId, dataFloor, orchestratorCli: config.cli, orchestratorSession: id, ...(orchestratorAccount ? { orchestratorAccount } : {}), ...(inbox ? { inbox } : {}), ...(namedSlots ? { namedSlots } : {}), ...(sources ? { sources } : {}), ...(manos ? { manos } : {}), ...(wantsNative ? { nativeMessages: true } : {}) });
 				const learningDir = process.env.PODA_LEARNING_DIR?.trim();
 				const policy: Record<string, string> = {
 					...(learningDir ? { PODA_LEARNING_DIR: learningDir } : {}),
@@ -737,50 +789,128 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					PODA_PROMPT_SHA256: createHash("sha256").update(text).digest("hex"),
 					PODA_RESUMED: sessionId !== null ? "1" : "0",
 				};
-				const args = isPi ? piCleanArgs({ config, text, sessionId: id, extensionPath: PODA_PI_EXTENSION }) : claudeCleanArgs({ config, text, sessionId: id, resumed: sessionId !== null, mcpConfigPath: mcpConfigPath! });
+				const args = isPi ? piCleanArgs({ config, text, sessionId: id, extensionPath: PODA_PI_EXTENSION }) : claudeCleanArgs({ config, text, sessionId: id, resumed: sessionId !== null, mcpConfigPath: mcpConfigPath!, native: wantsNative });
 				const readLineOf = isPi ? readPiStreamLine : readClaudeStreamLine;
 				let cli: { command: string; args: string[]; isShell?: boolean };
 				try {
 					cli = options.launcher ? { isShell: false, ...options.launcher(args, config.cli) } : unwrapCmdExecutable(configured?.command ?? config.cli, args);
 				} catch (err) {
+					if (wantsNative) claudeNativeDown = true;
 					if (mcpConfigPath) removeConfig(mcpConfigPath);
 					return fail(err instanceof Error ? err.message : String(err));
 				}
 				// Nothing of idu-pi's own state goes to the orchestrator, except where its home is.
 				const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.toUpperCase().startsWith("IDU_") || name === "IDU_HOME"));
-				const state = newClaudeStreamState();
+				const state = newClaudeStreamState(wantsNative);
 				const turnUsage = new TurnUsageReader(config.cli);
 				const withUsage = (reply: PodaOrchestratorReply): PodaOrchestratorReply => {
 					const usage = turnUsage.finish({ wallMs: Math.max(0, Date.now() - startedAt), resumed: sessionId !== null });
-					return hasTurnUsage(usage) ? { ...reply, turnUsage: usage } : reply;
+					const said = state.cliVersion ? { ...reply, cliVersion: state.cliVersion } : reply;
+					return hasTurnUsage(usage) ? { ...said, turnUsage: usage } : said;
 				};
 				return new Promise<PodaOrchestratorReply>((finish) => {
 					let finished = false;
+					let earlyInputTimer: NodeJS.Timeout | null = null;
 					const end = (reply: PodaOrchestratorReply): void => {
 						if (finished) return;
 						finished = true;
+						if (earlyInputTimer) {
+							clearTimeout(earlyInputTimer);
+							earlyInputTimer = null;
+						}
 						// The turn ends whatever happens to its files.
 						finish(withUsage(reply));
 						if (mcpConfigPath) removeConfig(mcpConfigPath);
 					};
 					settle = end;
 					let stopReason: string | null = null;
+					let stopViolation = false;
 					let terminating = false;
-					const stop = (reason: string): void => {
-						stopReason ??= reason;
+					const stop = (reason: string, violation = true): void => {
+						if (stopReason === null) {
+							stopReason = reason;
+							stopViolation = violation;
+						}
+						if (wantsNative && violation && state.violations.length > 0) claudeNativeDown = true;
 						if (terminating) return;
 						terminating = true;
 						terminate();
 					};
+					let nativeAccepting = false;
+					let nativeInputClosed = false;
+					let nativeInputBroken = false;
+					const inputLost = (message: string): void => {
+						nativeAccepting = false;
+						// After a cancel or the result, that the input ends is what is expected: it says nothing of this way.
+						if (!wantsNative || nativeInputClosed || nativeInputBroken || cancelled || finished) return;
+						nativeInputBroken = true;
+						claudeNativeDown = true;
+						// It sees the end of its input: with its task already read, it finishes the turn as usual.
+						child?.stdin?.destroy();
+						if (state.initSeen) return;
+						earlyInputTimer = setTimeout(() => {
+							earlyInputTimer = null;
+							if (!finished && !cancelled && !state.initSeen) stop(message, false);
+						}, NATIVE_START_GRACE_MS);
+						earlyInputTimer.unref();
+					};
+					const closeInput = (): void => {
+						nativeAccepting = false;
+						if (!wantsNative || nativeInputClosed) return;
+						nativeInputClosed = true;
+						try {
+							child?.stdin?.end();
+						} catch {
+							// The close of the process ends the turn.
+						}
+					};
+					closeUserInput = closeInput;
+					const writeUserLine = (message: string, uuid: string): boolean => {
+						const input = child?.stdin;
+						if (finished || !input || nativeInputClosed || nativeInputBroken || !nativeAccepting || input.destroyed || input.writableEnded || !input.writable) return false;
+						const line = JSON.stringify({ type: "user", uuid, message: { role: "user", content: [{ type: "text", text: message }] } });
+						try {
+							input.write(`${line}\n`, "utf8", (writeError?: Error | null) => {
+								if (!writeError) return;
+								inputLost(`No pude escribirle a ${config.cli}: ${writeError.message}`);
+								onUnsent?.(uuid);
+							});
+							return true;
+						} catch (err) {
+							inputLost(`No pude escribirle a ${config.cli}: ${err instanceof Error ? err.message : String(err)}`);
+							return false;
+						}
+					};
+					deliverUser = (message, uuid) => (wantsNative && !cancelled ? writeUserLine(message, uuid) : false);
 					try {
-						child = spawn(cli.command, cli.args, { cwd: workingDir, env: isPi ? { ...inherited, ...policy, PI_SKIP_VERSION_CHECK: "1" } : { ...inherited, ...CLAUDE_CLEAN_ENV }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: cli.isShell, detached: process.platform !== "win32" });
+						child = spawn(cli.command, cli.args, { cwd: workingDir, env: isPi ? { ...inherited, ...policy, PI_SKIP_VERSION_CHECK: "1" } : { ...inherited, ...CLAUDE_CLEAN_ENV }, stdio: [wantsNative ? "pipe" : "ignore", "pipe", "pipe"], windowsHide: true, shell: cli.isShell, detached: process.platform !== "win32" });
 						learnStart(child);
 					} catch (err) {
+						if (wantsNative) claudeNativeDown = true;
 						return end(fail(err instanceof Error ? err.message : String(err)));
+					}
+					if (wantsNative) {
+						nativeAccepting = true;
+						child.stdin!.on("error", (err: Error) => {
+							if (!wantsNative || nativeInputClosed || finished || cancelled) return;
+							inputLost(`No pude escribirle a ${config.cli}: ${err.message}`);
+						});
+						child.stdin!.on("close", () => {
+							if (!wantsNative || nativeInputClosed || finished || cancelled) return;
+							inputLost(`La entrada de ${config.cli} se cerró antes de tiempo.`);
+						});
 					}
 					const lines = new PodaLineBuffer(MAX_LINE_CHARS);
 					let errors = "";
 					const readLine = (line: string): void => {
+						if (wantsNative && !nativeInputClosed) {
+							try {
+								const event = JSON.parse(line) as unknown;
+								if (isRecord(event) && event.type === "result") closeInput();
+							} catch {
+								// Not a JSON event: the reader below ignores it too.
+							}
+						}
 						onLine?.(line);
 						try {
 							turnUsage.read(line, Date.now());
@@ -801,28 +931,41 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 						if (overflow) stop(`La salida de ${config.cli} no tiene el formato esperado.`);
 					});
 					child.stderr!.setEncoding("utf8").on("data", (chunk: string) => void (errors = (errors + chunk).slice(-600)));
-					child.once("error", (err) => end(fail(err.message)));
+					child.once("error", (err) => {
+						if (wantsNative) claudeNativeDown = true;
+						end(fail(err.message));
+					});
 					child.once("close", (code) => {
 						if (lines.rest().trim()) readLine(lines.rest());
+						if (wantsNative && !cancelled && (!state.initSeen || state.results === 0 || state.violations.length > 0 || nativeInputBroken)) claudeNativeDown = true;
 						if (cancelled) return end(fail("Cancelado."));
-						if (stopReason) return end({ ...fail(stopReason), violation: true });
+						if (stopReason) return end({ ...fail(stopReason), ...(stopViolation ? { violation: true } : {}) });
 						if (!state.initSeen) return end(fail(`${config.cli} no mostró su inventario: no puedo decir que la sesión esté limpia, así que no uso su respuesta.`));
 						const detail = [...state.errors, errors.trim()].filter(Boolean).join(" · ");
 						if (state.text === null && !state.isError) return end(fail(`${config.cli} terminó sin respuesta (código ${code}). ${detail}`.trim()));
 						if (code !== 0) return end(fail(`${config.cli} terminó con código ${code}. ${detail}`.trim()));
-						if (!state.isError && state.sessionId !== id) return end(fail(`${config.cli} ${state.sessionId === null ? "no confirmó la sesión" : `contestó desde otra sesión (${state.sessionId})`}: no la uso.`));
+						if (!state.isError) {
+							const sessions = state.native ? state.resultSessions : [state.sessionId];
+							if (sessions.length === 0 || sessions.some((sid) => sid === null)) return end(fail(`${config.cli} no confirmó la sesión: no la uso.`));
+							const other = sessions.find((sid) => sid !== id);
+							if (other) return end(fail(`${config.cli} contestó desde otra sesión (${other}): no la uso.`));
+						}
 						end({ ok: !state.isError, text: state.isError ? [state.text, detail].filter(Boolean).join(" · ") || "La respuesta fue un error." : state.text!, slot: config.cli, harness: config.cli, model: config.model, sessionId: id, durationMs: Date.now() - startedAt, tokens: state.tokens, notes: [], contextTokens: state.contextTokens, contextLimit: state.contextLimit, modelId: state.model, cacheTokens: state.cacheTokens, costUsd: state.costUsd });
 					});
+					if (wantsNative && !writeUserLine(text, randomUUID())) inputLost(`No pude enviarle la tarea a ${config.cli}.`);
 				});
 			})();
 			return {
 				cancel: () => {
 					cancelled = true;
+					closeUserInput?.();
 					if (!child) return;
 					// Killing can fail. If the process is still there after a while, say so instead of pretending.
 					terminate();
 				},
 				done,
+				native: wantsNative,
+				...(wantsNative ? { deliver: (message: string, uuid: string) => deliverUser(message, uuid), closeInput: () => closeUserInput?.() } : {}),
 			};
 		},
 	};

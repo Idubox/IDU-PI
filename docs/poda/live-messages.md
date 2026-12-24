@@ -1,5 +1,25 @@
 # Mensajes del usuario en vivo: Claude, Codex, OpenCode y Pi
 
+## Estado
+
+- **Implementado (sólo Claude)**: camino nativo por `stdin` JSONL (`-p` sin texto, `--input-format stream-json --replay-user-messages`,
+  mismos flags limpios y `--resume`), `uuid` de nivel superior por mensaje, un solo camino por turno, `idu_do` en modo nativo no
+  toma ni pega el mensaje (sólo corta el `wait` con el aviso), recibo sólo por la línea `user` de replay de nivel superior (no por
+  `command_lifecycle`, ni texto, ni `message.uuid`), estados `pending`/`delivered`/`unconfirmed`, varios `result` con uso sumado y
+  último coste/modelUsage, cierre de `stdin` tras el primer `result` y caída al camino viejo recordada por proceso ante fallo de
+  arranque, versión sin flags, `init` sucio, `EPIPE` o entrada cerrada. El camino de siempre queda intacto cuando está apagado.
+- **Encender**: `/mensajes directo` en PODA. Guarda `"claudeLiveMessages": true` en `IDU_HOME/poda/terminal.json`; la variable
+  `PODA_CLAUDE_LIVE_MESSAGES` (`0`/`1`) manda sobre el archivo. Por defecto está apagado. Se fija al empezar cada turno.
+- **Volver atrás**: `/mensajes normal`, desde el turno siguiente. `/mensajes` a secas dice cuál se usa. Si PODA no llegara a abrir,
+  sirve `PODA_CLAUDE_LIVE_MESSAGES=0`.
+- **Si falla**: el resto del proceso usa el camino de siempre y PODA lo dice en pantalla. Si la entrada se rompe a mitad de turno, el
+  mensaje queda sin confirmar, no se reenvía solo y Claude termina lo que estaba haciendo.
+- **En la instalación del usuario**: activado el 2026-12-24, desde el siguiente reinicio de PODA. Falta verlo en un turno real.
+- **Verificado**: 24 pruebas nuevas en `test/poda-native-messages.test.ts` (más las de siempre), el harness con Claude falso y, con
+  Claude Code **2.1.356** real contra el endpoint Anthropic falso en carpetas aisladas: mensaje en mitad de una herramienta, tres
+  seguidos, mensaje durante la respuesta final (dos `result`), cancelar, reanudar (`--resume`) una sesión abierta por el camino
+  viejo y primer mensaje de 100 000 caracteres por `stdin`. Resultado en `tmp/stage4/live/result-native-e2e.json`.
+
 Fecha de las pruebas: 2026-12-23 (Windows 11, Node 26.14.0). Este documento no cambia código: sólo
 recoge lo medido con un proveedor Anthropic falso local y lo que dicen las ayudas y esquemas instalados
 de los otros CLIs.

@@ -36,7 +36,10 @@ function setup(params: { reply?: Partial<PodaAgentReply>; blocked?: string[] } =
 		ledger: { record: (entry) => void records.push(entry) },
 	};
 	const finish = async (): Promise<void> => {
-		for (let n = 0; n < 50 && !release; n++) await new Promise((resume) => setImmediate(resume));
+		// A request for a role asks first who has quota, so it arrives a moment later than one that names its agent. No agent answers before that.
+		const until = Date.now() + 5_000;
+		do await new Promise((resume) => setTimeout(resume, 5));
+		while (!release && Date.now() < until);
 		const go = release;
 		release = null;
 		go?.();

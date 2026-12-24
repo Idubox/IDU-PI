@@ -7,17 +7,19 @@
  */
 import { type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, resolvePodaAgent } from "./agents.js";
 import { runSigns, shortDuration } from "./agent-runs.js";
-import { PodaTurnOutbox, type PodaHeldMessage } from "./user-inbox.js";
+import { claudeLiveMessagesEnabled, PODA_LIVE_MESSAGES_ENV, PodaTurnOutbox, type PodaHeldMessage, saveClaudeLiveMessagesPreference } from "./user-inbox.js";
 import { adviceSummary } from "./advice.js";
-import { correctedRun, learningSummary, readPodaDelegations } from "./learning.js";
+import { podaCodeHash, podaScreenBuild, type PodaTurnBuild } from "./build-info.js";
+import { correctedRun, LATELY_DAYS, learningSummary, readPodaDelegations } from "./learning.js";
 import { resultsSummary } from "./results.js";
 import { taskDetail, tasksSummary } from "./task-view.js";
+import { turnComparison } from "./turn-compare.js";
 import { readArmario, type ArmarioRecord } from "./armario.js";
 import { listArmarioInstructions } from "./armario-broker.js";
 import { mochilaSummary, readMochila, removeMochilaItem, userMessageSources } from "./mochila.js";
 import { getIduHome } from "../../config-defaults.js";
 import { redactSecretsInText } from "../../security-scan.js";
-import { needHash, outcomeOf, sessionKey, type PodaDelegationLedger, type PodaDelegationRecord, type PodaSessionTotal, type PodaTurnRecord } from "./delegations.js";
+import { needHash, outcomeOf, podaHistoryDays, sessionKey, type PodaDelegationLedger, type PodaDelegationRecord, type PodaSessionTotal, type PodaTurnRecord } from "./delegations.js";
 import { isCorrection, turnLink } from "./intent.js";
 import { within } from "./run-stop.js";
 import { sharedPriceBook, turnCost as turnCostOf } from "./costs.js";
@@ -30,7 +32,7 @@ import { detectDataFloor } from "../../data-tiers.js";
 import { SPLASH_BOB_MS, SPLASH_MS } from "./duck.js";
 import { EMPTY_PODA_EDITOR, editPodaInput, parsePodaChatInput, podaTypedText, type PodaEditorRange } from "./chat.js";
 import type { PodaInfoPort } from "./info.js";
-import { PODA_CLIS, PODA_CLI_REFUSALS, PODA_DEFAULT_ORCHESTRATOR, type PodaOrchestratorCall, type PodaOrchestratorPort, type PodaOrchestratorReply, podaEffortsFor, podaModelsFor } from "./orchestrator.js";
+import { claudeNativeFallbackActive, PODA_CLIS, PODA_CLI_REFUSALS, PODA_DEFAULT_ORCHESTRATOR, type PodaOrchestratorCall, type PodaOrchestratorPort, type PodaOrchestratorReply, podaEffortsFor, podaModelsFor } from "./orchestrator.js";
 import type { PodaInsightCall, PodaInsightPort } from "./insight.js";
 import { planPodaUpdate, podaUpdateStateText, type PodaUpdater } from "./updates.js";
 import type { PodaMouseEvent } from "./input.js";
@@ -192,6 +194,7 @@ export const PODA_COMMANDS: readonly (readonly [string, string])[] = [
 	["/resumen", "Sesiones anteriores de esta CLI: retomar una"],
 	["/cambios", "Archivos modificados del proyecto y su diff"],
 	["/manos", "El orquestador edita y prueba lo pequeño sin agentes: /manos si | no"],
+	["/mensajes", "Cómo llega a Claude lo que escribes a mitad de turno: /mensajes directo | normal"],
 	["/mochila", "Lo que lleva idu_do: herramientas, skills y cómo se usan"],
 	["/ramas", "Ramas del proyecto"],
 	["/issues", "Issues abiertos en GitHub"],
@@ -201,7 +204,7 @@ export const PODA_COMMANDS: readonly (readonly [string, string])[] = [
 	["/uso", "Número de sesión, contexto, costo y consumo de los agentes"],
 	["/limite", "Plan, cuota restante y máximo por turno por cuenta; /limite <cuenta> <porcentaje|no>"],
 	["/aprendizaje", "Lo que PODA aprendió de las delegaciones: pellizcos, auditorías, repeticiones, cómo le va a cada agente"],
-	["/resultados", "Eficiencia, calidad, costo y tareas recientes; /resultados <número> abre el desglose de una"],
+	["/resultados", "Eficiencia, calidad, costo y tareas recientes; /resultados <número> abre el desglose de una, /resultados versiones compara cómo van los turnos con cada PODA"],
 	["/recargar", "Volver a leer flota, CLIs, cambios y agentes"],
 	["/principal", "Volver a hablar con el orquestador"],
 	["/capsula", "Ver la sesión limpia"],
@@ -271,7 +274,7 @@ export class PodaConversation {
 	/** The stops going on, by turn: the one of a turn that ended does not hold the one of the turn that is being cancelled. */
 	private readonly stops = new Map<string, Promise<void>>();
 	/** The turn of the orchestrator that goes on, and what the user writes to it meanwhile. */
-	private live: { readonly turnId: string; readonly outbox: PodaTurnOutbox } | null = null;
+	private live: { readonly turnId: string; readonly outbox: PodaTurnOutbox; native?: boolean; call?: PodaOrchestratorCall } | null = null;
 	/** What was already pointed out of each agent at work, so that it is said once until it changes. */
 	private readonly warned = new Map<string, { readonly idle: boolean; readonly action: string | null }>();
 	/** Last action read from each agent at work, from the same log read as its signs. */
@@ -352,6 +355,7 @@ export class PodaConversation {
 	) {}
 
 	public initialChat(): PodaChatState {
+		if (this.deps.delegations) podaScreenBuild();
 		const entries: PodaChatEntry[] = [];
 		let agents: readonly PodaAgentInfo[] = [];
 		let clis: PodaChatState["clis"] = [];
@@ -1904,12 +1908,28 @@ export class PodaConversation {
 			case "aprendido": {
 				const history = (this.deps.learning ?? readPodaDelegations)();
 				const advice = adviceSummary(history, Date.now());
-				return this.say("system", `${learningSummary(history, Date.now(), (this.deps.armario ?? readArmario)())}${advice ? `\n\n${advice}` : ""}`);
+				const days = podaHistoryDays();
+				const short = days !== null && days < LATELY_DAYS ? `\n\nAviso: el historial creció y solo se leen sus últimos ${Math.floor(days)} días, no ${LATELY_DAYS}. Las cifras de arriba son de esos días.` : "";
+				return this.say("system", `${learningSummary(history, Date.now(), (this.deps.armario ?? readArmario)())}${advice ? `\n\n${advice}` : ""}${short}`);
+			}
+			case "mensajes": {
+				const which = args.trim().toLowerCase();
+				if (which && which !== "directo" && which !== "normal") return this.say("system", "Uso: /mensajes, /mensajes directo o /mensajes normal.");
+				try {
+					if (which) saveClaudeLiveMessagesPreference(which === "directo");
+				} catch (err) {
+					return this.say("error", `No pude guardar la preferencia: ${message(err)}`);
+				}
+				const on = claudeLiveMessagesEnabled();
+				const forced = which !== "" && on !== (which === "directo") ? ` La variable ${PODA_LIVE_MESSAGES_ENV} manda sobre lo que elijas aquí.` : "";
+				const failed = on && claudeNativeFallbackActive() ? " Falló en esta sesión de PODA, así que hasta reiniciarla se usa el normal." : "";
+				return this.say("system", `${on ? "Canal directo: con Claude Code, lo que escribas a mitad de turno le llega por su propia entrada, sin esperar a una herramienta." : "Canal normal: lo que escribas a mitad de turno llega con el siguiente resultado de idu_do."}${which ? " Vale desde el próximo turno." : " Cambiar: /mensajes directo o /mensajes normal."}${forced}${failed}`);
 			}
 			case "resultados": {
 				const history = (this.deps.learning ?? readPodaDelegations)();
 				const which = args.trim();
-				if (which) return this.say("system", (/^\d{1,2}$/.test(which) ? taskDetail(history, Number(which)) : null) ?? "Uso: /resultados, o /resultados <número> con una de las tareas que lista.");
+				if (/^versiones$/i.test(which)) return this.say("system", turnComparison(history));
+				if (which) return this.say("system", (/^\d{1,2}$/.test(which) ? taskDetail(history, Number(which)) : null) ?? "Uso: /resultados, /resultados <número> con una de las tareas que lista, o /resultados versiones.");
 				return this.say("system", `${resultsSummary(history, (this.deps.armario ?? readArmario)(), Date.now())}\n${tasksSummary(history, Date.now())}`);
 			}
 			case "misiones":
@@ -2012,6 +2032,10 @@ export class PodaConversation {
 				return false;
 			}
 			held = { id, state: "pending" };
+			if (live.native && live.call?.deliver && live.outbox.written(id)) {
+				const uuid = live.outbox.uuidOf(id);
+				if (uuid && live.call.deliver(text, uuid)) live.outbox.markSent(id);
+			}
 		}
 		// Anything the user says that asks for paid models only holds for what the orchestrator delegates afterwards, whoever it was said to.
 		if (critico) this.dataFloor = "critico";
@@ -2232,6 +2256,8 @@ export class PodaConversation {
 		readonly before: PodaQuotaReading | null;
 		readonly cancelled: boolean;
 		readonly startedAt: number;
+		readonly build: PodaTurnBuild;
+		readonly messages: NonNullable<PodaTurnRecord["messages"]>;
 	}): void {
 		const ledger = this.deps.delegations;
 		if (!ledger) return;
@@ -2262,6 +2288,8 @@ export class PodaConversation {
 				usage,
 				quota,
 				...(params.session ? { session: params.session } : {}),
+				build: { ...params.build, ...(params.reply.cliVersion ? { cli: params.reply.cliVersion } : {}) },
+				...(params.messages.delivered + params.messages.unconfirmed + params.messages.returned > 0 ? { messages: params.messages } : {}),
 			};
 			ledger.record({ v: 1, at: new Date().toISOString(), kind: "turn", parent: params.parent, task: params.task, ...(params.link ? { link: params.link } : {}), ...(source ? { source } : {}), asked: "", slot: null, words: [], needHash: "", files: 0, labels: [], turn });
 		} catch {
@@ -2328,7 +2356,7 @@ export class PodaConversation {
 		const link = last && tied ? { kind: tied, turn: last.parent } : undefined;
 		const task = link ? last!.task : parent;
 		this.lastOrchestratorTurn = { parent, epoch: this.conversationEpoch, task, said };
-		const live = { turnId, outbox: new PodaTurnOutbox() };
+		const live: { readonly turnId: string; readonly outbox: PodaTurnOutbox; native?: boolean; call?: PodaOrchestratorCall } = { turnId, outbox: new PodaTurnOutbox() };
 		this.live = live;
 		// Anything the user said that asks for paid models only holds for what the orchestrator delegates afterwards.
 		const startedAt = Date.now();
@@ -2355,6 +2383,7 @@ export class PodaConversation {
 			sources: userMessageSources(this.typedUserTexts),
 			manos: this.manosActive(),
 			onLine: (line) => live.outbox.heard(line),
+			onUnsent: (uuid) => live.outbox.markUnsent(uuid),
 			onActivity: ({ text: activity }) => {
 				if (generation !== this.generation) return;
 				this.markHeld(live.outbox.collect(), "delivered");
@@ -2364,6 +2393,13 @@ export class PodaConversation {
 				this.refreshProgress();
 			},
 		});
+		if (call.native === true) {
+			live.native = true;
+			live.outbox.useNative();
+			live.call = call;
+		}
+		// `idu_do` has just been opened with the code that is on disk now.
+		const build: PodaTurnBuild = { ...podaScreenBuild(), tool: this.deps.delegations ? podaCodeHash() : null, live: call.native === true ? "native" : "result", manos: this.manosActive(), clean: this.chat.clean !== false };
 		this.call = call;
 		this.callDone = call.done;
 		void call.done
@@ -2372,10 +2408,12 @@ export class PodaConversation {
 				this.call = null;
 				const reply = this.ownFigures(config.cli, whole, asked);
 				const violated = "violation" in reply && reply.violation === true;
-				this.closeTurn({ parent, task, link, source, config, reply, session: this.sessionTotal, resumed, before: beforeQuota, askedBefore: () => askedBefore, cancelled: this.cancelledTurn === turnId, startedAt, endedAt: Date.now() });
 				// Nothing of what follows waits, so a message is either among these or written when the turn is over.
 				const undelivered = live.outbox.withdraw();
 				this.live = null;
+				const messages = { delivered: live.outbox.delivered.length, unconfirmed: live.outbox.unconfirmed.length, returned: undelivered.length };
+				this.closeTurn({ parent, task, link, source, config, reply, session: this.sessionTotal, resumed, before: beforeQuota, askedBefore: () => askedBefore, cancelled: this.cancelledTurn === turnId, startedAt, endedAt: Date.now(), build, messages });
+				if (call.native === true && claudeNativeFallbackActive()) this.say("system", "El canal directo de mensajes con Claude falló en este turno. Hasta que reinicies PODA uso el de antes: lo que escribas a mitad de turno llegará con el siguiente resultado.");
 				this.markHeld(live.outbox.delivered, "delivered");
 				// Claude Code gives the cost of the whole session when it resumes one: added at every turn, it would count the past again.
 				const usage = "turnUsage" in reply ? (reply.turnUsage ?? null) : null;

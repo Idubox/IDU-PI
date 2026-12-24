@@ -170,6 +170,15 @@ function sumReports(reports: readonly UsageReport[]): UsageReport | null {
 	};
 }
 
+/** Several `result` events of one Claude process: token usage is added, the reported cost is the last accumulated one. */
+function combineResultReports(reports: readonly UsageReport[]): UsageReport | null {
+	if (reports.length === 0) return null;
+	const last = reports[reports.length - 1]!;
+	if (reports.length === 1) return last;
+	const summed = sumReports(reports);
+	return summed ? { ...summed, reportedCostUsd: last.reportedCostUsd } : last;
+}
+
 function parseArguments(input: unknown): unknown {
 	if (typeof input !== "string") return input;
 	const trimmed = input.trim();
@@ -253,7 +262,10 @@ export class TurnUsageReader {
 	private piSeq = 0;
 	private commandMessageSeq = 0;
 	private terminalReport: UsageReport | null = null;
+	private readonly resultReports: UsageReport[] = [];
 	private terminalSeen = false;
+	/** Claude: the requests that its last `result` counts. Those after it are of an answer that was cut. */
+	private covered = 0;
 	private cacheWrite1h: number | null = null;
 	private models: Record<string, TurnModelUsage> | null = null;
 	private model: string | null = null;
@@ -409,10 +421,15 @@ export class TurnUsageReader {
 			}
 			if (report) {
 				this.terminalReport = report;
-				this.cacheWrite1h = isRecord(rawUsage?.cache_creation) ? measured(rawUsage.cache_creation.ephemeral_1h_input_tokens) : null;
+				if (this.cli === "claude") {
+					this.resultReports.push(report);
+					this.covered = this.main.length;
+				}
+				const write1h = isRecord(rawUsage?.cache_creation) ? measured(rawUsage.cache_creation.ephemeral_1h_input_tokens) : null;
+				this.cacheWrite1h = this.cli === "claude" ? sumKnown([this.cacheWrite1h, write1h]) : write1h;
 			}
-			this.numTurns = measured(event.num_turns) ?? this.numTurns;
-			this.apiDurationMs = measured(event.duration_api_ms) ?? this.apiDurationMs;
+			this.numTurns = sumKnown([this.numTurns, measured(event.num_turns)]);
+			this.apiDurationMs = sumKnown([this.apiDurationMs, measured(event.duration_api_ms)]);
 			const modelUsage = isRecord(event.modelUsage) ? event.modelUsage : null;
 			if (modelUsage) {
 				const entries = Object.entries(modelUsage).filter((entry): entry is [string, Record<string, unknown>] => isRecord(entry[1]));
@@ -640,10 +657,14 @@ export class TurnUsageReader {
 		// A resumed Claude session reports `result.usage` for this run only, but `modelUsage` and `total_cost_usd`
 		// for the whole session. Using them would count earlier turns again, so they are marked and left out.
 		const resumedClaude = this.cli === "claude" && options.resumed === true;
-		const sessionCost = this.cli === "claude" ? (this.terminalReport?.reportedCostUsd ?? null) : null;
+		const cut = this.resultReports.length > 0 ? sumReports(this.main.slice(this.covered).flatMap((entry) => (entry.report ? [entry.report] : []))) : null;
+		const counted = combineResultReports(this.resultReports);
+		// Of a second answer that was cut nobody gives the cost: its tokens count, and the turn says that it is partial.
+		const resultSource = this.cli !== "claude" ? this.terminalReport : cut && counted ? { ...(sumReports([counted, cut]) ?? counted), reportedCostUsd: counted.reportedCostUsd } : counted;
+		const sessionCost = this.cli === "claude" ? (this.resultReports.at(-1)?.reportedCostUsd ?? null) : null;
 		const accumulated = resumedClaude && (this.models !== null || sessionCost !== null);
 		let account: TokenAccount | null = null;
-		const accountReport = this.terminalReport && accumulated ? { ...this.terminalReport, reportedCostUsd: null } : this.terminalReport;
+		const accountReport = resultSource && accumulated ? { ...resultSource, reportedCostUsd: null } : resultSource;
 		if (accountReport) account = tokenAccount(this.cli, accountReport);
 		if (account && this.cacheWrite1h !== null) account = { ...account, cacheWrite1h: this.cacheWrite1h };
 		if (!account && mainReports.length > 0) {
@@ -682,7 +703,7 @@ export class TurnUsageReader {
 		}
 
 		let subagentsInResult: boolean | null = null;
-		if (this.cli === "claude" && this.terminalReport && this.sub.length > 0) {
+		if (this.cli === "claude" && resultSource && this.sub.length > 0) {
 			const mainCtx = sumKnown(this.main.map((entry) => entry.context));
 			const subCtx = sumKnown(this.sub.map((entry) => entry.context));
 			const resultCtx = account ? accountInput(account) : null;
@@ -710,7 +731,7 @@ export class TurnUsageReader {
 			contextWindow: this.contextWindow,
 			account,
 			models: accumulated ? null : this.models,
-			everyone: accumulated ? null : everyoneOf(this.cli, this.models, this.sub.length > 0, costUsd),
+			everyone: accumulated || cut ? null : everyoneOf(this.cli, this.models, this.sub.length > 0, costUsd),
 			costUsd,
 			costOrigin,
 			numTurns: this.numTurns,
@@ -721,7 +742,7 @@ export class TurnUsageReader {
 			subagentRequests: this.cli === "claude" ? this.sub.length : null,
 			subagentTokens,
 			subagentsInResult,
-			partial: !this.terminalSeen,
+			partial: !this.terminalSeen || cut !== null,
 			resumed: typeof options.resumed === "boolean" ? options.resumed : null,
 			times: this.timesOf(wallMs),
 			...(accumulated ? { accumulated: true } : {}),
