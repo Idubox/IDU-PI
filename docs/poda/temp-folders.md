@@ -6,20 +6,25 @@ simula por defecto y solo borra con `--apply`.
 
 ## Números
 
-Última simulación real (23/12/2026, 2 días de antigüedad, `tmp/stage4/temp-clean-simulation.json`):
+Última simulación real (24/12/2026, 2 días de antigüedad, `tmp/stage5/ops/temp-simulation.json`):
 
 | | Carpetas | MB |
 | --- | ---: | ---: |
-| Revisadas | 42.160 | — |
-| Se podrían borrar | 16.333 | 2.652,19 |
-| Se quedan: el programa también crea ese nombre | 17.534 | 2.443,23 |
-| Se quedan: contienen `.git` con commits | 4.350 | 1.331,73 |
-| Se quedan: escritas en los últimos 2 días | 2.899 | 627,30 |
-| Se quedan: el nombre no termina como los de Node | 648 | 55,22 |
-| Se quedan: demasiado profundas o con demasiadas entradas | 42 | 20,36 |
-| Se quedan: contienen `test-ca.pem` | 209 | 18,24 |
-| Se quedan: su origen no está en las pruebas de hoy | 144 | 2,48 |
+| Revisadas | 42.164 | — |
+| Se podrían borrar | 14.530 | 2.801,46 |
+| Se quedan: el programa también crea ese nombre | 17.535 | 2.120,60 |
+| Se quedan: contienen `.git` con commits | 4.365 | 1.084,63 |
+| Se quedan: escritas en los últimos 2 días | 4.768 | 420,13 |
+| Se quedan: el nombre no termina como los de Node | 651 | 53,68 |
+| Se quedan: contienen `test-ca.pem` | 143 | 13,69 |
+| Se quedan: demasiado profundas o con demasiadas entradas | 27 | 10,42 |
+| Se quedan: su origen no está en las pruebas de hoy | 144 | 2,33 |
 | Se quedan: contienen `auth.json` | 1 | 0,00 |
+
+La simulación anterior (`tmp/stage4/temp-clean-simulation.json`, 42.160 revisadas) dio 16.333
+carpetas y 2.652,19 MB; respecto de aquella, desaparecieron 2.153 de la lista y entraron 350
+nuevas, sobre todo por carpetas que pasaron a «escritas en los últimos 2 días» al ejecutarse
+pruebas durante la simulación.
 
 La simulación anterior del inventario dio 42.160 revisadas y 20.126 borrables (3.982,88 MB). La diferencia
 es sobre todo la regla nueva de seguridad: se quedan 4.350 carpetas con `.git` con commits (1.331,73 MB),
@@ -36,14 +41,19 @@ Se borra una carpeta solo si se comprueba **en el momento de borrar** que:
   nuevo de la carpeta y su contenido hasta una profundidad y número de entradas acotados;
 - no hay enlaces simbólicos ni uniones que seguir: un enlace interior se borra como enlace y su destino no se toca;
 - no contiene credenciales, sesiones ni un `.git` con commits (si los tiene, se queda y se dice por qué);
-- ningún proceso abierto la nombra, hasta donde se puede saber.
+- ningún proceso abierto la nombra, hasta donde se puede saber;
+- una carpeta `poda-trash-…` solo se recoge si tiene la marca interna de PODA (`.poda-trash-mark` con
+  `poda-trash-v1`), que el limpiador escribe antes de renombrar; una carpeta del usuario con ese
+  nombre pero sin la marca se queda.
 
 Con `--apply` se niega a empezar si detecta PODA o idu-pi en marcha: configuración abierta en
 `~/.idu/runtime/poda-terminal`, registros de ejecución `running`/`pending` con pid vivo y hora de inicio
 compatible, o procesos cuya línea de comandos menciona `dist/src` de este repositorio. No hay `--force`.
-Antes de borrar, renombra la carpeta a `poda-trash-<hora>-<aleatorio>` dentro de la misma carpeta temporal y
-luego la borra; si un archivo está abierto, el renombre falla en Windows y la carpeta se queda entera. Los
-restos `poda-trash-…` de una ejecución interrumpida se recogen en la siguiente. Un archivo bloqueado o en uso
+Antes de borrar, escribe la marca `.poda-trash-mark` en la carpeta, la renombra a
+`poda-trash-<hora>-<aleatorio>` dentro de la misma carpeta temporal y luego la borra dejando la marca para
+el final; si un archivo está abierto, el renombre falla en Windows y la carpeta se queda entera. Los restos
+`poda-trash-…` con la marca de una ejecución interrumpida se recogen en la siguiente; los que no la tienen
+se quedan. Un archivo bloqueado o en uso
 se deja, se cuenta y no se reintenta con insistencia. Ctrl+C detiene el trabajo sin dejar una carpeta a medias
 (como mucho queda un resto `poda-trash-…` para la próxima vez).
 

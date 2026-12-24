@@ -15,9 +15,11 @@
  * file a harness needs to load it; a file missing from that list is a file that
  * silently stays behind on each machine.
  *
- * Run it with:  node scripts/install-protocol-skill.mjs [--check]
+ * Run it with:  node scripts/install-protocol-skill.mjs [--check] [--only <skill>]
  *
  * --check verifies without writing, for CI and preflight.
+ * --only restricts check and copy to one bundled skill (for example
+ * --only idu-pi-parent-protocol), leaving every other skill untouched.
  */
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
@@ -199,7 +201,35 @@ const targets = [
 	{ harness: "agents", dir: join(homedir(), ".agents", "skills") },
 ];
 
-const check = process.argv.includes("--check");
+const argv = process.argv.slice(2);
+const check = argv.includes("--check");
+let only = null;
+for (let i = 0; i < argv.length; i++) {
+	const arg = argv[i];
+	if (arg === "--only") {
+		only = argv[i + 1] ?? null;
+		if (!only || only.startsWith("--")) {
+			console.error("Falta el nombre de la skill después de --only");
+			process.exit(1);
+		}
+		i++;
+	} else if (arg.startsWith("--only=")) {
+		only = arg.slice("--only=".length);
+		if (!only) {
+			console.error("Falta el nombre de la skill después de --only=");
+			process.exit(1);
+		}
+	} else if (arg !== "--check") {
+		console.error(`Opción desconocida: ${arg}`);
+		process.exit(1);
+	}
+}
+if (only !== null && !skills.some((skill) => skill.name === only)) {
+	console.error(`No existe la skill en el bundle: ${only}`);
+	process.exit(1);
+}
+const selectedSkills = only === null ? skills : skills.filter((skill) => skill.name === only);
+
 let drift = 0;
 let installed = 0;
 let alreadyCurrent = 0;
@@ -219,7 +249,7 @@ function write(path, canonical) {
 	writeFileSync(path, canonical);
 }
 
-for (const skill of skills) {
+for (const skill of selectedSkills) {
 	const sourceDir = join(repoRoot, "skills-bundle", skill.name);
 	const missing = skill.files.filter((file) => !existsSync(join(sourceDir, file)));
 	if (missing.length > 0) {
@@ -266,7 +296,7 @@ for (const skill of skills) {
 }
 
 console.log("");
-console.log(`skills declarados: ${skills.length}`);
+console.log(`skills declarados: ${selectedSkills.length}${only === null ? "" : ` (--only ${only})`}`);
 console.log(`copias en el repo desalineadas: ${drift}`);
 console.log(`${check ? "archivos viejos o que faltan" : "archivos instalados o actualizados"}: ${installed} | ya al dia: ${alreadyCurrent} | omitidos: ${skipped}`);
 

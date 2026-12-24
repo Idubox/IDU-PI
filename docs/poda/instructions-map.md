@@ -41,6 +41,9 @@ Detalle que antes estaba en `SKILL.md` y ahora se lee solo cuando hace falta (by
 - Espejos idénticos: `.agents/skills/idu-pi-parent-protocol/` y `.pi/skills/idu-pi-parent-protocol/`.
 - Sincronizar y copiar a los 9 destinos locales de los harnesses:
   `node scripts/install-protocol-skill.mjs`
+- Limitar comprobación o copia a una sola skill del bundle:
+  `node scripts/install-protocol-skill.mjs --only idu-pi-parent-protocol` (sirve también con
+  `--check`; las demás skills no se tocan).
 - Comprobar sin escribir: `node scripts/install-protocol-skill.mjs --check` (también
   `npm run test:protocol-install`). Los chequeos de tool y parámetros:
   `npm run test:protocol-drift`, `npm run test:protocol-params`, `npm run test:tool-handlers`.
@@ -87,6 +90,13 @@ skill y la escribe en cada harness detectado bajo tu carpeta de usuario:
   .agents/skills/idu-pi-parent-protocol .pi/skills/idu-pi-parent-protocol` y volver a ejecutar
   `node scripts/install-protocol-skill.mjs`; o borrar la carpeta instalada de la skill en cada
   harness si se quiere retirar.
+- Para devolver las copias globales a la versión anterior (copia de seguridad íntegra en
+  `C:\Users\elmas\.idu\backups\protocol-skill-20261223-task1\<harness>`, con manifiesto de hashes;
+  las 8 copias eran la versión de `3f6aeac`, sin `references/`), ejecutar en PowerShell:
+
+```powershell
+$b='C:\Users\elmas\.idu\backups\protocol-skill-20261223-task1'; $rel=@{opencode='.config\opencode\skills';claude='.claude\skills';pi='.pi\agent\skills';gemini='.gemini\skills';'antigravity-cli'='.gemini\antigravity-cli\skills';antigravity='.gemini\antigravity\skills';codex='.codex\skills';qwen='.qwen\skills'}; foreach($h in $rel.Keys){ $d=Join-Path $env:USERPROFILE "$($rel[$h])\idu-pi-parent-protocol"; Copy-Item "$b\$h\SKILL.md" "$d\SKILL.md" -Force; Copy-Item "$b\$h\compatibility.md" "$d\compatibility.md" -Force; Remove-Item "$d\references" -Recurse -Force -ErrorAction SilentlyContinue }
+```
 - No ejecutar el instalador contra la carpeta real del usuario en pruebas: usar `HOME` y
   `USERPROFILE` temporales (lo hace `test/install.test.ts`).
 

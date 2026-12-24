@@ -132,15 +132,46 @@ test("con --apply se niega si hay una ejecución o una pantalla de PODA en march
 	assert.deepEqual(readdirSync(fake.temp).filter((name) => name.startsWith("poda-trash-")), []);
 });
 
-test("con --apply recupera un resto poda-trash de una ejecución interrumpida", (t) => {
+test("con --apply recupera un resto poda-trash con la marca de PODA de una ejecución interrumpida", (t) => {
 	const fake = setup(t);
-	const leftover = folder(fake.temp, "poda-trash-20261223000000-abc123", { "x.txt": "resto" }, new Date());
+	const leftover = folder(fake.temp, "poda-trash-20261223000000-abc123", { ".poda-trash-mark": "poda-trash-v1\n", "x.txt": "resto" }, new Date());
 	const result = runClean(fake, ["--apply", "--out", join(fake.root, "report.json")]);
 	assert.equal(result.status, 0, String(result.stderr));
 	assert.equal(existsSync(leftover), false);
 	const report = reportOf(fake);
 	assert.equal(report.deleted.folders, 1);
 	assert.equal(report.deleted.trashRecovered, 1);
+});
+
+test("una carpeta poda-trash del usuario sin la marca de PODA no se borra nunca", (t) => {
+	const fake = setup(t);
+	const userTrash = folder(fake.temp, "poda-trash-20261223000000-abc123", { "notas.txt": "mía", ".poda-trash-mark": "otra cosa\n" }, OLD);
+	const sim = runClean(fake, ["--out", join(fake.root, "report.json")]);
+	assert.equal(sim.status, 0, String(sim.stderr));
+	assert.equal(existsSync(userTrash), true);
+	assert.equal(reportOf(fake).candidates, 0);
+	assert.ok(reportOf(fake).byReason.some((row: any) => /no tiene la marca de PODA/u.test(row.what) && row.folders === 1));
+	const applied = runClean(fake, ["--apply", "--out", join(fake.root, "report.json")]);
+	assert.equal(applied.status, 0, String(applied.stderr));
+	assert.equal(existsSync(userTrash), true);
+	assert.equal(readFileSync(join(userTrash, "notas.txt"), "utf8"), "mía");
+	assert.equal(reportOf(fake).deleted.folders, 0);
+	assert.deepEqual(readdirSync(fake.temp).filter((name) => name.startsWith("poda-trash-")), ["poda-trash-20261223000000-abc123"]);
+});
+
+test("carpetas con nombre parecido de otro origen se quedan; una de prueba vieja con contenido desconocido sin datos sensibles se borra", (t) => {
+	const fake = setup(t);
+	const similar = folder(fake.temp, "poda-startup-AbCdEf", { "a.txt": "ajeno" }, OLD);
+	const userTrashLike = folder(fake.temp, "poda-trash-notours-abc123", { "a.txt": "ajeno" }, OLD);
+	const unknownContent = folder(fake.temp, "idu-damaged-UnKn0w", { "notes.txt": "texto cualquiera", "data.json": "{}" }, OLD);
+	const result = runClean(fake, ["--apply", "--out", join(fake.root, "report.json")]);
+	assert.equal(result.status, 0, String(result.stderr));
+	assert.equal(existsSync(similar), true);
+	assert.equal(existsSync(userTrashLike), true);
+	assert.equal(existsSync(unknownContent), false);
+	const report = reportOf(fake);
+	assert.equal(report.deleted.folders, 1);
+	assert.equal(report.deleted.trashRecovered, 0);
 });
 
 test("en Windows un archivo abierto deja la carpeta entera en su sitio", { skip: process.platform !== "win32" }, async (t) => {

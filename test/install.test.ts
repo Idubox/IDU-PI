@@ -253,6 +253,47 @@ test("protocol installer upgrades an old installed copy in a temp home and copie
 	}
 });
 
+test("protocol installer --only limits check and copy to one skill", () => {
+	const home = mkdtempSync(join(tmpdir(), "idu-protocol-only-"));
+	try {
+		const env = { ...process.env, HOME: home, USERPROFILE: home };
+		const skillDir = join(home, ".claude", "skills", "idu-pi-parent-protocol");
+		mkdirSync(skillDir, { recursive: true });
+		writeFileSync(join(skillDir, "SKILL.md"), "old SKILL.md\n", "utf8");
+		// Another bundled skill installed and customized by the user in the same harness.
+		const otherDir = join(home, ".claude", "skills", "ecosystem-citizen");
+		mkdirSync(otherDir, { recursive: true });
+		writeFileSync(join(otherDir, "SKILL.md"), "custom other skill\n", "utf8");
+
+		// --check --only reports the target only, even though another skill is stale.
+		const checkOnly = spawnSync(process.execPath, [PROTOCOL_INSTALLER, "--check", "--only", "idu-pi-parent-protocol"], { cwd: repoRoot, encoding: "utf8", env });
+		assert.equal(checkOnly.status, 1, `${checkOnly.stdout}\n${checkOnly.stderr}`);
+		assert.match(checkOnly.stdout, /STALE.*idu-pi-parent-protocol/u);
+		assert.doesNotMatch(checkOnly.stdout, /ecosystem-citizen/u);
+
+		const only = spawnSync(process.execPath, [PROTOCOL_INSTALLER, "--only", "idu-pi-parent-protocol"], { cwd: repoRoot, encoding: "utf8", env });
+		assert.equal(only.status, 0, `${only.stdout}\n${only.stderr}`);
+		assert.match(only.stdout, /skills declarados: 1 \(--only idu-pi-parent-protocol\)/u);
+		for (const file of PROTOCOL_FILES) {
+			const dest = join(skillDir, file);
+			assert.ok(existsSync(dest), `expected ${file} to be installed`);
+			assert.ok(readFileSync(dest).equals(readFileSync(join(PROTOCOL_SOURCE, file))), `${file} must match the canonical source`);
+		}
+		assert.equal(readFileSync(join(otherDir, "SKILL.md"), "utf8"), "custom other skill\n", "other skills must not be touched");
+
+		// The target is current; --check --only passes despite the stale other skill.
+		const clean = spawnSync(process.execPath, [PROTOCOL_INSTALLER, "--check", "--only", "idu-pi-parent-protocol"], { cwd: repoRoot, encoding: "utf8", env });
+		assert.equal(clean.status, 0, `${clean.stdout}\n${clean.stderr}`);
+
+		// An unknown skill fails instead of silently doing nothing.
+		const unknown = spawnSync(process.execPath, [PROTOCOL_INSTALLER, "--only", "no-such-skill"], { cwd: repoRoot, encoding: "utf8", env });
+		assert.notEqual(unknown.status, 0);
+		assert.match(unknown.stderr, /No existe la skill/u);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
 test("installer without corepack (Node 25+) plans pnpm from PATH, and stops with a fix when there is no pnpm", () => {
 	const withPnpm = runInstaller(["--dry-run"], {
 		IDU_PI_INSTALL_MOCK_TOOLS: JSON.stringify({ node: "v26.14.0", git: "2.50.0", corepack: false, pnpm: false, "pnpm-cli": "11.7.0" }),

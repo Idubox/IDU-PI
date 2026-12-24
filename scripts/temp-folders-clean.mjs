@@ -12,6 +12,10 @@ import { dirname, join, resolve } from "node:path";
 import { familyOf, measure, namesFolder, openCommands, option, repo, rulesOf, writtenByProgram, writtenByTests } from "./temp-folders-inventory.mjs";
 
 const TRASH_RE = /^poda-trash-\d{10,}-[a-f0-9]{6,}$/i;
+// A folder renamed to poda-trash-… is only ours if it carries this mark, written before the rename. A user's folder
+// with a matching name but without the mark is never deleted.
+const TRASH_MARK = ".poda-trash-mark";
+const TRASH_MARK_CONTENT = "poda-trash-v1\n";
 const SCAN = { maxDepth: 8, maxEntries: 20_000 };
 const roundMB = (bytes) => Math.round((bytes / 1_048_576) * 100) / 100;
 
@@ -271,8 +275,20 @@ function inspectUserData(folder, { maxDepth = SCAN.maxDepth, maxEntries = SCAN.m
 	return {};
 }
 
+/** True when the folder carries PODA's own mark proving the cleaner created it. Never follows a link. */
+function hasTrashMark(path) {
+	try {
+		const mark = join(path, TRASH_MARK);
+		const info = lstatSync(mark);
+		if (!info.isFile() || info.isSymbolicLink()) return false;
+		return readFileSync(mark, "utf8") === TRASH_MARK_CONTENT;
+	} catch {
+		return false;
+	}
+}
+
 /** Removes one entry without ever following a symlink or junction. Leaves locked files where they are. */
-function removeNoFollow(path, shouldStop = () => false) {
+function removeNoFollow(path, shouldStop = () => false, keepLast = null) {
 	let info;
 	try {
 		info = lstatSync(path);
@@ -301,10 +317,12 @@ function removeNoFollow(path, shouldStop = () => false) {
 		} catch (err) {
 			return { ok: false, code: err?.code ?? "ERROR", bytes: 0 };
 		}
+		// The ownership mark goes last: if a locked file stops the deletion, the leftover keeps its mark for the next run.
+		if (keepLast && names.includes(keepLast)) names.splice(names.indexOf(keepLast), 1), names.push(keepLast);
 		let bytes = 0;
 		for (const name of names) {
 			if (shouldStop()) return { ok: false, code: "INTERRUMPIDO", bytes };
-			const removed = removeNoFollow(join(path, name), shouldStop);
+			const removed = removeNoFollow(join(path, name), shouldStop, keepLast);
 			bytes += removed.bytes ?? 0;
 			if (!removed.ok) return { ok: false, code: removed.code, bytes };
 		}
@@ -446,6 +464,7 @@ function main() {
 		}
 		if (!root.isDirectory() || root.isSymbolicLink()) return { ok: false, reason: "ya no es una carpeta normal" };
 		const size = measure(path, { maxDepth: SCAN.maxDepth, maxEntries: SCAN.maxEntries, includeBirthtime: false });
+		if (!hasTrashMark(path)) return { ok: false, reason: "parece poda-trash pero no tiene la marca de PODA", size };
 		if (size.unreadable > 0) return { ok: false, reason: "algo dentro no se pudo leer", size };
 		if (size.truncated) return { ok: false, reason: "demasiado profundo o con demasiadas entradas para revisarlo", size };
 		const suspect = inspectUserData(path, SCAN);
@@ -473,9 +492,30 @@ function main() {
 		}
 		const trashName = `poda-trash-${Date.now()}-${randomBytes(4).toString("hex")}`;
 		const trashPath = join(temp, trashName);
+		const markPath = join(path, TRASH_MARK);
+		let createdMark = false;
+		if (!hasTrashMark(path)) {
+			try {
+				writeFileSync(markPath, TRASH_MARK_CONTENT, { encoding: "utf8", flag: "wx" });
+				createdMark = true;
+			} catch (err) {
+				const code = err?.code ?? "ERROR";
+				tally(`no se pudo marcar para borrar (${code})`, size.bytes);
+				keptCount += 1;
+				errors.push({ name, phase: "mark", error: code });
+				return;
+			}
+		}
 		try {
 			renameSync(path, trashPath);
 		} catch (err) {
+			if (createdMark) {
+				try {
+					unlinkSync(markPath);
+				} catch {
+					// The folder stays with an extra marker; it is still our candidate for a later run.
+				}
+			}
 			const code = err?.code ?? "ERROR";
 			const reason = `en uso o bloqueada (no se pudo renombrar: ${code})`;
 			tally(reason, size.bytes);
@@ -483,7 +523,7 @@ function main() {
 			errors.push({ name, phase: "rename", error: code });
 			return;
 		}
-		const result = removeNoFollow(trashPath, () => stopping);
+		const result = removeNoFollow(trashPath, () => stopping, TRASH_MARK);
 		deletedBytes += result.bytes ?? 0;
 		if (result.ok) {
 			deletedCount += 1;
