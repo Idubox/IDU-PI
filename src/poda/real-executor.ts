@@ -9,7 +9,7 @@
  * - `codexQuotaSource` (`src/quota.ts`)
  * - `extractUsage` (`src/usage.ts`)
  * - `extractNativeSessionId` / `isUuid` (`src/session-ids.ts`)
- * - `killProcessTree` (`src/process-utils.ts`, Windows `taskkill /T /F` + POSIX pgkill)
+ * - `killChildTreeAsync` (`src/poda/terminal/process-kill.ts`, Windows) and `killProcessTree` (`src/process-utils.ts`, POSIX group)
  *
  * Architectural guarantees:
  * 1. Separates config-level capsule isolation (`certified` for OpenCode S0 vs
@@ -45,6 +45,7 @@ import { basename, dirname, join } from "node:path";
 import { buildWorkerArgs, unwrapCmdExecutable } from "../cmdline.js";
 import { readPackageVersion } from "../version.js";
 import { killProcessTree } from "../process-utils.js";
+import { killChildTreeAsync } from "./terminal/process-kill.js";
 import { codexQuotaSource } from "../quota.js";
 import { buildWorkerSpawnEnv } from "../runner.js";
 import { extractNativeSessionId, isUuid } from "../session-ids.js";
@@ -2815,7 +2816,10 @@ export class RealStockExecutorAdapter implements PodaExecutorAdapter {
 						? simultaneousBreaches
 						: [{ limitKind, detail: reason }];
 				reactiveAbort = { triggered: true, reason, limitKind, exceededLimits: breaches };
-				if (child) killProcessTree(child, reason);
+				if (!child) return;
+				// On Windows the other one ends only the process itself; this one also ends what is proven to hang from it.
+				if (process.platform === "win32") void killChildTreeAsync(child);
+				else killProcessTree(child, reason);
 			};
 
 			const timer = setTimeout(() => {

@@ -221,6 +221,20 @@ function findCaseInsensitiveKey(
 const OPENCODE_READ_TOOLS = ["read", "glob", "grep", "list"] as const;
 
 /**
+ * OpenCode checks each command of a line apart, so these match the command that runs, not one that only mentions it (`grep taskkill`).
+ * The shell's own `kill` stays: with `kill $!` or `kill %1` a worker ends the server that it started. What it leaves, PODA ends.
+ */
+export const OPENCODE_SHELL_PROCESS_KILL_DENY_RULES: readonly { action: string; resource: string; effect: "deny" }[] = [
+	{ action: "shell", resource: "taskkill*", effect: "deny" },
+	{ action: "shell", resource: "stop-process*", effect: "deny" },
+	{ action: "shell", resource: "pkill*", effect: "deny" },
+	{ action: "shell", resource: "killall*", effect: "deny" },
+	{ action: "shell", resource: "tskill*", effect: "deny" },
+	{ action: "shell", resource: "wmic*delete*", effect: "deny" },
+	{ action: "shell", resource: "wmic*terminate*", effect: "deny" },
+];
+
+/**
  * Deny-by-default permission map for a read-only OpenCode worker. OpenCode
  * evaluates the last matching rule, so read tools and handed-over MCP servers
  * are allowed after the default deny, and Engram writes stay denied last.
@@ -1511,6 +1525,12 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 				// Overwrite any permission/agent key copied from the user's global config.
 				sanitized.permission = readOnlyPermission;
 				sanitized.agent = { build: { permission: readOnlyPermission } };
+			} else {
+				// Append after the user's rules (last matching wins); a user `permissions` array or legacy `permission` is left intact.
+				const existing = sanitized.permissions;
+				if (existing === undefined || Array.isArray(existing)) {
+					sanitized.permissions = [...(Array.isArray(existing) ? existing : []), ...OPENCODE_SHELL_PROCESS_KILL_DENY_RULES];
+				}
 			}
 
 			const isolatedCfgPath = join(ocCfgDir, "opencode.json");

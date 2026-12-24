@@ -18,7 +18,8 @@ import { startFakeProvider, type FakeAnswer, type FakeProvider, type FakeRequest
 import { HARNESS_CLI_CONTRACTS } from "./harness-contract.js";
 import { readJsonFile, writeJsonAtomic } from "./json-file.js";
 import { accountInput, accountOutput, tokenAccount } from "./poda/terminal/token-accounting.js";
-import { isProcessAlive, killProcessTree } from "./process-utils.js";
+import { isProcessAlive } from "./process-utils.js";
+import { killChildTreeAsync } from "./poda/terminal/process-kill.js";
 import { extractNativeSessionId } from "./session-ids.js";
 import { canonicalHarnessName } from "./session-policy.js";
 import { extractSummaryOutcome } from "./summary.js";
@@ -300,13 +301,13 @@ function launch(command: string, args: readonly string[], options: { readonly cw
 		};
 		const limit = setTimeout(() => {
 			timedOut = true;
-			killProcessTree(child, "capability check took too long");
+			void killChildTreeAsync(child);
 			setTimeout(() => end(null), 5_000).unref();
 		}, RUN_LIMIT_MS);
 		const watch = setInterval(() => {
 			if (asked || !options.stopWhen?.()) return;
 			asked = true;
-			killProcessTree(child, "capability check: stop");
+			void killChildTreeAsync(child);
 			setTimeout(() => end(null), 5_000).unref();
 		}, 50);
 		child.stdout?.on("data", (chunk: Buffer) => (stdout += chunk.toString("utf8")));

@@ -63,12 +63,19 @@ interface RunOptions {
 	hardCapMs?: number;
 	graceMs?: number;
 	backgroundMs?: number;
+	probeMs?: number;
 	watchdogMs?: number;
 }
 
 function runRunner(t: TestContext, options: RunOptions) {
 	const root = mkdtempSync(join(tmpdir(), "idu-runner-opencode-"));
 	t.after(() => {
+		try {
+			const pattern = `'*${root.replace(/'/g, "''")}*'`;
+			spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like ${pattern} } | ForEach-Object { try { [Diagnostics.Process]::GetProcessById([int]$_.ProcessId).Kill() } catch {} }`], { encoding: "utf8", windowsHide: true, timeout: 15000 });
+		} catch {
+			// best effort cleanup
+		}
 		try {
 			rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 		} catch {
@@ -106,6 +113,7 @@ function runRunner(t: TestContext, options: RunOptions) {
 		streams: false,
 		openCodeFinishGraceMs: options.graceMs ?? 120,
 		openCodeBackgroundSilenceMs: options.backgroundMs ?? 120,
+		openCodeProbeIntervalMs: options.probeMs ?? 150,
 		watchdogIntervalMs: options.watchdogMs ?? 25,
 	};
 	writeFileSync(specPath, JSON.stringify(spec));
@@ -124,7 +132,24 @@ function runRunner(t: TestContext, options: RunOptions) {
 	} catch {
 		// the tree is best-effort
 	}
-	return { result, record, treeEntry };
+	return { result, record, treeEntry, workDir };
+}
+
+/** Ends only a process this test started: its command line still points inside the test's work folder. */
+function killTestProcess(workDir: string, pidFile: string): void {
+	let pid = 0;
+	try {
+		pid = Number(readFileSync(join(workDir, pidFile), "utf8"));
+	} catch {
+		return;
+	}
+	if (!Number.isInteger(pid) || pid <= 0) return;
+	try {
+		const pattern = `'*${workDir.replace(/'/g, "''")}*'`;
+		spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `$p=Get-CimInstance Win32_Process -Filter "ProcessId=${pid}"; if ($p -and $p.CommandLine -like ${pattern}) { [Diagnostics.Process]::GetProcessById(${pid}).Kill() }`], { encoding: "utf8", windowsHide: true, timeout: 15000 });
+	} catch {
+		// best effort cleanup
+	}
 }
 
 test("OpenCode runner closes a lingering process after step_finish stop and keeps answer, usage and session", (t) => {
@@ -246,6 +271,85 @@ test("non-OpenCode harnesses keep their previous watchdog behavior", (t) => {
 		timeoutMs: 550,
 	});
 	assert.equal(record.status, "timeout");
+});
+
+test("OpenCode runner waits while a descendant tool is at work, then closes once it is gone", (t) => {
+	const spawned = `
+if (process.argv.includes("--version")) process.exit(0);
+const { spawn } = await import("node:child_process");
+const { writeFileSync } = await import("node:fs");
+const { join } = await import("node:path");
+const childFile = join(process.cwd(), "slow-child.cjs");
+const pidFile = join(process.cwd(), "slow.pid");
+writeFileSync(childFile, 'require("node:fs").writeFileSync(' + JSON.stringify(pidFile) + ', String(process.pid)); setTimeout(() => {}, 1500);');
+spawn(process.execPath, [childFile], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+${emitEvents([text("All done."), finish("stop")])}
+keepAlive();`;
+	const { result, record, workDir } = runRunner(t, { body: spawned, graceMs: 100, probeMs: 150, timeoutMs: 12_000 });
+	t.after(() => killTestProcess(workDir, "slow.pid"));
+	assert.equal(result.status, 0, result.stderr || result.stdout);
+	assert.equal(record.status, "completed");
+	assert.match(record.notice ?? "", /closed after it had finished/i);
+});
+
+test("OpenCode runner closes the finished run but leaves a shared service descendant alive", (t) => {
+	const spawned = `
+if (process.argv.includes("--version")) process.exit(0);
+const { spawn } = await import("node:child_process");
+const { writeFileSync } = await import("node:fs");
+const { join } = await import("node:path");
+const svcFile = join(process.cwd(), "shared-svc.cjs");
+const pidFile = join(process.cwd(), "svc.pid");
+writeFileSync(svcFile, 'require("node:fs").writeFileSync(' + JSON.stringify(pidFile) + ', String(process.pid)); setInterval(() => {}, 1000);');
+spawn(process.execPath, [svcFile, "opencode", "serve", "--service"], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+${emitEvents([text("Finished."), finish("stop")])}
+keepAlive();`;
+	const { result, record, workDir } = runRunner(t, { body: spawned, graceMs: 100, probeMs: 150, timeoutMs: 12_000 });
+	t.after(() => killTestProcess(workDir, "svc.pid"));
+	assert.equal(result.status, 0, result.stderr || result.stdout);
+	assert.equal(record.status, "completed");
+	assert.match(record.notice ?? "", /closed after it had finished/i);
+	let pid = 0;
+	try {
+		pid = Number(readFileSync(join(workDir, "svc.pid"), "utf8"));
+	} catch {
+		// checked below
+	}
+	assert.ok(pid > 0, "the simulated shared service started");
+	const alive = (() => { try { process.kill(pid, 0); return true; } catch { return false; } })();
+	assert.equal(alive, true, "the shared service is left alone");
+});
+
+test("OpenCode runner keeps waiting on a background job while it is alive, up to the run timeout", (t) => {
+	const spawned = `
+if (process.argv.includes("--version")) process.exit(0);
+const { spawn } = await import("node:child_process");
+const { writeFileSync } = await import("node:fs");
+const { join } = await import("node:path");
+const jobFile = join(process.cwd(), "job.cjs");
+const pidFile = join(process.cwd(), "job.pid");
+writeFileSync(jobFile, 'require("node:fs").writeFileSync(' + JSON.stringify(pidFile) + ', String(process.pid)); setInterval(() => {}, 1000);');
+spawn(process.execPath, [jobFile], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+${emitEvents([text("Waiting."), finish("stop"), backgroundWait()])}
+keepAlive();`;
+	const { record, workDir } = runRunner(t, { body: spawned, graceMs: 100, backgroundMs: 100, probeMs: 150, timeoutMs: 1_400 });
+	t.after(() => killTestProcess(workDir, "job.pid"));
+	assert.equal(record.status, "timeout");
+	assert.equal(record.errorClass, "EXECUTION_TIMEOUT");
+});
+
+test("OpenCode runner does not close when new events arrive during the probe, including another step", (t) => {
+	const later = [
+		{ type: "step_start", sessionID: SESSION_ID, part: { type: "step-start" } },
+		text("One more thing."),
+		finish("tool-calls"),
+	];
+	const spawned = `${emitEvents([text("First answer."), finish("stop")])}
+setTimeout(() => { ${emitEvents(later)} }, 220);
+keepAlive();`;
+	const { record } = runRunner(t, { body: spawned, graceMs: 100, probeMs: 150, timeoutMs: 1_500 });
+	assert.equal(record.status, "timeout");
+	assert.equal(record.errorClass, "EXECUTION_TIMEOUT");
 });
 
 test("OpenCodeFinishTracker parses incrementally and only accepts a finished, non-empty, tool-free stream", () => {

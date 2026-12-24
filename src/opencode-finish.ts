@@ -11,6 +11,9 @@ export const OPENCODE_FINISH_GRACE_MS = 20_000;
 /** Silence after `background_wait`; a background job (tests, builds) may legitimately still be running. */
 export const OPENCODE_BACKGROUND_SILENCE_MS = 10 * 60_000;
 
+/** Once the grace time is over, how often the live descendants of the run may be looked at before closing it. */
+export const OPENCODE_PROBE_MIN_INTERVAL_MS = 30_000;
+
 export type OpenCodeFinishKind = "stop" | "background_wait";
 
 function isRecord(value: unknown): value is Record<string, unknown> {

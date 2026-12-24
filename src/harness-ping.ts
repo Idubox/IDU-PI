@@ -15,7 +15,7 @@ import { buildWorkerArgs, unwrapCmdExecutable } from "./cmdline.js";
 import { loadIduConfig } from "./config.js";
 import { formatProfileFieldsForHarness, parseModelSpec } from "./fleets.js";
 import { readPingEvidence, recordPingResult } from "./harness-ping-cache.js";
-import { killProcessTree } from "./process-utils.js";
+import { killChildTreeAsync } from "./poda/terminal/process-kill.js";
 import { redactSecretsInText } from "./security-scan.js";
 import { canonicalHarnessName } from "./session-policy.js";
 import { extractSummaryOutcome } from "./summary.js";
@@ -111,7 +111,7 @@ const spawnProbe: PingProbeFn = (call) =>
 			return;
 		}
 		const timer = setTimeout(() => {
-			if (child.pid) killProcessTree(child.pid, "harness ping timeout");
+			if (child.pid) void killChildTreeAsync(child);
 			finish({ exitCode: null, stdout, stderr, timedOut: true, error: `ping timed out after ${Math.round(call.timeoutMs / 1000)}s` });
 		}, call.timeoutMs);
 		child.stdout?.on("data", (chunk: Buffer) => {

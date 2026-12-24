@@ -28,8 +28,8 @@ import {
 	upsertSessionTreeEntry,
 } from "./process-manager.js";
 import { closeLeftoverServers } from "./leftover-servers.js";
-import { isProcessAlive, killProcessTree, sampleProcessRssBytes } from "./process-utils.js";
-import { killChildTreeAsync } from "./poda/terminal/process-kill.js";
+import { isProcessAlive, sampleProcessRssBytes } from "./process-utils.js";
+import { killChildTreeAsync, probeRunDescendants } from "./poda/terminal/process-kill.js";
 import { cleanupRunTmp, prepareRunTmp, sweepStaleRunTmp } from "./run-tmp.js";
 import { shouldCountTurn, canonicalHarnessName } from "./session-policy.js";
 import { higherTier } from "./data-tiers.js";
@@ -60,6 +60,7 @@ import { cleanupWorkerCapsule, sweepStaleCapsules } from "./worker-capsule.js";
 import {
 	OPENCODE_BACKGROUND_SILENCE_MS,
 	OPENCODE_FINISH_GRACE_MS,
+	OPENCODE_PROBE_MIN_INTERVAL_MS,
 	OpenCodeFinishTracker,
 } from "./opencode-finish.js";
 
@@ -74,6 +75,8 @@ type RunnerSpecWithTimings = RunnerSpec & {
 	openCodeFinishGraceMs?: number;
 	/** Test seam: overrides OPENCODE_BACKGROUND_SILENCE_MS for this run. */
 	openCodeBackgroundSilenceMs?: number;
+	/** Test seam: overrides OPENCODE_PROBE_MIN_INTERVAL_MS for this run. */
+	openCodeProbeIntervalMs?: number;
 	/** Test seam: overrides the watchdog interval for this run. */
 	watchdogIntervalMs?: number;
 };
@@ -519,7 +522,10 @@ async function runDaemon(): Promise<void> {
 	}
 	const finishGraceMs = positiveMs(spec.openCodeFinishGraceMs, OPENCODE_FINISH_GRACE_MS);
 	const backgroundSilenceMs = positiveMs(spec.openCodeBackgroundSilenceMs, OPENCODE_BACKGROUND_SILENCE_MS);
+	const probeIntervalMs = positiveMs(spec.openCodeProbeIntervalMs, OPENCODE_PROBE_MIN_INTERVAL_MS);
 	const watchdogIntervalMs = positiveMs(spec.watchdogIntervalMs, 3_000);
+	let lastFinishProbeAt = Number.NEGATIVE_INFINITY;
+	let finishProbeInFlight = false;
 
 	// Child RSS footprint sampling rides the 3 s watchdog, once a minute. It is deliberately sparse and fully best-effort: a failed OS
 	// probe must never alter, delay, or fail the run.
@@ -531,6 +537,8 @@ async function runDaemon(): Promise<void> {
 	let isCompleted = false;
 	let closedAfterFinishNote: string | null = null;
 	let terminationRequested = false;
+	/** The child was ended and it could not be known whether all that it started was. */
+	let treeUnconfirmed = false;
 	void recordStart(runnerPid, "runnerPidStartedAt");
 	const childStartReady = childPid ? recordStart(childPid, "pidStartedAt") : Promise.resolve();
 	void childStartReady;
@@ -740,6 +748,14 @@ async function runDaemon(): Promise<void> {
 			// What ends the tree is a child of this process, and would be cut short with it.
 			await ending;
 			const note = resolve(IDU_HOME, "leftovers.log");
+			if (treeUnconfirmed) {
+				try {
+					// The result may have been saved before this was known.
+					appendFileSync(note, `${new Date().toISOString()} ${spec.runId} something that it started may still be running\n`);
+				} catch {
+					// best effort
+				}
+			}
 			try {
 				// Windows does not let anyone delete a folder that a process is in.
 				process.chdir(dirname(fileURLToPath(import.meta.url)));
@@ -750,7 +766,7 @@ async function runDaemon(): Promise<void> {
 			}
 			// Only a completed run whose process tree is confirmed gone frees its own
 			// temp folder. Failed, timed-out or unconfirmed runs keep it for the sweep.
-			const treeStopped = !childPid || !isProcessAlive(childPid);
+			const treeStopped = !childPid || (!isProcessAlive(childPid) && !treeUnconfirmed);
 			if (runTmp.dir && record.status === "completed" && record.exitCode === 0 && treeStopped) {
 				let cleaned = false;
 				for (const waitMs of [0, 250, 750, 1_500]) {
@@ -781,6 +797,7 @@ async function runDaemon(): Promise<void> {
 				await new Promise((done) => setTimeout(done, 1_000));
 				ended = await killChildTreeAsync(child);
 			}
+			treeUnconfirmed = !ended;
 			fallbackTimer = setTimeout(() => finalize(null, status, ended ? reason : `${reason} Something that it started may still be running.`), 2_000);
 		})();
 	};
@@ -798,6 +815,7 @@ async function runDaemon(): Promise<void> {
 				await new Promise((done) => setTimeout(done, 1_000));
 				ended = began === null ? false : await killChildTreeAsync(child, began);
 			}
+			treeUnconfirmed = !ended;
 			if (isCompleted) return;
 			if (!ended) {
 				closedAfterFinishNote = `${note} Something that it started may still be running.`;
@@ -816,7 +834,7 @@ async function runDaemon(): Promise<void> {
 		record.failureOrigin = "timeout";
 		record.error = `Execution timed out: ${reason}`;
 		if (process.platform === "win32") return endTree("timeout", record.error);
-		if (childPid) killProcessTree(childPid, reason);
+		if (childPid) void killChildTreeAsync(child);
 
 		fallbackTimer = setTimeout(() => {
 			finalize(null, "timeout", `Execution timed out: ${reason}`);
@@ -916,16 +934,37 @@ async function runDaemon(): Promise<void> {
 			}
 		}
 
-		// A finished answer whose process lingers: close it after a short silence,
-		// or after a much longer one when OpenCode is waiting on a background job.
+		// A finished answer whose process lingers: before closing, look once at the live descendants. Only the proven root and
+		// its proven tree are ended; shared services are left alone, and if the probe cannot be read nothing is closed.
 		if (openCodeFinishTracker && record.status === "running" && !terminationRequested) {
 			const kind = openCodeFinishTracker.finishKind();
 			if (kind) {
 				const allowedSilence = kind === "background_wait" ? backgroundSilenceMs : finishGraceMs;
-				if (now - lastActivityTime >= allowedSilence) {
-					closeAfterFinish(
-						kind === "background_wait" ? OPENCODE_BACKGROUND_CLOSED_NOTE : OPENCODE_CLOSED_AFTER_FINISH_NOTE,
-					);
+				if (now - lastActivityTime >= allowedSilence && !finishProbeInFlight && now - lastFinishProbeAt >= probeIntervalMs) {
+					lastFinishProbeAt = now;
+					finishProbeInFlight = true;
+					const seenActivity = lastActivityTime;
+					const seenLogSize = lastKnownLogSize;
+					const seenKind = kind;
+					const probePid = childPid;
+					void (async () => {
+						const probe = await probeRunDescendants(probePid ?? 0, childStartedAt ?? parseStart(record.pidStartedAt));
+						finishProbeInFlight = false;
+						if (isCompleted || terminationRequested || closedAfterFinishNote || record.status !== "running") return;
+						if (!probe.ok) return;
+						if (lastActivityTime !== seenActivity) return;
+						try {
+							if (statSync(spec.logPath).size !== seenLogSize) return;
+						} catch {
+							return;
+						}
+						if (openCodeFinishTracker.finishKind() !== seenKind) return;
+						// A live descendant that is not a server or a shared service is a tool at work, or a background job alive.
+						if (probe.descendants.some((descendant) => descendant.kind === "work")) return;
+						closeAfterFinish(seenKind === "background_wait" ? OPENCODE_BACKGROUND_CLOSED_NOTE : OPENCODE_CLOSED_AFTER_FINISH_NOTE);
+					})().catch(() => {
+						finishProbeInFlight = false;
+					});
 					return;
 				}
 			}

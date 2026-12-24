@@ -534,6 +534,41 @@ test("OpenCode read-only capsule denies writing and overrides the user's permiss
 	}
 });
 
+test("OpenCode write capsule denies direct shell process-kill commands after the user's rules without changing them", () => {
+	const sb = makeSandbox();
+	try {
+		const ocCfgDir = join(sb.homeDir, ".config", "opencode");
+		mkdirSync(ocCfgDir, { recursive: true });
+		const userRules = [
+			{ action: "shell", resource: "git status *", effect: "allow" },
+			{ action: "shell", resource: "*", effect: "allow" },
+		];
+		const userPermission = { "*": "allow", bash: "allow" };
+		writeFileSync(
+			join(ocCfgDir, "opencode.json"),
+			JSON.stringify({ permission: userPermission, permissions: userRules, provider: { nan: { name: "NaN" } } }),
+			"utf8",
+		);
+		const writing = prepareWorkerCapsule({ harness: "opencode", runId: "run-oc-kill-rules", homeDir: sb.homeDir, iduHome: sb.iduHome });
+		const cfg = JSON.parse(readFileSync(writing.mcpConfigPath!, "utf8"));
+		assert.deepEqual(cfg.permission, userPermission, "the legacy permission object is untouched");
+		assert.deepEqual(cfg.permissions.slice(0, 2), userRules, "the user's rules stay first");
+		const resources = cfg.permissions.slice(2).map((rule: { resource: string; effect: string; action: string }) => [rule.action, rule.resource, rule.effect]);
+		for (const resource of ["taskkill*", "stop-process*", "pkill*", "killall*", "tskill*", "wmic*delete*", "wmic*terminate*"]) {
+			assert.ok(resources.some((rule: string[]) => rule[0] === "shell" && rule[1] === resource && rule[2] === "deny"), `${resource} must be denied`);
+		}
+		// A command that only mentions one of them, or the shell's own `kill $!`, is not what is denied.
+		const matches = (command: string) => resources.some(([, resource]: string[]) => new RegExp(`^${resource!.replace(/\*/g, ".*")}$`).test(command));
+		for (const command of ["grep -rn taskkill src", "git commit -m \"no taskkill\"", "kill $!", "kill %1"]) assert.equal(matches(command), false, command);
+		assert.equal(matches("taskkill //PID 49328 //T //F"), true);
+		const fresh = prepareWorkerCapsule({ harness: "opencode", runId: "run-oc-kill-rules-2", homeDir: join(sb.homeDir, "nobody"), iduHome: sb.iduHome });
+		const freshCfg = JSON.parse(readFileSync(fresh.mcpConfigPath!, "utf8"));
+		assert.ok(Array.isArray(freshCfg.permissions) && freshCfg.permissions.length > 0);
+	} finally {
+		sb.cleanup();
+	}
+});
+
 test("CommandCode reports partial isolation (fail-closed on S1) and unsupported harnesses fail-closed", () => {
 	const sb = makeSandbox();
 	try {
