@@ -74,10 +74,11 @@ const pilotsPiPackage = join(
 // the tests that exercise the orchestrator-side MCP tools fail under the worker
 // guard, which pushed workers to clear IDU_WORKER themselves, and they must
 // never change it. Only the test child loses it; the worker's shell keeps it.
+// The same goes for IDU_FLEET: the throwaway home has no fleet of that name.
 // Windows env names are case-insensitive, so match the key that way.
 const testEnv = { ...process.env };
 for (const key of Object.keys(testEnv)) {
-	if (["IDU_WORKER", "IDU_HOME", "TEMP", "TMP", "TMPDIR"].includes(key.toUpperCase())) delete testEnv[key];
+	if (["IDU_WORKER", "IDU_FLEET", "IDU_HOME", "TEMP", "TMP", "TMPDIR"].includes(key.toUpperCase())) delete testEnv[key];
 }
 Object.assign(testEnv, { IDU_HOME: isolatedHome, IDU_PI_PILOTS_PACKAGE_DIR: pilotsPiPackage, TEMP: isolatedTemp, TMP: isolatedTemp, TMPDIR: isolatedTemp });
 
