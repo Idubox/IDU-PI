@@ -2,7 +2,7 @@
  * What the recent tasks cost and how sure their result is, for /resultados. Pure view over the record: no model is called, and
  * what is missing is said.
  */
-import { costBreakdown, costParts, recordsOfTask, sharedPriceBook, type CostBreakdown, type CostFunction, type CostRow, type PriceBook, type RecoveryReason } from "./costs.js";
+import { costBreakdown, costParts, once, recordsOfTask, sharedPriceBook, type CostBreakdown, type CostFunction, type CostRow, type PriceBook, type RecoveryReason } from "./costs.js";
 import { outcomeOf, type PodaDelegationRecord, type PodaRunOutcome } from "./delegations.js";
 import { DAY_MS, defectsByRun, ranSlotOf, verifiedRuns } from "./learning.js";
 import { shortDuration, shortTurnTokens, wrapped } from "./results.js";
@@ -153,11 +153,16 @@ function split(cost: CostBreakdown): string[] {
 
 /** Real time of the turns, and how much of it the orchestrator only waited for agents. */
 function waiting(records: readonly PodaDelegationRecord[]): string[] {
-	const turns = records.flatMap((record) => (record.kind === "turn" && record.turn && typeof record.turn.usage?.times?.waitingMs === "number" ? [record.turn] : []));
+	const all = once(records).flatMap((record) => (record.kind === "turn" && record.turn ? [record.turn] : []));
+	const turns = all.filter((turn) => typeof turn.usage?.times?.waitingMs === "number");
 	if (turns.length === 0) return [];
+	// The turns that did not measure it are in the time of the orchestrator's row and not here.
+	const apart = all.length - turns.length;
+	const rest = (known(all.map((turn) => turn.wallMs)) ?? 0) - (known(turns.map((turn) => turn.wallMs)) ?? 0);
+	const missing = apart === 0 ? "" : `, en ${turns.length} de ${all.length} turnos: ${apart === 1 ? "el otro" : `los otros ${apart}`}, de ${shortDuration(rest)}, no ${apart === 1 ? "midió" : "midieron"} la espera`;
 	const waited = known(turns.map((turn) => turn.usage!.times.waitingMs)) ?? 0;
 	const whole = known(turns.map((turn) => turn.wallMs)) ?? 0;
-	return wrapped("Espera       ", `el orquestador estuvo parado esperando agentes ${shortDuration(waited)} de ${shortDuration(whole)}${whole > 0 ? ` (${Math.round((waited / whole) * 100)} %)` : ""}`);
+	return wrapped("Espera       ", `el orquestador estuvo parado esperando agentes ${shortDuration(waited)} de ${shortDuration(whole)}${whole > 0 ? ` (${Math.round((waited / whole) * 100)} %)` : ""}${missing}`);
 }
 
 function coverage(cost: CostBreakdown): string {

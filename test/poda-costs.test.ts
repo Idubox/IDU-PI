@@ -5,6 +5,8 @@ import { join } from "node:path";
 import test from "node:test";
 import { costBreakdown, costParts, modelName, priceBook, pricedLedger, recordsOfTask, workCost, type PriceBook } from "../src/poda/terminal/costs.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
+import { resultsSummary } from "../src/poda/terminal/results.js";
+import { tasksSummary } from "../src/poda/terminal/task-view.js";
 import { tokenAccount, type TokenAccount } from "../src/poda/terminal/token-accounting.js";
 import { readTurnUsage, turnTotals, type TurnUsage } from "../src/poda/terminal/turn-usage.js";
 
@@ -135,6 +137,40 @@ test("cost: a resumed Claude session gives its whole cost at every turn, and tha
 	assert.deepEqual(costParts([mixed], [], prices).map((one) => one.cost), [{ usd: 0.25, kind: "reported" }, { usd: null, kind: "unknown", why: "no_price" }]);
 	assert.equal(costBreakdown([mixed], [], prices).total.unpriced, 1);
 	assert.deepEqual(costParts([turn(P, "claude", "opus", readTurnUsage("claude", [line], { resumed: false }))], [], prices)[0]!.cost, { usd: 40, kind: "reported" });
+});
+
+test("results: the average of the orchestrator and its row are the same money: no total of a session, no turn twice, and it says how many turns it knows", (t) => {
+	const prices = book(t);
+	const at = (minutes: number) => ({ at: iso(minutes * 60) });
+	const waits = (waitingMs: number | null) => ({ times: { toolsMs: null, waitingMs, modelMs: null, subagentsMs: null, subagentsUnionMs: null } });
+	const tokens = { ...account("claude", { input: 1_000, output: 10_000, cacheRead: 1_000_000, cacheWrite: 100_000 }), cacheWrite1h: 100_000 };
+	const claude = (costUsd: number | null, extra: Partial<TurnUsage>) => usageOf({ ...tokens, costUsd }, { model: "claude-opus-5-6", requests: 1, ...extra });
+	// From before PODA knew it: the 40 of its session, as if they were of the turn. At the prices of the list it cost 1.204.
+	const old = turn("p:1", "claude", "opus", claude(40, waits(null)), at(1), true);
+	const resumed = turn("p:2", "claude", "opus", claude(null, { accumulated: true, ...waits(20_000) }), at(2), true);
+	const own = turn("p:3", "claude", "opus", claude(0.5, { accumulated: false, ...waits(30_000) }), at(3), true);
+	const first = turn("p:4", "claude", "opus", claude(0.7, waits(10_000)), at(4), false);
+	const noCost = turn("p:5", "codex", "unheard-of", usageOf(account("codex", { input: 1_000, output: 10 }), { requests: 1, ...waits(0) }), at(5));
+	const history = [old, resumed, own, own, first, noCost];
+	const now = T0 + 3_600_000;
+	const flat = (text: string) => text.replace(/\s+/g, " ");
+
+	const head = flat(resultsSummary(history, [], now, prices));
+	const row = costBreakdown(history, history, prices).byFunction.find((one) => one.key === "orchestrator")!;
+	assert.deepEqual([row.usd, row.jobs, row.unpriced], [3.608, 5, 1]);
+	assert.match(head, /Orquestador 5 turnos ·/);
+	assert.match(head, /· ~\$0,90 API por turno en 4 de 5 \(pocos datos\)/, "3.608 of the row between the 4 turns that have a cost");
+	assert.match(head, /esperó 15 s por turno en 4 de 5/);
+
+	// The row has the time of every turn, and the wait only that of those that measured it: it says so.
+	const cost = flat(tasksSummary(history, now, prices));
+	assert.match(cost, /esperando agentes 1 min de 7 min \(15 %\), en 4 de 5 turnos: el otro, de 2 min, no midió la espera/);
+	// With all measured there is nothing to say.
+	assert.doesNotMatch(flat(tasksSummary([resumed, own], now, prices)), /midió|midieron/);
+
+	// Sessions alone without anything that can be priced: unknown, never the total of the session.
+	const unpriced = [1, 2, 3].map((n) => turn(`q:${n}`, "claude", "unheard-of", { ...claude(40, {}), model: "unheard-of" }, at(n), true));
+	assert.match(flat(resultsSummary(unpriced, [], now, prices)), /costo API: pocos datos/);
 });
 
 test("breakdown: every record is in one function, the parts add up to the total and nothing is counted twice", (t) => {

@@ -670,7 +670,7 @@ test("/resultados: adds the Orquestador line only with data, in Spanish grammar 
 	assert.match(text, /Eficiencia pocos datos/);
 	assert.match(
 		text,
-		/Orquestador 12 turnos · 38k tokens de trabajo y 2,1M de caché por turno \(30k tokens y 1,8M de caché\) · arranca con 14k \(12k\) · esperar costó 31 % de su entrada \(25 %\) · esperó 1 min por turno \(30 s\) · ~\$0,42 API por turno \(~\$0,38\)/,
+		/Orquestador 12 turnos · 38k tokens de trabajo y 2,1M de caché por turno \(30k tokens y 1,8M de caché\) · arranca con 14k \(12k\) · esperar costó 31 % de su entrada \(25 %\) · esperó 1 min por turno \(30 s\) · \$0,42 API por turno \(\$0,38\)/,
 	);
 	assert.match(text, /Reparto pocos datos/);
 	for (const line of out.split("\n")) assert.ok(line.length <= 100, `line is ${line.length}: ${line}`);

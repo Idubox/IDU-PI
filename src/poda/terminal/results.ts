@@ -3,6 +3,7 @@
  * much of what it handed over was used. Pure view over the record: nothing here changes anything.
  */
 import type { ArmarioRecord } from "./armario.js";
+import { costParts, once, sharedPriceBook, turnAccount, type PriceBook } from "./costs.js";
 import { outcomeOf, type PodaDelegationRecord } from "./delegations.js";
 import { agentStandings, DAY_MS, defectsByRun, measureVersion, median, MIN_START_FAILURES_TO_SAY, ranSlotOf, shortTokens, spentBy, verifiedRuns } from "./learning.js";
 import { accountInput, accountWork } from "./token-accounting.js";
@@ -106,7 +107,8 @@ export function shortTurnTokens(value: number): string {
 	return String(Math.round(value));
 }
 
-const usdEs = (value: number): string => `~$${value.toFixed(2).replace(".", ",")}`;
+/** With the same marks as the table of costs: `≥` when something is missing, `~` when part is an estimate. */
+const usdEs = (value: number, mark: string): string => `${mark}$${value.toFixed(2).replace(".", ",")}`;
 
 interface TurnView {
 	readonly work: number | null;
@@ -123,14 +125,25 @@ function sumTurnValues(values: readonly (number | null)[]): number | null {
 	return known.length === 0 ? null : known.reduce((sum, value) => sum + value, 0);
 }
 
-function turnViewOf(record: PodaDelegationRecord): TurnView | null {
+/** Each turn once, with the cost that the table of costs gives it: what its CLI says of a whole session is not of the turn. */
+function turnViewsOf(turns: readonly PodaDelegationRecord[], history: readonly PodaDelegationRecord[], book: PriceBook): { readonly views: readonly TurnView[]; readonly mark: string } {
+	const parts = costParts(turns, history, book);
+	const costs = new Map<PodaDelegationRecord, number | null>();
+	for (const { record, cost } of parts) costs.set(record, cost.usd === null ? (costs.get(record) ?? null) : (costs.get(record) ?? 0) + cost.usd);
+	const priced = parts.filter(({ record }) => costs.get(record) !== null);
+	const mark = priced.some(({ cost }) => cost.atLeast || cost.usd === null) ? "≥" : priced.some(({ cost }) => cost.kind === "estimated") ? "~" : "";
+	return { views: turns.flatMap((record) => turnViewOf(record, costs.get(record) ?? null) ?? []), mark };
+}
+
+function turnViewOf(record: PodaDelegationRecord, cost: number | null): TurnView | null {
 	if (record.kind !== "turn" || !record.turn?.usage) return null;
 	const usage = record.turn.usage;
+	// Waiting is only known of the main agent, so it is compared with the input of that one alone.
 	const account = usage.account;
-	const work = account ? accountWork(account) : null;
-	const cache = account ? account.cacheRead : null;
+	const all = turnAccount(record.turn);
+	const work = all ? accountWork(all) : null;
+	const cache = all ? all.cacheRead : null;
 	const start = usage.start?.total ?? null;
-	const cost = account?.costUsd ?? null;
 	let waitShare: number | null = null;
 	if (account && usage.waiting) {
 		const input = accountInput(account);
@@ -144,6 +157,12 @@ function turnViewOf(record: PodaDelegationRecord): TurnView | null {
 function turnAverage(views: readonly TurnView[], key: keyof TurnView): number | null {
 	const values = views.map((view) => view[key]).filter((value): value is number => value !== null && Number.isFinite(value));
 	return values.length >= MIN_CASES ? values.reduce((sum, value) => sum + value, 0) / values.length : null;
+}
+
+/** How many turns an average has, only when it is not all of them. */
+function inTurns(views: readonly TurnView[], key: keyof TurnView, turns: number): string {
+	const known = views.filter((view) => view[key] !== null && Number.isFinite(view[key])).length;
+	return known === turns ? "" : ` en ${known} de ${turns}`;
 }
 
 const directOf = (record: PodaDelegationRecord): unknown => (record as { readonly direct?: unknown }).direct;
@@ -227,7 +246,7 @@ export function wrapped(prefix: string, body: string): string[] {
 }
 
 /** How well PODA worked in the last 7 days, compared with the 7 before, in a short Spanish view for /resultados. */
-export function resultsSummary(history: readonly PodaDelegationRecord[], armario: readonly ArmarioRecord[], nowMs: number): string {
+export function resultsSummary(history: readonly PodaDelegationRecord[], armario: readonly ArmarioRecord[], nowMs: number, book: PriceBook = sharedPriceBook()): string {
 	const current = history.filter((record) => inCurrent(record, nowMs));
 	const previous = history.filter((record) => inPrevious(record, nowMs));
 	const measure = lastMeasure(current);
@@ -253,12 +272,13 @@ export function resultsSummary(history: readonly PodaDelegationRecord[], armario
 	}
 
 	// Orquestador: only when there is data from turn records; each figure needs three cases and the previous week in brackets.
-	const currentTurns = current.filter((record) => record.kind === "turn" && record.turn !== undefined);
-	const currentViews = currentTurns.map(turnViewOf).filter((view): view is TurnView => view !== null);
+	const turnsOf = (records: readonly PodaDelegationRecord[]): PodaDelegationRecord[] => once(records).filter((record) => record.kind === "turn" && record.turn !== undefined);
+	const currentTurns = turnsOf(current);
+	const { views: currentViews, mark } = turnViewsOf(currentTurns, history, book);
 	const measuredTurns = currentViews.filter((view) => view.work !== null || view.cache !== null || view.start !== null || view.waitShare !== null || view.waitMs !== null || view.cost !== null);
 	const orchestrator: string[] = [];
 	if (measuredTurns.length > 0) {
-		const previousViews = previous.map(turnViewOf).filter((view): view is TurnView => view !== null);
+		const { views: previousViews, mark: prevMark } = turnViewsOf(turnsOf(previous), history, book);
 		const work = turnAverage(measuredTurns, "work");
 		const cache = turnAverage(measuredTurns, "cache");
 		const start = turnAverage(measuredTurns, "start");
@@ -272,19 +292,20 @@ export function resultsSummary(history: readonly PodaDelegationRecord[], armario
 		const prevWaitMs = turnAverage(previousViews, "waitMs");
 		const prevCost = turnAverage(previousViews, "cost");
 		const count = currentTurns.length;
+		const of = (key: keyof TurnView): string => inTurns(measuredTurns, key, count);
 		const parts: string[] = [`${count} ${count === 1 ? "turno" : "turnos"}`];
 		if (work !== null && cache !== null) {
 			const before = prevWork !== null && prevCache !== null ? `${shortTurnTokens(Math.round(prevWork))} tokens y ${shortTurnTokens(Math.round(prevCache))} de caché` : "pocos datos";
-			parts.push(`${shortTurnTokens(Math.round(work))} tokens de trabajo y ${shortTurnTokens(Math.round(cache))} de caché por turno (${before})`);
+			parts.push(`${shortTurnTokens(Math.round(work))} tokens de trabajo y ${shortTurnTokens(Math.round(cache))} de caché por turno${of("work")} (${before})`);
 		} else {
 			parts.push("pocos datos");
 		}
-		if (start !== null) parts.push(`arranca con ${shortTurnTokens(Math.round(start))} (${prevStart !== null ? shortTurnTokens(Math.round(prevStart)) : "pocos datos"})`);
+		if (start !== null) parts.push(`arranca con ${shortTurnTokens(Math.round(start))}${of("start")} (${prevStart !== null ? shortTurnTokens(Math.round(prevStart)) : "pocos datos"})`);
 		else parts.push("arranca con pocos datos");
-		if (wait !== null) parts.push(`esperar costó ${Math.round(wait * 100)} % de su entrada (${prevWait !== null ? `${Math.round(prevWait * 100)} %` : "pocos datos"})`);
+		if (wait !== null) parts.push(`esperar costó ${Math.round(wait * 100)} % de su entrada${of("waitShare")} (${prevWait !== null ? `${Math.round(prevWait * 100)} %` : "pocos datos"})`);
 		else parts.push("esperar: pocos datos");
-		if (waitMs !== null) parts.push(`esperó ${shortDuration(Math.round(waitMs))} por turno (${prevWaitMs !== null ? shortDuration(Math.round(prevWaitMs)) : "pocos datos"})`);
-		if (cost !== null) parts.push(`${usdEs(cost)} API por turno (${prevCost !== null ? usdEs(prevCost) : "pocos datos"})`);
+		if (waitMs !== null) parts.push(`esperó ${shortDuration(Math.round(waitMs))} por turno${of("waitMs")} (${prevWaitMs !== null ? shortDuration(Math.round(prevWaitMs)) : "pocos datos"})`);
+		if (cost !== null) parts.push(`${usdEs(cost, mark)} API por turno${of("cost")} (${prevCost !== null ? usdEs(prevCost, prevMark) : "pocos datos"})`);
 		else parts.push("costo API: pocos datos");
 		orchestrator.push(...wrapped("Orquestador ", parts.join(" · ")));
 	}

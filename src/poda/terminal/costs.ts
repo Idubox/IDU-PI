@@ -248,13 +248,20 @@ export function workCost(account: TokenAccount | null | undefined, subject: Cost
 /** A model that worked and says zero is one whose price its CLI does not know. */
 const noPrice = (usage: TurnModelUsage, free: boolean): boolean => !free && usage.costUsd === 0 && [usage.newInput, usage.cacheRead, usage.cacheWrite, usage.output].some((value) => (value ?? 0) > 0);
 
+/** The tokens of a turn, native subagents included when its CLI counts them. A cost that is of the whole session is left out: it is not of the turn. */
+export function turnAccount(turn: { readonly cli: string; readonly resumed: boolean; readonly usage: TurnUsage | null }): TokenAccount | null {
+	const { usage } = turn;
+	if (!usage) return null;
+	if (!ofWholeSession(turn.cli, usage, turn.resumed)) return usage.everyone ?? usage.account;
+	return usage.account ? { ...usage.account, costUsd: null, costOrigin: null } : null;
+}
+
 /** What the orchestrator itself spent in a turn, native subagents included when its CLI counts them. */
 export function turnCost(turn: { readonly cli: string; readonly model: string; readonly resumed: boolean; readonly usage: TurnUsage | null }, source: PodaSpendSource | null, book: PriceBook): WorkCost {
 	const { usage } = turn;
 	if (!usage) return { usd: null, kind: "unknown", why: "no_tokens" };
 	const session = ofWholeSession(turn.cli, usage, turn.resumed);
-	const own = session ? (usage.account ? { ...usage.account, costUsd: null, costOrigin: null } : null) : (usage.everyone ?? usage.account);
-	return workCost(own, {
+	return workCost(turnAccount(turn), {
 		provider: source?.provider ?? null,
 		model: usage.model ?? turn.model,
 		free: source?.free === true,
@@ -298,7 +305,7 @@ const tokensOf = (account: TokenAccount | null): CostTokens => ({
 });
 
 /** A run is known by its id and a turn by its own: written twice, the last one counts. */
-function once(records: readonly PodaDelegationRecord[]): PodaDelegationRecord[] {
+export function once(records: readonly PodaDelegationRecord[]): PodaDelegationRecord[] {
 	const last = new Map<string, PodaDelegationRecord>();
 	records.forEach((record, index) => {
 		if (record.kind !== "run" && record.kind !== "turn" && record.kind !== "aux") return;
@@ -353,8 +360,7 @@ export function costParts(records: readonly PodaDelegationRecord[], history: rea
 				});
 				continue;
 			}
-			const account = turn.usage ? (ofWholeSession(turn.cli, turn.usage, turn.resumed) ? turn.usage.account : (turn.usage.everyone ?? turn.usage.account)) : null;
-			parts.push({ ...shared, model: modelName(asked), ...tokensOf(account), cost: dated(turnCost(turn, source, prices)), ms });
+			parts.push({ ...shared, model: modelName(asked), ...tokensOf(turnAccount(turn)), cost: dated(turnCost(turn, source, prices)), ms });
 			continue;
 		}
 		const account = record.accounting ?? null;
