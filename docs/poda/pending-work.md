@@ -8,7 +8,7 @@ Al día del 2026-12-24. Cada uno se aborda por separado y ninguno está empezado
 | --- | --- |
 | Issue #842 | Hecho y probado en local: el broker vuelve a comprobar la admisión después de leer el cuerpo. Falta publicarlo y cerrar la issue. |
 | Issue #834 | Hecho y probado en local: las solicitudes limpias de Pi se validan con listas de lo permitido. Falta una ejecución real con Pi. El formato de Google sigue rechazado. |
-| Issue #795 | En marcha, en sombra: estado, datos y condiciones para activarla en `adaptive-learning.md`. Ya se atribuyen las auditorías y las peticiones por rol se reparten; faltan datos nuevos. |
+| Issue #795 | Comparador terminado (`comparator.md`); elección aprendida y consejo de auditoría en sombra (`adaptive-learning.md`). Punto por punto en `cierre-795.md`. Falta tu revisión. |
 | OpenCode Go | La cuenta funciona, pero agotó su límite mensual y se renueva hacia el 2027-01-05. Entonces: `idu-pi fleet set-agent work-1 --fleet critico --harness opencode --model opencode-go/deepseek-v4.1-flash --effort max`. No hace falta quitar a nadie antes de probarlo. |
 | Competencia | Diseño y consumo estimado en `competition-design.md`. No ejecutarla sin autorización. |
 | OpenClaw, DeepSeek dsh y Context7 | En pausa por decisión del usuario. |
@@ -24,7 +24,7 @@ Al día del 2026-12-24. Cada uno se aborda por separado y ninguno está empezado
 | Qwen Code 0.14.5 no termina una tarea con Node 26 | La 0.31.0 sí, pero no reanuda la sesión que PODA le pide y sus tokens no cuadran con los enviados. Adaptar PODA antes de actualizar. Ningún agente de la flota la usa. La vista de actualizaciones la muestra como no operativa. |
 | Cuotas, modelos de la cuenta y sandbox real de cada proveedor | La comprobación local no los cubre: necesitan la cuenta real. |
 | Actualizaciones automáticas | Siguen desactivadas hasta evaluar la fiabilidad de la comprobación local. |
-| El agente que se ve al esperar tras un cambio de suplente | Si un agente no arranca y entra otro, `wait` sigue mostrando el primero hasta que termina. |
+| El agente que se ve al esperar tras un cambio de suplente | Resuelto: `wait` y `list` dicen quién trabaja en lugar de quién. |
 
 ## Rendimiento
 
@@ -51,7 +51,9 @@ Datos y método en `turn-time-2026-12.md`.
 | Comparar versiones de PODA | Hecho; faltan turnos | `/resultados versiones`, desde cinco turnos por versión. |
 | Límite de `wait` en las otras CLI | Pendiente | Medir cuánto espera cada una a una herramienta, con un proveedor simulado, antes de pasar de 30 s. |
 | Primer agente de un rol | Resuelto | Se descartan los que no tienen cuota o no arrancan y se reparte entre los demás. Ver `adaptive-learning.md`. |
-| audit-2 (Antigravity) | Pendiente de decisión | No ha dado ninguna respuesta en ninguno de sus arranques. Ya no se elige por rol, pero nombrarlo sigue esperando hasta que vence su límite de inactividad. |
+| audit-2 (Antigravity) | Corregido en el puente; en pausa | Una corrida real de solo lectura y quitar la pausa. Causa en `adaptive-learning.md`, prueba en `cierre-795.md`. |
+| Prueba que se queda colgada | Resuelto | Falla con su nombre a los 240 s y la corrida se corta a los 9 min. |
+| Ejecuciones sin final conocido al reanudar | Diseñado | Que PODA las muestre al volver. Ver `context-compactions.md`. |
 | Fallos en pruebas de un trabajador | Resuelto | La suite heredaba `IDU_FLEET` del trabajador y fallaban cinco pruebas. |
 
 ## Comprobaciones de Command Code con una solicitud real

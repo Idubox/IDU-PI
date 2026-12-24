@@ -50,7 +50,9 @@ ejecución o por los archivos que revisó (`reviewed`), sin que nadie tenga que 
 Pedir `audit` o `explore` mandaba siempre al primero de la lista. En `audit` era audit-2, que en sus cuatro arranques no dio ninguna
 respuesta. Ahora, solo en ese caso (`role-pick.ts`):
 
-1. Fuera los que no tienen cuota y los que vienen de fallar al arrancar, salvo que no quede ninguno.
+1. Fuera los que no tienen cuota, están en pausa o vienen de fallar al arrancar. Si **ninguno** del rol puede trabajar no se arranca a nadie y se dice
+   por qué a cada uno; no cuesta nada. Quien no arrancaba vuelve a tener turno un día después de su último intento: es un fallo de
+   infraestructura, no de calidad.
 2. Fuera los claramente peores (15 puntos), y se prefiere a los que están libres.
 3. Entre los demás, el que lleva más tiempo sin trabajar. No hay sorteo: con los mismos datos sale el mismo.
 4. Un agente con menos de tres ejecuciones recibe una de cada cuatro peticiones por rol, y solo si es de lectura.
@@ -112,11 +114,30 @@ orquestador. No es obligatorio en ningún caso.
 | audit-3 (Antigravity) | 1 | 0 | 2 | 0 | 1 |
 | audit-2 (Antigravity) | 0 | 0 | 0 | 0 | 3 |
 
+- **La causa de audit-2 (2026-12-24)**: ni el modelo ni la cuenta. En solo lectura, Antigravity pide permiso para usar la consola y el puente de PODA
+  contestaba «cancelado», que la CLI entiende como el fin del turno: se quedaba esperando para siempre. Afectaba a todos los agentes de
+  Antigravity que solo leen. Corregido y probado con una CLI simulada; falta una corrida real. Mientras, audit-2 está en pausa (clave `paused` de su
+  perfil; quitarla lo devuelve).
 - **audit-2 y audit-3**: sus fallos son de ejecución. audit-2 no arrancó una vez, otra agotó el tiempo sin actividad y otra la detuvo el
   orquestador; audit-3 quedó a medias tres veces y una dio un error de protocolo. Las dos usan Antigravity. No dicen nada de cómo revisan, y
   por eso su columna va aparte. Hoy conviene pedir auditorías a audit-1.
 - «Otras» son revisiones que no trataban de un cambio o que no dijeron su conclusión.
 - **Falsos positivos**: PODA no puede verlos. Lo más cercano es si los archivos señalados se tocaron después; se guarda desde ahora.
+
+## Qué separa el aprendizaje y qué no
+
+| Dimensión | Estado |
+| --- | --- |
+| Rol, CLI, modelo, forma de contar los tokens | Se separan |
+| Proveedor | Solo en los costos |
+| Tiempo que paró al orquestador, y si fue él solo | Se guarda y se muestra |
+| Agente nuevo | Tres ejecuciones antes de opinar de él |
+| Datos antiguos | Ventana de 30 días; pesan la mitad cada 15 |
+| Riesgo de la tarea, versión de la CLI, tiempo al primer token | **No se separan** |
+| Costo de la revisión de cada trabajo | Se ve en costos y en el comparador; no entra en la elección |
+
+No se añaden las que faltan por ahora: 153 de 166 trabajos no tienen comprobación, y partir una muestra así en más grupos dejaría a casi todos sin
+datos. Primero hacen falta trabajos comprobados.
 
 ## Proveedores
 

@@ -73,6 +73,21 @@ Qué significan y cómo se miden: `context-compactions.md`.
 Es un **máximo**, no un ahorro asegurado: parte de esas corridas habría tardado su tiempo normal (un minuto o dos), y mientras tanto trabajaban
 agentes. Aun así, el 43 % del turno se fue en pruebas colgadas: fue la causa principal, por delante de los modelos y de los agentes.
 
+## Conciliación con el acumulado de la sesión
+
+| | Turnos | Costo equivalente |
+| --- | ---: | ---: |
+| Contador de Claude Code para toda la sesión | 27 | 133,90 USD |
+| Suma de los turnos, a partir de la transcripción | 27 | 128,72 USD |
+| Diferencia | | 5,18 USD (3,9 %) |
+
+- **La diferencia tiene explicación**: escribir el resumen de cada compactación no aparece como petición en la transcripción. Faltan unos 230.000
+  tokens de salida, 13.000 por cada una de las 18 compactaciones, que a precio de lista son 4,6 USD.
+- **19 turnos publicados frente a 25**: no hay desfase. El historial de PODA empieza en el turno 7 de la sesión; los seis primeros son anteriores a
+  que existiera y no se reconstruyen.
+- Desde ahora PODA guarda el acumulado de la sesión en cada turno, y el costo de un turno es la resta de dos lecturas. Si PODA se cierra antes de
+  la última lectura, el costo de ese turno queda desconocido y no se carga al siguiente.
+
 ## Lo que no se puede medir
 
 - El costo de audit-2, y el dinero cobrado de verdad por cada proveedor.
