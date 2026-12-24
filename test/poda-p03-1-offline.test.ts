@@ -2652,25 +2652,23 @@ test("P03.1.1 Defect #4 — Postflight StrictMode works on empty/missing/populat
 				}),
 				"utf8",
 			);
-			const baseProcsRes = spawnSync(
-				"powershell.exe",
-				[
-					"-NoProfile",
-					"-NonInteractive",
-					"-Command",
-					"$p = @(Get-CimInstance Win32_Process -Filter \"Name='opencode.exe' OR Name='opencode-cli.exe' OR Name='codegraph.exe'\" -ErrorAction SilentlyContinue | ForEach-Object { @{ pid = [int]$_.ProcessId; name = [string]$_.Name } }); ConvertTo-Json @{ processes = @($p) } -Depth 4 -Compress",
-				],
-				{ encoding: "utf8", env: windowsPowerShellEnv() },
-			);
-			const procBaselineJson =
-				baseProcsRes.status === 0 && baseProcsRes.stdout.trim().startsWith("{")
-					? baseProcsRes.stdout.trim()
-					: JSON.stringify({ processes: [] });
-			writeFileSync(
-				join(artifactsDir, "process-baseline.json"),
-				procBaselineJson,
-				"utf8",
-			);
+			const takeProcessBaseline = (): void => {
+				const baseProcsRes = spawnSync(
+					"powershell.exe",
+					[
+						"-NoProfile",
+						"-NonInteractive",
+						"-Command",
+						"$p = @(Get-CimInstance Win32_Process -Filter \"Name='opencode.exe' OR Name='opencode-cli.exe' OR Name='codegraph.exe'\" -ErrorAction SilentlyContinue | ForEach-Object { @{ pid = [int]$_.ProcessId; name = [string]$_.Name } }); ConvertTo-Json @{ processes = @($p) } -Depth 4 -Compress",
+					],
+					{ encoding: "utf8", env: windowsPowerShellEnv() },
+				);
+				const procBaselineJson =
+					baseProcsRes.status === 0 && baseProcsRes.stdout.trim().startsWith("{")
+						? baseProcsRes.stdout.trim()
+						: JSON.stringify({ processes: [] });
+				writeFileSync(join(artifactsDir, "process-baseline.json"), procBaselineJson, "utf8");
+			};
 			writeFileSync(
 				join(artifactsDir, "preflight-attestation.json"),
 				JSON.stringify({
@@ -2693,22 +2691,28 @@ test("P03.1.1 Defect #4 — Postflight StrictMode works on empty/missing/populat
 			);
 
 			const scriptPath = join(process.cwd(), "scripts", "poda-p03-1-canary", "02-postflight.ps1");
-			const runPs = spawnSync(
-				"powershell.exe",
-				[
-					"-NoProfile",
-					"-NonInteractive",
-					"-ExecutionPolicy",
-					"Bypass",
-					"-File",
-					scriptPath,
-					"-RunId",
-					runId,
-					"-ResultsRoot",
-					psOutRoot,
-				],
-				{ encoding: "utf8", env: windowsPowerShellEnv() },
-			);
+			const postflight = () => {
+				takeProcessBaseline();
+				return spawnSync(
+					"powershell.exe",
+					[
+						"-NoProfile",
+						"-NonInteractive",
+						"-ExecutionPolicy",
+						"Bypass",
+						"-File",
+						scriptPath,
+						"-RunId",
+						runId,
+						"-ResultsRoot",
+						psOutRoot,
+					],
+					{ encoding: "utf8", env: windowsPowerShellEnv() },
+				);
+			};
+			// It looks at every opencode and codegraph of the machine: one that another test, or the user, opens meanwhile is not of this run.
+			let runPs = postflight();
+			for (let again = 0; again < 4 && runPs.status === 1 && /Orphan processes\s+: [1-9]/.test(runPs.stdout); again++) runPs = postflight();
 			assert.equal(runPs.status, 0, `Postflight PS stderr: ${runPs.stderr}\nstdout: ${runPs.stdout}`);
 			const pfReport = JSON.parse(readFileSync(join(artifactsDir, "postflight-report.json"), "utf8")) as {
 				postflightClean: boolean;
