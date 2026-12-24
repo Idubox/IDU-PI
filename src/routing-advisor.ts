@@ -768,7 +768,8 @@ export function evaluateRouting(params: {
 					detail: "Executor route must declare capsule isolation level.",
 				});
 			} else if (
-				ISOLATION_RANK[candidate.capsuleIsolation] < ISOLATION_RANK[policy.minIsolationForExecutors]
+				// Written so that a level nobody knows, which has no rank, is refused too.
+				!(ISOLATION_RANK[candidate.capsuleIsolation] >= ISOLATION_RANK[policy.minIsolationForExecutors])
 			) {
 				violations.push({
 					code: "SECURITY_INSUFFICIENT_ISOLATION",
@@ -784,7 +785,8 @@ export function evaluateRouting(params: {
 		const effectiveAccount = candidate.privacy.effectiveAccount;
 		const accountKeys = new Set(Object.keys(candidate.economics.quotaDeltaByAccount));
 		if (effectiveAccount) accountKeys.add(effectiveAccount);
-		if (accountKeys.size === 0 && candidate.billingKind === "subscription") {
+		// Naming what it takes from another account, such as the one of the orchestrator, does not say which is its own.
+		if (!effectiveAccount && candidate.billingKind === "subscription") {
 			const reason = `"${candidate.candidateId}" spends a subscription and does not say which: its quota cannot be checked.`;
 			unknownFields.push("effectiveAccount");
 			quotaDeltaUnknown.push("unnamed account");
@@ -1031,7 +1033,8 @@ export function evaluateRouting(params: {
 	for (const part of ["startupUsdEq", "sessionSwitchUsdEq", "cacheLossUsdEq", "toolSurfaceUsdEq", "classificationUsdEq", "blockingWaitUsdEq", "auditAndReviewUsdEq", "retriesUsdEq", "correctionsUsdEq", "expectedReworkUsdEq"] as const) {
 		const applies = ({ overhead }: { overhead: OverheadComponents }): boolean => part !== "classificationUsdEq" || !overhead.coordinationIncludedInParentTelemetry;
 		const worst = Math.max(0, ...comparable.filter(applies).map(({ overhead }) => overhead[part] ?? 0));
-		if (worst === 0) continue;
+		// What the rest of the work costs is said to be missing even when nobody declares more than zero.
+		if (worst === 0 && part !== "auditAndReviewUsdEq" && part !== "expectedReworkUsdEq" && part !== "classificationUsdEq") continue;
 		for (const each of comparable) {
 			if (!applies(each) || (each.overhead[part] !== null && each.overhead[part] !== undefined)) continue;
 			each.one.score = round6(each.one.score! + worst);
@@ -1051,6 +1054,9 @@ export function evaluateRouting(params: {
 		.sort((a, b) => {
 			if (a.score !== null && b.score !== null) {
 				if (a.score !== b.score) return a.score - b.score;
+				// At the same price, the one that says what it costs.
+				const silent = (e: EvaluatedCandidate): number => e.unknownFields.filter((field) => field.startsWith("overhead.")).length;
+				if (silent(a) !== silent(b)) return silent(a) - silent(b);
 				const byClass = (routeOrder[a.routeClass] ?? 9) - (routeOrder[b.routeClass] ?? 9);
 				if (byClass !== 0) return byClass;
 				return (inputIndex.get(a.candidateId) ?? 0) - (inputIndex.get(b.candidateId) ?? 0);

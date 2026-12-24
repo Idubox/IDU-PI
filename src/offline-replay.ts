@@ -2856,6 +2856,8 @@ function formatBlockMarkdown(block: DatasetReplayBlock): string {
 			s.coordinationCostUsdKnown === null
 				? `N/D (${s.missingCoordinationCount} missing)`
 				: `$${fmtNum(s.coordinationCostUsdKnown)}${s.missingCoordinationCount > 0 ? ` (+${s.missingCoordinationCount} N/D)` : ""}`;
+		// Of what was not observed nobody counted the retries: that is not zero.
+		const retries = s.unknownCoverage === 0 ? String(s.retriesTotal) : s.unknownCoverage === s.sampleSize ? "N/D" : `${s.retriesTotal} (+${s.unknownCoverage} N/D)`;
 		const firstAttempt =
 			s.firstAttemptSuccessRate === null
 				? `N/D (${s.firstAttemptSuccesses})`
@@ -2869,7 +2871,7 @@ function formatBlockMarkdown(block: DatasetReplayBlock): string {
 				? "none"
 				: `${s.limitsBrokenCount} cell(s): ${s.limitsBrokenCodes.join(", ")}`;
 		lines.push(
-			`| \`${strat}\` | ${s.sampleSize} | ${s.observedCoverage} / ${s.simulatedCoverage} / ${s.unknownCoverage} | ${s.distinctVerifiedTasks} | ${s.abstentionsCount} | ${firstAttempt} | ${s.defectsTotal ?? "N/D"} (${s.missingDefectsCount} N/D) | ${s.failures.infrastructure} / ${s.failures.incomplete} / ${s.failures.quality} | ${elapsed} | ${blocking} | ${s.retriesTotal} | ${review} | ${coordination} | ${metered} | ${apiEq} | ${fmtQuota(s.quotaByAccount)} | ${costPer} | ${breaks} |`,
+			`| \`${strat}\` | ${s.sampleSize} | ${s.observedCoverage} / ${s.simulatedCoverage} / ${s.unknownCoverage} | ${s.distinctVerifiedTasks} | ${s.abstentionsCount} | ${firstAttempt} | ${s.defectsTotal ?? "N/D"} (${s.missingDefectsCount} N/D) | ${s.failures.infrastructure} / ${s.failures.incomplete} / ${s.failures.quality} | ${elapsed} | ${blocking} | ${retries} | ${review} | ${coordination} | ${metered} | ${apiEq} | ${fmtQuota(s.quotaByAccount)} | ${costPer} | ${breaks} |`,
 		);
 	}
 	lines.push("");

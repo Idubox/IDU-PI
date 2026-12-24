@@ -770,6 +770,18 @@ test("What a route does not say never helps it: overhead, account, quota to take
 	assert.ok(a!.unknownFields.includes("overhead.expectedReworkUsdEq"));
 	assert.equal(choose([route("silent", unmeasured, { expectedReworkUsdEq: null }), route("dear", {}, { expectedReworkUsdEq: 0.1 }), route("sure", {}, { expectedReworkUsdEq: 0 })]).selectedCandidateId, "sure");
 
+	// A tie goes to the one that says its costs, whatever the order; and what is missing is told although nobody declares more than zero.
+	assert.equal(silent.selectedCandidateId, "declares");
+	const quiet = choose([route("quiet", unmeasured, { expectedReworkUsdEq: null, auditAndReviewUsdEq: null }), route("open")]);
+	assert.equal(quiet.selectedCandidateId, "open");
+	assert.deepEqual(quiet.alternatives.find((one) => one.candidateId === "quiet")!.unknownFields.filter((field) => /auditAndReview|expectedRework/.test(field)).sort(), ["overhead.auditAndReviewUsdEq", "overhead.expectedReworkUsdEq"]);
+
+	// An isolation that nobody knows is not enough isolation.
+	for (const level of [undefined, "unknown"]) {
+		const open = choose([{ ...route("open"), capsuleIsolation: level as never }]);
+		assert.deepEqual([open.recommendedRoute, open.alternatives[0]!.violations.map((one) => one.code)], ["R3_ABSTAIN", ["SECURITY_INSUFFICIENT_ISOLATION"]]);
+	}
+
 	// A known rate of rework costs even when nobody put it in money, and once.
 	const redone = (reworkRate: number, usd: number | null) => choose([route("r", { quality: { sampleSize: 12, verifiedPasses: 12, verifiedFailures: 0, reworkRate, meanDefects: 0 } }, { expectedReworkUsdEq: usd })]).alternatives[0]!.overheadBreakdown.reworkUsdEq;
 	assert.deepEqual([redone(0.2, null), redone(0.2, 0.3), redone(0.2, 0), redone(0, null)], [0.01, 0.3, 0.01, 0]);
@@ -788,6 +800,11 @@ test("What a route does not say never helps it: overhead, account, quota to take
 		assert.equal(denied.recommendedRoute, "R3_ABSTAIN");
 		assert.ok(denied.alternatives[0]!.violations.some((one) => one.code === "QUOTA_UNKNOWN_FAIL_CLOSED"));
 	}
+
+	// Naming only what it takes from the account of the orchestrator does not say which one it spends.
+	const hidden = subscription(null, null);
+	const named = choose([{ ...hidden, economics: { ...hidden.economics, quotaDeltaByAccount: { mine: { window5hPp: 1, windowWeeklyPp: 0 } } } }], { ...strict, accounts, task: d0 });
+	assert.equal(named.recommendedRoute, "R3_ABSTAIN");
 
 	// A local model with a remote tool still takes D2 data out of the machine.
 	const local = route("local");

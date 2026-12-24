@@ -58,9 +58,13 @@ function costOf(record: PodaDelegationRecord, book: PriceBook): { readonly equiv
 
 function quotaOf(runs: readonly PodaDelegationRecord[], history: readonly PodaDelegationRecord[]): ReplayCellResult["quotaDeltaByAccount"] {
 	const found: Record<string, { window5hPp: number | null; windowWeeklyPp: number | null }> = {};
+	const silent = new Set<string>();
 	for (const run of runs) {
 		const uses = quotaUseOf(run, history);
-		if (!uses) continue;
+		if (!uses) {
+			if (outcomeOf(run) !== "not_started") silent.add(providerOf(run));
+			continue;
+		}
 		// What several took at once from an account is of nobody in particular.
 		const own = (name: string): number | null => (uses[name] && (uses[name]!.kind === "observed" || uses[name]!.kind === "estimated") ? uses[name]!.amount : null);
 		const before = found[providerOf(run)];
@@ -68,6 +72,8 @@ function quotaOf(runs: readonly PodaDelegationRecord[], history: readonly PodaDe
 			? { window5hPp: total([before.window5hPp, own("5h")]), windowWeeklyPp: total([before.windowWeeklyPp, own("week")]) }
 			: { window5hPp: own("5h"), windowWeeklyPp: own("week") };
 	}
+	// One attempt without a reading leaves the whole work without a total: the rest is only a part of it.
+	for (const name of silent) if (found[name]) found[name] = { window5hPp: null, windowWeeklyPp: null };
 	return found;
 }
 
@@ -127,7 +133,7 @@ function candidateOf(profile: string, past: readonly PodaDelegationRecord[], his
 		economics: {
 			meteredCostUsd: median(costs.map((cost) => cost.metered)),
 			apiEquivalentUsd: median(costs.map((cost) => cost.equivalent)),
-			quotaDeltaByAccount: source?.billing === "subscription" ? usualQuota(past, history) : {},
+			quotaDeltaByAccount: source?.billing === "subscription" || source?.billing === "plan" ? usualQuota(past, history) : {},
 			latencyMs: median(finished.map((run) => run.durationMs)),
 			overhead: { startupMs: null, startupUsdEq: null, sessionSwitchUsdEq: null, cacheLossUsdEq: null, toolSurfaceUsdEq: null, classificationUsdEq: null, auditAndReviewUsdEq: null, expectedReworkUsdEq: null, coordinationIncludedInParentTelemetry: true },
 		},
@@ -195,7 +201,12 @@ export function buildLocalReplayData(options: { ledgerPath?: string; policy?: Ad
 			meteredCostUsd: total(costs.map((cost) => cost.metered)),
 			apiEquivalentUsd: total(costs.map((cost) => cost.equivalent)),
 			quotaDeltaByAccount: quotaOf(work, history),
-			reviewEffortUsdEq: reviews.length === 0 ? null : total(reviews.map((audit) => { const { equivalent } = costOf(audit, book); return equivalent === null ? null : equivalent / Math.max(1, judgedByAudit(audit).length); })),
+			reviewEffortUsdEq: reviews.length === 0 ? null : total(reviews.map((audit) => {
+				const { equivalent } = costOf(audit, book);
+				const judged = judgedByAudit(audit);
+				// Its cost is shared among the runs it judged, and this work may have several of them.
+				return equivalent === null ? null : (equivalent * judged.filter((id) => ids.includes(id)).length) / Math.max(1, judged.length);
+			})),
 			failureKind,
 			agentRunCount: work.length,
 		};

@@ -331,6 +331,27 @@ test("Local advice sees only what was known before each work, and another agent'
 	}
 });
 
+test("Local block: an audit of both attempts is charged whole, and an attempt without a reading leaves the quota of the work unknown", () => {
+	const sb = mkdtempSync(join(tmpdir(), "idu-local-two-"));
+	try {
+		const at = (minute: number) => new Date(Date.parse("2026-12-20T10:00:00.000Z") + minute * 60_000).toISOString();
+		const source = { provider: "openai", account: "private", group: "codex", billing: "plan" };
+		const quota = { before: { at: at(0), windows: { "5h": 90 } }, after: { at: at(2), windows: { "5h": 87 } } };
+		const run = (minute: number, runId: string, more: Record<string, unknown> = {}) => runRecord({ at: at(minute), startedAt: at(minute - 1), parent: "screen:x:1", runId, durationMs: 60_000, accounting: account(0.05, "openai", "private", "plan"), source, ...more });
+		const audit = run(6, "audit", { needHash: "audit", slot: "audit-1", ranSlot: "audit-1", accounting: account(0.1, "other", "private"), source: { ...source, provider: "other", group: "other" }, reviewed: ["one", "two"], clean: true, verdict: "clean", defects: 0, wrote: false });
+		const seen = (records: Record<string, unknown>[]) => runOfflineReplay({ dataset: "local", localLedgerPath: writeLedger(sb, records) }).localBlock!;
+		const both = seen([run(2, "one", { quota }), run(4, "two"), audit]).cells.find((c) => c.strategy === "current_dispatch")!;
+		assert.equal(both.agentRunCount, 2);
+		assert.equal(both.reviewEffortUsdEq, 0.1, "both runs it judged are of this work");
+		assert.deepEqual(both.quotaDeltaByAccount, { openai: { window5hPp: null, windowWeeklyPp: null } });
+		const alone = seen([run(2, "one", { quota })]);
+		assert.equal(alone.cells.find((c) => c.strategy === "current_dispatch")!.quotaDeltaByAccount.openai!.window5hPp, 3);
+		assert.match(formatReplayReportMarkdown(runOfflineReplay({ dataset: "local", localLedgerPath: writeLedger(sb, [run(2, "one")]) })), /`fixed_direct` \|.*\| N\/D \| N\/D \(1 missing\) \| N\/D \|/, "nobody counted the retries of what was not done");
+	} finally {
+		rmSync(sb, { recursive: true, force: true });
+	}
+});
+
 test("Local replay without a ledger says there are no records and exits 0; `all` never includes local", () => {
 	const sb = mkdtempSync(join(tmpdir(), "idu-local-empty-"));
 	try {
