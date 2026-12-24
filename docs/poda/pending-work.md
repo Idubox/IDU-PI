@@ -6,8 +6,8 @@ Al día del 2026-12-24. Cada uno se aborda por separado y ninguno está empezado
 
 | Trabajo | Qué falta |
 | --- | --- |
-| Issue #842 | Hecho y probado en local: el broker vuelve a comprobar la admisión después de leer el cuerpo. Falta publicarlo y cerrar la issue. |
-| Issue #834 | Hecho y probado en local: las solicitudes limpias de Pi se validan con listas de lo permitido. Falta una ejecución real con Pi. El formato de Google sigue rechazado. |
+| Issue #842 | Hecho y probado en local: el broker vuelve a comprobar la admisión después de leer el cuerpo, y un cliente que se va devuelve su hueco. Falta fusionarlo y cerrar la issue. |
+| Issue #834 | Hecho: las solicitudes limpias de Pi se validan con listas de lo permitido, con una ejecución real correcta en formato de chat. Falta fusionarlo. Límites conocidos, abajo. |
 | Issue #795 | Comparador terminado (`comparator.md`); elección aprendida y consejo de auditoría en sombra (`adaptive-learning.md`). Punto por punto en `cierre-795.md`. Falta tu revisión. |
 | OpenCode Go | La cuenta funciona, pero agotó su límite mensual y se renueva hacia el 2027-01-05. Entonces: `idu-pi fleet set-agent work-1 --fleet critico --harness opencode --model opencode-go/deepseek-v4.1-flash --effort max`. No hace falta quitar a nadie antes de probarlo. |
 | Competencia | Diseño y consumo estimado en `competition-design.md`. No ejecutarla sin autorización. |
@@ -51,10 +51,21 @@ Datos y método en `turn-time-2026-12.md`.
 | Comparar versiones de PODA | Hecho; faltan turnos | `/resultados versiones`, desde cinco turnos por versión. |
 | Límite de `wait` en las otras CLI | Pendiente | Medir cuánto espera cada una a una herramienta, con un proveedor simulado, antes de pasar de 30 s. |
 | Primer agente de un rol | Resuelto | Se descartan los que no tienen cuota o no arrancan y se reparte entre los demás. Ver `adaptive-learning.md`. |
-| audit-2 (Antigravity) | Corregido en el puente; en pausa | Una corrida real de solo lectura y quitar la pausa. Causa en `adaptive-learning.md`, prueba en `cierre-795.md`. |
+| audit-2 (Antigravity) | Resuelto y probado en real; sin pausa | Nada. Causa en `adaptive-learning.md`. |
 | Prueba que se queda colgada | Resuelto | Falla con su nombre a los 240 s y la corrida se corta a los 9 min. |
 | Ejecuciones sin final conocido al reanudar | Diseñado | Que PODA las muestre al volver. Ver `context-compactions.md`. |
 | Fallos en pruebas de un trabajador | Resuelto | La suite heredaba `IDU_FLEET` del trabajador y fallaban cinco pruebas. |
+
+## Encontrados en la última revisión (2026-12-24)
+
+| Hallazgo | Consecuencia | Qué falta |
+| --- | --- | --- |
+| Pi como orquestador, otros formatos (#834) | Pi con una cuenta de Claude por OAuth (dos bloques de sistema), tras cambiar de modelo a mitad de sesión o tras compactar solo, se rechaza aunque sea legítimo. Google, siempre | Capturar esas solicitudes de Pi y admitirlas una a una. Falla hacia lo seguro |
+| Lo que la validación de Pi no compara (#834) | El texto de razonamiento en formato de chat y de Anthropic, y los mensajes anteriores de una sesión reanudada, se comprueban en su forma y no en su contenido. Solo Pi podría cambiarlos | Nada urgente: Pi arranca sin extensiones ajenas |
+| Cuota de OpenCode Go, OpenRouter y Vercel | No se lee antes de arrancar un agente: se sabe agotada cuando el proveedor contesta que lo está | Leerla si el proveedor la ofrece |
+| Credencial de OpenCode Go guardada en Pi | Contesta 401. No es de PODA | Volver a iniciar sesión en Pi con ese proveedor |
+| Servicio compartido de OpenCode | Si se queda averiado tras una actualización, `opencode` contesta error a todo. PODA ya no depende de él para conversar ni listar modelos; un agente que escribe, sí | `opencode service stop` con PODA cerrado, o reiniciar |
+| Command Code deja `.commandcode/taste/` en el proyecto | Un archivo suelto, también de un agente que solo lee | Ignorarlo en git si molesta |
 
 ## Comprobaciones de Command Code con una solicitud real
 

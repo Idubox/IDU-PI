@@ -9,6 +9,7 @@ Empieza por `cierre-795.md` (dónde estamos) y `pending-work.md` (qué falta).
 | [cierre-795.md](cierre-795.md) | Issue #795 punto por punto, pruebas, costos, plan de pruebas reales y veredicto |
 | [pending-work.md](pending-work.md) | Lo que queda por hacer |
 | [comparator.md](comparator.md) | ¿Directo, delegar o abstenerse? Cómo se usa el comparador, qué dice y qué aísla cada CLI |
+| [continuity.md](continuity.md) | Seguir un trabajo cambiando de CLI: qué se recuerda, prueba real y límites |
 | [adaptive-learning.md](adaptive-learning.md) | Aprendizaje entre agentes, auditores y condiciones para activarlo |
 | [p08-terminal.md](p08-terminal.md) | La terminal: qué hace y cómo |
 

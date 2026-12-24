@@ -69,7 +69,7 @@ Rama `feat/poda-turn-ledger`, con entorno limpio (sin variables de worker ni de 
 
 ## Última comprobación (2026-12-23, con Pi 1.10.0 propio de los pilotos)
 
-Rama `feat/poda-turn-ledger`, mismo entorno limpio descrito arriba (sin variables de worker ni de PODA, sin el shim de engram en `PATH`, con `USERPROFILE`/`HOME` en `C:\Users\elmas` y el `IDU_HOME` temporal del aislamiento; el lugar real de los pilotos se pasa aparte con `IDU_PI_PILOTS_PACKAGE_DIR`). Se ejecutó el script `test` con pnpm 12.23.0 (en esta consola no estaba instalado el comando `corepack`).
+Rama `feat/poda-turn-ledger`, mismo entorno limpio descrito arriba (sin variables de worker ni de PODA, sin el shim de engram en `PATH`, con `USERPROFILE`/`HOME` en la carpeta del usuario y el `IDU_HOME` temporal del aislamiento; el lugar real de los pilotos se pasa aparte con `IDU_PI_PILOTS_PACKAGE_DIR`). Se ejecutó el script `test` con pnpm 12.23.0 (en esta consola no estaba instalado el comando `corepack`).
 
 - Suite completa: 2031 tests, 1958 pasan, 0 fallan, 73 omitidos (192 s en total, 177 s de tests).
 - No hubo ningún fallo que reportar.
@@ -81,9 +81,15 @@ No era lentitud: con 8 s de margen en lugar de 4 fallaba igual. La prueba mataba
 
 Resuelto después en el código, no en la prueba: parar vuelve a mirar el árbol hasta que no aparece nada nuevo, y la prueba para otra vez a los 300 ms.
 
+## Causa del fallo de «warns with a shortened command» (2026-12-24)
+
+`poda-run-tmp-roles` fallaba solo con una carpeta temporal muy larga. No era la prueba: el aviso de borrado cortaba la orden por el final y escondía
+qué se iba a borrar. Ahora corta por el medio y el destino siempre se ve; la prueba ya no depende de la longitud de la ruta.
+
 ## Fallos intermitentes con la máquina cargada (2026-12-23)
 
 - `poda-manos` «edits have no quota» y `poda-terminal` «project memory keeps 20 full messages»: Windows tenía el archivo abierto en el momento de reemplazarlo. Era un fallo de PODA: la edición daba error y el turno se perdía sin aviso. Ahora se reintenta.
-- `poda-p03-1-offline` «Defect #4» (`Postflight PS stderr`): una vez en una suite; pasa 3 de 3 sola. Sin causa probada.
+- `poda-p03-1-offline` «Defect #4» (`Postflight PS stderr`): dos veces en suites; pasa sola. Causa: la comprobación mira todos los `opencode.exe` y `codegraph.exe` del PC, y otra prueba, o el usuario, abría uno mientras tanto. Desde el 2026-12-24 vuelve a tomar la referencia si solo ve procesos nuevos.
+- `poda-p07-5-broker` «re-checks revocation, cancellation, deadline and close» (`ECONNRESET`): una vez en una suite. El broker sale 120 ms después de `close`; con la máquina cargada la petición encuentra la conexión cortada. Las dos respuestas son correctas y la prueba comprueba que nunca se admite.
 - `poda-p07-5-reservation-model` «a broker that dies with a request in flight»: una vez, con `--test-concurrency=6`. Sin causa probada.
 - `lightweight-core` · OpenCode `--standalone debug config`: sigue fallando solo dentro de un worker de PODA, por el entorno que hereda.

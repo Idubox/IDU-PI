@@ -37,7 +37,13 @@ La elección aprendida entre agentes (`learning.ts`) es otra pieza y sigue en so
 3. **Si nadie cumple, se abstiene** y dice qué límite falló en cada ruta.
 4. **El dinero se cuenta una vez**: lo cobrado si se conoce; si no, el equivalente API. Nunca los dos. El retrabajo, también una vez.
 5. **Lo gratuito no gana por ser gratuito**: compite por su equivalente, salvo que se pida `preferFree`.
-6. **Rehacer un trabajo es la misma tarea con retrabajo**, no dos terminadas.
+6. **Rehacer un trabajo es la misma tarea con retrabajo**, no dos terminadas. Una auditoría de varias corridas del mismo trabajo se le carga entera.
+7. **Lo que no se sabe se dice.** Un aislamiento desconocido se rechaza. Una suscripción sin cuenta real declarada, o una ruta sin revisión, retrabajo o
+   clasificación, lo muestra en `unknownFields`. A igual puntuación gana la que declara su sobrecosto.
+
+**Recomendar no es ejecutar.** El comparador solo recomienda. Cuando PODA arranca un agente, vuelve a mirar pausa, cuota y bloqueos en ese momento, también
+al reanudar una sesión. Con los proveedores cuya cuota no se puede leer sin abrir su clave (OpenCode Go, OpenRouter, Vercel), el agente arranca, falla si no
+queda cuota, y desde ahí queda bloqueado.
 
 ## Resultados
 
@@ -63,16 +69,16 @@ La elección aprendida entre agentes (`learning.ts`) es otra pieza y sigue en so
 Dos tareas no bastan para concluir nada: solo muestran que la herramienta reproduce lo medido. En T02 ya no elige la ruta gratuita T02b: su
 equivalente se desconoce, así que va detrás de las que sí lo tienen.
 
-**Historial local (166 trabajos).**
+**Historial local (171 trabajos el 2026-12-24).**
 
 | | |
 | --- | --- |
-| Trabajo directo | Desconocido en los 166: nadie midió al orquestador haciendo lo mismo |
-| Terminados sin que nadie los comprobara | **153** |
+| Trabajo directo | Desconocido en los 171: nadie midió al orquestador haciendo lo mismo |
+| Terminados sin que nadie los comprobara | **158** |
 | Con veredicto | 1 |
 | Fallos | 3 de infraestructura, 9 a medias, 1 de calidad |
-| Reintentos | 13 |
-| El consejo habría elegido | Al mismo agente en 64, a otro en 68, a nadie en 13; en 21 no había historial |
+| Reintentos | 14 |
+| El consejo habría elegido | Al mismo agente en 67, a otro en 69, a nadie en 13; en 22 no había historial |
 
 Cuando habría elegido a otro, su resultado es desconocido y así se muestra. **Conclusión:** con estos datos no se puede decir si el consejo mejora el
 despacho actual. Lo que falta no es cálculo sino trabajos comprobados.

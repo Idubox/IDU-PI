@@ -1,14 +1,15 @@
 # Cierre de la issue #795: estado punto por punto
 
-2026-12-24, rama `feat/poda-turn-ledger`, sin publicar. Índice de toda la documentación: `README.md` de esta carpeta.
+2026-12-24, rama `feat/poda-turn-ledger`, publicada para revisión y sin fusionar. Índice de toda la documentación: `README.md` de esta carpeta.
 
 ## Veredicto
 
-**Lista para cerrar cuando revises y publiques la rama.** Los cinco criterios originales están cumplidos con simulaciones y con registros reales, sin
-consumir cuota. De los 32 puntos de consolidación, 26 están hechos y 6 parciales; ninguno de los seis es un criterio original. Cerrarla antes de que
+**Lista para cerrar cuando revises y fusiones la rama.** Los cinco criterios originales están cumplidos con simulaciones y con registros reales, sin
+consumir cuota. De los 32 puntos de consolidación, 26 están hechos y 6 parciales; ninguno de los seis es un criterio original ni impide
+cerrarla (qué frena a cada uno, en «Los seis parciales»). Cerrarla antes de que
 el código esté en `main` dejaría la issue cerrada sin su solución.
 
-**Lo que este cierre no afirma:** que el consejo ahorre. Faltan trabajos comprobados para saberlo (153 de 166 no tienen comprobación), y por eso la
+**Lo que este cierre no afirma:** que el consejo ahorre. Faltan trabajos comprobados para saberlo (158 de 171 no tienen comprobación), y por eso la
 elección aprendida sigue en sombra.
 
 Cómo está comprobado: **S** simulación o prueba local, **H** registros históricos reales, **R** uso real.
@@ -20,7 +21,7 @@ Cómo está comprobado: **S** simulación o prueba local, **H** registros histó
 | 1 | A igual calidad, lo pequeño directo; lo grande delegado si protege la reserva y pasa la verificación | Cumplido | S: casos SYN-02, 13 y 14 |
 | 2 | Una revisión fallida es retrabajo, no otra tarea; rehacerlo puede invertir la recomendación | Cumplido | S: SYN-04 y 10. H: el historial agrupa el reintento con su trabajo |
 | 3 | Nada agotado ni excluido se recomienda; desconocido no es cero; si nadie cumple, explica y se abstiene | Cumplido | S: SYN-03, 05, 06, 07, 08, 09 y 12; prueba «What a route does not say never helps it». También en el reparto real por rol |
-| 4 | Repetición offline de directo, despacho actual y consejo, con todas las medidas y lo que falta | Cumplido | S: 14 casos. H: T01, T02 y 166 trabajos locales. Tablas en `comparator.md` |
+| 4 | Repetición offline de directo, despacho actual y consejo, con todas las medidas y lo que falta | Cumplido | S: 14 casos. H: T01, T02 y 171 trabajos locales. Tablas en `comparator.md` |
 | 5 | No arranca ni gasta nada, no cambia ajustes, y sin usarlo todo sigue igual | Cumplido | S: la carpeta de datos queda idéntica byte a byte; ningún archivo del despacho de la terminal lo importa |
 
 ## Los 32 puntos
@@ -54,12 +55,12 @@ Cómo está comprobado: **S** simulación o prueba local, **H** registros histó
 | C1.1 Cierre de procesos ajenos | Hecho | Solo se cierra lo que se prueba propio | `5e3e9bd`, `process-ownership.md` | S con procesos reales propios | La consola de un agente no es una frontera de seguridad |
 | C1.2 Plazos de OpenCode | Hecho | 20 s y 10 min; retrasaron hasta 17.287 s en 22 de 788 sesiones | `turn-time-2026-12.md` | S, H | Verlo en un cierre tardío real |
 | C1.3 Contrastar esperas | **Parcial** | Reparto del turno; la prueba colgada, principal causa, ahora se nombra y se corta | `303ea56`, `turn-analysis-2026-12-24.md` | S, H | Cuánto aguantan una espera las otras CLI |
-| C1.4 #842 y #834 | Hecho en local | Corrección y pruebas de regresión | `000d64e`, `55f0be0` | S | Publicar; una corrida real con Pi para #834 |
+| C1.4 #842 y #834 | Hecho | Corrección, dos revisiones independientes y una corrida real con Pi | `000d64e`, `55f0be0` y los de esta etapa | S, y #834 R | Fusionar. #834: solo está probado en real el formato de chat |
 | C2.1 Mensajes nativos de Claude | Hecho | Activados y con vuelta atrás | `ae9ce0e`, `live-messages.md` | S | Verlos en tu uso normal |
 | C2.2 Mapa de instrucciones | Hecho | Mapa y sincronización global con copia | `edae6b1`, `instructions-map.md` | R | — |
 | C2.3 Conciliar turnos | Hecho | 19 frente a 25: sin desfase. Diferencia del 3,9 %, explicada | `turn-analysis-2026-12-24.md` | H | — |
 | C2.4 `/resultados` | Hecho | Por tarea, función y versión; con tarifa, fecha y datos ausentes | `5759f4c`, `spend-telemetry.md` | S, H | — |
-| C3.1 Compatibilidad | **Parcial** | Command Code por Pi, OpenCode y su CLI; Codex en lectura; causa de Antigravity corregida | `67a331d`, `pending-work.md` | R, y Antigravity S | Antigravity real, broker con Docker, OpenCode Go en enero, Qwen |
+| C3.1 Compatibilidad | **Parcial** | Command Code por Pi, OpenCode y su CLI; Codex en lectura; Antigravity en lectura y como orquestador | `67a331d`, `pending-work.md`, `continuity.md` | R | Broker con Docker, OpenCode Go en enero, Qwen |
 | C3.2 Versiones | **Parcial** | Inventario, compatibilidad y recuperación preparados | `pending-work.md` | S | Aplicarlas con PODA cerrado |
 | C3.3 Temporales | Hecho | Limpiador simulado; las corridas nuevas limpian lo suyo; `Microsoft/` era solo la caché de PowerShell y se borró | `edae6b1`, `temp-folders.md` | S, H | Borrar los antiguos te toca a ti |
 | C4.1 Borg, Dracula, Batatui | Hecho | Investigación cerrada: no se adopta ninguna | `external-references.md` | — | — |
@@ -71,22 +72,39 @@ Cómo está comprobado: **S** simulación o prueba local, **H** registros histó
 
 | Punto | Estado | Evidencia |
 | --- | --- | --- |
-| D1 Pruebas | Hecho | Suite completa aislada sobre `303ea56`; ver abajo |
+| D1 Pruebas | Hecho | Suite completa aislada sobre el código final de esta etapa; ver abajo |
 | D2 Piloto frente a Gentle AI | Hecho, sin ejecutar | `competition-design.md`: cuatro tareas, juez, costo y parada |
 | D3 Documentos e índice | Hecho | `README.md` de esta carpeta |
 | D4 Informe final | Hecho | Este documento |
 | D5 Veredicto | Hecho | Arriba |
 
+### Los seis parciales
+
+| Punto | Qué lo frena | ¿Bloquea #795? |
+| --- | --- | --- |
+| B2 | Pocos trabajos comprobados por celda: separar más daría promedios de un caso | No; depende del uso |
+| B3 | Nadie dice cuándo una revisión se equivocó | No; se anota si lo dices |
+| B4 | No existe registro de lo que habría pasado sin la memoria o la mochila | No; exigiría comparar en paralelo |
+| C1.3 | Medir cuánto espera cada CLI a una herramienta | No |
+| C3.1 | Docker apagado; la cuenta de OpenCode Go se renueva hacia el 2027-01-05; adaptar Qwen | No |
+| C3.2 | Aplicarlas con PODA cerrado | No; lo haces tú |
+
 ## Pruebas
 
 | Qué | Resultado |
 | --- | --- |
-| `pnpm test` (compila y corre `scripts/run-tests-isolated.mjs`) | **2.167 pruebas: 2.094 bien, 0 fallos, 73 omitidas**, 236 s |
+| `pnpm test` (compila y corre `scripts/run-tests-isolated.mjs`), código final | **2.172 pruebas: 2.099 bien, 0 fallos, 73 omitidas**, 271 s |
+| Dos corridas completas anteriores del mismo día | Un fallo cada una, distinto, de la prueba y no del producto, los dos corregidos: el broker que cierra corta la conexión antes de contestar si la máquina está cargada (nunca admite la petición), y una comprobación contaba como suyo cualquier OpenCode abierto en el PC |
+| Corrida anterior, sobre `303ea56` | 2.167 pruebas: 2.094 bien, 0 fallos, 73 omitidas |
 | Entorno | Node 26.14.0, Windows 11, Git 2.45.1 |
 | Las 73 omitidas | 67 piden Docker o contenedores Linux, que estaban apagados; 3, permisos de enlaces en este Windows; 1, una consola POSIX; 1 solo corre cuando falta el aislamiento; 1 no dice por qué |
 | Segunda corrida, para leer los motivos | 1 fallo, del montaje y no de PODA: la lancé dentro de otra prueba, la ruta temporal quedó más larga y el aviso de borrado la recortó. La misma prueba pasa con la carpeta temporal normal y falla siempre con la anidada (`poda-run-tmp-roles.test.ts`) |
 | Primera corrida completa | 1 fallo real: un retrabajo conocido solo como porcentaje dejó de contar. Corregido y repetida entera |
-| Auditorías independientes | Dos, con otro modelo: 9 hallazgos, 8 corregidos. No se volvieron a auditar las correcciones; las cubren pruebas |
+| Revisiones independientes de la etapa anterior | Dos, con otro modelo: 9 hallazgos, 8 corregidos |
+| Revisiones independientes de esta etapa | Cuatro, de toda la consolidación y de sus correcciones: 7 hallazgos en procesos, avisos y esperas; 3 en #842; 9 en comparador, costos y cuotas; y #834 con Antigravity. Todo lo que podía ocurrir en el uso normal está corregido; lo demás consta en `pending-work.md`. Las correcciones de la última revisión las cubren pruebas, no otra revisión |
+| Antigravity en solo lectura, real | Contesta, dice que no pudo usar la consola y termina. Antes acababa en silencio |
+| Pi con solicitudes validadas (#834), real | Usó `idu_do`, siguió tras el resultado y contestó en 7 s, sin violaciones |
+| Continuidad entre Claude, Antigravity y OpenCode, real | 5 de 5 datos en los cinco traspasos; nada en otro proyecto. Ver `continuity.md` |
 
 El hallazgo que no se corrigió entero: si leer las cuotas tarda más de 3 s, un agente agotado puede salir elegido por rol. idu-pi lo vuelve a
 comprobar antes de arrancarlo y pone a otro o se niega, así que no gasta. Las pausas sí se saben siempre.
@@ -96,14 +114,14 @@ comprobar antes de arrancarlo y pone a otro o se niega, así que no gasta. Las p
 - Elección aprendida entre agentes y consejo de auditoría: se calculan y se anotan; no actúan.
 - Compactaciones: se miden; no se toca cuándo ocurren.
 - Comparador: solo si alguien lo pide.
-- audit-2: en pausa hasta su prueba real.
+- audit-2: sin pausa desde el 2026-12-24, tras su prueba real.
 
 ## Antes y después
 
 | | Antes | Ahora |
 | --- | --- | --- |
 | Rol con todos agotados | Arrancaba el primero de la lista | No arranca a nadie y dice por qué |
-| Agente de Antigravity en solo lectura | Colgado hasta 11 min | Sigue sin la herramienta (simulado) |
+| Agente de Antigravity en solo lectura | Colgado hasta 11 min | Contesta sin la herramienta (real) |
 | Prueba colgada | 10 min sin saber cuál | Nombre a los 4 min; corte a los 9 |
 | Ruta sin costo conocido | Ganaba, como si costara cero | Va detrás |
 | Dinero de un trabajo | Cobrado y equivalente, sumados | Uno de los dos |
@@ -121,9 +139,9 @@ comprobar antes de arrancarlo y pone a otro o se niega, así que no gasta. Las p
 Los agentes trabajaron unos 2.300 s, varios a la vez; el orquestador los esperó unos 1.000 s. Las pruebas ocuparon unos 2.140 s en 34
 corridas, con tres suites completas y una prueba colgada a propósito que reveló un fallo del propio arreglo.
 
-## Plan de pruebas reales, sin ejecutar
+## Plan de pruebas reales
 
-Cada una espera tu permiso, salvo las que ocurren con el uso normal.
+La 1 y la 3 están hechas, con el resultado esperado. Las demás esperan tu permiso, salvo las que ocurren con el uso normal.
 
 | # | Prueba | Cómo | Resultado esperado | Presupuesto |
 | --- | --- | --- | --- | --- |
@@ -135,13 +153,13 @@ Cada una espera tu permiso, salvo las que ocurren con el uso normal.
 | 6 | Datos para el aprendizaje | Pedir roles y no nombres cuando dé igual, y auditar algunos trabajos | 30 elecciones por rol, seguridad > 0,7, 40–60 % de acierto en tiempos | Nada extra, salvo las auditorías: unos 0,30 USD cada una |
 | 7 | Primera ronda frente a Gentle AI | `competition-design.md` | Que se mide bien; no decide quién gana | 6–30 USD equivalentes |
 
-**Total antes de cerrar la issue:** las pruebas 1 y 3, menos de 0,05 USD y unos minutos. La 7 no hace falta para cerrarla.
+**Ninguna de las que quedan hace falta para cerrar la issue.**
 
 ## Volver atrás
 
 | Qué | Cómo |
 | --- | --- |
 | Un cambio de código | `git revert <commit>`; cada tema tiene el suyo |
-| La pausa de audit-2 | Borrar la clave `paused` de su perfil; hay copia en la carpeta de copias de idu-pi |
+| Quitar la pausa de audit-2 | Restaurar los dos archivos de la copia en `<IDU_HOME>/backups/` |
 | Mensajes nativos de Claude | `/mensajes normal` |
 | Comparador y medición de compactaciones | No usarlos: no tienen estado |

@@ -116,8 +116,9 @@ orquestador. No es obligatorio en ningún caso.
 
 - **La causa de audit-2 (2026-12-24)**: ni el modelo ni la cuenta. En solo lectura, Antigravity pide permiso para usar la consola y el puente de PODA
   contestaba «cancelado», que la CLI entiende como el fin del turno: se quedaba esperando para siempre. Afectaba a todos los agentes de
-  Antigravity que solo leen. Corregido y probado con una CLI simulada; falta una corrida real. Mientras, audit-2 está en pausa (clave `paused` de su
-  perfil; quitarla lo devuelve).
+  Antigravity que solo leen. La primera corrida real ya no se colgó, pero terminó sin escribir nada: Antigravity acaba el turno cuando se le niega
+  una herramienta. Ahora el puente le pide, dos veces como mucho, que conteste con lo que pueda leer. La segunda corrida real pasó: 56 s, la orden
+  negada no se ejecutó, el archivo de prueba no apareció y contestó entero. La pausa de audit-2 se quitó ese día.
 - **audit-2 y audit-3**: sus fallos son de ejecución. audit-2 no arrancó una vez, otra agotó el tiempo sin actividad y otra la detuvo el
   orquestador; audit-3 quedó a medias tres veces y una dio un error de protocolo. Las dos usan Antigravity. No dicen nada de cómo revisan, y
   por eso su columna va aparte. Hoy conviene pedir auditorías a audit-1.

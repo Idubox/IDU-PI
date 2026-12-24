@@ -60,7 +60,7 @@ se deja, se cuenta y no se reintenta con insistencia. Ctrl+C detiene el trabajo 
 ## Cómo usarlo (PowerShell, con PODA y sus agentes cerrados)
 
 ```
-cd "C:\Users\elmas\cross cli"
+cd "<carpeta de PODA>"
 node scripts/temp-folders-clean.mjs
 node scripts/temp-folders-clean.mjs --apply
 ```

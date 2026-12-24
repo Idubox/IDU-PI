@@ -91,12 +91,13 @@ skill y la escribe en cada harness detectado bajo tu carpeta de usuario:
   `node scripts/install-protocol-skill.mjs`; o borrar la carpeta instalada de la skill en cada
   harness si se quiere retirar.
 - Para devolver las copias globales a la versión anterior (copia de seguridad íntegra en
-  `C:\Users\elmas\.idu\backups\protocol-skill-20261223-task1\<harness>`, con manifiesto de hashes;
+  `<IDU_HOME>\backups\protocol-skill-20261223-task1\<harness>`, con manifiesto de hashes;
   las 8 copias eran la versión de `3f6aeac`, sin `references/`), ejecutar en PowerShell:
 
 ```powershell
-$b='C:\Users\elmas\.idu\backups\protocol-skill-20261223-task1'; $rel=@{opencode='.config\opencode\skills';claude='.claude\skills';pi='.pi\agent\skills';gemini='.gemini\skills';'antigravity-cli'='.gemini\antigravity-cli\skills';antigravity='.gemini\antigravity\skills';codex='.codex\skills';qwen='.qwen\skills'}; foreach($h in $rel.Keys){ $d=Join-Path $env:USERPROFILE "$($rel[$h])\idu-pi-parent-protocol"; Copy-Item "$b\$h\SKILL.md" "$d\SKILL.md" -Force; Copy-Item "$b\$h\compatibility.md" "$d\compatibility.md" -Force; Remove-Item "$d\references" -Recurse -Force -ErrorAction SilentlyContinue }
+$b="$env:USERPROFILE\.idu\backups\protocol-skill-20261223-task1"; $rel=@{opencode='.config\opencode\skills';claude='.claude\skills';pi='.pi\agent\skills';gemini='.gemini\skills';'antigravity-cli'='.gemini\antigravity-cli\skills';antigravity='.gemini\antigravity\skills';codex='.codex\skills';qwen='.qwen\skills'}; foreach($h in $rel.Keys){ $d=Join-Path $env:USERPROFILE "$($rel[$h])\idu-pi-parent-protocol"; Copy-Item "$b\$h\SKILL.md" "$d\SKILL.md" -Force; Copy-Item "$b\$h\compatibility.md" "$d\compatibility.md" -Force; Remove-Item "$d\references" -Recurse -Force -ErrorAction SilentlyContinue }
 ```
+- Desde el 2026-12-24 el instalador guarda por su cuenta cada archivo que va a reemplazar en `<IDU_HOME>\backups\skills-<fecha>\<harness>`.
 - No ejecutar el instalador contra la carpeta real del usuario en pruebas: usar `HOME` y
   `USERPROFILE` temporales (lo hace `test/install.test.ts`).
 
