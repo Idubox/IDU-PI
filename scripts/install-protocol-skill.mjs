@@ -234,6 +234,9 @@ let drift = 0;
 let installed = 0;
 let alreadyCurrent = 0;
 let skipped = 0;
+let backedUp = 0;
+/** Out of every skills folder, so that no harness loads the old copy. */
+const backupDir = join(process.env.IDU_HOME || join(homedir(), ".idu"), "backups", `skills-${new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15)}-${process.pid}`);
 
 function sameBytes(path, canonical) {
 	if (!existsSync(path)) return false;
@@ -286,7 +289,14 @@ for (const skill of selectedSkills) {
 				continue;
 			}
 			installed++;
-			if (!check) write(dest, canonical);
+			if (!check) {
+				// It may be an older version of ours or the user's own changes: nothing here can tell, so what was there is kept.
+				if (existsSync(dest)) {
+					write(join(backupDir, harness, skill.name, file), readFileSync(dest));
+					backedUp++;
+				}
+				write(dest, canonical);
+			}
 			console.log(`${check ? (existsSync(dest) ? "STALE" : "MISSING") : "installed"}  ${harness} -> ${dest}`);
 		}
 	}
@@ -299,6 +309,7 @@ console.log("");
 console.log(`skills declarados: ${selectedSkills.length}${only === null ? "" : ` (--only ${only})`}`);
 console.log(`copias en el repo desalineadas: ${drift}`);
 console.log(`${check ? "archivos viejos o que faltan" : "archivos instalados o actualizados"}: ${installed} | ya al dia: ${alreadyCurrent} | omitidos: ${skipped}`);
+if (backedUp > 0) console.log(`lo que se reemplazó (${backedUp} archivos) está en ${backupDir}`);
 
 if (check && (drift > 0 || installed > 0)) {
 	console.log("");

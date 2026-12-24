@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -256,7 +256,7 @@ test("protocol installer upgrades an old installed copy in a temp home and copie
 test("protocol installer --only limits check and copy to one skill", () => {
 	const home = mkdtempSync(join(tmpdir(), "idu-protocol-only-"));
 	try {
-		const env = { ...process.env, HOME: home, USERPROFILE: home };
+		const env = { ...process.env, HOME: home, USERPROFILE: home, IDU_HOME: join(home, ".idu") };
 		const skillDir = join(home, ".claude", "skills", "idu-pi-parent-protocol");
 		mkdirSync(skillDir, { recursive: true });
 		writeFileSync(join(skillDir, "SKILL.md"), "old SKILL.md\n", "utf8");
@@ -274,6 +274,9 @@ test("protocol installer --only limits check and copy to one skill", () => {
 		const only = spawnSync(process.execPath, [PROTOCOL_INSTALLER, "--only", "idu-pi-parent-protocol"], { cwd: repoRoot, encoding: "utf8", env });
 		assert.equal(only.status, 0, `${only.stdout}\n${only.stderr}`);
 		assert.match(only.stdout, /skills declarados: 1 \(--only idu-pi-parent-protocol\)/u);
+		// What was replaced may have been the user's own: it is kept, out of where any harness looks for skills.
+		const [saved] = readdirSync(join(home, ".idu", "backups"));
+		assert.equal(readFileSync(join(home, ".idu", "backups", saved!, "claude", "idu-pi-parent-protocol", "SKILL.md"), "utf8"), "old SKILL.md\n");
 		for (const file of PROTOCOL_FILES) {
 			const dest = join(skillDir, file);
 			assert.ok(existsSync(dest), `expected ${file} to be installed`);
