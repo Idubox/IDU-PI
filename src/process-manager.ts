@@ -394,19 +394,25 @@ export class CrossCliProcessManager {
 		// 3c. AVAILABILITY: leave an account that is spent or blocked before paying
 		// for its failure. A session stays with the CLI that holds it.
 		let fallback: string | undefined;
-		if (!lab && !request.sessionId && !request.parentSessionId && !isNoRulesActive({ noRules: request.noRules })) {
+		const problemOf = (name: string, slot: IduProfile) =>
+			slotProblem(name, slot, () => {
+				const built = buildWorkerArgs(slot, "version", [], config, { allowEngramWrite: false });
+				const cli = unwrapCmdExecutable(built.command, built.args);
+				return captureCliFingerprint(cli.command, cli.args, { skipVersionProbe: false }).cliVersion;
+			});
+		if (isNoRulesActive({ noRules: request.noRules })) {
+			// The user takes the agent as it is.
+		} else if (lab || request.sessionId || request.parentSessionId) {
+			const problem = await problemOf(profileName, profile).catch(() => null);
+			if (problem?.blocks) throw new Error(`Sin agente disponible: ${problem.reason}, y esta ejecución solo puede seguir en "${profileName}". Para usarlo de todos modos: --no-rules (o IDU_NO_RULES=1).`);
+		} else {
 			const choice = await chooseAvailableSlot({
 				profiles: effectiveFleet.config.profiles,
 				profileName,
 				tier: routing.tier,
 				// A run that carries servers of its own, such as PODA's armario, is better on a CLI that can take them.
 				...(request.extraMcps && Object.keys(request.extraMcps).length > 0 ? { prefer: (slot: IduProfile) => takesExtraMcps(slot.harness) } : {}),
-				problemOf: (name, slot) =>
-					slotProblem(name, slot, () => {
-						const built = buildWorkerArgs(slot, "version", [], config, { allowEngramWrite: false });
-						const cli = unwrapCmdExecutable(built.command, built.args);
-						return captureCliFingerprint(cli.command, cli.args, { skipVersionProbe: false }).cliVersion;
-					}),
+				problemOf,
 			}).catch(() => null); // A check that fails never stops a delegation.
 			if (choice?.refusal) throw new Error(choice.refusal);
 			if (choice?.fallback) {

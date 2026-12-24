@@ -41,6 +41,8 @@ const REASON_NO_PROBE = "este harness no expone cuota en modo headless";
 const REASON_NO_QUOTA_LINES = "la salida no contiene lineas de cuota";
 
 export interface QuotaSource {
+	/** A reading that never starts the CLI nor spends quota, when `read` may. */
+	readFree?(now?: number): Promise<QuotaSnapshot | null>;
 	/** Stable id, also the `source` field of the snapshot. */
 	id: string;
 	/** The CLI whose credentials and endpoint are used. Matches a config key. */
@@ -542,6 +544,7 @@ export const claudeQuotaSource: QuotaSource = {
 	id: "claude",
 	harness: "claude",
 	available: () => hasClaudeCredentials(),
+	readFree: (now = Date.now()) => readClaudeOAuthQuota(now),
 	async read(now = Date.now()) {
 		const oauth = await readClaudeOAuthQuota(now);
 		if (oauth) return oauth;
@@ -805,9 +808,9 @@ export async function readHarnessQuota(
 	// Unit tests run with the real user folder and must not call real accounts.
 	const sources = options.sources ?? (process.env.NODE_TEST_CONTEXT ? [] : QUOTA_SOURCES);
 	const source = sources.find((s) => s.harness === harness);
-	if (!source || !FREE_TO_ASK.has(harness) || !source.available()) return last;
-	const live = await source.read(now);
-	if (live.unknownReason) return last;
+	if (!source || !(source.readFree || FREE_TO_ASK.has(harness)) || !source.available()) return last;
+	const live = await (source.readFree ? source.readFree(now) : source.read(now));
+	if (!live || live.unknownReason) return last;
 	// The file keeps its own date: only this CLI was asked, and the full read must still see the rest as old.
 	const cachedAt = file?.version === 1 ? Date.parse(file.cachedAt) : 0;
 	writeCache(cachePath, [...snapshots.filter((snap) => snap.harness !== harness), live], Number.isFinite(cachedAt) ? cachedAt : 0);

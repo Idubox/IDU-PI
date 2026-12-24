@@ -61,6 +61,14 @@ test("the check reads only the accounts that answer for free, and keeps the last
 		const broken = [source("commandcode", { ...reading("commandcode", {}), unknownReason: "sin red" })];
 		assert.equal((await readHarnessQuota("commandcode", { cachePath, now: NOW + 3_600_000, sources: broken }))?.meters.plan.windows.week.remainingPercent, 40);
 		assert.equal(await readHarnessQuota("opencode", { cachePath, now: NOW, sources }), null);
+
+		// Claude answers over HTTPS, and only so: its other way starts the CLI.
+		let free: QuotaSnapshot | null = null;
+		const claude: QuotaSource = { ...source("claude", reading("claude", { plan: [99, at(40)] })), readFree: async () => free };
+		assert.equal(await readHarnessQuota("claude", { cachePath, now: NOW, sources: [claude] }), null);
+		free = reading("claude", { plan: [0, at(40)] });
+		assert.equal((await readHarnessQuota("claude", { cachePath, now: NOW, sources: [claude] }))?.meters.plan.windows.week.remainingPercent, 0);
+		assert.equal(asked.includes("claude"), false);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -156,8 +164,14 @@ test("delegate leaves a spent account before starting it, and says so", () => {
 		const [record] = records();
 		assert.deepEqual([record.request.profile, record.profile.model, /^audit-5 → audit-1/.test(record.fallback), /-audit-1-/.test(record.runId)], ["audit-1", GEMINI.model, true, true]);
 
-		assert.doesNotMatch(run("--session", "mia"), /audit-5 → audit-1/, "a session stays with its CLI");
-		assert.doesNotMatch(run("--no-rules"), /audit-5 → audit-1/);
+		const before = records().length;
+		for (const how of [["--session", "mia"], ["--parent", "otra"]]) {
+			const said = run(...how);
+			assert.match(said, /Sin agente disponible: la cuenta opencode-go:default está bloqueada.*solo puede seguir en "audit-5"/, `${how[0]}: nobody takes its place, and it does not start spent`);
+			assert.doesNotMatch(said, /audit-5 → audit-1/, "a session stays with its CLI");
+		}
+		assert.equal(records().length, before, "refused before anything is written");
+		assert.doesNotMatch(run("--session", "mia", "--no-rules"), /Sin agente disponible|audit-5 → audit-1/, "the user may still insist");
 	} finally {
 		rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
 	}
