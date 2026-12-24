@@ -25,10 +25,38 @@ Las cifras recuperables son máximos y en parte se solapan: no se suman.
 | Repetir la suite completa dentro de un turno | 7.382 s | hasta 5.176 s | Hecho: `test` acepta `files` |
 | Enterarse tarde de que un agente terminó (mediana 17 s, p95 137 s) | 3.174 s | hasta 1.917 s, los que se fueron esperando a otro agente | Hecho: la espera termina con cualquier novedad |
 | Peticiones al modelo que solo causó una espera (289) | 1.609 s y 20,8 USD equivalentes | unos 700 s y 12 USD: 230 no traían nada nuevo | Hecho: en Claude una espera dura hasta 5 min |
-| Un agente que acabó de escribir y no cerró hasta el límite de 1 h | 2.212 s | 2.212 s, un solo caso | Sin causa conocida |
+| Agentes de OpenCode que acabaron y siguieron abiertos | 17.287 s en 22 de 788 sesiones | hasta 17.287 s, sin contar el margen de 20 s o 10 min | Hecho: PODA los cierra; falta verlo en uno real |
 | Primera respuesta más lenta de OpenDesign | 1,8 s más por paso | unos 50 s por ejecución de 30 pasos | Falta un experimento con la misma tarea |
 
 Lo que esperar a un agente tiene de trabajo real no se recupera acelerando la espera: solo con tareas más cortas o en paralelo.
+
+## En qué se va el tiempo de un agente
+
+417 ejecuciones de OpenCode, en segundos:
+
+| Parte | Mediana | p95 |
+| --- | ---: | ---: |
+| Abrir el proceso hasta su primera señal | 8,9 | 41,0 |
+| Primera respuesta del modelo, por petición | 1,6 | 2,2 |
+| Escribir la respuesta, suma | 345,2 | 1.525,5 |
+| Herramientas, suma | 130,8 | 1.082,8 |
+| · de ellas, compilar | 0 | 194,4 |
+| · de ellas, pruebas | 0 | 481,6 |
+| Cerrar el proceso | 0,25 | 3,47 |
+| Desde que acaba hasta que el orquestador lo recibe | 1,76 | 84,5 |
+| Desde que acaba hasta la siguiente petición del orquestador | 16,6 | 136,7 |
+
+Abrir y cerrar procesos casi no pesa. Pesa lo que el modelo escribe: encargos más cortos y concretos es lo que más acorta un agente.
+
+**Leer y corregir (estimado)**: revisar el trabajo de agentes, 1.172 s y el 30 % de los tokens de esas sesiones; de una prueba fallida a la
+que pasa, 9.024 s de reloj en 17 casos y el 10 %.
+
+**Contexto repetido**: como mucho el 31 % de lo que entró por resultados ya se había leído antes de una compactación. Las 75 lecturas idénticas fueron después
+de una, así que hacían falta. PODA no puede saber si el modelo aún recuerda un archivo, y por eso no recorta nada. Lo que sí cambia:
+`look` busca varias palabras de una vez (`archivo?una|otra`).
+
+**Antes y después**: solo un turno con esperas largas se ha hecho con los cambios anteriores. Una espera de 252,6 s terminó con la respuesta y
+ninguna volvió vacía. Es la conducta buscada, pero un caso no demuestra una mejora: hay que repetir la medida con más turnos.
 
 ## Proveedores y work-3
 
@@ -104,14 +132,13 @@ La tarifa del orquestador se dedujo de los totales que guarda Claude Code. No es
 - Ningún turno registrado (17) mezcla modelos: hoy la tarifa única no distorsiona nada. Los agentes tienen registros y tarifas propios.
 - El problema real es otro: `claude-opus-5-6` no está en las listas de precios de esta máquina, y PODA descarta el costo que da Claude
   porque es el de toda la sesión. Los 17 turnos quedan **sin costo del orquestador**.
-- Antes de la competencia: guardar el total de la sesión que informa Claude y restarle el del turno anterior. Sirve también para
-  turnos con varios modelos, porque ese total ya aplica a cada uno su tarifa.
+- Hecho: PODA guarda el total de la sesión que informa Claude y le resta el del turno anterior. Lo que costó cada uno de esos turnos, en
+  `spend-telemetry.md`.
 
 ## Velocidad en el aprendizaje, solo en sombra
 
-PODA ya guarda la duración, los tokens y el agente. Falta un dato que no se puede reconstruir en todas las CLI: cuánto tiempo estuvo el
-orquestador detenido por esa ejecución. `idu_do` lo sabe sin preguntar a nadie. Con él se puede distinguir una tarea que bloquea, donde la
-velocidad importa, de una en paralelo, donde pesa más la calidad. No se ha implementado ni cambia ninguna elección.
+PODA guarda ahora cuánto tiempo estuvo el orquestador detenido por cada ejecución (`waited`). Con eso se distingue una tarea que bloquea,
+donde la velocidad importa, de una en paralelo, donde pesa más la calidad. No cambia ninguna elección. Datos en `adaptive-learning.md`.
 
 ## Carpetas temporales
 
