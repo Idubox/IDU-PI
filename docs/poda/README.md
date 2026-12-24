@@ -1,11 +1,12 @@
 # Índice de la documentación de PODA
 
-Empieza por `cierre-795.md` (dónde estamos) y `pending-work.md` (qué falta).
+Para usar PODA en un proyecto: `guia-de-uso.md`. Para seguir su desarrollo: `cierre-795.md` (dónde estamos) y `pending-work.md` (qué falta).
 
 ## Estado actual
 
 | Documento | Qué responde |
 | --- | --- |
+| [guia-de-uso.md](guia-de-uso.md) | Empezar en un proyecto, editar agentes, cambiar de orquestador, retomar, quitar Gentle AI y Engram |
 | [cierre-795.md](cierre-795.md) | Issue #795 punto por punto, pruebas, costos, plan de pruebas reales y veredicto |
 | [pending-work.md](pending-work.md) | Lo que queda por hacer |
 | [comparator.md](comparator.md) | ¿Directo, delegar o abstenerse? Cómo se usa el comparador, qué dice y qué aísla cada CLI |

@@ -10,6 +10,8 @@ Al día del 2026-12-24. Cada uno se aborda por separado y ninguno está empezado
 | Issue #834 | Hecho: las solicitudes limpias de Pi se validan con listas de lo permitido, con una ejecución real correcta en formato de chat. Falta fusionarlo. Límites conocidos, abajo. |
 | Issue #795 | Comparador terminado (`comparator.md`); elección aprendida y consejo de auditoría en sombra (`adaptive-learning.md`). Punto por punto en `cierre-795.md`. Falta tu revisión. |
 | OpenCode Go | La cuenta funciona, pero agotó su límite mensual y se renueva hacia el 2027-01-05. Entonces: `idu-pi fleet set-agent work-1 --fleet critico --harness opencode --model opencode-go/deepseek-v4.1-flash --effort max`. No hace falta quitar a nadie antes de probarlo. |
+| Editar agentes desde `/agentes` | Hecho y probado con una flota temporal y el comando real de IDU-PI. Falta verlo en tu uso. Un agente no tiene instrucciones propias guardadas: van en cada encargo. |
+| Antigravity como orquestador | Falta una prueba real en la que revise el trabajo de un agente que escribe. |
 | Competencia | Diseño y consumo estimado en `competition-design.md`. No ejecutarla sin autorización. |
 | OpenClaw, DeepSeek dsh y Context7 | En pausa por decisión del usuario. |
 | Actualizaciones del PC | Preparadas; las aplica el usuario con PODA cerrado. |

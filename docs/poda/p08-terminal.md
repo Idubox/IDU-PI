@@ -9,7 +9,8 @@ The first screen is a conversation with the **orchestrator**: a CLI, a model and
 
 - **Alt+T** or `/terminal` picks the CLI of the ten that idu-pi knows (claude, opencode, codex, pi, gentle-shell, kimi, qwen,
   antigravity, commandcode, mcode), with a mark for those that are installed. **Alt+M** or `/modelo` picks the model, or takes the one you
-  type. **Shift+Tab** or `/esfuerzo` cycles the effort. `/agentes` takes the CLI, model and effort of a fleet slot (Ctrl+O).
+  type. **Shift+Tab** or `/esfuerzo` cycles the effort. `/agentes` lists the fleet: Enter on an agent opens all that can be done
+  with it (write to it, use it as orchestrator, model, effort, function, CLI, permissions), Esc goes back one list.
 - Choosing a CLI opens a **stock/clean session**: no user MCP servers, user skills, user plugins, user hooks, user slash commands, or personal memory. Where a CLI cannot strip harmless built-in/internal helpers (such as `codex`, `mcode`, `commandcode`, or `antigravity`), those stock internal tools are allowed alongside `idu_do`. A change of model or effort keeps the session.
 - **All 10 CLIs (`claude`, `opencode`, `pi`, `gentle-shell`, `codex`, `mcode`, `commandcode`, `antigravity`, `kimi`, `qwen`) are supported.** Each recipe was measured with a local fake endpoint (no API spend):
 

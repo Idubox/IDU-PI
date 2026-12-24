@@ -93,7 +93,10 @@ Cómo está comprobado: **S** simulación o prueba local, **H** registros histó
 
 | Qué | Resultado |
 | --- | --- |
-| `pnpm test` (compila y corre `scripts/run-tests-isolated.mjs`), código final | **2.172 pruebas: 2.099 bien, 0 fallos, 73 omitidas**, 271 s |
+| `pnpm test` (compila y corre `scripts/run-tests-isolated.mjs`), código final | **2.179 pruebas: 2.106 bien, 0 fallos, 73 omitidas**, 258 s |
+| Primera corrida de la CI del PR #857 | Fallos que en el PC no se ven: dos pruebas exigían la copia de Pi de los pilotos en vez de omitirse, dos simulaban en Linux algo que solo pasa en Windows, y `idu_do test` no admitía en Linux una ruta con `\`. CodeQL señaló dos líneas de los scripts del laboratorio. Corregido |
+| Tras quitar Engram del PC | Una prueba dependía de que el equipo lo tuviera configurado en OpenCode. Ahora usa una configuración propia |
+| Corrida anterior del mismo día | 2.172 pruebas: 2.099 bien, 0 fallos, 73 omitidas |
 | Dos corridas completas anteriores del mismo día | Un fallo cada una, distinto, de la prueba y no del producto, los dos corregidos: el broker que cierra corta la conexión antes de contestar si la máquina está cargada (nunca admite la petición), y una comprobación contaba como suyo cualquier OpenCode abierto en el PC |
 | Corrida anterior, sobre `303ea56` | 2.167 pruebas: 2.094 bien, 0 fallos, 73 omitidas |
 | Entorno | Node 26.14.0, Windows 11, Git 2.45.1 |
@@ -120,6 +123,7 @@ comprobar antes de arrancarlo y pone a otro o se niega, así que no gasta. Las p
 
 | | Antes | Ahora |
 | --- | --- | --- |
+| Enter sobre un agente en `/agentes` | Solo le escribía; editarlo pedía saberse Ctrl+G | Abre todo lo que se puede hacer con él, también cambiar su función sin tocar sus permisos. Ver `guia-de-uso.md` |
 | Rol con todos agotados | Arrancaba el primero de la lista | No arranca a nadie y dice por qué |
 | Agente de Antigravity en solo lectura | Colgado hasta 11 min | Contesta sin la herramienta (real) |
 | Prueba colgada | 10 min sin saber cuál | Nombre a los 4 min; corte a los 9 |
