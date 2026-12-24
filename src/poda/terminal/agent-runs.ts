@@ -158,6 +158,7 @@ export function describeRun(run: AgentRun<unknown>, now: number, full: boolean):
 	const actions = actionsOf(activity).slice(-LAST_ACTIONS).map(short);
 	return [
 		`${head} · last activity ${shortDuration(idleMs)} ago${tokens}`,
+		...(glance?.instead ? [`${glance.instead.slot} (${glance.instead.who}) works in the place of ${run.slot}`] : []),
 		...(full ? [actions.length ? `last actions: ${actions.join(" · ")}` : "last actions: none seen yet"] : []),
 		...(run.stopping ? [] : runWarnings({ idleMs, activity })),
 	].join("\n");

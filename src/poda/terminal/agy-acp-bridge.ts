@@ -389,7 +389,7 @@ async function main(): Promise<void> {
 		const trimmed = line.trim();
 		if (!trimmed) return;
 		let msg: {
-			id?: number;
+			id?: number | string;
 			method?: string;
 			params?: Record<string, unknown>;
 			result?: unknown;
@@ -411,14 +411,17 @@ async function main(): Promise<void> {
 		}
 
 		// Handle permission requests defensively even with --dangerously-skip-permissions
-		if (typeof msg.id === "number" && msg.method === "session/request_permission") {
+		if (msg.id !== undefined && msg.method === "session/request_permission") {
 			const options = Array.isArray(msg.params?.options) ? (msg.params!.options as Array<{ optionId?: string; kind?: string }>) : [];
 			const toolCall = msg.params?.toolCall as { kind?: string; title?: string } | undefined;
-			const isWriteLike = toolCall?.kind === "edit" || toolCall?.kind === "execute" || toolCall?.kind === "delete";
-			if (opts.mode === "plan" && isWriteLike) {
-				if (acpProc.stdin.writable) {
-					acpProc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { outcome: { outcome: "cancelled" } } })}\n`);
-				}
+			// What does not say that it only reads is taken as if it wrote.
+			const onlyReads = ["read", "search", "fetch", "think"].includes(toolCall?.kind ?? "");
+			if (opts.mode === "plan" && !onlyReads) {
+				// "cancelled" says that the whole turn was: agy then waits for an end that never comes. A refusal, or an error when
+				// none is offered, lets it go on without the tool.
+				const refusal = options.find((o) => o.kind === "reject_once" && o.optionId) ?? options.find((o) => o.kind === "reject_always" && o.optionId);
+				const answer = refusal ? { result: { outcome: { outcome: "selected", optionId: refusal.optionId } } } : { error: { code: -32000, message: "This agent only reads: not allowed." } };
+				if (acpProc.stdin.writable) acpProc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, ...answer })}\n`);
 				return;
 			}
 			const preferred = options.find((o) => o.kind === "allow_always") ?? options.find((o) => o.kind === "allow_once") ?? options[0];
@@ -426,6 +429,12 @@ async function main(): Promise<void> {
 				? { jsonrpc: "2.0", id: msg.id, result: { outcome: { outcome: "selected", optionId: preferred.optionId } } }
 				: { jsonrpc: "2.0", id: msg.id, result: { outcome: { outcome: "cancelled" } } };
 			if (acpProc.stdin.writable) acpProc.stdin.write(`${JSON.stringify(response)}\n`);
+			return;
+		}
+
+		// Any other request is one this client never offered: without an answer agy would wait for it for ever.
+		if (msg.id !== undefined && msg.method) {
+			if (acpProc.stdin.writable) acpProc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: `Not supported: ${msg.method}` } })}\n`);
 			return;
 		}
 

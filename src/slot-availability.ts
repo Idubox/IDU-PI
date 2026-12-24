@@ -50,6 +50,11 @@ export async function accountQuota(profile: IduProfile): Promise<QuotaSnapshot |
 	return source ? readHarnessQuota(source) : null;
 }
 
+/** The user set this agent aside; known without asking anybody. */
+export function pauseProblem(profile: IduProfile): SlotProblem | null {
+	return typeof profile.paused === "string" && profile.paused.trim() ? { reason: `en pausa: ${profile.paused.trim()}`, blocks: true } : null;
+}
+
 /** Why a slot should not take a run now: its account is blocked, its CLI is quarantined or its quota is gone. */
 export async function slotProblem(
 	profileName: string,
@@ -57,6 +62,8 @@ export async function slotProblem(
 	cliVersion: () => string | undefined,
 	readQuota: (profile: IduProfile) => Promise<QuotaSnapshot | null> = accountQuota,
 ): Promise<SlotProblem | null> {
+	const paused = pauseProblem(profile);
+	if (paused) return paused;
 	// Asking a CLI for its version starts it, so only when one of its versions is quarantined.
 	const harness = profile.harness.trim().toLowerCase();
 	const quarantined = Object.values(loadRemediations().doc.versionQuarantines).some((q) => q.harness === harness && quarantineStands(q));

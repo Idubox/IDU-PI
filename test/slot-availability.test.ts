@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
-import { chooseAvailableSlot, quotaProblem, type SlotProblem } from "../src/slot-availability.js";
+import { chooseAvailableSlot, quotaProblem, slotProblem, type SlotProblem } from "../src/slot-availability.js";
 import { readHarnessQuota, type QuotaSource } from "../src/quota.js";
 import type { IduProfile, QuotaSnapshot } from "../src/types.js";
 
@@ -92,6 +92,16 @@ test("a blocked slot hands its run to the next one of the same role that may see
 	assert.match(none.refusal!, /audit-5 sin cuota.*--no-rules/);
 	const last = await choose(profiles, "audit-5", { "audit-5": false, "audit-4": false, "audit-6": true });
 	assert.deepEqual([last.profileName, last.fallback, last.refusal], ["audit-5", undefined, undefined], "nobody is better, so it goes ahead");
+});
+
+test("a paused slot takes no work, its run goes to the next one, and it comes back as it was", async () => {
+	const paused = { ...GEMINI, paused: "no contesta" };
+	const unread = async () => null;
+	assert.deepEqual(await slotProblem("audit-2", paused, () => undefined, unread), { reason: "en pausa: no contesta", blocks: true });
+	assert.equal(await slotProblem("audit-2", { ...paused, paused: "" }, () => undefined, unread), null);
+	const profiles = { "audit-2": paused, "audit-3": GEMINI };
+	const choice = await chooseAvailableSlot({ profiles, profileName: "audit-2", problemOf: (name, profile) => slotProblem(name, profile, () => undefined, unread) });
+	assert.deepEqual([choice.profileName, choice.fallback], ["audit-3", "audit-2 → audit-3: en pausa: no contesta"]);
 });
 
 test("a misspelled slot is skipped and does not cancel the change for the rest of the fleet", async () => {

@@ -17,7 +17,7 @@ import { redactSecretsInText } from "../../security-scan.js";
 import { extractCleanSummary } from "../../summary.js";
 import { extractUsage } from "../../usage.js";
 import { routeFleetByTier } from "../../tier-routing.js";
-import { accountQuota, quotaSource, slotProblem } from "../../slot-availability.js";
+import { accountQuota, pauseProblem, quotaSource, slotProblem } from "../../slot-availability.js";
 import { resolveDelegationSlot } from "../../fleets.js";
 import { listWorkerMcpOffer, resolveWorkerMcpLaunch, takesExtraMcps } from "../../worker-capsule.js";
 import { MEMORIA_PI_TOOLS, MEMORIA_SERVER, memoriaAvailable, memoriaLaunch, withMemoria } from "../memory/memoria-launch.js";
@@ -99,6 +99,8 @@ export interface PodaAgentGlance {
 	readonly activity: readonly string[];
 	/** What it has used so far, when its CLI says so while it works. */
 	readonly tokens: PodaAgentReply["tokens"];
+	/** The agent that really works, when idu-pi put another in the place of the one asked for. */
+	readonly instead?: { readonly slot: string; readonly who: string };
 }
 
 /** The armario tool a clean agent carries, to ask for more while it works. */
@@ -419,6 +421,11 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 						profiles = Object.entries(resolveEffectiveFleet({ workingDir }).config.profiles);
 					} catch {
 						return;
+					}
+					// Before any reading, which may take longer than whoever asks waits.
+					for (const [slot, profile] of profiles) {
+						const paused = pauseProblem(profile);
+						if (paused) problems.set(slot, paused);
 					}
 					// Each account is read once, one after the other, so that the readings do not overwrite each other in idu-pi's cache,
 					// and a reading that failed is not tried again for every slot of the same account.
@@ -787,7 +794,9 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 					} catch {
 						// Only what the record says.
 					}
-					return { lastActivityAt: Number.isFinite(written) ? written : null, activity: runActivity(read.log, GLANCE_ACTIVITY), tokens: tokensIn(read) };
+					const { profile, request } = read.record;
+					const instead = request?.profile && request.profile !== slot ? { slot: request.profile, who: [profile.harness, [profile.provider, profile.model].filter(Boolean).join("/")].filter(Boolean).join(" · ") } : null;
+					return { lastActivityAt: Number.isFinite(written) ? written : null, activity: runActivity(read.log, GLANCE_ACTIVITY), tokens: tokensIn(read), ...(instead ? { instead } : {}) };
 				},
 				retryStop: async () => {
 					const outcome = await stop(true);

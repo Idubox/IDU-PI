@@ -21,6 +21,8 @@ export interface IduProfile {
 	hardCapMs?: number;
 	startupGraceMs?: number;
 	streams?: boolean;
+	/** Why the slot takes no work for now. It keeps everything else; removing this brings it back. */
+	paused?: string;
 }
 
 export interface CliDefinition {

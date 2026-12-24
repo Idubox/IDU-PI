@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { agentRun, describeRun } from "../src/poda/terminal/agent-runs.js";
 import type { PodaAgentCall, PodaAgentInfo, PodaAgentPort, PodaAgentReply } from "../src/poda/terminal/agents.js";
 import { callDelegateTool, type DelegateToolOptions } from "../src/poda/terminal/delegate-server.js";
 import { wordHashes, type PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
@@ -78,6 +79,15 @@ test("foresight: the answer says the run and what idu-pi changed on the way for 
 		{ kind: "run", asked: "explore", slot: "explore-1", runId: "IDU-run-1", ranSlot: "explore-3", labels: ["rerouted"], parent: "poda-terminal:t:1", words: wordHashes(["mira", "ramas", "clave", "password"]) },
 	);
 	assert.doesNotMatch(JSON.stringify(record), /mira las ramas|hunter22|summer2026/, "neither the request nor what a secret word announces is kept");
+});
+
+test("foresight: while a substitute works, what is said of the run names it", () => {
+	const run = agentRun({ id: "explore-1-abc", slot: "explore-1", who: "opencode · m", writes: false, result: new Promise<never>(() => {}) });
+	const glance = { lastActivityAt: Date.now(), activity: [], tokens: { input: null, output: null } };
+	run.call = { cancel: () => {}, done: new Promise(() => {}), glance: () => ({ ...glance, instead: { slot: "explore-3", who: "commandcode · x/y" } }) };
+	assert.match(describeRun(run, Date.now(), false), /\nexplore-3 \(commandcode · x\/y\) works in the place of explore-1$/);
+	run.call = { ...run.call, glance: () => glance };
+	assert.doesNotMatch(describeRun(run, Date.now(), false), /in the place of/);
 });
 
 test("foresight: the same request to agents that read, twice in a turn, starts one agent; sent once more, it goes", async () => {
