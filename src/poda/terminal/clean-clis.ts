@@ -5,7 +5,7 @@
  * `idu_do` alone, without the user's instructions, skills, plugins or MCP servers, is here. The CLI keeps its own system prompt, which
  * says nothing about the user.
  */
-import { existsSync, lstatSync, linkSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { getIduHome } from "../../config-defaults.js";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -370,6 +370,9 @@ export function commandcodeCleanLaunch(params: CleanRecipeParams): CleanLaunch {
 	};
 }
 
+/** agy's own tools that change something or start agents: an orchestrator does both through `idu_do`. A regular expression of whole names. */
+export const AGY_OWN_TOOLS = "run_command|write_file|edit_file|.*subagent.*";
+
 /**
  * antigravity: launches `agy acp --stdio` through PODA's local ACP bridge with isolated
  * `--gemini-dir` (only auth directories junctioned), isolated `--app-data-dir`,
@@ -387,6 +390,18 @@ export function antigravityCleanLaunch(params: CleanRecipeParams): CleanLaunch {
 	for (const authFile of ["antigravity-unified-session", "oauth_creds.json", "google_accounts.json"]) {
 		linkFileWithoutReading(join(home, ".gemini", authFile), join(geminiDir, authFile));
 	}
+	// agy cannot be opened without its own tools. The ones that act or start agents are denied before they run, and the refusal says
+	// what to use: without it, asked for "an agent", agy starts one of its own (measured with agy 1.6.4). It costs no text in the prompt.
+	const configDir = join(geminiDir, "config");
+	mkdirSync(configDir, { recursive: true });
+	// Written only when it changes: another turn of agy may be reading them.
+	const write = (name: string, value: object): void => {
+		const path = join(configDir, name);
+		const text = JSON.stringify(value);
+		if (!existsSync(path) || readFileSync(path, "utf8") !== text) writeFileSync(path, text);
+	};
+	write("poda-denied.json", { decision: "deny", reason: "In this session only the idu_do tool acts: `look` shows the project, `need` with `agent` sends the work to an agent, `action` edits or tests." });
+	write("hooks.json", { poda: { PreToolUse: [{ matcher: AGY_OWN_TOOLS, hooks: [{ type: "command", command: `${process.platform === "win32" ? "type" : "cat"} poda-denied.json`, timeout: 5 }] }] } });
 	const bridgePath = join(dirname(params.serverPath), "agy-acp-bridge.js");
 	const model = params.model && params.model !== "auto" ? params.model : null;
 	const effort = params.effort && params.effort !== "auto" ? params.effort : null;
@@ -415,12 +430,9 @@ export function antigravityCleanLaunch(params: CleanRecipeParams): CleanLaunch {
 			"idu_do",
 			"call_mcp_tool",
 			"read_file",
-			"run_command",
 			"manage_task",
 			"send_message",
 			"schedule",
-			"write_file",
-			"edit_file",
 			"generate_image",
 			"search_web",
 			"ask_question",
