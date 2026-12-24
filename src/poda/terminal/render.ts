@@ -60,6 +60,7 @@ export interface PodaPicker {
 		| "agent-effort"
 		| "agent-harness"
 		| "agent-permissions"
+		| "agent-role"
 		| "fleet-list"
 		| "fleet-actions"
 		| "fleet-tier"

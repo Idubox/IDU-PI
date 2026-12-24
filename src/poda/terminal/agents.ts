@@ -11,7 +11,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadIduConfig } from "../../config.js";
-import { inferProfileRole, listFleets, resolveEffectiveFleet } from "../../fleets.js";
+import { inferProfileRole, listFleets, resolveEffectiveFleet, ROLE_SLOT_DEFAULTS } from "../../fleets.js";
 import { CrossCliProcessManager, isSafeLogPath, RunStartCancelledError } from "../../process-manager.js";
 import { redactSecretsInText } from "../../security-scan.js";
 import { extractCleanSummary } from "../../summary.js";
@@ -154,8 +154,11 @@ export interface PodaAgentPort {
 	/** The profile that idu-pi would really run for this task: it may route it to another fleet, where the same slot has other permissions. */
 	/** Gives a slot of the project's fleet another model, the way `idu-pi fleet set-agent` does. Runs already started keep theirs. */
 	setModel?(params: { readonly slot: string; readonly model: string; readonly workingDir: string; readonly previous: string }): Promise<{ readonly ok: boolean; readonly message: string }>;
-	/** Updates any configurable field of a slot through `idu-pi fleet set-agent` (model, effort, harness, permissions). */
-	configureAgent?(params: { readonly slot: string; readonly workingDir: string; readonly model?: string; readonly effort?: string; readonly harness?: string; readonly permissions?: string }): Promise<{ readonly ok: boolean; readonly message: string }>;
+	/**
+	 * Updates any configurable field of a slot through `idu-pi fleet set-agent` (model, effort, harness, permissions, role).
+	 * A new role gives the slot a name of that role, told in `slot`, and keeps the permissions it had.
+	 */
+	configureAgent?(params: { readonly slot: string; readonly workingDir: string; readonly model?: string; readonly effort?: string; readonly harness?: string; readonly permissions?: string; readonly role?: string; /** The agent as the user saw it: if the name is now of another one, nothing changes. */ readonly seen?: Pick<PodaAgentInfo, "harness" | "model" | "canWrite"> }): Promise<{ readonly ok: boolean; readonly message: string; readonly slot?: string }>;
 	/** Lists named fleets and which one is active in this folder. */
 	fleets?(workingDir: string): { readonly active: string; readonly source: string; readonly items: readonly { readonly name: string; readonly count: number; readonly tier: string | null; readonly active: boolean }[] };
 	/** Switches the active fleet globally, binds one to this project, or unbinds the project. */
@@ -329,16 +332,25 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 					done(error ? { ok: false, message: said || error.message } : { ok: true, message: said });
 				});
 			}),
-		configureAgent: ({ slot, workingDir, model, effort, harness, permissions }) =>
+		configureAgent: ({ slot, workingDir, model, effort, harness, permissions, role, seen }) =>
 			new Promise((done) => {
 				if (!/^\w[\w.-]*$/.test(slot)) return done({ ok: false, message: "nombre de agente inválido" });
 				if (model && (!/^\w[\w.:/#@+-]*$/.test(model) || model.length > 200)) return done({ ok: false, message: "ese nombre de modelo no es válido" });
 				if (effort && !/^(off|minimal|low|medium|high|xhigh|max|default)$/.test(effort)) return done({ ok: false, message: "nivel de esfuerzo inválido" });
 				if (harness && !/^[a-z][\w-]*$/i.test(harness)) return done({ ok: false, message: "CLI inválida" });
 				if (permissions && permissions !== "read-only" && permissions !== "workspace") return done({ ok: false, message: "permisos inválidos" });
+				if (role && !Object.hasOwn(ROLE_SLOT_DEFAULTS, role)) return done({ ok: false, message: "función desconocida" });
 				let fleet: string;
+				let keeps: string | undefined;
 				try {
-					fleet = resolveEffectiveFleet({ workingDir }).fleetName;
+					const effective = resolveEffectiveFleet({ workingDir });
+					fleet = effective.fleetName;
+					const profile = effective.config.profiles[slot];
+					const uses = [profile?.provider, profile?.model].filter(Boolean).join("/") || "modelo por defecto";
+					if (seen && (profile?.harness !== seen.harness || uses !== seen.model || (profile.permissions === "workspace") !== seen.canWrite)) {
+						return done({ ok: false, message: `la flota cambió desde que se abrió la lista y ${slot} ya no es el que viste; usa /recargar y vuelve a abrir /agentes` });
+					}
+					if (role) keeps = profile?.permissions === "workspace" ? "workspace" : "read-only";
 				} catch (err) {
 					return done({ ok: false, message: err instanceof Error ? err.message : String(err) });
 				}
@@ -347,10 +359,13 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 				if (model) args.push("--model", model);
 				if (effort) args.push("--effort", effort);
 				if (harness) args.push("--harness", harness);
-				if (permissions) args.push("--permissions", permissions);
+				if (role) args.push("--role", role, "--rename");
+				const allowed = permissions ?? keeps;
+				if (allowed) args.push("--permissions", allowed);
 				execFile(process.execPath, args, { cwd: workingDir, encoding: "utf8", windowsHide: true, timeout: 60_000 }, (error, stdout, stderr) => {
 					const said = `${stderr || ""}\n${stdout || ""}`.trim().split("\n").filter(Boolean).at(-1) ?? "";
-					done(error ? { ok: false, message: said || error.message } : { ok: true, message: said });
+					const saved = /^Actualizado "([^"]+)"/m.exec(stdout || "")?.[1];
+					done(error ? { ok: false, message: said || error.message } : { ok: true, message: said, ...(saved ? { slot: saved } : {}) });
 				});
 			}),
 		fleets: (workingDir) => {

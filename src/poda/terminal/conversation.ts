@@ -10,7 +10,7 @@ import { runSigns, shortDuration } from "./agent-runs.js";
 import { claudeLiveMessagesEnabled, PODA_LIVE_MESSAGES_ENV, PodaTurnOutbox, type PodaHeldMessage, saveClaudeLiveMessagesPreference } from "./user-inbox.js";
 import { adviceSummary } from "./advice.js";
 import { podaCodeHash, podaScreenBuild, type PodaTurnBuild } from "./build-info.js";
-import { correctedRun, LATELY_DAYS, learningSummary, readPodaDelegations } from "./learning.js";
+import { correctedRun, LATELY_DAYS, learningSummary, readPodaDelegations, roleOf } from "./learning.js";
 import { resultsSummary } from "./results.js";
 import { taskDetail, tasksSummary } from "./task-view.js";
 import { turnComparison } from "./turn-compare.js";
@@ -18,6 +18,7 @@ import { readArmario, type ArmarioRecord } from "./armario.js";
 import { listArmarioInstructions } from "./armario-broker.js";
 import { mochilaSummary, readMochila, removeMochilaItem, userMessageSources } from "./mochila.js";
 import { getIduHome } from "../../config-defaults.js";
+import { nextAvailableSlotName, ROLE_SLOT_DEFAULTS } from "../../fleets.js";
 import { redactSecretsInText } from "../../security-scan.js";
 import { needHash, outcomeOf, podaHistoryDays, sessionKey, type PodaDelegationLedger, type PodaDelegationRecord, type PodaSessionTotal, type PodaTurnRecord } from "./delegations.js";
 import { isCorrection, turnLink } from "./intent.js";
@@ -41,6 +42,19 @@ import { estimateTurnCostUsd } from "./model-catalog.js";
 import { approveTest, approvedScripts, isManosOn, readPackageScripts, setManos } from "./manos.js";
 import { accountOfOrchestrator, freshQuotaReading, limitAccountOf, limitsPathFor, QUOTA_ACCOUNTS, QUOTA_LIST_TIMEOUT_MS, quotaLimitsReport, updateQuotaLimit, type PodaQuotaReading, type QuotaReaderDeps } from "./limits.js";
 import { editorSelectionFromPoints, selectedText, type PodaChatEntry, type PodaChatState, type PodaHeldState, type PodaHitAction, type PodaLayout, type PodaMenu, type PodaPaneName, type PodaPicker, type PodaPickerItem, type PodaPoint, type PodaProgress, type PodaSelection } from "./render.js";
+
+/** Where Esc goes from a list opened from another one; the rest close. */
+const PICKER_PARENT: { readonly [kind in PodaPicker["kind"]]?: PodaPicker["kind"] } = {
+	"agent-actions": "fleet",
+	"agent-model": "agent-actions",
+	"agent-effort": "agent-actions",
+	"agent-role": "agent-actions",
+	"agent-harness": "agent-actions",
+	"agent-permissions": "agent-actions",
+	"fleet-list": "fleet",
+	"fleet-actions": "fleet-list",
+	"fleet-tier": "fleet-actions",
+};
 
 export interface PodaConversationKey {
 	readonly name?: string;
@@ -185,7 +199,7 @@ export const PODA_COMMANDS: readonly (readonly [string, string])[] = [
 	["/terminal", "Cambiar CLI del orquestador"],
 	["/modelo", "Elegir modelo"],
 	["/esfuerzo", "Ajustar esfuerzo"],
-	["/agentes", "Gestionar la flota PODA (agentes, modelo, esfuerzo, CLI, permisos, flotas)"],
+	["/agentes", "Gestionar la flota PODA (agentes, modelo, esfuerzo, función, CLI, permisos, flotas)"],
 	["/flotas", "Cambiar, vincular o configurar nivel de datos de una flota PODA"],
 	["/trabajando", "Agentes que trabajan ahora: abrir su terminal"],
 	["/sugerencias", "Resumen de la sesión y sugerencia de lo próximo (llamada pequeña a haiku)"],
@@ -1236,11 +1250,12 @@ export class PodaConversation {
 			if (!agent) return;
 			title = `Modelo de ${agent.slot} (${agent.harness})`;
 			filterable = true;
-			hint = "↑↓ mover   Enter elegir   escribe otro modelo y Enter   Esc cerrar";
+			hint = "↑↓ mover   Enter elegir   escribe otro modelo y Enter   Esc volver";
 			items = this.agentModelItems(agent, "");
 		} else if (kind === "agent-actions") {
 			const agent = agents.find((candidate) => candidate.slot === this.editingSlot);
 			if (!agent) return;
+			this.modelFromFleet = false;
 			title = `Gestionar ${agent.slot} · ${agent.harness} · ${agent.model}`;
 			hint = "↑↓ mover   Enter elegir   Esc volver";
 			items = [
@@ -1248,6 +1263,7 @@ export class PodaConversation {
 				{ id: "orch", label: "Usar como orquestador", detail: `${agent.harness} · ${agent.model}${agent.effort ? ` · ${agent.effort}` : ""}`, tone: "plain" },
 				{ id: "model", label: "Cambiar modelo", detail: agent.model, tone: "good" },
 				{ id: "effort", label: "Cambiar esfuerzo", detail: agent.effort ?? "default", tone: "plain" },
+				{ id: "role", label: "Cambiar función (rol)", detail: agent.role, tone: "plain" },
 				{ id: "harness", label: "Cambiar CLI / harness", detail: agent.harness, tone: "plain" },
 				{ id: "permissions", label: "Cambiar permisos", detail: agent.canWrite ? "workspace (escribe)" : "read-only (solo lee)", tone: agent.canWrite ? "warn" : "plain" },
 				{ id: "ping", label: "Probar agente (ping real)", detail: "ejecuta un turno corto para verificar compatibilidad", tone: "warn" },
@@ -1284,6 +1300,16 @@ export class PodaConversation {
 				{ id: "read-only", label: "read-only", detail: `solo lectura${!agent.canWrite ? " · ✓ actual" : ""}`, tone: !agent.canWrite ? "good" : "plain" },
 				{ id: "workspace", label: "workspace", detail: `puede editar archivos${agent.canWrite ? " · ✓ actual" : ""}`, tone: agent.canWrite ? "warn" : "plain" },
 			];
+		} else if (kind === "agent-role") {
+			const agent = agents.find((candidate) => candidate.slot === this.editingSlot);
+			if (!agent) return;
+			title = `Función de ${agent.slot} · conserva sus permisos (${agent.canWrite ? "escribe" : "solo lee"})`;
+			hint = "↑↓ mover   Enter elegir   Esc volver";
+			const taken = Object.fromEntries(agents.map(({ slot, harness }) => [slot, { harness }]));
+			items = Object.values(ROLE_SLOT_DEFAULTS).map(({ role, prefix, concept }) => {
+				const current = roleOf(agent.slot) === prefix;
+				return { id: role, label: role, detail: `${current ? "✓ actual" : `pasa a llamarse ${nextAvailableSlotName(role, taken)}`} · ${concept}`, tone: current ? "good" : "plain" };
+			});
 		} else if (kind === "fleet-list") {
 			if (!this.deps.agents.fleets) return this.say("system", "Este PODA no expone la gestión de flotas.");
 			const listed = this.deps.agents.fleets(this.deps.workingDir);
@@ -1322,10 +1348,12 @@ export class PodaConversation {
 				{ id: "none", label: "none", detail: "quitar restricción de nivel", tone: "dim" },
 			];
 		} else {
+			this.pickerRoot = "fleet";
 			title = `Flota PODA · ${agents.length} agentes`;
 			filterable = true;
-			hint = "↑↓ mover   Enter escribir   Ctrl+G gestionar   Ctrl+E modelo   Ctrl+F flotas   Ctrl+O orquestador   Esc cerrar";
+			hint = "↑↓ mover   Enter abrir: escribirle, modelo, función…   escribe para buscar   Esc cerrar";
 			items = this.fleetItems(agents, "");
+			if (keepIndex) index = Math.max(0, items.findIndex((item) => item.id === this.editingSlot));
 		}
 		this.host.setChat({ picker: { kind, title, items, index, query: "", hint, filterable }, menu: null });
 	}
@@ -1333,18 +1361,21 @@ export class PodaConversation {
 	/** The slot/fleet being configured, and the one whose change is being saved. */
 	private editingSlot: string | null = null;
 	private editingFleet: string | null = null;
+	/** Where the lists of agents and fleets were entered, and whether the models came straight from the fleet: Esc goes back the same way. */
+	private pickerRoot: PodaPicker["kind"] = "fleet";
+	private modelFromFleet = false;
 	private changingModel: string | null = null;
 
-	private configureSlot(slot: string | null, patch: { readonly effort?: string; readonly harness?: string; readonly permissions?: string }): void {
+	private configureSlot(slot: string | null, patch: { readonly effort?: string; readonly harness?: string; readonly permissions?: string; readonly role?: string }): void {
 		const agent = this.chat.agents.find((candidate) => candidate.slot === slot);
 		if (!agent) return;
 		const run = this.deps.agents.configureAgent;
 		if (!run) return this.host.notify("Este PODA no permite editar agentes desde aquí.");
 		if (this.changingModel) return this.host.notify(`Espera: todavía estoy cambiando ${this.changingModel}.`);
 		this.changingModel = agent.slot;
-		const summary = [patch.harness && `CLI ${patch.harness}`, patch.effort && `esfuerzo ${patch.effort}`, patch.permissions && `permisos ${patch.permissions}`].filter(Boolean).join(", ");
+		const summary = [patch.harness && `CLI ${patch.harness}`, patch.effort && `esfuerzo ${patch.effort}`, patch.permissions && `permisos ${patch.permissions}`, patch.role && `función ${patch.role}`].filter(Boolean).join(", ");
 		this.say("system", `Actualizando ${agent.slot} (${summary})…`);
-		void run({ slot: agent.slot, workingDir: this.deps.workingDir, ...patch })
+		void run({ slot: agent.slot, workingDir: this.deps.workingDir, ...patch, seen: agent })
 			.finally(() => void (this.changingModel = null))
 			.then((result) => {
 				if (!result.ok) return this.say("error", `No cambié ${agent.slot}: ${result.message}`);
@@ -1353,7 +1384,12 @@ export class PodaConversation {
 				} catch {
 					// Will refresh on /recargar.
 				}
-				this.say("system", `${agent.slot} actualizado (${summary}). Vale desde su próxima delegación.`);
+				const renamed = result.slot && result.slot !== agent.slot ? result.slot : null;
+				if (!renamed) return this.say("system", `${agent.slot} actualizado (${summary}). Vale desde su próxima delegación.`);
+				if (this.chat.agent === agent.slot) this.host.setChat({ agent: renamed });
+				const before = roleOf(agent.slot);
+				const orphan = this.chat.agents.some(({ slot }) => roleOf(slot) === before) ? "" : ` Ya no queda ningún agente para @${before}.`;
+				this.say("system", `${agent.slot} ahora es ${renamed} (${summary}), con los mismos permisos: ${agent.canWrite ? "escribe" : "solo lee"}.${orphan}`);
 			})
 			.catch((err) => this.say("error", `No cambié ${agent.slot}: ${message(err)}`));
 	}
@@ -1393,15 +1429,20 @@ export class PodaConversation {
 
 	private fleetItems(agents: readonly PodaAgentInfo[], query: string): PodaPickerItem[] {
 		const q = query.toLowerCase();
-		return agents
+		const rows = agents
 			.filter((agent) => [agent.slot, agent.harness, agent.model, agent.role].join(" ").toLowerCase().includes(q))
-			.map((agent) => ({ id: agent.slot, label: agent.slot, detail: `${agent.harness} · ${agent.model}${agent.effort ? ` · ${agent.effort}` : ""} · ${agent.role} · ${agent.canWrite ? "escribe" : "solo lee"}`, tone: "plain" }));
+			.map((agent): PodaPickerItem => ({ id: agent.slot, label: agent.slot, detail: `${agent.harness} · ${agent.model}${agent.effort ? ` · ${agent.effort}` : ""} · ${agent.role} · ${agent.canWrite ? "escribe" : "solo lee"}`, tone: "plain" }));
+		return q || !this.deps.agents.fleets ? rows : [...rows, { id: "__fleets", label: "Flotas…", detail: "activar otra flota o vincularla a este proyecto", tone: "dim" }];
 	}
 
 	private pressPicker(input: string | undefined, key: PodaConversationKey): void {
 		const picker = this.chat.picker!;
 		const name = key.name ?? "";
-		if (name === "escape") return this.host.setChat({ picker: null });
+		if (name === "escape") {
+			const parent = picker.kind === this.pickerRoot ? undefined : picker.kind === "agent-model" && this.modelFromFleet ? "fleet" : PICKER_PARENT[picker.kind];
+			this.host.setChat({ picker: null });
+			return parent ? this.openPicker(parent, true) : undefined;
+		}
 		if (name === "up" || name === "down") {
 			const count = Math.max(1, picker.items.length);
 			return this.host.setChat({ picker: { ...picker, index: (picker.index + (name === "up" ? -1 : 1) + count) % count } });
@@ -1415,6 +1456,7 @@ export class PodaConversation {
 			const slot = picker.items[picker.index]?.id;
 			if (!slot) return;
 			this.editingSlot = slot;
+			this.modelFromFleet = true;
 			return this.openPicker("agent-model");
 		}
 		if (key.ctrl && name === "g" && picker.kind === "fleet") {
@@ -1470,11 +1512,12 @@ export class PodaConversation {
 			this.setAgentModel(this.editingSlot, id);
 		} else if (picker.kind === "agent-actions") {
 			const agent = this.chat.agents.find((candidate) => candidate.slot === this.editingSlot);
-			if (!agent || id === "back") return this.openPicker("fleet");
+			if (!agent || id === "back") return this.openPicker("fleet", true);
 			if (id === "chat") return void this.sendMessage(agent.slot, "");
 			if (id === "orch") return this.chat.pending ? this.host.notify("Espera a que termine lo que está en marcha.") : this.useAsOrchestrator(agent);
 			if (id === "model") return this.openPicker("agent-model");
 			if (id === "effort") return this.openPicker("agent-effort");
+			if (id === "role") return this.openPicker("agent-role");
 			if (id === "harness") return this.openPicker("agent-harness");
 			if (id === "permissions") return this.openPicker("agent-permissions");
 			if (id === "ping") {
@@ -1491,6 +1534,12 @@ export class PodaConversation {
 			this.configureSlot(this.editingSlot, { harness: id });
 		} else if (picker.kind === "agent-permissions") {
 			this.configureSlot(this.editingSlot, { permissions: id });
+		} else if (picker.kind === "agent-role") {
+			const slot = this.editingSlot ?? "";
+			if (ROLE_SLOT_DEFAULTS[id]?.prefix === roleOf(slot)) return this.host.notify(`${slot} ya tiene esa función.`);
+			// Its name changes too, and the run at work goes by the one it started with.
+			if (this.chat.runs.some((run) => run.slot === slot && isWorking(run))) return this.host.notify(`${slot} está trabajando: cambia su función cuando termine.`);
+			this.configureSlot(slot, { role: id });
 		} else if (picker.kind === "fleet-list") {
 			if (id === "__back") return this.openPicker("fleet");
 			if (id === "__unbind") {
@@ -1531,8 +1580,12 @@ export class PodaConversation {
 			}
 		} else if (picker.kind === "updates" || picker.kind === "update") {
 			this.chooseUpdate(picker.kind, id);
+		} else if (id === "__fleets") {
+			this.openPicker("fleet-list");
 		} else {
-			this.sendMessage(id, "");
+			// Writing to it is the first of its actions: Enter twice.
+			this.editingSlot = id;
+			this.openPicker("agent-actions");
 		}
 	}
 
@@ -1871,6 +1924,7 @@ export class PodaConversation {
 			case "agente":
 				return this.openPicker("fleet");
 			case "flotas":
+				this.pickerRoot = "fleet-list";
 				return this.openPicker("fleet-list");
 			case "principal":
 				this.host.setChat({ agent: null });

@@ -291,7 +291,8 @@ export function nextAvailableSlotName(role: string, profiles: Record<string, Idu
 	const canonicalRole = normalizeRoleLabel(role);
 	const prefix = ROLE_SLOT_DEFAULTS[canonicalRole]?.prefix ?? "agent";
 	let n = 1;
-	while (profiles[`${prefix}-${n}`]) {
+	// Also the names by which a slot with an older name is still found.
+	while (resolveAgentProfile(profiles, `${prefix}-${n}`)) {
 		n++;
 	}
 	return `${prefix}-${n}`;
@@ -1492,6 +1493,10 @@ export function upsertFleetAgent(params: {
 	workingDir?: string;
 	slotName: string;
 	profile: IduProfile;
+	/** The slot this one takes the place of: both changes are one save, so the agent is never there twice nor missing. */
+	replaces?: string;
+	/** The change is of a slot that was there: if another window moved it meanwhile, it is not brought back. */
+	mustExist?: boolean;
 	backup?: boolean;
 }): { fleetName: string; filePath: string; backupPath: string | null; slotName: string; profile: IduProfile } {
 	return withHomeLock(() => {
@@ -1512,6 +1517,21 @@ export function upsertFleetAgent(params: {
 			if (refusal) throw new Error(`No guardé "${params.slotName}" en la flota "${resolved.fleetName}": ${refusal}.`);
 		}
 
+		const kept = { ...(rawOnDisk.profiles ?? {}) };
+		const comesWithIdupi = (slot: string): boolean => rawOnDisk.replaceDefaults !== true && DEFAULT_PROFILES.profiles[slot] !== undefined;
+		if (params.mustExist && !kept[params.slotName] && !comesWithIdupi(params.slotName)) {
+			throw new Error(`"${params.slotName}" ya no está en la flota "${resolved.fleetName}": no cambié nada.`);
+		}
+		if (params.replaces !== undefined && params.replaces !== params.slotName) {
+			if (kept[params.slotName]) throw new Error(`"${params.slotName}" ya existe en la flota "${resolved.fleetName}": no lo reemplacé.`);
+			// Without its entry, a slot that comes with idu-pi would be back with its factory settings.
+			if (comesWithIdupi(params.replaces)) {
+				throw new Error(`"${params.replaces}" viene de fábrica en la flota "${resolved.fleetName}" y volvería a aparecer: usa una flota propia (idu-pi fleet create <nombre>).`);
+			}
+			if (!kept[params.replaces]) throw new Error(`"${params.replaces}" ya no está en el archivo de la flota "${resolved.fleetName}": no cambié nada.`);
+			delete kept[params.replaces];
+		}
+
 		let backupPath: string | null = null;
 		if (params.backup !== false && existsSync(resolved.filePath)) {
 			backupPath = `${resolved.filePath}.bak-${Date.now()}`;
@@ -1521,7 +1541,7 @@ export function upsertFleetAgent(params: {
 		const nextCfg: ProfilesConfig = {
 			...rawOnDisk,
 			profiles: {
-				...(rawOnDisk.profiles ?? {}),
+				...kept,
 				[params.slotName]: params.profile,
 			},
 			updatedAt: new Date().toISOString(),

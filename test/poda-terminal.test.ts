@@ -89,6 +89,9 @@ function harness(options: { readonly registered?: boolean; readonly mission?: Po
 		runs: [] as PodaRunInfo[],
 		setModels: [] as { slot: string; model: string; workingDir: string; previous: string }[],
 		configured: [] as { slot: string; effort?: string; harness?: string; permissions?: string }[],
+		/** What a new role answers; a test says it. */
+		moveTo: (_slot: string, _role: string): { ok: boolean; message: string; slot?: string } => ({ ok: false, message: "no esperado" }),
+		agents: null as readonly PodaAgentInfo[] | null,
 		fleetOps: [] as { name: string; scope: "global" | "bind" | "unbind" }[],
 		tiers: [] as { name: string; tier: string }[],
 		pings: [] as { model: string; harness?: string }[],
@@ -206,12 +209,13 @@ function harness(options: { readonly registered?: boolean; readonly mission?: Po
 			},
 		},
 		agents: {
-			list: () => options.agents ?? AGENTS,
+			list: () => fake.agents ?? options.agents ?? AGENTS,
 			setModel: async (params) => {
 				fake.setModels.push({ ...params });
 				return { ok: true, message: "" };
 			},
 			configureAgent: async (params) => {
+				if (params.role) return fake.moveTo(params.slot, params.role);
 				fake.configured.push({ slot: params.slot, ...(params.effort ? { effort: params.effort } : {}), ...(params.harness ? { harness: params.harness } : {}), ...(params.permissions ? { permissions: params.permissions } : {}) });
 				return { ok: true, message: "ok" };
 			},
@@ -672,10 +676,11 @@ test("PODA terminal: the terminal, the model and the effort are chosen from list
 test("PODA terminal: the fleet list filters, directs messages to an agent or takes its CLI, model and effort as the orchestrator", async () => {
 	const h = harness();
 	await h.say("/agentes");
-	assert.equal(h.chat().picker!.items.length, AGENTS.length);
+	assert.deepEqual(h.chat().picker!.items.map((item) => item.id), [...AGENTS.map((agent) => agent.slot), "__fleets"]);
 	await h.type("deepseek");
 	assert.deepEqual(h.chat().picker!.items.map((item) => item.id), ["work-1", "work-2"]);
 	await h.app.press(undefined, { name: "down" });
+	await h.app.press("\r", { name: "return" });
 	await h.app.press("\r", { name: "return" });
 	assert.equal(h.chat().agent, "work-2");
 	await h.say("/agentes");
@@ -4113,6 +4118,82 @@ test("PODA terminal: /agente and /flotas unify idu-pi fleet management inside PO
 	await h.app.press("\r", { name: "return" });
 	await h.settle();
 	assert.deepEqual(h.fake.tiers, [{ name: "critico", tier: "critico" }]);
+});
+
+test("PODA terminal: Enter on an agent opens all that can be done with it, Esc goes back one list, and a new function keeps its permissions", async () => {
+	const h = harness();
+	const at = () => h.chat().picker!.items[h.chat().picker!.index]!.id;
+	const goTo = async (id: string) => {
+		for (let n = 0; n < 40 && at() !== id; n++) await h.app.press(undefined, { name: "down" });
+		assert.equal(at(), id);
+	};
+	const enter = () => h.app.press("\r", { name: "return" });
+	const esc = () => h.app.press(undefined, { name: "escape" });
+	await h.say("/agentes");
+	assert.match(h.chat().picker!.hint, /Enter abrir/);
+	await goTo("consult-3");
+	await enter();
+	assert.deepEqual([h.chat().picker!.kind, at()], ["agent-actions", "chat"], "writing to it is one more Enter");
+	for (const [id, kind] of [["model", "agent-model"], ["effort", "agent-effort"], ["role", "agent-role"], ["harness", "agent-harness"], ["permissions", "agent-permissions"]] as const) {
+		await goTo(id);
+		await enter();
+		assert.equal(h.chat().picker!.kind, kind);
+		assert.match(h.chat().picker!.hint, /Esc volver/);
+		await esc();
+		assert.equal(h.chat().picker!.kind, "agent-actions");
+	}
+	await esc();
+	assert.deepEqual([h.chat().picker!.kind, at()], ["fleet", "consult-3"], "back on the agent it came from");
+	await goTo("__fleets");
+	await enter();
+	assert.equal(h.chat().picker!.kind, "fleet-list");
+	await esc();
+	assert.equal(h.chat().picker!.kind, "fleet");
+	await esc();
+	assert.equal(h.chat().picker, null);
+	// Straight to the models or to the fleets: Esc goes back the way it came.
+	await h.say("/agentes");
+	await goTo("work-1");
+	await h.app.press("e", { name: "e", ctrl: true });
+	assert.equal(h.chat().picker!.kind, "agent-model");
+	await esc();
+	assert.deepEqual([h.chat().picker!.kind, at()], ["fleet", "work-1"]);
+	await esc();
+	await h.say("/flotas");
+	await enter();
+	assert.equal(h.chat().picker!.kind, "fleet-actions");
+	await esc();
+	assert.equal(h.chat().picker!.kind, "fleet-list");
+	await esc();
+	assert.equal(h.chat().picker, null);
+	assert.deepEqual([h.fake.configured, h.fake.setModels, h.fake.fleetOps, h.sent], [[], [], [], []], "looking around changes nothing");
+
+	// The mouse does the same as Enter.
+	await h.say("/agentes");
+	h.draw();
+	const row = h.app.layout.hits.find((hit) => hit.action.kind === "picker" && (hit.action as { id: string }).id === "consult-3")!;
+	await h.mouse("press", row.row, row.col + 1);
+	await h.mouse("release", row.row, row.col + 1);
+	assert.equal(h.chat().picker!.kind, "agent-actions");
+
+	const asked: string[][] = [];
+	h.fake.moveTo = (slot, role) => {
+		asked.push([slot, role]);
+		h.fake.agents = AGENTS.map((agent) => (agent.slot === slot ? { ...agent, slot: "work-3", role } : agent));
+		return { ok: true, message: "", slot: "work-3" };
+	};
+	await goTo("role");
+	await enter();
+	assert.match(h.chat().picker!.title, /conserva sus permisos \(solo lee\)/);
+	assert.match(h.chat().picker!.items.find((item) => item.id === "Consultas")!.detail, /actual/);
+	assert.match(h.chat().picker!.items.find((item) => item.id === "Trabajo")!.detail, /pasa a llamarse work-3/);
+	await goTo("Trabajo");
+	await enter();
+	await h.settle();
+	assert.deepEqual(asked, [["consult-3", "Trabajo"]]);
+	assert.match(plain(h.draw()).replace(/\s+/g, " "), /consult-3 ahora es work-3/);
+	assert.match(h.chat().entries.at(-1)!.text, /mismos permisos: solo lee\. Ya no queda ningún agente para @consult/);
+	assert.deepEqual(h.fake.configured, []);
 });
 
 test("PODA terminal: editor text is selectable/copyable without the cursor glyph and has a blank row before model chips", async () => {
