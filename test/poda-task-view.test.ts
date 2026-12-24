@@ -39,6 +39,7 @@ test("task view: finished is not verified, and what backs a result is said", () 
 	assert.deepEqual(evidence(audit({ clean: true, defects: 0 })), ["finished", "audited"]);
 	assert.deepEqual(evidence(audit({ defects: 2 })), ["finished", "problems"]);
 	assert.deepEqual(evidence([...audit({ defects: 2 }).slice(0, 2), direct("edit", 1, 5), direct("test", 1, 4.5), turn(1, 4)]), ["finished", "tested"], "fixed and tested after the audit");
+	assert.deepEqual(evidence([...audit({ defects: 2 }).slice(0, 2), direct("edit", 1, 5), turn(1, 4)]), ["finished", "problems"], "an edit after the audit does not prove that it was right, nor that it was fixed");
 	assert.deepEqual(evidence([direct("test", 1, 8), direct("edit", 1, 6), turn(1, 4)]), ["finished", "unverified"], "the tests are of before the change");
 	assert.deepEqual(evidence([direct("edit", 1, 8), direct("test", 1, 6, false), turn(1, 4)]), ["finished", "tests_failed"]);
 	assert.deepEqual(evidence([run("1", "work-1", 1, 5, wrote), turn(1, 4, {}, false, true)]), ["cancelled", "unverified"]);

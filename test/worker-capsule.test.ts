@@ -224,6 +224,34 @@ test("Claude stock capsule (S0 and S1): preserves OAuth (never --bare), uses --s
 	}
 });
 
+test("A resumed session keeps the isolation of a new one, in S0 and in S1", () => {
+	const sb = makeSandbox();
+	try {
+		const servers = { "idu-pi": { command: "node", args: ["mcp-server.js"] }, codegraph: { command: "codegraph", args: ["serve", "--mcp"] } };
+		mkdirSync(join(sb.homeDir, ".codex"), { recursive: true });
+		writeFileSync(join(sb.homeDir, ".codex", "config.toml"), '[mcp_servers.codegraph]\ncommand = "codegraph"\nargs = ["serve", "--mcp"]\n');
+		writeFileSync(join(sb.homeDir, ".claude.json"), JSON.stringify({ mcpServers: servers }));
+		mkdirSync(join(sb.homeDir, ".pi", "agent"), { recursive: true });
+		writeFileSync(join(sb.homeDir, ".pi", "agent", "mcp.json"), JSON.stringify({ mcpServers: servers }));
+		const sessionId = "123e4567-e89b-42d3-a456-426614174000";
+		const isolates = (arg: string): boolean => /^--(ignore-user-config|strict-mcp-config|disable-slash-commands|mcp-config|safe-mode|no-)/.test(arg) || arg.startsWith("mcp_servers.");
+		for (const harness of ["codex", "claude", "pi", "commandcode"]) {
+			for (const allowedMcps of [[], ["codegraph", "idu-pi"]]) {
+				const built = [false, true].map((isResumed) => {
+					const capsule = prepareWorkerCapsule({ harness, runId: ["run", harness, allowedMcps.length, isResumed].join("-"), allowedMcps, homeDir: sb.homeDir, iduHome: sb.iduHome });
+					assert.equal(capsule.manifest.resolvedMcps.includes("idu-pi"), false, harness + ": no orchestrator inside an agent");
+					const { args } = buildWorkerArgs({ harness, model: "m", permissions: "read-only" }, "go on", [], DEFAULT_CONFIG, { sessionId, isResumed, stock: true, allowEngramWrite: false, homeDir: sb.homeDir, capsuleCodexMcpOverrides: capsule.codexMcpOverrides, capsuleMcpConfigPath: capsule.mcpConfigPath });
+					return args.filter(isolates);
+				});
+				assert.ok(built[0]!.length > 0, harness + ": isolated when new");
+				assert.deepEqual(built[1], built[0], harness + ": the same when resumed");
+			}
+		}
+	} finally {
+		sb.cleanup();
+	}
+});
+
 test("Pi and Gentle Shell capsule with adapter: S0 passes --no-mcp, S1 passes -e <adapter> and --mcp-config", () => {
 	const sb = makeSandbox();
 	try {

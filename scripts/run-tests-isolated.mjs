@@ -17,7 +17,7 @@
  * It is a wrapper rather than a shell line because setting an environment
  * variable per-command is not portable to Windows, which is where this runs.
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, readdirSync, existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, join, dirname } from "node:path";
@@ -83,10 +83,29 @@ for (const key of Object.keys(testEnv)) {
 Object.assign(testEnv, { IDU_HOME: isolatedHome, IDU_PI_PILOTS_PACKAGE_DIR: pilotsPiPackage, TEMP: isolatedTemp, TMP: isolatedTemp, TMPDIR: isolatedTemp });
 
 // Options for `node --test` may follow the command, as in `--test-concurrency=6`.
-const res = spawnSync(process.execPath, ["--test", ...process.argv.slice(2).filter((arg) => !isTestFile(arg)), ...files], {
+const options = process.argv.slice(2).filter((arg) => !isTestFile(arg));
+// A test that hangs fails by its name, instead of holding the whole run until somebody cuts it without knowing which one it was.
+// The longest one takes about a minute.
+if (!options.some((arg) => arg.startsWith("--test-timeout"))) options.unshift("--test-timeout=240000");
+const child = spawn(process.execPath, ["--test", ...options, ...files], {
 	stdio: "inherit",
 	env: testEnv,
 });
+// What a hung test left open (a timer, a socket) keeps its file alive after it failed. The run is then ended here, with its children,
+// and it fails. Not with `--test-force-exit`: that one gives as good a run whose error came a moment after its last test.
+const RUN_LIMIT_MS = Number(process.env.IDU_TEST_RUN_LIMIT_MS) || (process.env.CI ? 3_600_000 : 540_000);
+let ended = false;
+const limit = setTimeout(() => {
+	ended = true;
+	console.error(`The run did not end in ${Math.round(RUN_LIMIT_MS / 1000)} s and was stopped: a test named above left something open.`);
+	if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+	else child.kill("SIGKILL");
+}, RUN_LIMIT_MS);
+const status = await new Promise((resolve) => {
+	child.once("error", () => resolve(1));
+	child.once("exit", (code) => resolve(ended ? 1 : code));
+});
+clearTimeout(limit);
 // A PowerShell that a test left starting makes its profile folders again up to a second after everything else ended.
 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2_000);
 // Before leaving: `process.exit` inside a `try` never gets to its `finally`, and each run left its folder, with a copy of Node.
@@ -95,4 +114,4 @@ try {
 } catch {
 	// A temp directory left behind is a nuisance, not a failure.
 }
-process.exit(res.status === null ? 1 : res.status);
+process.exit(status === null ? 1 : status);
