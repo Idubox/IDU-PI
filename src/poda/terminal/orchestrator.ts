@@ -539,7 +539,8 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 				const prepared = opencodeCleanConfig({ serverPath: join(PODA_TERMINAL_REPO, "dist", "src", "poda", "terminal", "delegate-server.js"), policy: {}, nodePath: process.execPath });
 				try {
 					const command = loadIduConfig().clis.opencode?.command ?? "opencode";
-					const listed = unwrapCmdExecutable(command, ["models"]);
+					// With a server of its own, as the session runs: the shared one does not read this configuration and may not be answering.
+					const listed = unwrapCmdExecutable(command, ["models", "--standalone"]);
 					const env = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !prepared.dropEnv.test(name))), ...prepared.env };
 					const result = await new Promise<{ ok: boolean; out: string }>((done) => {
 						execFile(listed.command, listed.args, { cwd: prepared.cwd, env, encoding: "utf8", windowsHide: true, timeout: 60_000, maxBuffer: 8 * 1024 * 1024, shell: listed.isShell }, (error, text) => done({ ok: !error, out: String(text ?? "") }));

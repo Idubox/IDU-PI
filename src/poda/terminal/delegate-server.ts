@@ -784,6 +784,8 @@ async function answerNeedWithoutAgent(need: string, options: DelegateToolOptions
 	const tools = toolsForNeed(need, options, agents, state, first, state.files);
 	lines.push(...tools.lines);
 	if (recall) lines.push("", recall);
+	// Said outright, or an orchestrator looks for it elsewhere: one spent a minute and 27,000 tokens on finding nothing.
+	else if (options.memory && asksAboutConversations(need)) lines.push("", "PODA has no earlier conversation of this project: there is nothing to recover. Ask the user what to go on with.");
 	const best = status.standings ? bestByRole(agents.map((agent) => agent.slot), status.standings) : [];
 	if (best.length > 0) lines.push("", "Best by role:", ...best);
 	if (status.accountLines?.length) lines.push("", ...status.accountLines);
