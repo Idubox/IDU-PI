@@ -50,9 +50,9 @@ test("task view: finished is not verified, and what backs a result is said", () 
 
 test("task view: the list groups the turns of a task, newest first, and every line fits", () => {
 	const history = [
-		turn(1, 60), run("1", "work-1", 1, 61, wrote),
+		turn(1, 60), run("1", "work-1", 1, 61, { ...wrote, waited: { ms: 40_000, aloneMs: 30_000 } }),
 		turn(2, 40, { task: parent(1), link: { kind: "continuation", turn: parent(1) } }),
-		run("2", "arch-1", 3, 21, { harness: "antigravity", model: "gemini-helium-high", accounting: undefined }), turn(3, 20),
+		run("2", "arch-1", 3, 21, { harness: "antigravity", model: "gemini-helium-high", accounting: undefined, waited: { ms: 0, aloneMs: 0 } }), turn(3, 20),
 	];
 	assert.deepEqual(recentTasks(history).map((task) => [task.id, task.turns, task.runs, task.wallMs]), [[parent(3), 1, 1, 120_000], [parent(1), 2, 1, 240_000]]);
 	const out = tasksSummary(history, NOW, book);
@@ -60,9 +60,11 @@ test("task view: the list groups the turns of a task, newest first, and every li
 	const text = flat(out);
 	assert.match(text, /no es lo que cobró tu plan/);
 	assert.match(text, /Total ≥\$3,50 · informado \$0,500 · estimado \$3,00 con tarifa de hoy · faltan 1 de 5 trabajos/);
-	assert.match(text, /Orquestador ~\$3,00 85,7 % 300k 50 % 0 3 6 min/, "its share of the cost and of the tokens are two figures");
-	assert.match(text, /Implementación \$0,500 14,3 % 300k 50 % 1M 1 1 min/);
-	assert.match(text, /Otros agentes sin dato — sin dato/);
+	assert.match(text, /Reparto ≥\$3,50 = orquestador ~\$3,00 \+ agentes ≥\$0,500 /);
+	assert.doesNotMatch(text, /Espera /, "no turn says how long it waited");
+	assert.match(text, /Orquestador ~\$3,00 85,7 % 300k 50 % 0 0 3 6 min —/, "its share of the cost and of the tokens are two figures");
+	assert.match(text, /Implementación \$0,500 14,3 % 300k 50 % 1M 0 1 1 min 30 s/);
+	assert.match(text, /Arquitectura — — — 0 % — — 1 1 min 0 s/, "it worked while the orchestrator did something else");
 	assert.match(text, /Recuperación nada registrado/);
 	assert.match(text, /1 .{8,14} ≥\$1,00 2 min · 1 agente · terminada, sin cambios que verificar/);
 	assert.match(text, /2 .{8,14} ~\$2,50 4 min · 2 turnos · 1 agente · terminada, sin verificar/);

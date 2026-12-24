@@ -38,6 +38,12 @@ export interface TurnModelUsage {
 	readonly costUsd: number | null;
 }
 
+/** What the CLI says that its whole session spent so far, this turn included. */
+export interface TurnSessionTotal {
+	readonly costUsd: number;
+	readonly models: Readonly<Record<string, TurnModelUsage>>;
+}
+
 /** Wall-clock intervals measured from the arrival of the stream lines. All null when no timestamps were given. */
 export interface TurnUsageTimes {
 	/** Union of [tool call, tool result] intervals; parallel calls overlap and count once. */
@@ -86,9 +92,12 @@ export interface TurnUsage {
 	readonly times: TurnUsageTimes;
 	/**
 	 * True when the CLI's result totals (`modelUsage`, `total_cost_usd`) cover the whole resumed session and not only
-	 * this turn: they were not used (they would count earlier turns again).
+	 * this turn: they were not used (they would count earlier turns again). False when what was spent before is known and
+	 * was taken off: the figures are those of this turn (`turnOfSession`).
 	 */
 	readonly accumulated?: boolean;
+	/** Claude only: what its session spent so far. Kept with the turn, apart from its usage, for the next one to compare with. */
+	readonly session?: TurnSessionTotal;
 }
 
 export interface TurnUsageOptions {
@@ -631,7 +640,8 @@ export class TurnUsageReader {
 		// A resumed Claude session reports `result.usage` for this run only, but `modelUsage` and `total_cost_usd`
 		// for the whole session. Using them would count earlier turns again, so they are marked and left out.
 		const resumedClaude = this.cli === "claude" && options.resumed === true;
-		const accumulated = resumedClaude && (this.models !== null || (this.terminalReport?.reportedCostUsd ?? null) !== null);
+		const sessionCost = this.cli === "claude" ? (this.terminalReport?.reportedCostUsd ?? null) : null;
+		const accumulated = resumedClaude && (this.models !== null || sessionCost !== null);
 		let account: TokenAccount | null = null;
 		const accountReport = this.terminalReport && accumulated ? { ...this.terminalReport, reportedCostUsd: null } : this.terminalReport;
 		if (accountReport) account = tokenAccount(this.cli, accountReport);
@@ -700,7 +710,7 @@ export class TurnUsageReader {
 			contextWindow: this.contextWindow,
 			account,
 			models: accumulated ? null : this.models,
-			everyone: accumulated ? null : this.everyone(costUsd),
+			everyone: accumulated ? null : everyoneOf(this.cli, this.models, this.sub.length > 0, costUsd),
 			costUsd,
 			costOrigin,
 			numTurns: this.numTurns,
@@ -715,6 +725,7 @@ export class TurnUsageReader {
 			resumed: typeof options.resumed === "boolean" ? options.resumed : null,
 			times: this.timesOf(wallMs),
 			...(accumulated ? { accumulated: true } : {}),
+			...(sessionCost !== null && this.models ? { session: { costUsd: sessionCost, models: this.models } } : {}),
 		};
 	}
 
@@ -767,29 +778,6 @@ export class TurnUsageReader {
 		return { toolsMs, waitingMs, modelMs, subagentsMs, subagentsUnionMs };
 	}
 
-	/** The breakdown by model added up, only when somebody besides the main agent worked. */
-	private everyone(costUsd: number | null): TokenAccount | null {
-		const models = Object.values(this.models ?? {});
-		if (models.length < 2 && this.sub.length === 0) return null;
-		const inputTokens = sumKnown(models.map((model) => model.newInput));
-		const outputTokens = sumKnown(models.map((model) => model.output));
-		if (inputTokens === null && outputTokens === null) return null;
-		return tokenAccount(this.cli, {
-			harness: this.cli,
-			tokens: {
-				inputTokens,
-				outputTokens,
-				reasoningTokens: null,
-				cacheReadTokens: sumKnown(models.map((model) => model.cacheRead)),
-				cacheWriteTokens: sumKnown(models.map((model) => model.cacheWrite)),
-				totalTokens: null,
-			},
-			reportedCostUsd: costUsd,
-			captured: true,
-			incomplete: false,
-		});
-	}
-
 	private waiting(): TurnUsageWaiting | null {
 		if (this.main.length === 0) return null;
 		let requests = 0;
@@ -816,6 +804,61 @@ export class TurnUsageReader {
 			output: sumKnown(output),
 		};
 	}
+}
+
+/** The breakdown by model added up, only when somebody besides the main agent worked. */
+function everyoneOf(cli: string, byModel: Readonly<Record<string, TurnModelUsage>> | null, subagents: boolean, costUsd: number | null): TokenAccount | null {
+	const models = Object.values(byModel ?? {});
+	if (models.length < 2 && !subagents) return null;
+	const inputTokens = sumKnown(models.map((model) => model.newInput));
+	const outputTokens = sumKnown(models.map((model) => model.output));
+	if (inputTokens === null && outputTokens === null) return null;
+	return tokenAccount(cli, {
+		harness: cli,
+		tokens: {
+			inputTokens,
+			outputTokens,
+			reasoningTokens: null,
+			cacheReadTokens: sumKnown(models.map((model) => model.cacheRead)),
+			cacheWriteTokens: sumKnown(models.map((model) => model.cacheWrite)),
+			totalTokens: null,
+		},
+		reportedCostUsd: costUsd,
+		captured: true,
+		incomplete: false,
+	});
+}
+
+/** Adding prices leaves tails such as 5.119200000000003. */
+const usd = (value: number): number => Math.round(value * 1e9) / 1e9;
+
+/**
+ * The figures of one turn of a resumed session, from its total and the one that the turn before it gave: what each model spent in
+ * between, native subagents and helpers included. Null when the two totals do not fit together, so nothing is known of this turn alone:
+ * some figure went down, a model is not there any more, or there is less in between than what the turn itself did, which is a counter
+ * that started again.
+ */
+export function turnOfSession(cli: string, usage: TurnUsage, earlier: TurnSessionTotal): TurnUsage | null {
+	const { session, ...own } = usage;
+	if (!session || !usage.account) return null;
+	if (Object.keys(earlier.models).some((id) => !session.models[id])) return null;
+	const models: Record<string, TurnModelUsage> = {};
+	for (const [id, now] of Object.entries(session.models)) {
+		const before = earlier.models[id];
+		const since = (key: keyof TurnModelUsage): number | null => {
+			const [last, first] = [now[key], before ? before[key] : 0];
+			return last === null || first === null ? null : usd(last - first);
+		};
+		const spent: TurnModelUsage = { newInput: since("newInput"), cacheRead: since("cacheRead"), cacheWrite: since("cacheWrite"), output: since("output"), costUsd: since("costUsd") };
+		if (Object.values(spent).some((value) => value !== null && value < 0)) return null;
+		// One that only worked in earlier turns has no part in this one.
+		if (Object.values(spent).some((value) => value !== 0)) models[id] = spent;
+	}
+	const costUsd = usd(session.costUsd - earlier.costUsd);
+	const output = sumKnown(Object.values(models).map((model) => model.output));
+	if (costUsd < 0 || output === null || output < (accountOutput(usage.account) ?? 0)) return null;
+	const account: TokenAccount = { ...usage.account, costUsd, costOrigin: cli };
+	return { ...own, account, models, everyone: everyoneOf(cli, models, (usage.subagentRequests ?? 0) > 0, costUsd), costUsd, costOrigin: cli, accumulated: false };
 }
 
 /** Convenience for tests and the lab: reads a whole stream at once. */

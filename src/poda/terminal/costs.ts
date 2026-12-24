@@ -246,11 +246,11 @@ export function workCost(account: TokenAccount | null | undefined, subject: Cost
 }
 
 /**
- * Whether the totals by model of a turn are those of its whole session. Claude Code gives them so when it resumes one; records
- * from before PODA knew it kept them as if they were of the turn.
+ * Whether the totals by model of a turn are those of its whole session. Claude Code gives them so when it resumes one, unless what
+ * was spent before was taken off (`accumulated: false`); records from before PODA knew it kept them as if they were of the turn.
  */
 function ofWholeSession(cli: string, usage: TurnUsage, resumed: boolean): boolean {
-	return cli === "claude" && (usage.accumulated === true || resumed);
+	return cli === "claude" && (usage.accumulated ?? resumed);
 }
 
 /** What the orchestrator itself spent in a turn, native subagents included when its CLI counts them. */
@@ -271,8 +271,9 @@ export function turnCost(turn: { readonly cli: string; readonly model: string; r
 
 // ------------------------------------------------------------ who did what
 
-/** `other`: agents of design, architecture, consulting and the like. `aux`: outside of the task, such as the suggestion after an answer. */
-export type CostFunction = "orchestrator" | "explore" | "work" | "audit" | "other" | "aux";
+/** `other`: agents of any other role, such as consulting. `aux`: outside of the task, such as the suggestion after an answer. */
+export type CostFunction = "orchestrator" | "explore" | "design" | "arch" | "work" | "audit" | "other" | "aux";
+const AGENT_FUNCTIONS: ReadonlySet<string> = new Set<CostFunction>(["explore", "design", "arch", "work", "audit"]);
 /** Why work counts as recovery: it did not end well, it repeats an earlier attempt, or its turn corrects or retries another. */
 export type RecoveryReason = "failed" | "retry" | "correction";
 
@@ -315,7 +316,7 @@ function functionOf(record: PodaDelegationRecord): CostFunction {
 	if (record.kind === "turn") return "orchestrator";
 	if (record.kind === "aux") return "aux";
 	const role = roleOf(ranSlotOf(record) ?? "");
-	return role === "explore" || role === "work" || role === "audit" ? role : "other";
+	return AGENT_FUNCTIONS.has(role) ? (role as CostFunction) : "other";
 }
 
 /** The pieces of work of these records, each with its cost. `history` is where the turns that they belong to are looked up. */
@@ -381,6 +382,8 @@ export interface CostRow extends CostTokens {
 	readonly unpriced: number;
 	/** Time of each piece added up; pieces that worked at the same time count each. */
 	readonly ms: number | null;
+	/** How long the orchestrator was stopped waiting for these alone: it adds up without overlaps. Null when no record says it. */
+	readonly blockedMs: number | null;
 	/** Per cent of the known cost of everything. */
 	readonly share: number | null;
 	/** Per cent of the new input, cache written and output of everything. */
@@ -426,6 +429,7 @@ function rowOf(key: string, parts: readonly CostPart[], all: readonly CostPart[]
 		atLeast: parts.some((part) => part.cost.atLeast === true),
 		unpriced: parts.filter((part) => part.cost.usd === null).length,
 		ms: sum(parts.map((part) => part.ms)),
+		blockedMs: sum([...new Set(parts.map((part) => part.record))].map((record) => record.waited?.aloneMs ?? null)),
 		share: usd === null ? null : percent(usd, whole),
 		workShare: percent(parts.reduce((total, part) => total + workOf(part), 0), all.reduce((total, part) => total + workOf(part), 0)),
 	};

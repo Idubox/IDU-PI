@@ -317,9 +317,8 @@ test("delegation: the same request after one that did not end well is a retry, a
 
 // ------------------------------------------------------------ the conversation
 
-function conversation(limits?: QuotaReaderDeps, cli: "claude" | "codex" = "claude") {
+function conversation(limits?: QuotaReaderDeps, cli: "claude" | "codex" = "claude", records: PodaDelegationRecord[] = []) {
 	let chat: PodaChatState;
-	const records: PodaDelegationRecord[] = [];
 	let answer: ((reply: PodaOrchestratorReply) => void) | null = null;
 	let suggest: ((value: PodaInsight | null) => void) | null = null;
 	const host: PodaConversationHost = { chat: () => chat, setChat: (change) => void (chat = { ...chat, ...change }), notify: () => {}, openMissions: () => {}, openKeys: () => {}, quit: () => {} };
@@ -395,13 +394,104 @@ test("conversation: the suggestion and an agent of the user are kept apart, and 
 
 test("conversation: the cost at the top does not add the whole session again at every turn", async () => {
 	const c = conversation();
-	const turnUsage = (total: number, resumed: boolean) => readTurnUsage("claude", [JSON.stringify({ type: "result", total_cost_usd: total, usage: { input_tokens: 10, output_tokens: 5 }, modelUsage: { "claude-unlisted": { inputTokens: 10, outputTokens: 5, costUSD: total } } })], { resumed });
+	const turnUsage = (total: number, resumed: boolean) => readTurnUsage("claude", [JSON.stringify({ type: "result", total_cost_usd: total, usage: { input_tokens: 10, output_tokens: 5 }, modelUsage: { "claude-unlisted": { inputTokens: resumed ? 20 : 10, outputTokens: resumed ? 10 : 5, costUSD: total } } })], { resumed });
 	await c.say("uno");
 	await c.reply({ costUsd: 1, turnUsage: turnUsage(1, false) });
 	assert.equal(c.cost(), 1);
 	await c.say("dos");
 	await c.reply({ costUsd: 1.5, turnUsage: turnUsage(1.5, true) });
-	assert.equal(c.cost(), 1, "1.5 is of both turns, and the model has no price to estimate its own");
+	assert.equal(c.cost(), 1.5, "1.5 is of both turns: this one is the difference");
+	assert.deepEqual([c.turns()[1]!.turn!.usage!.costUsd, c.turns()[1]!.turn!.usage!.costOrigin], [0.5, "claude"]);
+});
+
+/** What a session of Claude says when a turn ends: its own tokens, and the total of the session by model. */
+const claudeTurn = (own: number, models: Record<string, [output: number, cost: number]>, resumed: boolean) =>
+	readTurnUsage(
+		"claude",
+		[
+			JSON.stringify({
+				type: "result",
+				total_cost_usd: Object.values(models).reduce((sum, [, cost]) => sum + cost, 0),
+				usage: { input_tokens: 1, output_tokens: own, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+				modelUsage: Object.fromEntries(Object.entries(models).map(([model, [output, cost]]) => [model, { inputTokens: 1, outputTokens: output, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: cost }])),
+			}),
+		],
+		{ resumed },
+	);
+const costs = (c: ReturnType<typeof conversation>) => c.turns().map((record) => record.turn!.usage!.costUsd);
+
+test("conversation: each turn of a resumed Claude session costs the difference, also after a restart of PODA", async () => {
+	const c = conversation();
+	await c.say("uno");
+	await c.reply({ turnUsage: claudeTurn(100, { opus: [100, 1] }, false) });
+	await c.say("dos");
+	// Another model worked too: a helper, a native subagent or a change of model. What it spent is of this turn.
+	await c.reply({ turnUsage: claudeTurn(50, { opus: [150, 1.25], haiku: [900, 0.1] }, true) });
+	await c.say("tres");
+	await c.reply({ turnUsage: claudeTurn(10, { opus: [160, 1.3], haiku: [900, 0.1] }, true) });
+	assert.deepEqual(costs(c), [1, 0.35, 0.05]);
+	const [, second, third] = c.turns();
+	assert.deepEqual(Object.entries(second!.turn!.usage!.models!).map(([model, usage]) => [model, usage.output, usage.costUsd]), [["opus", 50, 0.25], ["haiku", 900, 0.1]]);
+	assert.deepEqual(Object.keys(third!.turn!.usage!.models!), ["opus"], "one that did not work in this turn has no part in it");
+	assert.equal(c.cost().toFixed(6), "1.400000");
+	assert.equal(JSON.stringify(c.records).includes('"session":{"costUsd"'), false, "the total of the session is not among the figures of the turn");
+	assert.equal(c.turns()[2]!.turn!.session!.spent!.costUsd.toFixed(6), "1.400000");
+
+	// PODA opened again on the same session: only the record knows what it had spent.
+	const again = conversation(undefined, "claude", [...c.records]);
+	(again.port as unknown as { orchestratorSession: string }).orchestratorSession = "s";
+	await again.say("cuatro");
+	await again.reply({ turnUsage: claudeTurn(20, { opus: [180, 1.5], haiku: [900, 0.1] }, true) });
+	assert.equal(costs(again).at(-1), 0.2);
+});
+
+test("conversation: without a total to compare with, a resumed Claude turn has no cost of its own and none is made up", async () => {
+	const first = async () => {
+		const c = conversation();
+		await c.say("uno");
+		await c.reply({ turnUsage: claudeTurn(100, { opus: [100, 1] }, false) });
+		await c.say("dos");
+		return c;
+	};
+	// Cut before Claude gave its figures: what it had counted is in the record, so the next one cannot take the difference.
+	const cut = await first();
+	await cut.reply({ ok: false, sessionId: "s", turnUsage: readTurnUsage("claude", [JSON.stringify({ type: "assistant", message: { id: "m", model: "opus", usage: { input_tokens: 40, output_tokens: 1 } } })], { resumed: true }) });
+	await cut.say("tres");
+	await cut.reply({ turnUsage: claudeTurn(10, { opus: [500, 3] }, true) });
+	await cut.say("cuatro");
+	await cut.reply({ turnUsage: claudeTurn(10, { opus: [510, 3.5] }, true) });
+	assert.deepEqual(costs(cut), [1, null, null, 0.5], "and the one after goes on from there");
+	// Cut before it did anything: nothing was counted, so the next one has it all.
+	const nothing = await first();
+	await nothing.reply({ ok: false, sessionId: "s" });
+	await nothing.say("tres");
+	await nothing.reply({ turnUsage: claudeTurn(10, { opus: [120, 1.2] }, true) });
+	assert.equal(nothing.turns().at(-1)!.turn!.usage!.costUsd, 0.2);
+	// The counter started again: lower than before, without a model it had, or with less than what the turn itself did.
+	for (const models of [{ opus: [40, 0.4] }, { haiku: [900, 5] }, { opus: [120, 1.1] }] as Record<string, [number, number]>[]) {
+		const c = await first();
+		await c.reply({ turnUsage: claudeTurn(40, models, true) });
+		assert.deepEqual(costs(c), [1, null], JSON.stringify(models));
+	}
+	// Another session: what the last one spent says nothing of it.
+	const other = await first();
+	other.records[0] = { ...other.records[0]!, turn: { ...other.records[0]!.turn!, session: { ...other.records[0]!.turn!.session!, id: "otra" } } };
+	await other.reply({ turnUsage: claudeTurn(10, { opus: [110, 1.1] }, true) });
+	assert.deepEqual(costs(other), [1, 0.1], "this screen saw the turn before");
+	// Claude went on in another session: its counter may be another one, however much it says.
+	const moved = await first();
+	await moved.reply({ sessionId: "t", turnUsage: claudeTurn(10, { opus: [500, 3] }, true) });
+	await moved.say("tres");
+	await moved.reply({ sessionId: "t", turnUsage: claudeTurn(10, { opus: [510, 3.5] }, true) });
+	assert.deepEqual(costs(moved), [1, null, 0.5]);
+	// The record of the turn before could not be written: the total that this screen saw is newer than the one there.
+	const lost = await first();
+	await lost.reply({ turnUsage: claudeTurn(20, { opus: [120, 1.5] }, true) });
+	lost.records.pop();
+	lost.records[0] = { ...lost.records[0]!, at: new Date(Date.now() - 60_000).toISOString() };
+	await lost.say("tres");
+	await lost.reply({ turnUsage: claudeTurn(10, { opus: [130, 1.75] }, true) });
+	assert.equal(costs(lost).at(-1), 0.25);
 });
 
 test("conversation: a resumed Codex turn counts its own tokens, not those of the whole conversation", async () => {

@@ -8,6 +8,7 @@
 import { type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, resolvePodaAgent } from "./agents.js";
 import { runSigns, shortDuration } from "./agent-runs.js";
 import { PodaTurnOutbox, type PodaHeldMessage } from "./user-inbox.js";
+import { adviceSummary } from "./advice.js";
 import { correctedRun, learningSummary, readPodaDelegations } from "./learning.js";
 import { resultsSummary } from "./results.js";
 import { taskDetail, tasksSummary } from "./task-view.js";
@@ -16,12 +17,13 @@ import { listArmarioInstructions } from "./armario-broker.js";
 import { mochilaSummary, readMochila, removeMochilaItem, userMessageSources } from "./mochila.js";
 import { getIduHome } from "../../config-defaults.js";
 import { redactSecretsInText } from "../../security-scan.js";
-import { needHash, outcomeOf, type PodaDelegationLedger, type PodaDelegationRecord, type PodaTurnRecord } from "./delegations.js";
+import { needHash, outcomeOf, sessionKey, type PodaDelegationLedger, type PodaDelegationRecord, type PodaSessionTotal, type PodaTurnRecord } from "./delegations.js";
 import { isCorrection, turnLink } from "./intent.js";
 import { within } from "./run-stop.js";
 import { sharedPriceBook, turnCost as turnCostOf } from "./costs.js";
 import { freeToRead, readSpendQuota, spendSource, type PodaAccountReading, type PodaSpendSource } from "./spend.js";
 import { accountInput, accountOutput, accountSince, type TokenAccount } from "./token-accounting.js";
+import { turnOfSession } from "./turn-usage.js";
 import { COUNTS_WHOLE_SESSION } from "../../usage.js";
 import { randomBytes } from "node:crypto";
 import { detectDataFloor } from "../../data-tiers.js";
@@ -248,8 +250,9 @@ export class PodaConversation {
 	/** Session of each specialist, so that it remembers the conversation. */
 	private readonly sessions = new Map<string, string>();
 	private orchestratorSession: string | null = null;
-	/** The last total of a CLI that counts the whole conversation, and of which conversation it is. */
-	private sessionTotal: { readonly session: string; readonly account: TokenAccount } | null = null;
+	/** What the session of the last turn had spent when it ended, for a CLI that only says that. */
+	private sessionTotal: PodaSessionTotal | null = null;
+	private sessionTotalAt = 0;
 	private call: { cancel(): void } | null = null;
 	private callDone: Promise<unknown> | null = null;
 	/** Written in every run that this screen or its orchestrator starts: a run is this screen's because it says so, not because of its time. */
@@ -1898,8 +1901,11 @@ export class PodaConversation {
 				}
 			}
 			case "aprendizaje":
-			case "aprendido":
-				return this.say("system", learningSummary((this.deps.learning ?? readPodaDelegations)(), Date.now(), (this.deps.armario ?? readArmario)()));
+			case "aprendido": {
+				const history = (this.deps.learning ?? readPodaDelegations)();
+				const advice = adviceSummary(history, Date.now());
+				return this.say("system", `${learningSummary(history, Date.now(), (this.deps.armario ?? readArmario)())}${advice ? `\n\n${advice}` : ""}`);
+			}
 			case "resultados": {
 				const history = (this.deps.learning ?? readPodaDelegations)();
 				const which = args.trim();
@@ -2221,6 +2227,7 @@ export class PodaConversation {
 		readonly endedAt: number;
 		readonly config: PodaChatState["orchestrator"];
 		readonly reply: PodaOrchestratorReply;
+		readonly session: PodaSessionTotal | null;
 		readonly resumed: boolean;
 		readonly before: PodaQuotaReading | null;
 		readonly cancelled: boolean;
@@ -2254,6 +2261,7 @@ export class PodaConversation {
 				wallMs,
 				usage,
 				quota,
+				...(params.session ? { session: params.session } : {}),
 			};
 			ledger.record({ v: 1, at: new Date().toISOString(), kind: "turn", parent: params.parent, task: params.task, ...(params.link ? { link: params.link } : {}), ...(source ? { source } : {}), asked: "", slot: null, words: [], needHash: "", files: 0, labels: [], turn });
 		} catch {
@@ -2261,19 +2269,48 @@ export class PodaConversation {
 		}
 	}
 
+	/** What a session had spent before this turn. The record knows it also after PODA restarts, or when another screen went on with it. */
+	private totalBefore(session: string): PodaSessionTotal | null {
+		const id = sessionKey(session);
+		const seen = this.sessionTotal?.id === id ? this.sessionTotal : null;
+		try {
+			const history = this.deps.delegations?.history?.() ?? [];
+			for (let index = history.length - 1; index >= 0; index--) {
+				const { at, turn } = history[index]!;
+				// An older one than this screen saw is of a turn whose record could not be written.
+				if (turn?.session?.id === id) return seen && this.sessionTotalAt > Date.parse(at) ? seen : turn.session;
+			}
+		} catch {
+			// Then only what this screen saw.
+		}
+		return seen;
+	}
+
 	/**
-	 * Codex says in each answer what the whole conversation has spent: what a turn spent is the difference with the answer before. The
-	 * first turn after resuming a conversation of another day has nothing to compare with, and stays unknown.
+	 * Codex says in each answer the tokens of the whole conversation, and Claude its cost: what a turn spent is the difference with the
+	 * answer before. Without that one, or when the two do not fit together, it stays unknown and nothing is made up.
 	 */
 	private ownFigures<Reply extends Pick<PodaOrchestratorReply, "sessionId" | "tokens" | "turnUsage">>(cli: string, reply: Reply, resumedFrom: string | null): Reply {
-		const total = reply.turnUsage?.account;
-		if (!COUNTS_WHOLE_SESSION.has(cli) || !total) return reply;
-		const earlier = resumedFrom !== null && this.sessionTotal?.session === resumedFrom ? this.sessionTotal.account : null;
+		const whole = reply.turnUsage;
+		// A CLI that went on in another session may have started its counter again: nothing says that the one before is in it.
+		const earlier = resumedFrom === null || (reply.sessionId && reply.sessionId !== resumedFrom) ? null : this.totalBefore(resumedFrom);
+		const account = COUNTS_WHOLE_SESSION.has(cli) ? (whole?.account ?? null) : null;
 		const session = reply.sessionId ?? resumedFrom;
-		this.sessionTotal = session ? { session, account: total } : null;
-		if (resumedFrom === null) return reply;
-		const own = earlier ? accountSince(total, earlier) : null;
-		return { ...reply, tokens: own ? { input: accountInput(own), output: accountOutput(own) } : null, turnUsage: { ...reply.turnUsage, account: own, everyone: null, models: null } };
+		this.sessionTotalAt = Date.now();
+		this.sessionTotal = !session
+			? null
+			: {
+					id: sessionKey(session),
+					// A turn that was cut and counted nothing leaves the total before it, so that the next one has what both spent. One that did
+					// count something is already in the record: the next one would count it again, so it stays without a total to compare with.
+					...(account ? { account } : whole?.session ? { spent: whole.session } : whole?.account ? {} : { ...(earlier?.account ? { account: earlier.account } : {}), ...(earlier?.spent ? { spent: earlier.spent } : {}) }),
+				};
+		if (!whole) return reply;
+		const { session: _total, ...usage } = whole;
+		if (resumedFrom === null) return { ...reply, turnUsage: usage };
+		if (!account) return { ...reply, turnUsage: (earlier?.spent ? turnOfSession(cli, whole, earlier.spent) : null) ?? usage };
+		const own = earlier?.account ? accountSince(account, earlier.account) : null;
+		return { ...reply, tokens: own ? { input: accountInput(own), output: accountOutput(own) } : null, turnUsage: { ...usage, account: own, everyone: null, models: null } };
 	}
 
 	private askOrchestrator(text: string): void {
@@ -2335,7 +2372,7 @@ export class PodaConversation {
 				this.call = null;
 				const reply = this.ownFigures(config.cli, whole, asked);
 				const violated = "violation" in reply && reply.violation === true;
-				this.closeTurn({ parent, task, link, source, config, reply, resumed, before: beforeQuota, askedBefore: () => askedBefore, cancelled: this.cancelledTurn === turnId, startedAt, endedAt: Date.now() });
+				this.closeTurn({ parent, task, link, source, config, reply, session: this.sessionTotal, resumed, before: beforeQuota, askedBefore: () => askedBefore, cancelled: this.cancelledTurn === turnId, startedAt, endedAt: Date.now() });
 				// Nothing of what follows waits, so a message is either among these or written when the turn is over.
 				const undelivered = live.outbox.withdraw();
 				this.live = null;

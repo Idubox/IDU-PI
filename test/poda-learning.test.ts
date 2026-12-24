@@ -158,8 +158,8 @@ test("learning: the listing says how each agent did lately and which of a role h
 	];
 	const { options } = setup(past);
 	const listed = say(await callDelegateTool({}, options));
-	assert.match(listed, /explore-1 .* · lately 1 of 5 went well\n/, "one run that went well does not say what is usual");
-	assert.match(listed, /explore-2 .* · lately 5 of 5 went well, usually 40k tokens/);
+	assert.match(listed, /explore-1 .* · lately 1 of 5 went well \(0 verified\)\n/, "one run that went well does not say what is usual");
+	assert.match(listed, /explore-2 .* · lately 5 of 5 went well \(0 verified\), usually 40k tokens/);
 	assert.match(listed, /Learned from earlier delegations \(yours to weigh, nothing is changed by it\):\nexplore: explore-2 has gone best lately \(5 of 5 went well\)\./);
 	assert.match(listed, /A role alone .* picks its first slot that is available\./, "a role still goes to its first slot: what was learned is only said");
 });
@@ -245,8 +245,8 @@ test("learning: a cut that falls right at the start of a line keeps that line", 
 		const bare = JSON.stringify({ ...run("explore-1"), notes: [""] });
 		const line = `${JSON.stringify({ ...run("explore-1"), notes: ["x".repeat(511 - bare.length)] })}\n`;
 		assert.equal(Buffer.byteLength(line), 512);
-		writeFileSync(path, line.repeat(5000));
-		assert.equal(readPodaDelegations(path).length, (2 * 1024 * 1024) / 512);
+		writeFileSync(path, line.repeat(17_000));
+		assert.equal(readPodaDelegations(path).length, (8 * 1024 * 1024) / 512);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

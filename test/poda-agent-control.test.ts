@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
-import { agentRun, describeRun, IDLE_WARNING_MS, REPEATED_ACTION_WARNING, runWarnings } from "../src/poda/terminal/agent-runs.js";
+import { agentRun, describeRun, IDLE_WARNING_MS, REPEATED_ACTION_WARNING, runWarnings, WaitClock } from "../src/poda/terminal/agent-runs.js";
 import { endRun, idupiAgentPort, type PodaPortDeps, type PodaStopRetry, type PodaAgentCall, type PodaAgentGlance, type PodaAgentInfo, type PodaAgentPort, type PodaAgentReply, type PodaStopOutcome } from "../src/poda/terminal/agents.js";
 import { callDelegateTool, PODA_DO_TOOL, podaDoTool, runDelegateServer, stopAllRuns, waitMsOf, whenOwnerEnds, type DelegateCallControl, type DelegateToolOptions, type DelegateToolResult } from "../src/poda/terminal/delegate-server.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
@@ -111,6 +111,39 @@ test("agent control: a call with need and agent still waits and gives back the a
 	assert.deepEqual(PODA_DO_TOOL.inputSchema.properties.action.enum, ["start", "list", "check", "wait", "stop", "edit", "undo", "test", "add", "remove"]);
 	assert.ok(PODA_DO_TOOL.description.length < 650);
 	assert.ok(JSON.stringify(podaDoTool({ workingDir: "C:/p" })).length < 2_800, "the orchestrator pays for it in every turn");
+});
+
+test("agent control: the time that each agent stops the orchestrator is counted once, and none while it does something else", async () => {
+	let now = 0;
+	const clock = new WaitClock(() => now);
+	const [a, b] = [{}, {}];
+	const pass = (ms: number) => void (now += ms);
+	pass(500);
+	assert.deepEqual(clock.of(a), { ms: 0, aloneMs: 0 }, "nobody waits for it");
+	clock.start(a);
+	pass(100);
+	clock.start(b);
+	pass(1_000);
+	// The same agent waited for by two calls of one step is still one wait.
+	clock.start(a);
+	clock.end(a);
+	pass(10);
+	assert.deepEqual(clock.of(a), { ms: 1_110, aloneMs: 100 }, "asked while it is waited for");
+	clock.end(a);
+	pass(5);
+	clock.end(b);
+	pass(9_000);
+	assert.deepEqual([clock.of(a), clock.of(b)], [{ ms: 1_110, aloneMs: 100 }, { ms: 1_015, aloneMs: 5 }]);
+
+	const f = fleet();
+	const id = await f.start("mira esto", "explore-1");
+	await f.start("y esto", "explore-2");
+	await f.call({ action: "wait", run: id });
+	f.agents.forEach((agent) => agent.finish());
+	await settle();
+	const waited = f.records.map((record) => record.waited!);
+	assert.ok(waited[0]!.ms >= 10 && waited[0]!.aloneMs === waited[0]!.ms, JSON.stringify(waited));
+	assert.deepEqual(waited[1], { ms: 0, aloneMs: 0 }, "it worked on its own time");
 });
 
 test("agent control: an agent started without waiting is listed, looked at, waited for in short slices and collected later; it is recorded once", async () => {

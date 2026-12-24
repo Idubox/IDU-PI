@@ -12,10 +12,13 @@ const WINDOW_DAYS = 7;
 const RECENT = 6;
 const MAX_JOBS = 12;
 
-const FUNCTIONS: Readonly<Record<CostFunction, string>> = { orchestrator: "Orquestador", explore: "Exploración", work: "Implementación", audit: "Auditorías", other: "Otros agentes", aux: "Auxiliares" };
+const FUNCTIONS: Readonly<Record<CostFunction, string>> = { orchestrator: "Orquestador", explore: "Exploración", design: "Diseño", arch: "Arquitectura", work: "Implementación", audit: "Auditorías", other: "Otros agentes", aux: "Auxiliares" };
 const REASONS: Readonly<Record<RecoveryReason, string>> = { failed: "fallidos", retry: "reintentos", correction: "correcciones" };
 const OUTCOMES: Readonly<Record<PodaRunOutcome, string>> = { finished: "terminó", incomplete: "a medias", failed: "falló", stopped: "detenido", not_started: "no arrancó", unknown: "final sin saberse" };
-const LEGEND = "≥ mínimo conocido, falta algo · ~ incluye estimación · sin signo, informado por la CLI";
+const LEGEND = [
+	"≥ mínimo conocido, falta algo · ~ incluye estimación · sin signo, informado por la CLI · — sin dato",
+	"leída, escrita: caché · % tok.: nuevos y escrita · bloqueó: el orquestador solo esperaba eso",
+];
 
 // ------------------------------------------------------------ a task and how sure its result is
 
@@ -115,15 +118,15 @@ function money(row: Pick<CostRow, "usd" | "estimatedUsd" | "atLeast" | "unpriced
 
 const share = (value: number | null): string => (value === null ? "—" : `${decimals(value, 1).replace(/,0$/, "")} %`);
 
-function newTokens(row: CostRow): number | null {
-	const known = [row.newInput, row.cacheWrite, row.output].filter((value): value is number => value !== null);
-	return known.length > 0 ? known.reduce((sum, value) => sum + value, 0) : null;
-}
+const known = (values: readonly (number | null | undefined)[]): number | null => {
+	const found = values.filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+	return found.length > 0 ? found.reduce((sum, value) => sum + value, 0) : null;
+};
+const tokens = (value: number | null): string => (value === null ? "—" : shortTurnTokens(value));
+const time = (ms: number | null): string => (ms === null ? "—" : shortDuration(ms));
 
-const tokens = (value: number | null): string => (value === null ? "sin dato" : shortTurnTokens(value));
-
-const HEAD = ["", "costo", "% costo", "tok. nuevos", "% tokens", "caché leída", "trabajos", "tiempo"];
-const WIDTHS = [26, 10, 9, 12, 9, 12, 9, 8];
+const HEAD = ["", "costo", "% costo", "nuevos", "% tok.", "leída", "escrita", "trab.", "tiempo", "bloqueó"];
+const WIDTHS = [26, 9, 9, 8, 8, 8, 8, 6, 8, 8];
 
 function cells(values: readonly string[]): string {
 	return values.map((value, index) => (index === 0 ? value.slice(0, WIDTHS[0]!).padEnd(WIDTHS[0]!) : value.padStart(WIDTHS[index]!))).join("").trimEnd();
@@ -131,7 +134,30 @@ function cells(values: readonly string[]): string {
 
 function table(title: string, rows: readonly CostRow[], nameOf: (key: string) => string): string[] {
 	if (rows.length === 0) return [];
-	return [cells([title, ...HEAD.slice(1)]), ...rows.map((row) => cells([`  ${nameOf(row.key)}`, money(row), share(row.share), tokens(newTokens(row)), share(row.workShare), tokens(row.cacheRead), String(row.jobs), row.ms === null ? "sin dato" : shortDuration(row.ms)]))];
+	return [cells([title, ...HEAD.slice(1)]), ...rows.map((row) => cells([`  ${nameOf(row.key)}`, row.usd === null ? "—" : money(row), share(row.share), tokens(known([row.newInput, row.output])), share(row.workShare), tokens(row.cacheRead), tokens(row.cacheWrite), String(row.jobs), time(row.ms), time(row.blockedMs)]))];
+}
+
+/** The total in one line: what the orchestrator spent itself, and what its agents did. */
+function split(cost: CostBreakdown): string[] {
+	if (cost.total.usd === null) return [];
+	const rows = (keep: (key: string) => boolean): Pick<CostRow, "usd" | "estimatedUsd" | "atLeast" | "unpriced"> | null => {
+		const found = cost.byFunction.filter((row) => keep(row.key));
+		return found.length === 0 ? null : { usd: known(found.map((row) => row.usd)), estimatedUsd: known(found.map((row) => row.estimatedUsd)) ?? 0, atLeast: found.some((row) => row.atLeast), unpriced: known(found.map((row) => row.unpriced)) ?? 0 };
+	};
+	const parts = ([["orquestador", (key) => key === "orchestrator"], ["agentes", (key) => key !== "orchestrator" && key !== "aux"], ["auxiliares", (key) => key === "aux"]] as const satisfies readonly (readonly [string, (key: string) => boolean])[]).flatMap(([name, keep]) => {
+		const row = rows(keep);
+		return row ? [`${name} ${money(row)}`] : [];
+	});
+	return wrapped("Reparto      ", `${money(cost.total)} = ${parts.join(" + ")}`);
+}
+
+/** Real time of the turns, and how much of it the orchestrator only waited for agents. */
+function waiting(records: readonly PodaDelegationRecord[]): string[] {
+	const turns = records.flatMap((record) => (record.kind === "turn" && record.turn && typeof record.turn.usage?.times?.waitingMs === "number" ? [record.turn] : []));
+	if (turns.length === 0) return [];
+	const waited = known(turns.map((turn) => turn.usage!.times.waitingMs)) ?? 0;
+	const whole = known(turns.map((turn) => turn.wallMs)) ?? 0;
+	return wrapped("Espera       ", `el orquestador estuvo parado esperando agentes ${shortDuration(waited)} de ${shortDuration(whole)}${whole > 0 ? ` (${Math.round((waited / whole) * 100)} %)` : ""}`);
 }
 
 function coverage(cost: CostBreakdown): string {
@@ -207,6 +233,8 @@ export function tasksSummary(history: readonly PodaDelegationRecord[], nowMs: nu
 	return [
 		`COSTO · últimos ${WINDOW_DAYS} días, equivalente de API: no es lo que cobró tu plan`,
 		...wrapped("Total        ", coverage(cost)),
+		...split(cost),
+		...waiting(week),
 		...table("Función", cost.byFunction, (key) => FUNCTIONS[key as CostFunction]),
 		...wrapped("Recuperación ", recovery(cost)),
 		...mainModel(cost),
@@ -215,7 +243,7 @@ export function tasksSummary(history: readonly PodaDelegationRecord[], nowMs: nu
 			const counts = [task.wallMs === null ? null : shortDuration(task.wallMs), task.turns > 1 ? `${task.turns} turnos` : null, `${task.runs} ${task.runs === 1 ? "agente" : "agentes"}`].filter(Boolean).join(" · ");
 			return `${String(index + 1).padStart(2)}  ${when(task.startedAt).padEnd(13)} ${money(costBreakdown(task.records, history, book).total).padStart(9)}  ${counts} · ${resultText(task)}`;
 		}),
-		LEGEND,
+		...LEGEND,
 	].join("\n");
 }
 
@@ -238,12 +266,14 @@ export function taskDetail(history: readonly PodaDelegationRecord[], which: numb
 			audits,
 			found > 0 ? `auditado: ${found} ${found === 1 ? "problema" : "problemas"}` : verified.has(record.runId ?? "") ? "auditado sin problemas" : null,
 		].filter(Boolean);
-		return wrapped(`  ${(ranSlotOf(record) ?? "?").padEnd(10)} `, `${part.model || "modelo sin dato"} · ${part.ms === null ? "tiempo sin dato" : shortDuration(part.ms)} · ${money({ usd: part.cost.usd, estimatedUsd: part.cost.kind === "estimated" ? 1 : 0, atLeast: part.cost.atLeast === true, unpriced: 0 })} · ${notes.join(", ")}`);
+		return wrapped(`  ${(ranSlotOf(record) ?? "?").padEnd(10)} `, `${part.model || "modelo sin dato"} · ${part.ms === null ? "tiempo sin dato" : shortDuration(part.ms)}${record.waited ? ` (bloqueó ${shortDuration(record.waited.ms)})` : ""} · ${money({ usd: part.cost.usd, estimatedUsd: part.cost.kind === "estimated" ? 1 : 0, atLeast: part.cost.atLeast === true, unpriced: 0 })} · ${notes.join(", ")}`);
 	});
 	return [
 		`TAREA ${which} · ${when(task.startedAt)} · ${resultText(task)}`,
 		...wrapped("Turnos       ", `${task.turns}${links.length > 0 ? ` (${links.join(", ")})` : ""} · ${task.wallMs === null ? "tiempo sin dato" : `${shortDuration(task.wallMs)} de trabajo`} · los tiempos de abajo se solapan`),
 		...wrapped("Costo API    ", coverage(cost)),
+		...split(cost),
+		...waiting(task.records),
 		...table("Función", cost.byFunction, (key) => FUNCTIONS[key as CostFunction]),
 		...table("Modelo", cost.byModel, (key) => key),
 		...table("Proveedor", cost.byProvider, (key) => (key === "?" ? "sin dato" : key)),
@@ -252,6 +282,6 @@ export function taskDetail(history: readonly PodaDelegationRecord[], which: numb
 		...accounts(cost, task.records),
 		...(lines.length > 0 ? ["Agentes", ...lines.flat()] : []),
 		...(jobs.length > MAX_JOBS ? [`  y ${jobs.length - MAX_JOBS} más`] : []),
-		LEGEND,
+		...LEGEND,
 	].join("\n");
 }

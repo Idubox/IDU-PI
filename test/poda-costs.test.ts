@@ -148,7 +148,7 @@ test("breakdown: every record is in one function, the parts add up to the total 
 	];
 	const cost = costBreakdown(records, records, prices);
 	const byKey = (rows: typeof cost.byFunction) => Object.fromEntries(rows.map((row) => [row.key, row.usd]));
-	assert.deepEqual(byKey(cost.byFunction), { orchestrator: 1, work: 0.3, audit: 0.2, explore: 0.1, aux: 0.002, other: null });
+	assert.deepEqual(byKey(cost.byFunction), { orchestrator: 1, work: 0.3, audit: 0.2, explore: 0.1, aux: 0.002, design: null });
 	assert.equal(cost.total.usd, 1.602);
 	assert.equal(cost.total.jobs, 6, "the one written twice counts once, and what did not start is no work");
 	assert.equal(cost.total.unpriced, 1, "it is said, not taken for zero");

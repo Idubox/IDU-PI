@@ -10,12 +10,13 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readSync, r
 import { dirname, join } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
 import { redactSecretsInText } from "../../security-scan.js";
+import type { AwaitedTime } from "./agent-runs.js";
 import type { PodaTurnLink } from "./intent.js";
 import type { PodaQuotaReading } from "./limits.js";
 import type { PodaSpendSource } from "./spend.js";
 import { podaLearningDir } from "../learning-dir.js";
 import type { TokenAccount } from "./token-accounting.js";
-import type { TurnUsage } from "./turn-usage.js";
+import type { TurnSessionTotal, TurnUsage } from "./turn-usage.js";
 
 export { podaLearningDir } from "../learning-dir.js";
 
@@ -65,6 +66,12 @@ export interface PodaAppliedRate {
 }
 
 export type PodaAuditVerdict = "clean" | "defects" | "partial" | "inconclusive" | "blocked";
+
+export interface PodaAuditSeverity {
+	readonly critical: number;
+	readonly high: number;
+	readonly medium: number;
+}
 
 export interface PodaDelegationRecord {
 	readonly v: 1;
@@ -120,6 +127,8 @@ export interface PodaDelegationRecord {
 	/** ISO time when the run started (from the server's startedMs). */
 	readonly startedAt?: string;
 	readonly durationMs?: number;
+	/** For a run: how long the orchestrator was stopped waiting for it. Zero when it worked meanwhile; absent in records from before it. */
+	readonly waited?: AwaitedTime;
 	readonly tokens?: { readonly input: number | null; readonly output: number | null } | null;
 	/** Disjoint token categories and cost; records from before this lack it and are only read through `tokens`. */
 	readonly accounting?: TokenAccount;
@@ -148,6 +157,9 @@ export interface PodaDelegationRecord {
 	/** Problems of an audit that could not be attributed to any run, and the slots they may belong to. */
 	readonly unattributed?: number;
 	readonly unattributedSlots?: readonly string[];
+	/** How serious the auditor said its problems are, and the files it cited: whether those changed later is seen when it is read. */
+	readonly severity?: PodaAuditSeverity;
+	readonly cited?: readonly string[];
 	/** The audit was finished, reported no problem and said so in words: the only thing that verifies the work it reviewed. */
 	readonly clean?: true;
 	/**
@@ -180,6 +192,22 @@ export interface PodaTurnRecord {
 	readonly wallMs: number;
 	readonly usage: TurnUsage | null;
 	readonly quota: PodaTurnQuota | null;
+	/** What its session had spent when it ended, for a CLI that only says that. Records from before it lack it. */
+	readonly session?: PodaSessionTotal;
+}
+
+/** The total that a CLI gave of a whole session. Without `account` or `spent`, the turn ended without saying it. */
+export interface PodaSessionTotal {
+	/** `sessionKey`: the same session can be recognized, and not opened with it. */
+	readonly id: string;
+	/** Codex: its tokens. */
+	readonly account?: TokenAccount;
+	/** Claude: its cost and tokens by model. */
+	readonly spent?: TurnSessionTotal;
+}
+
+export function sessionKey(session: string): string {
+	return createHash("sha256").update(`poda-session:${session}`).digest("hex").slice(0, 16);
 }
 
 export interface PodaShadowChoice {
@@ -189,6 +217,12 @@ export interface PodaShadowChoice {
 	readonly pick: string;
 	/** The orchestrator asked for a role, not one agent: only then would PODA choose, once it is allowed to. */
 	readonly byRole: boolean;
+	/** 2: by the time until a good answer, when it is known how long each one takes. Records from before it chose by quality alone. */
+	readonly policy?: 2;
+	/** Of many draws like the one that chose, the part that chose the same: how sure PODA was. */
+	readonly wins?: number;
+	/** How long the one asked for and the one PODA chose usually take. What was not chosen was never seen: this is only expected. */
+	readonly usualMs?: { readonly asked: number; readonly pick: number };
 }
 
 export interface PodaDelegationLedger {
@@ -242,8 +276,11 @@ export function cleanNotes(notes: readonly string[]): string[] {
 	return notes.slice(0, 6).map((note) => redactSecretsInText(note).replace(/\s+/g, " ").slice(0, 240));
 }
 
-/** How much of the end of the record is read: the recent past is what counts. */
-const TAIL_BYTES = 2 * 1024 * 1024;
+/**
+ * How much of the end of the record is read. It has to hold the 30 days that learning looks at: at 350 records a day and half a
+ * kilobyte each, those are 5 MB. Read once for each process, in some 50 ms; only what was appended is read after that.
+ */
+const TAIL_BYTES = 8 * 1024 * 1024;
 /** Records kept in memory by a cached reader: about what the tail read holds. */
 const MAX_CACHED = 20_000;
 

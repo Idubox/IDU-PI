@@ -262,7 +262,7 @@ test("learning: a run that never started or was stopped says nothing of its agen
 	const after = agentStandings([...base, ...stops, run("work-1", NOT_STARTED), run("work-1", NOT_STARTED)], NOW).get("work-1")!;
 	assert.deepEqual([after.runs, after.good, after.chance, after.alpha, after.beta], [3, 3, before.chance, before.alpha, before.beta]);
 	assert.deepEqual([after.stopped, after.notStarted, after.notStartedInRow], [4, 2, 2]);
-	assert.match(standingNote(after), /^ · lately 3 of 3 went well, usually 40k tokens · did not start the last 2 times$/);
+	assert.match(standingNote(after), /^ · lately 3 of 3 went well \(0 verified\), usually 40k tokens, under 1 min · did not start the last 2 times$/);
 	assert.equal(standingNote(agentStandings([run("work-1", NOT_STARTED)], NOW).get("work-1")), "", "once may be anything");
 	assert.equal(standingNote(agentStandings([run("work-1", NOT_STARTED), run("work-1", NOT_STARTED)], NOW).get("work-1")), " · did not start the last 2 times", "also of one that never worked");
 	const back = agentStandings([run("work-1", NOT_STARTED), run("work-1", NOT_STARTED), run("work-1")], NOW).get("work-1")!;

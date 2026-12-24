@@ -19,7 +19,7 @@ import { MEMORIA_SERVER, memoriaLaunch } from "../memory/memoria-launch.js";
 import { filePodaProjectMemory } from "./project-memory.js";
 import { asksAboutConversations, recallText, wantsRecall, type PodaRememberedSession } from "./recall.js";
 import { cleanNotes, filePodaDelegationLedger, needHash, needKey, outcomeOf, podaLearningDir, wordHashes, type PodaAuditVerdict, type PodaDelegationLabel, type PodaDelegationLedger, type PodaDelegationRecord, type PodaShadowChoice, type PodaStoppedBy } from "./delegations.js";
-import { agentStandings, attributeDefects, auditedRun, auditVerdict, bestByRole, countDefects, overconsumption, couldBeEven, roleOf, saysClean, screenOf, shadowChoice, shortTokens, spentBy, standingNote, usualSpend, type PodaAgentStanding } from "./learning.js";
+import { agentStandings, attributeDefects, auditedRun, auditVerdict, bestByRole, countDefects, defectsSeen, overconsumption, couldBeEven, roleOf, saysClean, screenOf, shadowChoice, shortTokens, spentBy, standingNote, usualSpend, type PodaAgentStanding } from "./learning.js";
 import { mayExist, PodaLineBuffer } from "./process-kill.js";
 import { idupiAgentPort, type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, type PodaAgentReply, type PodaArmarioTool, type PodaStopOutcome, resolvePodaAgent } from "./agents.js";
 import { within } from "./run-stop.js";
@@ -29,7 +29,7 @@ import { ArmarioBroker, readArmarioRequests, type ArmarioBrokerSpec, type Armari
 import { logToolUsage, runActivity } from "./activity.js";
 import { recursiveDeleteWarnings } from "./delete-warning.js";
 import { namesInText, removalWarning, topLevelDeclarationName, type SnapshotNames } from "./removal-warning.js";
-import { agentRun, describeRun, type AgentRun } from "./agent-runs.js";
+import { agentRun, describeRun, WaitClock, type AgentRun } from "./agent-runs.js";
 import { restoreParentEnv } from "./parent-env.js";
 import { accountWork, formatTokenAccount, type TokenAccount } from "./token-accounting.js";
 import { accountOfAgent, checkAccountLimit, freshQuotaReading, measureDelegation, orchestratorAccountFromEnv, quotaAccountLines, QUOTA_LIST_TIMEOUT_MS, readAccountQuota, type PodaQuotaReading, type QuotaReaderDeps } from "./limits.js";
@@ -356,12 +356,14 @@ interface StepState {
 	repliedAt: number;
 	/** An answer of an agent or a message of the user is already among its results: no other `wait` of it holds them back. */
 	news: boolean;
+	/** What the orchestrator waited for each agent of the turn. */
+	readonly clock: WaitClock;
 }
 const STEPS = new WeakMap<DelegateToolOptions, StepState>();
 function stepOf(options: DelegateToolOptions): StepState {
 	let step = STEPS.get(options);
 	if (!step) {
-		step = { open: 0, repliedAt: 0, news: false };
+		step = { open: 0, repliedAt: 0, news: false, clock: new WaitClock() };
 		STEPS.set(options, step);
 	}
 	return step;
@@ -1109,7 +1111,13 @@ export function lookAt(workingDir: string, path: string): DelegateToolResult {
 			const needle = mode.query.toLowerCase();
 			const displayQuery = redactSecretsInText(mode.query);
 			const matches: number[] = [];
-			for (let index = 0; index < lines.length && matches.length < LOOK_SEARCH_MAX; index++) if (lines[index]!.toLowerCase().includes(needle)) matches.push(index);
+			const find = (texts: readonly string[]): void => {
+				for (let index = 0; index < lines.length && matches.length < LOOK_SEARCH_MAX; index++) if (texts.some((one) => lines[index]!.toLowerCase().includes(one))) matches.push(index);
+			};
+			find([needle]);
+			// `one|other` that is not in the file as it is written: any of them, in one look instead of several.
+			const either = needle.split("|").map((one) => one.trim()).filter(Boolean);
+			if (matches.length === 0 && either.length > 1) find(either);
 			if (matches.length === 0) return text(partial ? `${shownPath}: no line in the first ${body.length} B read of ${size} B (partial read) contains the searched text.` : `${shownPath}: no line contains the searched text.`);
 			const wanted = new Set<number>();
 			for (const match of matches) for (let at = Math.max(0, match - LOOK_SEARCH_CONTEXT); at <= Math.min(lines.length - 1, match + LOOK_SEARCH_CONTEXT); at++) wanted.add(at);
@@ -1125,7 +1133,7 @@ export function lookAt(workingDir: string, path: string): DelegateToolResult {
 		if (safeText.length > LOOK_LARGE_CHARS) {
 			const first = lines.slice(0, LOOK_FIRST_LINES).map((line, index) => `${index + 1}: ${line}`).join("\n");
 			const index = topLevelDeclarations(shownPath, lines);
-			const more = `To read more: look "${shownPath}:120-180" for a line range, "${shownPath}:120" around a line, or "${shownPath}?text" to search.`;
+			const more = `To read more: look "${shownPath}:120-180" for a line range, "${shownPath}:120" around a line, or "${shownPath}?text" to search ("?one|other" finds either).`;
 			const content = [
 				`${shownPath} · ${size} B${cut} · ${lines.length} lines (large file: first ${Math.min(LOOK_FIRST_LINES, lines.length)} lines and a declaration index)`,
 				"",
@@ -1240,7 +1248,9 @@ function requestStop(run: DelegatedRun, why: NonNullable<DelegatedRun["stopping"
  */
 async function answerOf(run: DelegatedRun, until: WaitLimits & { readonly collapseFinished?: boolean }): Promise<DelegateToolResult> {
 	run.waiters += 1;
+	run.clock.start(run);
 	const end = await waitForRun(run, until);
+	run.clock.end(run);
 	run.waiters -= 1;
 	if (end === "cancelled") {
 		if (!run.kept && run.waiters === 0) requestStop(run, "cancel");
@@ -1866,7 +1876,7 @@ function startRun(params: Omit<Parameters<typeof runAgent>[0], "run">): Delegate
 	// Said by the orchestrator to name one agent: an id of an earlier turn must never name another one of this.
 	do id = `${agent.slot}-${randomUUID().slice(0, 6)}`.toLowerCase();
 	while (options.runs?.has(id));
-	const run: DelegatedRun = agentRun({ id, slot: agent.slot, who: `${agent.harness} · ${agent.model}`, writes: params.writes, result: Promise.resolve(text("")) });
+	const run: DelegatedRun = agentRun({ id, slot: agent.slot, who: `${agent.harness} · ${agent.model}`, writes: params.writes, result: Promise.resolve(text("")), clock: stepOf(options).clock });
 	options.runs?.set(id, run);
 	run.result = runAgent({ ...params, run })
 		.catch((err: unknown) => text(err instanceof Error ? err.message : String(err), true))
@@ -1904,7 +1914,7 @@ function learnFromPast(params: {
 }): { labels: PodaDelegationLabel[]; lines: string[]; fields: Partial<PodaDelegationRecord> } {
 	const labels: PodaDelegationLabel[] = [];
 	const lines: string[] = [];
-	const fields: { audited?: string; defects?: number; clean?: true; attributed?: Readonly<Record<string, number>>; orchestrator?: number; unattributed?: number; unattributedSlots?: readonly string[] } = {};
+	const fields: { severity?: PodaDelegationRecord["severity"]; cited?: readonly string[]; audited?: string; defects?: number; clean?: true; attributed?: Readonly<Record<string, number>>; orchestrator?: number; unattributed?: number; unattributedSlots?: readonly string[] } = {};
 	try {
 		const past = pastOf(params.options);
 		if (past.length === 0) return { labels, lines, fields };
@@ -1931,6 +1941,7 @@ function learnFromPast(params: {
 					if (params.finished && (params.verdict ?? "clean") === "clean" && saysClean(reply.text)) fields.clean = true;
 				}
 			} else {
+				Object.assign(fields, defectsSeen(reply.text));
 				const split = attributeDefects(past, params.options.parent, params.startedMs, params.need, reply.text, params.writerBusy);
 				const runIds = Object.keys(split.attributed).filter((runId) => (split.attributed[runId] ?? 0) > 0);
 				if (runIds.length > 0) {
@@ -2046,7 +2057,7 @@ async function runAgent(params: {
 	const record: typeof params.record = (fields) => {
 		if (recorded) return;
 		recorded = true;
-		params.record({ ...fields, run: { startedAt: new Date(startedMs).toISOString(), ...fields.run } });
+		params.record({ ...fields, run: { startedAt: new Date(startedMs).toISOString(), waited: run.clock.of(run), ...fields.run } });
 	};
 	// As idu-pi resolved it: where the run may write and the slot's own profile may not, no agent of the list is like it.
 	const shadow = shadowStart({ options, agents: params.agents, agent: { slot: agent.slot, canWrite: params.writes }, byRole: params.byRole });
