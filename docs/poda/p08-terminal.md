@@ -9,7 +9,8 @@ The first screen is a conversation with the **orchestrator**: a CLI, a model and
 
 - **Alt+T** or `/terminal` picks the CLI of the ten that idu-pi knows (claude, opencode, codex, pi, gentle-shell, kimi, qwen,
   antigravity, commandcode, mcode), with a mark for those that are installed. **Alt+M** or `/modelo` picks the model, or takes the one you
-  type. **Shift+Tab** or `/esfuerzo` cycles the effort. `/agentes` takes the CLI, model and effort of a fleet slot (Ctrl+O).
+  type. **Shift+Tab** or `/esfuerzo` cycles the effort. `/agentes` lists the fleet: Enter on an agent opens all that can be done
+  with it (write to it, use it as orchestrator, model, effort, function, CLI, permissions), Esc goes back one list.
 - Choosing a CLI opens a **stock/clean session**: no user MCP servers, user skills, user plugins, user hooks, user slash commands, or personal memory. Where a CLI cannot strip harmless built-in/internal helpers (such as `codex`, `mcode`, `commandcode`, or `antigravity`), those stock internal tools are allowed alongside `idu_do`. A change of model or effort keeps the session.
 - **All 10 CLIs (`claude`, `opencode`, `pi`, `gentle-shell`, `codex`, `mcode`, `commandcode`, `antigravity`, `kimi`, `qwen`) are supported.** Each recipe was measured with a local fake endpoint (no API spend):
 
@@ -135,13 +136,13 @@ its reader never processes. The rule is that no message is lost in silence and n
   their own. Cancelling stops the runs of that turn, looks again when the orchestrator has ended, and says what it could not confirm.
   Before it ends a process it checks that the process began when the run did, since the system reuses numbers.
 
-**Direct edit and tests (`/manos`).** Off by default. The user turns it on for the screen with `/manos si` (only this session) or
-`/manos siempre` (this folder, saved in `<IDU_HOME>/poda/manos.json`, never in the project); `/manos no` removes it and `/manos`
+**Direct edit and tests (`/manos`).** On by default. `/manos no` turns it off in a folder, `/manos si` turns it on again and `/manos`
 shows its state. It travels to the `idu_do` server of every CLI as `PODA_DO_MANOS` in the turn environment; a model or a file of
 the project cannot turn it on. Without it, `edit`, `undo` and `test` answer in one sentence that the user can enable it with
 `/manos`. With it, `action: "edit"` replaces exact text once (`old` empty creates a file), keeps CRLF/LF and BOM, writes atomically
-inside the project with links/junctions and the parent resolved, and returns a short diff: at most 200 lines per change and 20
-changes per turn. It refuses `.git`, `.env*`, keys/credentials, `.idu`, `node_modules`, `dist`, lockfiles and config that runs code
+inside the project with links/junctions and the parent resolved, and answers one line, `edited file:from-to (+n -m)`, without repeating
+the text just sent: that `file:from-to` is what `look` takes, for when the content is needed. There is no limit of lines per change
+or of changes per turn: running out half way would leave the project broken. It refuses `.git`, `.env*`, keys/credentials, `.idu`, `node_modules`, `dist`, lockfiles and config that runs code
 for other tools (`.claude`, `.mcp*`, `.husky`, `.github/workflows`, hooks), except `package.json` with a warning that `/pruebas`
 approvals may change; it also refuses a new secret, an `old` copied from redacted `look` output, a file changed between read and
 write, or an agent that is writing now. `action: "undo"` restores the last direct edit of the turn only if the file is still as
@@ -151,6 +152,19 @@ again. It takes no arguments, runs up to 10 minutes in its own `run-tmp` folder,
 status, duration and only failures or the last 40 lines, redacted and capped at 6,000 characters. Installing stays with an agent or
 the user. Every direct edit and test appears in the screen activity and in the delegation ledger as `direct`, never as a
 delegation or an agent run; an audit that later cites a directly edited file counts the problem on the orchestrator, not an agent.
+
+**Audits of changes.** When the request to an `audit-*` agent speaks of changes, a diff or a commit, PODA reads them from git itself and
+sends them after the request: many read-only auditors cannot run git, and finding that out costs a whole run. It takes the commits or
+the range that the request names, or else what is not committed, new files included. Files that `edit` refuses are named and never
+shown, ignored files do not appear and secrets are taken out. By its own record of the screen PODA tells the changes of this task from
+earlier ones: those are left out and named, unless `files` names them, and a file with both is marked as such. With nothing to hand
+over, or more than fits in one request (24,000 characters on Windows, where the task travels in the command line), nobody is started
+and the answer says what to do. The record keeps a `verdict`: `clean`, `defects`, `partial`, `inconclusive` or `blocked`; only `clean`
+verifies work. Details, limits and measurements: [compact-edits-and-audit-evidence.md](compact-edits-and-audit-evidence.md).
+
+**Who spent what.** The delegation ledger keeps, for each turn and run, the task, the provider, an opaque account and what its quota had
+left before and after, read without calling any model. What those readings prove and what stays unknown:
+[spend-telemetry.md](spend-telemetry.md).
 
 ## The screen
 
@@ -196,8 +210,9 @@ itself at start when the list is older than 4 h, and again every 4 h while it is
 
 Each item opens three actions:
 - **Ver novedades**: `idu-pi updates --notes <id>`.
-- **Comprobar compatibilidad**: `idu-pi updates --preview <id>` installs the new version in a temporary folder and checks every flag
-  idu-pi passes to that CLI. The verdict is compatible, review or unchecked.
+- **Comprobar compatibilidad**: `idu-pi updates --preview <id>` installs the new version in a temporary folder, checks every flag
+  idu-pi passes to that CLI and, for the CLIs below, tries it whole. Only what got worse than the installed version counts against it.
+  The verdict is compatible, review or unchecked.
 - **Aplicar**: only one of the three exact commands idu-pi emits, each bound to its own item, is run, without a shell. Anything else
   is done by hand:
   - `npm install -g <name>@<latest>`, optionally with `--allow-scripts=<name>`, under the same Node;
@@ -216,6 +231,24 @@ An install counts as applied only when the list, read again, no longer has that 
 
 **Automatic mode** (off by default) applies only what idu-pi checked as compatible, each item when nothing uses it. Everything else
 waits for the user.
+
+### When a CLI changed
+
+`idu-pi updates --check [cli ...] [--json]` runs an installed CLI (Pi, Gentle Shell, OpenCode, Codex, Claude Code or Qwen) with the same
+command line and clean settings PODA uses, against a fake provider on this machine: a temporary home, a fake key and no way out to the
+network. No model is called. It takes from 2 to 21 s and says `ok`, `failed` or `unknown` for: start, answer, tools, resume, read
+(an agent that may only read can read), readonly (and cannot write), stop, tokens, cost, session id, isolation and MCP. Code: `src/cli-capabilities.ts` and `src/fake-provider.ts`.
+
+PODA runs it by itself only before the first agent of a CLI whose file, version or PODA contract changed (`src/cli-changed.ts`). Nothing
+runs at start. The result is kept in `<IDU_HOME>/cli-capabilities.json` and used until one of those three changes again.
+
+| What failed | What PODA does |
+| --- | --- |
+| `cost` or `tokens` | That figure is unknown in every run of that CLI. The CLI goes on working. |
+| `isolation` or `readonly` | That version is not used, with the reason. The other CLIs go on. |
+| Anything else | A warning that names it. |
+
+Quota windows, the models of an account and a real sandboxed command of the provider are not covered: they need the real account.
 
 ## Typing
 

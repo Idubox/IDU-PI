@@ -140,6 +140,12 @@ export interface OverheadComponents {
 	auditAndReviewUsdEq: number | null;
 	/** Expected redo/rework cost when a delegated or direct attempt fails verification. */
 	expectedReworkUsdEq: number | null;
+	/** Orchestrator/agent blocking wait cost (USD-equivalent). */
+	blockingWaitUsdEq?: number | null;
+	/** Explicit retry cost (USD-equivalent), separate from expected rework. */
+	retriesUsdEq?: number | null;
+	/** Explicit correction cost (USD-equivalent), separate from expected rework. */
+	correctionsUsdEq?: number | null;
 	/**
 	 * Anti-double-counting flag: when true, parent coordination / EV cost is
 	 * already captured inside the parent's `apiEquivalentUsd` / `meteredCostUsd`
@@ -253,6 +259,12 @@ export interface RouteCandidate {
 	};
 	economics: EconomicBreakdown;
 	quality: QualityEvidence;
+	/** Optional route availability now; false is unavailable, undefined is unknown (warning). */
+	available?: boolean;
+	/** Alias for `available` for callers that name the field `availableNow`. */
+	availableNow?: boolean;
+	/** Optional resources this route has (compared against task.requiredResources). */
+	resources?: string[];
 }
 
 export interface TaskSignals {
@@ -267,6 +279,8 @@ export interface TaskSignals {
 	canResolveWithDirectTool: boolean;
 	/** Estimated changed lines or inspection footprint, when available. */
 	estimatedScopeLines?: number | null;
+	/** Resources the task requires (candidates list what they have). */
+	requiredResources?: string[];
 }
 
 export interface AdvisorPolicy {
@@ -286,10 +300,12 @@ export interface AdvisorPolicy {
 	/** Default reserve floors when an account does not declare its own reserve. */
 	defaultReserve5hPct: number;
 	defaultReserveWeeklyPct: number;
-	/** When true, unknown quota on a subscription account blocks selection rather than warning. */
+	/** When true, unknown/stale quota or a reserve that cannot be guaranteed blocks selection rather than warning. */
 	failClosedOnUnknownQuota: boolean;
 	/** When false, candidates with `sampleSize === 0` cannot be auto-selected and escalate to abstain. */
 	allowUnobservedCandidates: boolean;
+	/** When true, a free route's known zero metered price counts as its cost; otherwise it competes by API equivalent. */
+	preferFree: boolean;
 	/**
 	 * Explicit opportunity-cost weights (preferences, NOT invoices):
 	 * - `quotaShadowUsdPerPp`: USD opportunity weight per percentage point on the binding window
@@ -305,7 +321,7 @@ export interface AdvisorPolicy {
 }
 
 export const DEFAULT_ADVISOR_POLICY: AdvisorPolicy = {
-	policyVersion: "poda-advisor/v0.2",
+	policyVersion: "poda-advisor/v0.3",
 	maxMeteredSpendUsd: 0.5,
 	maxLatencyMs: null,
 	minQualityBar: 0.6,
@@ -316,6 +332,7 @@ export const DEFAULT_ADVISOR_POLICY: AdvisorPolicy = {
 	defaultReserveWeeklyPct: 25,
 	failClosedOnUnknownQuota: false,
 	allowUnobservedCandidates: true,
+	preferFree: false,
 	weights: {
 		quotaShadowUsdPerPp: 0.25,
 		latencyUsdPerSecond: 0.002,
@@ -337,9 +354,12 @@ export interface GateViolation {
 		| "SECURITY_INSUFFICIENT_ISOLATION"
 		| "SECURITY_PERMISSION_MISMATCH"
 		| "CAPABILITY_R0_NOT_APPLICABLE"
+		| "CAPABILITY_MISSING_RESOURCE"
+		| "ROUTE_UNAVAILABLE"
 		| "BUDGET_METERED_EXCEEDED"
 		| "BUDGET_UNKNOWN_METERED_COST"
 		| "LATENCY_EXCEEDED"
+		| "LATENCY_UNKNOWN_FOR_CAP"
 		| "QUOTA_EXHAUSTED_OR_BELOW_RESERVE"
 		| "QUOTA_UNKNOWN_FAIL_CLOSED"
 		| "QUALITY_BELOW_BAR"
@@ -359,8 +379,12 @@ export interface EvaluatedCandidate {
 	effectiveApiEquivalentUsd: number | null;
 	/** Effective metered spend (USD). `null` if unknown. */
 	effectiveMeteredCostUsd: number | null;
-	/** Composite preference score J(a) used ONLY among hard-gate-eligible candidates. */
+	/** Composite preference score J(a) used ONLY among hard-gate-eligible candidates; null when weighted data is unknown. */
 	score: number | null;
+	/** Which money basis produced the score term. */
+	costBasis: "metered" | "api_equivalent" | "free_zero" | "unknown";
+	/** Overhead components counted once each. */
+	overheadBreakdown: OverheadBreakdown;
 	qualityStats: {
 		sampleSize: number;
 		observedPassRate: number | null;
@@ -369,6 +393,40 @@ export interface EvaluatedCandidate {
 		reworkRate: number | null;
 	};
 	unknownFields: string[];
+}
+
+export interface OverheadBreakdown {
+	preparationUsdEq: number;
+	toolContextUsdEq: number;
+	coordinationUsdEq: number;
+	blockingWaitUsdEq: number;
+	reviewUsdEq: number;
+	retriesUsdEq: number;
+	correctionsUsdEq: number;
+	reworkUsdEq: number;
+	totalUsdEq: number;
+}
+
+export interface DecisionAlternative {
+	candidateId: string;
+	reason: string;
+}
+
+export interface DecisionPart {
+	reason: string;
+	bestRejectedAlternative: DecisionAlternative | null;
+	missingData: string[];
+}
+
+export interface RoutingDecisions {
+	/** Is delegating worth it or is working directly better. */
+	delegateVsDirect: DecisionPart & { choice: "delegate" | "direct" | "abstain" };
+	/** To whom (selected candidate). */
+	target: DecisionPart & { candidateId: string | null };
+	/** Audit advice only, from existing risk/evidence data; never an obligation. */
+	audit: DecisionPart & { recommended: boolean; obligation: false };
+	/** Must the advisor abstain. */
+	abstain: DecisionPart & { mustAbstain: boolean };
 }
 
 export interface RoutingRecommendation {
@@ -382,6 +440,8 @@ export interface RoutingRecommendation {
 	alternatives: EvaluatedCandidate[];
 	/** Honest epistemic warnings (low sample size, unknown quota/cost, synthetic evidence). */
 	warnings: string[];
+	/** Separated decisions (delegate vs direct, target, audit advice, abstention). */
+	decisions: RoutingDecisions;
 }
 
 // ---------------------------------------------------------------------------
@@ -515,6 +575,7 @@ function checkIntermediaryTools(
 	dataClass: DataClass,
 	tools: ToolEndpointPolicy[],
 	requireZdrForPrivate: boolean,
+	explicitRemoteAuthorization = false,
 ): GateViolation[] {
 	const violations: GateViolation[] = [];
 	if (dataClass === "D0") return violations;
@@ -537,7 +598,9 @@ function checkIntermediaryTools(
 			continue;
 		}
 		// Remote or unknown tool egress on D1/D2: apply the same fail-closed bar!
+		// D2 leaves the machine only when the user authorized it, also through the tool of a local model.
 		const failsRemote =
+			(dataClass === "D2" && !explicitRemoteAuthorization) ||
 			tool.egress === "unknown" ||
 			!tool.policyVerified ||
 			!tool.effectiveEndpoint ||
@@ -557,22 +620,47 @@ function checkIntermediaryTools(
  * Sums known overhead components in USD-equivalent while preventing double-counting
  * when parent coordination/classification is already included in parent telemetry.
  */
+export function computeOverheadBreakdown(ov: OverheadComponents): OverheadBreakdown {
+	const round6 = (n: number) => Math.round(n * 1_000_000) / 1_000_000;
+	const sumKnown = (...parts: Array<number | null | undefined>): number => {
+		let sum = 0;
+		for (const part of parts) if (part !== null && part !== undefined) sum += part;
+		return round6(sum);
+	};
+	const preparationUsdEq = sumKnown(ov.startupUsdEq, ov.sessionSwitchUsdEq, ov.cacheLossUsdEq);
+	const toolContextUsdEq = sumKnown(ov.toolSurfaceUsdEq);
+	// Never add classification/coordination twice if already captured in parent telemetry!
+	const coordinationUsdEq = ov.coordinationIncludedInParentTelemetry ? 0 : sumKnown(ov.classificationUsdEq);
+	const blockingWaitUsdEq = sumKnown(ov.blockingWaitUsdEq);
+	const reviewUsdEq = sumKnown(ov.auditAndReviewUsdEq);
+	const retriesUsdEq = sumKnown(ov.retriesUsdEq);
+	const correctionsUsdEq = sumKnown(ov.correctionsUsdEq);
+	const reworkUsdEq = sumKnown(ov.expectedReworkUsdEq);
+	const totalUsdEq = round6(
+		preparationUsdEq +
+			toolContextUsdEq +
+			coordinationUsdEq +
+			blockingWaitUsdEq +
+			reviewUsdEq +
+			retriesUsdEq +
+			correctionsUsdEq +
+			reworkUsdEq,
+	);
+	return {
+		preparationUsdEq,
+		toolContextUsdEq,
+		coordinationUsdEq,
+		blockingWaitUsdEq,
+		reviewUsdEq,
+		retriesUsdEq,
+		correctionsUsdEq,
+		reworkUsdEq,
+		totalUsdEq,
+	};
+}
+
 export function computeKnownOverheadUsdEq(ov: OverheadComponents): number {
-	const parts: Array<number | null> = [
-		ov.startupUsdEq,
-		ov.sessionSwitchUsdEq,
-		ov.cacheLossUsdEq,
-		ov.toolSurfaceUsdEq,
-		ov.auditAndReviewUsdEq,
-		ov.expectedReworkUsdEq,
-		// Never add classification/coordination twice if already captured in parent telemetry!
-		ov.coordinationIncludedInParentTelemetry ? 0 : ov.classificationUsdEq,
-	];
-	let sum = 0;
-	for (const part of parts) {
-		if (part !== null) sum += part;
-	}
-	return Math.round(sum * 1_000_000) / 1_000_000;
+	return computeOverheadBreakdown(ov).totalUsdEq;
 }
 
 /**
@@ -606,8 +694,10 @@ export function evaluateRouting(params: {
 			...(params.policy?.weights ?? {}),
 		},
 	};
+	const round6 = (n: number) => Math.round(n * 1_000_000) / 1_000_000;
 
 	const evaluated: EvaluatedCandidate[] = [];
+	const overheads: OverheadComponents[] = [];
 	const globalWarnings: string[] = [];
 
 	for (const candidate of params.candidates) {
@@ -615,12 +705,33 @@ export function evaluateRouting(params: {
 		const warnings: string[] = [];
 		const unknownFields: string[] = [];
 
-		// Gate 0: Applicability & permissions
+		// Gate 0: Applicability, availability, required resources & permissions
 		if (candidate.routeClass === "R0_DIRECT_TOOL" && !params.task.canResolveWithDirectTool) {
 			violations.push({
 				code: "CAPABILITY_R0_NOT_APPLICABLE",
 				detail: "Task cannot be resolved deterministically by a direct tool without LLM reasoning.",
 			});
+		}
+		const availability = candidate.available ?? candidate.availableNow;
+		if (candidate.mechanism === "abstain") {
+			violations.push({ code: "ROUTE_UNAVAILABLE", detail: `"${candidate.candidateId}" does no work: to abstain is the answer when no route is left, not a route.` });
+		} else if (availability === false) {
+			violations.push({
+				code: "ROUTE_UNAVAILABLE",
+				detail: `Route "${candidate.candidateId}" is not available now.`,
+			});
+		} else if (availability === undefined) {
+			unknownFields.push("available");
+			warnings.push(`Route availability for "${candidate.candidateId}" is unknown (presumed available).`);
+		}
+		const candidateResources = new Set(candidate.resources ?? []);
+		for (const required of params.task.requiredResources ?? []) {
+			if (!candidateResources.has(required)) {
+				violations.push({
+					code: "CAPABILITY_MISSING_RESOURCE",
+					detail: `Route "${candidate.candidateId}" lacks required resource "${required}".`,
+				});
+			}
 		}
 		if (params.task.requiresWrite && candidate.permissions !== "workspace") {
 			violations.push({
@@ -634,7 +745,7 @@ export function evaluateRouting(params: {
 			...checkPrivacyAttestation(params.task.dataClass, candidate.privacy, policy.requireZdrForPrivate),
 		);
 		violations.push(
-			...checkIntermediaryTools(params.task.dataClass, candidate.tools, policy.requireZdrForPrivate),
+			...checkIntermediaryTools(params.task.dataClass, candidate.tools, policy.requireZdrForPrivate, candidate.privacy.explicitRemoteAuthorization === true),
 		);
 
 		// Gate 2: Mandatory security controls & capsule isolation
@@ -657,7 +768,8 @@ export function evaluateRouting(params: {
 					detail: "Executor route must declare capsule isolation level.",
 				});
 			} else if (
-				ISOLATION_RANK[candidate.capsuleIsolation] < ISOLATION_RANK[policy.minIsolationForExecutors]
+				// Written so that a level nobody knows, which has no rank, is refused too.
+				!(ISOLATION_RANK[candidate.capsuleIsolation] >= ISOLATION_RANK[policy.minIsolationForExecutors])
 			) {
 				violations.push({
 					code: "SECURITY_INSUFFICIENT_ISOLATION",
@@ -667,26 +779,45 @@ export function evaluateRouting(params: {
 		}
 
 		// Gate 3: Account quota & reserve floor (unknown !== 0)
+		// Always include the account the candidate actually runs on, even when quotaDeltaByAccount is silent.
 		let bindingQuotaDeltaSum = 0;
-		for (const [accountKey, delta] of Object.entries(candidate.economics.quotaDeltaByAccount)) {
+		const quotaDeltaUnknown: string[] = [];
+		const effectiveAccount = candidate.privacy.effectiveAccount;
+		const accountKeys = new Set(Object.keys(candidate.economics.quotaDeltaByAccount));
+		if (effectiveAccount) accountKeys.add(effectiveAccount);
+		// Naming what it takes from another account, such as the one of the orchestrator, does not say which is its own.
+		const subscription = candidate.billingKind === "subscription";
+		// Credit and free plans run out too; what never leaves the computer has no account.
+		if (!effectiveAccount && (subscription || (candidate.billingKind !== "none" && candidate.privacy.egress !== "local_only"))) {
+			const reason = `"${candidate.candidateId}" spends ${subscription ? "a subscription" : "an account"} and does not say which: its quota cannot be checked.`;
+			unknownFields.push("effectiveAccount");
+			if (subscription) quotaDeltaUnknown.push("unnamed account");
+			if (policy.failClosedOnUnknownQuota) violations.push({ code: "QUOTA_UNKNOWN_FAIL_CLOSED", detail: reason });
+			else warnings.push(reason);
+		}
+		for (const accountKey of accountKeys) {
 			const acc = params.accounts[accountKey];
 			const reserve5h = acc?.reserve5hPct ?? policy.defaultReserve5hPct;
 			const reserveWeek = acc?.reserveWeeklyPct ?? policy.defaultReserveWeeklyPct;
-
 			const rem5h = acc?.remaining5hPct ?? null;
 			const remWeek = acc?.remainingWeeklyPct ?? null;
+			const stale = acc?.stale === true;
+			const declared = candidate.economics.quotaDeltaByAccount[accountKey];
+			const delta = declared ?? { window5hPp: null, windowWeeklyPp: null };
 
-			if (rem5h === null && remWeek === null) {
+			const missingQuota: string[] = [];
+			if (!acc) missingQuota.push("account");
+			if (rem5h === null) missingQuota.push("remaining5hPct");
+			if (remWeek === null) missingQuota.push("remainingWeeklyPct");
+			if (stale) missingQuota.push("stale");
+			if (missingQuota.length > 0) {
 				unknownFields.push(`quota.${accountKey}`);
-				if (policy.failClosedOnUnknownQuota && candidate.billingKind === "subscription") {
-					violations.push({
-						code: "QUOTA_UNKNOWN_FAIL_CLOSED",
-						detail: `Quota for subscription account "${accountKey}" is unknown (never treated as 0).`,
-					});
+				const reason = `Quota for account "${accountKey}" is unknown or stale (missing: ${missingQuota.join(", ")}); never treated as 0.`;
+				if (policy.failClosedOnUnknownQuota) {
+					violations.push({ code: "QUOTA_UNKNOWN_FAIL_CLOSED", detail: reason });
 				} else {
-					warnings.push(`Quota for account "${accountKey}" is unknown (preserved as null, not 0).`);
+					warnings.push(reason);
 				}
-				continue;
 			}
 
 			if (rem5h !== null) {
@@ -717,23 +848,40 @@ export function evaluateRouting(params: {
 			}
 
 			// Single binding window per account so overlapping 5h/weekly windows are NEVER double-counted!
-			const bindingDelta = Math.max(delta.window5hPp ?? 0, delta.windowWeeklyPp ?? 0);
-			if (delta.window5hPp === null && delta.windowWeeklyPp === null) {
-				unknownFields.push(`quotaDelta.${accountKey}`);
-			} else {
-				bindingQuotaDeltaSum += bindingDelta;
+			// An undeclared delta only matters for a subscription account the candidate runs on.
+			const deltaRequired = declared !== undefined || candidate.billingKind === "subscription";
+			if (deltaRequired) {
+				const missingDelta: string[] = [];
+				if (delta.window5hPp === null) missingDelta.push("window5hPp");
+				if (delta.windowWeeklyPp === null) missingDelta.push("windowWeeklyPp");
+				if (missingDelta.length > 0) {
+					unknownFields.push(`quotaDelta.${accountKey}`);
+					quotaDeltaUnknown.push(...missingDelta.map((m) => `${accountKey}.${m}`));
+					const reason = `Quota delta for account "${accountKey}" is unknown (missing: ${missingDelta.join(", ")}); not treated as 0.`;
+					// What it will take is not known, so a mandatory reserve cannot be promised.
+					if (policy.failClosedOnUnknownQuota) violations.push({ code: "QUOTA_UNKNOWN_FAIL_CLOSED", detail: reason });
+					else warnings.push(reason);
+				} else {
+					bindingQuotaDeltaSum += Math.max(delta.window5hPp!, delta.windowWeeklyPp!);
+				}
 			}
 		}
 
 		// Gate 4: Hard spending cap (strictly on meteredCostUsd, never mixing apiEquivalentUsd)
 		const metered = candidate.economics.meteredCostUsd;
+		const meteredRoute = candidate.billingKind === "low_cost_api" || candidate.billingKind === "premium_api";
 		if (metered === null) {
-			if (candidate.billingKind === "low_cost_api" || candidate.billingKind === "premium_api") {
+			if (meteredRoute) {
 				unknownFields.push("meteredCostUsd");
-				violations.push({
-					code: "BUDGET_UNKNOWN_METERED_COST",
-					detail: `Metered billing route "${candidate.candidateId}" has unknown meteredCostUsd (never treated as 0).`,
-				});
+				const reason = `Metered route "${candidate.candidateId}" has unknown meteredCostUsd (never treated as 0).`;
+				if (policy.maxMeteredSpendUsd !== null) {
+					violations.push({
+						code: "BUDGET_UNKNOWN_METERED_COST",
+						detail: `Spend cap $${policy.maxMeteredSpendUsd.toFixed(4)} cannot be guaranteed: ${reason}`,
+					});
+				} else {
+					warnings.push(reason);
+				}
 			} else if (candidate.billingKind === "subscription") {
 				unknownFields.push("meteredCostUsd");
 			}
@@ -748,6 +896,12 @@ export function evaluateRouting(params: {
 		const latencyMs = candidate.economics.latencyMs;
 		if (latencyMs === null) {
 			unknownFields.push("latencyMs");
+			if (policy.maxLatencyMs !== null) {
+				violations.push({
+					code: "LATENCY_UNKNOWN_FOR_CAP",
+					detail: `Latency cap ${policy.maxLatencyMs}ms cannot be guaranteed: latencyMs is unknown.`,
+				});
+			}
 		} else if (policy.maxLatencyMs !== null && latencyMs > policy.maxLatencyMs) {
 			violations.push({
 				code: "LATENCY_EXCEEDED",
@@ -797,25 +951,59 @@ export function evaluateRouting(params: {
 			unknownFields.push("apiEquivalentUsd");
 		}
 
+		// Money basis: metered when known and > 0, else API equivalent (free zero only with preferFree).
+		let baseMoney: number | null = null;
+		let costBasis: EvaluatedCandidate["costBasis"] = "unknown";
+		if (metered !== null && metered > 0) {
+			baseMoney = metered;
+			costBasis = "metered";
+		} else if (policy.preferFree && metered === 0) {
+			baseMoney = 0;
+			costBasis = "free_zero";
+		} else if (candidate.economics.apiEquivalentUsd !== null) {
+			baseMoney = candidate.economics.apiEquivalentUsd;
+			costBasis = "api_equivalent";
+		}
+
+		// The rework may come in money, as a rate that repeats that part of the work, or both ways: the larger one, once and never both.
+		const reworkSaid = [candidate.economics.overhead.expectedReworkUsdEq, reworkRate !== null && baseMoney !== null ? round6(reworkRate * baseMoney) : null].filter((value): value is number => value !== null);
+		const overhead: OverheadComponents = { ...candidate.economics.overhead, expectedReworkUsdEq: reworkSaid.length > 0 ? Math.max(...reworkSaid) : null };
+		const overheadBreakdown = computeOverheadBreakdown(overhead);
+		overheads.push(overhead);
+
+		const rankedUnknownReasons: string[] = [];
+		if (baseMoney === null) {
+			const missing: string[] = [];
+			if (metered === null) missing.push("meteredCostUsd");
+			if (candidate.economics.apiEquivalentUsd === null) missing.push("apiEquivalentUsd");
+			if (missing.length === 0) missing.push("cost");
+			rankedUnknownReasons.push("cost");
+			warnings.push(
+				`Cost is unknown (missing: ${missing.join(", ")}); ranked after candidates with known cost.`,
+			);
+		}
+		if (quotaDeltaUnknown.length > 0 && policy.weights.quotaShadowUsdPerPp !== 0) {
+			rankedUnknownReasons.push("quotaDelta");
+			warnings.push(
+				`Weighted quota term is unknown (missing: quotaDelta.${quotaDeltaUnknown.join(", quotaDelta.")}); not treated as 0.`,
+			);
+		}
+		if (latencyMs === null && policy.weights.latencyUsdPerSecond !== 0) {
+			rankedUnknownReasons.push("latencyMs");
+			warnings.push("Latency is unknown (missing: latencyMs); not treated as 0 and ranked after candidates with known latency.");
+		}
+
 		const eligible = violations.length === 0;
 		let score: number | null = null;
-		if (eligible) {
-			// J(a) = metered + apiEqWeight * effectiveApiEq + shadowQuota * bindingQuotaDelta + latencyWeight * sec
-			// Note: rework cost is already included in `effectiveApiEq` via `overhead.expectedReworkUsdEq`,
-			// plus if metered route has reworkRate > 0, inflate metered expected spend proportionally.
-			const expectedMetered =
-				metered === null
-					? 0
-					: reworkRate !== null && reworkRate > 0
-						? metered * (1 + reworkRate)
-						: metered;
-			const apiTerm =
-				(effectiveApiEq ?? computeKnownOverheadUsdEq(candidate.economics.overhead)) *
-				policy.weights.apiEquivalentWeight;
+		if (eligible && rankedUnknownReasons.length === 0) {
+			const weightedBase =
+				costBasis === "api_equivalent"
+					? baseMoney! * policy.weights.apiEquivalentWeight
+					: baseMoney!;
 			const quotaTerm = bindingQuotaDeltaSum * policy.weights.quotaShadowUsdPerPp;
-			const latencyTerm =
-				latencyMs !== null ? (latencyMs / 1000) * policy.weights.latencyUsdPerSecond : 0;
-			score = Math.round((expectedMetered + apiTerm + quotaTerm + latencyTerm) * 1_000_000) / 1_000_000;
+			const latencyTerm = (latencyMs! / 1000) * policy.weights.latencyUsdPerSecond;
+			// Rework is counted once via overheadBreakdown.reworkUsdEq (never also inflating metered).
+			score = round6(weightedBase + overheadBreakdown.totalUsdEq + quotaTerm + latencyTerm);
 		}
 
 		evaluated.push({
@@ -829,6 +1017,8 @@ export function evaluateRouting(params: {
 			effectiveApiEquivalentUsd: effectiveApiEq,
 			effectiveMeteredCostUsd: metered,
 			score,
+			costBasis,
+			overheadBreakdown,
 			qualityStats: {
 				sampleSize,
 				observedPassRate,
@@ -840,43 +1030,165 @@ export function evaluateRouting(params: {
 		});
 	}
 
+	// An overhead that one route declares and another does not know: the silent one is charged the worst declared, or saying nothing would win.
+	const comparable = evaluated.flatMap((one, index) => (one.score === null ? [] : [{ overhead: overheads[index]!, one }]));
+	for (const part of ["startupUsdEq", "sessionSwitchUsdEq", "cacheLossUsdEq", "toolSurfaceUsdEq", "classificationUsdEq", "blockingWaitUsdEq", "auditAndReviewUsdEq", "retriesUsdEq", "correctionsUsdEq", "expectedReworkUsdEq"] as const) {
+		const applies = ({ overhead }: { overhead: OverheadComponents }): boolean => part !== "classificationUsdEq" || !overhead.coordinationIncludedInParentTelemetry;
+		const worst = Math.max(0, ...comparable.filter(applies).map(({ overhead }) => overhead[part] ?? 0));
+		// What the rest of the work costs is said to be missing even when nobody declares more than zero.
+		if (worst === 0 && part !== "auditAndReviewUsdEq" && part !== "expectedReworkUsdEq" && part !== "classificationUsdEq") continue;
+		for (const each of comparable) {
+			if (!applies(each) || (each.overhead[part] !== null && each.overhead[part] !== undefined)) continue;
+			each.one.score = round6(each.one.score! + worst);
+			each.one.unknownFields.push(`overhead.${part}`);
+			each.one.warnings.push(`Overhead ${part} is unknown; compared as the worst that another route declares ($${worst}), never as 0.`);
+		}
+	}
+
+	const routeOrder: Record<string, number> = {
+		R0_DIRECT_TOOL: 0,
+		R1_SINGLE_EXECUTOR: 1,
+		R2_COMPOSITE_DELEGATE: 2,
+	};
+	const inputIndex = new Map(evaluated.map((e, i) => [e.candidateId, i]));
 	const eligibleOnes = evaluated
-		.filter((e) => e.eligible && e.score !== null)
+		.filter((e) => e.eligible)
 		.sort((a, b) => {
-			if (a.score! !== b.score!) return a.score! - b.score!;
-			// Deterministic tie-break: prefer simpler route (R0 < R1 < R2)
-			const order: Record<string, number> = {
-				R0_DIRECT_TOOL: 0,
-				R1_SINGLE_EXECUTOR: 1,
-				R2_COMPOSITE_DELEGATE: 2,
-			};
-			return (order[a.routeClass] ?? 9) - (order[b.routeClass] ?? 9);
+			if (a.score !== null && b.score !== null) {
+				if (a.score !== b.score) return a.score - b.score;
+				// At the same price, the one that says what it costs.
+				const silent = (e: EvaluatedCandidate): number => e.unknownFields.filter((field) => field.startsWith("overhead.")).length;
+				if (silent(a) !== silent(b)) return silent(a) - silent(b);
+				const byClass = (routeOrder[a.routeClass] ?? 9) - (routeOrder[b.routeClass] ?? 9);
+				if (byClass !== 0) return byClass;
+				return (inputIndex.get(a.candidateId) ?? 0) - (inputIndex.get(b.candidateId) ?? 0);
+			}
+			if (a.score !== null) return -1;
+			if (b.score !== null) return 1;
+			// Between unknowns keep a stable order.
+			return (inputIndex.get(a.candidateId) ?? 0) - (inputIndex.get(b.candidateId) ?? 0);
 		});
 
+	const describeAlternative = (alt: EvaluatedCandidate, winner: EvaluatedCandidate | null): DecisionAlternative => {
+		if (!alt.eligible) {
+			return {
+				candidateId: alt.candidateId,
+				reason: `Denied: ${alt.violations.map((v) => `${v.code} (${v.detail})`).join("; ")}`,
+			};
+		}
+		if (alt.score !== null && winner?.score != null) {
+			return {
+				candidateId: alt.candidateId,
+				reason: `Eligible but scored ${alt.score} vs selected ${winner.score} (higher preference cost).`,
+			};
+		}
+		if (alt.score !== null) {
+			return { candidateId: alt.candidateId, reason: `Eligible with score ${alt.score}.` };
+		}
+		return {
+			candidateId: alt.candidateId,
+			reason: `Eligible but weighted data is unknown (${alt.unknownFields.join(", ") || "unknown"}); ranked after known-cost candidates.`,
+		};
+	};
+	const bestRejected = (winner: EvaluatedCandidate | null): DecisionAlternative | null => {
+		if (winner) {
+			const nextEligible = eligibleOnes.find((e) => e.candidateId !== winner.candidateId);
+			if (nextEligible) return describeAlternative(nextEligible, winner);
+			const denied = evaluated
+				.filter((e) => !e.eligible)
+				.sort((a, b) => a.violations.length - b.violations.length)[0];
+			return denied ? describeAlternative(denied, winner) : null;
+		}
+		const firstDenied = evaluated
+			.filter((e) => !e.eligible)
+			.sort((a, b) => a.violations.length - b.violations.length)[0];
+		return firstDenied ? describeAlternative(firstDenied, null) : null;
+	};
+	const allUnknown = [...new Set(evaluated.flatMap((e) => e.unknownFields))].sort();
+
 	if (eligibleOnes.length === 0) {
-		const reasons = evaluated
-			.map((e) => `${e.candidateId}: ${[...new Set(e.violations.map((v) => v.code))].join(",")}`)
-			.join("; ");
+		const perCandidate = evaluated
+			.map((e) => {
+				if (e.eligible) return `${e.candidateId}: eligible`;
+				const limits = e.violations.map((v) => `${v.code} (${v.detail})`).join("; ");
+				return `${e.candidateId}: ${limits}`;
+			})
+			.join(" | ");
+		const rationale =
+			evaluated.length === 0
+				? "Abstaining: no candidate routes were supplied."
+				: `Abstaining: no candidate route met mandatory limits. ${perCandidate}`;
 		return {
 			policyVersion: policy.policyVersion,
 			taskId: params.task.taskId,
 			recommendedRoute: "R3_ABSTAIN",
 			recommendedMechanism: "abstain",
 			selectedCandidateId: null,
-			rationale:
-				evaluated.length === 0
-					? "Abstaining: no candidate routes were supplied."
-					: `Abstaining: all ${evaluated.length} candidate route(s) failed hard constraints (${reasons}).`,
+			rationale,
 			alternatives: evaluated,
 			warnings: [...globalWarnings, "No route satisfied all hard security, privacy, quota, budget, and quality constraints."],
+			decisions: {
+				delegateVsDirect: {
+					choice: "abstain",
+					reason: "No eligible route; cannot say delegating beats working directly.",
+					bestRejectedAlternative: bestRejected(null),
+					missingData: allUnknown,
+				},
+				target: {
+					candidateId: null,
+					reason: "No candidate met the mandatory limits.",
+					bestRejectedAlternative: bestRejected(null),
+					missingData: allUnknown,
+				},
+				audit: {
+					recommended: false,
+					obligation: false,
+					reason: "Advice only, never an obligation: no route was selected, so no work needs audit advice yet.",
+					bestRejectedAlternative: null,
+					missingData: allUnknown,
+				},
+				abstain: {
+					mustAbstain: true,
+					reason: rationale,
+					bestRejectedAlternative: bestRejected(null),
+					missingData: allUnknown,
+				},
+			},
 		};
 	}
 
 	const winner = eligibleOnes[0];
 	const runnerUp = eligibleOnes[1];
 	const runnerUpNote = runnerUp
-		? ` Runner-up "${runnerUp.candidateId}" (${runnerUp.routeClass}) scored ${runnerUp.score}.`
+		? ` Runner-up "${runnerUp.candidateId}" (${runnerUp.routeClass}) scored ${runnerUp.score ?? "N/D (unknown weighted data)"}.`
 		: "";
+	const winnerIsUnknown = winner.score === null;
+	const winnerNote = winnerIsUnknown
+		? ` Winner has unknown weighted data (${winner.unknownFields.join(", ") || "unknown"}); no known-cost eligible candidate existed.`
+		: "";
+	const winnerMissing = winner.unknownFields;
+	// A quota that nobody could read was not passed: it is said, not counted among the gates.
+	const quotaUnknown = winnerMissing.filter((field) => field === "effectiveAccount" || /^quota(Delta)?\./.test(field));
+	const gates = quotaUnknown.length ? "privacy, security, budget, and quality gates" : "privacy, security, quota, budget, and quality gates";
+	const quotaNote = quotaUnknown.length ? ` Its quota is NOT guaranteed: ${quotaUnknown.join(", ")} unknown, so it may have none left.` : "";
+
+	const riskReasons: string[] = [];
+	if (winner.routeClass === "R2_COMPOSITE_DELEGATE") riskReasons.push("delegated work");
+	if (winner.qualityStats.sampleSize === 0) riskReasons.push("no quality samples (unobserved)");
+	if (winner.qualityStats.observedPassRate !== null && winner.qualityStats.observedPassRate < 1) {
+		riskReasons.push(`observed pass rate ${winner.qualityStats.observedPassRate}`);
+	}
+	if (winner.qualityStats.reworkRate !== null && winner.qualityStats.reworkRate > 0) {
+		riskReasons.push(`rework rate ${winner.qualityStats.reworkRate}`);
+	}
+	if (["multi_module", "architecture", "large_impl"].includes(params.task.taskClass)) {
+		riskReasons.push(`task class ${params.task.taskClass}`);
+	}
+	const auditRecommended = riskReasons.length > 0;
+	const auditReason = auditRecommended
+		? `Advice only, never an obligation: risk/evidence (${riskReasons.join("; ")}) makes an independent audit worth considering.`
+		: "Advice only, never an obligation: task is small with clean verified evidence; an independent audit is not indicated by the available data.";
+	const bestRejectedForWinner = bestRejected(winner);
 
 	return {
 		policyVersion: policy.policyVersion,
@@ -884,9 +1196,44 @@ export function evaluateRouting(params: {
 		recommendedRoute: winner.routeClass,
 		recommendedMechanism: winner.mechanism,
 		selectedCandidateId: winner.candidateId,
-		rationale: `Selected "${winner.candidateId}" (${winner.routeClass} via ${winner.mechanism}) with preference score ${winner.score} after passing all hard privacy, security, quota, budget, and quality gates.${runnerUpNote}`,
+		rationale: `Selected "${winner.candidateId}" (${winner.routeClass} via ${winner.mechanism}) with preference score ${winner.score ?? "N/D"} after passing all hard ${gates}.${quotaNote}${runnerUpNote}${winnerNote}`,
 		alternatives: evaluated,
 		warnings: [...globalWarnings, ...winner.warnings],
+		decisions: {
+			delegateVsDirect: {
+				choice: winner.routeClass === "R2_COMPOSITE_DELEGATE" ? "delegate" : "direct",
+				reason:
+					winner.routeClass === "R2_COMPOSITE_DELEGATE"
+						? `Delegating via "${winner.candidateId}" scored best among eligible routes.`
+						: `Working directly via "${winner.candidateId}" scored best among eligible routes.`,
+				bestRejectedAlternative: bestRejectedForWinner,
+				missingData: winnerMissing,
+			},
+			target: {
+				candidateId: winner.candidateId,
+				reason: `Selected "${winner.candidateId}" (${winner.label}) as the best eligible route.`,
+				bestRejectedAlternative: bestRejectedForWinner,
+				missingData: winnerMissing,
+			},
+			audit: {
+				recommended: auditRecommended,
+				obligation: false,
+				reason: auditReason,
+				bestRejectedAlternative: {
+					candidateId: auditRecommended ? "skip_audit" : "independent_audit",
+					reason: auditRecommended
+						? "Skipping audit leaves the noted risk/evidence unverified."
+						: "An audit would add review cost without a risk signal in the available data.",
+				},
+				missingData: winnerMissing,
+			},
+			abstain: {
+				mustAbstain: false,
+				reason: `An eligible route was found ("${winner.candidateId}"), so abstention is not required.`,
+				bestRejectedAlternative: bestRejectedForWinner,
+				missingData: winnerMissing,
+			},
+		},
 	};
 }
 

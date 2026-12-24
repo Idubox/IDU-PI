@@ -13,11 +13,15 @@ import { unwrapCmdExecutable } from "../../cmdline.js";
 import { loadIduConfig } from "../../config.js";
 import { redactSecretsInText } from "../../security-scan.js";
 import { killChildTreeAsync, PodaLineBuffer } from "./process-kill.js";
+import type { TokenAccount } from "./token-accounting.js";
+import { readTurnUsage } from "./turn-usage.js";
 
 export interface PodaInsight {
 	readonly recap: string;
 	readonly suggestion: string;
 	readonly costUsd: number | null;
+	/** What it spent, as Claude Code reports it. */
+	readonly account?: TokenAccount | null;
 }
 
 export interface PodaInsightCall {
@@ -60,6 +64,16 @@ export function parseInsight(text: string): { readonly recap: string; readonly s
 		// A suggestion is something to say, never a command of the terminal.
 		const suggestion = clean(value.siguiente, 160).replace(/^\/.*$/, "");
 		return recap || suggestion ? { recap, suggestion } : null;
+	} catch {
+		return null;
+	}
+}
+
+/** What the call spent, read from its result like any other of Claude Code. Null when it does not say. */
+export function insightAccount(result: unknown): TokenAccount | null {
+	try {
+		const usage = readTurnUsage("claude", [JSON.stringify(result)]);
+		return usage.everyone ?? usage.account;
 	} catch {
 		return null;
 	}
@@ -126,7 +140,7 @@ export function claudeInsightPort(): PodaInsightPort {
 							const costUsd = typeof result.total_cost_usd === "number" ? result.total_cost_usd : null;
 							const parsed = !cancelled && typeof result.result === "string" && result.is_error !== true ? parseInsight(result.result) : null;
 							// What it cost is counted even when its answer is not used.
-							end({ recap: parsed?.recap ?? "", suggestion: parsed?.suggestion ?? "", costUsd });
+							end({ recap: parsed?.recap ?? "", suggestion: parsed?.suggestion ?? "", costUsd, account: insightAccount(result) });
 						} catch {
 							end(null);
 						}

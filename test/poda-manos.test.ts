@@ -228,8 +228,7 @@ test("manos: edit creates and replaces exact text once, preserving CRLF and BOM,
 	const created = await callDelegateTool(edit("nuevo.txt", "", "uno\ndos\n"), options);
 	assert.equal(created.isError, undefined);
 	assert.equal(readFileSync(join(dir, "nuevo.txt"), "utf8"), "uno\ndos\n");
-	assert.match(resultText(created), /\+uno/);
-	assert.match(resultText(created), /edited nuevo\.txt/);
+	assert.equal(resultText(created), "edited nuevo.txt:1-2 (+2 -0)", "it does not repeat what was just written");
 	const exists = await callDelegateTool(edit("nuevo.txt", "", "otra"), options);
 	assert.equal(exists.isError, true);
 
@@ -252,7 +251,27 @@ test("manos: edit creates and replaces exact text once, preserving CRLF and BOM,
 	writeFileSync(join(dir, "package.json"), '{"name":"x"}');
 	const pkg = await callDelegateTool(edit("package.json", '"x"', '"y"'), options);
 	assert.equal(pkg.isError, undefined);
-	assert.match(resultText(pkg), /pruebas/);
+	assert.match(resultText(pkg), /^edited package\.json:1 \(\+1 -1\)\nNote: .*pruebas/);
+});
+
+test("manos: an edit answers where the change is, whatever its size, and `look` gives the content back from there", async (t) => {
+	withHome(t);
+	const dir = folder(t);
+	const options = base(dir);
+	writeFileSync(join(dir, "a.ts"), "uno\r\ndos\r\ntres\r\ncuatro\r\n");
+	const long = Array.from({ length: 60 }, (_, n) => `const linea${n} = ${n};`).join("\n");
+	const grown = resultText(await callDelegateTool(edit("a.ts", "dos\ntres", long), options));
+	assert.equal(grown, "edited a.ts:2-61 (+60 -2)");
+	const seen = resultText(await callDelegateTool({ look: /^edited (\S+)/.exec(grown)![1]! }, options));
+	assert.match(seen, /2: const linea0 = 0;/);
+	assert.match(seen, /61: const linea59 = 59;/);
+	assert.doesNotMatch(seen, /uno|cuatro/, "exactly what was written");
+	// A removal has no new lines: the line that is left there.
+	assert.equal(resultText(await callDelegateTool(edit("a.ts", "cuatro\n", ""), options)), "edited a.ts:62 (+0 -1)");
+	// What went wrong is still said in full, and undo works the same.
+	assert.match(resultText(await callDelegateTool(edit("a.ts", "no está", "x"), options)), /was not found in a\.ts/);
+	assert.match(resultText(await callDelegateTool({ action: "undo" }, options)), /^undid the direct edit of a\.ts/);
+	assert.match(readFileSync(join(dir, "a.ts"), "utf8"), /cuatro\r\n$/);
 });
 
 test("manos: every forbidden route is refused and junction paths leaving the project are refused", async (t) => {
@@ -329,7 +348,7 @@ test("manos: a changed file is refused, undo restores only the last edit if it i
 	assert.equal(home.length > 0, true);
 });
 
-test("manos: an agent writing blocks direct actions, a new secret or redacted old is refused, and limits hold", async (t) => {
+test("manos: an agent writing blocks direct actions, a new secret or redacted old is refused, and edits have no quota", async (t) => {
 	withHome(t);
 	const dir = folder(t);
 	writeFileSync(join(dir, "a.txt"), "x\n");
@@ -352,20 +371,38 @@ test("manos: an agent writing blocks direct actions, a new secret or redacted ol
 	assert.match(resultText(redacted), /redacted/i);
 
 	const lines = (count: number): string => Array.from({ length: count }, (_, index) => `linea ${index}`).join("\n");
-	const big = await callDelegateTool(edit("big.txt", "", lines(201)), base(dir));
-	assert.equal(big.isError, true);
-	assert.match(resultText(big), /200 lines/);
-	const exact = await callDelegateTool(edit("big.txt", "", lines(200)), base(dir));
-	assert.equal(exact.isError, undefined);
+	const big = await callDelegateTool(edit("big.txt", "", lines(1_500)), base(dir));
+	assert.equal(big.isError, undefined);
+	assert.equal(readFileSync(join(dir, "big.txt"), "utf8"), lines(1_500));
+	assert.ok(resultText(big).length < 2_000, "a long edit still answers short");
 
+	// A quota that ran out half way left a change unfinished and the project broken.
 	const options = base(dir);
-	for (let n = 0; n < 40; n++) {
-		const result = await callDelegateTool(edit("counter.txt", n === 0 ? "" : String(n - 1), String(n)), options);
+	for (let n = 0; n < 120; n++) {
+		const result = await callDelegateTool(edit("counter.txt", n === 0 ? "" : `<${n - 1}>`, `<${n}>`), options);
 		assert.equal(result.isError, undefined, `edit ${n}`);
 	}
-	const over = await callDelegateTool(edit("counter.txt", "39", "40"), options);
-	assert.equal(over.isError, true);
-	assert.match(resultText(over), /40 direct edits/);
+	assert.equal(readFileSync(join(dir, "counter.txt"), "utf8"), "<119>");
+	for (let n = 0; n < 120; n++) assert.equal((await callDelegateTool({ action: "undo" }, options)).isError, undefined, `undo ${n}`);
+	assert.equal(existsSync(join(dir, "counter.txt")), false, "every edit of the turn can be undone");
+});
+
+test("manos: a test can run only some files, and nothing else reaches the script", async (t) => {
+	const home = withHome(t);
+	const dir = folder(t);
+	writeFileSync(join(dir, "show.mjs"), "console.log(`args=${JSON.stringify(process.argv.slice(2))}`);\n");
+	writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { show: "node show.mjs" } }));
+	mkdirSync(join(dir, "test"));
+	for (const name of ["a.test.ts", "b.test.ts", "con espacio.test.ts"]) writeFileSync(join(dir, "test", name), "");
+	approveTest(dir, "show", home);
+	const run = async (files?: unknown): Promise<string> => resultText(await callDelegateTool({ action: "test", run: "show", ...(files === undefined ? {} : { files }) }, base(dir)));
+	assert.match(await run(), /^test show: passed[\s\S]*args=\[\]/);
+	const some = await run(["test/a.test.ts", "test\\b.test.ts"]);
+	assert.match(some, /^test show \(only test\/a\.test\.ts, test\/b\.test\.ts\): passed/);
+	assert.ok(some.includes('args=["test/a.test.ts","test/b.test.ts"]'), some);
+	for (const bad of [["--test-reporter=x"], ["../fuera.test.ts"], ["test/no-existe.test.ts"], ["test"], ["show.mjs"], ["test/con espacio.test.ts"], [3], "test/a.test.ts", Array(21).fill("test/a.test.ts")]) {
+		assert.doesNotMatch(await run(bad), /^test show/, JSON.stringify(bad));
+	}
 });
 
 test("manos: only approved scripts run, their fingerprint keeps them current, failures and redaction are bounded, and timeout kills the tree", async (t) => {
@@ -417,6 +454,7 @@ test("manos: only approved scripts run, their fingerprint keeps them current, fa
 	assert.ok(resultText(long).length <= 6_000);
 	approveTest(dir, "sleep", home);
 	const startedAt = Date.now();
+	// While npm is still starting what it runs: what is born during the stop ends too.
 	const timedOut = await callDelegateTool({ action: "test", run: "sleep" }, base(dir, { testTimeoutMs: 300 }));
 	const elapsed = Date.now() - startedAt;
 	assert.equal(timedOut.isError, true);

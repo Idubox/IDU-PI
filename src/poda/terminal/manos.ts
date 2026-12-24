@@ -8,10 +8,11 @@
  */
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
 import { safeGitEnv } from "../../git-safe.js";
+import { renameOver } from "../../json-file.js";
 import { unwrapCmdExecutable } from "../../cmdline.js";
 import { buildWorkerSpawnEnv } from "../../runner.js";
 import { cleanupRunTmp, prepareRunTmp } from "../../run-tmp.js";
@@ -20,10 +21,9 @@ import type { PodaDelegationLedger } from "./delegations.js";
 import { killChildTreeAsync } from "./process-kill.js";
 
 export const MANOS_ENV = "PODA_DO_MANOS";
-export const MANOS_MAX_EDIT_LINES = 200;
-export const MANOS_MAX_EDITS_PER_TURN = 40;
 export const MANOS_TEST_TIMEOUT_MS = 10 * 60 * 1000;
 export const MANOS_TEST_MAX_CHARS = 6_000;
+const MAX_TEST_FILES = 20;
 export const MANOS_ACTIONS: ReadonlySet<string> = new Set(["edit", "undo", "test"]);
 const MAX_PATH_CHARS = 500;
 const MAX_CAPTURE = 200_000;
@@ -82,7 +82,7 @@ function atomicJson(path: string, value: unknown): void {
 	const temp = join(dirname(path), `.${basename(path)}.${process.pid}-${randomBytes(5).toString("hex")}.tmp`);
 	try {
 		writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
-		renameSync(temp, path);
+		renameOver(temp, path);
 	} finally {
 		try {
 			rmSync(temp, { force: true });
@@ -480,6 +480,45 @@ export function forbiddenReason(workingDir: string, target: string): string | nu
 	return null;
 }
 
+/**
+ * The paths of the project (relative, with `/`) that may be edited: what `forbiddenReason` says of each one, asking the
+ * disk once per folder and not several times per file. What is not a plain file there (a link, a short name, a file that
+ * is gone) is asked whole. Nothing is kept for another call.
+ */
+export function allowedPaths(workingDir: string, paths: readonly string[], goOn: () => boolean = () => true): string[] {
+	const base = resolve(workingDir);
+	let realBase = base;
+	try {
+		realBase = realpathSync(base);
+	} catch {
+		// The same as `forbiddenReason`: the folder as it is written.
+	}
+	const folders = new Map<string, { readonly real: readonly string[]; readonly files: ReadonlySet<string> } | null>();
+	const read = (folder: string): { readonly real: readonly string[]; readonly files: ReadonlySet<string> } | null => {
+		try {
+			const at = join(base, folder);
+			const real = folder === "" ? [] : pathPartsOf(realBase, realpathSync(at));
+			if (!real || real.some((part) => /~\d/.test(part))) return null;
+			return { real, files: new Set(readdirSync(at, { withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => entry.name)) };
+		} catch {
+			return null;
+		}
+	};
+	const allowed: string[] = [];
+	for (const path of paths) {
+		if (!goOn()) break;
+		const written = path.split("/").filter(Boolean);
+		if (written.length === 0 || forbiddenInParts(written)) continue;
+		const name = written[written.length - 1]!;
+		const folder = written.slice(0, -1).join("/");
+		let known = folders.get(folder);
+		if (known === undefined) folders.set(folder, (known = read(folder)));
+		const plain = known?.files.has(name) === true && !written.some((part) => /~\d/.test(part));
+		if (plain ? forbiddenInParts([...known!.real, name]) === null : forbiddenReason(workingDir, join(base, path)) === null) allowed.push(path);
+	}
+	return allowed;
+}
+
 interface DirectEdit {
 	readonly target: string;
 	readonly rel: string;
@@ -488,8 +527,9 @@ interface DirectEdit {
 }
 
 interface DirectState {
-	changes: number;
 	readonly history: DirectEdit[];
+	/** Files edited in this turn, and whether each had uncommitted changes before its first edit. */
+	readonly dirty: Map<string, boolean>;
 }
 
 const STATES = new WeakMap<object, DirectState>();
@@ -497,7 +537,7 @@ const STATES = new WeakMap<object, DirectState>();
 function stateOf(options: PodaDirectOptions): DirectState {
 	let state = STATES.get(options);
 	if (!state) {
-		state = { changes: 0, history: [] };
+		state = { history: [], dirty: new Map() };
 		STATES.set(options, state);
 	}
 	return state;
@@ -533,9 +573,19 @@ function writerBusy(options: PodaDirectOptions): boolean {
 	return [...busy.entries()].some(([slot, count]) => count > 0 && agents.some((agent) => agent.slot === slot && agent.canWrite));
 }
 
+/** Whether a file has uncommitted changes now. Without git, or when it does not answer, nothing is claimed. */
+function hasUncommitted(workingDir: string, rel: string): boolean {
+	try {
+		const out = execFileSync("git", ["--literal-pathspecs", "status", "--porcelain=v1", "--ignore-submodules=dirty", "--", rel], { cwd: workingDir, env: safeGitEnv(workingDir), encoding: "utf8", timeout: 3_000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+		return out.trim() !== "";
+	} catch {
+		return false;
+	}
+}
+
 function recordDirect(
 	options: PodaDirectOptions,
-	fields: { readonly direct: "edit" | "undo" | "test"; readonly ok: boolean; readonly file?: string; readonly testName?: string; readonly durationMs?: number },
+	fields: { readonly direct: "edit" | "undo" | "test"; readonly ok: boolean; readonly file?: string; readonly dirty?: boolean; readonly testName?: string; readonly durationMs?: number },
 ): void {
 	try {
 		options.ledger?.record({
@@ -551,7 +601,7 @@ function recordDirect(
 			labels: [],
 			direct: fields.direct,
 			ok: fields.ok,
-			...(fields.file ? { file: fields.file, changed: [fields.file], wrote: true } : {}),
+			...(fields.file ? { file: fields.file, changed: [fields.file], wrote: true, ...(fields.dirty ? { dirty: [fields.file] } : {}) } : {}),
 			...(fields.testName ? { testName: fields.testName } : {}),
 			...(fields.durationMs !== undefined ? { durationMs: fields.durationMs } : {}),
 		});
@@ -560,29 +610,21 @@ function recordDirect(
 	}
 }
 
-const tooManyLines = (text: string): number => {
-	if (text === "") return 0;
-	const lines = text.replace(/\r\n|\r/g, "\n").split("\n");
-	if (lines[lines.length - 1] === "") lines.pop();
-	return lines.length;
-};
-
 const looksRedacted = (text: string): boolean =>
 	redactSecretsInText(text) !== text || /\[REDACTED(?:_[A-Z_]+)?\]|[A-Za-z0-9]{4}\*{4}[A-Za-z0-9]{4}/.test(text);
 
 const seemsSecret = (rel: string, text: string): boolean =>
 	redactSecretsInText(text) !== text || scanFileContent(rel, text, { includeTests: true }).some((finding) => finding.category === "secret");
 
-function lineDiff(rel: string, oldText: string, newText: string): string {
-	const lines = (text: string): string[] => (text === "" ? [] : text.replace(/\r\n|\r/g, "\n").replace(/\n$/, "").split("\n"));
-	const before = lines(oldText);
-	const after = lines(newText);
-	const shownBefore = before.slice(0, 20);
-	const shownAfter = after.slice(0, 20);
-	const cut = before.length - shownBefore.length + after.length - shownAfter.length;
-	const body = [...shownBefore.map((line) => `-${redactSecretsInText(line)}`), ...shownAfter.map((line) => `+${redactSecretsInText(line)}`)];
-	if (cut > 0) body.push(`… (${cut} more lines)`);
-	return [`edited ${rel} (+${after.length} -${before.length})`, "@@", ...body].join("\n");
+/**
+ * What an edit answers: where the new text is and how many lines changed, never the text, which the model just wrote.
+ * `file:from-to` is what `look` takes, so the content is one call away when it is really needed.
+ */
+function editedLine(rel: string, textBefore: string, oldText: string, newText: string): string {
+	const count = (text: string): number => (text === "" ? 0 : text.replace(/\r\n|\r/g, "\n").replace(/\n$/, "").split("\n").length);
+	const added = count(newText);
+	const from = textBefore.split(/\r\n|\r|\n/).length;
+	return `edited ${rel}:${from}${added > 1 ? `-${from + added - 1}` : ""} (+${added} -${count(oldText)})`;
 }
 
 function detectEol(text: string): string {
@@ -627,7 +669,7 @@ function atomicWrite(target: string, data: Buffer, beforeRename?: (target: strin
 			}
 			try {
 				beforeRename?.(target);
-				renameSync(temp, target);
+				renameOver(temp, target);
 			} catch (err) {
 				if (cleared) {
 					try {
@@ -648,7 +690,7 @@ function atomicWrite(target: string, data: Buffer, beforeRename?: (target: strin
 		} else {
 			writeFileSync(temp, data, { flag: "wx" });
 			beforeRename?.(target);
-			renameSync(temp, target);
+			renameOver(temp, target);
 		}
 	} catch (err) {
 		try {
@@ -685,15 +727,16 @@ async function directEdit(input: Record<string, unknown>, options: PodaDirectOpt
 	const forbidden = forbiddenReason(options.workingDir, target);
 	if (forbidden) return fail(`Cannot edit ${file}: ${forbidden} paths are not allowed.`);
 	if (looksRedacted(old)) return fail("`edit.old` contains redacted text: read the real text again with `look` before editing.");
-	if (tooManyLines(old) > MANOS_MAX_EDIT_LINES || tooManyLines(replacement) > MANOS_MAX_EDIT_LINES) return fail(`An edit can change at most ${MANOS_MAX_EDIT_LINES} lines.`);
 	const rel = relative(resolve(options.workingDir), target).replace(/\\/g, "/");
 	if (seemsSecret(rel, replacement)) return fail("The new text looks like it contains a secret: not written.");
+	// No quota of edits or lines: stopping in the middle of a change leaves the project broken. What protects it is above.
 	const state = stateOf(options);
-	if (state.changes >= MANOS_MAX_EDITS_PER_TURN) return fail(`This turn already made ${MANOS_MAX_EDITS_PER_TURN} direct edits (maximum).`);
+	// Asked before the file is read, so that nothing slow stands between checking it and writing it.
+	if (!state.dirty.has(rel)) state.dirty.set(rel, hasUncommitted(options.workingDir, rel));
 
 	let beforeRaw: Buffer | null = null;
 	let afterRaw: Buffer;
-	let oldForDiff = "";
+	let textBefore = "";
 	if (old === "") {
 		if (existsSync(target)) return fail(`${rel} already exists: use \`old\` text to edit it.`);
 		const parent = dirname(target);
@@ -731,7 +774,7 @@ async function directEdit(input: Record<string, unknown>, options: PodaDirectOpt
 		const next = body.indexOf(oldText, at + 1);
 		if (next >= 0) return fail(`\`edit.old\` appears more than once in ${rel}: include more context.`);
 		const newBody = `${body.slice(0, at)}${withEol(replacement, eol)}${body.slice(at + oldText.length)}`;
-		oldForDiff = old;
+		textBefore = body.slice(0, at);
 		afterRaw = Buffer.concat([...(bom ? [bom] : []), Buffer.from(newBody, "utf8")]);
 		options.beforeEditWrite?.(target);
 		let now: Buffer;
@@ -748,11 +791,10 @@ async function directEdit(input: Record<string, unknown>, options: PodaDirectOpt
 	} catch (err) {
 		return fail(`Could not write ${rel}: ${err instanceof Error ? err.message : String(err)}`);
 	}
-	state.changes += 1;
 	state.history.push({ target, rel, before: beforeRaw, after: afterRaw });
-	recordDirect(options, { direct: "edit", ok: true, file: rel });
+	recordDirect(options, { direct: "edit", ok: true, file: rel, ...(state.dirty.get(rel) ? { dirty: true } : {}) });
 	const warning = basename(rel).toLowerCase() === "package.json" ? "\nNote: package.json changed; /pruebas approvals of its scripts may need approving again." : "";
-	return okay(`${lineDiff(rel, oldForDiff, replacement)}${warning}`);
+	return okay(`${editedLine(rel, textBefore, old, replacement)}${warning}`);
 }
 
 function directUndo(options: PodaDirectOptions): ManosReply {
@@ -784,10 +826,27 @@ function directUndo(options: PodaDirectOptions): ManosReply {
 	return okay(`undid the direct edit of ${last.rel}${last.before === null ? " (file removed)" : ""}`);
 }
 
-function testCommand(workingDir: string, name: string): { readonly command: string; readonly args: string[] } | { readonly error: string } {
+/** Test files of the project named in a call, as the script gets them, or why they are not taken. No option nor anything a shell reads gets through. */
+function testFiles(workingDir: string, given: unknown): { readonly files: readonly string[] } | { readonly error: string } {
+	if (isEmpty(given)) return { files: [] };
+	if (!Array.isArray(given) || given.length > MAX_TEST_FILES || given.some((file) => typeof file !== "string")) return { error: `\`files\` of \`test\` must be up to ${MAX_TEST_FILES} test files of the project.` };
+	const files: string[] = [];
+	for (const file of given as string[]) {
+		// Written with either slash, also where a backslash separates nothing.
+		const rel = file.trim().replaceAll("\\", "/");
+		const target = containedPath(workingDir, rel);
+		if (!target || !existsSync(target) || !statSync(target).isFile()) return { error: `There is no file ${file} in the project.` };
+		if (!/test|spec/i.test(rel)) return { error: `${file} is not a test file.` };
+		if (!/^[A-Za-z0-9_][A-Za-z0-9_./-]*$/.test(rel)) return { error: `${file} cannot be passed to the script: send it a path relative to the project, without spaces or symbols.` };
+		files.push(rel);
+	}
+	return { files };
+}
+
+function testCommand(workingDir: string, name: string, files: readonly string[]): { readonly command: string; readonly args: string[] } | { readonly error: string } {
 	const has = (file: string): boolean => existsSync(join(workingDir, file));
 	const manager = has("pnpm-lock.yaml") ? "pnpm" : has("yarn.lock") ? "yarn" : has("bun.lockb") || has("bun.lock") ? "bun" : "npm";
-	const args = ["run", name];
+	const args = ["run", name, ...(files.length > 0 && manager === "npm" ? ["--"] : []), ...files];
 	if (manager === "npm") {
 		const npmCli = join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
 		if (existsSync(npmCli)) return { command: process.execPath, args: [npmCli, ...args] };
@@ -803,14 +862,15 @@ function testCommand(workingDir: string, name: string): { readonly command: stri
 function pickOutput(text: string, failed: boolean): string {
 	const clean = redactSecretsInText(text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ""));
 	const all = clean.split(/\r?\n/).map((line) => line.trimEnd()).filter((line) => line !== "");
-	const failures = failed ? all.filter((line) => /(?:error|fail|exception|assert|expected|received|not ok|timed? ?out|✗)/i.test(line)) : [];
+	// A test that passed is not what failed, whatever its name says.
+	const failures = failed ? all.filter((line) => !/^\s*(?:✔|ok \d)/.test(line) && /(?:error|fail|exception|assert|expected|received|not ok|timed? ?out|✗|✖)/i.test(line)) : [];
 	const chosen = (failures.length > 0 ? failures : all).slice(-40);
 	return chosen.join("\n");
 }
 
 async function runApprovedTest(input: Record<string, unknown>, options: PodaDirectOptions, signal?: AbortSignal): Promise<ManosReply> {
-	const extra = Object.keys(input).filter((key) => key !== "action" && key !== "run" && !isEmpty(input[key]));
-	if (extra.length > 0) return fail(`\`test\` takes only \`run\`: ${extra.join(", ")} not expected.`);
+	const extra = Object.keys(input).filter((key) => key !== "action" && key !== "run" && key !== "files" && !isEmpty(input[key]));
+	if (extra.length > 0) return fail(`\`test\` takes only \`run\` and \`files\`: ${extra.join(", ")} not expected.`);
 	const name = typeof input.run === "string" ? input.run.trim() : "";
 	if (!name) return fail("`test` needs `run`: the name of a user-approved script of package.json.");
 	if (name.length > 200 || name.startsWith("-") || /[\x00-\x1f\x7f]/.test(name)) return fail("`run` must be a script name.");
@@ -829,7 +889,9 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 	}
 	if (testInProgress(options)) return fail(NO_TEST);
 	if (writerBusy(options)) return fail(NO_AGENT);
-	const resolved = testCommand(options.workingDir, name);
+	const only = testFiles(options.workingDir, input.files);
+	if ("error" in only) return fail(only.error);
+	const resolved = testCommand(options.workingDir, name, only.files);
 	if ("error" in resolved) return fail(`Could not run script "${name}": ${resolved.error}`);
 
 	const runId = `IDU-${new Date().toISOString().replace(/\D/g, "").slice(0, 14)}-poda-test-${randomBytes(4).toString("hex")}`;
@@ -943,20 +1005,21 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 				});
 				retry = setTimeout(() => {
 					if (settled) return;
-					void Promise.resolve(stopTree(child)).then((reached) => {
+					// Once the child is gone there is no tree to find any more: a first try that was not confirmed stays so.
+					void killCheck!.then((first) => (first || child.exitCode !== null || child.signalCode !== null ? first : stopTree(child))).then((reached) => {
 						if (reached) {
 							treeStopped = true;
 							stopState.confirmed = true;
 						}
 					}).catch(() => false);
-				}, 1_000);
+				}, 3_000);
 				retry.unref?.();
 				fallback = setTimeout(() => {
 					child.stdout?.destroy();
 					child.stderr?.destroy();
 					treeStopped = false;
 					finish({ code: null, error: "process tree did not close after being stopped" });
-				}, 4_000);
+				}, 8_000);
 				fallback.unref?.();
 			};
 			const onAbort = (): void => {
@@ -1012,7 +1075,7 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 		: !result.treeStopped
 			? " · stop not confirmed; it may still be running"
 			: detail;
-	const header = `test ${name}: ${status} · ${seconds} s (${durationMs} ms)${stopNote}`;
+	const header = `test ${name}${only.files.length ? ` (only ${only.files.join(", ")})` : ""}: ${status} · ${seconds} s (${durationMs} ms)${stopNote}`;
 	const output = pickOutput(`${stdout}${stderr}`, !passed);
 	const full = output ? `${header}\n${output}` : header;
 	const text = full.length > MANOS_TEST_MAX_CHARS ? full.slice(0, MANOS_TEST_MAX_CHARS) : full;

@@ -1,20 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildPodaV01CancellationMission, buildPodaV01DemoMission } from "../src/poda/p07-5-mission-fixtures.js";
 import { runPodaV01Mission, type PodaV01MissionResult } from "../src/poda/p07-5-mission-runtime.js";
 import { podaSandboxAvailable, podaSandboxShell } from "../src/poda/sandbox/windows-sandbox.js";
+import { resolvePilotsPiPackageDir } from "../src/poda/pi-pilots.js";
 
-/** The installed Pi 1.10 package, wherever npm keeps it on this machine; null when it is not there. */
+/** The pilots' Pi 1.10 package; null when neither the pilots' copy nor a global 1.10.0 is there. */
 function piPackage(): string | null {
 	if (process.platform !== "win32") return null;
-	const root = spawnSync("npm.cmd", ["root", "-g"], { encoding: "utf8", shell: true, timeout: 30_000 });
-	const dir = join((root.stdout ?? "").trim(), "@earendil-works", "pi-coding-agent");
-	if (root.status !== 0 || !existsSync(join(dir, "package.json"))) return null;
-	return (JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as { version?: string }).version === "1.10.0" ? dir : null;
+	try {
+		return resolvePilotsPiPackageDir();
+	} catch {
+		return null;
+	}
 }
 
 const pi = process.platform === "win32" && podaSandboxAvailable() && podaSandboxShell() !== null ? piPackage() : null;

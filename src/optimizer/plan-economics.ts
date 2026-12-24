@@ -29,6 +29,12 @@ export interface ModelPrice {
 	outputPer1M: number;
 	/** USD per 1M cache-read tokens, or null when the source has no cache rate. */
 	cacheReadPer1M: number | null;
+	/** USD per 1M cache-written tokens; absent when the source lists none. */
+	cacheWritePer1M?: number;
+	/** The same for a cache kept one hour, where it costs more. */
+	cacheWrite1hPer1M?: number;
+	/** Requests with more input than this cost more than these rates; absent when there is one price. */
+	longContextOver?: number;
 	source: "models.dev" | "commandcode-catalog";
 }
 
@@ -94,11 +100,24 @@ function toModelPrice(cost: Record<string, unknown>, source: ModelPrice["source"
 	const output = cost.output;
 	if (typeof input !== "number" || typeof output !== "number") return null;
 	const cacheRead = cost[cacheKey];
+	const firstTier = Array.isArray(cost.tiers) && isObject(cost.tiers[0]) && isObject(cost.tiers[0].tier) ? cost.tiers[0].tier : null;
+	const over = firstTier?.type === "context" ? firstTier.size : isObject(cost.context_over_200k) ? 200_000 : undefined;
 	return {
 		inputPer1M: input,
 		outputPer1M: output,
 		cacheReadPer1M: typeof cacheRead === "number" ? cacheRead : null,
+		...extraRates(cost.cache_write, undefined, over),
 		source,
+	};
+}
+
+/** Rates that only some lists have. A zero is how a list says that it has none. */
+function extraRates(cacheWrite: unknown, cacheWrite1h: unknown, over: unknown): Pick<ModelPrice, "cacheWritePer1M" | "cacheWrite1hPer1M" | "longContextOver"> {
+	const positive = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value > 0;
+	return {
+		...(positive(cacheWrite) ? { cacheWritePer1M: cacheWrite } : {}),
+		...(positive(cacheWrite1h) ? { cacheWrite1hPer1M: cacheWrite1h } : {}),
+		...(positive(over) ? { longContextOver: over } : {}),
 	};
 }
 
@@ -245,10 +264,12 @@ function findCommandCodePrice(modelId: string, homeDir: string): ModelPrice | nu
 	const output = pricing.outputCost;
 	if (typeof input !== "number" || typeof output !== "number") return null;
 	const cacheRead = pricing.cacheReadCost;
+	const firstTier = Array.isArray(pricing.contextTiers) && isObject(pricing.contextTiers[0]) ? pricing.contextTiers[0] : null;
 	return {
 		inputPer1M: input,
 		outputPer1M: output,
 		cacheReadPer1M: typeof cacheRead === "number" ? cacheRead : null,
+		...extraRates(pricing.cacheWriteCost, pricing.cacheWrite1hCost, firstTier?.maxContext),
 		source: "commandcode-catalog",
 	};
 }
@@ -270,8 +291,8 @@ function findCommandCodePrice(modelId: string, homeDir: string): ModelPrice | nu
  * OpenCode cache), parsed once so callers pricing many models can pass it back
  * as `modelsDevJson`. Null when neither cache exists.
  */
-export function loadModelsDevJson(opts: { homeDir?: string; iduHome?: string; now?: () => number } = {}): unknown {
-	return selectModelsDevJson(undefined, opts.iduHome ?? getIduHome(), opts.homeDir ?? homedir(), opts.now ?? Date.now);
+export function loadModelsDevJson(opts: { homeDir?: string; iduHome?: string; now?: () => number; allowStale?: boolean } = {}): unknown {
+	return selectModelsDevJson(undefined, opts.iduHome ?? getIduHome(), opts.homeDir ?? homedir(), opts.now ?? Date.now, opts.allowStale);
 }
 
 export function lookupModelPrice(

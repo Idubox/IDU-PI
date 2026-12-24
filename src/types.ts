@@ -21,6 +21,8 @@ export interface IduProfile {
 	hardCapMs?: number;
 	startupGraceMs?: number;
 	streams?: boolean;
+	/** Why the slot takes no work for now. It keeps everything else; removing this brings it back. */
+	paused?: string;
 }
 
 export interface CliDefinition {
@@ -451,6 +453,8 @@ export interface RunnerSpec {
 	lab?: boolean;
 	/** Ephemeral stock capsule directory under `<iduHome>/runtime/capsules/` cleaned up on exit. */
 	capsuleDir?: string;
+	/** The process that follows the run and stops it. Once it is gone the run ends too. Without it, the run outlives who started it. */
+	ownerPid?: number;
 }
 
 export interface SessionTreeEntry {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFile, execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -9,6 +9,7 @@ import type { PodaAgentCall, PodaAgentInfo, PodaAgentPort, PodaAgentReply } from
 import { callDelegateTool, stopAllRuns, type ArmarioStore } from "../src/poda/terminal/delegate-server.js";
 import { needHash, wordHashes, type PodaDelegationLedger, type PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
 import { attributeDefects } from "../src/poda/terminal/learning.js";
+import { allowedPaths, forbiddenReason } from "../src/poda/terminal/manos.js";
 import { predictFiles, type GitRunner } from "../src/poda/terminal/need-prediction.js";
 
 interface Repo {
@@ -172,7 +173,7 @@ test("need prediction: the time bound is respected with a slow git", async (t) =
 	assert.ok(elapsed < 2_500, `prediction returned within the bound and not after the slow git (${elapsed}ms)`);
 });
 
-test("need prediction: grep terms are always separate arguments after -e and before --", async (t) => {
+test("need prediction: the words go in one search, escaped, after -e and before --", async (t) => {
 	const box = repo(t);
 	box.write("alpha.ts", "export const alpha = 1;\n");
 	box.write("beta.ts", "export const beta = 1;\n");
@@ -182,25 +183,71 @@ test("need prediction: grep terms are always separate arguments after -e and bef
 		if (args.includes("ls-files")) return Promise.resolve({ ok: true, stdout: "alpha.ts\0beta.ts\0" });
 		return Promise.resolve({ ok: false, stdout: "" });
 	};
-	await predictFiles({ workingDir: box.dir, need: "alpha beta --gamma", runGit: recording });
+	await predictFiles({ workingDir: box.dir, need: "alpha beta --gamma c++extra(x", runGit: recording });
+	assert.equal(calls.length, 4, "the list, the history, the lines and one search, however many words there are");
 	const greps = calls.filter((args) => args.includes("grep"));
-	assert.ok(greps.length > 0, "the prediction asked git grep");
-	const terms = new Set<string>();
-	for (const args of greps) {
-		assert.equal(args[args.length - 1], "--", "every grep ends with the -- separator");
-		if (!args.includes("-F")) continue;
-		for (let index = 0; index < args.length; index++) {
-			if (args[index] === "-e") {
-				const value = args[index + 1];
-				assert.ok(typeof value === "string" && value.length > 0, "every -e has exactly one value");
-				assert.equal(/\s/.test(value), false, "a term is never joined with another term in one argument");
-				terms.add(value);
-			}
-		}
-	}
-	assert.ok(terms.has("alpha"));
-	assert.ok(terms.has("beta"));
-	assert.ok([...terms].every((term) => !term.startsWith("-")), "no need word becomes an option");
+	for (const args of greps) assert.equal(args[args.length - 1], "--", "every grep ends with the -- separator");
+	const searches = greps.filter((args) => args.includes("-i"));
+	assert.equal(searches.length, 1);
+	const search = searches[0]!;
+	assert.equal(search.filter((arg) => arg === "-e").length, 1);
+	const pattern = search[search.indexOf("-e") + 1]!;
+	assert.equal(search.indexOf("-e") + 2, search.length - 1, "nothing of the need goes outside the value of -e");
+	assert.match(pattern, /^\(.*\)$/, "no need word becomes an option");
+	assert.match(pattern, /[(|]alpha[|)]/);
+	assert.match(pattern, /[(|]beta[|)]/);
+	assert.doesNotThrow(() => new RegExp(pattern), "what has a meaning in a pattern is escaped");
+});
+
+const plainGit: GitRunner = (dir, args) =>
+	new Promise((resolve) => execFile("git", ["-C", dir, ...args], { encoding: "utf8", windowsHide: true }, (error, stdout) => resolve({ ok: !error, stdout })));
+
+test("need prediction: when the lines do not fit, counting each word gives the same answer", async (t) => {
+	const box = repo(t);
+	box.write("src/quota.ts", "// quota: reads the quota\nexport function readQuota() { return 1; }\nconst quotaLimit = readQuota();\n");
+	box.write("src/runner.ts", "import { readQuota } from './quota.js';\r\nexport class Runner { limit = readQuota(); }\r\n");
+	box.write("src/mañana.ts", "export const runner = 'Quota';\n");
+	box.write("docs/quota.md", "# Quota\n\nThe runner asks for it.\n");
+	box.write("src/none.ts", "export const nothing = 1;\n");
+	box.commit();
+	box.write("src/new-runner.ts", "export interface NewRunner { quota: number }\n");
+	const need = "el runner no lee readQuota ni NewRunner";
+	const once = await predictFiles({ workingDir: box.dir, need, runGit: plainGit });
+	let asked = 0;
+	const each = await predictFiles({
+		workingDir: box.dir,
+		need,
+		runGit: (dir, args, timeoutMs, maxBuffer) => {
+			asked++;
+			const whole = args.includes("-n") && args.includes("-i") && !args.some((arg) => arg.includes("interface"));
+			return whole ? Promise.resolve({ ok: false, stdout: "src/none.ts:1:quota cut in the mid" }) : plainGit(dir, args, timeoutMs, maxBuffer);
+		},
+	});
+	assert.ok(asked > 5, "each word was counted apart");
+	assert.ok(once.length >= 4);
+	assert.ok(once.some((file) => file.path === "src/new-runner.ts"), "a file that is not committed yet is found too");
+	assert.deepEqual(each, once);
+});
+
+test("need prediction: the paths that may be edited are the same as asking for each one", (t) => {
+	const box = repo(t);
+	const outside = mkdtempSync(join(tmpdir(), "poda-need-out-"));
+	t.after(() => rmSync(outside, { recursive: true, force: true }));
+	writeFileSync(join(outside, "a.ts"), "");
+	for (const path of ["a.ts", "src/a.ts", "src/deep/b.ts", "src/id_rsa", ".env", "src/.env.local", ".github/workflows/x.yml", ".github/x.md", "dist/a.js", "hooks/x.sh", ".hidden/x.ts", "pnpm-lock.yaml", "src/a~1.ts", ".claude/x.md"]) box.write(path, "x");
+	symlinkSync(outside, join(box.dir, "linked"), "junction");
+	symlinkSync(join(box.dir, ".claude"), join(box.dir, "src", "inner"), "junction");
+	const paths = ["a.ts", "src/a.ts", "SRC/A.ts", "src/deep/b.ts", "src/deep/gone.ts", "gone/x.ts", "src/id_rsa", ".env", "src/.env.local", ".github/workflows/x.yml", ".github/x.md", "dist/a.js", "hooks/x.sh", ".hidden/x.ts", "pnpm-lock.yaml", "src/a~1.ts", "linked/a.ts", "src/inner/x.md", "src/deep", "../x.ts", "src/a.ts."];
+	const one = paths.filter((path) => forbiddenReason(box.dir, join(box.dir, path)) === null);
+	assert.deepEqual(allowedPaths(box.dir, paths), one);
+	assert.ok(one.includes("src/a.ts") && one.includes("src/deep/b.ts"));
+	assert.equal(one.includes("linked/a.ts") || one.includes("src/inner/x.md"), false, "a folder that is a link does not open another place");
+	// Nothing is remembered from one call to the next.
+	rmSync(join(box.dir, "src", "deep"), { recursive: true });
+	symlinkSync(outside, join(box.dir, "src", "deep"), "junction");
+	writeFileSync(join(outside, "b.ts"), "");
+	assert.equal(allowedPaths(box.dir, ["src/deep/b.ts"]).length, 0);
+	assert.deepEqual(allowedPaths(box.dir, paths, () => false), [], "it stops when the time is over");
 });
 
 test("need without agent: compact prediction, next files on the same need, remaining tools and then nothing left", async (t) => {

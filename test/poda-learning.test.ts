@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import type { PodaAgentCall, PodaAgentInfo, PodaAgentPort, PodaAgentReply } from "../src/poda/terminal/agents.js";
-import { callDelegateTool, type DelegateToolOptions } from "../src/poda/terminal/delegate-server.js";
-import { filePodaDelegationLedger, type PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
+import { callDelegateTool, podaArmarioRequestLogPath, type DelegateToolOptions } from "../src/poda/terminal/delegate-server.js";
+import { filePodaDelegationLedger, podaDelegationsPath, podaLearningDir, type PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
 import { agentStandings, attributeDefects, bestByRole, compareArmarioShadow, correctedRun, correctedRuns, countDefects, defectsByRun, learningSummary, overconsumption, readPodaDelegations, couldBeEven, sampleBeta, shadowChoice, standingNote, usualSpend } from "../src/poda/terminal/learning.js";
-import { chooseArmario, predictArmario, type ArmarioRecord } from "../src/poda/terminal/armario.js";
+import { armarioPath, chooseArmario, predictArmario, readArmario, recordArmario, type ArmarioRecord } from "../src/poda/terminal/armario.js";
+import { idupiOrchestratorPort, writeIduDoMcpConfig } from "../src/poda/terminal/orchestrator.js";
+import { filePodaProjectMemory, podaProjectMemoryRoot } from "../src/poda/terminal/project-memory.js";
+import { memoriaPath } from "../src/poda/memory/memoria-launch.js";
+import { tokenAccount } from "../src/poda/terminal/token-accounting.js";
 import { isCorrection } from "../src/poda/terminal/intent.js";
 
 const AGENTS: PodaAgentInfo[] = [
@@ -46,10 +50,12 @@ function setup(past: PodaDelegationRecord[], reply: (slot: string) => Partial<Po
 	const records: PodaDelegationRecord[] = [];
 	const waiting: (() => void)[] = [];
 	let sent = 0;
+	const sentSlots: string[] = [];
 	const port: PodaAgentPort = {
 		list: () => AGENTS,
 		send: ({ slot }): PodaAgentCall => {
 			sent += 1;
+			sentSlots.push(slot);
 			const answer: PodaAgentReply = { ok: true, text: "answer", slot, harness: AGENTS.find((agent) => agent.slot === slot)!.harness, model: "m", sessionId: null, durationMs: 2000, tokens: { input: 38_000, output: 2_000 }, notes: [], runId: `IDU-now-${sent}`, ...reply(slot) };
 			return { cancel: () => {}, done: new Promise<PodaAgentReply>((finish) => void waiting.push(() => finish(answer))) };
 		},
@@ -70,7 +76,7 @@ function setup(past: PodaDelegationRecord[], reply: (slot: string) => Partial<Po
 		for (let n = 0; n < 50 && waiting.length === 0; n++) await new Promise((resume) => setImmediate(resume));
 		waiting.shift()?.();
 	};
-	return { options, records, finish };
+	return { options, records, finish, sentSlots };
 }
 
 const say = (result: { content: readonly { text: string }[] }) => result.content[0]!.text;
@@ -121,7 +127,7 @@ test("learning: an audit after work in the same screen counts its problems again
 	await finish();
 	await work;
 	await new Promise((resume) => setTimeout(resume, 5));
-	const audit = callDelegateTool({ need: "audita el cambio del botón", agent: "audit-1" }, options);
+	const audit = callDelegateTool({ need: "audita el botón", agent: "audit-1" }, options);
 	await finish();
 	const answer = say(await audit);
 	const worked = records.find((record) => record.slot === "work-1")!;
@@ -152,10 +158,10 @@ test("learning: the listing says how each agent did lately and which of a role h
 	];
 	const { options } = setup(past);
 	const listed = say(await callDelegateTool({}, options));
-	assert.match(listed, /explore-1 .* · lately 1 of 5 went well\n/, "one run that went well does not say what is usual");
-	assert.match(listed, /explore-2 .* · lately 5 of 5 went well, usually 40k tokens/);
-	assert.match(listed, /Learned from earlier delegations \(yours to weigh, nothing is changed by it\):\nexplore: explore-2 has gone best lately \(5 of 5 went well\)\./);
-	assert.match(listed, /A role alone .* picks its first slot that is available\./, "a role still goes to its first slot: what was learned is only said");
+	assert.match(listed, /explore-1 .* · lately 1 of 5 went well \(0 verified\)\n/, "one run that went well does not say what is usual");
+	assert.match(listed, /explore-2 .* · lately 5 of 5 went well \(0 verified\), usually 40k tokens/);
+	assert.match(listed, /Learned from earlier delegations \(yours to weigh when you name a slot\):\nexplore: explore-2 has gone best lately \(5 of 5 went well\)\./);
+	assert.match(listed, /Any of a role will do\? Ask for the role .* Name a slot when it has to be that one\./);
 });
 
 test("learning: work an auditor found problems in did not go well, and a pinched run did, told apart", () => {
@@ -239,8 +245,8 @@ test("learning: a cut that falls right at the start of a line keeps that line", 
 		const bare = JSON.stringify({ ...run("explore-1"), notes: [""] });
 		const line = `${JSON.stringify({ ...run("explore-1"), notes: ["x".repeat(511 - bare.length)] })}\n`;
 		assert.equal(Buffer.byteLength(line), 512);
-		writeFileSync(path, line.repeat(5000));
-		assert.equal(readPodaDelegations(path).length, (2 * 1024 * 1024) / 512);
+		writeFileSync(path, line.repeat(17_000));
+		assert.equal(readPodaDelegations(path).length, (8 * 1024 * 1024) / 512);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -486,14 +492,14 @@ test("learning: the 5/8/7 audits attribute by cited files and keep the other 15 
 		await finish();
 		return say(await pending);
 	};
-	const first = await audit("audita el cambio del boton");
+	const first = await audit("audita el boton");
 	assert.match(first, /\nPODA: 5 problems reported in the work of work-1 \(run IDU-w1\); counted against it\./);
 	const firstRecord = records.at(-1)!;
 	assert.deepEqual([firstRecord.audited, firstRecord.defects, firstRecord.attributed], ["IDU-w1", 5, { "IDU-w1": 5 }]);
-	const second = await audit("audita el segundo cambio");
+	const second = await audit("audita el segundo boton");
 	assert.match(second, /\nPODA: 8 problems could not be attributed to any run; name the runId in the request to attribute them\./);
 	assert.deepEqual([records.at(-1)!.unattributed, records.at(-1)!.audited], [8, undefined]);
-	const third = await audit("audita el tercer cambio");
+	const third = await audit("audita el tercer boton");
 	assert.match(third, /\nPODA: 7 problems could not be attributed to any run; name the runId in the request to attribute them\./);
 	assert.deepEqual([records.at(-1)!.unattributed, [...(records.at(-1)!.unattributedSlots ?? [])].sort()], [7, ["work-2", "work-3"]]);
 	const history = [...past, ...records];
@@ -598,6 +604,120 @@ test("learning: the orchestrator and an agent changing the same cited file is am
 	assert.deepEqual([both.attributed, both.orchestrator, both.unattributed], [{}, 0, 1]);
 	const onlyDirect = attributeDefects([direct], parent, NOW, "audita", text);
 	assert.deepEqual([onlyDirect.attributed, onlyDirect.orchestrator, onlyDirect.unattributed], [{}, 1, 0]);
+});
+
+test("learning: usualTokens does not mix accounting versions or CLIs", () => {
+	const account = (harness: string, work: number) =>
+		tokenAccount(harness, {
+			harness,
+			tokens: { inputTokens: work, outputTokens: 0, reasoningTokens: null, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: null },
+			reportedCostUsd: null,
+			captured: true,
+			incomplete: false,
+		})!;
+	const old = Array.from({ length: 3 }, () => run("work-1", { harness: "opencode", tokens: { input: 10_000, output: 0 }, at: ago(50) }));
+	const opencode = Array.from({ length: 3 }, () => run("work-1", { harness: "opencode", accounting: account("opencode", 20_000), tokens: undefined, at: ago(40) }));
+	const claude = Array.from({ length: 3 }, () => run("work-1", { harness: "claude", accounting: account("claude", 30_000), tokens: undefined, at: ago(30) }));
+	assert.equal(agentStandings([...old, ...opencode, ...claude], NOW).get("work-1")!.usualTokens, 30_000);
+	assert.equal(agentStandings([...old, ...opencode, ...claude.slice(0, 2)], NOW).get("work-1")!.usualTokens, null, "only two of the last measure is not enough");
+});
+
+test("shadow: the choice recorded in shadow never changes who receives the task", async () => {
+	const past = [...Array.from({ length: 4 }, () => run("explore-1")), ...Array.from({ length: 4 }, () => run("explore-2"))];
+	const standings = agentStandings(past, NOW);
+	const chosen = AGENTS[0]!;
+	let seed = 1;
+	let different: ReturnType<typeof shadowChoice> = null;
+	for (; seed < 200; seed++) {
+		const pick = shadowChoice({ chosen, agents: AGENTS, standings, byRole: true, random: seeded(seed) });
+		if (pick && pick.pick !== chosen.slot) {
+			different = pick;
+			break;
+		}
+	}
+	assert.ok(different, "a draw that would choose the other agent exists");
+	const { options, records, finish, sentSlots } = setup(past);
+	const pending = callDelegateTool({ agent: "explore", need: "mapea el parser module" }, { ...options, random: seeded(seed) });
+	await finish();
+	await pending;
+	assert.equal(sentSlots.at(-1), "explore-1", "the role still goes to the slot asked first");
+	assert.equal(records.at(-1)!.shadow?.pick, different.pick, "shadow records the other agent but does not send it");
+});
+
+test("learning dir: PODA_LEARNING_DIR moves reads and writes and leaves default files untouched", (t) => {
+	const base = mkdtempSync(join(tmpdir(), "poda-learning-dir-"));
+	const home = join(base, "home");
+	const learning = join(base, "learning");
+	const previous = { home: process.env.IDU_HOME, learning: process.env.PODA_LEARNING_DIR };
+	process.env.IDU_HOME = home;
+	delete process.env.PODA_LEARNING_DIR;
+	t.after(() => {
+		if (previous.home === undefined) delete process.env.IDU_HOME;
+		else process.env.IDU_HOME = previous.home;
+		if (previous.learning === undefined) delete process.env.PODA_LEARNING_DIR;
+		else process.env.PODA_LEARNING_DIR = previous.learning;
+		rmSync(base, { recursive: true, force: true });
+	});
+	assert.equal(podaDelegationsPath(), join(home, "poda", "delegations.jsonl"));
+	assert.equal(armarioPath(), join(home, "poda", "armario.jsonl"));
+	assert.equal(podaProjectMemoryRoot(), join(home, "poda", "terminal", "projects"));
+	assert.equal(memoriaPath(), join(home, "poda", "memoria.db"));
+	assert.ok(podaArmarioRequestLogPath().startsWith(join(home, "poda", "requests")));
+	process.env.PODA_LEARNING_DIR = learning;
+	assert.equal(podaLearningDir(), learning);
+	assert.equal(podaDelegationsPath(), join(learning, "delegations.jsonl"));
+	assert.equal(armarioPath(), join(learning, "armario.jsonl"));
+	assert.equal(podaProjectMemoryRoot(), join(learning, "terminal", "projects"));
+	assert.equal(memoriaPath(), join(learning, "memoria.db"));
+	assert.ok(podaArmarioRequestLogPath().startsWith(join(learning, "requests")));
+	const ledger = filePodaDelegationLedger();
+	ledger.record(run("explore-1"));
+	assert.equal(readPodaDelegations().length, 1);
+	assert.equal(existsSync(join(home, "poda", "delegations.jsonl")), false);
+	const armario: ArmarioRecord = { at: ago(1), slot: "work-1", harness: "opencode", words: [], offered: [], predicted: [], asked: [], delivered: [], used: [], unknown: [], tools: {}, ok: true };
+	recordArmario(armario);
+	assert.equal(readArmario().length, 1);
+	assert.equal(existsSync(join(home, "poda", "armario.jsonl")), false);
+	const memory = filePodaProjectMemory("C:/proyecto");
+	memory.record("claude", "s1", "hola", "listo");
+	assert.equal(memory.recent?.().length, 1);
+	assert.equal(existsSync(join(home, "poda", "terminal", "projects")), false);
+	assert.equal(existsSync(join(learning, "terminal", "projects")), true);
+	delete process.env.PODA_LEARNING_DIR;
+	assert.equal(podaDelegationsPath(), join(home, "poda", "delegations.jsonl"));
+});
+
+test("learning dir: orchestrator passes PODA_LEARNING_DIR only when set, to mcp config, Pi and recipe policies", async (t) => {
+	const base = mkdtempSync(join(tmpdir(), "poda-learning-env-"));
+	const previous = { home: process.env.IDU_HOME, learning: process.env.PODA_LEARNING_DIR };
+	process.env.IDU_HOME = join(base, "home");
+	delete process.env.PODA_LEARNING_DIR;
+	t.after(() => {
+		if (previous.home === undefined) delete process.env.IDU_HOME;
+		else process.env.IDU_HOME = previous.home;
+		if (previous.learning === undefined) delete process.env.PODA_LEARNING_DIR;
+		else process.env.PODA_LEARNING_DIR = previous.learning;
+		rmSync(base, { recursive: true, force: true });
+	});
+	const readEnv = (dir: string): Record<string, string> => {
+		const path = writeIduDoMcpConfig(join(base, dir));
+		return (JSON.parse(readFileSync(path, "utf8")) as { mcpServers: { "idu-pi": { env: Record<string, string> } } }).mcpServers["idu-pi"].env;
+	};
+	assert.equal("PODA_LEARNING_DIR" in readEnv("cfg-closed"), false);
+	const learning = join(base, "learning");
+	process.env.PODA_LEARNING_DIR = learning;
+	assert.equal(readEnv("cfg-open").PODA_LEARNING_DIR, learning);
+	// Pi: the policy reaches the process environment.
+	const piOut = join(base, "pi-env.txt");
+	const pi = idupiOrchestratorPort({ launcher: () => ({ command: process.execPath, args: ["-e", `require('fs').writeFileSync(${JSON.stringify(piOut)}, process.env.PODA_LEARNING_DIR || '')`] }) });
+	await pi.send({ config: { cli: "pi", profile: "principal", model: "auto", effort: "auto" }, text: "hola", sessionId: "11111111-1111-4111-8111-111111111111", workingDir: base, onActivity: () => {} }).done;
+	assert.equal(readFileSync(piOut, "utf8"), learning);
+	// A recipe (OpenCode): the policy is inside the mcp server environment of its private config.
+	const recipeOut = join(base, "recipe-env.txt");
+	const script = `const fs=require('fs'),path=require('path');let v='';try{const c=JSON.parse(fs.readFileSync(path.join(process.env.XDG_CONFIG_HOME||'','opencode','opencode.json'),'utf8'));v=c.mcp['idu-pi'].environment.PODA_LEARNING_DIR||''}catch{}fs.writeFileSync(${JSON.stringify(recipeOut)},v);`;
+	const recipe = idupiOrchestratorPort({ launcher: () => ({ command: process.execPath, args: ["-e", script] }) });
+	await recipe.send({ config: { cli: "opencode", profile: "principal", model: "auto", effort: "auto" }, text: "hola", sessionId: "s", workingDir: base, onActivity: () => {} }).done;
+	assert.equal(readFileSync(recipeOut, "utf8"), learning);
 });
 
 test("shadow: the armario comparison counts mixed-case duplicates once", () => {

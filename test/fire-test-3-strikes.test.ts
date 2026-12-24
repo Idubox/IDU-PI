@@ -12,7 +12,8 @@ import {
 	releaseHarnessQuarantines,
 } from "../src/remediations.js";
 import { captureCliFingerprint, clearCliFingerprintCache } from "../src/cli-fingerprint.js";
-import { checkAndRunVersionCanary } from "../src/cli-canary.js";
+import { contractHash, type CapabilityReport } from "../src/cli-capabilities.js";
+import { checkChangedCli } from "../src/cli-changed.js";
 import type { RunRecord, RunnerSpec } from "../src/types.js";
 
 test("PRUEBA DE FUEGO — Golpe 1 (Capa 2 .idu/checks.json): cheap worker omitting coupled file is blocked before merge and passes once fixed", () => {
@@ -198,7 +199,7 @@ test("PRUEBA DE FUEGO — Golpe 2 (Carril A live runner.js): real runner subproc
 	}
 });
 
-test("PRUEBA DE FUEGO — Golpe 3 (SHA Canary + Quarantine + Kill-Switch): binary SHA change fires 1 canary, quarantines broken version, --no-rules bypasses, and fixed SHA auto-releases", async () => {
+test("PRUEBA DE FUEGO — Golpe 3 (SHA Canary + Quarantine + Kill-Switch): binary SHA change fires 1 local check, quarantines broken version, --no-rules bypasses, and fixed SHA auto-releases", async () => {
 	clearCliFingerprintCache();
 	const iduHome = mkdtempSync(join(tmpdir(), "idu-fire-golpe3-home-"));
 	const cliDir = mkdtempSync(join(tmpdir(), "idu-fire-golpe3-cli-"));
@@ -210,15 +211,24 @@ test("PRUEBA DE FUEGO — Golpe 3 (SHA Canary + Quarantine + Kill-Switch): binar
 
 		const fp1 = captureCliFingerprint(process.execPath, [cliScript], { skipVersionProbe: true });
 		let canaries = 0;
+		const report = (version: string, sha: string, unsafe: boolean): CapabilityReport => ({
+			harness: "opencode",
+			version,
+			sha,
+			contract: contractHash("opencode"),
+			at: new Date().toISOString(),
+			tookMs: 1,
+			checks: [unsafe ? { id: "isolation", state: "failed", detail: "the user's own setup reached the model" } : { id: "start", state: "ok", detail: "" }],
+		});
 
 		// Seed healthy v2.4.0
-		await checkAndRunVersionCanary({
+		await checkChangedCli({
 			harness: "opencode",
 			fingerprint: fp1,
 			iduHome,
-			canaryProbe: async () => {
+			check: async () => {
 				canaries += 1;
-				return { exitCode: 0, stdout: JSON.stringify({ type: "text", part: { text: "OK" } }) };
+				return report("2.4.0", fp1.cliBinarySha256 ?? "", false);
 			},
 		});
 		assert.equal(canaries, 0);
@@ -232,33 +242,27 @@ test("PRUEBA DE FUEGO — Golpe 3 (SHA Canary + Quarantine + Kill-Switch): binar
 		const fp2 = captureCliFingerprint(process.execPath, [cliScript], { skipVersionProbe: true });
 		assert.notEqual(fp2.cliBinarySha256, fp1.cliBinarySha256);
 
-		const brokenOutcome = await checkAndRunVersionCanary({
+		const brokenOutcome = await checkChangedCli({
 			harness: "opencode",
 			fingerprint: fp2,
 			iduHome,
-			canaryProbe: async () => {
+			check: async () => {
 				canaries += 1;
-				return {
-					exitCode: 0,
-					stdout: JSON.stringify({
-						type: "text",
-						part: { text: "<tool_call><function=oops></function></tool_call>" },
-					}),
-				};
+				return report("2.5.0", fp2.cliBinarySha256 ?? "", true);
 			},
-			onQuarantineNeeded: (ev) => {
+			onUnsafe: (ev) => {
 				openVersionQuarantine({
 					harness: ev.harness,
 					cliVersion: ev.cliVersion,
 					cliBinarySha256: ev.cliBinarySha256,
-					errorClass: ev.errorClass,
+					errorClass: "HARNESS_ERROR_ENVELOPE",
 					reason: ev.reason,
 					iduHome,
 				});
 			},
 		});
-		assert.equal(canaries, 1, "SHA change must trigger exactly 1 canary");
-		assert.equal(brokenOutcome.quarantineTriggered, true);
+		assert.equal(canaries, 1, "SHA change must trigger exactly 1 local check");
+		assert.equal(brokenOutcome?.checks[0]?.state, "failed");
 
 		// Dispatch blocks broken opencode@2.5.0 automatically
 		const quarantined = evaluateRemediationsForDispatch({
@@ -282,27 +286,27 @@ test("PRUEBA DE FUEGO — Golpe 3 (SHA Canary + Quarantine + Kill-Switch): binar
 		assert.equal(bypassed.blockedBy, null);
 		assert.equal(bypassed.activeRuleSetHash, null);
 
-		// Upgrade binary to fixed v2.5.1 -> 1 canary passes -> auto-releases quarantine
+		// Upgrade binary to fixed v2.5.1 -> 1 local check passes -> auto-releases quarantine
 		writeFileSync(pkgPath, JSON.stringify({ name: "fake-opencode", version: "2.5.1" }), "utf8");
 		writeFileSync(cliScript, "console.log('v2.5.1-fixed-protocol-clean');\n", "utf8");
 		const future2 = new Date(Date.now() + 10_000);
 		utimesSync(cliScript, future2, future2);
 
 		const fp3 = captureCliFingerprint(process.execPath, [cliScript], { skipVersionProbe: true });
-		const fixedOutcome = await checkAndRunVersionCanary({
+		const fixedOutcome = await checkChangedCli({
 			harness: "opencode",
 			fingerprint: fp3,
 			iduHome,
-			canaryProbe: async () => {
+			check: async () => {
 				canaries += 1;
-				return { exitCode: 0, stdout: JSON.stringify({ type: "text", part: { text: "OK" } }) };
+				return report("2.5.1", fp3.cliBinarySha256 ?? "", false);
 			},
-			onCanaryPassed: (ev) => {
+			onSafe: (ev) => {
 				releaseHarnessQuarantines(ev.harness, { iduHome });
 			},
 		});
 		assert.equal(canaries, 2);
-		assert.equal(fixedOutcome.passed, true);
+		assert.equal(fixedOutcome?.checks[0]?.state, "ok");
 		assert.equal(loadRemediations({ iduHome }).doc.versionQuarantines["opencode@2.5.0"], undefined);
 	} finally {
 		rmSync(iduHome, { recursive: true, force: true });

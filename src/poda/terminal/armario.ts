@@ -11,6 +11,7 @@ import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, 
 import { dirname, join } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
 import { canonicalHarnessName } from "../../session-policy.js";
+import { podaLearningDir } from "./delegations.js";
 import { roleOf } from "./learning.js";
 
 export interface ArmarioRecord {
@@ -353,7 +354,7 @@ export function attributeUse(params: { readonly delivered: readonly string[]; re
 }
 
 export function armarioPath(iduHome: string = getIduHome()): string {
-	return join(iduHome, "poda", "armario.jsonl");
+	return join(podaLearningDir(iduHome), "armario.jsonl");
 }
 
 function isRecord(value: unknown): value is ArmarioRecord {

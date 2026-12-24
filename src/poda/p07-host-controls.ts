@@ -15,6 +15,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { checkP06WorkerEnvCredentialIsolation } from "./p06-runner.js";
+import { resolvePilotsPiPackageDir } from "./pi-pilots.js";
 import {
 	observeP07CurrentIsolation,
 	type P07IsolationObservation,
@@ -110,21 +111,29 @@ function globalNodeModulesCandidates(): string[] {
 }
 
 export function observeP07PiVersionWithoutUpdating(): P07ObservedComponentVersion {
-	const errors: string[] = [];
-	for (const nodeModules of globalNodeModulesCandidates()) {
-		const result = readPackageVersionFromNodeModules(
-			nodeModules,
-			"@earendil-works/pi-coding-agent",
-		);
-		if (result.observed) return result;
-		if (result.error) errors.push(result.error);
+	try {
+		const packageDir = resolvePilotsPiPackageDir();
+		const parsed = JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8")) as {
+			name?: unknown;
+			version?: unknown;
+		};
+		if (parsed.name !== "@earendil-works/pi-coding-agent" || typeof parsed.version !== "string" || !parsed.version.trim()) {
+			return {
+				observed: false,
+				version: null,
+				source: null,
+				error: `invalid package metadata for @earendil-works/pi-coding-agent in ${packageDir}`,
+			};
+		}
+		return { observed: true, version: parsed.version.trim(), source: packageDir, error: null };
+	} catch (err) {
+		return {
+			observed: false,
+			version: null,
+			source: null,
+			error: err instanceof Error ? err.message : String(err),
+		};
 	}
-	return {
-		observed: false,
-		version: null,
-		source: null,
-		error: errors.join("; ") || "Pi package metadata not found",
-	};
 }
 
 export function observeP07CommandCodeCliVersionWithoutUpdating(): P07ObservedComponentVersion {

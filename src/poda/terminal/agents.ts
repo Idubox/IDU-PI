@@ -11,13 +11,13 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadIduConfig } from "../../config.js";
-import { inferProfileRole, listFleets, resolveEffectiveFleet } from "../../fleets.js";
+import { inferProfileRole, listFleets, resolveEffectiveFleet, ROLE_SLOT_DEFAULTS } from "../../fleets.js";
 import { CrossCliProcessManager, isSafeLogPath, RunStartCancelledError } from "../../process-manager.js";
 import { redactSecretsInText } from "../../security-scan.js";
 import { extractCleanSummary } from "../../summary.js";
 import { extractUsage } from "../../usage.js";
 import { routeFleetByTier } from "../../tier-routing.js";
-import { accountQuota, quotaSource, slotProblem } from "../../slot-availability.js";
+import { accountQuota, pauseProblem, quotaSource, slotProblem } from "../../slot-availability.js";
 import { resolveDelegationSlot } from "../../fleets.js";
 import { listWorkerMcpOffer, resolveWorkerMcpLaunch, takesExtraMcps } from "../../worker-capsule.js";
 import { MEMORIA_PI_TOOLS, MEMORIA_SERVER, memoriaAvailable, memoriaLaunch, withMemoria } from "../memory/memoria-launch.js";
@@ -29,7 +29,8 @@ import { stoppedByUser } from "./user-stops.js";
 import { ARMARIO_PI_TOOLS, ARMARIO_SERVER, armarioBrokerArgs, listArmarioSkills } from "./armario-broker.js";
 import { readMochila, withMochila } from "./mochila.js";
 import { canonicalHarnessName } from "../../session-policy.js";
-import { accountInput, accountOutput, tokenAccount, type TokenAccount } from "./token-accounting.js";
+import { TOKEN_ACCOUNTING_WITH_SUBAGENTS, accountInput, accountOutput, tokenAccount, type TokenAccount } from "./token-accounting.js";
+import { readTurnUsage } from "./turn-usage.js";
 import type { DelegateResult, IduProfile, QuotaSnapshot, RunRecord, UsageReport } from "../../types.js";
 
 /** How long a listing waits for the quota of the fleet, and how long one reading serves the next listings. */
@@ -62,6 +63,10 @@ export interface PodaAgentReply {
 	readonly tokens: { readonly input: number | null; readonly output: number | null } | null;
 	/** Disjoint categories, when its CLI reported usage. */
 	readonly account?: TokenAccount | null;
+	/** Calls to native subagents whose spend the CLI did not report. */
+	readonly unreported?: number;
+	/** The profile that ran, as idu-pi's record keeps it: `model` alone does not say which provider served it. */
+	readonly profile?: { readonly harness: string; readonly provider?: string; readonly model?: string };
 	/** What idu-pi decided on the way: data tier, a change of agent or of effort. */
 	readonly notes: readonly string[];
 	/** The log of the run, where its tool calls are. */
@@ -94,6 +99,8 @@ export interface PodaAgentGlance {
 	readonly activity: readonly string[];
 	/** What it has used so far, when its CLI says so while it works. */
 	readonly tokens: PodaAgentReply["tokens"];
+	/** The agent that really works, when idu-pi put another in the place of the one asked for. */
+	readonly instead?: { readonly slot: string; readonly who: string };
 }
 
 /** The armario tool a clean agent carries, to ask for more while it works. */
@@ -147,8 +154,11 @@ export interface PodaAgentPort {
 	/** The profile that idu-pi would really run for this task: it may route it to another fleet, where the same slot has other permissions. */
 	/** Gives a slot of the project's fleet another model, the way `idu-pi fleet set-agent` does. Runs already started keep theirs. */
 	setModel?(params: { readonly slot: string; readonly model: string; readonly workingDir: string; readonly previous: string }): Promise<{ readonly ok: boolean; readonly message: string }>;
-	/** Updates any configurable field of a slot through `idu-pi fleet set-agent` (model, effort, harness, permissions). */
-	configureAgent?(params: { readonly slot: string; readonly workingDir: string; readonly model?: string; readonly effort?: string; readonly harness?: string; readonly permissions?: string }): Promise<{ readonly ok: boolean; readonly message: string }>;
+	/**
+	 * Updates any configurable field of a slot through `idu-pi fleet set-agent` (model, effort, harness, permissions, role).
+	 * A new role gives the slot a name of that role, told in `slot`, and keeps the permissions it had.
+	 */
+	configureAgent?(params: { readonly slot: string; readonly workingDir: string; readonly model?: string; readonly effort?: string; readonly harness?: string; readonly permissions?: string; readonly role?: string; /** The agent as the user saw it: if the name is now of another one, nothing changes. */ readonly seen?: Pick<PodaAgentInfo, "harness" | "model" | "canWrite"> }): Promise<{ readonly ok: boolean; readonly message: string; readonly slot?: string }>;
 	/** Lists named fleets and which one is active in this folder. */
 	fleets?(workingDir: string): { readonly active: string; readonly source: string; readonly items: readonly { readonly name: string; readonly count: number; readonly tier: string | null; readonly active: boolean }[] };
 	/** Switches the active fleet globally, binds one to this project, or unbinds the project. */
@@ -184,8 +194,36 @@ export interface PodaAgentPort {
  * tokens), and so does any run whose reasoning was measured as separate. Codex and Pi already count it inside the output.
  */
 export function podaReplyTokens(usage: UsageReport | undefined, harness = usage?.harness ?? ""): PodaAgentReply["tokens"] {
-	const account = tokenAccount(harness, usage);
+	return tokensOfAccount(tokenAccount(harness, usage));
+}
+
+function tokensOfAccount(account: TokenAccount | null): PodaAgentReply["tokens"] {
 	return account ? { input: accountInput(account), output: accountOutput(account) } : null;
+}
+
+/**
+ * What one run spent, once: Claude's whole log gives `modelUsage` (native subagents and helper models included)
+ * through `everyone`; without a whole log, or for other CLIs, the CLI's own usage report is used as before.
+ */
+function accountOfRun(params: { readonly harness: string; readonly usage?: UsageReport | null; readonly log: string; readonly whole: boolean; readonly resumed?: boolean | null }): TokenAccount | null {
+	const { harness, usage, log, whole } = params;
+	if (canonicalHarnessName(harness.trim().toLowerCase()) === "claude" && whole) {
+		const turn = readTurnUsage("claude", log.split(/\r?\n/), { resumed: typeof params.resumed === "boolean" ? params.resumed : null });
+		const all = turn.everyone ?? turn.account;
+		// Older Claude records left the subagents out: another version keeps them out of the same average.
+		if (all) return turn.accumulated ? all : { ...all, version: TOKEN_ACCOUNTING_WITH_SUBAGENTS };
+	}
+	return tokenAccount(harness, usage ?? (whole ? extractUsage(log, harness) : undefined));
+}
+
+/** Native subagent calls whose spend the CLI does not report (OpenCode `subagent`/`task`, Command Code `agent`). */
+function unreportedSubagentsIn(harness: string, log: string, whole: boolean): number | undefined {
+	if (!whole || !log) return undefined;
+	const name = canonicalHarnessName(harness.trim().toLowerCase());
+	if (name !== "opencode" && name !== "commandcode") return undefined;
+	const calls = readTurnUsage(name, log.split(/\r?\n/)).calls;
+	const count = name === "opencode" ? (calls["subagent"] ?? 0) + (calls["task"] ?? 0) : calls["agent"] ?? 0;
+	return count > 0 ? count : undefined;
 }
 
 const HARNESS_ALIASES: Readonly<Record<string, string>> = {
@@ -294,16 +332,25 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 					done(error ? { ok: false, message: said || error.message } : { ok: true, message: said });
 				});
 			}),
-		configureAgent: ({ slot, workingDir, model, effort, harness, permissions }) =>
+		configureAgent: ({ slot, workingDir, model, effort, harness, permissions, role, seen }) =>
 			new Promise((done) => {
 				if (!/^\w[\w.-]*$/.test(slot)) return done({ ok: false, message: "nombre de agente inválido" });
 				if (model && (!/^\w[\w.:/#@+-]*$/.test(model) || model.length > 200)) return done({ ok: false, message: "ese nombre de modelo no es válido" });
 				if (effort && !/^(off|minimal|low|medium|high|xhigh|max|default)$/.test(effort)) return done({ ok: false, message: "nivel de esfuerzo inválido" });
 				if (harness && !/^[a-z][\w-]*$/i.test(harness)) return done({ ok: false, message: "CLI inválida" });
 				if (permissions && permissions !== "read-only" && permissions !== "workspace") return done({ ok: false, message: "permisos inválidos" });
+				if (role && !Object.hasOwn(ROLE_SLOT_DEFAULTS, role)) return done({ ok: false, message: "función desconocida" });
 				let fleet: string;
+				let keeps: string | undefined;
 				try {
-					fleet = resolveEffectiveFleet({ workingDir }).fleetName;
+					const effective = resolveEffectiveFleet({ workingDir });
+					fleet = effective.fleetName;
+					const profile = effective.config.profiles[slot];
+					const uses = [profile?.provider, profile?.model].filter(Boolean).join("/") || "modelo por defecto";
+					if (seen && (profile?.harness !== seen.harness || uses !== seen.model || (profile.permissions === "workspace") !== seen.canWrite)) {
+						return done({ ok: false, message: `la flota cambió desde que se abrió la lista y ${slot} ya no es el que viste; usa /recargar y vuelve a abrir /agentes` });
+					}
+					if (role) keeps = profile?.permissions === "workspace" ? "workspace" : "read-only";
 				} catch (err) {
 					return done({ ok: false, message: err instanceof Error ? err.message : String(err) });
 				}
@@ -312,10 +359,13 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 				if (model) args.push("--model", model);
 				if (effort) args.push("--effort", effort);
 				if (harness) args.push("--harness", harness);
-				if (permissions) args.push("--permissions", permissions);
+				if (role) args.push("--role", role, "--rename");
+				const allowed = permissions ?? keeps;
+				if (allowed) args.push("--permissions", allowed);
 				execFile(process.execPath, args, { cwd: workingDir, encoding: "utf8", windowsHide: true, timeout: 60_000 }, (error, stdout, stderr) => {
 					const said = `${stderr || ""}\n${stdout || ""}`.trim().split("\n").filter(Boolean).at(-1) ?? "";
-					done(error ? { ok: false, message: said || error.message } : { ok: true, message: said });
+					const saved = /^Actualizado "([^"]+)"/m.exec(stdout || "")?.[1];
+					done(error ? { ok: false, message: said || error.message } : { ok: true, message: said, ...(saved ? { slot: saved } : {}) });
 				});
 			}),
 		fleets: (workingDir) => {
@@ -386,6 +436,11 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 						profiles = Object.entries(resolveEffectiveFleet({ workingDir }).config.profiles);
 					} catch {
 						return;
+					}
+					// Before any reading, which may take longer than whoever asks waits.
+					for (const [slot, profile] of profiles) {
+						const paused = pauseProblem(profile);
+						if (paused) problems.set(slot, paused);
 					}
 					// Each account is read once, one after the other, so that the readings do not overwrite each other in idu-pi's cache,
 					// and a reading that failed is not tried again for every slot of the same account.
@@ -473,17 +528,30 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 				}
 				return ending;
 			};
+			const logData = (path: string | undefined): { readonly log: string; readonly whole: boolean } => {
+				if (!path || !isSafeLogPath(path)) return { log: "", whole: false };
+				try {
+					const { text, whole } = readBounded(path, "end", GLANCE_LOG_BYTES);
+					return { log: text, whole };
+				} catch {
+					return { log: "", whole: false };
+				}
+			};
 			const logOf = (): { readonly record: RunRecord; readonly log: string; readonly whole: boolean } | null => {
 				const record = runId ? manager.getStatus(runId) : null;
 				if (!record) return null;
-				const { text: log, whole } = isSafeLogPath(record.logPath) ? readBounded(record.logPath, "end", GLANCE_LOG_BYTES) : { text: "", whole: false };
+				const { log, whole } = logData(record.logPath);
 				return { record, log, whole };
 			};
-			const accountIn = (read: { readonly record: RunRecord; readonly log: string; readonly whole: boolean }): TokenAccount | null => {
-				const harness = read.record.profile.harness;
-				return tokenAccount(harness, read.record.usage ?? (read.whole ? extractUsage(read.log, harness) : undefined));
-			};
-			const tokensIn = (read: { readonly record: RunRecord; readonly log: string; readonly whole: boolean }): PodaAgentReply["tokens"] => podaReplyTokens(read.record.usage ?? (read.whole ? extractUsage(read.log, read.record.profile.harness) : undefined), read.record.profile.harness);
+			const accountIn = (read: { readonly record: RunRecord; readonly log: string; readonly whole: boolean }): TokenAccount | null =>
+				accountOfRun({
+					harness: read.record.profile.harness,
+					usage: read.record.usage,
+					log: read.log,
+					whole: read.whole,
+					resumed: typeof read.record.isResumed === "boolean" ? read.record.isResumed : null,
+				});
+			const tokensIn = (read: { readonly record: RunRecord; readonly log: string; readonly whole: boolean }): PodaAgentReply["tokens"] => tokensOfAccount(accountIn(read));
 			const known = (): { harness: string; model: string } => {
 				try {
 					const profile = resolveEffectiveFleet({ workingDir }).config.profiles[slot];
@@ -517,6 +585,15 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 					return false;
 				}
 			};
+			/** Only the three fields that say who is paid; nothing when idu-pi's record cannot be read. */
+			const profileRan = (id: string | null): Pick<PodaAgentReply, "profile"> => {
+				try {
+					const ran = id ? manager.getStatus(id)?.profile : undefined;
+					return ran ? { profile: { harness: ran.harness, ...(ran.provider ? { provider: ran.provider } : {}), ...(ran.model ? { model: ran.model } : {}) } } : {};
+				} catch {
+					return {};
+				}
+			};
 			const roleOfSlot = (name: string): string => name.replace(/-\d+$/, "").toLowerCase();
 			const toolUsageOf = (result: DelegateResult): { readonly reported: boolean; readonly used: boolean } => {
 				try {
@@ -545,38 +622,60 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 				}
 				return neverWorked(result) ? "not_started" : "failed";
 			};
-			const fromResult = (result: DelegateResult, notes: readonly string[]): PodaAgentReply => ({
-				ok: result.status === "completed" && !result.error,
-				outcome: outcomeOfResult(result),
-				text: result.status === "completed" ? result.summary : result.error || result.summary || `La ejecución terminó como ${result.status}.`,
-				slot,
-				harness: result.harness,
-				model: result.model ?? "",
-				sessionId: result.sessionId,
-				durationMs: result.durationMs ?? Date.now() - startedAt,
-				tokens: podaReplyTokens(result.usage, result.harness),
-				account: tokenAccount(result.harness, result.usage),
-				runId: result.runId ?? runId,
-				...(result.profile ? { ranSlot: result.profile } : {}),
-				own: [result.fallback, result.effortNote, result.notice].filter((note): note is string => typeof note === "string" && note !== ""),
-				...(result.logPath ? { logPath: result.logPath } : {}),
-				// Without the capsule's manifest, nothing is confirmed as handed over.
-				delivered: [
-					...(result.capsule?.resolvedMcps ?? []),
-					// PODA's own memoria is not in the manifest: it arrived if the CLI that ran takes extra servers.
-					...(result.capsule && takesExtraMcps(canonicalHarnessName(result.harness ?? "")) && wantsMemoria ? [MEMORIA_SERVER] : []),
-				],
-				// idu-pi already said most of this on stderr: only what it did not say is added.
-				notes: [
-					...notes,
-					...[result.fallback, result.effortNote, result.notice].filter((note): note is string => note !== undefined && note !== "" && !notes.some((known) => known.includes(note))),
-				],
-			});
+			const fromResult = (result: DelegateResult, notes: readonly string[]): PodaAgentReply => {
+				const read = logData(result.logPath);
+				const account = accountOfRun({
+					harness: result.harness,
+					usage: result.usage,
+					log: read.log,
+					whole: read.whole,
+					resumed: typeof result.isResumed === "boolean" ? result.isResumed : runId ? manager.getStatus(runId)?.isResumed ?? null : null,
+				});
+				const unreported = unreportedSubagentsIn(result.harness, read.log, read.whole);
+				return {
+					ok: result.status === "completed" && !result.error,
+					outcome: outcomeOfResult(result),
+					text: result.status === "completed" ? result.summary : result.error || result.summary || `La ejecución terminó como ${result.status}.`,
+					slot,
+					harness: result.harness,
+					model: result.model ?? "",
+					sessionId: result.sessionId,
+					durationMs: result.durationMs ?? Date.now() - startedAt,
+					tokens: tokensOfAccount(account),
+					account,
+					...(unreported !== undefined ? { unreported } : {}),
+					...profileRan(result.runId ?? runId),
+					runId: result.runId ?? runId,
+					...(result.profile ? { ranSlot: result.profile } : {}),
+					own: [result.fallback, result.effortNote, result.notice].filter((note): note is string => typeof note === "string" && note !== ""),
+					...(result.logPath ? { logPath: result.logPath } : {}),
+					// Without the capsule's manifest, nothing is confirmed as handed over.
+					delivered: [
+						...(result.capsule?.resolvedMcps ?? []),
+						// PODA's own memoria is not in the manifest: it arrived if the CLI that ran takes extra servers.
+						...(result.capsule && takesExtraMcps(canonicalHarnessName(result.harness ?? "")) && wantsMemoria ? [MEMORIA_SERVER] : []),
+					],
+					// idu-pi already said most of this on stderr: only what it did not say is added.
+					notes: [
+						...notes,
+						...[result.fallback, result.effortNote, result.notice].filter((note): note is string => note !== undefined && note !== "" && !notes.some((known) => known.includes(note))),
+					],
+				};
+			};
 			/** What one that did not finish had written, and what it had used. */
 			const leftBehind = (): Partial<PodaAgentReply> => {
 				try {
 					const read = logOf();
-					return read ? { partial: redactSecretsInText(extractCleanSummary(read.log, read.record.profile.harness)).trim(), tokens: tokensIn(read), account: accountIn(read), logPath: read.record.logPath } : {};
+					if (!read) return {};
+					const unreported = unreportedSubagentsIn(read.record.profile.harness, read.log, read.whole);
+					return {
+						partial: redactSecretsInText(extractCleanSummary(read.log, read.record.profile.harness)).trim(),
+						tokens: tokensIn(read),
+						account: accountIn(read),
+						...(unreported !== undefined ? { unreported } : {}),
+						...profileRan(runId),
+						logPath: read.record.logPath,
+					};
 				} catch {
 					// What it left cannot be read: the stop is still said.
 					return {};
@@ -649,6 +748,8 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 						{ task: text, profile: slot, profileExplicit: true, workingDir, sessionId: sessionId ?? undefined, parentOrchestrator: parent ?? "poda-terminal", stock: clean, ...(clean && userResources.length ? { allowedMcps: [...userResources], optionalMcps: true } : {}), ...broker, ...(fleet ? { fleet } : {}), ...(contextFiles?.length ? { contextFiles: [...contextFiles] } : {}) },
 						true,
 						{
+							// Nobody follows it once this process is gone: it must not go on spending alone.
+							ownerPid: process.pid,
 							signal: starting.signal,
 							onSpawn: (id) => {
 								runId = id;
@@ -708,7 +809,9 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 					} catch {
 						// Only what the record says.
 					}
-					return { lastActivityAt: Number.isFinite(written) ? written : null, activity: runActivity(read.log, GLANCE_ACTIVITY), tokens: tokensIn(read) };
+					const { profile, request } = read.record;
+					const instead = request?.profile && request.profile !== slot ? { slot: request.profile, who: [profile.harness, [profile.provider, profile.model].filter(Boolean).join("/")].filter(Boolean).join(" · ") } : null;
+					return { lastActivityAt: Number.isFinite(written) ? written : null, activity: runActivity(read.log, GLANCE_ACTIVITY), tokens: tokensIn(read), ...(instead ? { instead } : {}) };
 				},
 				retryStop: async () => {
 					const outcome = await stop(true);

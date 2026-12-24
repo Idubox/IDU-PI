@@ -56,6 +56,24 @@ export function writeTextAtomic(filePath: string, text: string): void {
 	}
 }
 
+const RENAME_PAUSES_MS = [5, 10, 20, 40, 80, 160, 200];
+
+/**
+ * Renames over a file, trying again for half a second at most when Windows says that it is in use: an antivirus
+ * or the search index has it open for an instant after each write. Any other error, or that one until the end, is thrown.
+ */
+export function renameOver(from: string, to: string, rename: (from: string, to: string) => void = renameSync): void {
+	for (let tries = 0; ; tries++) {
+		try {
+			return rename(from, to);
+		} catch (err) {
+			const pause = RENAME_PAUSES_MS[tries];
+			if (pause === undefined || !["EPERM", "EACCES", "EBUSY"].includes((err as NodeJS.ErrnoException).code ?? "")) throw err;
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, pause);
+		}
+	}
+}
+
 /** Reads a JSON file, or null when it is missing, unreadable, or not valid. */
 export function readJsonFile<T>(filePath: string): T | null {
 	if (!existsSync(filePath)) return null;

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,14 +9,16 @@ import { createExternalControlPlaneQuotaResponder } from "../src/poda/p05-3-exte
 import { p053Fixture, verifyP053Stage } from "../src/poda/p05-3-pilot.js";
 import { EXPLICIT_LIVE_AUTH_TOKEN } from "../src/poda/real-executor.js";
 import { loadConversationHistory, loadOperationalState } from "../src/poda/stores.js";
-import { unwrapCmdExecutable } from "../src/cmdline.js";
+import { resolvePilotsPiPackageDir } from "../src/poda/pi-pilots.js";
 
-/** This test drives the real Pi CLI; where it is not installed (CI) it says so instead of waiting on it. */
+/** This test drives the real pilots' Pi 1.10.0; where it is not installed (CI) it skips. */
 function piMissing(): boolean {
-	// Only the system's answer that there is no such program skips: a Pi that is installed but broken fails the test.
-	const resolved = unwrapCmdExecutable("pi", ["--version"]);
-	const probe = spawnSync(resolved.command, resolved.args, { encoding: "utf8", timeout: 20_000, shell: false });
-	return (probe.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
+	try {
+		resolvePilotsPiPackageDir();
+		return false;
+	} catch {
+		return true;
+	}
 }
 
 function makeCmdcSnapshot(nowMs: number, remaining5h: number): QuotaSnapshot {

@@ -7,11 +7,13 @@
  * engines it can find, detached, waits for them to answer, and names the
  * concrete blocker for anything still down. Nothing is installed.
  */
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { getIduHome } from "./config-defaults.js";
+import { killRecordedProcess } from "./poda/terminal/process-kill.js";
+import { askStartTime, type ProcessStart } from "./process-start.js";
 import { probeVideoToolchain } from "./video-binaries.js";
 
 export type Subsystem = "video" | "music" | "voice";
@@ -67,7 +69,7 @@ export interface CompatDeps {
 	/** Starts a long-running process detached from idu-pi, logging to `logPath`; resolves its pid, rejects when it cannot spawn. */
 	launch(spec: LaunchSpec, logPath: string): Promise<number | undefined>;
 	/** Stops a process tree this module started. */
-	kill(pid: number): void;
+	kill(pid: number): void | Promise<void>;
 	/** Exclusive start lock per subsystem, so two `--full` runs never launch the same engine twice. False when held. */
 	acquireLock(name: Subsystem, ttlMs: number): boolean;
 	releaseLock(name: Subsystem): void;
@@ -84,6 +86,7 @@ export interface CompatOptions {
 }
 
 export function defaultCompatDeps(projectRoot: string = process.cwd()): CompatDeps {
+	const started = new Map<number, ProcessStart | null>();
 	return {
 		httpOk: async (url) => {
 			try {
@@ -152,19 +155,16 @@ export function defaultCompatDeps(projectRoot: string = process.cwd()): CompatDe
 				child.once("spawn", () => {
 					closeSync(fd);
 					child.unref();
-					resolveLaunch(child.pid);
+					const pid = child.pid;
+					if (pid === undefined) return resolveLaunch(undefined);
+					void askStartTime(pid).then((began) => {
+						started.set(pid, began);
+						resolveLaunch(pid);
+					});
 				});
 			}),
-		kill: (pid) => {
-			if (process.platform === "win32") {
-				spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-				return;
-			}
-			try {
-				process.kill(-pid, "SIGTERM");
-			} catch {
-				// already gone
-			}
+		kill: async (pid) => {
+			await killRecordedProcess(pid, started.get(pid) ?? null);
 		},
 		acquireLock: (name, ttlMs) => {
 			const path = join(getIduHome(), "locks", `compat-${name}.lock`);
@@ -345,7 +345,7 @@ async function bringUp(
 		}
 		if (!(await waitFor(deps, url, seconds))) {
 			// Do not leave a process behind that might come up later unnoticed.
-			if (pid !== undefined) deps.kill(pid);
+			if (pid !== undefined) await deps.kill(pid);
 			return {
 				...report,
 				action: "start_failed",

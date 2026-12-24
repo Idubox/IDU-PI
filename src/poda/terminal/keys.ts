@@ -9,7 +9,7 @@
  * The key leaves this module for the standard input of the mission process and
  * nothing else: never arguments, environment, logs or the worker container.
  */
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -36,6 +36,8 @@ export interface PodaKeySealer {
 	readonly protection: Protection;
 	seal(plain: string): string;
 	open(sealed: string): string;
+	/** `open` without blocking, for one that takes long. */
+	openLater?(sealed: string): Promise<string>;
 }
 
 /** The Windows PowerShell of the system, by its full path: a program of the same name in another folder must not receive the key. */
@@ -44,7 +46,11 @@ export const PODA_POWERSHELL_PATH = join(process.env.SystemRoot ?? "C:\\Windows"
 const BASE64 = { test: (value: string): boolean => value.length > 0 && Buffer.from(value, "base64").toString("base64") === value };
 const looksLikeKey = (value: string): boolean => value.length >= 12 && /^[\x21-\x7e]+$/.test(value);
 
-function dpapi(operation: "Protect" | "Unprotect", base64: string): string {
+type DpapiOperation = "Protect" | "Unprotect";
+/** A PowerShell that does not answer must not hold whoever waits for a key. */
+const DPAPI_DEADLINE_MS = 15_000;
+
+function dpapiCall(operation: DpapiOperation): { readonly args: string[]; readonly env: NodeJS.ProcessEnv } {
 	if (!existsSync(PODA_POWERSHELL_PATH)) throw new Error("No encuentro el Windows PowerShell del sistema para cifrar la clave.");
 	const script = [
 		"$ErrorActionPreference='Stop'",
@@ -54,16 +60,31 @@ function dpapi(operation: "Protect" | "Unprotect", base64: string): string {
 	].join(";");
 	// A PowerShell 7 parent leaves a module path that Windows PowerShell cannot use.
 	const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toLowerCase() !== "psmodulepath"));
-	const result = spawnSync(PODA_POWERSHELL_PATH, ["-NoProfile", "-NonInteractive", "-Command", script], {
-		input: base64,
-		encoding: "utf8",
-		windowsHide: true,
-		env,
-	});
-	if (result.status !== 0 || !BASE64.test(result.stdout.trim())) {
+	return { args: ["-NoProfile", "-NonInteractive", "-Command", script], env };
+}
+
+function dpapiAnswer(operation: DpapiOperation, ok: boolean, stdout: string): string {
+	if (!ok || !BASE64.test(stdout.trim())) {
 		throw new Error(operation === "Protect" ? "Windows no pudo cifrar la clave." : "Windows no pudo descifrar la clave: regístrala de nuevo.");
 	}
-	return result.stdout.trim();
+	return stdout.trim();
+}
+
+function dpapi(operation: DpapiOperation, base64: string): string {
+	const { args, env } = dpapiCall(operation);
+	const result = spawnSync(PODA_POWERSHELL_PATH, args, { input: base64, encoding: "utf8", windowsHide: true, env });
+	return dpapiAnswer(operation, result.status === 0, result.stdout ?? "");
+}
+
+/** The same, without holding the screen while PowerShell starts. */
+async function dpapiLater(operation: DpapiOperation, base64: string): Promise<string> {
+	const { args, env } = dpapiCall(operation);
+	const [ok, stdout] = await new Promise<[boolean, string]>((done) => {
+		const child = execFile(PODA_POWERSHELL_PATH, args, { encoding: "utf8", windowsHide: true, env, timeout: DPAPI_DEADLINE_MS }, (err, out) => done([!err, out]));
+		child.stdin?.on("error", () => {});
+		child.stdin?.end(base64);
+	});
+	return dpapiAnswer(operation, ok, stdout);
 }
 
 export function defaultPodaKeySealer(): PodaKeySealer {
@@ -72,6 +93,7 @@ export function defaultPodaKeySealer(): PodaKeySealer {
 			protection: "dpapi-current-user",
 			seal: (plain) => dpapi("Protect", Buffer.from(plain, "utf8").toString("base64")),
 			open: (sealed) => Buffer.from(dpapi("Unprotect", sealed), "base64").toString("utf8"),
+			openLater: async (sealed) => Buffer.from(await dpapiLater("Unprotect", sealed), "base64").toString("utf8"),
 		};
 	}
 	return {
@@ -159,12 +181,27 @@ export class PodaKeyStore {
 	}
 
 	public reveal(provider: PodaKeyProviderId): string | null {
+		const sealed = this.sealedKey(provider);
+		return sealed === null ? null : this.checked(this.sealer.open(sealed));
+	}
+
+	/** `reveal` without holding the screen meanwhile. */
+	public async revealLater(provider: PodaKeyProviderId): Promise<string | null> {
+		const sealed = this.sealedKey(provider);
+		if (sealed === null) return null;
+		return this.checked(this.sealer.openLater ? await this.sealer.openLater(sealed) : this.sealer.open(sealed));
+	}
+
+	private sealedKey(provider: PodaKeyProviderId): string | null {
 		const stored = this.read().keys[provider];
 		if (!stored) return null;
 		if (stored.protection !== this.sealer.protection) {
 			throw new Error("La clave se registró en otro sistema: regístrala de nuevo.");
 		}
-		const key = this.sealer.open(stored.sealed);
+		return stored.sealed;
+	}
+
+	private checked(key: string): string {
 		if (!looksLikeKey(key)) throw new Error(`El archivo de claves está dañado: ${this.filePath}`);
 		return key;
 	}

@@ -32,8 +32,15 @@ import {
 import { STEP_05, step05Script, STEP_05_HTML_AGENTS, STEP_05_HTML_JOINED } from "./fixtures/poda-observer-step-05.js";
 import { OBSERVER_MODEL_EDITS, OBSERVER_UNIT_FILES } from "./fixtures/poda-observer-units.js";
 import { podaDockerProbe } from "./poda-docker-probe.js";
+import { resolvePilotsPiPackageDir } from "../src/poda/pi-pilots.js";
 
-const PI_PACKAGE_DIR = "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent";
+const PI_PACKAGE_DIR = (() => {
+	try {
+		return resolvePilotsPiPackageDir();
+	} catch {
+		return "<PI_PACKAGE_DIR>";
+	}
+})();
 const MODEL = "src/poda/observer/observer-model.ts";
 const RENDER = "src/poda/observer/observer-render.ts";
 const HTML = "src/poda/observer/observer-html.ts";

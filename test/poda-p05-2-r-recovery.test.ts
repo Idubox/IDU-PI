@@ -25,6 +25,7 @@ import { appendExperienceRecord, createExperienceRecord } from "../src/routing-a
 import { DryRunPlanningExecutorAdapter } from "../src/poda/adapters.js";
 import { buildDefaultDryRunCandidates } from "../src/poda/cli-cockpit.js";
 import { PodaController } from "../src/poda/controller.js";
+import { resolvePilotsPiPackageDir } from "../src/poda/pi-pilots.js";
 import { discoverEcosystemCatalog } from "../src/poda/ecosystem-catalog.js";
 import { createDefaultControlPlaneAuthority } from "../src/idu-do.js";
 import {
@@ -724,7 +725,12 @@ test("P05.2-R: offline chronological comparison replay contrasts legacy vs uncor
 	);
 });
 
-test("P05.2-R: P05.3 cross-executor handoff prep works offline via Pi cockpit conversation with CrossExecutorHandoffArtifact ($0.00)", async () => {
+test("P05.2-R: P05.3 cross-executor handoff prep works offline via Pi cockpit conversation with CrossExecutorHandoffArtifact ($0.00)", async (t) => {
+	try {
+		resolvePilotsPiPackageDir();
+	} catch {
+		return t.skip("Pi CLI not installed");
+	}
 	const p053 = buildP053CrossExecutorPrepSpec();
 	assert.equal(p053.milestone, "P05.3");
 	assert.equal(p053.liveExecutionAuthorized, false);

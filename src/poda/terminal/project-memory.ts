@@ -4,10 +4,11 @@
  * own, so the CLI itself cannot say which of its sessions belong to a project: PODA keeps that list.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { getIduHome } from "../../config-defaults.js";
+import { renameOver } from "../../json-file.js";
 import { redactSecretsInText } from "../../security-scan.js";
+import { podaLearningDir } from "./delegations.js";
 import type { PodaCliSession, PodaSessionMessage } from "./info.js";
 import type { PodaOrchestratorConfig } from "./orchestrator.js";
 import type { PodaRememberedSession } from "./recall.js";
@@ -118,7 +119,7 @@ export function trimSessionMessages(messages: readonly PodaSessionMessage[], max
 }
 
 export function podaProjectMemoryRoot(): string {
-	return join(getIduHome(), "poda", "terminal", "projects");
+	return join(podaLearningDir(), "terminal", "projects");
 }
 
 function projectKey(dir: string): string {
@@ -220,8 +221,12 @@ export function filePodaProjectMemory(workingDir: string, root = podaProjectMemo
 				const stored = read();
 				if (stored === null) return;
 				const partial = `${path}.${process.pid}.tmp`;
-				writeFileSync(partial, `${JSON.stringify(change(stored), null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-				renameSync(partial, path);
+				try {
+					writeFileSync(partial, `${JSON.stringify(change(stored), null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+					renameOver(partial, path);
+				} finally {
+					rmSync(partial, { force: true });
+				}
 			});
 		} catch {
 			// Not remembering is better than failing the conversation.

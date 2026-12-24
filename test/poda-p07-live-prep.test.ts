@@ -31,6 +31,7 @@ import {
 } from "../src/poda/p07-control-integrity.js";
 import type { P07LiveHostContext } from "../src/poda/p07-host-controls.js";
 import type { P07IsolationObservation } from "../src/poda/p07-isolation.js";
+import { resolvePilotsPiPackageDir } from "../src/poda/pi-pilots.js";
 import {
 	P07A_POLICY_V2_PROPOSAL,
 	P07A_POLICY_V2_PROPOSAL_VERSION,
@@ -446,10 +447,13 @@ test("P07.2 skill content and exposure audit: no task answers/verifier leak, mat
 			assert.ok(P07_PI_SKILL_DISCOVERY_MECHANISM.mechanism.includes("additionalSkillPaths"));
 
 			// Real Pi v1.10.0 non-generative loader probe: --no-skills + explicit --skill loads exactly the selected skill.
-			const piCandidates = [
-				process.env.PI_PACKAGE_DIR,
-				join(process.env.APPDATA ?? "", "npm", "node_modules", "@earendil-works", "pi-coding-agent"),
-			].filter((x): x is string => Boolean(x));
+			let pilotsPi: string | undefined;
+			try {
+				pilotsPi = resolvePilotsPiPackageDir();
+			} catch {
+				pilotsPi = undefined;
+			}
+			const piCandidates = [process.env.PI_PACKAGE_DIR, pilotsPi].filter((x): x is string => Boolean(x));
 			const piPkg = piCandidates.find((c) => existsSync(join(c, "dist", "core", "resource-loader.js")));
 			if (piPkg) {
 				const probeRoot = join(root, "pi-probe");

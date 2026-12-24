@@ -6,10 +6,11 @@
  */
 import { join } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
-import { readJsonFile, writeJsonAtomic } from "../../json-file.js";
+import { QUOTA_CACHE_PATH, readJsonFile, writeJsonAtomic } from "../../json-file.js";
 import { readClaudeLocalPlan, readClaudeOAuthQuota, readCodexLocalPlan, readHarnessQuota } from "../../quota.js";
 import { canonicalHarnessName } from "../../session-policy.js";
 import { quotaSource } from "../../slot-availability.js";
+import type { ProviderQuotaReading } from "../../provider-quota.js";
 import type { IduProfile, QuotaSnapshot } from "../../types.js";
 import { within } from "./run-stop.js";
 
@@ -59,6 +60,8 @@ export interface QuotaReaderDeps {
 	readonly now?: () => number;
 	/** Injected reader for tests; by default only cached quota and free HTTPS are read. */
 	readonly readQuota?: (account: string, fresh: boolean, now: number) => Promise<QuotaSnapshot | null>;
+	/** Injected reader of one provider with its own key (Vercel, OpenCode Go…); by default, its free HTTPS endpoint. */
+	readonly readProvider?: (provider: string, now: number) => Promise<ProviderQuotaReading | null>;
 	readonly limitsPath?: string;
 	readonly samplesPath?: string;
 }
@@ -91,6 +94,7 @@ export interface QuotaWindowView {
 	readonly window: string;
 	readonly remainingPercent: number;
 	readonly resetsInSeconds: number | null;
+	readonly resetsAt: string | null;
 }
 
 export function quotaLimitsPath(home: string = getIduHome()): string {
@@ -227,10 +231,79 @@ export function quotaWindowViews(snapshot: QuotaSnapshot | null): QuotaWindowVie
 		for (const [window, value] of Object.entries(meter.windows)) {
 			const remainingPercent: unknown = value?.remainingPercent;
 			if (typeof remainingPercent !== "number" || !Number.isFinite(remainingPercent)) continue;
-			views.push({ meter: meter.label || meter.id || "plan", window, remainingPercent, resetsInSeconds: value.resetsInSeconds ?? null });
+			views.push({ meter: meter.label || meter.id || "plan", window, remainingPercent, resetsInSeconds: value.resetsInSeconds ?? null, resetsAt: value.resetsAt ?? null });
 		}
 	}
 	return views;
+}
+
+/** Compact quota reading of one account, for the ledger: what is left, when it was read and when it renews. */
+export interface PodaQuotaReading {
+	readonly at: string;
+	/** Percentage left in each window the provider gives (5h, week, month…). */
+	readonly windows: Readonly<Record<string, number | null>>;
+	/** When each window renews, for those that say it. */
+	readonly resets?: Readonly<Record<string, string>>;
+	/** Balance of an account that pays by use, as the provider gives it. */
+	readonly balance?: { readonly unit: "usd" | "credits"; readonly remaining: number | null; readonly used: number | null };
+}
+
+/**
+ * The reading as it is kept in a record; null when the snapshot said nothing usable. With `meterId`, only that meter: one CLI
+ * can hold several apart, such as Gemini and Claude/GPT in Antigravity.
+ */
+export function quotaReadingOf(snapshot: QuotaSnapshot | null | undefined, meterId?: string): PodaQuotaReading | null {
+	if (!snapshot || snapshot.unknownReason) return null;
+	if (typeof snapshot.capturedAt !== "string" || !Number.isFinite(Date.parse(snapshot.capturedAt))) return null;
+	const only = meterId !== undefined ? snapshot.meters?.[meterId] : undefined;
+	if (meterId !== undefined && !only) return null;
+	const views = quotaWindowViews(only ? { ...snapshot, meters: { [meterId!]: only } } : snapshot);
+	if (views.length === 0) return null;
+	const multi = new Set(views.map((view) => view.meter)).size > 1;
+	const windows: Record<string, number | null> = {};
+	const resets: Record<string, string> = {};
+	for (const view of views) {
+		const key = multi ? `${view.meter}.${view.window}` : view.window;
+		windows[key] = Math.round(view.remainingPercent * 100) / 100;
+		if (view.resetsAt) resets[key] = view.resetsAt;
+	}
+	return { at: snapshot.capturedAt, windows, ...(Object.keys(resets).length > 0 ? { resets } : {}) };
+}
+
+/** Whether a reading was taken fresh around `atMs` (no more than a minute old, never from the future). */
+export function freshQuotaReading(reading: PodaQuotaReading | null | undefined, atMs: number, maxAgeMs = SAMPLE_MAX_AGE_MS): boolean {
+	if (!reading) return false;
+	const captured = Date.parse(reading.at);
+	if (!Number.isFinite(captured)) return false;
+	const age = atMs - captured;
+	return age >= 0 && age <= maxAgeMs;
+}
+
+/**
+ * The last reading of an account that is already in PODA's quota cache (written by limits.ts or info.ts):
+ * a file read only, never a new network read. Null in unit tests without an explicit path.
+ */
+export function cachedQuotaReading(accountRaw: string, options: { readonly cachePath?: string } = {}): PodaQuotaReading | null {
+	const account = limitAccountOf(accountRaw);
+	if (!account) return null;
+	const cachePath = options.cachePath ?? (process.env.NODE_TEST_CONTEXT ? null : QUOTA_CACHE_PATH);
+	if (!cachePath) return null;
+	const file = readJsonFile<{ readonly version?: unknown; readonly snapshots?: unknown }>(cachePath);
+	if (!file || file.version !== 1 || !Array.isArray(file.snapshots)) return null;
+	let best: QuotaSnapshot | null = null;
+	let bestAt = Number.NEGATIVE_INFINITY;
+	for (const raw of file.snapshots) {
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+		const snapshot = raw as QuotaSnapshot;
+		if (snapshot.unknownReason || typeof snapshot.harness !== "string") continue;
+		const harness = limitAccountOf(snapshot.harness) ?? snapshot.harness;
+		if (harness !== account) continue;
+		const at = Date.parse(snapshot.capturedAt);
+		if (!Number.isFinite(at) || at <= bestAt) continue;
+		best = snapshot;
+		bestAt = at;
+	}
+	return quotaReadingOf(best);
 }
 
 const SHORT_WINDOW = /^(?:5h|session)$|5\s*h|five[\s-]*hour|session/i;
@@ -347,10 +420,12 @@ export async function measureDelegation(params: {
 	readonly concurrent?: boolean;
 	/** When the delegation started: the before reading must be fresh then, not when it ended. */
 	readonly startedAt?: number;
+	/** The reading after it, when the caller already took it: the account is not asked twice. */
+	readonly after?: QuotaSnapshot | null;
 }): Promise<number | null> {
 	const before = shortWindowOf(params.before, params.model);
 	if (!before) return null;
-	const after = await within(readAccountQuota(params.account, true, params.deps), QUOTA_LIST_TIMEOUT_MS);
+	const after = params.after !== undefined ? params.after : await within(readAccountQuota(params.account, true, params.deps), QUOTA_LIST_TIMEOUT_MS);
 	if (!after) return null;
 	const afterShort = shortWindowOf(after, params.model);
 	if (!afterShort || afterShort.meterId !== before.meterId || afterShort.window !== before.window) return null;

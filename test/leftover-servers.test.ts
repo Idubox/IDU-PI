@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { ownerlessServers } from "../src/leftover-servers.js";
+import { maybeServersSince, ownerlessServers } from "../src/leftover-servers.js";
 import { isProcessAlive } from "../src/process-utils.js";
 import type { LiveProcessInfo } from "../src/ecosystem/types.js";
 
@@ -26,8 +26,19 @@ test("only a language server whose owner is gone is a candidate, with what it op
 		proc(13, "x.exe lsp", { ppid: 12 }),
 		proc(20, "core.exe", { ppid: 1, startTime: at(6_000) }),
 		proc(21, "older.exe", { ppid: 1, startTime: at(4_000) }),
+		proc(30, '"C:\\x\\opencode.exe" serve --service', { ppid: 1, startTime: at(6_000) }),
+		proc(31, "node of-the-service.js", { ppid: 30, startTime: at(7_000) }),
 	]);
 	assert.deepEqual(found.map((p) => p.pid), [1, 2, 3, 13, 20]);
+});
+
+test("what may be a language server is seen only from the moment that was asked for", { skip: process.platform !== "win32" && "Windows only" }, async (t) => {
+	const before = Date.now() - 1_000;
+	const server = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", "--", "--stdio"], { stdio: "ignore", windowsHide: true });
+	t.after(() => void server.kill());
+	await new Promise((done) => server.once("spawn", done));
+	assert.equal(await maybeServersSince(before), true);
+	assert.equal(await maybeServersSince(Date.now() + 60_000), false, "an older one is not of this run");
 });
 
 test("a finished worker leaves no language server of its own running, and nothing else is closed", { skip: process.platform !== "win32" && "Windows only" }, () => {

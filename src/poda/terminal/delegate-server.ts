@@ -18,9 +18,10 @@ import { resolveWorkerMcpLaunch, takesExtraMcps } from "../../worker-capsule.js"
 import { MEMORIA_SERVER, memoriaLaunch } from "../memory/memoria-launch.js";
 import { filePodaProjectMemory } from "./project-memory.js";
 import { asksAboutConversations, recallText, wantsRecall, type PodaRememberedSession } from "./recall.js";
-import { cleanNotes, filePodaDelegationLedger, needHash, needKey, outcomeOf, wordHashes, type PodaDelegationLabel, type PodaDelegationLedger, type PodaDelegationRecord, type PodaShadowChoice, type PodaStoppedBy } from "./delegations.js";
-import { agentStandings, attributeDefects, auditedRun, bestByRole, countDefects, overconsumption, couldBeEven, roleOf, saysClean, screenOf, shadowChoice, shortTokens, spentBy, standingNote, usualSpend, type PodaAgentStanding } from "./learning.js";
-import { PodaLineBuffer } from "./process-kill.js";
+import { cleanNotes, filePodaDelegationLedger, needHash, needKey, outcomeOf, podaLearningDir, wordHashes, type PodaAuditVerdict, type PodaDelegationLabel, type PodaDelegationLedger, type PodaDelegationRecord, type PodaShadowChoice, type PodaStoppedBy } from "./delegations.js";
+import { agentStandings, attributeDefects, auditedRun, auditVerdict, bestByRole, countDefects, defectsSeen, overconsumption, couldBeEven, reviewedRuns, roleOf, saysClean, screenOf, shadowChoice, shortTokens, spentBy, standingNote, usualSpend, type PodaAgentStanding } from "./learning.js";
+import { mayExist, PodaLineBuffer } from "./process-kill.js";
+import { pickForRole, type RolePick } from "./role-pick.js";
 import { idupiAgentPort, type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, type PodaAgentReply, type PodaArmarioTool, type PodaStopOutcome, resolvePodaAgent } from "./agents.js";
 import { within } from "./run-stop.js";
 import { takeUserInbox, type PodaTakenMessages, type PodaUserInbox } from "./user-inbox.js";
@@ -28,12 +29,16 @@ import { armarioLine, attributeUse, chooseArmario, chooseSkills, needWords, obse
 import { ArmarioBroker, readArmarioRequests, type ArmarioBrokerSpec, type ArmarioRequest } from "./armario-broker.js";
 import { logToolUsage, runActivity } from "./activity.js";
 import { recursiveDeleteWarnings } from "./delete-warning.js";
+import { processKillWarnings } from "./kill-warning.js";
 import { namesInText, removalWarning, topLevelDeclarationName, type SnapshotNames } from "./removal-warning.js";
-import { agentRun, describeRun, type AgentRun } from "./agent-runs.js";
+import { agentRun, describeRun, WaitClock, type AgentRun } from "./agent-runs.js";
 import { restoreParentEnv } from "./parent-env.js";
 import { accountWork, formatTokenAccount, type TokenAccount } from "./token-accounting.js";
-import { accountOfAgent, checkAccountLimit, measureDelegation, orchestratorAccountFromEnv, quotaAccountLines, QUOTA_LIST_TIMEOUT_MS, readAccountQuota, type QuotaReaderDeps } from "./limits.js";
+import { accountOfAgent, checkAccountLimit, freshQuotaReading, measureDelegation, orchestratorAccountFromEnv, quotaAccountLines, QUOTA_LIST_TIMEOUT_MS, readAccountQuota, type PodaQuotaReading, type QuotaReaderDeps } from "./limits.js";
+import { pricedLedger } from "./costs.js";
+import { accountReadingOf, freeToRead, readSpendQuota, spendSource, type PodaAccountReading } from "./spend.js";
 import { MANOS_ACTIONS, containedPath, manosEnabled, runManosAction, testInProgress } from "./manos.js";
+import { auditEvidence, type AuditEvidence } from "./audit-evidence.js";
 import { predictFiles, type PredictedFile } from "./need-prediction.js";
 import { addMochilaItem, readMochila, removeMochilaItem } from "./mochila.js";
 
@@ -42,20 +47,20 @@ export { containedPath };
 export const PODA_DO_TOOL = Object.freeze({
 	name: "idu_do",
 	description:
-		"`look`: PODA shows a file or folder of the project at once, no agent. `need` with `agent`: an agent of the fleet does the whole task (it sees nothing else) and answers. `need` alone: files, tools and memory that will help; send it again for more. `agent`: a slot (work-1), a role (work, audit, explore, design, arch, consult) or a CLI. With neither: the project, the agents and the quota left, yours too. A clean agent can ask PODA's armario for servers, skills and instructions; `armario` reads its tools, skills or instructions yourself. `action` `edit`, `undo` or `test`: you change a file or run a check of the project yourself.",
+		"`look`: PODA shows a file or folder of the project at once, no agent. `need` with `agent`: an agent of the fleet does the whole task (it sees nothing else) and answers. `need` alone: files, tools and memory that will help; send it again for more. `agent`: a role (work, audit, explore, design, arch, consult), a slot (work-1) or a CLI. With neither: the project, the agents and the quota left, yours too. A clean agent can ask PODA's armario for servers, skills and instructions; `armario` reads its tools, skills or instructions yourself. `action` `edit`, `undo` or `test`: you change a file or run a check of the project yourself.",
 	inputSchema: {
 		type: "object",
 		properties: {
 			look: { type: "string", description: "A file or folder of the project, relative to it ('.' is the project): shown at once, no agent." },
 			need: { type: "string", description: "What the agent has to do, complete." },
-			agent: { type: "string", description: "Slot, role or CLI." },
+			agent: { type: "string", description: "Role, slot or CLI." },
 			files: { type: "array", items: { type: "string" }, description: "Files the agent should read." },
 			resources: { type: "array", items: { type: "string" }, description: "MCP servers the agent needs that it was not given." },
 			skills: { type: "array", items: { type: "string" }, description: "Skills from PODA's armario to pass to the agent." },
 			context: { type: "string", description: "Optional short handoff context (repo state, prior decisions, constraints) sent separately from `need`." },
 			maxSeconds: { type: "number", description: "Optional time budget in seconds; cancels the delegation if exceeded." },
-			action: { type: "string", enum: ["start", "list", "check", "wait", "stop", "edit", "undo", "test", "add", "remove"], description: "Without it, the call waits for the answer. `start`: sends `need` and gives a run id at once. `list`: the runs. `check`, `wait` (30 s at most) or `stop`: one `run`. `test` uses `run`. `add`/`remove`: adds/removes an `armario` mochila item." },
-			run: { type: "string", description: "Run id, for `check`, `wait` and `stop`; script name for `test`." },
+			action: { type: "string", enum: ["start", "list", "check", "wait", "stop", "edit", "undo", "test", "add", "remove"], description: "Without it, the call waits for the answer. `start`: sends `need` and gives a run id at once. `list`: the runs. `check`, `wait` (until there is news) or `stop`: one `run`. `test` uses `run`, and `files` for only some tests. `add`/`remove`: adds/removes an `armario` mochila item." },
+			run: { type: "string", description: "Run id; script name for `test`." },
 			edit: { type: "object", properties: { file: { type: "string" }, old: { type: "string" }, new: { type: "string" } }, required: ["file", "old", "new"] },
 			armario: {
 				type: "object",
@@ -91,13 +96,32 @@ const MAX_PATH_CHARS = 500;
 /** What one turn of the orchestrator may start. Each delegation spends the account of an agent. */
 const MAX_AT_ONCE = 4;
 const MAX_PER_TURN = 12;
-/** One `wait` lasts this at most: short of what a CLI waits for a tool. */
+/** One `wait` lasts this at most: short of what a CLI waits for a tool, when nobody measured how long that is. */
 const WAIT_MS = 30_000;
+/** Where longer calls are known to work: Claude Code already waits several minutes for a test or an agent. Each wait that ends without news costs a request to the model. */
+const LONG_WAIT_MS = 5 * 60_000;
+export const waitMsOf = (cli: string | undefined): number => (cli === "claude" ? LONG_WAIT_MS : WAIT_MS);
+/** Calls that a CLI sends one after another in the same step arrive this soon after the answer before; a model takes longer to think. */
+const SAME_STEP_MS = 500;
 /** How long a `stop` waits for its confirmation, also short of that. */
 const STOP_WAIT_MS = 40_000;
 /** How long everything still at work is given to stop when the orchestrator is gone. PODA's client waits longer before it kills the server. */
 const CLOSE_MS = 35_000;
 const CLOSE_PAUSE_MS = 500;
+const OWNER_CHECK_MS = 3_000;
+
+/** Calls `gone` once when the PODA that opened this process is no longer there. Its number is taken out of the environment: agents do not inherit it. */
+export function whenOwnerEnds(env: NodeJS.ProcessEnv, gone: () => void, everyMs = OWNER_CHECK_MS): void {
+	const owner = Number(env.PODA_DO_OWNER);
+	delete env.PODA_DO_OWNER;
+	if (!(owner > 0)) return;
+	const timer = setInterval(() => {
+		if (mayExist(owner)) return;
+		clearInterval(timer);
+		gone();
+	}, everyMs);
+	timer.unref();
+}
 /** An answer is cut here: the rest would only fill the context of the orchestrator. */
 const MAX_REPLY_CHARS = 60_000;
 const MAX_INPUT_CHARS = 2_000_000;
@@ -143,11 +167,15 @@ function recordQuietly(ledger: PodaDelegationLedger | undefined, entry: PodaDele
 	}
 }
 
+export function podaArmarioRequestLogPath(iduHome: string = getIduHome()): string {
+	return join(podaLearningDir(iduHome), "requests", `${Date.now()}-${randomUUID()}.jsonl`);
+}
+
 const defaultArmarioStore: ArmarioStore = {
 	history: () => readArmario(),
 	record: (record) => recordArmario(record),
 	readLog: readLogTail,
-	requestLog: () => join(getIduHome(), "poda", "requests", `${Date.now()}-${randomUUID()}.jsonl`),
+	requestLog: () => podaArmarioRequestLogPath(),
 	takeRequests: (path) => {
 		try {
 			return readArmarioRequests(path);
@@ -196,6 +224,8 @@ export interface DelegateToolOptions {
 	readonly random?: () => number;
 	/** What the user writes to the orchestrator during this turn. */
 	readonly inbox?: PodaUserInbox;
+	/** The user's messages arrive through the CLI's stdin: this server only wakes waits and never takes or pastes them. */
+	readonly nativeMessages?: boolean;
 	/** Exact slots the user named in this turn's message, carried by PODA_DO_NAMED_SLOTS. */
 	readonly namedSlots?: readonly string[];
 	/** HTTPS addresses written by the user in this conversation, carried by PODA_DO_SOURCES. */
@@ -227,6 +257,8 @@ export interface DelegateToolOptions {
 export interface ArmarioTurnState {
 	broker?: ArmarioBroker;
 	brokers?: Map<ArmarioBroker, { active: number; discarded: boolean }>;
+	/** A broker discarded while closing; the turn still waits for it so no child outlives the answer. */
+	pendingClose?: Promise<void>;
 }
 
 export interface NeedPredictionState {
@@ -240,7 +272,11 @@ export interface NeedPredictionState {
 }
 
 /** The data floor now: a message of the user can raise it while the turn goes on, never lower it. */
-const floorOf = (options: DelegateToolOptions): "normal" | "critico" => (options.floor === "critico" || options.inbox?.critico ? "critico" : "normal");
+const floorOf = (options: DelegateToolOptions): "normal" | "critico" => {
+	// By its own input a message reaches the orchestrator without passing through here: it is looked for before anything is sent.
+	if (options.nativeMessages) options.inbox?.messages();
+	return options.floor === "critico" || options.inbox?.critico ? "critico" : "normal";
+};
 
 export type DelegatedRun = AgentRun<DelegateToolResult>;
 
@@ -292,6 +328,53 @@ function pastOf(options: DelegateToolOptions): readonly PodaDelegationRecord[] {
 	} catch {
 		return [];
 	}
+}
+
+/**
+ * The earlier run of this same request, word for word, on this screen: in this turn, or in another one where it did not end
+ * well. Sent again after a good answer of another turn, it is a new round of the work, not a retry.
+ */
+function retryOf(options: DelegateToolOptions, hash: string): PodaDelegationRecord["retry"] {
+	const screen = screenOf(options.parent);
+	if (!screen) return undefined;
+	const past = pastOf(options);
+	for (let index = past.length - 1; index >= 0; index--) {
+		const earlier = past[index]!;
+		if (earlier.kind !== "run" || earlier.needHash !== hash || screenOf(earlier.parent) !== screen) continue;
+		const after = outcomeOf(earlier);
+		return earlier.parent === options.parent || after !== "finished" ? { of: earlier.runId ?? null, after } : undefined;
+	}
+	return undefined;
+}
+
+/** The last reading of each quota taken in this turn: the one after a run serves as the one before the next. */
+const TURN_READINGS = new WeakMap<DelegateToolOptions, Map<string, PodaAccountReading>>();
+function turnReadingsOf(options: DelegateToolOptions): Map<string, PodaAccountReading> {
+	let readings = TURN_READINGS.get(options);
+	if (!readings) {
+		readings = new Map();
+		TURN_READINGS.set(options, readings);
+	}
+	return readings;
+}
+
+/** The step of the orchestrator that goes on: what its calls gave is read only when all of them have ended. */
+interface StepState {
+	open: number;
+	repliedAt: number;
+	/** An answer of an agent or a message of the user is already among its results: no other `wait` of it holds them back. */
+	news: boolean;
+	/** What the orchestrator waited for each agent of the turn. */
+	readonly clock: WaitClock;
+}
+const STEPS = new WeakMap<DelegateToolOptions, StepState>();
+function stepOf(options: DelegateToolOptions): StepState {
+	let step = STEPS.get(options);
+	if (!step) {
+		step = { open: 0, repliedAt: 0, news: false, clock: new WaitClock() };
+		STEPS.set(options, step);
+	}
+	return step;
 }
 
 const fallbackAccountSpend = new WeakMap<DelegateToolOptions, Map<string, number>>();
@@ -492,8 +575,8 @@ function agentTable(agents: readonly PodaAgentInfo[], port?: PodaAgentPort, stat
 		"Agents (slot, CLI, model, what it can do):",
 		...agents.map((agent) => `${agent.slot.padEnd(11)} ${agent.harness.padEnd(12)} ${agent.model}${agent.effort ? ` · ${agent.effort}` : ""} · ${agent.canWrite ? "writes" : "reads"}${state(agent.slot)}`),
 		...(status.accountLines ?? []),
-		"A role alone (work, audit, explore, design, arch, consult) picks its first slot that is available.",
-		...(best.length ? ["Learned from earlier delegations (yours to weigh, nothing is changed by it):", ...best] : []),
+		"Any of a role will do? Ask for the role (work, audit, explore, design, arch, consult): PODA takes turns among those available that do as well as the best. Name a slot when it has to be that one.",
+		...(best.length ? ["Learned from earlier delegations (yours to weigh when you name a slot):", ...best] : []),
 		...(port ? armarioTable(agents, port) : []),
 	].join("\n");
 }
@@ -701,6 +784,8 @@ async function answerNeedWithoutAgent(need: string, options: DelegateToolOptions
 	const tools = toolsForNeed(need, options, agents, state, first, state.files);
 	lines.push(...tools.lines);
 	if (recall) lines.push("", recall);
+	// Said outright, or an orchestrator looks for it elsewhere: one spent a minute and 27,000 tokens on finding nothing.
+	else if (options.memory && asksAboutConversations(need)) lines.push("", "PODA has no earlier conversation of this project: there is nothing to recover. Ask the user what to go on with.");
 	const best = status.standings ? bestByRole(agents.map((agent) => agent.slot), status.standings) : [];
 	if (best.length > 0) lines.push("", "Best by role:", ...best);
 	if (status.accountLines?.length) lines.push("", ...status.accountLines);
@@ -1036,7 +1121,13 @@ export function lookAt(workingDir: string, path: string): DelegateToolResult {
 			const needle = mode.query.toLowerCase();
 			const displayQuery = redactSecretsInText(mode.query);
 			const matches: number[] = [];
-			for (let index = 0; index < lines.length && matches.length < LOOK_SEARCH_MAX; index++) if (lines[index]!.toLowerCase().includes(needle)) matches.push(index);
+			const find = (texts: readonly string[]): void => {
+				for (let index = 0; index < lines.length && matches.length < LOOK_SEARCH_MAX; index++) if (texts.some((one) => lines[index]!.toLowerCase().includes(one))) matches.push(index);
+			};
+			find([needle]);
+			// `one|other` that is not in the file as it is written: any of them, in one look instead of several.
+			const either = needle.split("|").map((one) => one.trim()).filter(Boolean);
+			if (matches.length === 0 && either.length > 1) find(either);
 			if (matches.length === 0) return text(partial ? `${shownPath}: no line in the first ${body.length} B read of ${size} B (partial read) contains the searched text.` : `${shownPath}: no line contains the searched text.`);
 			const wanted = new Set<number>();
 			for (const match of matches) for (let at = Math.max(0, match - LOOK_SEARCH_CONTEXT); at <= Math.min(lines.length - 1, match + LOOK_SEARCH_CONTEXT); at++) wanted.add(at);
@@ -1052,7 +1143,7 @@ export function lookAt(workingDir: string, path: string): DelegateToolResult {
 		if (safeText.length > LOOK_LARGE_CHARS) {
 			const first = lines.slice(0, LOOK_FIRST_LINES).map((line, index) => `${index + 1}: ${line}`).join("\n");
 			const index = topLevelDeclarations(shownPath, lines);
-			const more = `To read more: look "${shownPath}:120-180" for a line range, "${shownPath}:120" around a line, or "${shownPath}?text" to search.`;
+			const more = `To read more: look "${shownPath}:120-180" for a line range, "${shownPath}:120" around a line, or "${shownPath}?text" to search ("?one|other" finds either).`;
 			const content = [
 				`${shownPath} · ${size} B${cut} · ${lines.length} lines (large file: first ${Math.min(LOOK_FIRST_LINES, lines.length)} lines and a declaration index)`,
 				"",
@@ -1122,14 +1213,18 @@ export function projectSnapshot(workingDir: string): string[] {
 	return [folder, gitLine(workingDir)];
 }
 
-/** Why a call stopped waiting for a run. `message`: the user wrote to the orchestrator, and the agent goes on. */
-type WaitEnd = "finished" | "elapsed" | "cancelled" | "message";
+/** Why a call stopped waiting for a run. `message`: the user wrote to the orchestrator, and the agent goes on. `other`: another agent ended. */
+type WaitEnd = "finished" | "elapsed" | "cancelled" | "message" | "other";
 
 interface WaitLimits {
 	readonly signal?: AbortSignal;
 	readonly ms?: number;
 	/** The wait also ends when a message of the user arrives here. */
 	readonly inbox?: PodaUserInbox;
+	/** Native mode: the message follows by stdin; this server only says so. */
+	readonly nativeMessages?: boolean;
+	/** The wait also ends when one of these does: its answer should not wait for this one. */
+	readonly others?: readonly DelegatedRun[];
 }
 
 function waitForRun(run: DelegatedRun, until: WaitLimits): Promise<WaitEnd> {
@@ -1147,6 +1242,7 @@ function waitForRun(run: DelegatedRun, until: WaitLimits): Promise<WaitEnd> {
 		until.signal?.addEventListener("abort", cancelled, { once: true });
 		if (until.ms !== undefined) timer = setTimeout(() => end("elapsed"), until.ms);
 		void run.result.then(() => end("finished"));
+		for (const other of until.others ?? []) void other.result.then(() => end("other"));
 		unwatch = until.inbox?.watch(() => end("message")) ?? null;
 	});
 }
@@ -1164,7 +1260,9 @@ function requestStop(run: DelegatedRun, why: NonNullable<DelegatedRun["stopping"
  */
 async function answerOf(run: DelegatedRun, until: WaitLimits & { readonly collapseFinished?: boolean }): Promise<DelegateToolResult> {
 	run.waiters += 1;
+	run.clock.start(run);
 	const end = await waitForRun(run, until);
+	run.clock.end(run);
 	run.waiters -= 1;
 	if (end === "cancelled") {
 		if (!run.kept && run.waiters === 0) requestStop(run, "cancel");
@@ -1178,8 +1276,13 @@ async function answerOf(run: DelegatedRun, until: WaitLimits & { readonly collap
 	}
 	run.kept = true;
 	// Every call that waits ends, not only the one that carries the message: a CLI goes on when it has all its results.
-	if (end === "message") return text(`The wait ended early because the user wrote to you: the message is in this result or in another one of this step. ${run.id} was not stopped and its answer is kept. Do not send its task again: \`wait\`, \`check\` or \`stop\` it with \`run\`.\n${describeRun(run, Date.now(), true)}`);
-	return text(`Still working. \`wait\` again, or \`stop\` it.\n${describeRun(run, Date.now(), true)}`);
+	if (end === "message") {
+		const said = until.nativeMessages ? "the user wrote to you; the message follows" : "the user wrote to you: the message is in this result or in another one of this step";
+		return text(`The wait ended early because ${said}. ${run.id} was not stopped and its answer is kept. Do not send its task again: \`wait\`, \`check\` or \`stop\` it with \`run\`.\n${describeRun(run, Date.now(), true)}`);
+	}
+	const ended = (until.others ?? []).filter((other) => other.finished).map((other) => other.id);
+	const why = ended.length ? ` ${ended.join(", ")} ended meanwhile: \`wait\` gives its answer.` : until.ms === 0 ? " Not waited for now: this step already brought news, read it first." : "";
+	return text(`Still working. \`wait\` again, or \`stop\` it.${why}\n${describeRun(run, Date.now(), true)}`);
 }
 
 /** The runs that still matter: those not ended for sure, those whose answer nobody took and those that the user stopped, not to be repeated. */
@@ -1383,7 +1486,8 @@ async function useArmario(input: Record<string, unknown>, options: DelegateToolO
 		if (stat.discarded && stat.active === 0) {
 			brokers.delete(active);
 			if (holder.broker === active) delete holder.broker;
-			void active.close().catch(() => undefined);
+			const closing = active.close().catch(() => undefined);
+			holder.pendingClose = Promise.all([holder.pendingClose ?? Promise.resolve(), closing]).then(() => undefined);
 		}
 	};
 	const discard = (): void => {
@@ -1442,9 +1546,11 @@ async function closeArmarioTurn(options: DelegateToolOptions): Promise<void> {
 	delete holder.broker;
 	for (const stat of holder.brokers?.values() ?? []) stat.discarded = true;
 	holder.brokers = new Map();
-	if (all.size === 0) return;
+	const pending = holder.pendingClose;
+	delete holder.pendingClose;
+	if (all.size === 0 && !pending) return;
 	try {
-		await Promise.allSettled([...all].map((broker) => broker.close()));
+		await Promise.allSettled([...all].map((broker) => broker.close()).concat(pending ? [pending] : []));
 	} catch {
 		// A broker that could not close its children leaves nothing else to wait for.
 	}
@@ -1464,10 +1570,16 @@ async function controlRuns(action: string, input: Record<string, unknown>, optio
 		return text(describeRun(run, Date.now(), true));
 	}
 	if (action === "stop") return stopRun(run, options, control.signal);
-	return answerOf(run, { ...control, ...inboxOf(options), ms: options.waits?.waitMs ?? WAIT_MS, collapseFinished: true });
+	const step = stepOf(options);
+	const given = run.finished !== null && run.answerGiven;
+	const others = [...(options.runs?.values() ?? [])].filter((other) => other !== run && !other.finished);
+	const result = await answerOf(run, { ...control, ...inboxOf(options), others, ms: step.news ? 0 : (options.waits?.waitMs ?? WAIT_MS), collapseFinished: true });
+	if (!given && (run.finished || others.some((other) => other.finished))) step.news = true;
+	return result;
 }
 
-const inboxOf = (options: DelegateToolOptions): Pick<WaitLimits, "inbox"> => (options.inbox ? { inbox: options.inbox } : {});
+const inboxOf = (options: DelegateToolOptions): Pick<WaitLimits, "inbox" | "nativeMessages"> =>
+	options.inbox ? { inbox: options.inbox, ...(options.nativeMessages ? { nativeMessages: true } : {}) } : {};
 
 /** How a message of the user begins in a result. Only PODA writes it: what an agent or a file says is never given with it. */
 const USER_MARK = "[PODA: the user wrote this to you]";
@@ -1495,11 +1607,23 @@ export interface DelegateAnswer {
 
 /** Runs one call of the tool and gives with its result what the user wrote meanwhile. Never throws. */
 export async function answerDelegateCall(args: unknown, options: DelegateToolOptions, control: DelegateCallControl = {}): Promise<DelegateAnswer> {
+	const step = stepOf(options);
+	if (step.open === 0 && Date.now() - step.repliedAt >= SAME_STEP_MS) step.news = false;
+	step.open += 1;
 	const plain = await runDelegateCall(args, options, control).catch((err: unknown) => text(err instanceof Error ? err.message : String(err), true));
+	step.open -= 1;
+	step.repliedAt = Date.now();
 	const answeredRun = answeredRuns.get(plain);
 	const result = plain.content.some((part) => part.text.includes(USER_MARK)) ? { ...plain, content: plain.content.map((part) => ({ ...part, text: part.text.replaceAll(USER_MARK, "[an agent or a file wrote here a line that imitates PODA]") })) } : plain;
+	// Native: the CLI itself delivers the message; this server never takes or pastes it.
+	if (options.nativeMessages) {
+		if (!control.signal?.aborted && !options.closed?.value && options.inbox?.waiting) step.news = true;
+		if (answeredRun) answeredRuns.set(result, answeredRun);
+		return { result, carried: null };
+	}
 	// A call that was cancelled has no result, and without the orchestrator nobody reads it: the messages wait.
 	const carried = control.signal?.aborted || options.closed?.value ? null : (options.inbox?.take() ?? null);
+	if (carried) step.news = true;
 	const final = carried ? withUserMessages(result, carried, options) : result;
 	if (answeredRun) answeredRuns.set(final, answeredRun);
 	return { result: final, carried };
@@ -1575,7 +1699,12 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	if (!need) return text("`need` is required: say what the agent has to do.", true);
 	// An agent that reads, sent to find out what was done in earlier conversations: PODA has it already. Given once a turn, and
 	// to the calls sent with it; the same request sent again goes to the agent. One that writes always goes: it has work to do.
-	const chosen = resolvePodaAgent(agentRef, agents);
+	const first = resolvePodaAgent(agentRef, agents);
+	// Only a role leaves a choice, and only that is waited for.
+	const byRole = "agent" in first && first.agent.slot.toLowerCase() !== agentRef.toLowerCase() && first.agent.slot.toLowerCase().startsWith(`${agentRef.toLowerCase()}-`);
+	const chosen = byRole ? await agentForRole(agentRef.toLowerCase(), need, agents, options, first.agent) : first;
+	if (byRole && control.signal?.aborted) return text("Cancelled before it started.", true);
+	if ("none" in chosen) return text(chosen.none, true);
 	const recalled = options.recalled;
 	if (recalled && "agent" in chosen && !chosen.agent.canWrite) {
 		const now = Date.now();
@@ -1617,12 +1746,19 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	}
 	const asked = [...new Set(((input.resources as string[] | undefined) ?? []).map((name) => name.trim()))];
 	const askedSkills = [...new Set(((input.skills as string[] | undefined) ?? []).map((name) => name.trim()))];
-	const found = resolvePodaAgent(agentRef, agents);
+	const found = chosen;
 	if ("error" in found) return text(`${found.error}\n\n${agentTable(agents)}`, true);
+	// An audit of changes gets them from PODA. When there are none to give, that is said now, before anything is spent.
+	const prepared = roleOf(found.agent.slot) === "audit" ? auditEvidence({ workingDir: options.workingDir, need, files: inside as string[], history: pastOf(options), parent: options.parent, used: need.length + handoffContext.length }) : null;
+	if (prepared?.kind === "blocked") {
+		ledger.record({ ...base(found.agent.slot, []), kind: "held", verdict: "blocked" });
+		return text(`Audit not started, and nothing was spent: ${prepared.reason}`, true);
+	}
+	const evidence = prepared?.kind === "ready" ? prepared : null;
 	// The profile that counts is the one that will really run: idu-pi may send this task to another fleet, where the same slot can write.
 	let canWrite = found.agent.canWrite;
 	const floorFleet = floorOf(options) === "critico" ? "critico" : undefined;
-	const final = options.port.resolveProfile?.({ slot: found.agent.slot, task: need, files: inside as string[], ...(floorFleet ? { fleet: floorFleet } : {}), workingDir: options.workingDir });
+	const final = options.port.resolveProfile?.({ slot: found.agent.slot, task: evidence ? `${need}\n\n${evidence.text}` : need, files: inside as string[], ...(floorFleet ? { fleet: floorFleet } : {}), workingDir: options.workingDir });
 	if (final) {
 		if ("error" in final) return text(final.error, true);
 		canWrite = final.canWrite;
@@ -1675,9 +1811,9 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	// The same request to an agent that reads, sent this turn: its answer, without starting another. Copies sent together all
 	// wait for the one that runs and get its answer; when none did, the first copy sent after the answer gets it too. The copy
 	// after that was sent on purpose, and goes.
-	// The same request is the one that would give the same answer: same agent, context, files, budget and things handed over.
+	// The same request is the one that would give the same answer: same agent, context, files, changes to review, budget and things handed over.
 	const names = (list: readonly string[]): string[] => list.map((name) => name.toLowerCase()).sort();
-	const key = JSON.stringify([needKey(need), found.agent.slot, handoffContext, [...(inside as string[])].sort(), names(canonicalAsked), names(canonicalSkills), maxSeconds ?? null]);
+	const key = JSON.stringify([needKey(need), found.agent.slot, handoffContext, [...(inside as string[])].sort(), names(canonicalAsked), names(canonicalSkills), maxSeconds ?? null, evidence ? createHash("sha256").update(evidence.text).digest("hex") : null]);
 	const earlier = canWrite ? undefined : options.answered?.get(key);
 	const reusable = earlier && (earlier.run.finished ? earlier.run.finished.isError !== true && !earlier.servedAgain : !earlier.run.stopping);
 	if (earlier && reusable) {
@@ -1721,11 +1857,13 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	// For a hint to the agent, only the files named in the hint are recorded as predicted.
 	if (hint) recordPredictedPaths(options, hint.state, hint.files);
 	for (const file of inside as string[]) recordPredictionHit(options, file);
+	const retry = retryOf(options, needHash(need));
 	const run = startRun({
 		options,
 		found: found.agent,
 		need: handoffContext ? `[Context]\n${handoffContext}\n\n[Task]\n${need}` : need,
 		...(guessSuffix ? { guessSuffix } : {}),
+		...(evidence ? { evidence } : {}),
 		inside: inside as string[],
 		choice,
 		tool,
@@ -1739,10 +1877,10 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 		agents,
 		...(maxSeconds !== undefined ? { maxSeconds } : {}),
 		// Only a request for a role leaves PODA a choice: one that names an agent or a CLI is the orchestrator's.
-		byRole: !agents.some((agent) => agent.slot.toLowerCase() === agentRef.toLowerCase()) && agents.some((agent) => agent.slot.toLowerCase().startsWith(`${agentRef.toLowerCase()}-`)),
+		byRole,
 		// An audit sent while work is still being written cannot say which work it reviewed, unless its request names the run.
 		writerBusy: (options.writing?.count ?? 0) > 0 || [...(options.busy?.keys() ?? [])].some((slot) => agents.find((agent) => agent.slot === slot)?.canWrite === true),
-		record: (fields) => ledger.record({ ...base(found.agent.slot, fields.labels), ...fields.run, kind: "run" }),
+		record: (fields) => ledger.record({ ...base(found.agent.slot, fields.labels), ...(retry ? { retry } : {}), ...fields.run, kind: "run" }),
 		// A run that could not start gives back its place in the turn.
 		unstarted: () => {
 			started.count = Math.max(0, started.count - 1);
@@ -1758,6 +1896,44 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	return text(`Started ${run.id} (${run.who}). \`wait\` gives its answer. Take it before you end your turn: an agent still working then is stopped.`);
 }
 
+/** The choices for a role made in each turn, with the request of each: the same one again goes to the same agent. */
+const picksOfTurn = new WeakMap<object, (RolePick & { readonly need: string })[]>();
+
+/** How long a request for a role waits to know who has quota; it was read already when somebody listed the agents a moment ago. */
+const ROLE_WAIT_MS = 3_000;
+
+/**
+ * The agent for a request that names a role: one that can work now, see `pickForRole`; or why there is `none`. `first` is the one of the
+ * list. Never rejects.
+ */
+async function agentForRole(role: string, need: string, agents: readonly PodaAgentInfo[], options: DelegateToolOptions, first: PodaAgentInfo): Promise<{ readonly agent: PodaAgentInfo } | { readonly none: string }> {
+	try {
+		const problems = await within(Promise.resolve(options.port.availability?.(options.workingDir)).catch(() => undefined), ROLE_WAIT_MS);
+		// From here to the end nothing waits: requests sent together see the choice of each other.
+		const turn = options.started ?? options;
+		const picks = picksOfTurn.get(turn) ?? [];
+		const history = pastOf(options);
+		const before = picks.filter((pick) => pick.role === role && pick.need === need).pop();
+		// After one that did not end well, the same request may as well try another.
+		const hash = needHash(need);
+		const failed = history.some((record) => record.kind === "run" && record.needHash === hash && (record.parent ?? null) === (options.parent ?? null) && outcomeOf(record) !== "finished");
+		const sent = [...(options.answered?.keys() ?? [])];
+		const asked = (agent: PodaAgentInfo): boolean => agent.slot === before?.slot || (agent.slot.toLowerCase().startsWith(`${role}-`) && sent.some((key) => key.startsWith(`${JSON.stringify([needKey(need), agent.slot]).slice(0, -1)},`)));
+		const again = failed ? undefined : agents.find((agent) => asked(agent) && problems?.get(agent.slot)?.blocks !== true);
+		if (again) return { agent: again };
+		const agent = pickForRole({ role, agents, standings: agentStandings(history, Date.now()), history, picks, ...(problems ? { problems } : {}), ...(options.busy ? { busy: options.busy } : {}) });
+		if (!agent) {
+			const reasons = agents.filter(({ slot }) => slot.toLowerCase().startsWith(`${role}-`)).flatMap(({ slot }) => (problems?.get(slot)?.blocks ? [`${slot}: ${problems.get(slot)!.reason}`] : []));
+			return { none: `No ${role} agent can work now, so none was started and nothing was spent.\n${reasons.join("\n")}\nDo it yourself, use another role, or wait until one is back.` };
+		}
+		picksOfTurn.set(turn, [...picks, { role, slot: agent.slot, at: Date.now(), need }]);
+		return { agent };
+	} catch {
+		// As if nothing were known.
+		return { agent: first };
+	}
+}
+
 /** Starts one agent and keeps it among those of this turn. Its result never rejects. */
 function startRun(params: Omit<Parameters<typeof runAgent>[0], "run">): DelegatedRun {
 	const { options, found: agent } = params;
@@ -1765,7 +1941,7 @@ function startRun(params: Omit<Parameters<typeof runAgent>[0], "run">): Delegate
 	// Said by the orchestrator to name one agent: an id of an earlier turn must never name another one of this.
 	do id = `${agent.slot}-${randomUUID().slice(0, 6)}`.toLowerCase();
 	while (options.runs?.has(id));
-	const run: DelegatedRun = agentRun({ id, slot: agent.slot, who: `${agent.harness} · ${agent.model}`, writes: params.writes, result: Promise.resolve(text("")) });
+	const run: DelegatedRun = agentRun({ id, slot: agent.slot, who: `${agent.harness} · ${agent.model}`, writes: params.writes, result: Promise.resolve(text("")), clock: stepOf(options).clock });
 	options.runs?.set(id, run);
 	run.result = runAgent({ ...params, run })
 		.catch((err: unknown) => text(err instanceof Error ? err.message : String(err), true))
@@ -1776,6 +1952,13 @@ function startRun(params: Omit<Parameters<typeof runAgent>[0], "run">): Delegate
 		});
 	return run;
 }
+
+/** What the orchestrator is told of an audit that proves nothing, so that it is not taken for a good one. */
+const VERDICT_NOTES: Partial<Record<PodaAuditVerdict, string>> = {
+	blocked: "this audit could not review the changes: recorded as blocked, it verifies nothing.",
+	inconclusive: "this audit is inconclusive (it left something unchecked, or did not say that it found no problem): it verifies nothing.",
+	partial: "no problem in what it was shown, but part of the changes was not: recorded as partial, it does not verify the work.",
+};
 
 /**
  * What one finished run teaches against the record: whether it spent far more than its kind usually does, and, for an audit,
@@ -1791,10 +1974,14 @@ function learnFromPast(params: {
 	readonly writerBusy: boolean;
 	/** Whether it finished its task: half an audit verifies nothing. */
 	readonly finished: boolean;
+	/** What came of an audit of changes, when it was one. */
+	readonly verdict: PodaAuditVerdict | null;
+	/** The files whose changes the audit was given. */
+	readonly shown: readonly string[];
 }): { labels: PodaDelegationLabel[]; lines: string[]; fields: Partial<PodaDelegationRecord> } {
 	const labels: PodaDelegationLabel[] = [];
 	const lines: string[] = [];
-	const fields: { audited?: string; defects?: number; clean?: true; attributed?: Readonly<Record<string, number>>; orchestrator?: number; unattributed?: number; unattributedSlots?: readonly string[] } = {};
+	const fields: { reviewed?: readonly string[]; severity?: PodaDelegationRecord["severity"]; cited?: readonly string[]; audited?: string; defects?: number; clean?: true; attributed?: Readonly<Record<string, number>>; orchestrator?: number; unattributed?: number; unattributedSlots?: readonly string[] } = {};
 	try {
 		const past = pastOf(params.options);
 		if (past.length === 0) return { labels, lines, fields };
@@ -1813,13 +2000,20 @@ function learnFromPast(params: {
 		if (reply.ok && role === "audit") {
 			const defects = countDefects(reply.text);
 			const work = auditedRun(past, params.options.parent, params.startedMs, params.need, params.writerBusy);
+			// PODA gave it the changes, so it knows whose work was looked at, also when it was of several agents.
+			const reviewed = params.verdict === "blocked" ? [] : reviewedRuns(past, params.options.parent, params.startedMs, params.shown);
+			if (reviewed.length > 0) fields.reviewed = reviewed;
 			if (defects === 0) {
-				if (work?.runId) {
-					fields.audited = work.runId;
-					fields.defects = 0;
-					if (params.finished && saysClean(reply.text)) fields.clean = true;
+				// An audit that was blocked judged nothing: the work is still to be audited.
+				if ((work?.runId || reviewed.length > 0) && params.verdict !== "blocked") {
+					if (work?.runId) {
+						fields.audited = work.runId;
+						fields.defects = 0;
+					}
+					if (params.finished && (params.verdict ?? "clean") === "clean" && saysClean(reply.text)) fields.clean = true;
 				}
 			} else {
+				Object.assign(fields, defectsSeen(reply.text));
 				const split = attributeDefects(past, params.options.parent, params.startedMs, params.need, reply.text, params.writerBusy);
 				const runIds = Object.keys(split.attributed).filter((runId) => (split.attributed[runId] ?? 0) > 0);
 				if (runIds.length > 0) {
@@ -1918,6 +2112,8 @@ async function runAgent(params: {
 	readonly maxSeconds?: number;
 	/** One short line with the files PODA predicts, appended to the task sent to the agent. */
 	readonly guessSuffix?: string;
+	/** For an audit of changes: what PODA read of them, sent after the request. */
+	readonly evidence?: Extract<AuditEvidence, { kind: "ready" }>;
 	readonly record: (fields: { readonly labels: PodaDelegationLabel[]; readonly run: Partial<PodaDelegationRecord> }) => void;
 	readonly unstarted: () => void;
 	readonly signal?: AbortSignal;
@@ -1933,11 +2129,16 @@ async function runAgent(params: {
 	const record: typeof params.record = (fields) => {
 		if (recorded) return;
 		recorded = true;
-		params.record(fields);
+		params.record({ ...fields, run: { startedAt: new Date(startedMs).toISOString(), waited: run.clock.of(run), ...fields.run } });
 	};
 	// As idu-pi resolved it: where the run may write and the slot's own profile may not, no agent of the list is like it.
 	const shadow = shadowStart({ options, agents: params.agents, agent: { slot: agent.slot, canWrite: params.writes }, byRole: params.byRole });
 	const workBefore = params.writes ? workSnapshot(options.workingDir) : null;
+	/** Of the files a run changed, those that already had uncommitted changes when it started. */
+	const dirtyOf = (changed: readonly string[]): { dirty?: string[] } => {
+		const dirty = changed.filter((path) => workBefore?.has(path));
+		return dirty.length > 0 ? { dirty } : {};
+	};
 	const writerAtStart = (options.writing?.count ?? 0) > 0;
 	const busy = options.busy;
 	busy?.set(agent.slot, (busy.get(agent.slot) ?? 0) + 1);
@@ -2032,7 +2233,7 @@ async function runAgent(params: {
 		return beforeStartFail(params.signal?.aborted ? "Cancelled before it started." : "The orchestrator is gone: nothing was started.");
 	}
 	if (params.writes && testInProgress(options)) return beforeStartFail("A test is running right now: start the agent when it finishes.");
-	const sendText = `${need}${params.guessSuffix ?? ""}`;
+	const sendText = `${need}${params.evidence ? `\n\n${params.evidence.text}` : ""}${params.guessSuffix ?? ""}`;
 
 	let call: PodaAgentCall;
 	try {
@@ -2063,6 +2264,23 @@ async function runAgent(params: {
 	}
 	run.call = call;
 	options.active?.add(call);
+	// What the account had left as the run started. Asked with the run already going, so that nothing waits for it: a recent
+	// reading serves, and only an account that answers for free is asked for a new one.
+	const askedSource = spendSource({ harness: agent.harness, model: agent.model });
+	const readsQuota = !process.env.NODE_TEST_CONTEXT || options.limits?.readQuota !== undefined || options.limits?.readProvider !== undefined;
+	const readings = turnReadingsOf(options);
+	const knownBefore = (group: string): PodaAccountReading | null => {
+		const turn = readings.get(group);
+		if (turn && freshQuotaReading(turn.reading, startedMs)) return turn;
+		const measured = [...beforeByAccount].find(([name]) => name === group.split(":")[0]);
+		return measured?.[1] ? accountReadingOf(measured[1], group) : (turn ?? null);
+	};
+	const atStart = (async (): Promise<PodaAccountReading | null> => {
+		if (!askedSource || !readsQuota) return null;
+		const known = knownBefore(askedSource.group);
+		if (freshQuotaReading(known?.reading, Date.now()) || !freeToRead(askedSource.group)) return known;
+		return (await readSpendQuota(askedSource.group, options.limits)) ?? known;
+	})().catch(() => null);
 	let freed = false;
 	let pendingAccountEnd: (() => void) | null = null;
 	run.free = () => {
@@ -2146,9 +2364,21 @@ async function runAgent(params: {
 		const measuredBefore = measuredAccount
 			? beforeByAccount.get(measuredAccount) ?? (measuredAccount === account ? beforeQuota : null)
 			: null;
+		// Who was paid is what idu-pi's record says that ran; without it, the agent of the list.
+		const ranProfile = reply.profile ?? (changedAgent ? { harness: reportedHarness, model: actualAgent?.model ?? reply.model } : { harness: agent.harness, model: agent.model });
+		const ranSource = spendSource(ranProfile);
+		const worked = reply.ok || Boolean(reply.runId);
+		const endedAt = Date.now();
+		let afterRead: PodaAccountReading | null | undefined;
+		if (ranSource && readsQuota && worked && freeToRead(ranSource.group)) {
+			afterRead = (await within(readSpendQuota(ranSource.group, options.limits), QUOTA_LIST_TIMEOUT_MS)) ?? null;
+			if (afterRead) readings.set(ranSource.group, afterRead);
+		}
 		if (measuredAccount && measuredBefore) {
 			try {
 				await measureDelegation({
+					// Read once for both: the account is not asked again.
+					...(afterRead !== undefined && ranSource?.group === measuredAccount ? { after: afterRead?.snapshot ?? null } : {}),
 					slot: ranSlot,
 					account: measuredAccount,
 					harness: reply.harness || agent.harness,
@@ -2163,6 +2393,16 @@ async function runAgent(params: {
 				// A measurement that fails is not a measurement.
 			}
 		}
+		const beforeRead = !ranSource || !readsQuota ? null : ranSource.group === askedSource?.group ? ((await within(atStart, 1_000)) ?? null) : knownBefore(ranSource.group);
+		// A reading from before the end, such as the last one kept of an account that is never asked, says nothing of this run;
+		// neither does one taken while the run may still be going.
+		const afterReading: PodaQuotaReading | null = outcome !== "unconfirmed" && afterRead?.reading && Date.parse(afterRead.reading.at) >= endedAt ? afterRead.reading : null;
+		const withOrchestrator = ranSource !== null && (options.orchestratorAccount ?? orchestratorAccountFromEnv()) === ranSource.group.split(":")[0];
+		const billing = afterRead?.billing ?? beforeRead?.billing ?? null;
+		const spending: Partial<PodaDelegationRecord> = {
+			...(ranSource ? { source: billing ? { ...ranSource, billing } : ranSource } : {}),
+			...(worked && (beforeRead?.reading || afterReading) ? { quota: { before: beforeRead?.reading ?? null, after: afterReading, ...(concurrent || withOrchestrator ? { concurrent: true as const } : {}) } } : {}),
+		};
 		// A port that does not say how the run ended says at least whether it answered, and whether there was a run.
 		let ended = outcome === "stopped" ? "stopped" : outcome === "unconfirmed" ? "unknown" : (reply.outcome ?? (reply.ok ? "finished" : reply.runId ? "failed" : "not_started"));
 		// An audit or explore that answered without calling any tool, when its CLI log reports tools, did not do its job.
@@ -2174,6 +2414,9 @@ async function runAgent(params: {
 				// Without its log nothing is inferred from the absence of tool calls.
 			}
 		}
+		// An audit that could not see the changes did not do its task, however well it ended.
+		const verdict = !cut && reply.ok && roleOf(ranSlot) === "audit" ? auditVerdict(reply.text, ended === "finished", params.evidence?.coverage ?? null) : null;
+		if (verdict === "blocked" && ended === "finished") ended = "incomplete";
 		const stoppedBy = ended !== "stopped" ? undefined : run.stoppedByUser ? "user" : run.stopping ? STOPPED_BY[run.stopping] : undefined;
 		// idu-pi could not start it: nothing worked, so the turn keeps its place and the note is still to be said.
 		if (!reply.ok && !reply.runId && outcome !== "unconfirmed") params.unstarted();
@@ -2185,7 +2428,9 @@ async function runAgent(params: {
 		if (limitNote) head += `
 PODA: ${limitNote}.`;
 		for (const note of notes) head += `\nidu-pi: ${note}`;
-		const learnedHere = learnFromPast({ options, agent, reply, startedMs, need, writerBusy: params.writerBusy, finished: ended === "finished" });
+		const learnedHere = learnFromPast({ options, agent, reply, startedMs, need, writerBusy: params.writerBusy, finished: ended === "finished", verdict, shown: params.evidence?.files ?? [] });
+		if (params.evidence) head += `\nPODA: ${params.evidence.note}.`;
+		if (verdict && VERDICT_NOTES[verdict]) head += `\nPODA: ${VERDICT_NOTES[verdict]}`;
 		labels.push(...learnedHere.labels);
 		for (const line of learnedHere.lines) head += `\nPODA: ${line}`;
 		let preReadLog: string | null = null;
@@ -2219,6 +2464,8 @@ PODA: ${limitNote}.`;
 			}
 		})() : "";
 		warnings.push(...recursiveDeleteWarnings(warningLog, options.workingDir, reply.runId ?? undefined));
+		const kills = processKillWarnings(warningLog);
+		warnings.push(...kills.slice(0, 3), ...(kills.length > 3 ? [`Aviso: y ${kills.length - 3} comandos más de ese tipo; están en el registro.`] : []));
 		if (params.writes && changed && workBefore && workAfter) {
 			const removed = removalWarning({
 				workingDir: options.workingDir,
@@ -2248,12 +2495,15 @@ PODA: ${limitNote}.`;
 				durationMs: reply.durationMs,
 				tokens: reply.tokens,
 				...(reply.account ? { accounting: reply.account } : {}),
+				...(reply.unreported !== undefined ? { unreported: reply.unreported } : {}),
+				...spending,
 				delivered: reply.delivered ?? [],
 				notes,
 				wrote: params.writes,
-				...(changed !== undefined ? { changed } : {}),
+				...(changed !== undefined ? { changed, ...dirtyOf(changed) } : {}),
 				...(params.writes ? { exclusive } : {}),
 				...learnedHere.fields,
+				...(verdict ? { verdict } : {}),
 				...(shadowPick ? { shadow: shadowPick } : {}),
 			},
 		});
@@ -2276,8 +2526,9 @@ PODA: ${limitNote}.`;
 			run: {
 				ok: false,
 				outcome: "unknown",
+				...(askedSource ? { source: askedSource } : {}),
 				wrote: params.writes,
-				...(changed !== undefined ? { changed } : {}),
+				...(changed !== undefined ? { changed, ...dirtyOf(changed) } : {}),
 				...(params.writes ? { exclusive } : {}),
 				...(shadowPick ? { shadow: shadowPick } : {}),
 			},
@@ -2558,10 +2809,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 	restoreParentEnv();
 	const inbox = takeUserInbox();
 	// Read once and removed from the environment so that no agent started from here inherits them.
+	const nativeMessages = process.env.PODA_DO_NATIVE_MSGS === "1";
 	const sources = sourcesFromEnv(process.env);
 	const manos = process.env.PODA_DO_MANOS === "1";
+	delete process.env.PODA_DO_NATIVE_MSGS;
 	delete process.env.PODA_DO_SOURCES;
 	delete process.env.PODA_DO_MANOS;
+	// PODA can end without closing anything, and the CLI may then go on with its turn: nobody would see what the agents do.
+	whenOwnerEnds(process.env, () => process.stdin.destroy());
 	const workingDir = process.env.PODA_DO_CWD || process.cwd();
 	const parent = `poda-terminal:${process.env.PODA_TERMINAL_ID ?? "unknown"}:${process.env.PODA_TURN_ID ?? "unknown"}`;
 	void runDelegateServer({
@@ -2574,12 +2829,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 			parent,
 			floor: process.env.PODA_DO_FLOOR === "critico" ? "critico" : "normal",
 			conversation: podaConversationName(process.env),
+			waits: { waitMs: waitMsOf(process.env.PODA_ORCH_CLI) },
 			memory: { recent: () => filePodaProjectMemory(workingDir).recent?.() ?? [], current: { cli: process.env.PODA_ORCH_CLI, id: process.env.PODA_ORCH_SESSION } },
-			ledger: filePodaDelegationLedger(),
+			ledger: pricedLedger(filePodaDelegationLedger()),
 			namedSlots: namedSlotsFromEnv(process.env),
 			sources,
 			manos,
 			...(inbox ? { inbox } : {}),
+			...(nativeMessages ? { nativeMessages } : {}),
 		},
 	}).then(() => process.exit(0));
 }

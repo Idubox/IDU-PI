@@ -19,6 +19,7 @@ import { codexQuotaSource } from "../quota.js";
 import { buildP053CodexCandidate } from "./p05-3-pilot.js";
 import { CodexRealStockExecutorAdapter, EXPLICIT_LIVE_AUTH_TOKEN, RealStockExecutorAdapter } from "./real-executor.js";
 import { readExperienceRecords } from "../routing-advisor.js";
+import { resolvePilotsPiPackageDir } from "./pi-pilots.js";
 import {
 	P06A_BUDGET,
 	P06A_COUNTERBALANCED_REPEAT_PLAN,
@@ -1606,7 +1607,22 @@ async function probeCodexWhamForP06(homeDir = homedir()): Promise<{ httpStatus: 
 export async function collectP06LivePreflightObserved(): Promise<P06LivePreflightObserved> {
 	const run = (cmd: string, args: string[]) =>
 		spawnSync(cmd, args, { encoding: "utf8", timeout: 15000, windowsHide: true, shell: process.platform === "win32" });
-	const piVer = (run("pi", ["--version"]).stdout ?? "").trim() || null;
+	let piVer: string | null = null;
+	try {
+		const piPackageDir = resolvePilotsPiPackageDir();
+		const pkg = JSON.parse(readFileSync(join(piPackageDir, "package.json"), "utf8")) as {
+			bin?: { pi?: string };
+		};
+		const entry = join(piPackageDir, pkg.bin?.pi ?? "dist/bundle/cli.js");
+		const r = spawnSync(process.execPath, [entry, "--version"], {
+			encoding: "utf8",
+			timeout: 15000,
+			windowsHide: true,
+		});
+		piVer = r.status === 0 ? (r.stdout ?? "").trim() || null : null;
+	} catch {
+		piVer = null;
+	}
 	const cxVer = (run("codex", ["--version"]).stdout ?? "").trim() || null;
 	const login = run("codex", ["login", "status"]);
 	const loginOk = login.status === 0 && /Logged in using ChatGPT/.test(`${login.stdout ?? ""}${login.stderr ?? ""}`);

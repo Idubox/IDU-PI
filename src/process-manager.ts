@@ -21,7 +21,7 @@ import { listFleets, resolveDelegationSlot, resolveEffectiveFleet, ROLE_NAMES } 
 import { routeFleetByTier } from "./tier-routing.js";
 import { ATTACK_NOTICE, buildLabTask, isOwnProject, LAB_NOTICE, labSlotRefusal, prepareLabRequest } from "./lab.js";
 import { checkActiveSddAttempt } from "./sdd-guard.js";
-import { getRunnerScriptPath, isProcessAlive, killProcessTree } from "./process-utils.js";
+import { getRunnerScriptPath, isProcessAlive } from "./process-utils.js";
 import { acquireSessionLock } from "./session-lock.js";
 import { findSessionTier, loadSessionTree, upsertSessionTreeEntry } from "./session-tree.js";
 export { loadSessionTree, upsertSessionTreeEntry } from "./session-tree.js";
@@ -34,8 +34,9 @@ import {
 } from "./session-policy.js";
 import { aliasToUuid, findOwnerSessionEntry, getSessionKey, isUuid } from "./session-ids.js";
 import { describeOutcome, extractCleanSummary, extractSummaryOutcome } from "./summary.js";
-import { buildWorkerArgs, checkCliAvailable, unwrapCmdExecutable } from "./cmdline.js";
-import { extractUsage } from "./usage.js";
+import { buildWorkerArgs, checkCliAvailable, findPiMcpAdapterPath, unwrapCmdExecutable } from "./cmdline.js";
+import { trustedUsage } from "./cli-capabilities.js";
+import { COUNTS_WHOLE_SESSION, extractUsage, usageOfRun } from "./usage.js";
 import { redactSecretsInText } from "./security-scan.js";
 import {
 	buildPiReadOnlyEngramMcpConfig,
@@ -43,25 +44,19 @@ import {
 	hasCodexEngramServer,
 	WORKER_ENGRAM_READONLY_DIRECTIVE,
 } from "./worker-memory.js";
-import { cleanupWorkerCapsule, prepareWorkerCapsule, takesExtraMcps, type PreparedWorkerCapsule } from "./worker-capsule.js";
+import { cleanupWorkerCapsule, openCodeReadOnlyEnv, prepareWorkerCapsule, takesExtraMcps, type PreparedWorkerCapsule } from "./worker-capsule.js";
 import { readQuotaSnapshots } from "./quota.js";
 import { fitOpenCodeEffort } from "./opencode-efforts.js";
 import { chooseAvailableSlot, slotProblem } from "./slot-availability.js";
 import { evaluateDelegationAdmission } from "./ecosystem/admission.js";
 import { captureCliFingerprint } from "./cli-fingerprint.js";
-import { checkAndRunVersionCanary } from "./cli-canary.js";
+import { checkChangedCli } from "./cli-changed.js";
 import { collectBoundedGitContext } from "./brief.js";
 import {
-	ACCOUNT_BREAKER_MAX_MS,
 	evaluateRemediationsForDispatch,
 	isNoRulesActive,
-	loadRemediations,
-	openAccountBreaker,
 	openVersionQuarantine,
 	releaseHarnessQuarantines,
-	resolveAccountKey,
-	resolveModelKey,
-	namesModelProblem,
 } from "./remediations.js";
 import type {
 	CapabilitiesResult,
@@ -72,6 +67,7 @@ import type {
 	RunStatus,
 	RunnerSpec,
 	SessionTreeEntry,
+	UsageReport,
 } from "./types.js";
 
 // Imported for local use and re-exported so the existing import path keeps
@@ -111,6 +107,13 @@ export function sanitizeRunRecordForDisk(record: RunRecord): RunRecord {
 
 export function writeSessionRecordAtomic(sessionPath: string, record: RunRecord): void {
 	writeJsonAtomic(sessionPath, sanitizeRunRecordForDisk(record));
+}
+
+/** The usage of a run whose runner left none: only the figures that its CLI is known to give right, and only if they are of that run. */
+function usageRead(text: string, record: RunRecord): UsageReport {
+	const harness = record.profile?.harness || "";
+	const reported = trustedUsage(extractUsage(text, harness), harness, { cliBinarySha256: record.cliBinarySha256, cliVersion: record.cliVersion });
+	return record.isResumed && COUNTS_WHOLE_SESSION.has(canonicalHarnessName(harness)) ? usageOfRun(reported, [undefined]) : reported;
 }
 
 /** The profile's name goes into file names, and a project may choose it. */
@@ -198,6 +201,8 @@ export interface RunStartControl {
 	readonly signal?: AbortSignal;
 	/** Called as soon as the process of the run exists, before anything else can fail. */
 	readonly onSpawn?: (runId: string) => void;
+	/** The run ends when this process does. Without it, it goes on alone: whoever asks later finds its result. */
+	readonly ownerPid?: number;
 }
 
 export class CrossCliProcessManager {
@@ -389,19 +394,25 @@ export class CrossCliProcessManager {
 		// 3c. AVAILABILITY: leave an account that is spent or blocked before paying
 		// for its failure. A session stays with the CLI that holds it.
 		let fallback: string | undefined;
-		if (!lab && !request.sessionId && !request.parentSessionId && !isNoRulesActive({ noRules: request.noRules })) {
+		const problemOf = (name: string, slot: IduProfile) =>
+			slotProblem(name, slot, () => {
+				const built = buildWorkerArgs(slot, "version", [], config, { allowEngramWrite: false });
+				const cli = unwrapCmdExecutable(built.command, built.args);
+				return captureCliFingerprint(cli.command, cli.args, { skipVersionProbe: false }).cliVersion;
+			});
+		if (isNoRulesActive({ noRules: request.noRules })) {
+			// The user takes the agent as it is.
+		} else if (lab || request.sessionId || request.parentSessionId) {
+			const problem = await problemOf(profileName, profile).catch(() => null);
+			if (problem?.blocks) throw new Error(`Sin agente disponible: ${problem.reason}, y esta ejecución solo puede seguir en "${profileName}". Para usarlo de todos modos: --no-rules (o IDU_NO_RULES=1).`);
+		} else {
 			const choice = await chooseAvailableSlot({
 				profiles: effectiveFleet.config.profiles,
 				profileName,
 				tier: routing.tier,
 				// A run that carries servers of its own, such as PODA's armario, is better on a CLI that can take them.
 				...(request.extraMcps && Object.keys(request.extraMcps).length > 0 ? { prefer: (slot: IduProfile) => takesExtraMcps(slot.harness) } : {}),
-				problemOf: (name, slot) =>
-					slotProblem(name, slot, () => {
-						const built = buildWorkerArgs(slot, "version", [], config, { allowEngramWrite: false });
-						const cli = unwrapCmdExecutable(built.command, built.args);
-						return captureCliFingerprint(cli.command, cli.args, { skipVersionProbe: false }).cliVersion;
-					}),
+				problemOf,
 			}).catch(() => null); // A check that fails never stops a delegation.
 			if (choice?.refusal) throw new Error(choice.refusal);
 			if (choice?.fallback) {
@@ -508,12 +519,12 @@ export class CrossCliProcessManager {
 		const allowEngramWrite = request.allowEngramWrite === true;
 		const canonicalHarness = canonicalHarnessName(profile.harness.trim().toLowerCase());
 		let baseTask = request.task;
-		// For shell-less read-only workers (`pi` / `gentle-shell`), auto-inject
+		// For shell-less read-only workers (`pi` / `gentle-shell` / `opencode`), auto-inject
 		// compact host-side git metadata ($0) when the task mentions git/commits
 		// so they never burn 500k+ tokens manually parsing `.git/logs/HEAD`.
 		if (
 			profile.permissions !== "workspace" &&
-			(canonicalHarness === "pi" || canonicalHarness === "gentle-shell") &&
+			(canonicalHarness === "pi" || canonicalHarness === "gentle-shell" || canonicalHarness === "opencode") &&
 			!baseTask.includes("Git Context (host-provided") &&
 			/\b(?:commit|merge|diff|branch|rama|git\s+show|[0-9a-f]{7,40})\b/i.test(baseTask)
 		) {
@@ -539,6 +550,7 @@ export class CrossCliProcessManager {
 				runId,
 				allowedMcps: request.allowedMcps,
 				allowEngramWrite,
+				readOnly: profile.permissions !== "workspace",
 				...(extraMcps ? { extraMcps } : {}),
 			});
 			if (capsule.manifest.isolation === "unsupported") {
@@ -553,6 +565,16 @@ export class CrossCliProcessManager {
 				throw new Error(missing.refusal);
 			}
 			if (missing.note) console.error(`[info] ${missing.note}`);
+			if (
+				capsule.mcpConfigPath &&
+				(canonicalHarness === "pi" || canonicalHarness === "gentle-shell") &&
+				!findPiMcpAdapterPath()
+			) {
+				const servers = capsule.manifest.resolvedMcps;
+				console.error(
+					`[info] pi-mcp-adapter no está instalado: ${canonicalHarness} empieza sin ${servers.length ? servers.join(", ") : "los MCP de la cápsula"} (--no-mcp).`,
+				);
+			}
 		}
 
 		let readOnlyEngramMcpPath: string | undefined;
@@ -655,113 +677,25 @@ export class CrossCliProcessManager {
 			record.capsule = capsule.manifest;
 		}
 
-		// 7.5 Pre-run SHA256 binary canary (fires at most 1 minimal probe ONLY when
-		// a CLI binary's SHA256 actually changes) + TTL remediation evaluation
-		// (fail-open; bypassed completely by --no-rules / IDU_NO_RULES=1).
+		// 7.5 A CLI that changed is tried once on this PC, without a model, before it works + TTL remediation evaluation (fail-open; bypassed completely by --no-rules / IDU_NO_RULES=1).
 		const noRules = isNoRulesActive({ noRules: request.noRules });
 		const baseTimeoutMs = request.timeoutMs ?? profile.timeoutMs ?? config.defaultTimeoutMs;
 		const cliFp = captureCliFingerprint(command, args, { skipVersionProbe: false });
 
-		// An account already waiting is not asked again: the run is refused below, and a probe would only lengthen its wait.
-		let accountWaiting = false;
-		try {
-			const breakers = loadRemediations().doc.accountBreakers;
-			accountWaiting = Boolean(breakers[resolveAccountKey(profile)] ?? breakers[resolveModelKey(profile)]);
-		} catch {
-			/* fail-open */
-		}
-		if (
-			!noRules &&
-			!lab &&
-			!accountWaiting &&
-			!start.signal?.aborted &&
-			cliFp.cliBinarySha256 &&
-			process.env.IDU_SKIP_VERSION_CANARY !== "1" &&
-			process.env.NODE_ENV !== "test"
-		) {
+		if (!noRules && !lab && !start.signal?.aborted && process.env.IDU_SKIP_VERSION_CANARY !== "1" && process.env.NODE_ENV !== "test") {
 			try {
-				await checkAndRunVersionCanary({
+				await checkChangedCli({
 					harness: canonicalHarness,
 					fingerprint: cliFp,
-					canaryProbe: async ({ prompt }) => {
-						const canaryBuilt = buildWorkerArgs(
-							{ ...profile, permissions: "read-only" },
-							prompt,
-							[],
-							config,
-							{ allowEngramWrite: false },
-						);
-						const unwrapped = unwrapCmdExecutable(canaryBuilt.command, canaryBuilt.args);
-						return await new Promise((resolveProbe) => {
-							let out = "";
-							let done = false;
-							const probeChild = spawn(unwrapped.command, unwrapped.args, {
-								cwd: workingDir,
-								env: {
-									...process.env,
-									IDU_WORKER: "true",
-									IDU_ALLOW_DELEGATION: "false",
-									IDU_NO_RULES: "1",
-									IDU_WORKER_ENGRAM_WRITE: "false",
-									ENGRAM_READ_ONLY: "1",
-								},
-								stdio: ["ignore", "pipe", "pipe"],
-								shell: false,
-								windowsHide: true,
-							});
-							const timer = setTimeout(() => {
-								if (done) return;
-								done = true;
-								try {
-									if (probeChild.pid) killProcessTree(probeChild.pid, "version canary timeout");
-								} catch {
-									/* best effort */
-								}
-								resolveProbe({ stdout: out, exitCode: null, error: "Version canary timed out after 30s" });
-							}, 30_000);
-							probeChild.stdout?.on("data", (chunk: Buffer) => {
-								out += chunk.toString("utf8");
-							});
-							probeChild.on("error", (err) => {
-								if (done) return;
-								done = true;
-								clearTimeout(timer);
-								resolveProbe({ stdout: out, exitCode: null, error: err.message });
-							});
-							probeChild.on("close", (code) => {
-								if (done) return;
-								done = true;
-								clearTimeout(timer);
-								resolveProbe({ stdout: out, exitCode: code });
-							});
-						});
+					onUnsafe: (ev) => {
+						openVersionQuarantine({ harness: ev.harness, cliVersion: ev.cliVersion, cliBinarySha256: ev.cliBinarySha256, errorClass: "HARNESS_ERROR_ENVELOPE", reason: ev.reason });
 					},
-					onQuarantineNeeded: (ev) => {
-						openVersionQuarantine({
-							harness: ev.harness,
-							cliVersion: ev.cliVersion,
-							cliBinarySha256: ev.cliBinarySha256,
-							errorClass: ev.errorClass,
-							reason: ev.reason,
-						});
-					},
-					onCanaryPassed: (ev) => {
+					onSafe: (ev) => {
 						releaseHarnessQuarantines(ev.harness);
-					},
-					// Out of quota or logged out: the account waits, and the other accounts on this CLI keep working.
-					onAccountProblem: (ev) => {
-						// A bare 403 may be this profile's own setup: only an error that names the model makes that model wait.
-						if (ev.errorClass === "MODEL_NOT_IN_PLAN" && !namesModelProblem(ev.reason)) return;
-						openAccountBreaker({
-							accountKey: ev.errorClass === "MODEL_NOT_IN_PLAN" ? resolveModelKey(profile) : resolveAccountKey(profile),
-							errorClass: ev.errorClass,
-							reason: `${ev.errorClass} observed by the version canary of ${ev.harness}: ${ev.reason}`.slice(0, 500),
-							...(ev.errorClass === "QUOTA_EXHAUSTED" && /\b(?:week|month)ly\b/i.test(ev.reason) ? { retryAfterMs: ACCOUNT_BREAKER_MAX_MS } : {}),
-						});
 					},
 				});
 			} catch {
-				/* fail-open: canary infrastructure errors never break normal delegation */
+				/* fail-open: a check that cannot be made never breaks normal delegation */
 			}
 		}
 
@@ -801,7 +735,9 @@ export class CrossCliProcessManager {
 
 		// 9. Setup environment overrides with ONE ORCHESTRATOR RULE markers
 		const runnerEnv: Record<string, string> = {
-			...(capsule?.envOverrides ?? {}),
+			// Without a capsule only Engram's reading tools are known to be read-only among the user's servers.
+			...(capsule?.envOverrides ??
+				(canonicalHarness === "opencode" && profile.permissions !== "workspace" ? openCodeReadOnlyEnv(["engram"], allowEngramWrite) : {})),
 			IDU_WORKER: "true",
 			IDU_PARENT: request.parentOrchestrator || "idu-router",
 			IDU_ALLOW_DELEGATION: "false",
@@ -852,6 +788,7 @@ export class CrossCliProcessManager {
 			noRules,
 			...(lab ? { lab } : {}),
 			...(capsule?.capsuleDir ? { capsuleDir: capsule.capsuleDir } : {}),
+			...(start.ownerPid ? { ownerPid: start.ownerPid } : {}),
 		};
 
 		// 11. Spawn detached runner daemon. Until it runs, only this process can free
@@ -1015,7 +952,7 @@ export class CrossCliProcessManager {
 					// recovery path for a worker that died before the normal
 					// completion handler ran, and without it the numbers would
 					// only exist for runs that finished cleanly.
-					const recoveredUsage = extractUsage(logText, record.profile?.harness || "");
+					const recoveredUsage = usageRead(logText, record);
 					if (recoveredUsage.captured) record.usage = recoveredUsage;
 				} else {
 					record.status = "failed";
@@ -1244,7 +1181,7 @@ export class CrossCliProcessManager {
 
 		// Token usage, normalised across harness conventions. This is what the
 		// harness reported, not an estimate: a field it never emits stays null.
-		const usage = extractUsage(safeStdout, record.profile.harness);
+		const usage = record.usage ?? usageRead(safeStdout, record);
 
 		const res: DelegateResult = {
 			runId: record.runId,

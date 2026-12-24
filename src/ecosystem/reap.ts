@@ -7,6 +7,8 @@ import { getIduHome } from "../config-defaults.js";
 import { recordDecision, type DecisionRecord } from "../decision-ledger.js";
 import { readJsonFile, writeJsonAtomic } from "../json-file.js";
 import { killProcessTree } from "../process-utils.js";
+import { parseStart } from "../process-start.js";
+import { killRecordedProcess } from "../poda/terminal/process-kill.js";
 import { createNativeOsAdapter } from "./adapters/index.js";
 import { normalizeExePath, sameProcess } from "./identity.js";
 import { getEcosystemDir, getLiveSnapshot, getLiveSnapshotPath } from "./probe.js";
@@ -593,6 +595,8 @@ export function createDefaultReapTerminator(
 		},
 		async requestTreeKill(target: ReapTarget) {
 			try {
+				// Compared and ended while it is held open: its number may be of another process since it was inspected.
+				if (platform === "win32") return await killRecordedProcess(target.pid, parseStart(target.identity.startTime));
 				killProcessTree(target.pid);
 				return true;
 			} catch {

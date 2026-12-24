@@ -22,8 +22,15 @@ import { classifyPodaProviderFailure } from "../src/poda/survival/provider-healt
 import { appendPodaRetryEntry, decidePodaRetry, readPodaRetryLedger } from "../src/poda/retry-decider.js";
 import { OBSERVER_MODEL_EDITS, OBSERVER_UNIT_FILES } from "./fixtures/poda-observer-units.js";
 import { podaDockerProbe } from "./poda-docker-probe.js";
+import { resolvePilotsPiPackageDir } from "../src/poda/pi-pilots.js";
 
-const PI_PACKAGE_DIR = "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent";
+const PI_PACKAGE_DIR = (() => {
+	try {
+		return resolvePilotsPiPackageDir();
+	} catch {
+		return "<PI_PACKAGE_DIR>";
+	}
+})();
 const MODEL = "src/poda/observer/observer-model.ts";
 const CONTRACT = "src/poda/poda-observer-contract.ts";
 const { helpers, buildView } = OBSERVER_UNIT_FILES;

@@ -10,7 +10,16 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readSync, r
 import { dirname, join } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
 import { redactSecretsInText } from "../../security-scan.js";
+import type { AwaitedTime } from "./agent-runs.js";
+import type { PodaTurnBuild } from "./build-info.js";
+import type { PodaTurnLink } from "./intent.js";
+import type { PodaQuotaReading } from "./limits.js";
+import type { PodaSpendSource } from "./spend.js";
+import { podaLearningDir } from "../learning-dir.js";
 import type { TokenAccount } from "./token-accounting.js";
+import type { TurnSessionTotal, TurnUsage } from "./turn-usage.js";
+
+export { podaLearningDir } from "../learning-dir.js";
 
 /** Why a delegation teaches something without anyone saying it. */
 export type PodaDelegationLabel =
@@ -37,15 +46,57 @@ export type PodaRunOutcome = "not_started" | "incomplete" | "finished" | "failed
 /** Who stopped a run: the user from the screen, the orchestrator, its `maxSeconds`, or the end of the turn. */
 export type PodaStoppedBy = "user" | "orchestrator" | "budget" | "turn_end";
 
+/** The list price that applied to a record when it was written, in USD per million tokens. */
+export interface PodaAppliedRate {
+	/** Where the list came from, and whose prices they are. */
+	readonly source: "models.dev" | "commandcode-catalog";
+	readonly list: string;
+	/** False: the one who served the model publishes no price, so it is that of another seller. */
+	readonly own: boolean;
+	readonly model: string;
+	/** When it was applied. */
+	readonly at: string;
+	readonly in: number;
+	readonly out: number;
+	readonly read: number | null;
+	/** Absent, as `write1h` and `over`, when the list has none. */
+	readonly write?: number;
+	readonly write1h?: number;
+	/** Requests with more input than this cost more than these rates. */
+	readonly over?: number;
+}
+
+export type PodaAuditVerdict = "clean" | "defects" | "partial" | "inconclusive" | "blocked";
+
+export interface PodaAuditSeverity {
+	readonly critical: number;
+	readonly high: number;
+	readonly medium: number;
+}
+
 export interface PodaDelegationRecord {
 	readonly v: 1;
 	readonly at: string;
 	/**
 	 * `run`: an agent worked. `held`: PODA answered and no agent started. `correction`: the user said the result of the turn
 	 * in `parent` was wrong; which run that blames is decided when the record is read (`correctedRun`). `direct`: the
-	 * orchestrator edited, undid or tested with the user's `/manos` permission and no agent ran.
+	 * orchestrator edited, undid or tested with the user's `/manos` permission and no agent ran. `turn`: the orchestrator's
+	 * own turn ended; its spend and quota reading live in `turn`, never counted as a run, correction, start failure or edit.
+	 * `aux`: a model worked outside of that: only what it spent is kept, and nothing is learned from it.
 	 */
-	readonly kind: "run" | "held" | "correction" | "direct";
+	readonly kind: "run" | "held" | "correction" | "direct" | "turn" | "aux";
+	/** For `aux`: the line and the suggestion after an answer, or an agent the user spoke to with `@`. */
+	readonly aux?: "suggestion" | "specialist";
+	/** Who pays for this work. For `run`, `turn` and `aux`; records from before it lack it. */
+	readonly source?: PodaSpendSource;
+	/** For a run: what its account had left before and after. What that proves is decided when it is read (`quotaUseOf`). */
+	readonly quota?: PodaTurnQuota;
+	/** For a run: the same request was sent before from this screen, to which run (null when it got no id) and how that one ended. */
+	readonly retry?: { readonly of: string | null; readonly after: PodaRunOutcome };
+	/** For a turn: the turn that opened its task, itself when it opens one. The rest of the turn's records join it by `parent`. */
+	readonly task?: string;
+	/** For a turn that goes on with the task of an earlier one: which one, and what the user's words said. */
+	readonly link?: { readonly kind: PodaTurnLink; readonly turn: string };
 	/** For `direct`: which action the user allowed or what PODA learned (prediction, hit, armario use, mochila add/remove). */
 	readonly direct?: "edit" | "undo" | "test" | "predict" | "hit" | "armario" | "add" | "remove";
 	/** For `direct` edit or undo: the file, also listed in `changed`. For a direct `hit`: the predicted file used. */
@@ -74,10 +125,18 @@ export interface PodaDelegationRecord {
 	readonly outcome?: PodaRunOutcome;
 	/** Only when `outcome` is `stopped`. */
 	readonly stoppedBy?: PodaStoppedBy;
+	/** ISO time when the run started (from the server's startedMs). */
+	readonly startedAt?: string;
 	readonly durationMs?: number;
+	/** For a run: how long the orchestrator was stopped waiting for it. Zero when it worked meanwhile; absent in records from before it. */
+	readonly waited?: AwaitedTime;
 	readonly tokens?: { readonly input: number | null; readonly output: number | null } | null;
 	/** Disjoint token categories and cost; records from before this lack it and are only read through `tokens`. */
 	readonly accounting?: TokenAccount;
+	/** Only when its cost is an estimate, so that a later price does not change it. Records from before it lack it and are not filled in. */
+	readonly rate?: PodaAppliedRate;
+	/** Calls to native subagents whose spend the CLI did not report (for example OpenCode/Command Code). */
+	readonly unreported?: number;
 	readonly delivered?: readonly string[];
 	/** What idu-pi said on the way, cut and without secrets. */
 	readonly notes?: readonly string[];
@@ -85,10 +144,14 @@ export interface PodaDelegationRecord {
 	readonly wrote?: boolean;
 	/** Files that changed while this run worked, relative to the project, when it could write and git was readable. */
 	readonly changed?: readonly string[];
+	/** Those of `changed` that already had uncommitted changes before this work touched them: not all of their diff is its own. */
+	readonly dirty?: readonly string[];
 	/** False when another agent that writes overlapped it in time. */
 	readonly exclusive?: boolean;
 	/** For an audit: the run of the work it reviewed, and the problems it reported in it. */
 	readonly audited?: string;
+	/** For an audit that got the changes from PODA: every run whose changed files were all among them. */
+	readonly reviewed?: readonly string[];
 	readonly defects?: number;
 	/** For an audit that split its problems among several runs, by run id. */
 	readonly attributed?: Readonly<Record<string, number>>;
@@ -97,10 +160,61 @@ export interface PodaDelegationRecord {
 	/** Problems of an audit that could not be attributed to any run, and the slots they may belong to. */
 	readonly unattributed?: number;
 	readonly unattributedSlots?: readonly string[];
+	/** How serious the auditor said its problems are, and the files it cited: whether those changed later is seen when it is read. */
+	readonly severity?: PodaAuditSeverity;
+	readonly cited?: readonly string[];
 	/** The audit was finished, reported no problem and said so in words: the only thing that verifies the work it reviewed. */
 	readonly clean?: true;
+	/**
+	 * What came of an audit of changes. `blocked`: it could not see them, or PODA had none to give and started nobody (`held`).
+	 * `inconclusive`: it left something unchecked or did not say that it found nothing. `partial`: nothing found, but some of the
+	 * changes were not shown to it. Only `clean` may verify work.
+	 */
+	readonly verdict?: PodaAuditVerdict;
 	/** Where agents of the role were close: the one PODA would have chosen. Recorded only, never acted on (shadow mode). */
 	readonly shadow?: PodaShadowChoice;
+	/** For kind `turn`: the orchestrator turn that ended, joined to its agents by `parent`. */
+	readonly turn?: PodaTurnRecord;
+}
+
+export interface PodaTurnQuota {
+	readonly before: PodaQuotaReading | null;
+	readonly after: PodaQuotaReading | null;
+	/** Known when it was written: other work was on the same quota at the same time. */
+	readonly concurrent?: true;
+}
+
+export interface PodaTurnRecord {
+	readonly cli: string;
+	readonly model: string;
+	readonly effort: string;
+	readonly ok: boolean;
+	readonly cancelled: boolean;
+	readonly violation: boolean;
+	readonly resumed: boolean;
+	readonly wallMs: number;
+	readonly usage: TurnUsage | null;
+	readonly quota: PodaTurnQuota | null;
+	/** What its session had spent when it ended, for a CLI that only says that. Records from before it lack it. */
+	readonly session?: PodaSessionTotal;
+	/** Which PODA did it and with which settings. Records from before it lack it, and are not compared with the rest. */
+	readonly build?: PodaTurnBuild;
+	/** What became of the messages that the user wrote during the turn, only when there were. */
+	readonly messages?: { readonly delivered: number; readonly unconfirmed: number; readonly returned: number };
+}
+
+/** The total that a CLI gave of a whole session. Without `account` or `spent`, the turn ended without saying it. */
+export interface PodaSessionTotal {
+	/** `sessionKey`: the same session can be recognized, and not opened with it. */
+	readonly id: string;
+	/** Codex: its tokens. */
+	readonly account?: TokenAccount;
+	/** Claude: its cost and tokens by model. */
+	readonly spent?: TurnSessionTotal;
+}
+
+export function sessionKey(session: string): string {
+	return createHash("sha256").update(`poda-session:${session}`).digest("hex").slice(0, 16);
 }
 
 export interface PodaShadowChoice {
@@ -110,6 +224,12 @@ export interface PodaShadowChoice {
 	readonly pick: string;
 	/** The orchestrator asked for a role, not one agent: only then would PODA choose, once it is allowed to. */
 	readonly byRole: boolean;
+	/** 2: by the time until a good answer, when it is known how long each one takes. Records from before it chose by quality alone. */
+	readonly policy?: 2;
+	/** Of many draws like the one that chose, the part that chose the same: how sure PODA was. */
+	readonly wins?: number;
+	/** How long the one asked for and the one PODA chose usually take. What was not chosen was never seen: this is only expected. */
+	readonly usualMs?: { readonly asked: number; readonly pick: number };
 }
 
 export interface PodaDelegationLedger {
@@ -139,7 +259,7 @@ export function outcomeOf(record: PodaDelegationRecord): PodaRunOutcome {
 }
 
 export function podaDelegationsPath(iduHome: string = getIduHome()): string {
-	return join(iduHome, "poda", "delegations.jsonl");
+	return join(podaLearningDir(iduHome), "delegations.jsonl");
 }
 
 /** The request as it is compared: case, accents and spacing do not make it another one. */
@@ -163,8 +283,11 @@ export function cleanNotes(notes: readonly string[]): string[] {
 	return notes.slice(0, 6).map((note) => redactSecretsInText(note).replace(/\s+/g, " ").slice(0, 240));
 }
 
-/** How much of the end of the record is read: the recent past is what counts. */
-const TAIL_BYTES = 2 * 1024 * 1024;
+/**
+ * How much of the end of the record is read. It has to hold the 30 days that learning looks at: at 350 records a day and half a
+ * kilobyte each, those are 5 MB. Read once for each process, in some 50 ms; only what was appended is read after that.
+ */
+const TAIL_BYTES = 8 * 1024 * 1024;
 /** Records kept in memory by a cached reader: about what the tail read holds. */
 const MAX_CACHED = 20_000;
 
@@ -216,6 +339,22 @@ export function readPodaDelegations(path: string = podaDelegationsPath()): PodaD
 		return [...tailOf(`${path}.1`, TAIL_BYTES - size), ...tailOf(path, TAIL_BYTES)];
 	} catch {
 		return [];
+	}
+}
+
+/**
+ * The days that the part of the record that is read goes back, when it is not all there is; null when nothing is left out. A record set
+ * aside is replaced by the next one, so with one full the past before it may be gone too. Never throws.
+ */
+export function podaHistoryDays(nowMs: number = Date.now(), path: string = podaDelegationsPath(), bytes: number = TAIL_BYTES): number | null {
+	try {
+		const sizeOf = (file: string): number => (existsSync(file) ? statSync(file).size : 0);
+		if (sizeOf(path) + sizeOf(`${path}.1`) <= bytes) return null;
+		const first = [...tailOf(`${path}.1`, bytes - sizeOf(path)), ...tailOf(path, bytes)][0];
+		const at = first ? Date.parse(first.at) : Number.NaN;
+		return Number.isFinite(at) ? Math.max(0, (nowMs - at) / 86_400_000) : 0;
+	} catch {
+		return null;
 	}
 }
 

@@ -1,7 +1,9 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { createNativeOsAdapter } from "./ecosystem/adapters/index.js";
 import type { LiveProcessInfo } from "./ecosystem/types.js";
+import { sharedServiceName } from "./poda/terminal/process-kill.js";
+import { windowsPowerShell } from "./process-start.js";
 
 /** `x lsp`, `x --stdio` or a program called like `lua-language-server`: each talks only to whoever opened it. */
 const LANGUAGE_SERVER_RE = /(?:^|[\s"])(?:(?:--)?lsp|--stdio|(?:[^\s"]*[\\/])?[\w.-]*(?:language-server|langserver)(?:\.\w+)?)(?=$|[\s"])/i;
@@ -24,7 +26,8 @@ export function ownerlessServers(processes: LiveProcessInfo[]): LiveProcessInfo[
 	const pids = new Set(found.map((p) => p.pid));
 	for (const parent of found) {
 		for (const p of processes) {
-			if (pids.has(p.pid) || ownedBy(p) !== parent.pid) continue;
+			// A service shared by the machine is nobody's leftover, nor is what hangs from it, though it was born with the mark of the run.
+			if (pids.has(p.pid) || ownedBy(p) !== parent.pid || sharedServiceName(p.commandLine)) continue;
 			pids.add(p.pid);
 			found.push(p);
 		}
@@ -71,13 +74,30 @@ foreach ($id in $env:IDU_CLOSE_PIDS.Split(',')) { if ([IduOwn]::Close([int]$id, 
 `;
 
 /**
+ * Whether anything that may be a language server began since then. Most runs open none, and this asks only for that instead of listing
+ * every process with its windows, users and ports. The words are those of `LANGUAGE_SERVER_RE`, taken wider. Yes when it cannot be known.
+ */
+export function maybeServersSince(sinceMs: number): Promise<boolean> {
+	const words = ["lsp", "--stdio", "language-server", "langserver"].map((word) => `CommandLine LIKE '%${word}%'`).join(" OR ");
+	const script = `$ErrorActionPreference='Stop'; $n=0; $since=(New-Object DateTime 1970,1,1,0,0,0,([DateTimeKind]::Utc)).AddMilliseconds(${Math.trunc(sinceMs)}).ToLocalTime().ToString('yyyyMMddHHmmss.ffffff'); foreach ($p in (New-Object Management.ManagementObjectSearcher "SELECT ProcessId,CreationDate FROM Win32_Process WHERE ${words}").Get()) { if ($p.ProcessId -ne $PID -and [string]::CompareOrdinal([string]$p.CreationDate,$since) -ge 0) { $n++ } }; "found:$n"`;
+	return new Promise((done) => {
+		try {
+			execFile(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", timeout: 15_000, windowsHide: true }, (err, out) => done(Boolean(err) || out.trim() !== "found:0"));
+		} catch {
+			done(true);
+		}
+	});
+}
+
+/**
  * Closes the language servers that a finished run left behind and returns their
  * names. Anything else the run left open stays. Windows only: elsewhere a process
  * whose owner ended is given a new one, so it does not show.
  */
-export async function closeLeftoverServers(runId: string): Promise<string[]> {
+export async function closeLeftoverServers(runId: string, startedAtMs = 0): Promise<string[]> {
 	if (process.platform !== "win32") return [];
 	await delay(GRACE_MS);
+	if (!(await maybeServersSince(startedAtMs))) return [];
 	const candidates = ownerlessServers((await createNativeOsAdapter().listProcesses?.()) ?? []);
 	if (candidates.length === 0) return [];
 	const out = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "-"], {

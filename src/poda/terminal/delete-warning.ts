@@ -131,9 +131,12 @@ export function offendingDeleteTargets(command: string, workingDir: string, runI
 	return offenders;
 }
 
+/** Cut in the middle: the order is at the start, and what it deletes, at the end. */
 function shorten(command: string): string {
 	const flat = command.replace(/\s+/g, " ").trim();
-	return flat.length > MAX_COMMAND_CHARS ? `${flat.slice(0, MAX_COMMAND_CHARS - 1)}…` : flat;
+	if (flat.length <= MAX_COMMAND_CHARS) return flat;
+	const start = 60;
+	return `${flat.slice(0, start)}…${flat.slice(-(MAX_COMMAND_CHARS - start - 1))}`;
 }
 
 /** One warning line per offending registered command. Never throws. */

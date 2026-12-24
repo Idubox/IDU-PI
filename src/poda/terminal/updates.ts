@@ -12,6 +12,11 @@ import { dirname, join } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
 import { unwrapCmdExecutable } from "../../cmdline.js";
 
+export interface PodaInstalledCapability {
+	readonly state: "works" | "not-operational" | "not-checked";
+	readonly reason: string;
+}
+
 export interface PodaUpdateItem {
 	readonly id: string;
 	readonly name: string;
@@ -26,6 +31,8 @@ export interface PodaUpdateItem {
 	readonly status: string;
 	readonly notesUrl: string | null;
 	readonly notes: readonly string[];
+	/** Functional state of the installed CLI, read from its saved capability report. */
+	readonly capability?: PodaInstalledCapability;
 }
 
 export interface PodaUpdateFeed {
@@ -182,7 +189,7 @@ const shortError = (err: unknown): string => (err instanceof Error ? err.message
  * time; what is in use waits, and is looked at again every few minutes. It says what happened through `onEvent`, and asks to be drawn
  * again through `onChange`.
  */
-const isPending = (item: PodaUpdateItem): boolean => item.updateAvailable === true || item.status === "broken";
+const isPending = (item: PodaUpdateItem): boolean => item.updateAvailable === true || item.status === "broken" || item.capability?.state === "not-operational";
 
 export class PodaUpdater {
 	public feed: PodaUpdateFeed | null = null;
@@ -198,6 +205,9 @@ export class PodaUpdater {
 	/** The name of what is being installed now. */
 	public busyWith: string | null = null;
 	private lastRecheck = 0;
+	/** Checks that failed in a row, and when PODA may try by itself again. What the user asks for does not wait. */
+	private failures = 0;
+	private retryAt = 0;
 	/** Each read of the list is numbered when it starts: one that started earlier never replaces one that started later. */
 	private feedSeq = 0;
 	private takenSeq = 0;
@@ -277,7 +287,7 @@ export class PodaUpdater {
 		if (this.stopped) return;
 		const now = this.now();
 		const age = this.feed ? now - Date.parse(this.feed.checkedAt) : Number.POSITIVE_INFINITY;
-		if (!this.checking && !(age < this.refreshMs)) await this.check(true);
+		if (!this.checking && !(age < this.refreshMs) && now >= this.retryAt) await this.check(true);
 		if (this.queue.length > 0 && now - this.lastRecheck >= this.recheckMs) await this.drain();
 	}
 
@@ -289,9 +299,14 @@ export class PodaUpdater {
 		const before = new Set(this.pending().map((item) => `${item.id}@${item.latest}`));
 		try {
 			await this.read();
+			this.failures = 0;
+			this.retryAt = 0;
 			const fresh = this.pending().filter((item) => !before.has(`${item.id}@${item.latest}`));
 			if (!quiet || fresh.length > 0) this.onEvent(`Actualizaciones: ${this.pending().length} pendientes de ${this.feed!.tracked} cosas que usa PODA.${quiet && fresh.length ? ` Nuevas: ${fresh.map((item) => item.name).join(", ")}.` : ""} /actualizaciones para verlas.`, "system");
 		} catch (err) {
+			// Each try starts npm, winget and git: without network, one a minute is work for nothing.
+			this.failures += 1;
+			this.retryAt = this.now() + Math.min(this.refreshMs, 60_000 * 2 ** this.failures);
 			if (!quiet) this.onEvent(`No pude buscar actualizaciones: ${shortError(err)}`, "error");
 			return;
 		} finally {
@@ -610,7 +625,13 @@ export function podaUpdateItems(value: unknown): PodaUpdateItem[] {
 		const name = text(row.name);
 		if (!id || !name || !ITEM_ID.test(id)) return [];
 		const update = Array.isArray(row.update) && row.update.every((part) => typeof part === "string") ? (row.update as string[]) : null;
-		return [{ id, name, kind: text(row.kind) ?? "?", source: text(row.source) ?? "?", installed: text(row.installed), latest: text(row.latest), updateAvailable: typeof row.updateAvailable === "boolean" ? row.updateAvailable : null, usedBy: texts(row.usedBy), update, status: text(row.status) ?? "ok", notesUrl: text(row.notesUrl), notes: texts(row.notes) }];
+		const rawCapability = row.capability && typeof row.capability === "object" ? (row.capability as Record<string, unknown>) : null;
+		const capabilityState =
+			rawCapability?.state === "works" || rawCapability?.state === "not-operational" || rawCapability?.state === "not-checked" ? rawCapability.state : null;
+		const capability: PodaInstalledCapability | undefined = capabilityState
+			? { state: capabilityState, reason: text(rawCapability?.reason) ?? "" }
+			: undefined;
+		return [{ id, name, kind: text(row.kind) ?? "?", source: text(row.source) ?? "?", installed: text(row.installed), latest: text(row.latest), updateAvailable: typeof row.updateAvailable === "boolean" ? row.updateAvailable : null, usedBy: texts(row.usedBy), update, status: text(row.status) ?? "ok", notesUrl: text(row.notesUrl), notes: texts(row.notes), ...(capability ? { capability } : {}) }];
 	});
 }
 

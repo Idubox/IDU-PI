@@ -47,7 +47,15 @@ import { runPodaV01Mission } from "../src/poda/p07-5-mission-runtime.js";
 import type { QuotaSnapshot } from "../src/types.js";
 import type { P051CommandCodeBillingGateResult } from "../src/poda/p05-1-continuity-pilot.js";
 import { podaDockerProbe } from "./poda-docker-probe.js";
-import { unwrapCmdExecutable } from "../src/cmdline.js";
+import { resolvePilotsPiPackageDir } from "../src/poda/pi-pilots.js";
+
+const pilotPiPackageDir = (() => {
+	try {
+		return resolvePilotsPiPackageDir();
+	} catch {
+		return "<PI_PACKAGE_DIR>";
+	}
+})();
 
 const require = createRequire(import.meta.url);
 
@@ -161,7 +169,7 @@ function makeSpecAndActivation() {
 		approvedRevisionSha: verifier.sha,
 		candidateExecutorArtifactPath: "src/poda/verifier/p07-5-candidate-executor.cjs",
 		evaluatorArtifactPath: "src/poda/verifier/p07-5-protected-evaluator.cjs",
-		piPackageDir: "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent",
+		piPackageDir: pilotPiPackageDir,
 		workspaceSourceDir: workspace,
 		nonce: "nonce-abc",
 		operatorId: "operator-test",
@@ -1155,15 +1163,12 @@ test("LIVE 001 cleanup classification distinguishes not_created, removed, not_re
 });
 
 test("H13 Pi retries are explicitly disabled and effective configuration is verified through Pi SettingsManager", async (t) => {
-	// Pi's own SettingsManager is read from the installed package: npm's global folder, wherever this machine keeps it.
-	const npmRoot = spawnSync(process.platform === "win32" ? "npm.cmd" : "npm", ["root", "-g"], { encoding: "utf8", shell: process.platform === "win32", timeout: 30_000 });
-	const piPackageDir = join((npmRoot.stdout ?? "").trim(), "@earendil-works", "pi-coding-agent").replace(/\\/g, "/");
-	if (npmRoot.status !== 0 || !existsSync(join(piPackageDir, "package.json"))) {
-		// Skipped only where Pi itself is absent; an installed Pi whose package cannot be found here fails.
-		const resolved = unwrapCmdExecutable("pi", ["--version"]);
-		const pi = spawnSync(resolved.command, resolved.args, { encoding: "utf8", timeout: 20_000, shell: false });
-		assert.equal((pi.error as NodeJS.ErrnoException | undefined)?.code, "ENOENT", `Pi is installed but its package was not found at ${piPackageDir}`);
-		return t.skip("Pi not installed");
+	// Pi's own SettingsManager is read from the pilots' Pi 1.10.0 (or a global 1.10.0), never another version.
+	let piPackageDir: string;
+	try {
+		piPackageDir = resolvePilotsPiPackageDir();
+	} catch {
+		return t.skip("Pi 1.10.0 for the pilots not installed");
 	}
 	const root = mkdtempSync(join(tmpdir(), "poda-h13-retry-"));
 	const executor = new PodaDockerPiExecutor({

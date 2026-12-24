@@ -6,13 +6,13 @@ import { join, resolve } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
-import { agentRun, describeRun, IDLE_WARNING_MS, REPEATED_ACTION_WARNING, runWarnings } from "../src/poda/terminal/agent-runs.js";
+import { agentRun, describeRun, IDLE_WARNING_MS, REPEATED_ACTION_WARNING, runWarnings, WaitClock } from "../src/poda/terminal/agent-runs.js";
 import { endRun, idupiAgentPort, type PodaPortDeps, type PodaStopRetry, type PodaAgentCall, type PodaAgentGlance, type PodaAgentInfo, type PodaAgentPort, type PodaAgentReply, type PodaStopOutcome } from "../src/poda/terminal/agents.js";
-import { callDelegateTool, PODA_DO_TOOL, podaDoTool, runDelegateServer, stopAllRuns, type DelegateCallControl, type DelegateToolOptions, type DelegateToolResult } from "../src/poda/terminal/delegate-server.js";
+import { callDelegateTool, PODA_DO_TOOL, podaDoTool, runDelegateServer, stopAllRuns, waitMsOf, whenOwnerEnds, type DelegateCallControl, type DelegateToolOptions, type DelegateToolResult } from "../src/poda/terminal/delegate-server.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
 import { createStdioMcpClient } from "../src/poda/terminal/mcp-client.js";
 import podaIduDoExtension from "../src/poda/terminal/pi-idu-do.js";
-import { killChildTreeAsync, killRecordedProcess, probeProcess, processStartTime, recordedProcessEnded, type PodaProcessState } from "../src/poda/terminal/process-kill.js";
+import { killChildTreeAsync, killRecordedProcess, mayExist, probeProcess, processStartTime, recordedProcessEnded, type PodaProcessState } from "../src/poda/terminal/process-kill.js";
 import { stopMemory, type StoppableRecord } from "../src/poda/terminal/run-stop.js";
 import { RunStartCancelledError } from "../src/process-manager.js";
 import { linuxProcessStart, parseStart, sameStart, startText, type ProcessStart } from "../src/process-start.js";
@@ -113,6 +113,39 @@ test("agent control: a call with need and agent still waits and gives back the a
 	assert.ok(JSON.stringify(podaDoTool({ workingDir: "C:/p" })).length < 2_800, "the orchestrator pays for it in every turn");
 });
 
+test("agent control: the time that each agent stops the orchestrator is counted once, and none while it does something else", async () => {
+	let now = 0;
+	const clock = new WaitClock(() => now);
+	const [a, b] = [{}, {}];
+	const pass = (ms: number) => void (now += ms);
+	pass(500);
+	assert.deepEqual(clock.of(a), { ms: 0, aloneMs: 0 }, "nobody waits for it");
+	clock.start(a);
+	pass(100);
+	clock.start(b);
+	pass(1_000);
+	// The same agent waited for by two calls of one step is still one wait.
+	clock.start(a);
+	clock.end(a);
+	pass(10);
+	assert.deepEqual(clock.of(a), { ms: 1_110, aloneMs: 100 }, "asked while it is waited for");
+	clock.end(a);
+	pass(5);
+	clock.end(b);
+	pass(9_000);
+	assert.deepEqual([clock.of(a), clock.of(b)], [{ ms: 1_110, aloneMs: 100 }, { ms: 1_015, aloneMs: 5 }]);
+
+	const f = fleet();
+	const id = await f.start("mira esto", "explore-1");
+	await f.start("y esto", "explore-2");
+	await f.call({ action: "wait", run: id });
+	f.agents.forEach((agent) => agent.finish());
+	await settle();
+	const waited = f.records.map((record) => record.waited!);
+	assert.ok(waited[0]!.ms >= 10 && waited[0]!.aloneMs === waited[0]!.ms, JSON.stringify(waited));
+	assert.deepEqual(waited[1], { ms: 0, aloneMs: 0 }, "it worked on its own time");
+});
+
 test("agent control: an agent started without waiting is listed, looked at, waited for in short slices and collected later; it is recorded once", async () => {
 	const f = fleet();
 	const id = await f.start("mira esto", "explore-1");
@@ -137,6 +170,32 @@ test("agent control: an agent started without waiting is listed, looked at, wait
 	assert.match(say(await f.call({ action: "list" })), /^No agent of this turn is working/);
 	assert.deepEqual(f.records.map((record) => [record.kind, record.ok]), [["run", true]]);
 	assert.equal(f.options.active!.size, 0);
+});
+
+test("agent control: a wait lasts until there is news, and what one wait of a step brought is not held back by the others", async () => {
+	assert.deepEqual([waitMsOf("claude"), waitMsOf("codex"), waitMsOf(undefined)], [300_000, 30_000, 30_000]);
+	const f = fleet();
+	const options = { ...f.options, waits: { waitMs: 60_000 } };
+	const call = (args: object) => callDelegateTool(args, options);
+	const [slow, quick, third] = [await f.start("larga", "explore-1"), await f.start("corta", "explore-2"), await f.start("otra", "work-1")];
+	let ended = false;
+	const waiting = call({ action: "wait", run: slow }).then((result) => ((ended = true), result));
+	await settle(60);
+	assert.equal(ended, false, "nothing to tell yet");
+	f.agents[1]!.finish();
+	assert.match(say(await waiting), new RegExp(`^Still working\\. .*${quick} ended meanwhile: \`wait\` gives its answer\\.\\n${slow} `));
+	// The rest of the same step: the answer that is ready is given, and nobody waits for the others.
+	assert.match(say(await call({ action: "wait", run: quick })), /respuesta 2$/);
+	assert.match(say(await call({ action: "wait", run: third })), /^Still working[^\n]*this step already brought news/);
+	assert.deepEqual(f.agents.map((agent) => agent.cancels), [0, 0, 0]);
+	// The next step waits again.
+	await settle(600);
+	const next = call({ action: "wait", run: third });
+	await settle(60);
+	f.agents[2]!.finish();
+	assert.match(say(await next), /respuesta 3$/);
+	f.agents[0]!.finish();
+	await settle();
 });
 
 test("agent control: activity counts from what the agent wrote last, and what looks wrong is said without stopping anyone", async () => {
@@ -488,10 +547,31 @@ test("agent control: a child that ended gets no signal, nor does a stranger that
 	assert.equal(await killChildTreeAsync({ pid: stranger.pid, exitCode: 0, signalCode: null }), true);
 	assert.equal(await killChildTreeAsync({ pid: stranger.pid, exitCode: null, signalCode: "SIGTERM" }, since), true);
 	assert.equal(await killChildTreeAsync({ pid: stranger.pid, exitCode: null, signalCode: null }, before(since)), false, "what was kept of it says that it is another");
+	if (process.platform === "win32") {
+		// The child ended and its number was given to another while the command that ends it was starting.
+		const clock = Date.now;
+		Date.now = () => Number(since) - 10_000;
+		let late: Promise<boolean>;
+		try {
+			late = killChildTreeAsync({ pid: stranger.pid, exitCode: null, signalCode: null });
+		} finally {
+			Date.now = clock;
+		}
+		assert.equal(await late, false, "what began after it was asked is another");
+	}
 	await settle(200);
 	assert.equal(stranger.alive(), true);
-	assert.equal(await killChildTreeAsync(stranger.child, since), true);
+	const stop = killChildTreeAsync(stranger.child, since);
 	await stranger.closed;
+	assert.equal(await stop, true);
+
+	// The child ends before what it started: asked again meanwhile, the answer is the one of the stop at work, not that the child is gone.
+	const child = { pid: 2 ** 30, exitCode: null as number | null, signalCode: null };
+	const first = killChildTreeAsync(child);
+	child.exitCode = 1;
+	assert.equal(killChildTreeAsync(child), first);
+	await first;
+	assert.equal(await killChildTreeAsync(child), true);
 });
 
 test("agent control: a run counts as stopped only when its record and all its processes say so", async () => {
@@ -721,6 +801,100 @@ test("agent control: the runner records when its processes began, and with that 
 	void closed.then(() => (over = true));
 	assert.equal(await endRun({ read: () => ({ ...record, status: over ? "failed" : "running" }) }), "stopped");
 	for (const pid of [record.pid, record.runnerPid!]) assert.deepEqual(await probeProcess(pid), { state: "gone" });
+});
+
+test("agent control: a stop also ends what the tree starts while it is being stopped, and nothing else", { skip: process.platform !== "win32" && "Windows only", timeout: 60_000 }, async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "poda-births-"));
+	const bystander = sleeper(t);
+	const sleep = "setTimeout(()=>{},60000)";
+	// Each one starts others on its own for as long as it lives, as npm and the CLIs do when they begin; `detached` so that they outlive it.
+	const born = join(dir, "born");
+	mkdirSync(born);
+	writeFileSync(join(dir, "tree.cjs"), `const { spawn } = require("node:child_process"); const { writeFileSync } = require("node:fs");
+const left = Number(process.argv[2]);
+const start = (args) => { const c = spawn(process.execPath, args, { detached: true, stdio: "ignore", windowsHide: true }); writeFileSync(${JSON.stringify(born)} + "/" + c.pid, ""); };
+if (left > 0) start([__filename, String(left - 1)]);
+let n = 0; const timer = setInterval(() => { start(["-e", ${JSON.stringify(sleep)}]); if (++n === 12) clearInterval(timer); }, 60);
+${sleep};`);
+	const pids = (): number[] => readdirSync(born).map(Number);
+	const root = spawn(process.execPath, [join(dir, "tree.cjs"), "2"], { stdio: "ignore", windowsHide: true });
+	const closed = new Promise((done) => root.once("close", done));
+	// The processes first: one that is left keeps the folder, and the output of the tests, open.
+	t.after(async () => {
+		root.kill();
+		for (const pid of pids()) try { process.kill(pid); } catch { /* gone */ }
+		await closed;
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+	});
+	await settle(300);
+	assert.equal(await killChildTreeAsync(root), true);
+	await closed;
+	await settle(300);
+	assert.ok(pids().length > 0);
+	assert.deepEqual(pids().filter((pid) => mayExist(pid)), [], `of ${pids().length} started`);
+	assert.equal(bystander.alive(), true);
+});
+
+test("agent control: a run whose owner is gone without stopping it ends by itself, and one without an owner goes on", { timeout: 60_000 }, async (t) => {
+	const { root, home, env } = lonelyHome(t);
+	const owner = sleeper(t);
+	const start = (runId: string, more: object) => {
+		const [sessionPath, specPath] = [join(home, "sessions", `${runId}.json`), join(home, "runtime", `${runId}.spec.json`)];
+		writeFileSync(specPath, JSON.stringify({ runId, sessionId: runId, harness: "pi", command: process.execPath, args: ["-e", "setInterval(()=>{},1000)"], workingDir: root, env: {}, logPath: join(home, "logs", `${runId}.log`), sessionPath, pidPath: join(home, "runtime", `${runId}.pid`), specPath, ...more }));
+		const runner = spawn(process.execPath, [resolve("dist", "src", "runner.js"), "--spec", specPath], { env, cwd: root, stdio: "ignore", windowsHide: true });
+		const closed = new Promise<void>((done) => runner.once("close", () => done()));
+		const read = (): RunRecord | null => {
+			try {
+				return JSON.parse(readFileSync(sessionPath, "utf8")) as RunRecord;
+			} catch {
+				return null;
+			}
+		};
+		return { closed, read, end: async () => (await killChildTreeAsync(runner), await closed) };
+	};
+	const [owned, alone] = [start("IDU-1", { ownerPid: owner.pid }), start("IDU-2", {})];
+	// Ended here and not in `t.after`: those go in order, and the first one removes the home where these work.
+	try {
+		for (let n = 0; n < 300 && !(owned.read()?.pid && alone.read()?.pid); n++) await settle(50);
+		const [mine, other] = [owned.read()!.pid!, alone.read()!.pid!];
+		assert.equal(mayExist(mine), true);
+		owner.child.kill();
+		await owned.closed;
+		assert.equal(mayExist(mine), false, "its CLI does not go on spending");
+		assert.deepEqual([owned.read()!.status, owned.read()!.error], ["failed", "The program that started this run is gone, so the run was ended."]);
+		assert.equal(mayExist(other), true, "a run started from outside PODA outlives who started it");
+		assert.equal(alone.read()!.status, "running");
+	} finally {
+		await Promise.all([owned.end(), alone.end()]);
+	}
+});
+
+test("agent control: PODA's server leaves when PODA is gone, although its CLI keeps it open", { timeout: 60_000 }, async (t) => {
+	let told = 0;
+	const [poda, crashed] = [sleeper(t), sleeper(t)];
+	const mark: NodeJS.ProcessEnv = { PODA_DO_OWNER: String(crashed.pid) };
+	whenOwnerEnds(mark, () => void (told += 1), 20);
+	whenOwnerEnds({}, () => assert.fail("it has no owner"), 20);
+	assert.deepEqual(mark, {}, "the agents do not inherit it");
+	await settle(100);
+	assert.equal(told, 0);
+	crashed.child.kill();
+	await crashed.closed;
+	await settle(200);
+	assert.equal(told, 1);
+
+	const { root, env } = lonelyHome(t);
+	const own = spawn(process.execPath, [resolve("dist", "src", "poda", "terminal", "delegate-server.js")], { env: { ...env, PODA_DO_CWD: root, PODA_DO_OWNER: String(poda.pid) }, cwd: root, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+	const left = new Promise((done) => own.once("close", done));
+	try {
+		own.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })}\n`);
+		await new Promise((done) => own.stdout.once("data", done));
+		poda.child.kill();
+		assert.equal(await Promise.race([left, settle(30_000)]), 0);
+	} finally {
+		own.kill();
+		await left;
+	}
 });
 
 test("agent control: a record that cannot be written costs no answer, is tried once and leaves no call waiting", async (t) => {

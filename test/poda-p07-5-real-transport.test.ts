@@ -14,6 +14,7 @@ import {
 } from "../src/poda/p07-5-operational-broker.js";
 import { podaProviderSampleFromBrokerRecord } from "../src/poda/survival/broker-samples.js";
 import { podaDockerProbe } from "./poda-docker-probe.js";
+import { resolvePilotsPiPackageDir } from "../src/poda/pi-pilots.js";
 
 function sleep(ms: number): Promise<void> {
 	return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
@@ -176,7 +177,12 @@ function scanDirectoryFor(root: string, needle: string): string[] {
 }
 
 test("P07.5 Pi executor labels real-provider mode without simulated/fictitious claims", (t) => {
-	const piPackageDir = "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent";
+	let piPackageDir: string;
+	try {
+		piPackageDir = resolvePilotsPiPackageDir();
+	} catch {
+		return t.skip("Pi 1.10.0 for the pilots unavailable");
+	}
 	if (!existsSync(piPackageDir)) return t.skip("local Pi package unavailable");
 	const root = mkdtempSync(join(tmpdir(), "poda-real-label-"));
 	const executor = new PodaDockerPiExecutor({

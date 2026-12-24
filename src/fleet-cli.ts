@@ -16,6 +16,7 @@ import {
 	listBlockedSlots,
 	listFleets,
 	migrateFleetFile,
+	nextAvailableSlotName,
 	normalizeRoleLabel,
 	parseModelSpec,
 	renameFleet,
@@ -81,7 +82,8 @@ export function printFleetHelp(): void {
 			"  idu-pi fleet rename <oldName> <newName> [--json]",
 			"  idu-pi fleet delete <name> [--json]",
 			"  idu-pi fleet migrate [--fleet <name>] [--refresh-descriptions] [--json]",
-			"  idu-pi fleet set-agent <slot> [--model <m>] [--effort <level|default>] [--harness <h>] [--test-terminals] [--fleet <f>] [--role <r>] [--permissions <p>] [--json]",
+			"  idu-pi fleet set-agent <slot> [--model <m>] [--effort <level|default>] [--harness <h>] [--test-terminals] [--fleet <f>] [--role <r> [--rename]] [--permissions <p>] [--json]",
+			"      --rename: with --role, the slot also takes the next free name of that role (audit-2 -> work-4); its permissions stay.",
 			"  idu-pi fleet test-model --model <m> [--effort <level>] [--role <r>] [--harnesses a,b] [--slot <slot>|--apply-to <slot>] [--no-incumbent-run] [--force-apply] [--fleet <f>] [--include-heavy] [--json]",
 			"  idu-pi fleet ping --model <m> [--harnesses a,b] [--refresh] [--json]   One real turn per installed terminal; the result decides compatibility (24 h if it works, 15 min if it fails)",
 			"  idu-pi fleet scorecard [--role <r>] [--json]",
@@ -440,7 +442,9 @@ export async function runFleetCli(args: string[]): Promise<void> {
 						? "read-only"
 						: existing?.permissions === "workspace"
 							? "workspace"
-							: defaults?.permissions ?? "workspace";
+							: existing && roleFlag
+								? "read-only" // A profile that says nothing only reads, and a new role does not give it more.
+								: defaults?.permissions ?? "workspace";
 
 			const parsed = parseModelSpec(modelInput);
 			const finalEffort = hasEffortFlag ? explicitEffort : (parsed.effortSuffix ?? existing?.effort);
@@ -509,12 +513,20 @@ export async function runFleetCli(args: string[]): Promise<void> {
 				formatted.model = fitted.profile.model ?? formatted.model;
 				console.error(`Aviso: ${fitted.note}.`);
 			}
-			const rank = extractRoleRank(existing?.description, slotName);
+			// Who is asked for `audit` or `work` is found by the name of the slot: a new function without a new name would change nothing.
+			const movesTo =
+				args.includes("--rename") && roleFlag && existing && defaults && !slotName.startsWith(`${defaults.prefix}-`)
+					? nextAvailableSlotName(role, effective.config.profiles)
+					: undefined;
+			const savedSlot = movesTo ?? slotName;
+			// What the old description says is about the old function.
+			const described = movesTo ? undefined : existing?.description;
+			const rank = extractRoleRank(described, savedSlot);
 			const description = buildDynamicProfileDescription({
-				slotName,
+				slotName: savedSlot,
 				role,
 				rank,
-				existingDescription: existing?.description,
+				existingDescription: described,
 				harness: formatted.harness,
 				provider: formatted.provider,
 				model: formatted.model,
@@ -544,8 +556,9 @@ export async function runFleetCli(args: string[]): Promise<void> {
 
 			const saved = upsertFleetAgent({
 				fleet: effective.fleetName,
-				slotName,
+				slotName: savedSlot,
 				profile: nextProfile,
+				...(movesTo ? { replaces: slotName } : { mustExist: existing !== undefined }),
 			});
 
 			if (asJson) {

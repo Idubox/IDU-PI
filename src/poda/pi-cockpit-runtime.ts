@@ -29,6 +29,7 @@ import {
 	describeBillingVariationObservation,
 } from "./pi-cockpit-extension.js";
 import { scanDirectoryForCredentialLeaks } from "./stores.js";
+import { resolvePilotsPiPackageDir } from "./pi-pilots.js";
 
 export {
 	P051_CONTINUITY_EVIDENCE,
@@ -1062,10 +1063,19 @@ export function preparePiCockpitLaunchDescriptor(params: {
 		args.push("-p", params.initialMessage);
 	}
 
-	const command = params.piCommand ?? "pi";
+	let command = params.piCommand;
+	let launchArgs = args;
+	if (!command) {
+		const piPackageDir = resolvePilotsPiPackageDir();
+		const pkg = JSON.parse(readFileSync(join(piPackageDir, "package.json"), "utf8")) as {
+			bin?: { pi?: string };
+		};
+		command = process.execPath;
+		launchArgs = [join(piPackageDir, pkg.bin?.pi ?? "dist/bundle/cli.js"), ...args];
+	}
 	const reproducibleCommandLine = [
 		command,
-		...args.map((a) => (/\s/.test(a) ? JSON.stringify(a) : a)),
+		...launchArgs.map((a) => (/\s/.test(a) ? JSON.stringify(a) : a)),
 	].join(" ");
 
 	return {
@@ -1074,7 +1084,7 @@ export function preparePiCockpitLaunchDescriptor(params: {
 		extensionEntryPath,
 		networkAuditPreloadPath,
 		command,
-		args,
+		args: launchArgs,
 		env,
 		isolationAudit,
 		reproducibleCommandLine,

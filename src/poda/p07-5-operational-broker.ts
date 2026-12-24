@@ -209,8 +209,11 @@ function takeBody(req, maxBytes) {
         raw = raw.slice(0, maxBytes);
       }
     });
-    req.on('end', () => resolve({ raw, tooLarge, bytes: Buffer.byteLength(raw) }));
-    req.on('error', () => resolve({ raw, tooLarge, bytes: Buffer.byteLength(raw) }));
+    const done = (cut) => resolve({ raw, tooLarge, cut, bytes: Buffer.byteLength(raw) });
+    req.on('end', () => done(false));
+    // The client left before its last byte: what came is not its request, even when it reads as one.
+    req.on('error', () => done(true));
+    req.on('close', () => done(true));
   });
 }
 
@@ -551,10 +554,13 @@ async function streamStep(res, step, reservation, accountingBase, inputAdmission
     try { res.destroy(); } catch (_) { /* ignore */ }
     active -= 1;
     inFlight.delete(handle);
-    settleInterrupted(reason, reason === 'deadline' || reason === 'token_revoked' || reason === 'broker_close' || reason === 'controller_cancel' || reason === 'operator_cancel' ? 'cancelled' : 'failed');
+    settleInterrupted(reason, reason === 'deadline' || reason === 'token_revoked' || reason === 'broker_close' || reason === 'controller_cancel' || reason === 'operator_cancel' || reason === 'client_close' ? 'cancelled' : 'failed');
   };
   const handle = { abort };
   inFlight.add(handle);
+  // A client that leaves gives back its slot and its reservation.
+  res.on('close', () => abort('client_close'));
+  if (res.destroyed) { abort('client_close'); return; }
 
   const id = 'chatcmpl-poda-' + accountingBase.requestId;
   const base = { id, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model: CONFIG.expectedModel, provider: 'poda-fake-upstream' };
@@ -1076,6 +1082,9 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase, onInp
     inFlight.add(handle);
     providerAttempts += 1;
     markPhase('broker_request_received');
+    // Before the transport is set up: a client that leaves meanwhile must not cost a request to the provider.
+    res.on('close', () => { if (!finished) settle('cancelled', 'client_close'); });
+    if (res.destroyed) { settle('cancelled', 'client_close'); return; }
     const proxy = CONFIG.upstream.proxy;
     const host = CONFIG.upstream.allowedHost;
     const credential = PROVIDER_CREDENTIAL;
@@ -1235,7 +1244,6 @@ function proxyRealProviderStream(res, parsed, reservation, accountingBase, onInp
         }
       });
       upstreamReq.on('error', (err) => fail(currentPhase, err));
-      res.on('close', () => { if (!finished) settle('cancelled', 'client_close'); });
       // The last moment before any byte of the request can reach the provider. Not durable: not sent.
       try {
         journal({ type: 'send_started', id: accountingBase.requestId });
@@ -1289,16 +1297,29 @@ async function handle(req, res) {
     return;
   }
   const token = authTokenFrom(req);
+  if (closeRequested) { reject('broker_closing', 'broker close requested', 503); return; }
   if (revoked) { reject('capability_token_revoked', 'capability token revoked', 401); return; }
   if (Date.now() > CONFIG.tokenExpiresAtEpochMs) { reject('capability_token_expired', 'capability token expired', 401); return; }
   if (!tokenMatches(token)) { reject('invalid_capability_token', 'capability token rejected', 401); return; }
+  if (Date.now() > CONFIG.deadlineEpochMs) { reject('deadline_exceeded', 'mission deadline exceeded', 408); return; }
   if (cancelled) { reject('mission_cancelled', cancelReason || 'mission cancelled', 409); return; }
   if (accountingUnsafe) { reject('budget_accounting_unsafe', 'a charge left exact integers; nothing more is admitted', 402); return; }
-  if (Date.now() > CONFIG.deadlineEpochMs) { reject('deadline_exceeded', 'mission deadline exceeded', 408); return; }
   if (totalRequests + pausedRequests >= CONFIG.requestLimits.maxRequests) { reject('request_limit_exceeded', 'mission request limit reached', 429); return; }
   if (active >= CONFIG.requestLimits.maxConcurrent) { reject('concurrency_limit', 'broker concurrency limit reached', 429); return; }
 
   const body = await takeBody(req, CONFIG.requestLimits.maxBytes);
+  if (body.cut) { reject('client_closed', 'the client left before its request was complete', 400, { bodyBytes: body.bytes }); return; }
+  // The checks above ran before an await, so revocation, cancellation, deadline, close or another admission may
+  // have changed while the body was read. Re-check them here; everything from this point to the counter increments
+  // is synchronous, so the re-check and the reservation form one atomic admission step.
+  if (closeRequested) { reject('broker_closing', 'broker close requested', 503, { bodyBytes: body.bytes }); return; }
+  if (revoked) { reject('capability_token_revoked', 'capability token revoked', 401, { bodyBytes: body.bytes }); return; }
+  if (Date.now() > CONFIG.tokenExpiresAtEpochMs) { reject('capability_token_expired', 'capability token expired', 401, { bodyBytes: body.bytes }); return; }
+  if (Date.now() > CONFIG.deadlineEpochMs) { reject('deadline_exceeded', 'mission deadline exceeded', 408, { bodyBytes: body.bytes }); return; }
+  if (cancelled) { reject('mission_cancelled', cancelReason || 'mission cancelled', 409, { bodyBytes: body.bytes }); return; }
+  if (accountingUnsafe) { reject('budget_accounting_unsafe', 'a charge left exact integers; nothing more is admitted', 402, { bodyBytes: body.bytes }); return; }
+  if (totalRequests + pausedRequests >= CONFIG.requestLimits.maxRequests) { reject('request_limit_exceeded', 'mission request limit reached', 429, { bodyBytes: body.bytes }); return; }
+  if (active >= CONFIG.requestLimits.maxConcurrent) { reject('concurrency_limit', 'broker concurrency limit reached', 429, { bodyBytes: body.bytes }); return; }
   if (body.tooLarge) { reject('request_too_large', 'request body exceeds limit', 413, { bodyBytes: body.bytes }); return; }
   let parsed;
   try { parsed = JSON.parse(body.raw || '{}'); } catch (_) { reject('invalid_json', 'invalid JSON body', 400); return; }

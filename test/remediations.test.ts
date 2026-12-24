@@ -20,7 +20,8 @@ import {
 	resolveModelKey,
 	upsertTimeoutOverride,
 } from "../src/remediations.js";
-import { checkAndRunVersionCanary } from "../src/cli-canary.js";
+import { contractHash, type CapabilityReport } from "../src/cli-capabilities.js";
+import { checkChangedCli } from "../src/cli-changed.js";
 
 test("corrupt remediations.json fails open and --no-rules produces activeRuleSetHash: null bypassing breakers & quarantines", () => {
 	const iduHome = mkdtempSync(join(tmpdir(), "idu-rem-killswitch-"));
@@ -215,43 +216,49 @@ test("Kaplan-Meier right-censored timeout estimator raises timeout on 3 censored
 	}
 });
 
-test("SHA version canary integrates with remediations.json: quarantines on malformed output and auto-releases when fixed SHA passes", async () => {
+test("the changed-CLI local check integrates with remediations.json: quarantines an unsafe version and auto-releases when fixed SHA passes", async () => {
 	const iduHome = mkdtempSync(join(tmpdir(), "idu-rem-canary-"));
 	try {
+		const report = (version: string, sha: string, unsafe: boolean): CapabilityReport => ({
+			harness: "opencode",
+			version,
+			sha,
+			contract: contractHash("opencode"),
+			at: new Date().toISOString(),
+			tookMs: 1,
+			checks: [unsafe ? { id: "isolation", state: "failed", detail: "malformed output" } : { id: "start", state: "ok", detail: "" }],
+		});
 		// Seed v2.3.0
-		await checkAndRunVersionCanary({
+		await checkChangedCli({
 			harness: "opencode",
 			fingerprint: { cliVersion: "2.3.0", cliBinarySha256: "sha-230" },
 			iduHome,
-			canaryProbe: async () => ({ exitCode: 0, stdout: "" }),
+			check: async () => report("2.3.0", "sha-230", false),
 		});
 
-		// Upgrade to broken v2.4.0 -> triggers 1 canary -> opens quarantine in remediations.json
+		// Upgrade to broken v2.4.0 -> triggers 1 local check -> opens quarantine in remediations.json
 		let canaryCount = 0;
-		const failedCanary = await checkAndRunVersionCanary({
+		const failedCanary = await checkChangedCli({
 			harness: "opencode",
 			fingerprint: { cliVersion: "2.4.0", cliBinarySha256: "sha-240-bad" },
 			iduHome,
-			canaryProbe: async () => {
+			check: async () => {
 				canaryCount += 1;
-				return {
-					exitCode: 0,
-					stdout: JSON.stringify({ type: "error", error: { message: "unknown output format" } }),
-				};
+				return report("2.4.0", "sha-240-bad", true);
 			},
-			onQuarantineNeeded: (ev) => {
+			onUnsafe: (ev) => {
 				openVersionQuarantine({
 					harness: ev.harness,
 					cliVersion: ev.cliVersion,
 					cliBinarySha256: ev.cliBinarySha256,
-					errorClass: ev.errorClass,
+					errorClass: "HARNESS_ERROR_ENVELOPE",
 					reason: ev.reason,
 					iduHome,
 				});
 			},
 		});
 		assert.equal(canaryCount, 1);
-		assert.equal(failedCanary.quarantineTriggered, true);
+		assert.equal(failedCanary?.checks[0]?.state, "failed");
 		assert.ok(loadRemediations({ iduHome }).doc.versionQuarantines["opencode@2.4.0"]);
 
 		// Protocol rate threshold requires n >= 3
@@ -265,21 +272,21 @@ test("SHA version canary integrates with remediations.json: quarantines on malfo
 		});
 		assert.equal(tooFew, null);
 
-		// Upgrade opencode to fixed v2.4.1 -> passes canary -> instantly releases prior quarantine
-		const passedCanary = await checkAndRunVersionCanary({
+		// Upgrade opencode to fixed v2.4.1 -> passes local check -> instantly releases prior quarantine
+		const passedCanary = await checkChangedCli({
 			harness: "opencode",
 			fingerprint: { cliVersion: "2.4.1", cliBinarySha256: "sha-241-ok" },
 			iduHome,
-			canaryProbe: async () => {
+			check: async () => {
 				canaryCount += 1;
-				return { exitCode: 0, stdout: JSON.stringify({ type: "text", part: { text: "OK" } }) };
+				return report("2.4.1", "sha-241-ok", false);
 			},
-			onCanaryPassed: (ev) => {
+			onSafe: (ev) => {
 				releaseHarnessQuarantines(ev.harness, { iduHome });
 			},
 		});
 		assert.equal(canaryCount, 2);
-		assert.equal(passedCanary.passed, true);
+		assert.equal(passedCanary?.checks[0]?.state, "ok");
 		assert.equal(loadRemediations({ iduHome }).doc.versionQuarantines["opencode@2.4.0"], undefined);
 	} finally {
 		rmSync(iduHome, { recursive: true, force: true });

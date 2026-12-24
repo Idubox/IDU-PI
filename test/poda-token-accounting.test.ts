@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { accountInput, accountOutput, accountWork, formatTokenAccount, tokenAccount, TOKEN_ACCOUNTING_VERSION } from "../src/poda/terminal/token-accounting.js";
-import { usualSpend } from "../src/poda/terminal/learning.js";
+import { usageOfRun } from "../src/usage.js";
+import { accountInput, accountOutput, accountSince, accountWork, formatTokenAccount, tokenAccount, TOKEN_ACCOUNTING_VERSION, TOKEN_ACCOUNTING_WITH_SUBAGENTS } from "../src/poda/terminal/token-accounting.js";
+import { agentStandings, usualSpend } from "../src/poda/terminal/learning.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
 import type { ReasoningAccountingMode, UsageReport } from "../src/types.js";
 
@@ -33,6 +34,20 @@ test("token accounting: cache apart for Claude/OpenCode/Pi/gentle-shell and insi
 	const cmdc = tokenAccount("commandcode", usage("commandcode", { inputTokens: 126_421, outputTokens: 3271, cacheReadTokens: 106_496 }))!;
 	assert.deepEqual([cmdc.newInput, cmdc.cacheRead, cmdc.outputVisible], [19_925, 106_496, 3271]);
 	assert.equal(accountInput(cmdc), 126_421);
+});
+
+test("a run of a CLI that counts the whole conversation is what it added, or unknown when an earlier run is", () => {
+	const first = usage("codex", { inputTokens: 3600, cacheReadTokens: 3000, outputTokens: 120, totalTokens: 3720 });
+	const total = usage("codex", { inputTokens: 4800, cacheReadTokens: 4000, outputTokens: 160, totalTokens: 4960 });
+	const own = usageOfRun(total, [first]);
+	assert.deepEqual([own.tokens.inputTokens, own.tokens.cacheReadTokens, own.tokens.outputTokens, own.tokens.reasoningTokens, own.captured], [1200, 1000, 40, null, true]);
+	assert.equal(usageOfRun(total, []), total);
+	assert.equal(usageOfRun(total, [undefined]).captured, false);
+	assert.equal(usageOfRun(first, [total]).captured, false, "more before than in total: the figures are not of the same conversation");
+
+	const since = accountSince(tokenAccount("codex", total)!, tokenAccount("codex", first)!)!;
+	assert.deepEqual([since.newInput, since.cacheRead, accountInput(since), accountOutput(since)], [200, 1000, 1200, 40]);
+	assert.equal(accountSince(tokenAccount("codex", first)!, tokenAccount("codex", total)!), null);
 });
 
 test("token accounting: null stays null, unknown semantics do not subtract, and a cache larger than input is apart", () => {
@@ -132,6 +147,46 @@ test("usual spend does not mix old and new measurement versions", () => {
 	assert.equal(usualSpend([...old, ...fresh.slice(0, 4)], "explore", "claude", TOKEN_ACCOUNTING_VERSION), null, "four new runs are not five, old ones do not fill in");
 	assert.equal(usualSpend([...old, ...fresh], "explore", "claude", TOKEN_ACCOUNTING_VERSION), 1200, "work excludes cache read");
 	assert.equal(usualSpend([...old, ...fresh], "explore", "claude", 0), 40_000, "old version stays with old records");
+});
+
+test("token accounting: version 2 Claude records are not averaged with version 1 ones, and OpenCode stays version 1", () => {
+	const now = Date.now();
+	const base = (at: number, harness: string, accounting?: PodaDelegationRecord["accounting"]): PodaDelegationRecord => ({
+		v: 1,
+		at: new Date(now - (20 - at) * 60_000).toISOString(),
+		kind: "run",
+		parent: "t",
+		asked: "explore-1",
+		slot: "explore-1",
+		ranSlot: "explore-1",
+		words: [],
+		needHash: "h",
+		files: 0,
+		labels: [],
+		harness,
+		ok: true,
+		outcome: "finished",
+		...(accounting ? { accounting } : {}),
+	});
+	const v1Claude = tokenAccount("claude", usage("claude", { inputTokens: 40_000, outputTokens: 0 }))!;
+	const v2Claude = { ...tokenAccount("claude", usage("claude", { inputTokens: 20_000, outputTokens: 0 }))!, version: TOKEN_ACCOUNTING_WITH_SUBAGENTS };
+	const opencode = tokenAccount("opencode", usage("opencode", { inputTokens: 30_000, outputTokens: 0 }))!;
+	assert.equal(v1Claude.version, TOKEN_ACCOUNTING_VERSION);
+	assert.equal(v2Claude.version, TOKEN_ACCOUNTING_WITH_SUBAGENTS);
+	assert.equal(opencode.version, TOKEN_ACCOUNTING_VERSION, "OpenCode records stay version 1");
+	const old = Array.from({ length: 3 }, (_, index) => base(index, "claude", v1Claude));
+	const fresh = Array.from({ length: 2 }, (_, index) => base(10 + index, "claude", v2Claude));
+	const mixed = [...old, ...fresh];
+	assert.equal(usualSpend(mixed, "explore", "claude"), null, "only two version 2 runs: no usual value");
+	assert.equal(usualSpend(mixed, "explore", "claude", 2), null);
+	assert.equal(usualSpend(mixed, "explore", "claude", 1), null, "three old runs are not enough and never mix with the new ones");
+	assert.equal(agentStandings(mixed, now).get("explore-1")!.usualTokens, null, "never a mixed median of 5");
+	// The old version still yields its own usual value when it is the latest measure.
+	assert.equal(agentStandings(old, now).get("explore-1")!.usualTokens, 40_000);
+	assert.equal(agentStandings([...mixed, ...Array.from({ length: 3 }, (_, index) => base(14 + index, "claude", v2Claude))], now).get("explore-1")!.usualTokens, 20_000);
+	const opencodeRuns = Array.from({ length: 3 }, (_, index) => base(index, "opencode", opencode));
+	assert.equal(agentStandings(opencodeRuns, now).get("explore-1")!.usualTokens, 30_000);
+	assert.equal(agentStandings([...opencodeRuns, ...fresh], now).get("explore-1")!.usualTokens, null, "different CLIs do not mix");
 });
 
 test("token accounting: unknown cache in an inclusive harness leaves new input null and keeps the reported total", () => {

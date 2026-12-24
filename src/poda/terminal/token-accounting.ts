@@ -10,12 +10,14 @@ import type { ReasoningAccountingMode, UsageReport } from "../../types.js";
 
 /** Bumps only when the categories change meaning: old records are not compared with new ones. */
 export const TOKEN_ACCOUNTING_VERSION = 1 as const;
+/** Same categories, but the run's native subagents and helper models are in: a Claude run read from its whole log. */
+export const TOKEN_ACCOUNTING_WITH_SUBAGENTS = 2 as const;
 
 export type CacheAccountingMode = "separate" | "inclusive" | "unknown";
 export type VisibleReasoningMode = "separate" | "inclusive" | "unknown";
 
 export interface TokenAccount {
-	readonly version: typeof TOKEN_ACCOUNTING_VERSION;
+	readonly version: typeof TOKEN_ACCOUNTING_VERSION | typeof TOKEN_ACCOUNTING_WITH_SUBAGENTS;
 	readonly harness: string;
 	/** Input that is not a cache read; null when an inclusive cache made it unknown. */
 	readonly newInput: number | null;
@@ -23,6 +25,8 @@ export interface TokenAccount {
 	readonly inputTotal: number | null;
 	readonly cacheRead: number | null;
 	readonly cacheWrite: number | null;
+	/** How much of `cacheWrite` is kept one hour, which costs more; absent when the CLI does not say. */
+	readonly cacheWrite1h?: number;
 	/** Output the user can see; reasoning is apart from it when separate, already inside it when inclusive. */
 	readonly outputVisible: number | null;
 	readonly reasoning: number | null;
@@ -96,6 +100,22 @@ export function tokenAccount(harness: string, usage: UsageReport | undefined): T
 		cacheAccounting,
 		reasoningAccounting,
 	};
+}
+
+/** What was spent between two totals of the same conversation; null when they do not fit together. A figure missing in one stays unknown. */
+export function accountSince(total: TokenAccount, earlier: TokenAccount): TokenAccount | null {
+	const since = (now: number | null, before: number | null): number | null => (now === null || before === null ? null : now - before);
+	const own = {
+		newInput: since(total.newInput, earlier.newInput),
+		inputTotal: since(total.inputTotal, earlier.inputTotal),
+		cacheRead: since(total.cacheRead, earlier.cacheRead),
+		cacheWrite: since(total.cacheWrite, earlier.cacheWrite),
+		outputVisible: since(total.outputVisible, earlier.outputVisible),
+		reasoning: since(total.reasoning, earlier.reasoning),
+	};
+	if (Object.values(own).some((value) => value !== null && value < 0)) return null;
+	const { cacheWrite1h: _hour, ...rest } = total;
+	return { ...rest, ...own, costUsd: null, costOrigin: null };
 }
 
 const sumOf = (values: readonly (number | null)[]): number | null => {

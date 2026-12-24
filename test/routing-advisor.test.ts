@@ -8,8 +8,10 @@ import {
 	appendExperienceRecord,
 	classifyConfidenceGrade,
 	computeEffectiveApiEquivalentUsd,
+	computeOverheadBreakdown,
 	computeWilsonLowerBound95,
 	createExperienceRecord,
+	DEFAULT_ADVISOR_POLICY,
 	evaluateRouting,
 	readExperienceRecords,
 	summarizeExperienceForQuality,
@@ -650,4 +652,552 @@ test("3A.4 adaptive bypass models real tokens/cache/rework without hardcoded too
 	assert.ok(proposals.some((p) => p.componentKind === "mediator" && p.componentName === "idu_do"));
 	assert.ok(proposals.some((p) => p.componentKind === "classifier" && p.componentName === "optional-l1-classifier"));
 	assert.ok(proposals.some((p) => p.componentKind === "proxy" && p.componentName === "external-mcp-proxy"));
+});
+
+const D1_EDIT_TASK: TaskSignals = {
+	taskId: "t-d1-edit",
+	description: "Internal edit",
+	taskClass: "small_edit",
+	dataClass: "D1",
+	requiresWrite: true,
+	divisible: false,
+	canResolveWithDirectTool: false,
+};
+
+test("Defect 1: unknown metered/apiEq/latency/quota delta is never zero; unknown candidates rank after known with warning naming missing data", () => {
+	const known = makeZdrCandidate({
+		candidateId: "known",
+		billingKind: "low_cost_api",
+		economics: {
+			meteredCostUsd: 0.2,
+			apiEquivalentUsd: 0.2,
+			quotaDeltaByAccount: {},
+			latencyMs: 1_000,
+			overhead: baseOverhead(),
+		},
+	});
+	const unknownCost = makeZdrCandidate({
+		candidateId: "unknown-cost",
+		billingKind: "subscription",
+		economics: {
+			meteredCostUsd: null,
+			apiEquivalentUsd: null,
+			quotaDeltaByAccount: {},
+			latencyMs: 1_000,
+			overhead: baseOverhead(),
+		},
+	});
+	const rec = evaluateRouting({ task: D1_EDIT_TASK, candidates: [unknownCost, known], accounts: {} });
+	assert.equal(rec.selectedCandidateId, "known");
+	const unknownEval = rec.alternatives.find((a) => a.candidateId === "unknown-cost")!;
+	assert.equal(unknownEval.eligible, true);
+	assert.equal(unknownEval.score, null);
+	assert.ok(unknownEval.warnings.some((w) => /Cost is unknown/.test(w) && w.includes("apiEquivalentUsd")));
+
+	// Between unknowns keep a stable order (input order).
+	const recStable = evaluateRouting({
+		task: D1_EDIT_TASK,
+		candidates: [unknownCost, { ...unknownCost, candidateId: "unknown-cost-2" }],
+		accounts: {},
+	});
+	assert.equal(recStable.selectedCandidateId, "unknown-cost");
+	const recStableRev = evaluateRouting({
+		task: D1_EDIT_TASK,
+		candidates: [{ ...unknownCost, candidateId: "unknown-cost-2" }, unknownCost],
+		accounts: {},
+	});
+	assert.equal(recStableRev.selectedCandidateId, "unknown-cost-2");
+
+	// Unknown latency when latency has weight ranks after known latency.
+	const unknownLatency = makeZdrCandidate({
+		candidateId: "unknown-latency",
+		billingKind: "low_cost_api",
+		economics: {
+			meteredCostUsd: 0.01,
+			apiEquivalentUsd: 0.01,
+			quotaDeltaByAccount: {},
+			latencyMs: null,
+			overhead: baseOverhead(),
+		},
+	});
+	const recLatency = evaluateRouting({
+		task: D1_EDIT_TASK,
+		candidates: [unknownLatency, known],
+		accounts: {},
+	});
+	assert.equal(recLatency.selectedCandidateId, "known");
+	const latencyEval = recLatency.alternatives.find((a) => a.candidateId === "unknown-latency")!;
+	assert.equal(latencyEval.score, null);
+	assert.ok(latencyEval.warnings.some((w) => /Latency is unknown/.test(w) && w.includes("latencyMs")));
+
+	// Unknown quota delta (null window) is not added as zero.
+	const unknownQuotaDelta = makeZdrCandidate({
+		candidateId: "unknown-quota-delta",
+		billingKind: "subscription",
+		economics: {
+			meteredCostUsd: null,
+			apiEquivalentUsd: 0.01,
+			quotaDeltaByAccount: { "acct-q": { window5hPp: null, windowWeeklyPp: null } },
+			latencyMs: 1_000,
+			overhead: baseOverhead(),
+		},
+	});
+	const accounts: Record<string, AccountQuotaState> = {
+		"acct-q": { accountKey: "acct-q", remaining5hPct: 80, remainingWeeklyPct: 80, capturedAt: "2026-12-13T00:00:00.000Z", stale: false },
+	};
+	const recQuota = evaluateRouting({
+		task: D1_EDIT_TASK,
+		candidates: [unknownQuotaDelta, known],
+		accounts,
+	});
+	assert.equal(recQuota.selectedCandidateId, "known");
+	const quotaDeltaEval = recQuota.alternatives.find((a) => a.candidateId === "unknown-quota-delta")!;
+	assert.equal(quotaDeltaEval.score, null);
+	assert.ok(quotaDeltaEval.warnings.some((w) => /Quota delta/.test(w) && w.includes("window5hPp")));
+	assert.ok(quotaDeltaEval.unknownFields.some((f) => f.startsWith("quotaDelta.")));
+});
+
+test("What a route does not say never helps it: overhead, account, quota to take, remote tools of private data, routes that do no work", () => {
+	const route = (candidateId: string, more: Parameters<typeof makeZdrCandidate>[0] = {}, overhead: Parameters<typeof baseOverhead>[0] = {}) =>
+		makeZdrCandidate({ candidateId, billingKind: "low_cost_api", available: true, economics: { meteredCostUsd: 0.05, apiEquivalentUsd: 0.05, quotaDeltaByAccount: {}, latencyMs: 1_000, overhead: baseOverhead(overhead) }, ...more });
+	const choose = (candidates: ReturnType<typeof route>[], more: Partial<Parameters<typeof evaluateRouting>[0]> = {}) => evaluateRouting({ task: D1_EDIT_TASK, candidates, accounts: {}, ...more });
+
+	// It does not know its rework: compared as the worst declared, so it ties and does not win by silence.
+	const unmeasured = { quality: { sampleSize: 12, verifiedPasses: 12, verifiedFailures: 0, reworkRate: null, meanDefects: null } };
+	const silent = choose([route("silent", unmeasured, { expectedReworkUsdEq: null }), route("declares", {}, { expectedReworkUsdEq: 0.1 })]);
+	const [a, b] = ["silent", "declares"].map((id) => silent.alternatives.find((one) => one.candidateId === id)!);
+	assert.equal(a!.score, b!.score);
+	assert.ok(a!.unknownFields.includes("overhead.expectedReworkUsdEq"));
+	assert.equal(choose([route("silent", unmeasured, { expectedReworkUsdEq: null }), route("dear", {}, { expectedReworkUsdEq: 0.1 }), route("sure", {}, { expectedReworkUsdEq: 0 })]).selectedCandidateId, "sure");
+
+	// A tie goes to the one that says its costs, whatever the order; and what is missing is told although nobody declares more than zero.
+	assert.equal(silent.selectedCandidateId, "declares");
+	const quiet = choose([route("quiet", unmeasured, { expectedReworkUsdEq: null, auditAndReviewUsdEq: null }), route("open")]);
+	assert.equal(quiet.selectedCandidateId, "open");
+	assert.deepEqual(quiet.alternatives.find((one) => one.candidateId === "quiet")!.unknownFields.filter((field) => /auditAndReview|expectedRework/.test(field)).sort(), ["overhead.auditAndReviewUsdEq", "overhead.expectedReworkUsdEq"]);
+
+	// An isolation that nobody knows is not enough isolation.
+	for (const level of [undefined, "unknown"]) {
+		const open = choose([{ ...route("open"), capsuleIsolation: level as never }]);
+		assert.deepEqual([open.recommendedRoute, open.alternatives[0]!.violations.map((one) => one.code)], ["R3_ABSTAIN", ["SECURITY_INSUFFICIENT_ISOLATION"]]);
+	}
+
+	// A known rate of rework costs even when nobody put it in money, and once.
+	const redone = (reworkRate: number, usd: number | null) => choose([route("r", { quality: { sampleSize: 12, verifiedPasses: 12, verifiedFailures: 0, reworkRate, meanDefects: 0 } }, { expectedReworkUsdEq: usd })]).alternatives[0]!.overheadBreakdown.reworkUsdEq;
+	assert.deepEqual([redone(0.2, null), redone(0.2, 0.3), redone(0.2, 0), redone(0, null)], [0.01, 0.3, 0.01, 0]);
+
+	// With a mandatory reserve, neither an unnamed subscription nor one of unknown use can promise it.
+	const strict = { policy: { failClosedOnUnknownQuota: true } };
+	const subscription = (effectiveAccount: string | null, delta: number | null) => {
+		const base = route("sub");
+		return { ...base, billingKind: "subscription" as const, privacy: { ...base.privacy, effectiveAccount }, economics: { ...base.economics, quotaDeltaByAccount: effectiveAccount ? { [effectiveAccount]: { window5hPp: delta, windowWeeklyPp: delta } } : {} } };
+	};
+	const accounts: Record<string, AccountQuotaState> = { mine: { accountKey: "mine", remaining5hPct: 90, remainingWeeklyPct: 90, capturedAt: "2026-12-13T00:00:00.000Z", stale: false } };
+	const d0 = { ...D1_EDIT_TASK, dataClass: "D0" as const };
+	assert.equal(choose([subscription("mine", 1)], { ...strict, accounts, task: d0 }).selectedCandidateId, "sub");
+	for (const [account, delta] of [["mine", null], [null, null]] as const) {
+		const denied = choose([subscription(account, delta)], { ...strict, accounts, task: d0 });
+		assert.equal(denied.recommendedRoute, "R3_ABSTAIN");
+		assert.ok(denied.alternatives[0]!.violations.some((one) => one.code === "QUOTA_UNKNOWN_FAIL_CLOSED"));
+	}
+
+	// Naming only what it takes from the account of the orchestrator does not say which one it spends.
+	const hidden = subscription(null, null);
+	const named = choose([{ ...hidden, economics: { ...hidden.economics, quotaDeltaByAccount: { mine: { window5hPp: 1, windowWeeklyPp: 0 } } } }], { ...strict, accounts, task: d0 });
+	assert.equal(named.recommendedRoute, "R3_ABSTAIN");
+
+	// Vercel, OpenRouter or OpenCode Go: nobody reads their quota, so it is never told as passed; and with a mandatory reserve they are refused, also when they hide the account.
+	for (const billingKind of ["subscription", "low_cost_api", "premium_api", "free"] as const)
+		for (const effectiveAccount of ["opencode-go", null]) {
+			const base = route("unread");
+			const unread = { ...base, billingKind, privacy: { ...base.privacy, effectiveAccount } };
+			const offered = choose([unread], { task: d0 });
+			assert.equal(offered.selectedCandidateId, "unread");
+			assert.match(offered.rationale, /quota is NOT guaranteed/);
+			assert.doesNotMatch(offered.rationale, /security, quota/);
+			assert.ok(offered.warnings.some((one) => /quota/i.test(one)));
+			const refused = choose([unread], { ...strict, task: d0 });
+			assert.equal(refused.recommendedRoute, "R3_ABSTAIN");
+			assert.ok(refused.alternatives[0]!.violations.some((one) => one.code === "QUOTA_UNKNOWN_FAIL_CLOSED"));
+		}
+	assert.match(choose([subscription("mine", 1)], { accounts, task: d0 }).rationale, /security, quota, budget/);
+	const inHouse = route("in-house");
+	assert.equal(choose([{ ...inHouse, billingKind: "free", privacy: { ...inHouse.privacy, egress: "local_only", effectiveAccount: null } }], { ...strict, task: d0 }).selectedCandidateId, "in-house");
+
+	// A local model with a remote tool still takes D2 data out of the machine.
+	const local = route("local");
+	const remoteTool = { name: "remote", egress: "remote_endpoint" as const, training: "deny" as const, retention: "zero" as const, policyVerified: true, effectiveEndpoint: "https://tool.example" };
+	const d2 = (explicitRemoteAuthorization: boolean) => choose([{ ...local, privacy: { ...local.privacy, egress: "local_only" as const, explicitRemoteAuthorization }, tools: [remoteTool] as typeof local.tools }], { task: { ...D1_EDIT_TASK, dataClass: "D2" } });
+	assert.ok(d2(false).alternatives[0]!.violations.some((one) => one.code === "PRIVACY_INTERMEDIARY_TOOL_DENIED"));
+	assert.equal(d2(true).alternatives[0]!.violations.some((one) => one.code === "PRIVACY_INTERMEDIARY_TOOL_DENIED"), false);
+
+	const idle = choose([route("idle", { mechanism: "abstain" })]);
+	assert.deepEqual([idle.recommendedRoute, idle.selectedCandidateId], ["R3_ABSTAIN", null]);
+});
+
+test("Defect 2: quota checks effectiveAccount, one unknown/stale window warns or fails closed, unknown cap inputs violate, abstain explains limit by limit", () => {
+	const parentAccounts: Record<string, AccountQuotaState> = {
+		parent: { accountKey: "parent", remaining5hPct: 24, remainingWeeklyPct: 50, capturedAt: "2026-12-13T00:00:00.000Z", stale: false, reserve5hPct: 20, reserveWeeklyPct: 25 },
+	};
+	const cand = (overrides: Parameters<typeof makeZdrCandidate>[0] = {}) =>
+		makeZdrCandidate({
+			candidateId: "parent-cand",
+			billingKind: "subscription",
+			privacy: {
+				egress: "remote_endpoint",
+				training: "deny",
+				retention: "zero",
+				policyVerified: true,
+				effectiveProvider: "openai",
+				effectiveAccount: "parent",
+				effectiveEndpoint: "https://api.openai.com/zdr",
+				noFallbackToUnapproved: true,
+			},
+			economics: {
+				meteredCostUsd: null,
+				apiEquivalentUsd: 0.2,
+				quotaDeltaByAccount: { parent: { window5hPp: 6, windowWeeklyPp: 0 } },
+				latencyMs: 10_000,
+				overhead: baseOverhead(),
+			},
+			...overrides,
+		});
+
+	// Exhausted effectiveAccount even with empty quotaDeltaByAccount -> violation.
+	const exhaustedAccounts = { parent: { ...parentAccounts.parent!, remaining5hPct: 0 } };
+	const recExhausted = evaluateRouting({
+		task: D1_EDIT_TASK,
+		candidates: [cand({ economics: { meteredCostUsd: null, apiEquivalentUsd: 0.2, quotaDeltaByAccount: {}, latencyMs: 10_000, overhead: baseOverhead() } })],
+		accounts: exhaustedAccounts,
+	});
+	assert.equal(recExhausted.recommendedRoute, "R3_ABSTAIN");
+	assert.ok(recExhausted.alternatives[0].violations.some((v) => v.code === "QUOTA_EXHAUSTED_OR_BELOW_RESERVE"));
+
+	// Declared delta would breach reserve (24 - 6 = 18 < 20) -> violation.
+	const recBelow = evaluateRouting({ task: D1_EDIT_TASK, candidates: [cand()], accounts: parentAccounts });
+	assert.equal(recBelow.recommendedRoute, "R3_ABSTAIN");
+	assert.ok(recBelow.alternatives[0].violations.some((v) => v.code === "QUOTA_EXHAUSTED_OR_BELOW_RESERVE"));
+
+	// One unknown window: warning by default, violation when reserve is mandatory.
+	const safeDelta = { parent: { window5hPp: 1, windowWeeklyPp: 0 } };
+	const unknownWeekAccounts = { parent: { ...parentAccounts.parent!, remainingWeeklyPct: null } };
+	const recWeekWarn = evaluateRouting({
+		task: D1_EDIT_TASK,
+		candidates: [cand({ economics: { meteredCostUsd: null, apiEquivalentUsd: 0.2, quotaDeltaByAccount: safeDelta, latencyMs: 10_000, overhead: baseOverhead() } })],
+		accounts: unknownWeekAccounts,
+	});
+	assert.equal(recWeekWarn.alternatives[0].eligible, true);
+	assert.ok(recWeekWarn.alternatives[0].warnings.some((w) => w.includes("remainingWeeklyPct")));
+	const recWeekClosed = evaluateRouting({
+		task: D1_EDIT_TASK,
+		candidates: [cand({ economics: { meteredCostUsd: null, apiEquivalentUsd: 0.2, quotaDeltaByAccount: safeDelta, latencyMs: 10_000, overhead: baseOverhead() } })],
+		accounts: unknownWeekAccounts,
+		policy: { failClosedOnUnknownQuota: true },
+	});
+	assert.equal(recWeekClosed.recommendedRoute, "R3_ABSTAIN");
+	assert.ok(recWeekClosed.alternatives[0].violations.some((v) => v.code === "QUOTA_UNKNOWN_FAIL_CLOSED"));
+
+	// Stale reading: warning by default, violation when mandatory.
+	const staleAccounts = { parent: { ...parentAccounts.parent!, stale: true } };
+	const staleCand = cand({ economics: { meteredCostUsd: null, apiEquivalentUsd: 0.2, quotaDeltaByAccount: safeDelta, latencyMs: 10_000, overhead: baseOverhead() } });
+	const recStaleWarn = evaluateRouting({ task: D1_EDIT_TASK, candidates: [staleCand], accounts: staleAccounts });
+	assert.equal(recStaleWarn.alternatives[0].eligible, true);
+	assert.ok(recStaleWarn.alternatives[0].warnings.some((w) => w.includes("stale")));
+	const recStaleClosed = evaluateRouting({
+		task: D1_EDIT_TASK,
+		candidates: [staleCand],
+		accounts: staleAccounts,
+		policy: { failClosedOnUnknownQuota: true },
+	});
+	assert.equal(recStaleClosed.recommendedRoute, "R3_ABSTAIN");
+	assert.ok(recStaleClosed.alternatives[0].violations.some((v) => v.code === "QUOTA_UNKNOWN_FAIL_CLOSED"));
+
+	// maxLatencyMs cap with unknown latency -> violation with reason.
+	const recLatencyCap = evaluateRouting({
+		task: D1_EDIT_TASK,
+		candidates: [cand({ economics: { meteredCostUsd: null, apiEquivalentUsd: 0.2, quotaDeltaByAccount: safeDelta, latencyMs: null, overhead: baseOverhead() } })],
+		accounts: parentAccounts,
+		policy: { maxLatencyMs: 5_000 },
+	});
+	assert.equal(recLatencyCap.recommendedRoute, "R3_ABSTAIN");
+	const latViolation = recLatencyCap.alternatives[0].violations.find((v) => v.code === "LATENCY_UNKNOWN_FOR_CAP")!;
+	assert.ok(latViolation && /5_000|5000/.test(latViolation.detail) && /cannot be guaranteed/.test(latViolation.detail));
+
+	// Spend cap with unknown metered spend on a metered route -> violation with reason.
+	const meteredUnknown = makeZdrCandidate({
+		candidateId: "metered-unknown",
+		billingKind: "low_cost_api",
+		economics: { meteredCostUsd: null, apiEquivalentUsd: 0.05, quotaDeltaByAccount: {}, latencyMs: 1_000, overhead: baseOverhead() },
+	});
+	const recSpendCap = evaluateRouting({ task: D1_EDIT_TASK, candidates: [meteredUnknown], accounts: {}, policy: { maxMeteredSpendUsd: 0.5 } });
+	assert.equal(recSpendCap.recommendedRoute, "R3_ABSTAIN");
+	const spendViolation = recSpendCap.alternatives[0].violations.find((v) => v.code === "BUDGET_UNKNOWN_METERED_COST")!;
+	assert.ok(spendViolation && /Spend cap/.test(spendViolation.detail) && /cannot be guaranteed/.test(spendViolation.detail));
+
+	// Nobody meets mandatory limits: abstain rationale explains limit by limit.
+	const recExplain = evaluateRouting({
+		task: D1_EDIT_TASK,
+		candidates: [
+			cand({ candidateId: "quota-bad" }),
+			makeZdrCandidate({
+				candidateId: "privacy-bad",
+				privacy: {
+					egress: "remote_endpoint",
+					training: "allow",
+					retention: "bounded",
+					policyVerified: false,
+					effectiveProvider: null,
+					effectiveAccount: null,
+					effectiveEndpoint: null,
+					noFallbackToUnapproved: false,
+				},
+			}),
+		],
+		accounts: parentAccounts,
+	});
+	assert.equal(recExplain.recommendedRoute, "R3_ABSTAIN");
+	assert.match(recExplain.rationale, /no candidate route met mandatory limits/i);
+	assert.ok(recExplain.rationale.includes("QUOTA_EXHAUSTED_OR_BELOW_RESERVE"));
+	assert.ok(recExplain.rationale.includes("PRIVACY_TRAINING_NOT_DENIED"));
+	assert.equal(recExplain.decisions.abstain.mustAbstain, true);
+});
+
+test("Defect 3: availability and required-resource gates apply before ordering; unknown availability only warns", () => {
+	const task: TaskSignals = { ...D1_EDIT_TASK, requiredResources: ["git", "browser"] };
+	const cheapUnavailable = makeZdrCandidate({
+		candidateId: "cheap-unavailable",
+		available: false,
+		resources: ["git"],
+		economics: { meteredCostUsd: 0.001, apiEquivalentUsd: 0.001, quotaDeltaByAccount: {}, latencyMs: 1_000, overhead: baseOverhead() },
+	});
+	const expensiveAvailable = makeZdrCandidate({
+		candidateId: "expensive-available",
+		available: true,
+		resources: ["git", "browser"],
+		economics: { meteredCostUsd: 0.4, apiEquivalentUsd: 0.4, quotaDeltaByAccount: {}, latencyMs: 10_000, overhead: baseOverhead() },
+	});
+	const rec = evaluateRouting({ task, candidates: [cheapUnavailable, expensiveAvailable], accounts: {} });
+	assert.equal(rec.selectedCandidateId, "expensive-available");
+	const denied = rec.alternatives.find((a) => a.candidateId === "cheap-unavailable")!;
+	assert.equal(denied.eligible, false);
+	assert.ok(denied.violations.some((v) => v.code === "ROUTE_UNAVAILABLE"));
+	assert.ok(denied.violations.some((v) => v.code === "CAPABILITY_MISSING_RESOURCE"));
+
+	const unknownAvailability = makeZdrCandidate({
+		candidateId: "unknown-availability",
+		resources: ["git", "browser"],
+		economics: { meteredCostUsd: 0.02, apiEquivalentUsd: 0.02, quotaDeltaByAccount: {}, latencyMs: 1_000, overhead: baseOverhead() },
+	});
+	const recUnknown = evaluateRouting({ task, candidates: [unknownAvailability], accounts: {} });
+	assert.equal(recUnknown.selectedCandidateId, "unknown-availability");
+	assert.ok(recUnknown.alternatives[0].warnings.some((w) => /availability .* unknown/i.test(w)));
+	assert.equal(recUnknown.alternatives[0].violations.some((v) => v.code === "ROUTE_UNAVAILABLE"), false);
+});
+
+test("Defect 4: metered and API equivalent are not summed; rework counted once; overheads counted once each in breakdown", () => {
+	const overhead = baseOverhead({
+		startupUsdEq: 0.01,
+		sessionSwitchUsdEq: 0.02,
+		cacheLossUsdEq: 0.005,
+		toolSurfaceUsdEq: 0.01,
+		classificationUsdEq: 0.03,
+		blockingWaitUsdEq: 0.02,
+		auditAndReviewUsdEq: 0.04,
+		retriesUsdEq: 0.015,
+		correctionsUsdEq: 0.025,
+		expectedReworkUsdEq: 0.05,
+		coordinationIncludedInParentTelemetry: false,
+	});
+	const breakdown = computeOverheadBreakdown(overhead);
+	assert.equal(breakdown.preparationUsdEq, 0.035);
+	assert.equal(breakdown.toolContextUsdEq, 0.01);
+	assert.equal(breakdown.coordinationUsdEq, 0.03);
+	assert.equal(breakdown.blockingWaitUsdEq, 0.02);
+	assert.equal(breakdown.reviewUsdEq, 0.04);
+	assert.equal(breakdown.retriesUsdEq, 0.015);
+	assert.equal(breakdown.correctionsUsdEq, 0.025);
+	assert.equal(breakdown.reworkUsdEq, 0.05);
+	assert.equal(breakdown.totalUsdEq, 0.225);
+
+	const candidate = makeZdrCandidate({
+		candidateId: "metered-with-rework",
+		billingKind: "low_cost_api",
+		economics: {
+			meteredCostUsd: 0.1,
+			apiEquivalentUsd: 0.1,
+			quotaDeltaByAccount: {},
+			latencyMs: 1_000,
+			overhead,
+		},
+		quality: { sampleSize: 15, verifiedPasses: 14, verifiedFailures: 1, reworkRate: 0.5, meanDefects: 0.1 },
+	});
+	const rec = evaluateRouting({ task: D1_EDIT_TASK, candidates: [candidate], accounts: {} });
+	const ev = rec.alternatives[0];
+	assert.equal(ev.costBasis, "metered");
+	// metered 0.1 (NOT metered + apiEq 0.1) + overhead 0.225 + rework only via overhead 0.05 + latency 0.002
+	assert.ok(Math.abs((ev.score ?? 0) - 0.327) < 1e-9, `score was ${ev.score}`);
+	assert.deepEqual(ev.overheadBreakdown, breakdown);
+
+	// Coordination already inside parent telemetry is not added a second time.
+	const included = evaluateRouting({
+		task: D1_EDIT_TASK,
+		candidates: [
+			makeZdrCandidate({
+				candidateId: "included-coordination",
+				economics: {
+					meteredCostUsd: 0.1,
+					apiEquivalentUsd: 0.1,
+					quotaDeltaByAccount: {},
+					latencyMs: 1_000,
+					overhead: { ...overhead, coordinationIncludedInParentTelemetry: true },
+				},
+			}),
+		],
+		accounts: {},
+	});
+	assert.equal(included.alternatives[0].overheadBreakdown.coordinationUsdEq, 0);
+});
+
+test("Defect 5: preferFree defaults false (competes by API equivalent); preferFree=true counts known zero price; policyVersion is v0.3", () => {
+	assert.equal(DEFAULT_ADVISOR_POLICY.policyVersion, "poda-advisor/v0.3");
+	assert.equal(DEFAULT_ADVISOR_POLICY.preferFree, false);
+
+	const freeUnknownEq = makeZdrCandidate({
+		candidateId: "free-unknown-eq",
+		billingKind: "free",
+		economics: { meteredCostUsd: 0, apiEquivalentUsd: null, quotaDeltaByAccount: {}, latencyMs: 1_000, overhead: baseOverhead() },
+	});
+	const paid = makeZdrCandidate({
+		candidateId: "paid-known",
+		billingKind: "low_cost_api",
+		economics: { meteredCostUsd: 0.1, apiEquivalentUsd: 0.1, quotaDeltaByAccount: {}, latencyMs: 1_000, overhead: baseOverhead() },
+	});
+	const recDefault = evaluateRouting({ task: D1_EDIT_TASK, candidates: [freeUnknownEq, paid], accounts: {} });
+	assert.equal(recDefault.selectedCandidateId, "paid-known");
+	const freeEval = recDefault.alternatives.find((a) => a.candidateId === "free-unknown-eq")!;
+	assert.equal(freeEval.score, null);
+	assert.equal(freeEval.costBasis, "unknown");
+	assert.ok(freeEval.warnings.some((w) => w.includes("apiEquivalentUsd")));
+
+	// With preferFree=true the known zero price counts and wins.
+	const recPreferFree = evaluateRouting({
+		task: D1_EDIT_TASK,
+		candidates: [freeUnknownEq, paid],
+		accounts: {},
+		policy: { preferFree: true },
+	});
+	assert.equal(recPreferFree.selectedCandidateId, "free-unknown-eq");
+	const freeZeroEval = recPreferFree.alternatives.find((a) => a.candidateId === "free-unknown-eq")!;
+	assert.equal(freeZeroEval.costBasis, "free_zero");
+	assert.equal(freeZeroEval.score, 0.002);
+	// With preferFree=false the same free route must lose to the paid route (0.102 vs unknown).
+	const recNoPrefer = evaluateRouting({
+		task: D1_EDIT_TASK,
+		candidates: [paid, freeUnknownEq],
+		accounts: {},
+		policy: { preferFree: false },
+	});
+	assert.equal(recNoPrefer.selectedCandidateId, "paid-known");
+
+	// Without preferFree a free route with a known API equivalent competes by that equivalent, not $0.
+	const freeKnownEq = makeZdrCandidate({
+		candidateId: "free-known-eq",
+		billingKind: "free",
+		economics: { meteredCostUsd: 0, apiEquivalentUsd: 1.0, quotaDeltaByAccount: {}, latencyMs: 1_000, overhead: baseOverhead() },
+	});
+	const recKnownEq = evaluateRouting({ task: D1_EDIT_TASK, candidates: [freeKnownEq, paid], accounts: {} });
+	assert.equal(recKnownEq.selectedCandidateId, "paid-known");
+	assert.equal(recKnownEq.alternatives.find((a) => a.candidateId === "free-known-eq")!.costBasis, "api_equivalent");
+
+	// A paid route within the budget is allowed.
+	const paidWithinBudget = makeZdrCandidate({
+		candidateId: "paid-within-budget",
+		billingKind: "low_cost_api",
+		economics: { meteredCostUsd: 0.4, apiEquivalentUsd: 0.4, quotaDeltaByAccount: {}, latencyMs: 1_000, overhead: baseOverhead() },
+	});
+	const recPaid = evaluateRouting({
+		task: D1_EDIT_TASK,
+		candidates: [paidWithinBudget],
+		accounts: {},
+		policy: { maxMeteredSpendUsd: 0.5 },
+	});
+	assert.equal(recPaid.selectedCandidateId, "paid-within-budget");
+});
+
+test("Defect 7: separated decisions (delegate vs direct, target, audit advice only, abstain) each carry reason, best rejected alternative, missing data", () => {
+	const delegate = makeZdrCandidate({
+		candidateId: "delegate",
+		routeClass: "R2_COMPOSITE_DELEGATE",
+		economics: { meteredCostUsd: 0.02, apiEquivalentUsd: 0.02, quotaDeltaByAccount: {}, latencyMs: 1_000, overhead: baseOverhead() },
+		quality: { sampleSize: 10, verifiedPasses: 10, verifiedFailures: 0, reworkRate: 0, meanDefects: 0 },
+	});
+	const direct = makeZdrCandidate({
+		candidateId: "direct",
+		routeClass: "R1_SINGLE_EXECUTOR",
+		billingKind: "low_cost_api",
+		economics: { meteredCostUsd: 0.2, apiEquivalentUsd: 0.2, quotaDeltaByAccount: {}, latencyMs: 1_000, overhead: baseOverhead() },
+		quality: { sampleSize: 10, verifiedPasses: 10, verifiedFailures: 0, reworkRate: 0, meanDefects: 0 },
+	});
+	const rec = evaluateRouting({ task: D1_EDIT_TASK, candidates: [direct, delegate], accounts: {} });
+	assert.equal(rec.decisions.delegateVsDirect.choice, "delegate");
+	assert.equal(rec.decisions.target.candidateId, "delegate");
+	assert.equal(rec.decisions.audit.recommended, true);
+	assert.equal(rec.decisions.audit.obligation, false);
+	assert.match(rec.decisions.audit.reason, /Advice only, never an obligation/);
+	assert.equal(rec.decisions.abstain.mustAbstain, false);
+	assert.equal(rec.decisions.delegateVsDirect.bestRejectedAlternative?.candidateId, "direct");
+	assert.match(rec.decisions.delegateVsDirect.bestRejectedAlternative?.reason ?? "", /scored/);
+	assert.ok(Array.isArray(rec.decisions.delegateVsDirect.missingData));
+	assert.ok(rec.decisions.target.reason.length > 0);
+
+	// Small clean lookup -> direct, audit not indicated, audit is never an obligation.
+	const smallLookupTask: TaskSignals = { ...D1_EDIT_TASK, taskId: "t-lookup", taskClass: "lookup", requiresWrite: false };
+	const directCheap = makeZdrCandidate({
+		candidateId: "direct",
+		routeClass: "R1_SINGLE_EXECUTOR",
+		billingKind: "low_cost_api",
+		economics: { meteredCostUsd: 0.01, apiEquivalentUsd: 0.01, quotaDeltaByAccount: {}, latencyMs: 1_000, overhead: baseOverhead() },
+		quality: { sampleSize: 10, verifiedPasses: 10, verifiedFailures: 0, reworkRate: 0, meanDefects: 0 },
+	});
+	const delegateExpensive = makeZdrCandidate({
+		candidateId: "delegate",
+		routeClass: "R2_COMPOSITE_DELEGATE",
+		economics: { meteredCostUsd: 0.5, apiEquivalentUsd: 0.5, quotaDeltaByAccount: {}, latencyMs: 1_000, overhead: baseOverhead() },
+		quality: { sampleSize: 10, verifiedPasses: 10, verifiedFailures: 0, reworkRate: 0, meanDefects: 0 },
+	});
+	const recDirect = evaluateRouting({ task: smallLookupTask, candidates: [directCheap, delegateExpensive], accounts: {} });
+	assert.equal(recDirect.decisions.delegateVsDirect.choice, "direct");
+	assert.equal(recDirect.decisions.audit.recommended, false);
+	assert.equal(recDirect.decisions.audit.obligation, false);
+	assert.ok(recDirect.decisions.audit.bestRejectedAlternative);
+
+	// Abstain decision includes best rejected alternative and missing data.
+	const recAbstain = evaluateRouting({
+		task: D1_EDIT_TASK,
+		candidates: [
+			makeZdrCandidate({
+				candidateId: "bad-quota",
+				economics: { meteredCostUsd: null, apiEquivalentUsd: null, quotaDeltaByAccount: {}, latencyMs: null, overhead: baseOverhead() },
+				privacy: {
+					egress: "remote_endpoint",
+					training: "allow",
+					retention: "bounded",
+					policyVerified: false,
+					effectiveProvider: null,
+					effectiveAccount: null,
+					effectiveEndpoint: null,
+					noFallbackToUnapproved: false,
+				},
+			}),
+		],
+		accounts: {},
+	});
+	assert.equal(recAbstain.decisions.abstain.mustAbstain, true);
+	assert.equal(recAbstain.decisions.delegateVsDirect.choice, "abstain");
+	assert.equal(recAbstain.decisions.target.candidateId, null);
+	assert.equal(recAbstain.decisions.audit.recommended, false);
+	assert.equal(recAbstain.decisions.audit.obligation, false);
+	assert.equal(recAbstain.decisions.abstain.bestRejectedAlternative?.candidateId, "bad-quota");
+	assert.match(recAbstain.decisions.abstain.bestRejectedAlternative?.reason ?? "", /Denied/);
+	assert.ok(recAbstain.decisions.abstain.missingData.length > 0);
 });

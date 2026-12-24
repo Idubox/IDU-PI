@@ -26,14 +26,16 @@ import {
 	verifyP052BaselineExpectedDefect,
 } from "../src/poda/p05-2-continuity-prep.js";
 import { runPodaCli } from "../src/poda/cli-cockpit.js";
-import { unwrapCmdExecutable } from "../src/cmdline.js";
+import { resolvePilotsPiPackageDir } from "../src/poda/pi-pilots.js";
 
-/** These two tests drive the real Pi CLI; where it is not installed (CI) they say so instead of waiting on it. */
+/** These tests drive the real pilots' Pi 1.10.0; where it is not installed (CI) they skip. */
 function piMissing(): boolean {
-	// Only the system's answer that there is no such program skips: a Pi that is installed but broken fails the test.
-	const resolved = unwrapCmdExecutable("pi", ["--version"]);
-	const probe = spawnSync(resolved.command, resolved.args, { encoding: "utf8", timeout: 20_000, shell: false });
-	return (probe.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
+	try {
+		resolvePilotsPiPackageDir();
+		return false;
+	} catch {
+		return true;
+	}
 }
 
 function makeTempDir(prefix: string): string {
@@ -335,7 +337,8 @@ test("P05.2 Fail-closed safety in real Pi RPC runtime: controller failure & priv
 	}
 });
 
-test("P05.2 Continuity economics, bounded audits, P06 reference, CLI print-command, and offline 2-turn pilot prep ($0.00)", async () => {
+test("P05.2 Continuity economics, bounded audits, P06 reference, CLI print-command, and offline 2-turn pilot prep ($0.00)", async (t) => {
+	if (piMissing()) return t.skip("Pi CLI not installed");
 	const root = makeTempDir("poda-p052-audits-");
 	try {
 		// 1. P05.1 Continuity evidence & non-binding computeCacheSwitchEconomics

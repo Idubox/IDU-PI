@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
-import { chooseAvailableSlot, quotaProblem, type SlotProblem } from "../src/slot-availability.js";
+import { chooseAvailableSlot, quotaProblem, slotProblem, type SlotProblem } from "../src/slot-availability.js";
 import { readHarnessQuota, type QuotaSource } from "../src/quota.js";
 import type { IduProfile, QuotaSnapshot } from "../src/types.js";
 
@@ -61,6 +61,14 @@ test("the check reads only the accounts that answer for free, and keeps the last
 		const broken = [source("commandcode", { ...reading("commandcode", {}), unknownReason: "sin red" })];
 		assert.equal((await readHarnessQuota("commandcode", { cachePath, now: NOW + 3_600_000, sources: broken }))?.meters.plan.windows.week.remainingPercent, 40);
 		assert.equal(await readHarnessQuota("opencode", { cachePath, now: NOW, sources }), null);
+
+		// Claude answers over HTTPS, and only so: its other way starts the CLI.
+		let free: QuotaSnapshot | null = null;
+		const claude: QuotaSource = { ...source("claude", reading("claude", { plan: [99, at(40)] })), readFree: async () => free };
+		assert.equal(await readHarnessQuota("claude", { cachePath, now: NOW, sources: [claude] }), null);
+		free = reading("claude", { plan: [0, at(40)] });
+		assert.equal((await readHarnessQuota("claude", { cachePath, now: NOW, sources: [claude] }))?.meters.plan.windows.week.remainingPercent, 0);
+		assert.equal(asked.includes("claude"), false);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -92,6 +100,16 @@ test("a blocked slot hands its run to the next one of the same role that may see
 	assert.match(none.refusal!, /audit-5 sin cuota.*--no-rules/);
 	const last = await choose(profiles, "audit-5", { "audit-5": false, "audit-4": false, "audit-6": true });
 	assert.deepEqual([last.profileName, last.fallback, last.refusal], ["audit-5", undefined, undefined], "nobody is better, so it goes ahead");
+});
+
+test("a paused slot takes no work, its run goes to the next one, and it comes back as it was", async () => {
+	const paused = { ...GEMINI, paused: "no contesta" };
+	const unread = async () => null;
+	assert.deepEqual(await slotProblem("audit-2", paused, () => undefined, unread), { reason: "en pausa: no contesta", blocks: true });
+	assert.equal(await slotProblem("audit-2", { ...paused, paused: "" }, () => undefined, unread), null);
+	const profiles = { "audit-2": paused, "audit-3": GEMINI };
+	const choice = await chooseAvailableSlot({ profiles, profileName: "audit-2", problemOf: (name, profile) => slotProblem(name, profile, () => undefined, unread) });
+	assert.deepEqual([choice.profileName, choice.fallback], ["audit-3", "audit-2 → audit-3: en pausa: no contesta"]);
 });
 
 test("a misspelled slot is skipped and does not cancel the change for the rest of the fleet", async () => {
@@ -146,8 +164,14 @@ test("delegate leaves a spent account before starting it, and says so", () => {
 		const [record] = records();
 		assert.deepEqual([record.request.profile, record.profile.model, /^audit-5 → audit-1/.test(record.fallback), /-audit-1-/.test(record.runId)], ["audit-1", GEMINI.model, true, true]);
 
-		assert.doesNotMatch(run("--session", "mia"), /audit-5 → audit-1/, "a session stays with its CLI");
-		assert.doesNotMatch(run("--no-rules"), /audit-5 → audit-1/);
+		const before = records().length;
+		for (const how of [["--session", "mia"], ["--parent", "otra"]]) {
+			const said = run(...how);
+			assert.match(said, /Sin agente disponible: la cuenta opencode-go:default está bloqueada.*solo puede seguir en "audit-5"/, `${how[0]}: nobody takes its place, and it does not start spent`);
+			assert.doesNotMatch(said, /audit-5 → audit-1/, "a session stays with its CLI");
+		}
+		assert.equal(records().length, before, "refused before anything is written");
+		assert.doesNotMatch(run("--session", "mia", "--no-rules"), /Sin agente disponible|audit-5 → audit-1/, "the user may still insist");
 	} finally {
 		rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
 	}

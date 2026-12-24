@@ -51,6 +51,7 @@ import { resolveEffectiveFleet } from "./fleets.js";
 import { readChangelog } from "./changelog.js";
 import { packageRoot, readPackageVersion } from "./version.js";
 import { ackPendingAction, collectDoctorReport, defaultDoctorDeps, defaultDoctorStatePath, findOnPath, formatDoctorReport, runCommand, type ToolName } from "./doctor.js";
+import { checkCliCapabilities, failedChecks, formatCapabilityReport, LOCAL_CHECK_CLIS, localCheckSupported, saveCapabilityReport } from "./cli-capabilities.js";
 import { collectInventory, defaultInventoryDeps, formatInventory, readReleaseNotes } from "./inventory.js";
 import { defaultPreviewDeps, formatPreview, previewUpdate, readLessons } from "./update-preview.js";
 import { formatUpdateSteps, runUpdate, UPDATE_TARGETS, type UpdateTarget } from "./update.js";
@@ -258,6 +259,25 @@ async function main(): Promise<void> {
 		}
 
 		case "updates": {
+			const checkIdx = args.indexOf("--check");
+			if (checkIdx !== -1) {
+				const asked = args.slice(checkIdx + 1).filter((arg) => !arg.startsWith("--"));
+				const unknown = asked.filter((name) => !localCheckSupported(name));
+				if (unknown.length) {
+					console.error(`No local check for ${unknown.join(", ")}. Usage: idu-pi updates --check [${LOCAL_CHECK_CLIS.join("|")} ...] [--json]`);
+					process.exit(1);
+				}
+				const reports = [];
+				for (const name of asked.length ? asked : LOCAL_CHECK_CLIS.filter((cli) => findOnPath(cli) !== null)) {
+					const report = await checkCliCapabilities(name);
+					saveCapabilityReport(report);
+					reports.push(report);
+					if (!args.includes("--json")) console.log(formatCapabilityReport(report));
+				}
+				if (args.includes("--json")) console.log(JSON.stringify({ reports }, null, 2));
+				if (reports.some((report) => failedChecks(report).length > 0)) process.exitCode = 1;
+				break;
+			}
 			const inventoryDeps = defaultInventoryDeps();
 			const items = await collectInventory(inventoryDeps, { offline: args.includes("--offline") });
 			if (args.includes("--lessons")) {
@@ -296,7 +316,7 @@ async function main(): Promise<void> {
 			}
 			const all = args.includes("--all");
 			if (args.includes("--json")) {
-				const shown = all ? items : items.filter((i) => i.updateAvailable === true || i.status === "broken");
+				const shown = all ? items : items.filter((i) => i.updateAvailable === true || i.status === "broken" || i.capability?.state === "not-operational");
 				console.log(JSON.stringify({ items: shown, tracked: items.length }, null, 2));
 			} else {
 				console.log(formatInventory(items, { all }));
@@ -774,7 +794,7 @@ async function main(): Promise<void> {
 						"  --reserve-5h <n>      Reserva minima de cuota 5h en pp (default: 20)",
 						"  --reserve-week <n>    Reserva minima de cuota semanal en pp (default: 25)",
 						"  --min-quality <0..1>  Umbral minimo de calidad verificada (default: 0.6)",
-						"  --fail-closed-quota   Bloquear cuentas de suscripcion con cuota desconocida",
+						"  --fail-closed-quota   Rechazar las rutas con cuota desconocida",
 						"  --json                Salida estructurada JSON",
 					].join("\n"),
 				);
@@ -858,10 +878,13 @@ async function main(): Promise<void> {
 				if (rec.warnings.length > 0) {
 					console.log(`Warnings:\n${rec.warnings.map((w) => `  - ${w}`).join("\n")}`);
 				}
+				console.log(
+					`Decisions: delegateVsDirect=${rec.decisions.delegateVsDirect.choice} target=${rec.decisions.target.candidateId ?? "none"} audit=${rec.decisions.audit.recommended ? "worth considering" : "not indicated"} (advice only) abstain=${rec.decisions.abstain.mustAbstain}`,
+				);
 				console.log("Alternatives:");
 				for (const alt of rec.alternatives) {
 					const status = alt.eligible
-						? `eligible score=${alt.score}`
+						? `eligible score=${alt.score ?? "N/D"}`
 						: `DENIED (${alt.violations.map((v) => v.code).join(", ")})`;
 					console.log(
 						`  - ${alt.candidateId} [${alt.routeClass}/${alt.mechanism}]: ${status} | metered=${alt.effectiveMeteredCostUsd ?? "N/D"} apiEq=${alt.effectiveApiEquivalentUsd ?? "N/D"} n=${alt.qualityStats.sampleSize} (${alt.qualityStats.confidenceGrade})`,
@@ -877,16 +900,16 @@ async function main(): Promise<void> {
 					[
 						"Uso: idu-pi replay [opciones]",
 						"",
-						"Replay offline reproducible (T01/T02/T02b separados de fixtures sinteticos). Cero llamadas a LLM.",
+						"Replay offline reproducible (T01/T02/T02b separados de fixtures sinteticos; local no forma parte de all). Cero llamadas a LLM.",
 						"",
 						"Opciones:",
-						"  --dataset <all|experimental|synthetic>  Subconjunto a evaluar (default: all)",
+						"  --dataset <all|experimental|synthetic|local>  Subconjunto a evaluar (default: all; local lee en solo lectura el log PODA)",
 						"  --experience <file.jsonl>               Registros externos de experiencia para analisis sustractivo",
 						"  --budget-usd <n>                        Tope duro de gasto monetario metrado (USD)",
 						"  --reserve-5h <n>                        Reserva minima de cuota 5h en pp (default: 20)",
 						"  --reserve-week <n>                      Reserva minima de cuota semanal en pp (default: 25)",
 						"  --min-quality <0..1>                    Umbral minimo de calidad verificada (default: 0.6)",
-						"  --fail-closed-quota                     Bloquear cuentas de suscripcion con cuota desconocida",
+						"  --fail-closed-quota                     Rechazar las rutas con cuota desconocida",
 						"  --json                                  Salida estructurada JSON",
 					].join("\n"),
 				);
@@ -910,8 +933,8 @@ async function main(): Promise<void> {
 			};
 
 			const rawDataset = getFlag("--dataset") ?? "all";
-			if (rawDataset !== "all" && rawDataset !== "experimental" && rawDataset !== "synthetic") {
-				console.error(`Error: --dataset debe ser all | experimental | synthetic (recibido: ${rawDataset}).`);
+			if (rawDataset !== "all" && rawDataset !== "experimental" && rawDataset !== "synthetic" && rawDataset !== "local") {
+				console.error(`Error: --dataset debe ser all | experimental | synthetic | local (recibido: ${rawDataset}).`);
 				process.exit(1);
 			}
 			const experiencePath = getFlag("--experience");
@@ -2048,6 +2071,7 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi --version, -V [--json]              Print the idu-pi version");
 	out("  idu-pi doctor [--json] [--offline] [--no-compat]  Installed tools (path, version, source, latest, pending restarts) and compatibility");
 	out("  idu-pi updates --preview <id|name> [--json]  Installs the new version in a temp folder and checks every flag idu-pi passes; verdict compatible|review, saved as a lesson");
+	out("  idu-pi updates --check [cli ...] [--json]  Tries the installed CLIs whole against a provider on this PC (flags, events, counts, tools, sessions, isolation); no model calls");
 	out("  idu-pi updates --lessons [--json]  Previous previews: what each update changed for idu-pi");
 	out("  idu-pi updates --notes <id|name> [--json]  Release notes between the installed and the latest version of one item");
 	out("  idu-pi updates [--all] [--json] [--offline]  Newer versions of everything the CLIs and MCP servers depend on (family, npm CLIs, MCP servers, anchored apps); current items stay hidden");

@@ -3,10 +3,11 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
+import { findPiMcpAdapterPath } from "./cmdline.js";
 import { getIduHome } from "./config-defaults.js";
 import { canonicalHarnessName } from "./session-policy.js";
 import { linkDirWithoutReading, linkFileWithoutReading } from "./poda/terminal/clean-clis.js";
-import { ENGRAM_READ_ONLY_TOOLS_CSV } from "./worker-memory.js";
+import { ENGRAM_READ_ONLY_TOOLS_CSV, ENGRAM_WRITE_TOOLS } from "./worker-memory.js";
 import type { WorkerCapsuleManifest } from "./types.js";
 
 /** MCP server names that must never be exposed inside a delegated worker capsule. */
@@ -57,6 +58,8 @@ export interface PrepareWorkerCapsuleOptions {
 	preserveForResume?: boolean;
 	/** Isolate OpenCode `XDG_DATA_HOME` & `OPENCODE_DB` inside capsule dir so host `auth.json`/`opencode.db` are bypassed. */
 	isolateOpenCodeDataHome?: boolean;
+	/** Profile is read-only: deny every tool that writes or runs commands (currently OpenCode). */
+	readOnly?: boolean;
 	/** Isolate Pi `PI_CODING_AGENT_DIR` inside capsule dir (minimal `settings.json` + sanitized `models.json`, zero `auth.json`/`mcp.json`/`AGENTS.md`). */
 	isolatePiAgentDir?: boolean;
 	/** Dedicated authorized Pi `--session-dir` / `PI_CODING_AGENT_SESSION_DIR` kept separate from temporary `PI_CODING_AGENT_DIR` capsule. */
@@ -78,6 +81,14 @@ export interface PrepareWorkerCapsuleOptions {
 			maxTokens?: number;
 		}>;
 	};
+}
+
+function isCommandCodeUrl(url: string): boolean {
+	try {
+		return new URL(url).hostname === "api.commandcode.ai";
+	} catch {
+		return false;
+	}
 }
 
 export interface PreparedWorkerCapsule {
@@ -205,6 +216,65 @@ function findCaseInsensitiveKey(
 	if (Object.prototype.hasOwnProperty.call(map, target)) return target;
 	const lower = target.toLowerCase();
 	return Object.keys(map).find((k) => k.toLowerCase() === lower);
+}
+
+const OPENCODE_READ_TOOLS = ["read", "glob", "grep", "list"] as const;
+
+/**
+ * OpenCode checks each command of a line apart, so these match the command that runs, not one that only mentions it (`grep taskkill`).
+ * The shell's own `kill` stays: with `kill $!` or `kill %1` a worker ends the server that it started. What it leaves, PODA ends.
+ */
+export const OPENCODE_SHELL_PROCESS_KILL_DENY_RULES: readonly { action: string; resource: string; effect: "deny" }[] = [
+	{ action: "shell", resource: "taskkill*", effect: "deny" },
+	{ action: "shell", resource: "stop-process*", effect: "deny" },
+	{ action: "shell", resource: "pkill*", effect: "deny" },
+	{ action: "shell", resource: "killall*", effect: "deny" },
+	{ action: "shell", resource: "tskill*", effect: "deny" },
+	{ action: "shell", resource: "wmic*delete*", effect: "deny" },
+	{ action: "shell", resource: "wmic*terminate*", effect: "deny" },
+];
+
+/**
+ * Deny-by-default permission map for a read-only OpenCode worker. OpenCode
+ * evaluates the last matching rule, so read tools and handed-over MCP servers
+ * are allowed after the default deny, and Engram writes stay denied last.
+ */
+function openCodeReadOnlyPermission(serverNames: readonly string[], allowEngramWrite: boolean): Record<string, string> {
+	const permission: Record<string, string> = {
+		"*": "deny",
+		edit: "deny",
+		write: "deny",
+		patch: "deny",
+		apply_patch: "deny",
+		multiedit: "deny",
+		bash: "deny",
+		shell: "deny",
+		execute: "deny",
+		subagent: "deny",
+		task: "deny",
+		webfetch: "deny",
+		websearch: "deny",
+		skill: "deny",
+		question: "deny",
+	};
+	for (const tool of OPENCODE_READ_TOOLS) permission[tool] = "allow";
+	for (const name of serverNames) permission[`${name}_*`] = "allow";
+	if (!allowEngramWrite && serverNames.some((name) => name.toLowerCase() === "engram")) {
+		for (const tool of ENGRAM_WRITE_TOOLS) permission[`engram_${tool}`] = "deny";
+	}
+	return permission;
+}
+
+/**
+ * What makes a read-only OpenCode worker unable to write, with or without a capsule: the content loads after the config of
+ * the user, and that of the project, which could redefine the agent, is not loaded.
+ */
+export function openCodeReadOnlyEnv(serverNames: readonly string[], allowEngramWrite: boolean): Record<string, string> {
+	const permission = openCodeReadOnlyPermission(serverNames, allowEngramWrite);
+	return {
+		OPENCODE_DISABLE_PROJECT_CONFIG: "1",
+		OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission, agent: { build: { permission } } }),
+	};
 }
 
 function isEngramName(name: string): boolean {
@@ -1237,9 +1307,18 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 				GENTLE_PI_AUTONOMOUS_MODE: "1",
 				GENTLE_PI_NO_SKILL_REGISTRY: "1",
 				GENTLE_SHELL_NO_AUTO_SETUP: "1",
+				// The adapter keeps normal file merge behavior with --mcp-config; exclusive mode reads only that file.
+				PI_MCP_CONFIG_MODE: "exclusive",
 			};
 
 			const piResiduals: string[] = [];
+			const piMcpAdapterAvailable = findPiMcpAdapterPath(homeDir) !== null;
+			if (mcpConfigPath && !piMcpAdapterAvailable) {
+				const names = Object.keys(selectedServers);
+				piResiduals.push(
+					`pi-mcp-adapter is not installed under ${join(homeDir, ".pi", "agent")}; ${harness} starts with --no-mcp without ${names.length ? names.join(", ") : "capsule MCP servers"}.`,
+				);
+			}
 			let isolatedPiAgentDir: string | undefined;
 			if (options.isolatePiAgentDir) {
 				if (!capsuleDir) capsuleDir = createCapsuleDir(iduHome, options.runId);
@@ -1269,6 +1348,8 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 						baseUrl: pCfg.baseUrl,
 						api: pCfg.api,
 						apiKey: `$${pCfg.apiKeyEnvVar}`,
+						// Command Code answers 400 session_id_required without a session header since 2026-12-23; Pi sends its own only when told to.
+						...(isCommandCodeUrl(pCfg.baseUrl) ? { compat: { sendSessionAffinityHeaders: true } } : {}),
 						models: pCfg.models,
 					};
 				}
@@ -1333,8 +1414,9 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 					...(options.isolatePiAgentDir ? ["--no-prompt-templates", "--no-themes", "--no-approve", "--agent-dir"] : []),
 					...(options.piSessionDir ? ["--session-dir"] : []),
 					"--no-context-files",
-					mcpConfigPath ? "--mcp-config" : "--no-mcp",
-				],
+					mcpConfigPath && piMcpAdapterAvailable ? "-e" : "",
+					mcpConfigPath && piMcpAdapterAvailable ? "--mcp-config" : "--no-mcp",
+				].filter(Boolean),
 				mcpServers: selectedServers,
 				...(options.isolatePiAgentDir ? { isolatedPiAgentDir: Boolean(isolatedPiAgentDir) } : {}),
 				...(options.piSessionDir ? { piSessionDirConfigured: true } : {}),
@@ -1438,6 +1520,19 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 				sanitized.mcp = { servers: selectedServers };
 			}
 
+			const readOnlyPermission = options.readOnly ? openCodeReadOnlyPermission(Object.keys(selectedServers), allowEngramWrite) : null;
+			if (readOnlyPermission) {
+				// Overwrite any permission/agent key copied from the user's global config.
+				sanitized.permission = readOnlyPermission;
+				sanitized.agent = { build: { permission: readOnlyPermission } };
+			} else {
+				// Append after the user's rules (last matching wins); a user `permissions` array or legacy `permission` is left intact.
+				const existing = sanitized.permissions;
+				if (existing === undefined || Array.isArray(existing)) {
+					sanitized.permissions = [...(Array.isArray(existing) ? existing : []), ...OPENCODE_SHELL_PROCESS_KILL_DENY_RULES];
+				}
+			}
+
 			const isolatedCfgPath = join(ocCfgDir, "opencode.json");
 			writeFileSync(isolatedCfgPath, JSON.stringify(sanitized, null, 2), "utf8");
 
@@ -1462,11 +1557,12 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 				OPENCODE_DB: isolateDataHome
 					? join(isolatedOpenCodeDataDir, "opencode.db")
 					: join(homeDir, ".local", "share", "opencode", "opencode.db"),
+				...(options.readOnly ? openCodeReadOnlyEnv(Object.keys(selectedServers), allowEngramWrite) : {}),
 			};
 			const configHash = computeConfigHash({
 				harness,
 				mode,
-				flags: ["--standalone", "--agent", "build"],
+				flags: ["--standalone", "--agent", "build", ...(options.readOnly ? ["read-only"] : [])],
 				sanitized,
 			});
 

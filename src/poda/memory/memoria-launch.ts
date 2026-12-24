@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getIduHome } from "../../config-defaults.js";
+import { podaLearningDir } from "../learning-dir.js";
 
 export const MEMORIA_SERVER = "memoria";
 
@@ -19,7 +20,7 @@ export const MEMORIA_PI_TOOLS = [...MEMORIA_TOOL_NAMES, ...MEMORIA_TOOL_NAMES.ma
 const MEMORIA_SCRIPT = fileURLToPath(new URL("./memoria-server.js", import.meta.url));
 
 export function memoriaPath(iduHome: string = getIduHome()): string {
-	return join(iduHome, "poda", "memoria.db");
+	return join(podaLearningDir(iduHome), "memoria.db");
 }
 
 export function engramPath(homeDir: string = homedir()): string {

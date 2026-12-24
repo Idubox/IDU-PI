@@ -71,20 +71,22 @@ export function killProcessTree(child: ChildProcess | number, reason = "terminat
 	if (!pid) return;
 
 	if (process.platform === "win32") {
-		// Reliable process tree termination on Windows (cmd.exe wrapper + child processes)
+		// Only the root is ended here: descendants need their birth times checked, which the checked path in process-kill.ts does.
+		if (typeof child !== "number") {
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				// best effort
+			}
+			return;
+		}
 		try {
-			execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+			execFileSync("taskkill", ["/PID", String(pid), "/F"], {
 				stdio: "ignore",
 				windowsHide: true,
 			});
 		} catch {
-			if (typeof child !== "number") {
-				try {
-					child.kill("SIGKILL");
-				} catch {
-					// best effort
-				}
-			}
+			// best effort
 		}
 		return;
 	}

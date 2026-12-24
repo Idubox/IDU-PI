@@ -10,6 +10,7 @@ import { DEFAULT_CONFIG } from "../src/config-defaults.js";
 import { buildWorkerSpawnEnv, cleanupFiles } from "../src/runner.js";
 import {
 	cleanupWorkerCapsule,
+	openCodeReadOnlyEnv,
 	parseCodexMcpEntries,
 	prepareWorkerCapsule,
 	sweepStaleCapsules,
@@ -32,6 +33,30 @@ function makeSandbox(): { root: string; homeDir: string; iduHome: string; cleanu
 		cleanup: () => rmSync(root, { recursive: true, force: true }),
 	};
 }
+
+test("the isolated Pi copy asks for session headers with Command Code, and only with it", () => {
+	const sb = makeSandbox();
+	try {
+		const providerIn = (runId: string, baseUrl: string): Record<string, unknown> => {
+			const capsule = prepareWorkerCapsule({
+				harness: "pi",
+				runId,
+				homeDir: sb.homeDir,
+				iduHome: sb.iduHome,
+				isolatePiAgentDir: true,
+				piAgentProviderConfig: { providerId: "seller", baseUrl, api: "openai-completions", apiKeyEnvVar: "SELLER_KEY", models: [{ id: "m" }] },
+			});
+			const dir = capsule.envOverrides.PI_CODING_AGENT_DIR;
+			assert.ok(dir);
+			return JSON.parse(readFileSync(join(dir, "models.json"), "utf8")).providers.seller;
+		};
+		assert.deepEqual(providerIn("run-pi-cc", "https://api.commandcode.ai/provider/v1").compat, { sendSessionAffinityHeaders: true });
+		assert.equal("compat" in providerIn("run-pi-other", "https://api.commandcode.ai.example.com/v1"), false);
+		assert.equal("compat" in providerIn("run-pi-bad", "not a url"), false);
+	} finally {
+		sb.cleanup();
+	}
+});
 
 test("Codex stock capsule (S0 and S1): --ignore-user-config, selective -c MCP, strips idu-pi, enforces read-only engram", () => {
 	const sb = makeSandbox();
@@ -86,7 +111,9 @@ test("Codex stock capsule (S0 and S1): --ignore-user-config, selective -c MCP, s
 			capsuleCodexMcpOverrides: s0.codexMcpOverrides,
 		});
 		assert.ok(s0Built.args.includes("--ignore-user-config"));
-		assert.ok(!s0Built.args.includes("-c"));
+		assert.equal(s0Built.args.some((arg) => arg.startsWith("mcp_servers.")), false, "S0 injects no MCP");
+		assert.ok(s0Built.args.includes('approval_policy="never"'), "read-only Codex keeps approval off");
+		assert.ok(s0Built.args.includes('windows.sandbox="mxc"') === (process.platform === "win32"));
 
 		// S1: request codegraph + engram + idu-pi (idu-pi must be stripped!)
 		const s1 = prepareWorkerCapsule({
@@ -197,7 +224,35 @@ test("Claude stock capsule (S0 and S1): preserves OAuth (never --bare), uses --s
 	}
 });
 
-test("Pi and Gentle Shell stock capsule: S0 passes --no-mcp, S1 passes --mcp-config without --no-mcp", () => {
+test("A resumed session keeps the isolation of a new one, in S0 and in S1", () => {
+	const sb = makeSandbox();
+	try {
+		const servers = { "idu-pi": { command: "node", args: ["mcp-server.js"] }, codegraph: { command: "codegraph", args: ["serve", "--mcp"] } };
+		mkdirSync(join(sb.homeDir, ".codex"), { recursive: true });
+		writeFileSync(join(sb.homeDir, ".codex", "config.toml"), '[mcp_servers.codegraph]\ncommand = "codegraph"\nargs = ["serve", "--mcp"]\n');
+		writeFileSync(join(sb.homeDir, ".claude.json"), JSON.stringify({ mcpServers: servers }));
+		mkdirSync(join(sb.homeDir, ".pi", "agent"), { recursive: true });
+		writeFileSync(join(sb.homeDir, ".pi", "agent", "mcp.json"), JSON.stringify({ mcpServers: servers }));
+		const sessionId = "123e4567-e89b-42d3-a456-426614174000";
+		const isolates = (arg: string): boolean => /^--(ignore-user-config|strict-mcp-config|disable-slash-commands|mcp-config|safe-mode|no-)/.test(arg) || arg.startsWith("mcp_servers.");
+		for (const harness of ["codex", "claude", "pi", "commandcode"]) {
+			for (const allowedMcps of [[], ["codegraph", "idu-pi"]]) {
+				const built = [false, true].map((isResumed) => {
+					const capsule = prepareWorkerCapsule({ harness, runId: ["run", harness, allowedMcps.length, isResumed].join("-"), allowedMcps, homeDir: sb.homeDir, iduHome: sb.iduHome });
+					assert.equal(capsule.manifest.resolvedMcps.includes("idu-pi"), false, harness + ": no orchestrator inside an agent");
+					const { args } = buildWorkerArgs({ harness, model: "m", permissions: "read-only" }, "go on", [], DEFAULT_CONFIG, { sessionId, isResumed, stock: true, allowEngramWrite: false, homeDir: sb.homeDir, capsuleCodexMcpOverrides: capsule.codexMcpOverrides, capsuleMcpConfigPath: capsule.mcpConfigPath });
+					return args.filter(isolates);
+				});
+				assert.ok(built[0]!.length > 0, harness + ": isolated when new");
+				assert.deepEqual(built[1], built[0], harness + ": the same when resumed");
+			}
+		}
+	} finally {
+		sb.cleanup();
+	}
+});
+
+test("Pi and Gentle Shell capsule with adapter: S0 passes --no-mcp, S1 passes -e <adapter> and --mcp-config", () => {
 	const sb = makeSandbox();
 	try {
 		mkdirSync(join(sb.homeDir, ".pi", "agent"), { recursive: true });
@@ -212,6 +267,9 @@ test("Pi and Gentle Shell stock capsule: S0 passes --no-mcp, S1 passes --mcp-con
 			}),
 			"utf8",
 		);
+		const adapterPath = join(sb.homeDir, ".pi", "agent", "npm", "node_modules", "pi-mcp-adapter", "index.ts");
+		mkdirSync(dirname(adapterPath), { recursive: true });
+		writeFileSync(adapterPath, "// fake pi-mcp-adapter entry\n", "utf8");
 
 		const profile: IduProfile = { harness: "pi", model: "deepseek-v4-flash", permissions: "read-only" };
 
@@ -225,15 +283,18 @@ test("Pi and Gentle Shell stock capsule: S0 passes --no-mcp, S1 passes --mcp-con
 		assert.deepEqual(s0.manifest.residuals, []);
 		assert.equal(s0.envOverrides.GENTLE_PI_NO_SKILL_REGISTRY, "1");
 		assert.equal(s0.envOverrides.GENTLE_SHELL_NO_AUTO_SETUP, "1");
+		assert.equal(s0.envOverrides.PI_MCP_CONFIG_MODE, "exclusive");
 		const s0Built = buildWorkerArgs(profile, "scan", [], DEFAULT_CONFIG, {
 			stock: true,
 			allowEngramWrite: false,
+			homeDir: sb.homeDir,
 		});
 		assert.ok(s0Built.args.includes("--no-extensions"));
 		assert.ok(s0Built.args.includes("--no-skills"));
 		assert.ok(s0Built.args.includes("--no-context-files"));
 		assert.ok(s0Built.args.includes("--no-mcp"));
 		assert.ok(!s0Built.args.includes("--mcp-config"));
+		assert.ok(!s0Built.args.includes("-e"));
 
 		const s1 = prepareWorkerCapsule({
 			harness: "gentle-shell",
@@ -250,13 +311,92 @@ test("Pi and Gentle Shell stock capsule: S0 passes --no-mcp, S1 passes --mcp-con
 		const s1Built = buildWorkerArgs(gsProfile, "scan", [], DEFAULT_CONFIG, {
 			stock: true,
 			allowEngramWrite: false,
+			homeDir: sb.homeDir,
 			capsuleMcpConfigPath: s1.mcpConfigPath,
 		});
 		assert.ok(s1Built.args.includes("--no-extensions"));
 		assert.ok(s1Built.args.includes("--no-skills"));
 		assert.ok(s1Built.args.includes("--no-context-files"));
+		const extIdx = s1Built.args.indexOf("-e");
+		assert.ok(extIdx !== -1 && s1Built.args[extIdx + 1] === adapterPath, "adapter must load explicitly");
 		assert.ok(s1Built.args.includes("--mcp-config"));
+		assert.ok(s1Built.args.includes(s1.mcpConfigPath!));
 		assert.ok(!s1Built.args.includes("--no-mcp"));
+
+		// Non-stock branch (readOnlyEngramMcpPath): same rule when the adapter is installed.
+		const nonStock = buildWorkerArgs(profile, "scan", [], DEFAULT_CONFIG, {
+			homeDir: sb.homeDir,
+			readOnlyEngramMcpPath: s1.mcpConfigPath,
+		});
+		const nonStockIdx = nonStock.args.indexOf("-e");
+		assert.ok(nonStockIdx !== -1 && nonStock.args[nonStockIdx + 1] === adapterPath);
+		assert.ok(nonStock.args.includes("--mcp-config"));
+		assert.ok(nonStock.args.includes(s1.mcpConfigPath!));
+		assert.ok(!nonStock.args.includes("--no-mcp"));
+	} finally {
+		sb.cleanup();
+	}
+});
+
+test("Pi and Gentle Shell capsule without adapter: passes --no-mcp and never --mcp-config, and notes it", () => {
+	const sb = makeSandbox();
+	try {
+		mkdirSync(join(sb.homeDir, ".pi", "agent"), { recursive: true });
+		writeFileSync(
+			join(sb.homeDir, ".pi", "agent", "mcp.json"),
+			JSON.stringify({
+				mcpServers: {
+					codegraph: { command: "codegraph", args: ["serve", "--mcp"] },
+				},
+			}),
+			"utf8",
+		);
+
+		for (const harness of ["pi", "gentle-shell"] as const) {
+			const s1 = prepareWorkerCapsule({
+				harness,
+				runId: `run-${harness}-no-adapter-s1`,
+				allowedMcps: ["codegraph"],
+				homeDir: sb.homeDir,
+				iduHome: sb.iduHome,
+			});
+			assert.ok(s1.mcpConfigPath && existsSync(s1.mcpConfigPath));
+			assert.deepEqual(s1.manifest.resolvedMcps, ["codegraph"]);
+			assert.ok(
+				s1.manifest.residuals.some((r) => r.includes("pi-mcp-adapter is not installed")),
+				"a short note records that the capsule MCPs were not handed over",
+			);
+
+			const profile: IduProfile = { harness, model: "deepseek-v4-flash", permissions: "read-only" };
+			const built = buildWorkerArgs(profile, "scan", [], DEFAULT_CONFIG, {
+				stock: true,
+				allowEngramWrite: false,
+				homeDir: sb.homeDir,
+				capsuleMcpConfigPath: s1.mcpConfigPath,
+			});
+			assert.ok(built.args.includes("--no-mcp"), `${harness} must start without MCP`);
+			assert.ok(!built.args.includes("--mcp-config"), `${harness} must never pass --mcp-config without adapter`);
+			assert.ok(!built.args.includes("-e"), `${harness} must not pass a missing adapter`);
+
+			// No config at all: always --no-mcp, whether or not an adapter exists.
+			const s0Built = buildWorkerArgs(profile, "scan", [], DEFAULT_CONFIG, {
+				stock: true,
+				allowEngramWrite: false,
+				homeDir: sb.homeDir,
+			});
+			assert.ok(s0Built.args.includes("--no-mcp"));
+			assert.ok(!s0Built.args.includes("--mcp-config"));
+			assert.ok(!s0Built.args.includes("-e"));
+
+			// Non-stock branch without adapter: same rule, never --mcp-config.
+			const nonStock = buildWorkerArgs(profile, "scan", [], DEFAULT_CONFIG, {
+				homeDir: sb.homeDir,
+				readOnlyEngramMcpPath: s1.mcpConfigPath,
+			});
+			assert.ok(nonStock.args.includes("--no-mcp"));
+			assert.ok(!nonStock.args.includes("--mcp-config"));
+			assert.ok(!nonStock.args.includes("-e"));
+		}
 	} finally {
 		sb.cleanup();
 	}
@@ -352,6 +492,106 @@ test("OpenCode stock capsule: isolates config/plugins/MCPs, preserves real OPENC
 		assert.equal(s1Cfg.mcp.servers.codegraph.disabled, undefined);
 		assert.equal(s1Cfg.mcp.servers.codegraph.enabled, true);
 		assert.deepEqual(s1Cfg.mcp.servers.engram.command, ["engram", "mcp", `--tools=${ENGRAM_READ_ONLY_TOOLS_CSV}`]);
+	} finally {
+		sb.cleanup();
+	}
+});
+
+test("OpenCode read-only capsule denies writing and overrides the user's permission; writing keeps it", () => {
+	const sb = makeSandbox();
+	try {
+		const ocCfgDir = join(sb.homeDir, ".config", "opencode");
+		mkdirSync(ocCfgDir, { recursive: true });
+		const userPermission = { "*": "allow", edit: "allow", bash: "allow" };
+		const userMcps = {
+			servers: {
+				codegraph: { type: "local", command: ["codegraph", "serve", "--mcp"] },
+				engram: { type: "local", command: ["engram", "mcp", "--tools=agent"] },
+			},
+		};
+		writeFileSync(join(ocCfgDir, "opencode.json"), JSON.stringify({ permission: userPermission, provider: { nan: { name: "NaN" } }, mcp: userMcps }), "utf8");
+
+		const writing = prepareWorkerCapsule({ harness: "opencode", runId: "run-oc-writing", homeDir: sb.homeDir, iduHome: sb.iduHome });
+		const writingCfg = JSON.parse(readFileSync(writing.mcpConfigPath!, "utf8"));
+		assert.deepEqual(writingCfg.permission, userPermission, "the writing profile keeps the user's permission");
+		assert.equal(writing.envOverrides.OPENCODE_DISABLE_PROJECT_CONFIG, undefined);
+		assert.equal(writing.envOverrides.OPENCODE_CONFIG_CONTENT, undefined);
+
+		const readOnly = prepareWorkerCapsule({
+			harness: "opencode",
+			runId: "run-oc-readonly",
+			allowedMcps: ["codegraph", "engram"],
+			allowEngramWrite: false,
+			readOnly: true,
+			homeDir: sb.homeDir,
+			iduHome: sb.iduHome,
+		});
+		const cfg = JSON.parse(readFileSync(readOnly.mcpConfigPath!, "utf8"));
+		for (const tool of ["*", "edit", "write", "patch", "apply_patch", "multiedit", "bash", "shell", "execute", "subagent", "task", "webfetch", "websearch", "skill", "question"]) {
+			assert.equal(cfg.permission[tool], "deny", `${tool} must be denied`);
+		}
+		for (const tool of ["read", "grep", "glob", "list"]) assert.equal(cfg.permission[tool], "allow", `${tool} must be allowed`);
+		assert.equal(cfg.permission["codegraph_*"], "allow");
+		assert.equal(cfg.permission["engram_*"], "allow");
+		assert.equal(cfg.permission.engram_mem_save, "deny");
+		const keys = Object.keys(cfg.permission);
+		assert.ok(keys.indexOf("engram_*") < keys.indexOf("engram_mem_save"), "Engram writes are denied after the server allow");
+		assert.deepEqual(cfg.agent.build.permission, cfg.permission);
+		assert.equal(readOnly.envOverrides.OPENCODE_DISABLE_PROJECT_CONFIG, "1");
+		const content = JSON.parse(readOnly.envOverrides.OPENCODE_CONFIG_CONTENT);
+		assert.deepEqual(content.permission, cfg.permission);
+		assert.deepEqual(content.agent.build.permission, cfg.permission);
+
+		const spawnEnv = buildWorkerSpawnEnv(
+			{ harness: "opencode", args: ["run", "--standalone"], env: { ...readOnly.envOverrides, IDU_WORKER: "true", IDU_WORKER_ENGRAM_WRITE: "false" } },
+			{},
+			sb.homeDir,
+			sb.iduHome,
+		);
+		const merged = JSON.parse(spawnEnv.OPENCODE_CONFIG_CONTENT || "{}");
+		assert.equal(merged.permission["*"], "deny");
+		assert.equal(merged.tools.engram_mem_save, false);
+
+		// Without a capsule it is held the same way, and only Engram stays open among the user's servers.
+		const bare = JSON.parse(openCodeReadOnlyEnv(["engram"], false).OPENCODE_CONFIG_CONTENT!);
+		assert.deepEqual([bare.permission["*"], bare.permission.edit, bare.permission.shell, bare.permission["codegraph_*"]], ["deny", "deny", "deny", undefined]);
+		assert.deepEqual([bare.permission["engram_*"], bare.permission.engram_mem_save], ["allow", "deny"]);
+		assert.equal(JSON.parse(openCodeReadOnlyEnv(["engram"], true).OPENCODE_CONFIG_CONTENT!).permission.engram_mem_save, undefined);
+	} finally {
+		sb.cleanup();
+	}
+});
+
+test("OpenCode write capsule denies direct shell process-kill commands after the user's rules without changing them", () => {
+	const sb = makeSandbox();
+	try {
+		const ocCfgDir = join(sb.homeDir, ".config", "opencode");
+		mkdirSync(ocCfgDir, { recursive: true });
+		const userRules = [
+			{ action: "shell", resource: "git status *", effect: "allow" },
+			{ action: "shell", resource: "*", effect: "allow" },
+		];
+		const userPermission = { "*": "allow", bash: "allow" };
+		writeFileSync(
+			join(ocCfgDir, "opencode.json"),
+			JSON.stringify({ permission: userPermission, permissions: userRules, provider: { nan: { name: "NaN" } } }),
+			"utf8",
+		);
+		const writing = prepareWorkerCapsule({ harness: "opencode", runId: "run-oc-kill-rules", homeDir: sb.homeDir, iduHome: sb.iduHome });
+		const cfg = JSON.parse(readFileSync(writing.mcpConfigPath!, "utf8"));
+		assert.deepEqual(cfg.permission, userPermission, "the legacy permission object is untouched");
+		assert.deepEqual(cfg.permissions.slice(0, 2), userRules, "the user's rules stay first");
+		const resources = cfg.permissions.slice(2).map((rule: { resource: string; effect: string; action: string }) => [rule.action, rule.resource, rule.effect]);
+		for (const resource of ["taskkill*", "stop-process*", "pkill*", "killall*", "tskill*", "wmic*delete*", "wmic*terminate*"]) {
+			assert.ok(resources.some((rule: string[]) => rule[0] === "shell" && rule[1] === resource && rule[2] === "deny"), `${resource} must be denied`);
+		}
+		// A command that only mentions one of them, or the shell's own `kill $!`, is not what is denied.
+		const matches = (command: string) => resources.some(([, resource]: string[]) => new RegExp(`^${resource!.replace(/\*/g, ".*")}$`).test(command));
+		for (const command of ["grep -rn taskkill src", "git commit -m \"no taskkill\"", "kill $!", "kill %1"]) assert.equal(matches(command), false, command);
+		assert.equal(matches("taskkill //PID 49328 //T //F"), true);
+		const fresh = prepareWorkerCapsule({ harness: "opencode", runId: "run-oc-kill-rules-2", homeDir: join(sb.homeDir, "nobody"), iduHome: sb.iduHome });
+		const freshCfg = JSON.parse(readFileSync(fresh.mcpConfigPath!, "utf8"));
+		assert.ok(Array.isArray(freshCfg.permissions) && freshCfg.permissions.length > 0);
 	} finally {
 		sb.cleanup();
 	}
@@ -461,10 +701,20 @@ test("CommandCode reports partial isolation (fail-closed on S1) and unsupported 
 		writeFileSync(join(sb.homeDir, ".gitconfig"), "[user]\n\tname = Test\n", "utf8");
 		const ghDir = process.platform === "win32" ? join(sb.homeDir, "AppData", "Roaming", "GitHub CLI") : join(sb.homeDir, ".config", "gh");
 		mkdirSync(ghDir, { recursive: true });
-		const ocWithGitGh = prepareWorkerCapsule({ harness: "opencode", runId: "run-oc-git-gh", homeDir: sb.homeDir, iduHome: sb.iduHome });
-		assert.equal(ocWithGitGh.envOverrides.GIT_CONFIG_GLOBAL, join(sb.homeDir, ".gitconfig"));
-		assert.equal(ocWithGitGh.envOverrides.GH_CONFIG_DIR, ghDir);
-		assert.equal(ocWithGitGh.envOverrides.GIT_TERMINAL_PROMPT, "0");
+		const savedGit = [process.env.GIT_CONFIG_GLOBAL, process.env.GH_CONFIG_DIR, process.env.GIT_TERMINAL_PROMPT];
+		delete process.env.GIT_CONFIG_GLOBAL;
+		delete process.env.GH_CONFIG_DIR;
+		delete process.env.GIT_TERMINAL_PROMPT;
+		try {
+			const ocWithGitGh = prepareWorkerCapsule({ harness: "opencode", runId: "run-oc-git-gh", homeDir: sb.homeDir, iduHome: sb.iduHome });
+			assert.equal(ocWithGitGh.envOverrides.GIT_CONFIG_GLOBAL, join(sb.homeDir, ".gitconfig"));
+			assert.equal(ocWithGitGh.envOverrides.GH_CONFIG_DIR, ghDir);
+			assert.equal(ocWithGitGh.envOverrides.GIT_TERMINAL_PROMPT, "0");
+		} finally {
+			if (savedGit[0] !== undefined) process.env.GIT_CONFIG_GLOBAL = savedGit[0];
+			if (savedGit[1] !== undefined) process.env.GH_CONFIG_DIR = savedGit[1];
+			if (savedGit[2] !== undefined) process.env.GIT_TERMINAL_PROMPT = savedGit[2];
+		}
 
 		const unknown = prepareWorkerCapsule({
 			harness: "unknown-harness",

@@ -24,6 +24,7 @@ import { extractCleanSummary } from "../../summary.js";
 import { runActivity, runProgress } from "./activity.js";
 import { extractUsage } from "../../usage.js";
 import { accountInput, accountOutput, tokenAccount } from "./token-accounting.js";
+import { cachedQuotaReading, limitAccountOf, quotaReadingOf, type PodaQuotaReading } from "./limits.js";
 
 const LIVE_TOKENS_EVERY_MS = 8_000;
 /** How long the stop of a run from the screen is waited for. */
@@ -105,6 +106,8 @@ export interface PodaInfoPort {
 	quota(): Promise<readonly string[]>;
 	/** Active providers that report live quota/balance (cached 5 min, free HTTP GET only). */
 	providerQuotas?(): Promise<readonly PodaProviderQuotaSummary[]>;
+	/** Last quota reading PODA already made for an account (memory or its cache); never a new network read. */
+	quotaReading?(account: string): PodaQuotaReading | null;
 	/** The runs that this terminal, or its orchestrator, started: the owner is written in the run, not guessed from the time. Newest first. */
 	runs(terminalId: string): readonly PodaRunInfo[];
 	/** What a run has written so far, cleaned. */
@@ -319,6 +322,13 @@ export function idupiInfoPort(options: {
 	const home = options.home ?? homedir();
 	const manager = (): CrossCliProcessManager => CrossCliProcessManager.getInstance();
 	const lastGoodQuotas = new Map<string, GoodQuotaRow>();
+	const lastQuotaReadings = new Map<string, QuotaSnapshot>();
+	const rememberQuota = (snapshot: QuotaSnapshot | null | undefined): void => {
+		if (!snapshot || snapshot.unknownReason) return;
+		const account = limitAccountOf(snapshot.harness) ?? snapshot.harness;
+		const previous = lastQuotaReadings.get(account);
+		if (!previous || (Date.parse(snapshot.capturedAt) || 0) >= (Date.parse(previous.capturedAt) || 0)) lastQuotaReadings.set(account, snapshot);
+	};
 	let lastClaudeOAuthAt: number | null = null;
 	let lastClaudeAttemptOk = false;
 	const rememberGoodQuota = (key: string, summary: { readonly label: string; readonly detail: string; readonly tone: PodaProviderQuotaSummary["tone"] }, atMs: number): void => {
@@ -331,6 +341,18 @@ export function idupiInfoPort(options: {
 			return { label, detail: `${good.detail} · hace ${quotaAgeText(now - good.atMs)}`, tone: good.tone };
 		}
 		return { label, detail: "sin lectura ahora", tone: "warn" };
+	};
+	const readKeyQuotas = (): Promise<ProviderQuotaReading[]> => {
+		const keyStore = options.home ? new PodaKeyStore({ filePath: join(options.home, ".idu", "poda", "keys.json") }) : new PodaKeyStore();
+		return readProviderQuotaReadings({
+			homeDir: home,
+			fresh: false,
+			podaKeyProviders: PODA_KEY_PROVIDERS.map((entry) => entry.id),
+			readPodaKey: (provider) => {
+				const match = PODA_KEY_PROVIDERS.find((entry) => entry.id === provider);
+				return match ? keyStore.revealLater(match.id) : null;
+			},
+		});
 	};
 	const cliAccountExists = (harness: "codex" | "antigravity" | "claude"): boolean =>
 		harness === "claude" ? hasClaudeCredentials(home) : harness === "codex" ? hasCodexCredentials(home) : hasAntigravityCredentials(home);
@@ -357,6 +379,18 @@ export function idupiInfoPort(options: {
 		live.set(record.runId, { bytes, atMs: Date.now(), tokens });
 		return tokens;
 	};
+	/** Who started each run: that never changes. */
+	const runOwners = new Map<string, string>();
+	/** The runs that ended, with the moment and size of the record they were read from. */
+	const endedRuns = new Map<string, { readonly stamp: string; readonly run: PodaRunInfo }>();
+	const stampOf = (path: string): string | null => {
+		try {
+			const stat = statSync(path);
+			return `${stat.mtimeMs} ${stat.size}`;
+		} catch {
+			return null;
+		}
+	};
 	return {
 		status: async (workingDir) => {
 			const result = await manager().getCapabilities({ projectPath: workingDir });
@@ -374,23 +408,13 @@ export function idupiInfoPort(options: {
 				.map((entry) => `${entry.profile.padEnd(10)} ${entry.harness.padEnd(12)} ${String(entry.turnCount).padStart(3)} turnos · hace ${ago(entry.lastActiveAt)} · ${entry.workingDir.replace(homedir(), "~")}`),
 		quota: async () => {
 			const readCli = options.readCliQuotas ?? ((opts) => readQuotaSnapshots(opts));
-			const readProviders = options.readProviderQuotas ?? (() => {
-				const keyStore = options.home ? new PodaKeyStore({ filePath: join(options.home, ".idu", "poda", "keys.json") }) : new PodaKeyStore();
-				return readProviderQuotaReadings({
-					homeDir: home,
-					fresh: false,
-					podaKeyProviders: PODA_KEY_PROVIDERS.map((entry) => entry.id),
-					readPodaKey: (provider) => {
-						const match = PODA_KEY_PROVIDERS.find((entry) => entry.id === provider);
-						return match ? keyStore.reveal(match.id) : null;
-					},
-				});
-			});
+			const readProviders = options.readProviderQuotas ?? readKeyQuotas;
 			const readDelegations = options.readDelegations ?? (() => readPodaDelegations());
 			const [snapshots, providerReadings] = await Promise.all([
 				readCli({ fresh: false }),
 				readProviders().catch(() => [] as ProviderQuotaReading[]),
 			]);
+			for (const snapshot of snapshots) rememberQuota(snapshot);
 			const cliLines = snapshots.map((snapshot) => {
 				const windows = Object.values(snapshot.meters).flatMap((meter) => Object.entries(meter.windows).map(([name, window]) => `${name} ${window.remainingPercent === null || window.remainingPercent === undefined ? "?" : `${Math.round(window.remainingPercent)} %`}`));
 				return `  ${snapshot.harness.padEnd(14)} ${windows.join(" · ") || snapshot.unknownReason || "sin lectura"}${snapshot.stale ? "  (de caché)" : ""}`;
@@ -398,20 +422,20 @@ export function idupiInfoPort(options: {
 			const summary = summarizeDelegationTokens(readDelegations(), Date.now());
 			return ["CUOTAS POR CLI", ...cliLines, ...formatProviderQuotaReport(providerReadings, summary, Date.now())];
 		},
+		quotaReading: (account) => {
+			const wanted = limitAccountOf(account);
+			if (!wanted) return null;
+			let best: PodaQuotaReading | null = null;
+			const consider = (reading: PodaQuotaReading | null): void => {
+				if (reading && (!best || (Date.parse(reading.at) || 0) > (Date.parse(best.at) || 0))) best = reading;
+			};
+			consider(quotaReadingOf(lastQuotaReadings.get(wanted) ?? null));
+			consider(cachedQuotaReading(wanted));
+			return best;
+		},
 		providerQuotas: async () => {
 			const now = options.now?.() ?? Date.now();
-			const readProviders = options.readProviderQuotas ?? (() => {
-				const keyStore = options.home ? new PodaKeyStore({ filePath: join(options.home, ".idu", "poda", "keys.json") }) : new PodaKeyStore();
-				return readProviderQuotaReadings({
-					homeDir: home,
-					fresh: false,
-					podaKeyProviders: PODA_KEY_PROVIDERS.map((entry) => entry.id),
-					readPodaKey: (provider) => {
-						const match = PODA_KEY_PROVIDERS.find((entry) => entry.id === provider);
-						return match ? keyStore.reveal(match.id) : null;
-					},
-				});
-			});
+			const readProviders = options.readProviderQuotas ?? readKeyQuotas;
 			const readHarness = options.readHarnessQuota ?? ((harness: string) => readHarnessQuota(harness));
 			const readClaudeOAuth = options.readClaudeOAuthQuota ?? ((at: number) => readClaudeOAuthQuota(at));
 			const summaries: PodaProviderQuotaSummary[] = [];
@@ -427,6 +451,7 @@ export function idupiInfoPort(options: {
 				const key = `cli:${harness}`;
 				if (harness === "claude") {
 					const cached = await readHarness("claude").catch(() => null);
+					rememberQuota(cached);
 					const cachedSummary = cached && !cached.unknownReason ? summarizeCliQuota(cached) : null;
 					const cachedAt = cached ? quotaTime(cached.capturedAt, now) : now;
 					if (cachedSummary) rememberGoodQuota(key, { label, ...cachedSummary }, cachedAt);
@@ -448,6 +473,7 @@ export function idupiInfoPort(options: {
 					}
 					lastClaudeOAuthAt = now;
 					const oauth = await readClaudeOAuth(now).catch(() => null);
+					rememberQuota(oauth);
 					const oauthSummary = oauth && !oauth.unknownReason ? summarizeCliQuota(oauth) : null;
 					if (oauthSummary) {
 						lastClaudeAttemptOk = true;
@@ -462,6 +488,7 @@ export function idupiInfoPort(options: {
 					continue;
 				}
 				const snap = await readHarness(harness).catch(() => null);
+				rememberQuota(snap);
 				const special = snap?.unknownReason ? quotaSpecialFailure(label, snap.unknownReason) : null;
 				if (special) {
 					summaries.push(special);
@@ -523,14 +550,27 @@ export function idupiInfoPort(options: {
 			const owner = `poda-terminal:${terminalId}:`;
 			// The name carries the time, so only the latest are opened; who owns a run is what its record says.
 			const since = Date.now() - 24 * 3_600_000;
+			if (runOwners.size > 2_000) runOwners.clear();
+			if (endedRuns.size > 2_000) endedRuns.clear();
 			for (const name of names.filter((candidate) => candidate.startsWith("IDU-") && candidate.endsWith(".json")).sort().reverse().slice(0, 400)) {
 				const started = name.endsWith(".json") ? runStart(name) : null;
 				if (started === null || started < since) continue;
+				// This is asked all the time: a run of another screen is not opened again, and one that ended only if its record changed.
+				const knownOwner = runOwners.get(name);
+				if (knownOwner !== undefined && !knownOwner.startsWith(owner)) continue;
+				const stamp = stampOf(join(IDU_SESSIONS_DIR, name));
+				const known = endedRuns.get(name);
+				if (known && stamp !== null && known.stamp === stamp) {
+					found.push(known.run);
+					continue;
+				}
 				const record = manager().getStatus(name.slice(0, -".json".length));
-				const parent = record?.request.parentOrchestrator;
-				if (!record || typeof parent !== "string" || !parent.startsWith(owner)) continue;
+				if (!record) continue;
+				const parent = record.request.parentOrchestrator;
+				runOwners.set(name, typeof parent === "string" ? parent : "");
+				if (typeof parent !== "string" || !parent.startsWith(owner)) continue;
 				const cost = record.usage?.reportedCostUsd;
-				found.push({
+				const run: PodaRunInfo = {
 					runId: record.runId,
 					slot: record.request.profile,
 					harness: record.profile.harness,
@@ -543,7 +583,9 @@ export function idupiInfoPort(options: {
 					tokens: record.status === "running" || record.status === "pending" ? liveTokens(record) : podaRunTokens(record.profile.harness, record.usage),
 					pids: [record.pid, record.runnerPid].filter((pid): pid is number => typeof pid === "number"),
 					lastActivityAt: record.status === "running" || record.status === "pending" ? lastActivityOf(record) : null,
-				});
+				};
+				if (stamp !== null && run.status !== "running" && run.status !== "pending") endedRuns.set(name, { stamp, run });
+				found.push(run);
 			}
 			return found.sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, 100);
 		},
@@ -577,6 +619,8 @@ export function idupiInfoPort(options: {
 		changes: async (workingDir) => {
 			const status = await runCapture("git", gitLooking(workingDir, "status", "--porcelain=v1", "-z", "-uall"), workingDir, 15_000);
 			if (status.code !== 0) throw new Error(status.err.trim() || "git no pudo leer el estado");
+			// With nothing changed there is nothing to count.
+			if (status.out === "") return [];
 			// Nul-separated, so that a name with spaces, arrows or quotes is a name. A rename carries two names.
 			const counts = new Map<string, { added: number | null; removed: number | null }>();
 			const numstat = await runCapture("git", gitLooking(workingDir, "diff", "HEAD", "--no-ext-diff", "--no-textconv", "--numstat", "-z"), workingDir, 15_000);

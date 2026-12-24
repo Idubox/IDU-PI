@@ -4,8 +4,12 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { unwrapCmdExecutable } from "../../cmdline.js";
+import { AGY_OWN_TOOLS } from "./clean-clis.js";
 import { PODA_DO_TOOL } from "./delegate-server.js";
 import { createStdioMcpClient, type StdioMcpClient } from "./mcp-client.js";
+
+/** The hook that refuses a tool answers in milliseconds and agy waits 5 s for it: past this, the tool is running. */
+const HOOK_ANSWER_MS = 6_000;
 
 interface BridgeArgs {
 	readonly agyCmd: string;
@@ -380,16 +384,29 @@ async function main(): Promise<void> {
 		});
 
 	const seenTools = new Set<string>();
+	/** Tools of agy's own that an orchestrator must not use, until it is known whether PODA's hook refused them. */
+	const ownTool = new RegExp(`^(?:${AGY_OWN_TOOLS})$`);
+	const held = new Map<string, { readonly tell: () => void; readonly timer: NodeJS.Timeout }>();
 	let assistantText = "";
+	/** Tools refused after the last words of the agent: agy ends its turn at a refusal, often without a word. */
+	let refusedSinceText: string[] = [];
 	let activeSessionId = opts.sessionId;
+	/** Loading a session plays its whole past again as if it happened now: nothing of it belongs to this turn. */
+	let replaying = opts.sessionId !== null;
 	let exitCode = 0;
+	/** What the turn used, or undefined when any of its requests did not say it. */
+	let usage: Record<string, unknown> | undefined;
+	/** A tool still waiting for the answer of the hook when the turn ends is told: PODA must not miss one that ran. */
+	const tellHeld = (): void => {
+		for (const waiting of [...held.values()]) waiting.tell();
+	};
 
 	const rl = createInterface({ input: acpProc.stdout, crlfDelay: Infinity });
 	rl.on("line", (line) => {
 		const trimmed = line.trim();
 		if (!trimmed) return;
 		let msg: {
-			id?: number;
+			id?: number | string;
 			method?: string;
 			params?: Record<string, unknown>;
 			result?: unknown;
@@ -411,14 +428,18 @@ async function main(): Promise<void> {
 		}
 
 		// Handle permission requests defensively even with --dangerously-skip-permissions
-		if (typeof msg.id === "number" && msg.method === "session/request_permission") {
+		if (msg.id !== undefined && msg.method === "session/request_permission") {
 			const options = Array.isArray(msg.params?.options) ? (msg.params!.options as Array<{ optionId?: string; kind?: string }>) : [];
 			const toolCall = msg.params?.toolCall as { kind?: string; title?: string } | undefined;
-			const isWriteLike = toolCall?.kind === "edit" || toolCall?.kind === "execute" || toolCall?.kind === "delete";
-			if (opts.mode === "plan" && isWriteLike) {
-				if (acpProc.stdin.writable) {
-					acpProc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { outcome: { outcome: "cancelled" } } })}\n`);
-				}
+			// What does not say that it only reads is taken as if it wrote.
+			const onlyReads = ["read", "search", "fetch", "think"].includes(toolCall?.kind ?? "");
+			if (opts.mode === "plan" && !onlyReads) {
+				// "cancelled" says that the whole turn was: agy then waits for an end that never comes. A refusal, or an error when
+				// none is offered, lets it go on without the tool.
+				const refusal = options.find((o) => o.kind === "reject_once" && o.optionId) ?? options.find((o) => o.kind === "reject_always" && o.optionId);
+				const answer = refusal ? { result: { outcome: { outcome: "selected", optionId: refusal.optionId } } } : { error: { code: -32000, message: "This agent only reads: not allowed." } };
+				if (!replaying) refusedSinceText.push(toolCall?.title ?? toolCall?.kind ?? "a tool");
+				if (acpProc.stdin.writable) acpProc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, ...answer })}\n`);
 				return;
 			}
 			const preferred = options.find((o) => o.kind === "allow_always") ?? options.find((o) => o.kind === "allow_once") ?? options[0];
@@ -429,7 +450,13 @@ async function main(): Promise<void> {
 			return;
 		}
 
-		if (msg.method !== "session/update" || !msg.params) return;
+		// Any other request is one this client never offered: without an answer agy would wait for it for ever.
+		if (msg.id !== undefined && msg.method) {
+			if (acpProc.stdin.writable) acpProc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: `Not supported: ${msg.method}` } })}\n`);
+			return;
+		}
+
+		if (msg.method !== "session/update" || !msg.params || replaying) return;
 		const update = msg.params.update as Record<string, unknown> | undefined;
 		if (!update || typeof update !== "object") return;
 		const kind = update.sessionUpdate;
@@ -438,16 +465,37 @@ async function main(): Promise<void> {
 			emitLine({ type: "assistant", message: { content: [{ type: "thinking", thinking: content.text }] } });
 		} else if (kind === "agent_message_chunk" && typeof content?.text === "string") {
 			assistantText += content.text;
+			if (content.text.trim()) refusedSinceText = [];
 		} else if (kind === "tool_call" || kind === "tool_call_update") {
 			const callId = typeof update.toolCallId === "string" ? update.toolCallId : null;
+			// Refused by PODA's hook before it ran: it was not used. With any other end it did run, and PODA has to know.
+			const denied = !opts.worker && update.status === "failed" && /^tool call denied by pre-tool hook/.test(String(update.rawOutput ?? ""));
+			const ended = update.status === "failed" || update.status === "completed";
+			const waiting = callId ? held.get(callId) : undefined;
+			if (callId && waiting) {
+				if (denied) {
+					clearTimeout(waiting.timer);
+					held.delete(callId);
+				} else if (ended) waiting.tell();
+				return;
+			}
 			if (callId && seenTools.has(callId)) return;
 			if (kind === "tool_call" || (callId && update.rawInput)) {
 				if (callId) seenTools.add(callId);
+				if (denied) return;
 				const extracted = extractToolNameAndInput(update);
-				emitLine({
-					type: "assistant",
-					message: { content: [{ type: "tool_use", name: extracted.name, input: extracted.input }] },
-				});
+				const tell = (): void => {
+					if (callId) {
+						clearTimeout(held.get(callId)?.timer);
+						held.delete(callId);
+					}
+					emitLine({
+						type: "assistant",
+						message: { content: [{ type: "tool_use", name: extracted.name, input: extracted.input }] },
+					});
+				};
+				if (callId && !opts.worker && !ended && ownTool.test(extracted.name)) held.set(callId, { tell, timer: setTimeout(tell, HOOK_ANSWER_MS) });
+				else tell();
 			}
 		}
 	});
@@ -516,16 +564,34 @@ async function main(): Promise<void> {
 			}
 		}
 
-		const promptRes = (await sendRpc("session/prompt", {
-			sessionId: activeSessionId,
-			prompt: [{ type: "text", text: promptText }],
-		})) as {
-			stopReason?: string;
-			usage?: Record<string, unknown>;
-			_meta?: { antigravity?: { turnUsage?: Record<string, unknown> }; turnUsage?: Record<string, unknown> };
-		};
-
-		const usage = promptRes?._meta?.antigravity?.turnUsage ?? promptRes?._meta?.turnUsage ?? promptRes?.usage ?? undefined;
+		const ask = async (text: string) =>
+			(await sendRpc("session/prompt", { sessionId: activeSessionId, prompt: [{ type: "text", text }] })) as {
+				stopReason?: string;
+				usage?: Record<string, unknown>;
+				_meta?: { antigravity?: { turnUsage?: Record<string, unknown> }; turnUsage?: Record<string, unknown> };
+			};
+		const usageOf = (res: Awaited<ReturnType<typeof ask>>) => res?._meta?.antigravity?.turnUsage ?? res?._meta?.turnUsage ?? res?.usage ?? undefined;
+		replaying = false;
+		let promptRes = await ask(promptText);
+		usage = usageOf(promptRes);
+		// The turn that ends at a refusal left its answer unwritten: it is asked for it, with what it has already read.
+		for (let again = 0; again < 2 && refusedSinceText.length > 0; again++) {
+			const refused = refusedSinceText.join(", ").slice(0, 300);
+			refusedSinceText = [];
+			if (assistantText.trim()) assistantText += "\n\n";
+			const before = usage;
+			usage = undefined;
+			promptRes = await ask(`Refused, because you only have permission to read: ${refused}. Do not try it again. Finish the task with what you can read, and say what you could not do.`);
+			const more = usageOf(promptRes);
+			if (before && more) {
+				const sum: Record<string, unknown> = { ...before };
+				for (const [key, value] of Object.entries(more)) if (typeof value === "number") sum[key] = value + (typeof sum[key] === "number" ? (sum[key] as number) : 0);
+				usage = sum;
+			}
+		}
+		// Words from before the refusal are not the answer it was asked for twice: they are told, but not as a finished task.
+		if (refusedSinceText.length > 0) throw new Error(`It ended without an answer after being refused: ${refusedSinceText.join(", ").slice(0, 300)}${assistantText.trim() ? `. Before that it said: ${assistantText.trim()}` : ""}`);
+		tellHeld();
 		emitLine({
 			type: "result",
 			subtype: "success",
@@ -538,6 +604,7 @@ async function main(): Promise<void> {
 		});
 	} catch (err) {
 		exitCode = 1;
+		tellHeld();
 		const message = err instanceof Error ? err.message : String(err);
 		emitLine({
 			type: "result",
@@ -546,6 +613,7 @@ async function main(): Promise<void> {
 			result: stderr.trim() ? `${message} (${stderr.trim()})` : message,
 			session_id: activeSessionId,
 			conversation_id: activeSessionId,
+			...(usage ? { usage } : {}),
 		});
 	} finally {
 		await cleanup();

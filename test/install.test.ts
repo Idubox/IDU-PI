@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,6 +20,17 @@ import { fileURLToPath } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(here, "..", "..");
 const INSTALLER = join(repoRoot, "scripts", "install.mjs");
+const PROTOCOL_INSTALLER = join(repoRoot, "scripts", "install-protocol-skill.mjs");
+const PROTOCOL_SOURCE = join(repoRoot, "skills-bundle", "idu-pi-parent-protocol");
+const PROTOCOL_FILES = [
+	"SKILL.md",
+	"compatibility.md",
+	"references/delegation.md",
+	"references/recovery.md",
+	"references/providers.md",
+	"references/memory.md",
+	"references/diagnostics.md",
+];
 const IS_WINDOWS = process.platform === "win32";
 
 const MOCK_TOOLS = JSON.stringify({
@@ -193,6 +204,97 @@ test("installer plan documents optional multimedia/web tools and bundled vs exte
 	assert.match(stdout, /ffmpeg \(render\/audio\/motion gate\): present/u);
 	assert.match(stdout, /22 incluidas en skills-bundle/u);
 	assert.match(stdout, /idu-pi video probe \| idu-pi web probe/u);
+});
+
+test("protocol installer upgrades an old installed copy in a temp home and copies references into subfolders", () => {
+	const home = mkdtempSync(join(tmpdir(), "idu-protocol-home-"));
+	try {
+		// Simulate a harness that already has the old two-file copy installed.
+		const installedDir = join(home, ".claude", "skills", "idu-pi-parent-protocol");
+		mkdirSync(installedDir, { recursive: true });
+		writeFileSync(join(installedDir, "SKILL.md"), "old SKILL.md\n", "utf8");
+		writeFileSync(join(installedDir, "compatibility.md"), "old compatibility.md\n", "utf8");
+
+		const res = spawnSync(process.execPath, [PROTOCOL_INSTALLER], {
+			cwd: repoRoot,
+			encoding: "utf8",
+			env: { ...process.env, HOME: home, USERPROFILE: home },
+		});
+		assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`);
+
+		for (const file of PROTOCOL_FILES) {
+			const dest = join(installedDir, file);
+			assert.ok(existsSync(dest), `expected ${file} to be installed`);
+			assert.ok(
+				readFileSync(dest).equals(readFileSync(join(PROTOCOL_SOURCE, file))),
+				`${file} in the temp home must match the canonical source`,
+			);
+		}
+
+		// The installed copy is now current: --check passes without writing.
+		const check = spawnSync(process.execPath, [PROTOCOL_INSTALLER, "--check"], {
+			cwd: repoRoot,
+			encoding: "utf8",
+			env: { ...process.env, HOME: home, USERPROFILE: home },
+		});
+		assert.equal(check.status, 0, `${check.stdout}\n${check.stderr}`);
+
+		// A missing reference is reported as MISSING and fails --check.
+		rmSync(join(installedDir, "references", "memory.md"));
+		const stale = spawnSync(process.execPath, [PROTOCOL_INSTALLER, "--check"], {
+			cwd: repoRoot,
+			encoding: "utf8",
+			env: { ...process.env, HOME: home, USERPROFILE: home },
+		});
+		assert.equal(stale.status, 1, `${stale.stdout}\n${stale.stderr}`);
+		assert.match(stale.stdout, /MISSING.*references[\\/]memory\.md/u);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("protocol installer --only limits check and copy to one skill", () => {
+	const home = mkdtempSync(join(tmpdir(), "idu-protocol-only-"));
+	try {
+		const env = { ...process.env, HOME: home, USERPROFILE: home, IDU_HOME: join(home, ".idu") };
+		const skillDir = join(home, ".claude", "skills", "idu-pi-parent-protocol");
+		mkdirSync(skillDir, { recursive: true });
+		writeFileSync(join(skillDir, "SKILL.md"), "old SKILL.md\n", "utf8");
+		// Another bundled skill installed and customized by the user in the same harness.
+		const otherDir = join(home, ".claude", "skills", "ecosystem-citizen");
+		mkdirSync(otherDir, { recursive: true });
+		writeFileSync(join(otherDir, "SKILL.md"), "custom other skill\n", "utf8");
+
+		// --check --only reports the target only, even though another skill is stale.
+		const checkOnly = spawnSync(process.execPath, [PROTOCOL_INSTALLER, "--check", "--only", "idu-pi-parent-protocol"], { cwd: repoRoot, encoding: "utf8", env });
+		assert.equal(checkOnly.status, 1, `${checkOnly.stdout}\n${checkOnly.stderr}`);
+		assert.match(checkOnly.stdout, /STALE.*idu-pi-parent-protocol/u);
+		assert.doesNotMatch(checkOnly.stdout, /ecosystem-citizen/u);
+
+		const only = spawnSync(process.execPath, [PROTOCOL_INSTALLER, "--only", "idu-pi-parent-protocol"], { cwd: repoRoot, encoding: "utf8", env });
+		assert.equal(only.status, 0, `${only.stdout}\n${only.stderr}`);
+		assert.match(only.stdout, /skills declarados: 1 \(--only idu-pi-parent-protocol\)/u);
+		// What was replaced may have been the user's own: it is kept, out of where any harness looks for skills.
+		const [saved] = readdirSync(join(home, ".idu", "backups"));
+		assert.equal(readFileSync(join(home, ".idu", "backups", saved!, "claude", "idu-pi-parent-protocol", "SKILL.md"), "utf8"), "old SKILL.md\n");
+		for (const file of PROTOCOL_FILES) {
+			const dest = join(skillDir, file);
+			assert.ok(existsSync(dest), `expected ${file} to be installed`);
+			assert.ok(readFileSync(dest).equals(readFileSync(join(PROTOCOL_SOURCE, file))), `${file} must match the canonical source`);
+		}
+		assert.equal(readFileSync(join(otherDir, "SKILL.md"), "utf8"), "custom other skill\n", "other skills must not be touched");
+
+		// The target is current; --check --only passes despite the stale other skill.
+		const clean = spawnSync(process.execPath, [PROTOCOL_INSTALLER, "--check", "--only", "idu-pi-parent-protocol"], { cwd: repoRoot, encoding: "utf8", env });
+		assert.equal(clean.status, 0, `${clean.stdout}\n${clean.stderr}`);
+
+		// An unknown skill fails instead of silently doing nothing.
+		const unknown = spawnSync(process.execPath, [PROTOCOL_INSTALLER, "--only", "no-such-skill"], { cwd: repoRoot, encoding: "utf8", env });
+		assert.notEqual(unknown.status, 0);
+		assert.match(unknown.stderr, /No existe la skill/u);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
 });
 
 test("installer without corepack (Node 25+) plans pnpm from PATH, and stops with a fix when there is no pnpm", () => {

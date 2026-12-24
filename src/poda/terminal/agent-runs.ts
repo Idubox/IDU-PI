@@ -13,6 +13,50 @@ export const REPEATED_ACTION_WARNING = 10;
 const LAST_ACTIONS = 4;
 const MAX_ACTION_CHARS = 120;
 
+/** How long the orchestrator did nothing but wait for an agent, and how much of it for no other at the same time. */
+export interface AwaitedTime {
+	readonly ms: number;
+	/** Of each moment there is at most one agent that it waits for alone: added up over a turn, nothing is counted twice. */
+	readonly aloneMs: number;
+}
+
+/** Shared by the agents of one turn. An agent that works while the orchestrator does something else blocks nobody. */
+export class WaitClock {
+	/** Those waited for now, by how many calls. */
+	private readonly awaited = new Map<object, number>();
+	private readonly spent = new WeakMap<object, { ms: number; aloneMs: number }>();
+	private since = 0;
+
+	public constructor(private readonly now: () => number = Date.now) {}
+
+	private settle(): void {
+		const at = this.now();
+		const passed = Math.max(0, at - this.since);
+		this.since = at;
+		for (const run of this.awaited.keys()) {
+			const before = this.spent.get(run) ?? { ms: 0, aloneMs: 0 };
+			this.spent.set(run, { ms: before.ms + passed, aloneMs: before.aloneMs + (this.awaited.size === 1 ? passed : 0) });
+		}
+	}
+
+	public start(run: object): void {
+		this.settle();
+		this.awaited.set(run, (this.awaited.get(run) ?? 0) + 1);
+	}
+
+	public end(run: object): void {
+		this.settle();
+		const left = (this.awaited.get(run) ?? 1) - 1;
+		if (left > 0) this.awaited.set(run, left);
+		else this.awaited.delete(run);
+	}
+
+	public of(run: object): AwaitedTime {
+		this.settle();
+		return this.spent.get(run) ?? { ms: 0, aloneMs: 0 };
+	}
+}
+
 export interface AgentRun<Result> {
 	readonly id: string;
 	readonly slot: string;
@@ -35,6 +79,7 @@ export interface AgentRun<Result> {
 	kept: boolean;
 	/** Calls that wait for it now. */
 	waiters: number;
+	readonly clock: WaitClock;
 	bytes: number;
 	lastActivityAt: number;
 	/** Why its stop was asked for here. `end`: the turn is over. */
@@ -48,9 +93,9 @@ export interface AgentRun<Result> {
 	free: () => void;
 }
 
-export function agentRun<Result>(params: { readonly id: string; readonly slot: string; readonly who: string; readonly writes: boolean; readonly result: Promise<Result> }): AgentRun<Result> {
+export function agentRun<Result>(params: { readonly id: string; readonly slot: string; readonly who: string; readonly writes: boolean; readonly result: Promise<Result>; readonly clock?: WaitClock }): AgentRun<Result> {
 	const now = Date.now();
-	return { ...params, startedAt: now, call: null, finished: null, endedAt: null, collected: false, answerGiven: false, kept: false, waiters: 0, bytes: 0, lastActivityAt: now, stopping: null, outcome: null, stoppedByUser: false, explain: null, free: () => {} };
+	return { ...params, clock: params.clock ?? new WaitClock(), startedAt: now, call: null, finished: null, endedAt: null, collected: false, answerGiven: false, kept: false, waiters: 0, bytes: 0, lastActivityAt: now, stopping: null, outcome: null, stoppedByUser: false, explain: null, free: () => {} };
 }
 
 export function shortDuration(ms: number): string {
@@ -113,6 +158,7 @@ export function describeRun(run: AgentRun<unknown>, now: number, full: boolean):
 	const actions = actionsOf(activity).slice(-LAST_ACTIONS).map(short);
 	return [
 		`${head} · last activity ${shortDuration(idleMs)} ago${tokens}`,
+		...(glance?.instead ? [`${glance.instead.slot} (${glance.instead.who}) works in the place of ${run.slot}`] : []),
 		...(full ? [actions.length ? `last actions: ${actions.join(" · ")}` : "last actions: none seen yet"] : []),
 		...(run.stopping ? [] : runWarnings({ idleMs, activity })),
 	].join("\n");

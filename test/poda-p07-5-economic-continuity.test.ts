@@ -11,8 +11,15 @@ import {
 	type PodaV01MissionResult,
 } from "../src/poda/p07-5-mission-runtime.js";
 import { podaDockerProbe } from "./poda-docker-probe.js";
+import { resolvePilotsPiPackageDir } from "../src/poda/pi-pilots.js";
 
-const PI_PACKAGE_DIR = "C:/Users/elmas/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent";
+const PI_PACKAGE_DIR = (() => {
+	try {
+		return resolvePilotsPiPackageDir();
+	} catch {
+		return "<PI_PACKAGE_DIR>";
+	}
+})();
 
 function makeVerifierRepo(root: string) {
 	const repo = join(root, "verifier-repo");

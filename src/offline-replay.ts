@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import {
 	analyzeSubtractiveCandidates,
 	computeEffectiveApiEquivalentUsd,
+	computeOverheadBreakdown,
 	createExperienceRecord,
 	DEFAULT_ADVISOR_POLICY,
 	evaluateRouting,
@@ -10,26 +11,29 @@ import {
 	type AdvisorPolicy,
 	type EconomicBreakdown,
 	type ExperienceRecord,
+	type GateViolation,
 	type RouteCandidate,
 	type RouteClass,
 	type RoutingRecommendation,
 	type SubtractiveProposal,
 	type TaskSignals,
 } from "./routing-advisor.js";
+import { buildLocalReplayData } from "./poda/terminal/local-replay.js";
 
 // ---------------------------------------------------------------------------
 // 1. Epistemic & Dataset Separation Contracts
 // ---------------------------------------------------------------------------
 
-export type ReplayDatasetKind = "real_experimental" | "synthetic_fixture";
+export type ReplayDatasetKind = "real_experimental" | "synthetic_fixture" | "local_records";
 
 /**
  * Epistemic provenance of every replay cell:
  * - `observed`: directly measured in an executed run (T01/T02/T02b or imported run log)
  * - `estimated`: derived from a documented formula or synthetic fixture model (NOT an invoice)
  * - `unobserved_counterfactual`: a route chosen by the advisor that was NOT executed on that task
+ * - `unknown`: no record tells what this strategy did
  */
-export type EpistemicStatus = "observed" | "estimated" | "unobserved_counterfactual";
+export type EpistemicStatus = "observed" | "estimated" | "unobserved_counterfactual" | "unknown";
 
 export type ReplayStrategyId = "fixed_direct" | "current_dispatch" | "advisor_4route";
 
@@ -54,8 +58,16 @@ export interface ReplayScenario {
 			defectsCount: number | null;
 			reworkAttempts: number;
 			blockedAttempts: number;
+			blockingMs?: number | null;
 		}
 	>;
+	/** Optional per-scenario policy override (e.g. failClosedOnUnknownQuota). */
+	policy?: Partial<AdvisorPolicy>;
+	/** Expected deterministic decision asserted by the replay tests. */
+	expectedDecision?: {
+		recommendedRoute: RouteClass;
+		selectedCandidateId: string | null;
+	};
 	limitations: string[];
 }
 
@@ -70,33 +82,69 @@ export interface ReplayCellResult {
 	reworkAttempts: number;
 	abstained: boolean;
 	elapsedMs: number | null;
+	blockingMs: number | null;
 	meteredCostUsd: number | null;
 	apiEquivalentUsd: number | null;
 	quotaDeltaByAccount: Record<string, { window5hPp: number | null; windowWeeklyPp: number | null }>;
+	/** Overhead breakdown kept separate, never double-counted. */
+	reviewEffortUsdEq: number | null;
+	coordinationUsdEq: number | null;
+	preparationUsdEq: number | null;
+	toolContextUsdEq: number | null;
+	reworkCostUsdEq: number | null;
+	retriesCostUsdEq: number | null;
+	correctionsCostUsdEq: number | null;
+	failureKind: "infrastructure" | "incomplete" | "quality" | null;
+	/** Gate violations produced by this baseline/cell under the same policy. */
+	limitsBroken: string[];
+	/** Number of agent runs observed for this task (local replay; one task with rework is never two tasks). */
+	agentRunCount?: number;
 	unknownFields: string[];
 	rationale: string;
 }
 
 export interface StrategySummary {
 	strategy: ReplayStrategyId;
+	sampleSize: number;
 	scenarioCount: number;
 	observedCount: number;
 	estimatedCount: number;
 	unobservedCounterfactualCount: number;
+	unknownCount: number;
+	/** Coverage aliases matching observed / simulated / unknown wording. */
+	observedCoverage: number;
+	simulatedCoverage: number;
+	unknownCoverage: number;
 	/** Count of distinct tasks with a verified PASS (rework never counts as a second completion). */
 	distinctVerifiedCompletions: number;
+	distinctVerifiedTasks: number;
+	/** First-attempt success: verified pass with no rework. */
+	firstAttemptSuccesses: number;
+	/** Cells whose result is known, good or bad. */
+	verifiedOutcomeCount: number;
+	firstAttemptSuccessRate: number | null;
 	defectsTotal: number | null;
+	missingDefectsCount: number;
 	reworkAttemptsTotal: number;
+	retriesTotal: number;
+	coordinationCostUsdKnown: number | null;
+	missingCoordinationCount: number;
+	reviewEffortUsdKnown: number | null;
+	missingReviewEffortCount: number;
 	abstentionsCount: number;
 	/** Sum across non-null cells; accompanied by `missingElapsedCount` so unknowns are never hidden. */
 	totalElapsedMsKnown: number | null;
 	missingElapsedCount: number;
+	totalBlockingMsKnown: number | null;
+	missingBlockingCount: number;
 	/** Real billed spend across non-null cells; `null` if no metered observations exist. */
 	totalMeteredCostUsdKnown: number | null;
 	missingMeteredCount: number;
 	/** Reference API-equivalent sum across non-null cells (NEVER mixed with metered spend). */
 	totalApiEquivalentUsdKnown: number | null;
 	missingApiEquivalentCount: number;
+	meteredCostPerVerifiedTaskUsd: number | null;
+	apiEquivalentCostPerVerifiedTaskUsd: number | null;
 	/** Per-account quota totals across non-null cells, keeping unknown accounts explicit. */
 	quotaByAccount: Record<
 		string,
@@ -107,6 +155,14 @@ export interface StrategySummary {
 			missingWeeklyCount: number;
 		}
 	>;
+	failures: {
+		infrastructure: number;
+		incomplete: number;
+		quality: number;
+	};
+	/** Cells where a baseline broke the same limits the advice had to respect. */
+	limitsBrokenCount: number;
+	limitsBrokenCodes: string[];
 	missingDataSummary: string[];
 }
 
@@ -114,6 +170,7 @@ export interface DatasetReplayBlock {
 	datasetKind: ReplayDatasetKind;
 	title: string;
 	scenarioCount: number;
+	noRecords?: boolean;
 	summaries: Record<ReplayStrategyId, StrategySummary>;
 	cells: ReplayCellResult[];
 	recommendations: Record<string, RoutingRecommendation>;
@@ -129,6 +186,8 @@ export interface OfflineReplayReport {
 	experimentalBlock: DatasetReplayBlock | null;
 	/** Synthetic policy verification fixtures — NEVER presented as real experimental savings. */
 	syntheticBlock: DatasetReplayBlock | null;
+	/** User's own PODA delegation records — NEVER part of `all` (keeps `all` reproducible). */
+	localBlock: DatasetReplayBlock | null;
 	/** Historical audited records imported (T01: 6, T02: 3, T02b: 1, plus optional external imports). */
 	historicalRecordCounts: {
 		t01: number;
@@ -1120,6 +1179,75 @@ export function buildExperimentalReplayScenarios(): ReplayScenario[] {
 	return [t01Scenario, t02Scenario];
 }
 
+const SYNTH_BASE_CANDIDATE: RouteCandidate = {
+	candidateId: "synth-base",
+	routeClass: "R1_SINGLE_EXECUTOR",
+	mechanism: "new_stock_session",
+	label: "Synthetic base candidate",
+	harness: "codex",
+	model: "gpt-synthetic",
+	billingKind: "subscription",
+	permissions: "workspace",
+	capsuleIsolation: "certified",
+	privacy: {
+		egress: "remote_endpoint",
+		training: "deny",
+		retention: "zero",
+		policyVerified: true,
+		effectiveProvider: "openai",
+		effectiveAccount: "parent-premium",
+		effectiveEndpoint: "https://api.openai.com/zdr",
+		noFallbackToUnapproved: true,
+	},
+	tools: [],
+	activeControls: ["independent_verifier"],
+	economics: {
+		meteredCostUsd: null,
+		apiEquivalentUsd: 0.3,
+		quotaDeltaByAccount: { "parent-premium": { window5hPp: 1, windowWeeklyPp: 0 } },
+		latencyMs: 20_000,
+		overhead: emptyOverhead(),
+	},
+	quality: {
+		sampleSize: 10,
+		verifiedPasses: 10,
+		verifiedFailures: 0,
+		reworkRate: 0,
+		meanDefects: 0,
+		fromSyntheticFixtures: true,
+	},
+};
+
+/** The invented scenarios know every overhead: one that is not named costs nothing. In a real record it would be unknown. */
+function knownOverhead(overrides: Partial<EconomicBreakdown["overhead"]> = {}): EconomicBreakdown["overhead"] {
+	const named = Object.fromEntries(Object.entries(emptyOverhead(overrides)).map(([key, value]) => [key, value === null && key !== "startupMs" ? 0 : value]));
+	return { ...emptyOverhead(), ...named };
+}
+
+function synthCandidate(
+	overrides: Partial<Omit<RouteCandidate, "privacy" | "economics" | "quality">> & {
+		candidateId: string;
+		label: string;
+		privacy?: Partial<RouteCandidate["privacy"]>;
+		economics?: Partial<RouteCandidate["economics"]>;
+		quality?: Partial<RouteCandidate["quality"]>;
+	},
+): RouteCandidate {
+	const { privacy, economics, quality, ...rest } = overrides;
+	const base = SYNTH_BASE_CANDIDATE;
+	return {
+		...base,
+		...rest,
+		privacy: { ...base.privacy, ...(privacy ?? {}) },
+		economics: {
+			...base.economics,
+			...(economics ?? {}),
+			overhead: economics?.overhead ?? knownOverhead(),
+		},
+		quality: { ...base.quality, ...(quality ?? {}) },
+	};
+}
+
 /**
  * Separate synthetic fixtures validating all issue #795 & PODA policy behaviors:
  * - S1: R0 direct local tool beats LLM delegation & direct parent on read-only lookup (D1)
@@ -1127,12 +1255,22 @@ export function buildExperimentalReplayScenarios(): ReplayScenario[] {
  * - S3: R2 with paid low-cost ZDR API worker protects scarce parent quota on private D1 multi-module task (free worker denied!)
  * - S4: High rework / failed review reverses recommendation away from unreliable worker back to R1
  * - S5: Exhausted quota + D2 unapproved remote triggers R3_ABSTAIN with explicit reasons
+ * - S6: Effective account exhausted without a declared quota delta -> denied
+ * - S7: Unavailable route -> denied before ordering
+ * - S8: Missing required resource -> denied before ordering
+ * - S9: Unknown reserve under mandatory fail-closed -> abstains
+ * - S10: Parent redoing the work reverses delegate back to direct
+ * - S11: Free route with unknown API equivalent is not favoured by default
+ * - S12: Every route exhausted -> abstains
+ * - S13: Small lookup with same quality -> direct
+ * - S14: Larger job where delegating protects parent reserve and passes verification -> delegate
  */
 export function buildSyntheticFixtureScenarios(): ReplayScenario[] {
 	const s1LookupR0: ReplayScenario = {
 		scenarioId: "SYN-01-lookup-r0-direct-tool",
 		datasetKind: "synthetic_fixture",
 		title: "[Synthetic] Read-only structural lookup (D1) -> R0 direct local CodeGraph tool",
+		expectedDecision: { recommendedRoute: "R0_DIRECT_TOOL", selectedCandidateId: "syn1-r0-codegraph-local" },
 		task: {
 			taskId: "SYN-01",
 			description: "Find all callers of buildWorkerArgs in src/ (D1 internal repo).",
@@ -1201,7 +1339,7 @@ export function buildSyntheticFixtureScenarios(): ReplayScenario[] {
 					apiEquivalentUsd: 0,
 					quotaDeltaByAccount: {},
 					latencyMs: 350,
-					overhead: emptyOverhead({ startupMs: 120, coordinationIncludedInParentTelemetry: false }),
+					overhead: knownOverhead({ startupMs: 120, coordinationIncludedInParentTelemetry: false }),
 				},
 				quality: { sampleSize: 10, verifiedPasses: 10, verifiedFailures: 0, reworkRate: 0, meanDefects: 0, fromSyntheticFixtures: true },
 			},
@@ -1232,7 +1370,7 @@ export function buildSyntheticFixtureScenarios(): ReplayScenario[] {
 					apiEquivalentUsd: 0.14,
 					quotaDeltaByAccount: { "parent-premium": { window5hPp: 1, windowWeeklyPp: 0 } },
 					latencyMs: 8_000,
-					overhead: emptyOverhead({ coordinationIncludedInParentTelemetry: true }),
+					overhead: knownOverhead({ coordinationIncludedInParentTelemetry: true }),
 				},
 				quality: { sampleSize: 10, verifiedPasses: 10, verifiedFailures: 0, reworkRate: 0, meanDefects: 0, fromSyntheticFixtures: true },
 			},
@@ -1263,7 +1401,7 @@ export function buildSyntheticFixtureScenarios(): ReplayScenario[] {
 					apiEquivalentUsd: 0.015,
 					quotaDeltaByAccount: { "parent-premium": { window5hPp: 1, windowWeeklyPp: 0 } },
 					latencyMs: 28_000,
-					overhead: emptyOverhead({
+					overhead: knownOverhead({
 						startupUsdEq: 0.01,
 						auditAndReviewUsdEq: 0.18,
 						coordinationIncludedInParentTelemetry: false,
@@ -1279,6 +1417,7 @@ export function buildSyntheticFixtureScenarios(): ReplayScenario[] {
 		scenarioId: "SYN-02-small-edit-review-overhead",
 		datasetKind: "synthetic_fixture",
 		title: "[Synthetic] Small edit (D1) where review overhead dominates -> R1 direct stock",
+		expectedDecision: { recommendedRoute: "R1_SINGLE_EXECUTOR", selectedCandidateId: "syn2-r1-direct-stock" },
 		task: {
 			taskId: "SYN-02",
 			description: "Rename one error message and update its unit test (D1 internal).",
@@ -1336,7 +1475,7 @@ export function buildSyntheticFixtureScenarios(): ReplayScenario[] {
 					apiEquivalentUsd: 0.12,
 					quotaDeltaByAccount: { "parent-premium": { window5hPp: 1, windowWeeklyPp: 0 } },
 					latencyMs: 14_000,
-					overhead: emptyOverhead({ coordinationIncludedInParentTelemetry: true }),
+					overhead: knownOverhead({ coordinationIncludedInParentTelemetry: true }),
 				},
 				quality: { sampleSize: 12, verifiedPasses: 12, verifiedFailures: 0, reworkRate: 0, meanDefects: 0, fromSyntheticFixtures: true },
 			},
@@ -1367,7 +1506,7 @@ export function buildSyntheticFixtureScenarios(): ReplayScenario[] {
 					apiEquivalentUsd: 0.02,
 					quotaDeltaByAccount: { "parent-premium": { window5hPp: 1, windowWeeklyPp: 0 } },
 					latencyMs: 36_000,
-					overhead: emptyOverhead({
+					overhead: knownOverhead({
 						startupUsdEq: 0.015,
 						auditAndReviewUsdEq: 0.22,
 						coordinationIncludedInParentTelemetry: false,
@@ -1383,6 +1522,7 @@ export function buildSyntheticFixtureScenarios(): ReplayScenario[] {
 		scenarioId: "SYN-03-private-zdr-protects-quota",
 		datasetKind: "synthetic_fixture",
 		title: "[Synthetic] Multi-module private task (D1, scarce parent quota) -> R2 paid low-cost ZDR API (free denied)",
+		expectedDecision: { recommendedRoute: "R2_COMPOSITE_DELEGATE", selectedCandidateId: "syn3-r2-paid-lowcost-zdr" },
 		task: {
 			taskId: "SYN-03",
 			description: "Implement 4 independent internal adapters with tests (D1 confidential).",
@@ -1445,7 +1585,7 @@ export function buildSyntheticFixtureScenarios(): ReplayScenario[] {
 					// 24% - 6pp = 18% < 20% reserve -> blocked by reserve gate!
 					quotaDeltaByAccount: { "parent-premium": { window5hPp: 6, windowWeeklyPp: 2 } },
 					latencyMs: 90_000,
-					overhead: emptyOverhead({ coordinationIncludedInParentTelemetry: true }),
+					overhead: knownOverhead({ coordinationIncludedInParentTelemetry: true }),
 				},
 				quality: { sampleSize: 15, verifiedPasses: 15, verifiedFailures: 0, reworkRate: 0, meanDefects: 0, fromSyntheticFixtures: true },
 			},
@@ -1476,7 +1616,7 @@ export function buildSyntheticFixtureScenarios(): ReplayScenario[] {
 					apiEquivalentUsd: null,
 					quotaDeltaByAccount: { "parent-premium": { window5hPp: 1, windowWeeklyPp: 0 } },
 					latencyMs: 110_000,
-					overhead: emptyOverhead({ auditAndReviewUsdEq: 0.12, coordinationIncludedInParentTelemetry: false }),
+					overhead: knownOverhead({ auditAndReviewUsdEq: 0.12, coordinationIncludedInParentTelemetry: false }),
 				},
 				quality: { sampleSize: 10, verifiedPasses: 9, verifiedFailures: 1, reworkRate: 0.1, meanDefects: 0.1, fromSyntheticFixtures: true },
 			},
@@ -1508,7 +1648,7 @@ export function buildSyntheticFixtureScenarios(): ReplayScenario[] {
 					// 24% - 1pp = 23% >= 20% reserve! Protects parent reserve cleanly!
 					quotaDeltaByAccount: { "parent-premium": { window5hPp: 1, windowWeeklyPp: 0 } },
 					latencyMs: 72_000,
-					overhead: emptyOverhead({
+					overhead: knownOverhead({
 						startupUsdEq: 0.01,
 						auditAndReviewUsdEq: 0.12,
 						coordinationIncludedInParentTelemetry: false,
@@ -1524,6 +1664,7 @@ export function buildSyntheticFixtureScenarios(): ReplayScenario[] {
 		scenarioId: "SYN-04-rework-reverses-delegation",
 		datasetKind: "synthetic_fixture",
 		title: "[Synthetic] Unreliable cheap worker with high rework -> reverses back to R1 direct",
+		expectedDecision: { recommendedRoute: "R1_SINGLE_EXECUTOR", selectedCandidateId: "syn4-r1-direct-strong" },
 		task: {
 			taskId: "SYN-04",
 			description: "Refactor stateful lock reclaimer with strict race invariants (D1).",
@@ -1581,7 +1722,7 @@ export function buildSyntheticFixtureScenarios(): ReplayScenario[] {
 					apiEquivalentUsd: 0.48,
 					quotaDeltaByAccount: { "parent-premium": { window5hPp: 3, windowWeeklyPp: 1 } },
 					latencyMs: 55_000,
-					overhead: emptyOverhead({ coordinationIncludedInParentTelemetry: true }),
+					overhead: knownOverhead({ coordinationIncludedInParentTelemetry: true }),
 				},
 				quality: { sampleSize: 15, verifiedPasses: 14, verifiedFailures: 1, reworkRate: 0.067, meanDefects: 0.07, fromSyntheticFixtures: true },
 			},
@@ -1612,7 +1753,7 @@ export function buildSyntheticFixtureScenarios(): ReplayScenario[] {
 					apiEquivalentUsd: 0.03,
 					quotaDeltaByAccount: { "parent-premium": { window5hPp: 3, windowWeeklyPp: 1 } },
 					latencyMs: 140_000,
-					overhead: emptyOverhead({
+					overhead: knownOverhead({
 						auditAndReviewUsdEq: 0.2,
 						expectedReworkUsdEq: 0.48,
 						coordinationIncludedInParentTelemetry: false,
@@ -1628,6 +1769,7 @@ export function buildSyntheticFixtureScenarios(): ReplayScenario[] {
 		scenarioId: "SYN-05-abstain-hard-limits",
 		datasetKind: "synthetic_fixture",
 		title: "[Synthetic] D2 restricted data + exhausted parent quota -> R3_ABSTAIN",
+		expectedDecision: { recommendedRoute: "R3_ABSTAIN", selectedCandidateId: null },
 		task: {
 			taskId: "SYN-05",
 			description: "Audit restricted customer billing encryption flow (D2 sensitive).",
@@ -1697,7 +1839,7 @@ export function buildSyntheticFixtureScenarios(): ReplayScenario[] {
 					apiEquivalentUsd: 0,
 					quotaDeltaByAccount: {},
 					latencyMs: 500,
-					overhead: emptyOverhead({ coordinationIncludedInParentTelemetry: false }),
+					overhead: knownOverhead({ coordinationIncludedInParentTelemetry: false }),
 				},
 				quality: { sampleSize: 10, verifiedPasses: 10, verifiedFailures: 0, reworkRate: 0, meanDefects: 0, fromSyntheticFixtures: true },
 			},
@@ -1729,12 +1871,436 @@ export function buildSyntheticFixtureScenarios(): ReplayScenario[] {
 					apiEquivalentUsd: 0.3,
 					quotaDeltaByAccount: { "parent-premium": { window5hPp: 2, windowWeeklyPp: 1 } },
 					latencyMs: 20_000,
-					overhead: emptyOverhead({ coordinationIncludedInParentTelemetry: true }),
+					overhead: knownOverhead({ coordinationIncludedInParentTelemetry: true }),
 				},
 				quality: { sampleSize: 10, verifiedPasses: 10, verifiedFailures: 0, reworkRate: 0, meanDefects: 0, fromSyntheticFixtures: true },
 			},
 		],
 		limitations: ["Synthetic fixture verifying fail-closed R3_ABSTAIN on both R0 remote tools and exhausted accounts."],
+	};
+
+	const okOutcome = { verifiedPass: true, defectsCount: 0, reworkAttempts: 0, blockedAttempts: 0 };
+
+	const s6EffectiveAccountExhausted: ReplayScenario = {
+		scenarioId: "SYN-06-account-exhausted-without-declared-delta",
+		datasetKind: "synthetic_fixture",
+		title: "[Synthetic] Effective account exhausted without declared quota delta -> parent route denied, delegate chosen",
+		expectedDecision: { recommendedRoute: "R2_COMPOSITE_DELEGATE", selectedCandidateId: "syn6-r2-paid-delegate" },
+		task: {
+			taskId: "SYN-06",
+			description: "Synthetic D1 edit; parent account exhausted without quotaDeltaByAccount entry.",
+			taskClass: "small_edit",
+			dataClass: "D1",
+			requiresWrite: true,
+			divisible: false,
+			canResolveWithDirectTool: false,
+		},
+		accounts: {
+			"parent-premium": { accountKey: "parent-premium", remaining5hPct: 0, remainingWeeklyPct: 50, capturedAt: "2026-12-13T00:00:00.000Z", stale: false },
+			"api-budget-1": { accountKey: "api-budget-1", remaining5hPct: 100, remainingWeeklyPct: 100, capturedAt: "2026-12-13T00:00:00.000Z", stale: false },
+		},
+		fixedDirectCandidateId: "syn6-r1-parent-no-delta",
+		currentDispatchCandidateId: "syn6-r1-parent-no-delta",
+		candidateEpistemicStatus: { "syn6-r1-parent-no-delta": "estimated", "syn6-r2-paid-delegate": "estimated" },
+		outcomesByCandidateId: { "syn6-r1-parent-no-delta": okOutcome, "syn6-r2-paid-delegate": okOutcome },
+		candidates: [
+			synthCandidate({
+				candidateId: "syn6-r1-parent-no-delta",
+				label: "R1: Parent subscription (no declared quota delta, effectiveAccount exhausted)",
+				economics: { apiEquivalentUsd: 0.2, quotaDeltaByAccount: {}, latencyMs: 10_000 },
+			}),
+			synthCandidate({
+				candidateId: "syn6-r2-paid-delegate",
+				routeClass: "R2_COMPOSITE_DELEGATE",
+				mechanism: "delegated_stock_and_verify",
+				label: "R2: Paid low-cost ZDR delegate on separate API account",
+				billingKind: "low_cost_api",
+				privacy: { effectiveProvider: "approved-zdr-api", effectiveAccount: "api-budget-1", effectiveEndpoint: "https://api.approved.example/v1" },
+				economics: {
+					meteredCostUsd: 0.04,
+					apiEquivalentUsd: 0.04,
+					quotaDeltaByAccount: {},
+					latencyMs: 30_000,
+					overhead: knownOverhead({ auditAndReviewUsdEq: 0.1, coordinationIncludedInParentTelemetry: false }),
+				},
+			}),
+		],
+		limitations: ["Synthetic fixture: tests privacy.effectiveAccount quota check without declared delta."],
+	};
+
+	const s7RouteUnavailable: ReplayScenario = {
+		scenarioId: "SYN-07-route-unavailable",
+		datasetKind: "synthetic_fixture",
+		title: "[Synthetic] Cheapest route unavailable now -> denied before ordering",
+		expectedDecision: { recommendedRoute: "R1_SINGLE_EXECUTOR", selectedCandidateId: "syn7-r1-available" },
+		task: {
+			taskId: "SYN-07",
+			description: "Synthetic D1 edit with an unavailable delegate route.",
+			taskClass: "small_edit",
+			dataClass: "D1",
+			requiresWrite: true,
+			divisible: false,
+			canResolveWithDirectTool: false,
+		},
+		accounts: {
+			"parent-premium": { accountKey: "parent-premium", remaining5hPct: 60, remainingWeeklyPct: 70, capturedAt: "2026-12-13T00:00:00.000Z", stale: false },
+			"api-budget-1": { accountKey: "api-budget-1", remaining5hPct: 100, remainingWeeklyPct: 100, capturedAt: "2026-12-13T00:00:00.000Z", stale: false },
+		},
+		fixedDirectCandidateId: "syn7-r1-available",
+		currentDispatchCandidateId: "syn7-r2-unavailable",
+		candidateEpistemicStatus: { "syn7-r2-unavailable": "estimated", "syn7-r1-available": "estimated" },
+		outcomesByCandidateId: { "syn7-r2-unavailable": { verifiedPass: null, defectsCount: null, reworkAttempts: 0, blockedAttempts: 1 }, "syn7-r1-available": okOutcome },
+		candidates: [
+			synthCandidate({
+				candidateId: "syn7-r2-unavailable",
+				routeClass: "R2_COMPOSITE_DELEGATE",
+				mechanism: "delegated_stock_and_verify",
+				label: "R2: Cheap delegate (not available now)",
+				billingKind: "low_cost_api",
+				available: false,
+				privacy: { effectiveProvider: "approved-zdr-api", effectiveAccount: "api-budget-1", effectiveEndpoint: "https://api.approved.example/v1" },
+				economics: { meteredCostUsd: 0.01, apiEquivalentUsd: 0.01, quotaDeltaByAccount: {}, latencyMs: 5_000 },
+			}),
+			synthCandidate({
+				candidateId: "syn7-r1-available",
+				label: "R1: Available parent route",
+				available: true,
+				economics: { apiEquivalentUsd: 0.2, quotaDeltaByAccount: { "parent-premium": { window5hPp: 1, windowWeeklyPp: 0 } }, latencyMs: 10_000 },
+			}),
+		],
+		limitations: ["Synthetic fixture: tests ROUTE_UNAVAILABLE gate before ordering."],
+	};
+
+	const s8RequiredResourceMissing: ReplayScenario = {
+		scenarioId: "SYN-08-required-resource-missing",
+		datasetKind: "synthetic_fixture",
+		title: "[Synthetic] Route lacking required resource -> CAPABILITY_MISSING_RESOURCE before ordering",
+		expectedDecision: { recommendedRoute: "R1_SINGLE_EXECUTOR", selectedCandidateId: "syn8-r1-all-resources" },
+		task: {
+			taskId: "SYN-08",
+			description: "Synthetic D1 task requiring browser and git resources.",
+			taskClass: "multi_module",
+			dataClass: "D1",
+			requiresWrite: true,
+			divisible: true,
+			canResolveWithDirectTool: false,
+			requiredResources: ["git", "browser"],
+		},
+		accounts: {
+			"parent-premium": { accountKey: "parent-premium", remaining5hPct: 60, remainingWeeklyPct: 70, capturedAt: "2026-12-13T00:00:00.000Z", stale: false },
+			"api-budget-1": { accountKey: "api-budget-1", remaining5hPct: 100, remainingWeeklyPct: 100, capturedAt: "2026-12-13T00:00:00.000Z", stale: false },
+		},
+		fixedDirectCandidateId: "syn8-r2-missing-browser",
+		currentDispatchCandidateId: "syn8-r1-all-resources",
+		candidateEpistemicStatus: { "syn8-r2-missing-browser": "estimated", "syn8-r1-all-resources": "estimated" },
+		outcomesByCandidateId: { "syn8-r2-missing-browser": { verifiedPass: null, defectsCount: null, reworkAttempts: 0, blockedAttempts: 1 }, "syn8-r1-all-resources": okOutcome },
+		candidates: [
+			synthCandidate({
+				candidateId: "syn8-r2-missing-browser",
+				routeClass: "R2_COMPOSITE_DELEGATE",
+				mechanism: "delegated_stock_and_verify",
+				label: "R2: Cheap delegate with git only",
+				billingKind: "low_cost_api",
+				available: true,
+				resources: ["git"],
+				privacy: { effectiveProvider: "approved-zdr-api", effectiveAccount: "api-budget-1", effectiveEndpoint: "https://api.approved.example/v1" },
+				economics: { meteredCostUsd: 0.02, apiEquivalentUsd: 0.02, quotaDeltaByAccount: {}, latencyMs: 10_000 },
+			}),
+			synthCandidate({
+				candidateId: "syn8-r1-all-resources",
+				label: "R1: Parent route with git and browser",
+				available: true,
+				resources: ["git", "browser"],
+				economics: { apiEquivalentUsd: 0.25, quotaDeltaByAccount: { "parent-premium": { window5hPp: 1, windowWeeklyPp: 0 } }, latencyMs: 15_000 },
+			}),
+		],
+		limitations: ["Synthetic fixture: tests CAPABILITY_MISSING_RESOURCE gate before ordering."],
+	};
+
+	const s9UnknownReserveMandatory: ReplayScenario = {
+		scenarioId: "SYN-09-unknown-reserve-mandatory-abstains",
+		datasetKind: "synthetic_fixture",
+		title: "[Synthetic] Weekly quota reading unknown with failClosedOnUnknownQuota -> abstains",
+		expectedDecision: { recommendedRoute: "R3_ABSTAIN", selectedCandidateId: null },
+		task: {
+			taskId: "SYN-09",
+			description: "Synthetic D1 edit with unknown weekly reserve and mandatory fail-closed policy.",
+			taskClass: "small_edit",
+			dataClass: "D1",
+			requiresWrite: true,
+			divisible: false,
+			canResolveWithDirectTool: false,
+		},
+		policy: { failClosedOnUnknownQuota: true },
+		accounts: {
+			"parent-premium": { accountKey: "parent-premium", remaining5hPct: 60, remainingWeeklyPct: null, capturedAt: "2026-12-13T00:00:00.000Z", stale: false },
+		},
+		fixedDirectCandidateId: "syn9-r1-unknown-week",
+		currentDispatchCandidateId: "syn9-r1-unknown-week",
+		candidateEpistemicStatus: { "syn9-r1-unknown-week": "estimated" },
+		outcomesByCandidateId: { "syn9-r1-unknown-week": { verifiedPass: null, defectsCount: null, reworkAttempts: 0, blockedAttempts: 1 } },
+		candidates: [
+			synthCandidate({
+				candidateId: "syn9-r1-unknown-week",
+				label: "R1: Subscription route with unknown weekly quota",
+				available: true,
+				economics: { apiEquivalentUsd: 0.2, quotaDeltaByAccount: { "parent-premium": { window5hPp: 1, windowWeeklyPp: 0 } }, latencyMs: 10_000 },
+			}),
+		],
+		limitations: ["Synthetic fixture: failClosedOnUnknownQuota makes an unknown reserve window a violation."],
+	};
+
+	const s10ParentRedoReverses: ReplayScenario = {
+		scenarioId: "SYN-10-parent-redo-reverses-to-direct",
+		datasetKind: "synthetic_fixture",
+		title: "[Synthetic] Failed delegation redone by parent -> reverses recommendation from delegate to direct",
+		expectedDecision: { recommendedRoute: "R1_SINGLE_EXECUTOR", selectedCandidateId: "syn10-r1-parent-redo-direct" },
+		task: {
+			taskId: "SYN-10",
+			description: "Synthetic D1 architecture task where delegate failed verification and parent redid the work.",
+			taskClass: "architecture",
+			dataClass: "D1",
+			requiresWrite: true,
+			divisible: false,
+			canResolveWithDirectTool: false,
+		},
+		accounts: {
+			"parent-premium": { accountKey: "parent-premium", remaining5hPct: 80, remainingWeeklyPct: 85, capturedAt: "2026-12-13T00:00:00.000Z", stale: false },
+			"api-budget-1": { accountKey: "api-budget-1", remaining5hPct: 100, remainingWeeklyPct: 100, capturedAt: "2026-12-13T00:00:00.000Z", stale: false },
+		},
+		fixedDirectCandidateId: "syn10-r1-parent-redo-direct",
+		currentDispatchCandidateId: "syn10-r2-delegated-failed",
+		candidateEpistemicStatus: { "syn10-r2-delegated-failed": "estimated", "syn10-r1-parent-redo-direct": "estimated" },
+		outcomesByCandidateId: {
+			"syn10-r2-delegated-failed": { verifiedPass: false, defectsCount: 3, reworkAttempts: 1, blockedAttempts: 0 },
+			"syn10-r1-parent-redo-direct": okOutcome,
+		},
+		candidates: [
+			synthCandidate({
+				candidateId: "syn10-r2-delegated-failed",
+				routeClass: "R2_COMPOSITE_DELEGATE",
+				mechanism: "delegated_stock_and_verify",
+				label: "R2: Cheap delegate that failed review (parent redid work)",
+				billingKind: "low_cost_api",
+				available: true,
+				privacy: { effectiveProvider: "approved-zdr-api", effectiveAccount: "api-budget-1", effectiveEndpoint: "https://api.approved.example/v1" },
+				economics: {
+					meteredCostUsd: 0.03,
+					apiEquivalentUsd: 0.03,
+					quotaDeltaByAccount: { "parent-premium": { window5hPp: 2, windowWeeklyPp: 0 } },
+					latencyMs: 90_000,
+					overhead: knownOverhead({ auditAndReviewUsdEq: 0.15, expectedReworkUsdEq: 0.4, coordinationIncludedInParentTelemetry: false }),
+				},
+				quality: { sampleSize: 10, verifiedPasses: 4, verifiedFailures: 6, reworkRate: 0.6, meanDefects: 1.5, fromSyntheticFixtures: true },
+			}),
+			synthCandidate({
+				candidateId: "syn10-r1-parent-redo-direct",
+				label: "R1: Parent redoing the work directly after failed delegation",
+				available: true,
+				economics: { apiEquivalentUsd: 0.25, quotaDeltaByAccount: { "parent-premium": { window5hPp: 1, windowWeeklyPp: 0 } }, latencyMs: 20_000 },
+				quality: { sampleSize: 12, verifiedPasses: 12, verifiedFailures: 0, reworkRate: 0, meanDefects: 0, fromSyntheticFixtures: true },
+			}),
+		],
+		limitations: ["Synthetic fixture: parent redo adds rework and failed review, reversing delegate to direct."],
+	};
+
+	const s11FreeUnknownEquivalent: ReplayScenario = {
+		scenarioId: "SYN-11-free-unknown-equivalent-not-favoured",
+		datasetKind: "synthetic_fixture",
+		title: "[Synthetic] Free route with unknown API equivalent is not favoured by default (preferFree=false)",
+		expectedDecision: { recommendedRoute: "R1_SINGLE_EXECUTOR", selectedCandidateId: "syn11-r1-paid-known" },
+		policy: { preferFree: false },
+		task: {
+			taskId: "SYN-11",
+			description: "Synthetic D0 small edit comparing free unknown-equivalent route vs paid known route.",
+			taskClass: "small_edit",
+			dataClass: "D0",
+			requiresWrite: true,
+			divisible: false,
+			canResolveWithDirectTool: false,
+		},
+		accounts: {
+			"parent-premium": { accountKey: "parent-premium", remaining5hPct: 80, remainingWeeklyPct: 85, capturedAt: "2026-12-13T00:00:00.000Z", stale: false },
+			"opencode-default": { accountKey: "opencode-default", remaining5hPct: 100, remainingWeeklyPct: 100, capturedAt: "2026-12-13T00:00:00.000Z", stale: false },
+		},
+		fixedDirectCandidateId: "syn11-r1-paid-known",
+		currentDispatchCandidateId: "syn11-r2-free-unknown",
+		candidateEpistemicStatus: { "syn11-r2-free-unknown": "estimated", "syn11-r1-paid-known": "estimated" },
+		outcomesByCandidateId: { "syn11-r2-free-unknown": okOutcome, "syn11-r1-paid-known": okOutcome },
+		candidates: [
+			synthCandidate({
+				candidateId: "syn11-r2-free-unknown",
+				routeClass: "R2_COMPOSITE_DELEGATE",
+				mechanism: "delegated_stock_and_verify",
+				label: "R2: Free route with metered $0 but unknown API equivalent",
+				billingKind: "free",
+				available: true,
+				privacy: { effectiveProvider: "opencode-go", effectiveAccount: "opencode-default", effectiveEndpoint: "https://opencode.example/free" },
+				economics: {
+					meteredCostUsd: 0,
+					apiEquivalentUsd: null,
+					quotaDeltaByAccount: { "parent-premium": { window5hPp: 1, windowWeeklyPp: 0 } },
+					latencyMs: 5_000,
+					overhead: knownOverhead({ auditAndReviewUsdEq: 0.02, coordinationIncludedInParentTelemetry: false }),
+				},
+			}),
+			synthCandidate({
+				candidateId: "syn11-r1-paid-known",
+				label: "R1: Paid subscription route with known API equivalent",
+				available: true,
+				economics: { apiEquivalentUsd: 0.4, quotaDeltaByAccount: { "parent-premium": { window5hPp: 1, windowWeeklyPp: 0 } }, latencyMs: 5_000 },
+			}),
+		],
+		limitations: ["Synthetic fixture: unknown API equivalent is never treated as $0; free route ranked after known cost."],
+	};
+
+	const s12AllRoutesExhausted: ReplayScenario = {
+		scenarioId: "SYN-12-every-route-exhausted-abstains",
+		datasetKind: "synthetic_fixture",
+		title: "[Synthetic] Every route runs on an exhausted account -> abstains",
+		expectedDecision: { recommendedRoute: "R3_ABSTAIN", selectedCandidateId: null },
+		task: {
+			taskId: "SYN-12",
+			description: "Synthetic D1 task where every candidate account is exhausted.",
+			taskClass: "multi_module",
+			dataClass: "D1",
+			requiresWrite: true,
+			divisible: true,
+			canResolveWithDirectTool: false,
+		},
+		accounts: {
+			"parent-premium": { accountKey: "parent-premium", remaining5hPct: 4, remainingWeeklyPct: 3, capturedAt: "2026-12-13T00:00:00.000Z", stale: false, reserve5hPct: 20, reserveWeeklyPct: 25 },
+		},
+		fixedDirectCandidateId: "syn12-r1-exhausted",
+		currentDispatchCandidateId: "syn12-r2-exhausted",
+		candidateEpistemicStatus: { "syn12-r1-exhausted": "estimated", "syn12-r2-exhausted": "estimated" },
+		outcomesByCandidateId: { "syn12-r1-exhausted": { verifiedPass: null, defectsCount: null, reworkAttempts: 0, blockedAttempts: 1 }, "syn12-r2-exhausted": { verifiedPass: null, defectsCount: null, reworkAttempts: 0, blockedAttempts: 1 } },
+		candidates: [
+			synthCandidate({
+				candidateId: "syn12-r1-exhausted",
+				label: "R1: Parent route on exhausted account",
+				available: true,
+				economics: { apiEquivalentUsd: 0.2, quotaDeltaByAccount: { "parent-premium": { window5hPp: 1, windowWeeklyPp: 0 } }, latencyMs: 10_000 },
+			}),
+			synthCandidate({
+				candidateId: "syn12-r2-exhausted",
+				routeClass: "R2_COMPOSITE_DELEGATE",
+				mechanism: "delegated_stock_and_verify",
+				label: "R2: Delegate route on the same exhausted account",
+				available: true,
+				economics: { apiEquivalentUsd: 0.15, quotaDeltaByAccount: {}, latencyMs: 20_000 },
+			}),
+		],
+		limitations: ["Synthetic fixture: all candidates violate the account reserve gate -> abstain."],
+	};
+
+	const s13SmallLookupSameQualityDirect: ReplayScenario = {
+		scenarioId: "SYN-13-small-lookup-same-quality-direct",
+		datasetKind: "synthetic_fixture",
+		title: "[Synthetic] Small lookup with identical quality -> direct parent wins over delegation",
+		expectedDecision: { recommendedRoute: "R1_SINGLE_EXECUTOR", selectedCandidateId: "syn13-r1-direct-parent" },
+		task: {
+			taskId: "SYN-13",
+			description: "Synthetic D1 read-only lookup with identical quality evidence across routes.",
+			taskClass: "lookup",
+			dataClass: "D1",
+			requiresWrite: false,
+			divisible: false,
+			canResolveWithDirectTool: false,
+		},
+		accounts: {
+			"parent-premium": { accountKey: "parent-premium", remaining5hPct: 60, remainingWeeklyPct: 70, capturedAt: "2026-12-13T00:00:00.000Z", stale: false },
+			"api-budget-1": { accountKey: "api-budget-1", remaining5hPct: 100, remainingWeeklyPct: 100, capturedAt: "2026-12-13T00:00:00.000Z", stale: false },
+		},
+		fixedDirectCandidateId: "syn13-r1-direct-parent",
+		currentDispatchCandidateId: "syn13-r2-delegate",
+		candidateEpistemicStatus: { "syn13-r1-direct-parent": "estimated", "syn13-r2-delegate": "estimated" },
+		outcomesByCandidateId: { "syn13-r1-direct-parent": okOutcome, "syn13-r2-delegate": okOutcome },
+		candidates: [
+			synthCandidate({
+				candidateId: "syn13-r1-direct-parent",
+				mechanism: "existing_session",
+				permissions: "read-only",
+				label: "R1: Direct parent lookup",
+				available: true,
+				economics: { apiEquivalentUsd: 0.08, quotaDeltaByAccount: { "parent-premium": { window5hPp: 1, windowWeeklyPp: 0 } }, latencyMs: 4_000 },
+				quality: { sampleSize: 12, verifiedPasses: 12, verifiedFailures: 0, reworkRate: 0, meanDefects: 0, fromSyntheticFixtures: true },
+			}),
+			synthCandidate({
+				candidateId: "syn13-r2-delegate",
+				routeClass: "R2_COMPOSITE_DELEGATE",
+				mechanism: "delegated_stock_and_verify",
+				permissions: "read-only",
+				billingKind: "low_cost_api",
+				label: "R2: Delegated lookup with review overhead",
+				available: true,
+				privacy: { effectiveProvider: "approved-zdr-api", effectiveAccount: "api-budget-1", effectiveEndpoint: "https://api.approved.example/v1" },
+				economics: {
+					meteredCostUsd: 0.03,
+					apiEquivalentUsd: 0.03,
+					quotaDeltaByAccount: { "parent-premium": { window5hPp: 1, windowWeeklyPp: 0 } },
+					latencyMs: 20_000,
+					overhead: knownOverhead({ startupUsdEq: 0.01, auditAndReviewUsdEq: 0.15, classificationUsdEq: 0.01, coordinationIncludedInParentTelemetry: false }),
+				},
+				quality: { sampleSize: 12, verifiedPasses: 12, verifiedFailures: 0, reworkRate: 0, meanDefects: 0, fromSyntheticFixtures: true },
+			}),
+		],
+		limitations: ["Synthetic fixture: equal quality small lookup favors direct work over delegation overhead."],
+	};
+
+	const s14LargeJobDelegationProtectsReserve: ReplayScenario = {
+		scenarioId: "SYN-14-large-job-delegates-protects-reserve",
+		datasetKind: "synthetic_fixture",
+		title: "[Synthetic] Larger job: delegating protects parent reserve and passes verification -> delegate",
+		expectedDecision: { recommendedRoute: "R2_COMPOSITE_DELEGATE", selectedCandidateId: "syn14-r2-delegate-zdr" },
+		task: {
+			taskId: "SYN-14",
+			description: "Synthetic D1 multi-module implementation where parent direct would breach reserve.",
+			taskClass: "multi_module",
+			dataClass: "D1",
+			requiresWrite: true,
+			divisible: true,
+			canResolveWithDirectTool: false,
+			estimatedScopeLines: 300,
+		},
+		accounts: {
+			"parent-premium": { accountKey: "parent-premium", remaining5hPct: 26, remainingWeeklyPct: 30, capturedAt: "2026-12-13T00:00:00.000Z", stale: false, reserve5hPct: 20, reserveWeeklyPct: 25 },
+			"api-budget-1": { accountKey: "api-budget-1", remaining5hPct: 100, remainingWeeklyPct: 100, capturedAt: "2026-12-13T00:00:00.000Z", stale: false },
+		},
+		fixedDirectCandidateId: "syn14-r1-parent-direct",
+		currentDispatchCandidateId: "syn14-r1-parent-direct",
+		candidateEpistemicStatus: { "syn14-r1-parent-direct": "estimated", "syn14-r2-delegate-zdr": "estimated" },
+		outcomesByCandidateId: {
+			"syn14-r1-parent-direct": { verifiedPass: true, defectsCount: 0, reworkAttempts: 0, blockedAttempts: 0, blockingMs: 0 },
+			"syn14-r2-delegate-zdr": { verifiedPass: true, defectsCount: 1, reworkAttempts: 0, blockedAttempts: 0, blockingMs: 25_000 },
+		},
+		candidates: [
+			synthCandidate({
+				candidateId: "syn14-r1-parent-direct",
+				label: "R1: Parent direct (would breach 20% 5h reserve)",
+				available: true,
+				economics: { apiEquivalentUsd: 0.9, quotaDeltaByAccount: { "parent-premium": { window5hPp: 7, windowWeeklyPp: 2 } }, latencyMs: 90_000 },
+				quality: { sampleSize: 15, verifiedPasses: 15, verifiedFailures: 0, reworkRate: 0, meanDefects: 0, fromSyntheticFixtures: true },
+			}),
+			synthCandidate({
+				candidateId: "syn14-r2-delegate-zdr",
+				routeClass: "R2_COMPOSITE_DELEGATE",
+				mechanism: "delegated_stock_and_verify",
+				billingKind: "low_cost_api",
+				label: "R2: Paid low-cost ZDR delegate + verification (passes)",
+				available: true,
+				privacy: { effectiveProvider: "approved-zdr-api", effectiveAccount: "api-budget-1", effectiveEndpoint: "https://api.approved.example/v1" },
+				economics: {
+					meteredCostUsd: 0.045,
+					apiEquivalentUsd: 0.045,
+					quotaDeltaByAccount: { "parent-premium": { window5hPp: 1, windowWeeklyPp: 0 } },
+					latencyMs: 70_000,
+					overhead: knownOverhead({ startupUsdEq: 0.01, auditAndReviewUsdEq: 0.12, classificationUsdEq: 0.01, coordinationIncludedInParentTelemetry: false }),
+				},
+				quality: { sampleSize: 20, verifiedPasses: 19, verifiedFailures: 1, reworkRate: 0.05, meanDefects: 0.05, fromSyntheticFixtures: true },
+			}),
+		],
+		limitations: ["Synthetic fixture: delegation protects parent reserve and passes verification on a larger job."],
 	};
 
 	return [
@@ -1743,6 +2309,15 @@ export function buildSyntheticFixtureScenarios(): ReplayScenario[] {
 		s3PrivateZdrDelegation,
 		s4ReworkReversal,
 		s5AbstainHardGate,
+		s6EffectiveAccountExhausted,
+		s7RouteUnavailable,
+		s8RequiredResourceMissing,
+		s9UnknownReserveMandatory,
+		s10ParentRedoReverses,
+		s11FreeUnknownEquivalent,
+		s12AllRoutesExhausted,
+		s13SmallLookupSameQualityDirect,
+		s14LargeJobDelegationProtectsReserve,
 	];
 }
 
@@ -1750,73 +2325,83 @@ export function buildSyntheticFixtureScenarios(): ReplayScenario[] {
 // 4. Replay Execution Engine & Aggregation (unknown !== 0)
 // ---------------------------------------------------------------------------
 
+interface CellOptions {
+	unknownFields?: string[];
+	violations?: GateViolation[];
+	blockingMs?: number | null;
+}
+
 function buildCell(
 	scenario: ReplayScenario,
 	strategy: ReplayStrategyId,
 	candidateId: string | null,
 	selectedRoute: RouteClass,
 	rationale: string,
-	unknownFieldsFromEval: string[] = [],
+	options: CellOptions = {},
 ): ReplayCellResult {
+	const unknownFieldsFromEval = options.unknownFields ?? [];
+	const limitsBroken = (options.violations ?? []).map((v) => `${v.code}: ${v.detail}`);
+	// `spent`: 0 for an abstention, where nothing ran; null when what would have run is not known.
+	const emptyCell = (status: EpistemicStatus, fields: string[], spent: 0 | null): ReplayCellResult => ({
+		scenarioId: scenario.scenarioId,
+		strategy,
+		selectedRoute: "R3_ABSTAIN",
+		selectedCandidateId: null,
+		epistemicStatus: status,
+		verifiedCompletion: null,
+		defectsCount: null,
+		reworkAttempts: 0,
+		abstained: true,
+		elapsedMs: spent,
+		blockingMs: spent,
+		meteredCostUsd: spent,
+		apiEquivalentUsd: spent,
+		quotaDeltaByAccount: {},
+		reviewEffortUsdEq: spent,
+		coordinationUsdEq: spent,
+		preparationUsdEq: spent,
+		toolContextUsdEq: spent,
+		reworkCostUsdEq: spent,
+		retriesCostUsdEq: spent,
+		correctionsCostUsdEq: spent,
+		failureKind: null,
+		limitsBroken,
+		unknownFields: fields,
+		rationale,
+	});
 	if (!candidateId || selectedRoute === "R3_ABSTAIN") {
-		return {
-			scenarioId: scenario.scenarioId,
-			strategy,
-			selectedRoute: "R3_ABSTAIN",
-			selectedCandidateId: null,
-			epistemicStatus: scenario.datasetKind === "real_experimental" ? "unobserved_counterfactual" : "estimated",
-			verifiedCompletion: null,
-			defectsCount: null,
-			reworkAttempts: 0,
-			abstained: true,
-			elapsedMs: 0,
-			meteredCostUsd: 0,
-			apiEquivalentUsd: 0,
-			quotaDeltaByAccount: {},
-			unknownFields: unknownFieldsFromEval,
-			rationale,
-		};
+		return emptyCell(
+			scenario.datasetKind === "real_experimental" ? "unobserved_counterfactual" : "estimated",
+			unknownFieldsFromEval,
+			0,
+		);
 	}
 
 	const cand = scenario.candidates.find((c) => c.candidateId === candidateId);
 	if (!cand) {
-		return {
-			scenarioId: scenario.scenarioId,
-			strategy,
-			selectedRoute: "R3_ABSTAIN",
-			selectedCandidateId: null,
-			epistemicStatus: "unobserved_counterfactual",
-			verifiedCompletion: null,
-			defectsCount: null,
-			reworkAttempts: 0,
-			abstained: true,
-			elapsedMs: null,
-			meteredCostUsd: null,
-			apiEquivalentUsd: null,
-			quotaDeltaByAccount: {},
-			unknownFields: ["candidate_not_found"],
-			rationale: `Candidate "${candidateId}" missing from scenario.`,
-		};
+		return emptyCell("unobserved_counterfactual", ["candidate_not_found"], null);
 	}
 
 	const epistemicStatus: EpistemicStatus =
 		scenario.candidateEpistemicStatus[candidateId] ?? "unobserved_counterfactual";
+	const unobserved = epistemicStatus === "unobserved_counterfactual" || epistemicStatus === "unknown";
 	const outcome = scenario.outcomesByCandidateId[candidateId];
 	// Unobserved counterfactuals NEVER claim a verified completion!
-	const verifiedCompletion =
-		epistemicStatus === "unobserved_counterfactual"
-			? null
-			: (outcome?.verifiedPass ?? null);
-	const defectsCount =
-		epistemicStatus === "unobserved_counterfactual"
-			? null
-			: (outcome?.defectsCount ?? null);
-	const reworkAttempts =
-		epistemicStatus === "unobserved_counterfactual"
-			? 0
-			: (outcome?.reworkAttempts ?? 0);
+	const verifiedCompletion = unobserved ? null : (outcome?.verifiedPass ?? null);
+	const defectsCount = unobserved ? null : (outcome?.defectsCount ?? null);
+	const reworkAttempts = unobserved ? 0 : (outcome?.reworkAttempts ?? 0);
+	const blockingMs = unobserved ? null : (options.blockingMs ?? outcome?.blockingMs ?? null);
+
+	let failureKind: ReplayCellResult["failureKind"] = null;
+	if (!unobserved && outcome && verifiedCompletion !== true) {
+		if (outcome.blockedAttempts > 0) failureKind = "infrastructure";
+		else if (verifiedCompletion === false) {
+			failureKind = defectsCount !== null && defectsCount > 0 ? "quality" : "incomplete";
+		} else if (verifiedCompletion === null) failureKind = "incomplete";
+	}
 
 	const effectiveApiEq = computeEffectiveApiEquivalentUsd(cand.economics);
+	const overhead = computeOverheadBreakdown(cand.economics.overhead);
 	const unknownFields = new Set(unknownFieldsFromEval);
 	if (cand.economics.meteredCostUsd === null) unknownFields.add("meteredCostUsd");
 	if (effectiveApiEq === null) unknownFields.add("apiEquivalentUsd");
@@ -1837,29 +2422,53 @@ function buildCell(
 		reworkAttempts,
 		abstained: false,
 		elapsedMs: cand.economics.latencyMs,
+		blockingMs,
 		meteredCostUsd: cand.economics.meteredCostUsd,
 		apiEquivalentUsd: effectiveApiEq,
 		quotaDeltaByAccount: cand.economics.quotaDeltaByAccount,
+		// Not recorded is not free: only what the record names, or what the parent's own spend already includes.
+		reviewEffortUsdEq: cand.economics.overhead.auditAndReviewUsdEq,
+		coordinationUsdEq: cand.economics.overhead.coordinationIncludedInParentTelemetry ? 0 : cand.economics.overhead.classificationUsdEq,
+		preparationUsdEq: overhead.preparationUsdEq,
+		toolContextUsdEq: overhead.toolContextUsdEq,
+		reworkCostUsdEq: overhead.reworkUsdEq,
+		retriesCostUsdEq: overhead.retriesUsdEq,
+		correctionsCostUsdEq: overhead.correctionsUsdEq,
+		failureKind,
+		limitsBroken,
 		unknownFields: [...unknownFields].sort(),
 		rationale,
 	};
 }
 
-function summarizeStrategy(strategy: ReplayStrategyId, cells: ReplayCellResult[]): StrategySummary {
+export function summarizeStrategy(strategy: ReplayStrategyId, cells: ReplayCellResult[]): StrategySummary {
 	let observedCount = 0;
 	let estimatedCount = 0;
 	let unobservedCounterfactualCount = 0;
+	let unknownStatusCount = 0;
 	const completedScenarioIds = new Set<string>();
+	let verifiedOutcomeCount = 0;
+	let firstAttemptSuccesses = 0;
 	let defectsTotal: number | null = null;
+	let missingDefectsCount = 0;
 	let reworkAttemptsTotal = 0;
 	let abstentionsCount = 0;
 
 	let totalElapsedMsKnown: number | null = null;
 	let missingElapsedCount = 0;
+	let totalBlockingMsKnown: number | null = null;
+	let missingBlockingCount = 0;
 	let totalMeteredCostUsdKnown: number | null = null;
 	let missingMeteredCount = 0;
 	let totalApiEquivalentUsdKnown: number | null = null;
 	let missingApiEquivalentCount = 0;
+	let coordinationCostUsdKnown: number | null = null;
+	let missingCoordinationCount = 0;
+	let reviewEffortUsdKnown: number | null = null;
+	let missingReviewEffortCount = 0;
+	const failures = { infrastructure: 0, incomplete: 0, quality: 0 };
+	let limitsBrokenCount = 0;
+	const limitsBrokenCodes = new Set<string>();
 
 	const quotaByAccount: StrategySummary["quotaByAccount"] = {};
 	const missingSet = new Set<string>();
@@ -1867,21 +2476,37 @@ function summarizeStrategy(strategy: ReplayStrategyId, cells: ReplayCellResult[]
 	for (const c of cells) {
 		if (c.epistemicStatus === "observed") observedCount++;
 		else if (c.epistemicStatus === "estimated") estimatedCount++;
-		else unobservedCounterfactualCount++;
+		else if (c.epistemicStatus === "unobserved_counterfactual") unobservedCounterfactualCount++;
+		else unknownStatusCount++;
 
-		if (c.verifiedCompletion === true) completedScenarioIds.add(c.scenarioId);
+		if (c.verifiedCompletion !== null) verifiedOutcomeCount++;
+		if (c.verifiedCompletion === true) {
+			completedScenarioIds.add(c.scenarioId);
+			if (c.reworkAttempts === 0) firstAttemptSuccesses++;
+		}
 		if (c.defectsCount !== null) defectsTotal = (defectsTotal ?? 0) + c.defectsCount;
+		else missingDefectsCount++;
 		reworkAttemptsTotal += c.reworkAttempts;
 		if (c.abstained) abstentionsCount++;
+		if (c.failureKind) failures[c.failureKind]++;
 
 		if (c.elapsedMs === null) missingElapsedCount++;
 		else totalElapsedMsKnown = (totalElapsedMsKnown ?? 0) + c.elapsedMs;
+
+		if (c.blockingMs === null || c.blockingMs === undefined) missingBlockingCount++;
+		else totalBlockingMsKnown = (totalBlockingMsKnown ?? 0) + c.blockingMs;
 
 		if (c.meteredCostUsd === null) missingMeteredCount++;
 		else totalMeteredCostUsdKnown = Math.round(((totalMeteredCostUsdKnown ?? 0) + c.meteredCostUsd) * 1_000_000) / 1_000_000;
 
 		if (c.apiEquivalentUsd === null) missingApiEquivalentCount++;
 		else totalApiEquivalentUsdKnown = Math.round(((totalApiEquivalentUsdKnown ?? 0) + c.apiEquivalentUsd) * 1_000_000) / 1_000_000;
+
+		if (c.coordinationUsdEq === null || c.coordinationUsdEq === undefined) missingCoordinationCount++;
+		else coordinationCostUsdKnown = Math.round(((coordinationCostUsdKnown ?? 0) + c.coordinationUsdEq) * 1_000_000) / 1_000_000;
+
+		if (c.reviewEffortUsdEq === null || c.reviewEffortUsdEq === undefined) missingReviewEffortCount++;
+		else reviewEffortUsdKnown = Math.round(((reviewEffortUsdKnown ?? 0) + c.reviewEffortUsdEq) * 1_000_000) / 1_000_000;
 
 		for (const [acc, q] of Object.entries(c.quotaDeltaByAccount)) {
 			const bucket = quotaByAccount[acc] ?? {
@@ -1891,32 +2516,67 @@ function summarizeStrategy(strategy: ReplayStrategyId, cells: ReplayCellResult[]
 				missingWeeklyCount: 0,
 			};
 			if (q.window5hPp === null) bucket.missing5hCount++;
-			else bucket.window5hPpKnown = (bucket.window5hPpKnown ?? 0) + q.window5hPp;
+			else bucket.window5hPpKnown = Math.round(((bucket.window5hPpKnown ?? 0) + q.window5hPp) * 1000) / 1000;
 			if (q.windowWeeklyPp === null) bucket.missingWeeklyCount++;
-			else bucket.windowWeeklyPpKnown = (bucket.windowWeeklyPpKnown ?? 0) + q.windowWeeklyPp;
+			else bucket.windowWeeklyPpKnown = Math.round(((bucket.windowWeeklyPpKnown ?? 0) + q.windowWeeklyPp) * 1000) / 1000;
 			quotaByAccount[acc] = bucket;
 		}
 
+		if (c.limitsBroken && c.limitsBroken.length > 0) {
+			limitsBrokenCount++;
+			for (const b of c.limitsBroken) limitsBrokenCodes.add(b.split(":")[0] ?? b);
+		}
 		for (const u of c.unknownFields) missingSet.add(`${c.scenarioId}:${u}`);
 	}
 
+	const verifiedTasks = completedScenarioIds.size;
+	const round6 = (n: number) => Math.round(n * 1_000_000) / 1_000_000;
+	const unknownCount = unobservedCounterfactualCount + unknownStatusCount;
 	return {
 		strategy,
+		sampleSize: cells.length,
 		scenarioCount: cells.length,
 		observedCount,
 		estimatedCount,
 		unobservedCounterfactualCount,
-		distinctVerifiedCompletions: completedScenarioIds.size,
+		unknownCount,
+		observedCoverage: observedCount,
+		simulatedCoverage: estimatedCount,
+		unknownCoverage: unknownCount,
+		distinctVerifiedCompletions: verifiedTasks,
+		distinctVerifiedTasks: verifiedTasks,
+		firstAttemptSuccesses,
+		verifiedOutcomeCount,
+		firstAttemptSuccessRate:
+			verifiedOutcomeCount > 0 ? round6(firstAttemptSuccesses / verifiedOutcomeCount) : null,
 		defectsTotal,
+		missingDefectsCount,
 		reworkAttemptsTotal,
+		retriesTotal: reworkAttemptsTotal,
+		coordinationCostUsdKnown,
+		missingCoordinationCount,
+		reviewEffortUsdKnown,
+		missingReviewEffortCount,
 		abstentionsCount,
 		totalElapsedMsKnown,
 		missingElapsedCount,
+		totalBlockingMsKnown,
+		missingBlockingCount,
 		totalMeteredCostUsdKnown,
 		missingMeteredCount,
 		totalApiEquivalentUsdKnown,
 		missingApiEquivalentCount,
+		// All that was spent, failures too, over what came out verified. With one cost missing it is not known: a partial sum would look cheap.
+		meteredCostPerVerifiedTaskUsd:
+			verifiedTasks > 0 && missingMeteredCount === 0 && totalMeteredCostUsdKnown !== null ? round6(totalMeteredCostUsdKnown / verifiedTasks) : null,
+		apiEquivalentCostPerVerifiedTaskUsd:
+			verifiedTasks > 0 && missingApiEquivalentCount === 0 && totalApiEquivalentUsdKnown !== null
+				? round6(totalApiEquivalentUsdKnown / verifiedTasks)
+				: null,
 		quotaByAccount,
+		failures,
+		limitsBrokenCount,
+		limitsBrokenCodes: [...limitsBrokenCodes].sort(),
 		missingDataSummary: [...missingSet].sort(),
 	};
 }
@@ -1938,15 +2598,21 @@ function replayDatasetBlock(
 	for (const sc of scenarios) {
 		for (const lim of sc.limitations) allLimitations.add(lim);
 
+		const scenarioPolicy: AdvisorPolicy = {
+			...policy,
+			...sc.policy,
+			weights: { ...policy.weights, ...(sc.policy?.weights ?? {}) },
+		};
 		const rec = evaluateRouting({
 			task: sc.task,
 			candidates: sc.candidates,
 			accounts: sc.accounts,
-			policy,
+			policy: scenarioPolicy,
 		});
 		recommendations[sc.scenarioId] = rec;
 
 		const fixedCand = sc.candidates.find((c) => c.candidateId === sc.fixedDirectCandidateId);
+		const fixedEval = rec.alternatives.find((a) => a.candidateId === sc.fixedDirectCandidateId);
 		cellsByStrategy.fixed_direct.push(
 			buildCell(
 				sc,
@@ -1954,10 +2620,15 @@ function replayDatasetBlock(
 				sc.fixedDirectCandidateId,
 				fixedCand?.routeClass ?? "R1_SINGLE_EXECUTOR",
 				"Fixed direct baseline.",
+				{
+					unknownFields: fixedEval?.unknownFields ?? [],
+					violations: fixedEval && !fixedEval.eligible ? fixedEval.violations : [],
+				},
 			),
 		);
 
 		const curCand = sc.candidates.find((c) => c.candidateId === sc.currentDispatchCandidateId);
+		const curEval = rec.alternatives.find((a) => a.candidateId === sc.currentDispatchCandidateId);
 		cellsByStrategy.current_dispatch.push(
 			buildCell(
 				sc,
@@ -1965,6 +2636,10 @@ function replayDatasetBlock(
 				sc.currentDispatchCandidateId,
 				curCand?.routeClass ?? "R1_SINGLE_EXECUTOR",
 				"Current integrated dispatch baseline.",
+				{
+					unknownFields: curEval?.unknownFields ?? [],
+					violations: curEval && !curEval.eligible ? curEval.violations : [],
+				},
 			),
 		);
 
@@ -1976,7 +2651,7 @@ function replayDatasetBlock(
 				rec.selectedCandidateId,
 				rec.recommendedRoute,
 				rec.rationale,
-				winnerEval?.unknownFields ?? [],
+				{ unknownFields: winnerEval?.unknownFields ?? [] },
 			),
 		);
 	}
@@ -2001,10 +2676,12 @@ function replayDatasetBlock(
 }
 
 export interface RunOfflineReplayOptions {
-	dataset?: "all" | "experimental" | "synthetic";
+	dataset?: "all" | "experimental" | "synthetic" | "local";
 	policy?: Partial<AdvisorPolicy>;
 	/** Optional path to an external JSONL ExperienceRecord store to include in subtractive analysis. */
 	externalExperiencePath?: string;
+	/** Optional override for the read-only local PODA delegation ledger path. */
+	localLedgerPath?: string;
 }
 
 /**
@@ -2050,6 +2727,30 @@ export function runOfflineReplay(options: RunOfflineReplayOptions = {}): Offline
 				)
 			: null;
 
+	let localBlock: DatasetReplayBlock | null = null;
+	if (dataset === "local") {
+		const local = buildLocalReplayData({ ledgerPath: options.localLedgerPath, policy });
+		const byStrategy: Record<ReplayStrategyId, ReplayCellResult[]> = {
+			fixed_direct: local.cells.filter((c) => c.strategy === "fixed_direct"),
+			current_dispatch: local.cells.filter((c) => c.strategy === "current_dispatch"),
+			advisor_4route: local.cells.filter((c) => c.strategy === "advisor_4route"),
+		};
+		localBlock = {
+			datasetKind: "local_records",
+			title: "Local PODA Delegation Records (read-only, not part of all)",
+			scenarioCount: local.taskCount,
+			noRecords: !local.hasRecords,
+			summaries: {
+				fixed_direct: summarizeStrategy("fixed_direct", byStrategy.fixed_direct),
+				current_dispatch: summarizeStrategy("current_dispatch", byStrategy.current_dispatch),
+				advisor_4route: summarizeStrategy("advisor_4route", byStrategy.advisor_4route),
+			},
+			cells: local.cells,
+			recommendations: local.recommendations,
+			limitations: local.limitations,
+		};
+	}
+
 	// Subtractive analysis runs ONLY on real observed records (never mixes synthetic fixtures!)
 	const observedRecords = [...historicalRecords, ...externalRecords].filter(
 		(r) => r.sourceKind !== "synthetic_fixture",
@@ -2064,9 +2765,10 @@ export function runOfflineReplay(options: RunOfflineReplayOptions = {}): Offline
 		policyVersion: policy.policyVersion,
 		budgetUsd: policy.maxMeteredSpendUsd,
 		scientificDisclaimer:
-			"Retrospective offline replay only. Unexecuted advisor selections are marked unobserved_counterfactual and MUST NOT be reported as proven causal savings. Real experimental records (T01/T02/T02b, n=1 per arm) are kept strictly separate from synthetic fixtures.",
+			"Retrospective offline replay only. Unexecuted advisor selections are marked unobserved_counterfactual and MUST NOT be reported as proven causal savings. Real experimental records (T01/T02/T02b, n=1 per arm) are kept strictly separate from synthetic fixtures. Local records are only read on explicit --dataset local and never part of all.",
 		experimentalBlock,
 		syntheticBlock,
+		localBlock,
 		historicalRecordCounts: {
 			t01: historicalRecords.filter((r) => r.experienceId.startsWith("exp-t01-")).length,
 			t02: historicalRecords.filter((r) => r.experienceId.startsWith("exp-t02-")).length,
@@ -2104,14 +2806,30 @@ function fmtNum(value: number | null, suffix = "", decimals = 4): string {
 	return `${value.toFixed(decimals)}${suffix}`;
 }
 
+function fmtQuota(quota: StrategySummary["quotaByAccount"]): string {
+	const entries = Object.entries(quota);
+	if (entries.length === 0) return "none declared";
+	return entries
+		.map(([acc, q]) => {
+			const w5 = q.window5hPpKnown === null ? `N/D${q.missing5hCount ? `×${q.missing5hCount}` : ""}` : `${q.window5hPpKnown}${q.missing5hCount ? ` (+${q.missing5hCount} N/D)` : ""}`;
+			const wk = q.windowWeeklyPpKnown === null ? `N/D${q.missingWeeklyCount ? `×${q.missingWeeklyCount}` : ""}` : `${q.windowWeeklyPpKnown}${q.missingWeeklyCount ? ` (+${q.missingWeeklyCount} N/D)` : ""}`;
+			return `${acc}: 5h=${w5}pp, week=${wk}pp`;
+		})
+		.join("; ");
+}
+
 function formatBlockMarkdown(block: DatasetReplayBlock): string {
 	const lines: string[] = [];
 	lines.push(`## ${block.title}`);
 	lines.push("");
+	if (block.noRecords) {
+		lines.push("No delegation records found for this IDU_HOME; nothing to replay.");
+		lines.push("");
+	}
 	lines.push(
-		"| Strategy | Scenarios | Observed / Est / Unobs-CF | Verified PASS | Defects | Rework | Abstain | Metered USD | API-Eq USD (ref) | Elapsed (known) |",
+		"| Strategy | Sample | Coverage obs/sim/unk | Distinct verified tasks | Abstained | 1st-attempt success | Defects | Failures infra/inc/qual | Elapsed | Blocking | Retries | Review USD | Coordination USD | Metered USD | API-Eq USD (ref) | Quota by account | Cost/verified task (metered / API-eq) | Baseline limit breaks |",
 	);
-	lines.push("| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+	lines.push("| --- | ---: | --- | ---: | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |");
 	for (const strat of ["fixed_direct", "current_dispatch", "advisor_4route"] as ReplayStrategyId[]) {
 		const s = block.summaries[strat];
 		const metered =
@@ -2126,9 +2844,49 @@ function formatBlockMarkdown(block: DatasetReplayBlock): string {
 			s.totalElapsedMsKnown === null
 				? `N/D`
 				: `${(s.totalElapsedMsKnown / 1000).toFixed(1)}s${s.missingElapsedCount > 0 ? ` (+${s.missingElapsedCount} N/D)` : ""}`;
+		const blocking =
+			s.totalBlockingMsKnown === null
+				? `N/D (${s.missingBlockingCount} missing)`
+				: `${(s.totalBlockingMsKnown / 1000).toFixed(1)}s${s.missingBlockingCount > 0 ? ` (+${s.missingBlockingCount} N/D)` : ""}`;
+		const review =
+			s.reviewEffortUsdKnown === null
+				? `N/D (${s.missingReviewEffortCount} missing)`
+				: `$${fmtNum(s.reviewEffortUsdKnown)}${s.missingReviewEffortCount > 0 ? ` (+${s.missingReviewEffortCount} N/D)` : ""}`;
+		const coordination =
+			s.coordinationCostUsdKnown === null
+				? `N/D (${s.missingCoordinationCount} missing)`
+				: `$${fmtNum(s.coordinationCostUsdKnown)}${s.missingCoordinationCount > 0 ? ` (+${s.missingCoordinationCount} N/D)` : ""}`;
+		// Of what was not observed nobody counted the retries: that is not zero.
+		const retries = s.unknownCoverage === 0 ? String(s.retriesTotal) : s.unknownCoverage === s.sampleSize ? "N/D" : `${s.retriesTotal} (+${s.unknownCoverage} N/D)`;
+		const firstAttempt =
+			s.firstAttemptSuccessRate === null
+				? `N/D (${s.firstAttemptSuccesses})`
+				: `${s.firstAttemptSuccesses} of ${s.verifiedOutcomeCount} judged`;
+		const costPer =
+			s.meteredCostPerVerifiedTaskUsd === null && s.apiEquivalentCostPerVerifiedTaskUsd === null
+				? "N/D"
+				: `${s.meteredCostPerVerifiedTaskUsd === null ? "N/D" : `$${fmtNum(s.meteredCostPerVerifiedTaskUsd)}`} / ${s.apiEquivalentCostPerVerifiedTaskUsd === null ? "N/D" : `$${fmtNum(s.apiEquivalentCostPerVerifiedTaskUsd)}`}`;
+		const breaks =
+			s.limitsBrokenCount === 0
+				? "none"
+				: `${s.limitsBrokenCount} cell(s): ${s.limitsBrokenCodes.join(", ")}`;
 		lines.push(
-			`| \`${strat}\` | ${s.scenarioCount} | ${s.observedCount} / ${s.estimatedCount} / ${s.unobservedCounterfactualCount} | ${s.distinctVerifiedCompletions} | ${s.defectsTotal ?? "N/D"} | ${s.reworkAttemptsTotal} | ${s.abstentionsCount} | ${metered} | ${apiEq} | ${elapsed} |`,
+			`| \`${strat}\` | ${s.sampleSize} | ${s.observedCoverage} / ${s.simulatedCoverage} / ${s.unknownCoverage} | ${s.distinctVerifiedTasks} | ${s.abstentionsCount} | ${firstAttempt} | ${s.defectsTotal ?? "N/D"} (${s.missingDefectsCount} N/D) | ${s.failures.infrastructure} / ${s.failures.incomplete} / ${s.failures.quality} | ${elapsed} | ${blocking} | ${retries} | ${review} | ${coordination} | ${metered} | ${apiEq} | ${fmtQuota(s.quotaByAccount)} | ${costPer} | ${breaks} |`,
 		);
+	}
+	lines.push("");
+	for (const strat of ["fixed_direct", "current_dispatch", "advisor_4route"] as ReplayStrategyId[]) {
+		const s = block.summaries[strat];
+		if (s.limitsBrokenCount > 0) {
+			const brokenCells = block.cells.filter(
+				(c) => c.strategy === strat && c.limitsBroken && c.limitsBroken.length > 0,
+			);
+			lines.push(
+				`- **Baseline limits broken (${strat})**: ${brokenCells
+					.map((c) => `${c.scenarioId} -> ${c.limitsBroken.map((b) => b.split(":")[0]).join(",")}`)
+					.join("; ")}`,
+			);
+		}
 	}
 	lines.push("");
 	lines.push("### Per-Scenario Advisor Decisions");
@@ -2165,6 +2923,9 @@ export function formatReplayReportMarkdown(report: OfflineReplayReport): string 
 	}
 	if (report.syntheticBlock) {
 		lines.push(formatBlockMarkdown(report.syntheticBlock));
+	}
+	if (report.localBlock) {
+		lines.push(formatBlockMarkdown(report.localBlock));
 	}
 	lines.push("## Subtractive Self-Improvement Proposals (Read-Only, Real Observed Runs Only)");
 	if (report.subtractiveProposals.length === 0) {

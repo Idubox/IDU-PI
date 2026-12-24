@@ -19,13 +19,49 @@
  *
  * No agent is told of the folder or the key: `idu_do` drops both from its environment before it starts anyone.
  */
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { basename, isAbsolute, join } from "node:path";
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
 
 export const PODA_INBOX_ENV = "PODA_DO_INBOX";
 export const PODA_INBOX_KEY_ENV = "PODA_DO_INBOX_KEY";
+export const PODA_LIVE_MESSAGES_ENV = "PODA_CLAUDE_LIVE_MESSAGES";
+const LIVE_MESSAGES_PREF = "claudeLiveMessages";
+
+/** The terminal's settings file in IDU_HOME, where the preference lives. */
+export function podaLiveMessagesPrefPath(): string {
+	return join(getIduHome(), "poda", "terminal.json");
+}
+
+export function readClaudeLiveMessagesPreference(path = podaLiveMessagesPrefPath()): boolean {
+	try {
+		const saved = JSON.parse(readFileSync(path, "utf8")) as { [LIVE_MESSAGES_PREF]?: unknown };
+		return saved?.[LIVE_MESSAGES_PREF] === true;
+	} catch {
+		return false;
+	}
+}
+
+/** Saves the preference, keeping the other settings of the file. It throws when the file is there and cannot be read: it is not written over. */
+export function saveClaudeLiveMessagesPreference(enabled: boolean, path = podaLiveMessagesPrefPath()): void {
+	let saved: object = {};
+	if (existsSync(path)) {
+		const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error(`Ajustes dañados: ${path}`);
+		saved = parsed;
+	}
+	mkdirSync(dirname(path), { recursive: true });
+	writeFileSync(path, `${JSON.stringify({ ...saved, [LIVE_MESSAGES_PREF]: enabled }, null, 2)}\n`, "utf8");
+}
+
+/** `PODA_CLAUDE_LIVE_MESSAGES=1` or `0` wins; without it, the saved preference, off by default. */
+export function claudeLiveMessagesEnabled(env: NodeJS.ProcessEnv = process.env, path = podaLiveMessagesPrefPath()): boolean {
+	const flag = env[PODA_LIVE_MESSAGES_ENV]?.trim();
+	if (flag === "1") return true;
+	if (flag === "0") return false;
+	return readClaudeLiveMessagesPreference(path);
+}
 
 /** What may wait at once. Together they still fit in the command line that sends them as one message when the turn ends. */
 export const INBOX_MAX_MESSAGES = 20;
@@ -46,6 +82,34 @@ export interface PodaInboxAddress {
 export interface PodaHeldMessage {
 	readonly id: string;
 	readonly text: string;
+}
+
+interface OutboxItem extends PodaHeldMessage {
+	readonly seq: number | null;
+	readonly uuid: string;
+	/** It was written to the CLI's stdin: without a receipt it is not sent again by itself. */
+	sent: boolean;
+}
+
+/** The uuid of a top-level replay of a user message, or null. Nothing inside a tool result or text is read as one. */
+function replayUuidOf(line: string): string | null {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(line);
+	} catch {
+		return null;
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+	const event = parsed as Record<string, unknown>;
+	if (event.type !== "user" || event.isReplay !== true || typeof event.uuid !== "string" || !event.uuid) return null;
+	if (event.parent_tool_use_id !== undefined && event.parent_tool_use_id !== null) return null;
+	const message = event.message;
+	if (typeof message !== "object" || message === null || Array.isArray(message)) return null;
+	const { role, content } = message as Record<string, unknown>;
+	if (role !== "user" || !Array.isArray(content)) return null;
+	const blocks = content.filter((block): block is Record<string, unknown> => typeof block === "object" && block !== null && !Array.isArray(block));
+	if (blocks.some((block) => block.type === "tool_result" || block.type === "toolResult")) return null;
+	return blocks.some((block) => block.type === "text" && typeof block.text === "string") ? event.uuid : null;
 }
 
 const fileOf = (seq: number, state: "json" | "taken" | "back"): string => `${String(seq).padStart(6, "0")}.${state}`;
@@ -87,10 +151,12 @@ function sweep(root: string): void {
 export class PodaTurnOutbox {
 	public readonly address: PodaInboxAddress;
 	private readonly root: string;
+	/** Native delivery: a replay line with the top-level uuid is the only receipt; old HMAC receipts do not count. */
+	private native = false;
 	/** Not known to be delivered. Without a `seq`, it was never written. */
-	private items: { readonly id: string; readonly text: string; readonly seq: number | null }[] = [];
-	/** Taken by `idu_do` before the turn was over, without a receipt so far. */
-	private doubtful: { readonly id: string; readonly text: string; readonly seq: number | null }[] = [];
+	private items: OutboxItem[] = [];
+	/** Taken or written to stdin before the turn was over, without a receipt so far. */
+	private doubtful: OutboxItem[] = [];
 	/** Delivered and not told yet by `collect`. */
 	private news: PodaHeldMessage[] = [];
 	private count = 0;
@@ -118,10 +184,29 @@ export class PodaTurnOutbox {
 		return this.doubtful;
 	}
 
-	/** Every line that the orchestrator prints goes through here, also after `withdraw`: the receipts in it are the only proof of a delivery. */
+	/** The turn delivers through the CLI's stdin; fixed when the turn starts. */
+	public useNative(): void {
+		this.native = true;
+	}
+
+	/** Every line that the orchestrator prints goes through here, also after `withdraw`: only a replay with the message's top-level uuid is proof. */
 	public heard(line: string): void {
+		if (this.native) {
+			const uuid = replayUuidOf(line);
+			if (uuid === null) return;
+			const known = [...this.doubtful, ...this.items].filter((item) => item.uuid === uuid);
+			if (known.length === 0) return;
+			this.settle(known);
+			// No longer waiting, but `idu_do` may not have seen it yet: what it asks for (only paid models, a source) holds for the whole turn.
+			for (const { seq } of known) if (seq !== null) moved(join(this.address.dir, fileOf(seq, "json")), join(this.address.dir, fileOf(seq, "taken")));
+			return;
+		}
 		const known = [...this.doubtful, ...this.items].filter(({ seq }) => seq !== null && line.includes(receiptOf(this.address, seq)));
 		if (known.length === 0) return;
+		this.settle(known);
+	}
+
+	private settle(known: readonly OutboxItem[]): void {
 		this.doubtful = this.doubtful.filter((item) => !known.includes(item));
 		this.items = this.items.filter((item) => !known.includes(item));
 		this.given.push(...known);
@@ -132,8 +217,35 @@ export class PodaTurnOutbox {
 	public add(text: string, critico: boolean): string | null {
 		if (this.items.length >= INBOX_MAX_MESSAGES || this.items.reduce((sum, item) => sum + item.text.length, text.length) > INBOX_MAX_CHARS) return null;
 		const id = `${basename(this.address.dir)}:${++this.count}`;
-		this.items.push({ id, text, seq: this.open ? this.write(text, critico) : null });
+		this.items.push({ id, text, seq: this.open ? this.write(text, critico) : null, uuid: randomUUID(), sent: false });
 		return id;
+	}
+
+	private find(id: string): OutboxItem | undefined {
+		return this.items.find((item) => item.id === id) ?? this.doubtful.find((item) => item.id === id);
+	}
+
+	/** The top-level uuid of the message's JSON line. */
+	public uuidOf(id: string): string | null {
+		return this.find(id)?.uuid ?? null;
+	}
+
+	/** True when the message has a file that `idu_do` can see. */
+	public written(id: string): boolean {
+		const item = this.find(id);
+		return item !== undefined && item.seq !== null;
+	}
+
+	/** It was written to the CLI's stdin. */
+	public markSent(id: string): void {
+		const item = this.find(id);
+		if (item) item.sent = true;
+	}
+
+	/** The write failed: it certainly did not leave, so it can go with the next turn. */
+	public markUnsent(uuid: string): void {
+		const item = [...this.items, ...this.doubtful].find((candidate) => candidate.uuid === uuid);
+		if (item) item.sent = false;
 	}
 
 	private write(text: string, critico: boolean): number | null {
@@ -168,8 +280,14 @@ export class PodaTurnOutbox {
 	 */
 	public withdraw(): readonly PodaHeldMessage[] {
 		this.open = false;
-		const back = this.items.filter((item) => item.seq === null || this.takeBack(item.seq));
-		this.doubtful.push(...this.items.filter((item) => !back.includes(item)));
+		const back: OutboxItem[] = [];
+		const doubtful: OutboxItem[] = [];
+		for (const item of this.items) {
+			if (item.sent) doubtful.push(item);
+			else if (item.seq === null || this.takeBack(item.seq)) back.push(item);
+			else doubtful.push(item);
+		}
+		this.doubtful.push(...doubtful);
 		this.items = [];
 		try {
 			rmSync(this.address.dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 });
@@ -216,8 +334,8 @@ export class PodaUserInbox {
 	 * Reads one file of the folder: null when it is not a message that the screen of this turn wrote there, or is not there any more.
 	 * `unreadable`: the system did not let it be read now, so nothing is known of it.
 	 */
-	private read(seq: number): { readonly text: string; readonly critico: boolean } | null | "unreadable" {
-		const path = join(this.address.dir, fileOf(seq, "json"));
+	private read(seq: number, state: "json" | "taken" = "json"): { readonly text: string; readonly critico: boolean } | null | "unreadable" {
+		const path = join(this.address.dir, fileOf(seq, state));
 		let fd: number | null = null;
 		let raw: string;
 		try {
@@ -290,7 +408,35 @@ export class PodaUserInbox {
 
 	/** Every text of the user received in this turn so far, taken or still waiting. Does not consume anything. */
 	public messages(): readonly string[] {
-		return [...new Set([...this.seen, ...this.pending().map((message) => message.text)])];
+		const pending = this.pending();
+		this.learnDelivered();
+		for (const message of pending) if (message.critico) this.critico = true;
+		return [...new Set([...this.seen, ...pending.map((message) => message.text)])];
+	}
+
+	/** True while there is a message that the orchestrator has not received. */
+	public get waiting(): boolean {
+		return this.pending().length > 0;
+	}
+
+	/** Those that reached the orchestrator by another way (its own input) without passing through here. */
+	private learnDelivered(): void {
+		let names: string[];
+		try {
+			names = readdirSync(this.address.dir);
+		} catch {
+			return;
+		}
+		for (const name of names.sort()) {
+			if (!/^\d{6}\.taken$/.test(name)) continue;
+			const seq = Number(name.slice(0, 6));
+			if (this.spent.has(seq)) continue;
+			const message = this.known.get(seq) ?? this.read(seq, "taken");
+			if (!message || message === "unreadable") continue;
+			this.spent.add(seq);
+			this.seen.push(message.text);
+			if (message.critico) this.critico = true;
+		}
 	}
 
 	/** Calls once, as soon as there is a message. Every call that waits is told, whichever takes it. Returns how to stop looking. */

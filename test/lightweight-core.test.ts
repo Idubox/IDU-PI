@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import { buildWorkerArgs } from "../src/cmdline.js";
 import { buildWorkerSpawnEnv } from "../src/runner.js";
@@ -642,16 +642,22 @@ test("Universal Engram read-only harness enforcement covers Pi, Gentle Shell, Co
 		writeFileSync(noEngramMcp, JSON.stringify({ mcpServers: { codegraph: { command: "codegraph" } } }), "utf8");
 		assert.equal(buildPiReadOnlyEngramMcpConfig({ sourceMcpPath: noEngramMcp, iduHome }), null);
 
-		// Pi CLI args include --mcp-config and --exclude-tools by default, lifted by allowEngramWrite
+		// Pi CLI args include -e <adapter> and --mcp-config when the adapter is installed, lifted by allowEngramWrite
+		const adapterPath = join(home, ".pi", "agent", "npm", "node_modules", "pi-mcp-adapter", "index.ts");
+		mkdirSync(dirname(adapterPath), { recursive: true });
+		writeFileSync(adapterPath, "// fake pi-mcp-adapter entry\n", "utf8");
 		const piProfile: IduProfile = { harness: "pi", provider: "nan", model: "deepseek-v4-flash" };
 		const piArgs = buildWorkerArgs(piProfile, "Explore repo", [], mockConfig, {
+			homeDir: home,
 			readOnlyEngramMcpPath: generatedPiMcp!,
 		}).args;
+		assert.equal(piArgs[piArgs.indexOf("-e") + 1], adapterPath);
 		assert.equal(piArgs[piArgs.indexOf("--mcp-config") + 1], generatedPiMcp);
 		assert.equal(piArgs[piArgs.indexOf("--exclude-tools") + 1], buildPiExcludedEngramTools());
 		assert.ok(piArgs[piArgs.indexOf("--exclude-tools") + 1].includes("engram_mem_save"));
 
 		const piWriteArgs = buildWorkerArgs(piProfile, "Explore repo", [], mockConfig, {
+			homeDir: home,
 			allowEngramWrite: true,
 			readOnlyEngramMcpPath: generatedPiMcp!,
 		}).args;
@@ -708,10 +714,14 @@ test("Universal Engram read-only harness enforcement covers Pi, Gentle Shell, Co
 		const ocProfile: IduProfile = { harness: "opencode", model: "MiniMax-M3", permissions: "read-only" };
 		const ocRoArgs = buildWorkerArgs(ocProfile, "Inspect repo", [], mockConfig).args;
 		assert.ok(ocRoArgs.includes("--standalone"), "OpenCode read-only worker must pass --standalone");
-		const ocWriteArgs = buildWorkerArgs(ocProfile, "Write notes", [], mockConfig, {
+		const ocWriteArgs = buildWorkerArgs({ ...ocProfile, permissions: "workspace" }, "Write notes", [], mockConfig, {
 			allowEngramWrite: true,
 		}).args;
 		assert.equal(ocWriteArgs.includes("--standalone"), false);
+		// The shared service would ignore what keeps a read-only worker from writing, whatever it may do in Engram.
+		const ocRoNotesArgs = buildWorkerArgs(ocProfile, "Write notes", [], mockConfig, { allowEngramWrite: true }).args;
+		assert.ok(ocRoNotesArgs.includes("--standalone"));
+		assert.equal(ocRoNotesArgs[ocRoNotesArgs.indexOf("--agent") + 1], "build");
 
 		// Pi read-only --tools allowlist keeps codegraph_explore + read-only Engram tools while excluding bash/edit/write/mem_save
 		const piRoAllowlist = buildPiReadOnlyToolsAllowlist();
@@ -838,6 +848,13 @@ test("OpenCode --standalone debug config applies buildWorkerSpawnEnv OPENCODE_CO
 		return;
 	}
 	const tempIdu = mkdtempSync(join(tmpdir(), "idu-oc-int-"));
+	// A home of its own that has Engram: whether this computer has it says nothing of the override.
+	const home = join(tempIdu, "user");
+	mkdirSync(join(home, ".config", "opencode"), { recursive: true });
+	writeFileSync(join(home, ".config", "opencode", "opencode.json"), JSON.stringify({ mcp: { engram: { type: "local", command: ["engram", "mcp"] } } }));
+	const real = { USERPROFILE: process.env.USERPROFILE, HOME: process.env.HOME };
+	process.env.USERPROFILE = home;
+	process.env.HOME = home;
 	try {
 		const env = buildWorkerSpawnEnv(
 			{
@@ -875,6 +892,10 @@ test("OpenCode --standalone debug config applies buildWorkerSpawnEnv OPENCODE_CO
 		);
 		assert.equal(deniedSave, true, "Expected OpenCode override layer to deny engram_mem_save");
 	} finally {
+		for (const [name, value] of Object.entries(real)) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
 		rmSync(tempIdu, { recursive: true, force: true });
 	}
 });

@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { cleanupPodaSandboxLeftovers, cleanupPodaSandboxRun, podaSandboxAvailable, podaSandboxHelper, prepareSandboxNode, runInPodaSandbox, SANDBOX_NODE_FLAGS } from "../src/poda/sandbox/windows-sandbox.js";
 import { OBSERVER_UNIT_FILES } from "./fixtures/poda-observer-units.js";
 import { PODA_OBSERVER_UNIT_CHECKS } from "../src/poda/p07-5-observer-unit-checks.js";
@@ -13,10 +13,19 @@ import { runPodaWorkUnitModuleChecks } from "../src/poda/p07-5-work-unit-check.j
 
 const skip = podaSandboxAvailable() ? false : "PODA's sandbox needs Windows and poda-sandbox.exe (pnpm build with Go)";
 
+/**
+ * One copy of Node for the whole file, linked into the home of each test: the tests go one after another, so they never share it at
+ * once, and each home still has its own runs. Never a link to the installed Node: what a run is given to read would change on it.
+ */
+const nodeHome = mkdtempSync(join(tmpdir(), "poda-sandbox-node-"));
+after(() => rmSync(nodeHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+
 function sandbox(): { root: string; iduHome: string; cleanup: () => void } {
 	const root = mkdtempSync(join(tmpdir(), "poda-sandbox-"));
 	const iduHome = join(root, "idu");
-	mkdirSync(iduHome);
+	const copies = join(iduHome, "poda", "sandbox", "node", process.version);
+	mkdirSync(copies, { recursive: true });
+	linkSync(prepareSandboxNode(nodeHome), join(copies, "node.exe"));
 	return { root, iduHome, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 

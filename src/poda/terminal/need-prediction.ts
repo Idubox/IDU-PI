@@ -4,12 +4,12 @@
  * or time is missing, it gives what it has.
  */
 import { execFile } from "node:child_process";
-import { extname, join } from "node:path";
+import { extname } from "node:path";
 import { safeGitEnv } from "../../git-safe.js";
 import { redactSecretsInText } from "../../security-scan.js";
 import { needWords } from "./armario.js";
 import { wordHashes, type PodaDelegationRecord } from "./delegations.js";
-import { forbiddenReason } from "./manos.js";
+import { allowedPaths } from "./manos.js";
 
 /** How long the whole prediction may take. */
 export const PREDICT_BOUND_MS = 1_500;
@@ -294,6 +294,64 @@ function declaredLine(text: string, term: string): boolean {
 	}
 }
 
+/** What the text of a file says of each searched term, in the order of the terms. */
+interface TermMatches {
+	readonly count: number[];
+	readonly declared: (number | undefined)[];
+}
+
+const variantsOf = (terms: readonly TermSpec[]): string[] => [...new Set(terms.flatMap((term) => term.variants))].sort((a, b) => b.length - a.length);
+const escaped = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const declarationPattern = (variants: readonly string[], space: string): string =>
+	`((function|class|const|let|var|interface|type|enum|def|fn|struct|trait|impl|func|module|namespace|record|val)${space}+[A-Za-z0-9_$.]*)(${variants.map(escaped).join("|")})`;
+
+/**
+ * One search for the lines with any of the words. The words go in one pattern: git looks for several `-e` one by one,
+ * and over the same lines that takes seven times longer. Null when there is no word to look for.
+ */
+function searchArgs(terms: readonly TermSpec[]): string[] | null {
+	const variants = variantsOf(terms);
+	if (variants.length === 0) return null;
+	return ["-c", "core.quotepath=false", "-c", "color.ui=false", "grep", "--untracked", "-n", "-I", "-i", "-E", "-e", `(${variants.map(escaped).join("|")})`, "--"];
+}
+
+/** Reads `path:line:text`: the lines with each term (when they are to be counted) and the first one that declares it. */
+function readMatchedLines(stdout: string, terms: readonly TermSpec[], matchesOf: (rawPath: string) => TermMatches | null, counts: boolean): void {
+	const declares = new RegExp(declarationPattern(variantsOf(terms), "\\s"), "i");
+	let name = "";
+	let matches: TermMatches | null = null;
+	for (let from = 0, to = stdout.indexOf("\n"); to >= 0; from = to + 1, to = stdout.indexOf("\n", from)) {
+		const first = stdout.indexOf(":", from);
+		const second = first < 0 ? -1 : stdout.indexOf(":", first + 1);
+		if (first <= from || second < 0 || second > to) continue;
+		if (stdout.slice(from, first) !== name) {
+			name = stdout.slice(from, first);
+			matches = matchesOf(name);
+		}
+		const line = Number(stdout.slice(first + 1, second));
+		if (!matches || !Number.isInteger(line) || line < 1) continue;
+		const text = stdout.slice(second + 1, to);
+		const lower = text.toLowerCase();
+		const declaration = declares.test(text);
+		for (let index = 0; index < terms.length; index++) {
+			const term = terms[index]!;
+			if (counts && term.variants.some((variant) => lower.includes(variant))) matches.count[index] = (matches.count[index] ?? 0) + 1;
+			if (!declaration || line >= (matches.declared[index] ?? Infinity)) continue;
+			if (term.variants.some((variant) => lower.includes(variant) && declaredLine(text, variant)) || declaredLine(text, term.display.toLowerCase())) matches.declared[index] = line;
+		}
+	}
+}
+
+/** Reads `path:count`. */
+function readCounts(stdout: string, add: (rawPath: string, count: number) => void): void {
+	for (const raw of stdout.split(/\r?\n/)) {
+		const cut = raw.lastIndexOf(":");
+		if (cut <= 0) continue;
+		const count = Number(raw.slice(cut + 1));
+		if (Number.isFinite(count) && count > 0) add(raw.slice(0, cut), count);
+	}
+}
+
 const symbolLike = (display: string): boolean => display !== display.toLowerCase() || /[_.\/\\-]/.test(display);
 
 /** A path or file name mentioned in the need is already handled by the `named` signal, not as a rare word. */
@@ -335,7 +393,7 @@ interface FileEvidence {
 const idf = (df: number, total: number): number => Math.log(1 + (total - df + 0.5) / (df + 0.5));
 
 /** Parses `git log --name-only` groups into commits of allowed paths, newest first. */
-function parseLogPaths(stdout: string, allowed: ReadonlySet<string>): string[][] {
+function parseLogPaths(stdout: string, allowed: ReadonlySet<string>, byLower: ReadonlyMap<string, string>): string[][] {
 	const commits: string[][] = [];
 	let current: string[] | null = null;
 	for (const raw of stdout.split(/\r?\n/)) {
@@ -347,7 +405,7 @@ function parseLogPaths(stdout: string, allowed: ReadonlySet<string>): string[][]
 		}
 		if (!current || !line.trim()) continue;
 		const path = line.replace(/\\/g, "/").replace(/^\.\//, "");
-		const known = allowed.has(path) ? path : [...allowed].find((candidate) => candidate.toLowerCase() === path.toLowerCase());
+		const known = allowed.has(path) ? path : byLower.get(path.toLowerCase());
 		if (!known) continue;
 		if (!current.includes(known)) current.push(known);
 		if (commits.length > MAX_LOG_COMMITS) break;
@@ -385,20 +443,31 @@ export async function predictFiles(options: PredictFilesOptions): Promise<Predic
 				}
 				return realGit(runDir, cachedEnv, args, timeoutMs, maxBuffer, signal);
 			});
-		const listed = await askGit(runner, dir, ["ls-files", "-co", "--exclude-standard", "-z"], deadline, options.signal);
-		if (!listed.ok || !listed.stdout || options.signal?.aborted) return [];
-		const rawPaths = [...new Set(listed.stdout.split("\0").filter(Boolean).map((path) => path.replace(/\\/g, "/")))].slice(0, MAX_CANDIDATES);
-		const paths: string[] = [];
-		for (const path of rawPaths) {
-			if (left() <= 0) break;
-			if (forbiddenReason(dir, join(dir, path)) === null) paths.push(path);
+		const ask = (args: readonly string[]): Promise<GitRun> => askGit(runner, dir, args, deadline, options.signal);
+		const search = (chosen: readonly TermSpec[]): Promise<GitRun> => {
+			const args = searchArgs(chosen);
+			return args ? ask(args) : Promise.resolve({ ok: false, stdout: "" });
+		};
+		const words = needWords(need);
+		const terms = buildTermSpecs(needTerms(need, words));
+		// What does not depend on the list of files is asked together with it. The words too, unless some must be left out:
+		// which ones depends on the names of the files.
+		const listing = ask(["ls-files", "-co", "--exclude-standard", "-z"]);
+		const logging = ask(["-c", "core.quotepath=false", "log", "--no-merges", "--no-renames", "-n", String(MAX_LOG_COMMITS), "--name-only", "--pretty=format:@@", options.historyRef ?? "HEAD", "--"]);
+		const counting = ask(["-c", "core.quotepath=false", "grep", "--untracked", "-c", "-I", "-E", "-e", "^", "--"]);
+		const searching = terms.length <= MAX_GREP_TERMS ? search(terms) : null;
+		const listed = await listing;
+		if (!listed.ok || !listed.stdout || options.signal?.aborted) {
+			// Without a repository the others end at once too: none is left running in the folder.
+			await Promise.all([logging, counting, searching]);
+			return [];
 		}
+		const rawPaths = [...new Set(listed.stdout.split("\0").filter(Boolean).map((path) => path.replace(/\\/g, "/")))].slice(0, MAX_CANDIDATES);
+		const paths = allowedPaths(dir, rawPaths, () => left() > 0);
 		if (paths.length === 0) return [];
 		const allowed = new Map(paths.map((path) => [path.toLowerCase(), path]));
 		const allowedSet = new Set(paths);
 
-		const words = needWords(need);
-		const terms = buildTermSpecs(needTerms(need, words));
 		const termByKey = new Map(terms.map((term) => [term.key, term]));
 		const evidence = new Map<string, FileEvidence>();
 		const entryOf = (path: string): FileEvidence => {
@@ -460,105 +529,61 @@ export async function predictFiles(options: PredictFilesOptions): Promise<Predic
 			}
 		}
 
-		// Content and history run together: one small `git grep -c` per term (exact per-file counts and document
-		// frequency; tiny output, so frequent words cannot use a line budget), one declaration grep for line numbers and
-		// symbols, and one bounded `git log --name-only` for the recency/frequency prior and co-change.
+		// One search gives every line with any of the words: from it come the exact count of each term in each file (never a
+		// line budget that a frequent word could use up), the document frequency, and the lines that declare something. One
+		// bounded `git log --name-only` gives the recency/frequency prior and the co-change.
 		const pathKeys = new Set<string>();
 		for (const entry of evidence.values()) for (const key of entry.pathTerms.keys()) pathKeys.add(key);
 		const grepTerms = [...terms].sort((a, b) => Number(pathKeys.has(b.key)) - Number(pathKeys.has(a.key)) || b.key.length - a.key.length).slice(0, MAX_GREP_TERMS);
-		const escaped = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-		const allVariants = [...new Set(grepTerms.flatMap((term) => term.variants))].sort((a, b) => b.length - a.length);
-		const declarationPattern = allVariants.length
-			? `((function|class|const|let|var|interface|type|enum|def|fn|struct|trait|impl|func|module|namespace|record|val)[[:space:]]+[A-Za-z0-9_$.]*)(${allVariants.map(escaped).join("|")})`
-			: "";
-		const logArgs = ["-c", "core.quotepath=false", "log", "--no-merges", "--no-renames", "-n", String(MAX_LOG_COMMITS), "--name-only", "--pretty=format:@@", options.historyRef ?? "HEAD", "--"];
-		const declarationArgs = declarationPattern
-			? ["-c", "core.quotepath=false", "-c", "color.ui=false", "grep", "--untracked", "-n", "-I", "-i", "-E", "-e", declarationPattern, "--"]
-			: null;
-		const termArgs = grepTerms.map((term) => [
-			"-c", "core.quotepath=false", "-c", "color.ui=false", "grep", "--untracked", "-c", "-I", "-i", "-F",
-			...term.variants.flatMap((variant) => ["-e", variant]),
-			"--",
-		]);
-		const lineArgs = ["-c", "core.quotepath=false", "grep", "--untracked", "-c", "-I", "-E", "-e", "^", "--"];
-		const [logged, declaredRun, lineRun, ...termRuns] = await Promise.all([
-			askGit(runner, dir, logArgs, deadline, options.signal),
-			declarationArgs ? askGit(runner, dir, declarationArgs, deadline, options.signal) : Promise.resolve({ ok: false, stdout: "" }),
-			askGit(runner, dir, lineArgs, deadline, options.signal),
-			...termArgs.map((args) => askGit(runner, dir, args, deadline, options.signal)),
-		]);
+		const [logged, lineRun, searched] = await Promise.all([logging, counting, searching ?? search(grepTerms)]);
 		if (options.signal?.aborted) return [];
+		const pathOf = (rawPath: string): string | undefined => allowed.get(rawPath.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase());
+		const found = new Map<string, TermMatches>();
+		const matchesOf = (rawPath: string): TermMatches | null => {
+			const path = pathOf(rawPath);
+			if (!path) return null;
+			let matches = found.get(path);
+			if (!matches) found.set(path, (matches = { count: [], declared: [] }));
+			return matches;
+		};
+		if (searched.ok) readMatchedLines(searched.stdout, grepTerms, matchesOf, true);
+		else if (searched.stdout !== "") {
+			// The lines did not fit: only how many there are of each term, and those that declare one.
+			const common = ["-c", "core.quotepath=false", "-c", "color.ui=false", "grep", "--untracked", "-I", "-i"];
+			const [declaredRun, ...termRuns] = await Promise.all([
+				ask([...common, "-n", "-E", "-e", declarationPattern(variantsOf(grepTerms), "[[:space:]]"), "--"]),
+				...grepTerms.map((term) => ask([...common, "-c", "-F", ...term.variants.flatMap((variant) => ["-e", variant]), "--"])),
+			]);
+			termRuns.forEach((run, index) => {
+				if (!run.ok) return;
+				readCounts(run.stdout, (rawPath, count) => {
+					const matches = matchesOf(rawPath);
+					if (matches) matches.count[index] = count;
+				});
+			});
+			if (declaredRun!.ok) readMatchedLines(declaredRun!.stdout, grepTerms, matchesOf, false);
+			if (options.signal?.aborted) return [];
+		}
 		const lineCounts = new Map<string, number>();
 		if (lineRun.ok && lineRun.stdout) {
-			for (const raw of lineRun.stdout.split(/\r?\n/)) {
-				if (!raw) continue;
-				const cut = raw.lastIndexOf(":");
-				if (cut <= 0) continue;
-				const count = Number(raw.slice(cut + 1));
-				if (!Number.isFinite(count) || count <= 0) continue;
-				const rawPath = raw.slice(0, cut).replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
-				const path = allowed.get(rawPath);
+			readCounts(lineRun.stdout, (rawPath, count) => {
+				const path = pathOf(rawPath);
 				if (path) lineCounts.set(path, count);
-			}
+			});
 		}
 		let lineTotal = 0;
 		for (const count of lineCounts.values()) lineTotal += count;
 		const avgLines = Math.max(1, lineCounts.size > 0 ? lineTotal / lineCounts.size : 400);
 
-		const parseCounts = (stdout: string, spec: TermSpec): void => {
-			if (!stdout) return;
-			for (const raw of stdout.split(/\r?\n/)) {
-				if (!raw) continue;
-				const cut = raw.lastIndexOf(":");
-				if (cut <= 0) continue;
-				const count = Number(raw.slice(cut + 1));
-				if (!Number.isFinite(count) || count <= 0) continue;
-				const rawPath = raw.slice(0, cut).replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
-				const path = allowed.get(rawPath);
-				if (!path) continue;
-				const entry = entryOf(path);
-				let stat = entry.contentTerms.get(spec.key);
-				if (!stat) {
-					stat = { display: spec.display, count: 0, firstLine: 1 };
-					entry.contentTerms.set(spec.key, stat);
-				}
-				stat.count += count;
-			}
-		};
-		termRuns.forEach((run, index) => {
-			const spec = grepTerms[index];
-			if (!run.ok || !spec) return;
-			parseCounts(run.stdout, spec);
-		});
-		if (declaredRun.ok && declaredRun.stdout) {
-			const lines = declaredRun.stdout.split(/\r?\n/);
-			if (!declaredRun.stdout.endsWith("\n")) lines.pop();
-			for (const line of lines) {
-				if (!line) continue;
-				const first = line.indexOf(":");
-				if (first <= 0) continue;
-				const second = line.indexOf(":", first + 1);
-				if (second < 0) continue;
-				const rawPath = line.slice(0, first).replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
-				const path = allowed.get(rawPath);
-				if (!path) continue;
-				const lineNo = Number(line.slice(first + 1, second));
-				if (!Number.isInteger(lineNo) || lineNo < 1) continue;
-				const text = line.slice(second + 1);
-				const lowerLine = text.toLowerCase();
-				const entry = entryOf(path);
-				for (const spec of grepTerms) {
-					if (!spec.variants.some((variant) => lowerLine.includes(variant) && declaredLine(text, variant)) && !declaredLine(text, spec.display.toLowerCase())) continue;
-					let stat = entry.contentTerms.get(spec.key);
-					if (!stat) {
-						stat = { display: spec.display, count: 0, firstLine: 1 };
-						entry.contentTerms.set(spec.key, stat);
-					}
-					if (stat.declaredLine === undefined || lineNo < stat.declaredLine) stat.declaredLine = lineNo;
-				}
-			}
+		for (const [path, matches] of found) {
+			const entry = entryOf(path);
+			grepTerms.forEach((term, index) => {
+				const count = matches.count[index] ?? 0;
+				const line = matches.declared[index];
+				if (count > 0 || line !== undefined) entry.contentTerms.set(term.key, { display: term.display, count, firstLine: 1, ...(line !== undefined ? { declaredLine: line } : {}) });
+			});
 		}
-		const commits = logged.ok && logged.stdout ? parseLogPaths(logged.stdout, allowedSet) : [];
+		const commits = logged.ok && logged.stdout ? parseLogPaths(logged.stdout, allowedSet, allowed) : [];
 		const changeFreq = new Map<string, number>();
 		const recency = new Map<string, number>();
 		commits.forEach((files, index) => {

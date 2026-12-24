@@ -72,6 +72,10 @@ test("idu_do: asked without an agent about earlier work, it gives what PODA reme
 		const plain = (await callDelegateTool({}, options)).content[0]!.text;
 		assert.doesNotMatch(plain, /remembers/, "a listing without a request about the past stays short");
 		assert.deepEqual(sent, []);
+		// A project with nothing to remember says so: silence sent orchestrators to look for it everywhere else.
+		const empty = { ...options, memory: { recent: () => [], current: options.memory!.current } };
+		assert.match((await callDelegateTool({ need: "¿dónde quedamos?" }, empty)).content[0]!.text, /no earlier conversation of this project: there is nothing to recover/);
+		assert.doesNotMatch((await callDelegateTool({ need: "corrige el botón" }, empty)).content[0]!.text, /nothing to recover/);
 		assert.match(podaDoTool({ workingDir: "C:/p" }).description, /the listing gives what PODA remembers/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

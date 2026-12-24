@@ -446,6 +446,32 @@ export function extractUsage(stdout: string, harness = ""): UsageReport {
 	};
 }
 
+/** CLIs that report the whole conversation in each run instead of that run (Codex: seen by `idu-pi updates --check`). */
+export const COUNTS_WHOLE_SESSION: ReadonlySet<string> = new Set(["codex"]);
+
+/**
+ * What one run spent, when its CLI reports the total of the conversation and `earlier` holds what each run before it spent. Without
+ * one of those, or with figures that do not fit, nobody knows: it is left unknown.
+ */
+export function usageOfRun(total: UsageReport, earlier: readonly (UsageReport | undefined)[]): UsageReport {
+	if (!total.captured || earlier.length === 0) return total;
+	const unknown: UsageReport = { ...total, tokens: emptyTokens(), reportedCostUsd: null, captured: false, incomplete: true };
+	const tokens = emptyTokens();
+	for (const field of Object.keys(ALIASES) as Array<keyof TokenUsage>) {
+		const sum = total.tokens[field];
+		if (sum === null) continue;
+		let before = 0;
+		for (const run of earlier) {
+			const value = run?.captured ? run.tokens[field] : null;
+			if (value === null) return unknown;
+			before += value;
+		}
+		if (before > sum) return unknown;
+		tokens[field] = sum - before;
+	}
+	return { ...total, tokens };
+}
+
 /** One-line, honest rendering. Says "not reported" rather than implying zero. */
 export function formatUsage(usage: UsageReport | undefined): string {
 	if (!usage || !usage.captured) {
