@@ -735,7 +735,7 @@ export async function contextCommand(argv) {
 	const limitMin = args["limit-min"] !== undefined ? Number(args["limit-min"]) : DEFAULT_LIMIT_MIN;
 	const limitMs = Math.round(limitMin * 60_000);
 	const fakePath = fakeClaudeFromEnv();
-	const stamp = `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+	const stamp = `${Date.now()}-${randomUUID().slice(0, 6)}`;
 	if (!args.spend) {
 		for (const arm of arms) {
 			const runDir = join(runsRoot(args.runs), "context", `${arm}-${stamp}`);

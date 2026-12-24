@@ -187,7 +187,8 @@ export function armBEnv(env = process.env) {
 export function shellQuote(value) {
 	const text = String(value).replace(/\r?\n/g, "\\n");
 	if (/^[A-Za-z0-9_./:=@+-]+$/.test(text)) return text;
-	return `"${text.replace(/"/g, '\\"')}"`;
+	// The backslashes just before a quote, also the closing one, would take away its meaning.
+	return `"${text.replace(/(\\*)("|$)/g, (_, slashes, quote) => slashes + slashes + (quote ? '\\"' : ""))}"`;
 }
 
 export function formatCommand(command, args = []) {
