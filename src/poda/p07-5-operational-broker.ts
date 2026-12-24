@@ -1289,16 +1289,28 @@ async function handle(req, res) {
     return;
   }
   const token = authTokenFrom(req);
+  if (closeRequested) { reject('broker_closing', 'broker close requested', 503); return; }
   if (revoked) { reject('capability_token_revoked', 'capability token revoked', 401); return; }
   if (Date.now() > CONFIG.tokenExpiresAtEpochMs) { reject('capability_token_expired', 'capability token expired', 401); return; }
   if (!tokenMatches(token)) { reject('invalid_capability_token', 'capability token rejected', 401); return; }
+  if (Date.now() > CONFIG.deadlineEpochMs) { reject('deadline_exceeded', 'mission deadline exceeded', 408); return; }
   if (cancelled) { reject('mission_cancelled', cancelReason || 'mission cancelled', 409); return; }
   if (accountingUnsafe) { reject('budget_accounting_unsafe', 'a charge left exact integers; nothing more is admitted', 402); return; }
-  if (Date.now() > CONFIG.deadlineEpochMs) { reject('deadline_exceeded', 'mission deadline exceeded', 408); return; }
   if (totalRequests + pausedRequests >= CONFIG.requestLimits.maxRequests) { reject('request_limit_exceeded', 'mission request limit reached', 429); return; }
   if (active >= CONFIG.requestLimits.maxConcurrent) { reject('concurrency_limit', 'broker concurrency limit reached', 429); return; }
 
   const body = await takeBody(req, CONFIG.requestLimits.maxBytes);
+  // The checks above ran before an await, so revocation, cancellation, deadline, close or another admission may
+  // have changed while the body was read. Re-check them here; everything from this point to the counter increments
+  // is synchronous, so the re-check and the reservation form one atomic admission step.
+  if (closeRequested) { reject('broker_closing', 'broker close requested', 503, { bodyBytes: body.bytes }); return; }
+  if (revoked) { reject('capability_token_revoked', 'capability token revoked', 401, { bodyBytes: body.bytes }); return; }
+  if (Date.now() > CONFIG.tokenExpiresAtEpochMs) { reject('capability_token_expired', 'capability token expired', 401, { bodyBytes: body.bytes }); return; }
+  if (Date.now() > CONFIG.deadlineEpochMs) { reject('deadline_exceeded', 'mission deadline exceeded', 408, { bodyBytes: body.bytes }); return; }
+  if (cancelled) { reject('mission_cancelled', cancelReason || 'mission cancelled', 409, { bodyBytes: body.bytes }); return; }
+  if (accountingUnsafe) { reject('budget_accounting_unsafe', 'a charge left exact integers; nothing more is admitted', 402, { bodyBytes: body.bytes }); return; }
+  if (totalRequests + pausedRequests >= CONFIG.requestLimits.maxRequests) { reject('request_limit_exceeded', 'mission request limit reached', 429, { bodyBytes: body.bytes }); return; }
+  if (active >= CONFIG.requestLimits.maxConcurrent) { reject('concurrency_limit', 'broker concurrency limit reached', 429, { bodyBytes: body.bytes }); return; }
   if (body.tooLarge) { reject('request_too_large', 'request body exceeds limit', 413, { bodyBytes: body.bytes }); return; }
   let parsed;
   try { parsed = JSON.parse(body.raw || '{}'); } catch (_) { reject('invalid_json', 'invalid JSON body', 400); return; }

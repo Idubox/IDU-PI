@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
+import { request as httpRequest } from "node:http";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -24,6 +25,16 @@ async function waitFor<T>(fn: () => T | null | undefined | false, timeoutMs = 50
 		await sleep(30);
 	}
 	throw new Error("waitFor timed out");
+}
+
+async function fastWaitFor<T>(fn: () => T | null | undefined | false, timeoutMs = 1500): Promise<T> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const value = fn();
+		if (value) return value;
+		await sleep(2);
+	}
+	throw new Error("fastWaitFor timed out");
 }
 
 interface TestBroker {
@@ -137,6 +148,35 @@ async function startTestBroker(overrides: {
 			}
 		},
 	};
+}
+
+/** Opens a request and sends all but its last bytes, so the broker is left waiting in takeBody. */
+function openSlowRequest(broker: TestBroker): { response: Promise<{ status: number; raw: string }>; finish(): void } {
+	const body = JSON.stringify({ model: "poda-fake-chat", stream: true, max_completion_tokens: 64, messages: [{ role: "user", content: "test prompt" }] });
+	const cut = Math.max(1, body.length - 10);
+	const url = new URL(`${broker.url}/provider/v1/chat/completions`);
+	let finishRequest!: () => void;
+	const response = new Promise<{ status: number; raw: string }>((resolve, reject) => {
+		const req = httpRequest(
+			{
+				hostname: url.hostname,
+				port: url.port,
+				path: url.pathname,
+				method: "POST",
+				headers: { "content-type": "application/json", authorization: `Bearer ${broker.token}`, "content-length": Buffer.byteLength(body) },
+			},
+			(res) => {
+				let raw = "";
+				res.setEncoding("utf8");
+				res.on("data", (chunk: string) => void (raw += chunk));
+				res.on("end", () => resolve({ status: res.statusCode ?? 0, raw }));
+			},
+		);
+		req.on("error", reject);
+		req.write(body.slice(0, cut));
+		finishRequest = () => req.end(body.slice(cut));
+	});
+	return { response, finish: () => finishRequest() };
 }
 
 function request(
@@ -566,6 +606,110 @@ test("P07.5 operational broker records budget rejection output-limit requested/e
 		assert.equal(parameterSent.value, "low");
 	} finally {
 		await broker.stop();
+	}
+});
+
+test("P07.5 operational broker re-checks request limits after reading the body so concurrent requests never share a slot", async () => {
+	const longMessage = { type: "message" as const, text: "x".repeat(400), usage: { input: 10, cached: 0, output: 4 } };
+	const concurrency = await startTestBroker({ requestLimits: { maxBytes: 262_144, maxConcurrent: 1, maxRequests: 10 }, script: [longMessage] });
+	try {
+		const one = openSlowRequest(concurrency);
+		const two = openSlowRequest(concurrency);
+		await sleep(30);
+		one.finish();
+		two.finish();
+		const replies = await Promise.all([one.response, two.response]);
+		assert.deepEqual(replies.map((reply) => reply.status).sort((a, b) => a - b), [200, 429]);
+		const rejected = concurrency.readAccounting().filter((entry) => entry.status === "rejected" && entry.reason === "concurrency_limit");
+		assert.equal(rejected.length, 1);
+		assert.equal((concurrency.readStatus()?.requests as { rejected: number }).rejected, 1);
+	} finally {
+		await concurrency.stop();
+	}
+
+	const requestLimit = await startTestBroker({ requestLimits: { maxBytes: 262_144, maxConcurrent: 5, maxRequests: 1 }, script: [longMessage] });
+	try {
+		const one = openSlowRequest(requestLimit);
+		const two = openSlowRequest(requestLimit);
+		await sleep(30);
+		one.finish();
+		two.finish();
+		const replies = await Promise.all([one.response, two.response]);
+		assert.deepEqual(replies.map((reply) => reply.status).sort((a, b) => a - b), [200, 429]);
+		const rejected = requestLimit.readAccounting().filter((entry) => entry.status === "rejected" && entry.reason === "request_limit_exceeded");
+		assert.equal(rejected.length, 1);
+		const requests = requestLimit.readStatus()?.requests as { total: number; rejected: number };
+		assert.equal(requests.total, 1);
+		assert.equal(requests.rejected, 1);
+	} finally {
+		await requestLimit.stop();
+	}
+});
+
+test("P07.5 operational broker re-checks revocation, cancellation, deadline and close after reading the body", async () => {
+	const revoked = await startTestBroker();
+	try {
+		const slow = openSlowRequest(revoked);
+		await sleep(30);
+		revoked.appendControl({ cmd: "revoke" });
+		await fastWaitFor(() => revoked.readStatus()?.revoked === true);
+		slow.finish();
+		const reply = await slow.response;
+		assert.equal(reply.status, 401);
+		assert.match(reply.raw, /capability token revoked/);
+		assert.equal(revoked.readAccounting().filter((entry) => entry.status === "rejected" && entry.reason === "capability_token_revoked").length, 1);
+		assert.equal((revoked.readStatus()?.requests as { rejected: number }).rejected, 1);
+	} finally {
+		await revoked.stop();
+	}
+
+	const cancelled = await startTestBroker();
+	try {
+		const slow = openSlowRequest(cancelled);
+		await sleep(30);
+		cancelled.appendControl({ cmd: "cancel", reason: "controller_cancel" });
+		await fastWaitFor(() => cancelled.readStatus()?.cancelled === true);
+		slow.finish();
+		const reply = await slow.response;
+		assert.equal(reply.status, 409);
+		assert.match(reply.raw, /controller_cancel/);
+		assert.equal(cancelled.readAccounting().filter((entry) => entry.status === "rejected" && entry.reason === "mission_cancelled").length, 1);
+		assert.equal((cancelled.readStatus()?.requests as { rejected: number }).rejected, 1);
+	} finally {
+		await cancelled.stop();
+	}
+
+	const expired = await startTestBroker({ deadlineEpochMs: Date.now() + 1500 });
+	try {
+		const slow = openSlowRequest(expired);
+		await sleep(1600);
+		slow.finish();
+		const reply = await slow.response;
+		assert.equal(reply.status, 408);
+		assert.match(reply.raw, /mission deadline exceeded/);
+		assert.equal(expired.readAccounting().filter((entry) => entry.status === "rejected" && entry.reason === "deadline_exceeded").length, 1);
+		assert.equal((expired.readStatus()?.requests as { rejected: number }).rejected, 1);
+	} finally {
+		await expired.stop();
+	}
+
+	const closing = await startTestBroker();
+	let closed = false;
+	try {
+		const exited = new Promise<void>((resolve) => closing.child.once("close", () => resolve()));
+		const slow = openSlowRequest(closing);
+		await sleep(30);
+		closing.appendControl({ cmd: "close" });
+		await fastWaitFor(() => closing.readStatus()?.closeRequested === true);
+		slow.finish();
+		const reply = await slow.response;
+		assert.equal(reply.status, 503);
+		assert.match(reply.raw, /broker close requested/);
+		assert.equal(closing.readAccounting().filter((entry) => entry.status === "rejected" && entry.reason === "broker_closing").length, 1);
+		await exited;
+		closed = true;
+	} finally {
+		if (!closed && closing.child.exitCode === null && closing.child.signalCode === null) await closing.stop();
 	}
 });
 
