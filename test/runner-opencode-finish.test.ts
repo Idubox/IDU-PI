@@ -344,8 +344,10 @@ test("OpenCode runner does not close when new events arrive during the probe, in
 		text("One more thing."),
 		finish("tool-calls"),
 	];
+	// Only on Windows does looking at the processes take long enough for something to arrive meanwhile; elsewhere it arrives just before.
+	const arrivesMs = process.platform === "win32" ? 220 : 40;
 	const spawned = `${emitEvents([text("First answer."), finish("stop")])}
-setTimeout(() => { ${emitEvents(later)} }, 220);
+setTimeout(() => { ${emitEvents(later)} }, ${arrivesMs});
 keepAlive();`;
 	const { record } = runRunner(t, { body: spawned, graceMs: 100, probeMs: 150, timeoutMs: 1_500 });
 	assert.equal(record.status, "timeout");

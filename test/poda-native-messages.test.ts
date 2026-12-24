@@ -92,8 +92,10 @@ if (scenario === "old") {
         init();
         replay(msg.uuid, "first");
         rl.pause();
-        fs.closeSync(0);
-        log({ event: "input-closed" });
+        // Outside Windows, closing it while Node still reads from it ends the process with an abort.
+        const shut = () => { fs.closeSync(0); log({ event: "input-closed" }); };
+        if (process.platform === "win32") shut();
+        else { process.stdin.once("close", shut); process.stdin.destroy(); }
         setTimeout(() => { assistant("m1", "termina igual"); result("termina igual"); setTimeout(() => process.exit(0), 50); }, 1500);
       }
     } else if (scenario === "spoof") {
@@ -119,7 +121,7 @@ if (scenario === "old") {
   });
   rl.on("close", () => {
     log({ event: "stdin-close" });
-    if (scenario !== "two-results" && scenario !== "dirty-second-init") setTimeout(() => process.exit(0), 20);
+    if (scenario !== "two-results" && scenario !== "dirty-second-init" && scenario !== "broken-input") setTimeout(() => process.exit(0), 20);
   });
 }
 `;

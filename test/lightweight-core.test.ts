@@ -848,6 +848,13 @@ test("OpenCode --standalone debug config applies buildWorkerSpawnEnv OPENCODE_CO
 		return;
 	}
 	const tempIdu = mkdtempSync(join(tmpdir(), "idu-oc-int-"));
+	// A home of its own that has Engram: whether this computer has it says nothing of the override.
+	const home = join(tempIdu, "user");
+	mkdirSync(join(home, ".config", "opencode"), { recursive: true });
+	writeFileSync(join(home, ".config", "opencode", "opencode.json"), JSON.stringify({ mcp: { engram: { type: "local", command: ["engram", "mcp"] } } }));
+	const real = { USERPROFILE: process.env.USERPROFILE, HOME: process.env.HOME };
+	process.env.USERPROFILE = home;
+	process.env.HOME = home;
 	try {
 		const env = buildWorkerSpawnEnv(
 			{
@@ -885,6 +892,10 @@ test("OpenCode --standalone debug config applies buildWorkerSpawnEnv OPENCODE_CO
 		);
 		assert.equal(deniedSave, true, "Expected OpenCode override layer to deny engram_mem_save");
 	} finally {
+		for (const [name, value] of Object.entries(real)) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
 		rmSync(tempIdu, { recursive: true, force: true });
 	}
 });

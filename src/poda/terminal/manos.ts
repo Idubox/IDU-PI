@@ -832,9 +832,10 @@ function testFiles(workingDir: string, given: unknown): { readonly files: readon
 	if (!Array.isArray(given) || given.length > MAX_TEST_FILES || given.some((file) => typeof file !== "string")) return { error: `\`files\` of \`test\` must be up to ${MAX_TEST_FILES} test files of the project.` };
 	const files: string[] = [];
 	for (const file of given as string[]) {
-		const target = containedPath(workingDir, file);
-		if (!target || !existsSync(target) || !statSync(target).isFile()) return { error: `There is no file ${file} in the project.` };
+		// Written with either slash, also where a backslash separates nothing.
 		const rel = file.trim().replaceAll("\\", "/");
+		const target = containedPath(workingDir, rel);
+		if (!target || !existsSync(target) || !statSync(target).isFile()) return { error: `There is no file ${file} in the project.` };
 		if (!/test|spec/i.test(rel)) return { error: `${file} is not a test file.` };
 		if (!/^[A-Za-z0-9_][A-Za-z0-9_./-]*$/.test(rel)) return { error: `${file} cannot be passed to the script: send it a path relative to the project, without spaces or symbols.` };
 		files.push(rel);

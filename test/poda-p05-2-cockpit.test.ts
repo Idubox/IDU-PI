@@ -28,7 +28,7 @@ import {
 import { runPodaCli } from "../src/poda/cli-cockpit.js";
 import { resolvePilotsPiPackageDir } from "../src/poda/pi-pilots.js";
 
-/** These two tests drive the real pilots' Pi 1.10.0; where it is not installed (CI) they skip. */
+/** These tests drive the real pilots' Pi 1.10.0; where it is not installed (CI) they skip. */
 function piMissing(): boolean {
 	try {
 		resolvePilotsPiPackageDir();
@@ -337,7 +337,8 @@ test("P05.2 Fail-closed safety in real Pi RPC runtime: controller failure & priv
 	}
 });
 
-test("P05.2 Continuity economics, bounded audits, P06 reference, CLI print-command, and offline 2-turn pilot prep ($0.00)", async () => {
+test("P05.2 Continuity economics, bounded audits, P06 reference, CLI print-command, and offline 2-turn pilot prep ($0.00)", async (t) => {
+	if (piMissing()) return t.skip("Pi CLI not installed");
 	const root = makeTempDir("poda-p052-audits-");
 	try {
 		// 1. P05.1 Continuity evidence & non-binding computeCacheSwitchEconomics
