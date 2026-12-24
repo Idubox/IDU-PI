@@ -878,10 +878,13 @@ async function main(): Promise<void> {
 				if (rec.warnings.length > 0) {
 					console.log(`Warnings:\n${rec.warnings.map((w) => `  - ${w}`).join("\n")}`);
 				}
+				console.log(
+					`Decisions: delegateVsDirect=${rec.decisions.delegateVsDirect.choice} target=${rec.decisions.target.candidateId ?? "none"} audit=${rec.decisions.audit.recommended ? "worth considering" : "not indicated"} (advice only) abstain=${rec.decisions.abstain.mustAbstain}`,
+				);
 				console.log("Alternatives:");
 				for (const alt of rec.alternatives) {
 					const status = alt.eligible
-						? `eligible score=${alt.score}`
+						? `eligible score=${alt.score ?? "N/D"}`
 						: `DENIED (${alt.violations.map((v) => v.code).join(", ")})`;
 					console.log(
 						`  - ${alt.candidateId} [${alt.routeClass}/${alt.mechanism}]: ${status} | metered=${alt.effectiveMeteredCostUsd ?? "N/D"} apiEq=${alt.effectiveApiEquivalentUsd ?? "N/D"} n=${alt.qualityStats.sampleSize} (${alt.qualityStats.confidenceGrade})`,
@@ -897,10 +900,10 @@ async function main(): Promise<void> {
 					[
 						"Uso: idu-pi replay [opciones]",
 						"",
-						"Replay offline reproducible (T01/T02/T02b separados de fixtures sinteticos). Cero llamadas a LLM.",
+						"Replay offline reproducible (T01/T02/T02b separados de fixtures sinteticos; local no forma parte de all). Cero llamadas a LLM.",
 						"",
 						"Opciones:",
-						"  --dataset <all|experimental|synthetic>  Subconjunto a evaluar (default: all)",
+						"  --dataset <all|experimental|synthetic|local>  Subconjunto a evaluar (default: all; local lee en solo lectura el log PODA)",
 						"  --experience <file.jsonl>               Registros externos de experiencia para analisis sustractivo",
 						"  --budget-usd <n>                        Tope duro de gasto monetario metrado (USD)",
 						"  --reserve-5h <n>                        Reserva minima de cuota 5h en pp (default: 20)",
@@ -930,8 +933,8 @@ async function main(): Promise<void> {
 			};
 
 			const rawDataset = getFlag("--dataset") ?? "all";
-			if (rawDataset !== "all" && rawDataset !== "experimental" && rawDataset !== "synthetic") {
-				console.error(`Error: --dataset debe ser all | experimental | synthetic (recibido: ${rawDataset}).`);
+			if (rawDataset !== "all" && rawDataset !== "experimental" && rawDataset !== "synthetic" && rawDataset !== "local") {
+				console.error(`Error: --dataset debe ser all | experimental | synthetic | local (recibido: ${rawDataset}).`);
 				process.exit(1);
 			}
 			const experiencePath = getFlag("--experience");
