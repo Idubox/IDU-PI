@@ -1700,8 +1700,9 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	const first = resolvePodaAgent(agentRef, agents);
 	// Only a role leaves a choice, and only that is waited for.
 	const byRole = "agent" in first && first.agent.slot.toLowerCase() !== agentRef.toLowerCase() && first.agent.slot.toLowerCase().startsWith(`${agentRef.toLowerCase()}-`);
-	const chosen = byRole ? { agent: await agentForRole(agentRef.toLowerCase(), need, agents, options, first.agent) } : first;
+	const chosen = byRole ? await agentForRole(agentRef.toLowerCase(), need, agents, options, first.agent) : first;
 	if (byRole && control.signal?.aborted) return text("Cancelled before it started.", true);
+	if ("none" in chosen) return text(chosen.none, true);
 	const recalled = options.recalled;
 	if (recalled && "agent" in chosen && !chosen.agent.canWrite) {
 		const now = Date.now();
@@ -1899,8 +1900,11 @@ const picksOfTurn = new WeakMap<object, (RolePick & { readonly need: string })[]
 /** How long a request for a role waits to know who has quota; it was read already when somebody listed the agents a moment ago. */
 const ROLE_WAIT_MS = 3_000;
 
-/** The agent for a request that names a role: one that can work now, see `pickForRole`. `first` is the one of the list. Never rejects. */
-async function agentForRole(role: string, need: string, agents: readonly PodaAgentInfo[], options: DelegateToolOptions, first: PodaAgentInfo): Promise<PodaAgentInfo> {
+/**
+ * The agent for a request that names a role: one that can work now, see `pickForRole`; or why there is `none`. `first` is the one of the
+ * list. Never rejects.
+ */
+async function agentForRole(role: string, need: string, agents: readonly PodaAgentInfo[], options: DelegateToolOptions, first: PodaAgentInfo): Promise<{ readonly agent: PodaAgentInfo } | { readonly none: string }> {
 	try {
 		const problems = await within(Promise.resolve(options.port.availability?.(options.workingDir)).catch(() => undefined), ROLE_WAIT_MS);
 		// From here to the end nothing waits: requests sent together see the choice of each other.
@@ -1914,14 +1918,17 @@ async function agentForRole(role: string, need: string, agents: readonly PodaAge
 		const sent = [...(options.answered?.keys() ?? [])];
 		const asked = (agent: PodaAgentInfo): boolean => agent.slot === before?.slot || (agent.slot.toLowerCase().startsWith(`${role}-`) && sent.some((key) => key.startsWith(`${JSON.stringify([needKey(need), agent.slot]).slice(0, -1)},`)));
 		const again = failed ? undefined : agents.find((agent) => asked(agent) && problems?.get(agent.slot)?.blocks !== true);
-		if (again) return again;
+		if (again) return { agent: again };
 		const agent = pickForRole({ role, agents, standings: agentStandings(history, Date.now()), history, picks, ...(problems ? { problems } : {}), ...(options.busy ? { busy: options.busy } : {}) });
-		if (!agent) return first;
+		if (!agent) {
+			const reasons = agents.filter(({ slot }) => slot.toLowerCase().startsWith(`${role}-`)).flatMap(({ slot }) => (problems?.get(slot)?.blocks ? [`${slot}: ${problems.get(slot)!.reason}`] : []));
+			return { none: `No ${role} agent can work now, so none was started and nothing was spent.\n${reasons.join("\n")}\nDo it yourself, use another role, or wait until one is back.` };
+		}
 		picksOfTurn.set(turn, [...picks, { role, slot: agent.slot, at: Date.now(), need }]);
-		return agent;
+		return { agent };
 	} catch {
 		// As if nothing were known.
-		return first;
+		return { agent: first };
 	}
 }
 

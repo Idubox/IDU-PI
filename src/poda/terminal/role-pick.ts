@@ -4,10 +4,12 @@
  * the first one of the list does not get everything.
  */
 import { MIN_RUNS_TO_SAY, MIN_START_FAILURES_TO_SAY, TIE_MARGIN, ranSlotOf, type PodaAgentStanding } from "./learning.js";
-import type { PodaDelegationRecord } from "./delegations.js";
+import { outcomeOf, type PodaDelegationRecord } from "./delegations.js";
 
 /** One of every so many requests for a role goes to an agent that PODA hardly knows, so that a new one can become known. */
 export const NEW_AGENT_EVERY = 4;
+/** One that did not start several times in a row is asked again this long after the last one: what kept it from working may be over. */
+export const START_AGAIN_MS = 24 * 60 * 60 * 1000;
 
 export interface RoleCandidate {
 	readonly slot: string;
@@ -21,7 +23,10 @@ export interface RolePick {
 	readonly at: number;
 }
 
-/** The agent for a role, or null when the fleet has none. `agents` in the order of the fleet, which decides between equals. */
+/**
+ * The agent for a role, or null when the fleet has none or none of them can work now: one without quota is never given only because there
+ * is no other. `agents` in the order of the fleet, which decides between equals.
+ */
 export function pickForRole<Agent extends RoleCandidate>(params: {
 	readonly role: string;
 	readonly agents: readonly Agent[];
@@ -31,6 +36,7 @@ export function pickForRole<Agent extends RoleCandidate>(params: {
 	readonly picks?: readonly RolePick[];
 	readonly problems?: ReadonlyMap<string, { readonly blocks: boolean }>;
 	readonly busy?: ReadonlyMap<string, number>;
+	readonly nowMs?: number;
 }): Agent | null {
 	const role = params.role.toLowerCase();
 	const first = params.agents.find((agent) => agent.slot.toLowerCase().startsWith(`${role}-`));
@@ -43,8 +49,12 @@ export function pickForRole<Agent extends RoleCandidate>(params: {
 		return left.length > 0 ? left : from;
 	};
 	const standing = (agent: Agent): PodaAgentStanding | undefined => params.standings.get(agent.slot);
-	let left = prefer(ofRole, (agent) => params.problems?.get(agent.slot)?.blocks !== true);
-	left = prefer(left, (agent) => (standing(agent)?.notStartedInRow ?? 0) < MIN_START_FAILURES_TO_SAY);
+	let left: readonly Agent[] = ofRole.filter((agent) => params.problems?.get(agent.slot)?.blocks !== true);
+	if (left.length === 0) return null;
+	// Not starting says nothing of how well it works, only that it could not: after a day it gets another chance.
+	const nowMs = params.nowMs ?? Date.now();
+	const lastFailedStart = (agent: Agent): number => Math.max(0, ...params.history.filter((record) => record.kind === "run" && ranSlotOf(record) === agent.slot && outcomeOf(record) === "not_started").map((record) => Date.parse(record.at) || 0));
+	left = prefer(left, (agent) => (standing(agent)?.notStartedInRow ?? 0) < MIN_START_FAILURES_TO_SAY || nowMs - lastFailedStart(agent) >= START_AGAIN_MS);
 	const known = (agent: Agent): boolean => (standing(agent)?.runs ?? 0) >= MIN_RUNS_TO_SAY;
 	const best = Math.max(...left.filter(known).map((agent) => standing(agent)!.chance), 0);
 	left = prefer(left, (agent) => !known(agent) || best - standing(agent)!.chance < TIE_MARGIN);

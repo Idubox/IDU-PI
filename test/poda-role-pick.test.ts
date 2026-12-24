@@ -27,7 +27,11 @@ test("role: the first of the list is not taken when it cannot work or never star
 	assert.equal(pick("audit", audits, [], { problems: new Map([["audit-2", { blocks: false }]]) }), "audit-2", "low quota is not a block");
 	const dead = [run("audit-2", 50, { ok: false, outcome: "not_started" }), run("audit-2", 40, { ok: false, outcome: "not_started" })];
 	assert.equal(pick("audit", audits, dead), "audit-1");
-	assert.equal(pick("audit", audits, [], { problems: new Map(audits.map(({ slot }) => [slot, { blocks: true }])) }), "audit-2", "when nobody can, idu-pi says why");
+	const since = [...dead, run("audit-1", 5)];
+	assert.equal(pick("audit", audits.slice(0, 2), since), "audit-1");
+	assert.equal(pick("audit", audits.slice(0, 2), since, { nowMs: NOW + 25 * 3_600_000 }), "audit-2", "a day later it gets its turn again");
+	assert.equal(agentStandings(dead, NOW).get("audit-2")!.runs, 0, "not starting is not a bad result");
+	assert.equal(pick("audit", audits, [], { problems: new Map(audits.map(({ slot }) => [slot, { blocks: true }])) }), undefined, "when nobody can, nobody is given");
 	assert.equal(pick("music", audits, []), undefined);
 });
 
@@ -88,6 +92,39 @@ test("role: idu_do sends requests sent together to different agents, the same on
 	await callDelegateTool({ agent: "explore-3", need: "tres" }, options);
 	assert.equal(sent.at(-1), "explore-3");
 	assert.deepEqual(records.filter((record) => record.kind === "run").map((record) => record.asked), ["explore", "explore", "explore-3"]);
+});
+
+test("role: with all its agents out of quota or paused, none is started and the reasons are said", async () => {
+	const agents: PodaAgentInfo[] = ["audit-1", "audit-2"].map((slot) => ({ slot, harness: "opencode", model: "m", effort: null, role: "Auditoría", canWrite: false }));
+	const records: PodaDelegationRecord[] = [];
+	let sent = 0;
+	let problems = new Map([["audit-1", { reason: "le queda 0% de cuota", blocks: true }], ["audit-2", { reason: "en pausa: no contesta", blocks: true }]]);
+	const options: DelegateToolOptions = {
+		port: {
+			list: () => agents,
+			availability: async () => problems,
+			send: ({ slot }) => {
+				sent += 1;
+				return { cancel: () => {}, done: Promise.resolve({ ok: true, text: "hecho", slot, harness: "opencode", model: "m", sessionId: null, durationMs: 5, tokens: null, notes: [], runId: `IDU-y${sent}`, outcome: "finished" } satisfies PodaAgentReply) };
+			},
+		},
+		workingDir: "C:/p",
+		clean: false,
+		parent: "poda-terminal:t:3",
+		started: { count: 0 },
+		active: new Set(),
+		busy: new Map(),
+		answered: new Map(),
+		ledger: { record: (entry) => void records.push(entry), history: () => records },
+	};
+	const refused = await callDelegateTool({ agent: "audit", need: "revisa el plan de copias" }, options);
+	assert.equal(refused.isError, true);
+	assert.match(refused.content[0]!.text, /No audit agent can work now, so none was started[\s\S]*audit-1: le queda 0%[\s\S]*audit-2: en pausa/);
+	assert.deepEqual([sent, options.started!.count, records.length], [0, 0, 0]);
+	problems = new Map([["audit-2", { reason: "en pausa: no contesta", blocks: true }]]);
+	await callDelegateTool({ agent: "audit", need: "revisa el plan de copias" }, options);
+	assert.equal(sent, 1, "as soon as one is back it is given");
+	assert.equal(records.at(-1)!.slot, "audit-1");
 });
 
 test("audits: the work that an auditor was shown whole is what it judged, also of several agents", () => {
