@@ -11,6 +11,7 @@ import {
 	statSync,
 	unlinkSync,
 	existsSync,
+	readSync,
 } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { spawn } from "node:child_process";
@@ -40,7 +41,7 @@ import { errorMessage } from "./errors.js";
 import { DISK_SYNC_INTERVAL_MS, STARTUP_GRACE_MS } from "./timeouts.js";
 import { NAN_BASE_URL, resolveNanApiKey } from "./nan-auth.js";
 import { captureProcessIdentity } from "./ecosystem/handshake.js";
-import { askStartTime, startText } from "./process-start.js";
+import { askStartTime, parseStart, startText, type ProcessStart } from "./process-start.js";
 import {
 	addClaim,
 	endSession,
@@ -56,8 +57,30 @@ import {
 	mergeOpenCodeReadOnlyEngramConfig,
 } from "./worker-memory.js";
 import { cleanupWorkerCapsule, sweepStaleCapsules } from "./worker-capsule.js";
+import {
+	OPENCODE_BACKGROUND_SILENCE_MS,
+	OPENCODE_FINISH_GRACE_MS,
+	OpenCodeFinishTracker,
+} from "./opencode-finish.js";
 
 const ECOSYSTEM_HEARTBEAT_INTERVAL_MS = 60_000;
+
+const OPENCODE_CLOSED_AFTER_FINISH_NOTE = "The process was closed after it had finished.";
+const OPENCODE_BACKGROUND_CLOSED_NOTE =
+	"The process was closed after it had finished; a background job was left waiting and was closed.";
+
+type RunnerSpecWithTimings = RunnerSpec & {
+	/** Test seam: overrides OPENCODE_FINISH_GRACE_MS for this run. */
+	openCodeFinishGraceMs?: number;
+	/** Test seam: overrides OPENCODE_BACKGROUND_SILENCE_MS for this run. */
+	openCodeBackgroundSilenceMs?: number;
+	/** Test seam: overrides the watchdog interval for this run. */
+	watchdogIntervalMs?: number;
+};
+
+function positiveMs(value: unknown, fallback: number): number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
+}
 
 export function classifySpawnError(err: unknown): {
 	errorClass: StructuredErrorClass;
@@ -250,7 +273,7 @@ async function runDaemon(): Promise<void> {
 		process.exit(1);
 	}
 
-	let spec: RunnerSpec;
+	let spec: RunnerSpecWithTimings;
 	try {
 		spec = JSON.parse(readFileSync(specPath, "utf8"));
 	} catch (err) {
@@ -408,6 +431,13 @@ async function runDaemon(): Promise<void> {
 	// not shell-escaped, and unwrapCmdExecutable has already resolved any
 	// .cmd/.bat shim to a real executable (or refused it) before this point.
 
+	// The stream starts after the runner's own header/warning. Captured before
+	// spawn so output the child writes immediately is still read by the tracker.
+	let lastKnownLogSize = 0;
+	try {
+		lastKnownLogSize = statSync(spec.logPath).size;
+	} catch {}
+
 	let child: ReturnType<typeof spawn>;
 	try {
 		child = spawn(spec.command, spec.args, {
@@ -440,6 +470,7 @@ async function runDaemon(): Promise<void> {
 	writeSessionRecordAtomic(spec.sessionPath, record);
 	// When each process began, so that ending them later never ends a stranger with the same number. Both are alive while this asks:
 	// the runner is this process, and the system keeps the number of a child until its parent knows that it ended.
+	let childStartedAt: ProcessStart | null = null;
 	const recordStart = async (pid: number, field: "pidStartedAt" | "runnerPidStartedAt"): Promise<void> => {
 		for (let attempt = 0; attempt < 3 && !isCompleted; attempt++) {
 			// Elsewhere the two are written in different ways, and asking costs little.
@@ -447,6 +478,7 @@ async function runDaemon(): Promise<void> {
 			const began = Number.isFinite(known) ? known : await askStartTime(pid);
 			if (isCompleted) return;
 			if (began === null) continue;
+			if (pid === childPid && childStartedAt === null) childStartedAt = began;
 			record[field] = startText(began);
 			try {
 				writeSessionRecordAtomic(spec.sessionPath, record);
@@ -472,10 +504,22 @@ async function runDaemon(): Promise<void> {
 	const startMs = Date.now();
 	let lastActivityTime = Date.now();
 	let firstByteReceived = false;
-	let lastKnownLogSize = 0;
-	try {
-		lastKnownLogSize = statSync(spec.logPath).size;
-	} catch {}
+
+	// Only OpenCode's stream has a final marker known with certainty. Other
+	// harnesses keep exactly their previous watchdog behavior.
+	const openCodeFinishTracker =
+		canonicalHarnessName(spec.harness) === "opencode" ? new OpenCodeFinishTracker() : null;
+	let logReadFd: number | null = null;
+	if (openCodeFinishTracker) {
+		try {
+			logReadFd = openSync(spec.logPath, "r");
+		} catch {
+			openCodeFinishTracker.disable();
+		}
+	}
+	const finishGraceMs = positiveMs(spec.openCodeFinishGraceMs, OPENCODE_FINISH_GRACE_MS);
+	const backgroundSilenceMs = positiveMs(spec.openCodeBackgroundSilenceMs, OPENCODE_BACKGROUND_SILENCE_MS);
+	const watchdogIntervalMs = positiveMs(spec.watchdogIntervalMs, 3_000);
 
 	// Child RSS footprint sampling rides the 3 s watchdog, once a minute. It is deliberately sparse and fully best-effort: a failed OS
 	// probe must never alter, delay, or fail the run.
@@ -485,8 +529,11 @@ async function runDaemon(): Promise<void> {
 	let rssSumBytes = 0;
 
 	let isCompleted = false;
+	let closedAfterFinishNote: string | null = null;
+	let terminationRequested = false;
 	void recordStart(runnerPid, "runnerPidStartedAt");
-	if (childPid) void recordStart(childPid, "pidStartedAt");
+	const childStartReady = childPid ? recordStart(childPid, "pidStartedAt") : Promise.resolve();
+	void childStartReady;
 	let watchdogTimer: NodeJS.Timeout | null = null;
 	let fallbackTimer: NodeJS.Timeout | null = null;
 	let ending: Promise<void> = Promise.resolve();
@@ -504,6 +551,13 @@ async function runDaemon(): Promise<void> {
 		// The lab cleans up after itself; this covers a lab process that was killed.
 		if (spec.lab) removeLabSync(spec.runId);
 
+		const closedAfterFinish = closedAfterFinishNote;
+		if (closedAfterFinish) {
+			// Our own close (SIGKILL/taskkill) must not turn a finished run into a failure.
+			exitCode = 0;
+			overrideStatus = "completed";
+		}
+
 		record.exitCode = exitCode;
 		record.completedAt = new Date().toISOString();
 
@@ -511,6 +565,10 @@ async function runDaemon(): Promise<void> {
 			record.status = overrideStatus;
 		} else if (record.status !== "timeout") {
 			record.status = exitCode === 0 ? "completed" : "failed";
+		}
+
+		if (closedAfterFinish) {
+			record.notice = record.notice ? `${record.notice}; ${closedAfterFinish}` : closedAfterFinish;
 		}
 
 		if (errorMsg) {
@@ -529,6 +587,12 @@ async function runDaemon(): Promise<void> {
 		try {
 			closeSync(logFd);
 		} catch {}
+		if (logReadFd !== null) {
+			try {
+				closeSync(logReadFd);
+			} catch {}
+			logReadFd = null;
+		}
 
 		let fullOutput = "";
 		try {
@@ -710,6 +774,7 @@ async function runDaemon(): Promise<void> {
 
 	/** Ends the child with all that it started, trying again while it is there. The end of the child finishes the run; if it does not say it, this does. */
 	const endTree = (status: "failed" | "timeout", reason: string): void => {
+		terminationRequested = true;
 		ending = (async () => {
 			let ended = await killChildTreeAsync(child);
 			for (let tries = 0; tries < 2 && !ended && child?.exitCode === null && child.signalCode === null; tries++) {
@@ -717,6 +782,27 @@ async function runDaemon(): Promise<void> {
 				ended = await killChildTreeAsync(child);
 			}
 			fallbackTimer = setTimeout(() => finalize(null, status, ended ? reason : `${reason} Something that it started may still be running.`), 2_000);
+		})();
+	};
+
+	/** Closes a process that already finished its answer; the run stays completed. */
+	const closeAfterFinish = (note: string): void => {
+		if (closedAfterFinishNote || isCompleted || terminationRequested || record.status !== "running") return;
+		closedAfterFinishNote = note;
+		ending = (async () => {
+			// Wait for the identity the runner recorded, so only the process we started is ended.
+			await childStartReady.catch(() => {});
+			const began = childStartedAt ?? parseStart(record.pidStartedAt);
+			let ended = began === null ? false : await killChildTreeAsync(child, began);
+			for (let tries = 0; tries < 2 && !ended && child?.exitCode === null && child?.signalCode === null; tries++) {
+				await new Promise((done) => setTimeout(done, 1_000));
+				ended = began === null ? false : await killChildTreeAsync(child, began);
+			}
+			if (isCompleted) return;
+			if (!ended) {
+				closedAfterFinishNote = `${note} Something that it started may still be running.`;
+			}
+			fallbackTimer = setTimeout(() => finalize(0, "completed"), 2_000);
 		})();
 	};
 
@@ -751,7 +837,7 @@ async function runDaemon(): Promise<void> {
 	let lastEcosystemHeartbeat = Date.now();
 
 	watchdogTimer = setInterval(() => {
-		if (isCompleted) return;
+		if (isCompleted || closedAfterFinishNote) return;
 		if (spec.ownerPid && !isProcessAlive(spec.ownerPid)) {
 			endWithoutOwner();
 			return;
@@ -763,11 +849,33 @@ async function runDaemon(): Promise<void> {
 		try {
 			const currentSize = statSync(spec.logPath).size;
 			if (currentSize > lastKnownLogSize) {
+				const previousSize = lastKnownLogSize;
 				lastActivityTime = now;
 				firstByteReceived = true;
 				record.lastActivityAt = new Date().toISOString();
 				record.bytesEmitted = currentSize;
 				lastKnownLogSize = currentSize;
+				if (openCodeFinishTracker && !openCodeFinishTracker.disabled && logReadFd !== null) {
+					const length = currentSize - previousSize;
+					const buffer = Buffer.allocUnsafe(length);
+					let read = 0;
+					try {
+						while (read < length) {
+							const got = readSync(logReadFd, buffer, read, length - read, previousSize + read);
+							if (got <= 0) break;
+							read += got;
+						}
+					} catch {
+						read = -1;
+					}
+					if (read === length) {
+						openCodeFinishTracker.feed(buffer.toString("utf8"));
+					} else {
+						openCodeFinishTracker.disable();
+					}
+				}
+			} else if (currentSize < lastKnownLogSize && openCodeFinishTracker) {
+				openCodeFinishTracker.disable();
 			}
 		} catch {
 			// best effort
@@ -808,6 +916,21 @@ async function runDaemon(): Promise<void> {
 			}
 		}
 
+		// A finished answer whose process lingers: close it after a short silence,
+		// or after a much longer one when OpenCode is waiting on a background job.
+		if (openCodeFinishTracker && record.status === "running" && !terminationRequested) {
+			const kind = openCodeFinishTracker.finishKind();
+			if (kind) {
+				const allowedSilence = kind === "background_wait" ? backgroundSilenceMs : finishGraceMs;
+				if (now - lastActivityTime >= allowedSilence) {
+					closeAfterFinish(
+						kind === "background_wait" ? OPENCODE_BACKGROUND_CLOSED_NOTE : OPENCODE_CLOSED_AFTER_FINISH_NOTE,
+					);
+					return;
+				}
+			}
+		}
+
 		if (spec.hardCapMs && spec.hardCapMs > 0 && elapsedTotal > spec.hardCapMs) {
 			triggerTimeout(
 				`exceeded hard cap of ${spec.hardCapMs}ms (${Math.round(spec.hardCapMs / 60000)}m)`,
@@ -834,7 +957,7 @@ async function runDaemon(): Promise<void> {
 				return;
 			}
 		}
-	}, 3_000);
+	}, watchdogIntervalMs);
 	watchdogTimer.unref();
 
 	child.on("error", (err) => {
