@@ -58,7 +58,7 @@ export function payloadToolNames(payload: unknown): string[] {
 }
 
 /** Fields of a tool in the shapes providers use: OpenAI chat (`function`), responses, Anthropic (`input_schema`, `cache_control`). */
-const ENTRY_FIELDS = new Set(["type", "name", "description", "parameters", "strict", "function", "input_schema", "cache_control"]);
+const ENTRY_FIELDS = new Set(["type", "name", "description", "parameters", "strict", "function", "input_schema", "cache_control", "eager_input_streaming"]);
 const FUNCTION_FIELDS = new Set(["name", "description", "parameters", "strict"]);
 
 /**
@@ -73,7 +73,7 @@ function toolName(tool: unknown): string {
 	if (tool.cache_control !== undefined && !plainCacheControl(tool.cache_control)) return "?";
 	const fn = tool.function;
 	if (fn !== undefined && (!isRecord(fn) || Object.keys(fn).some((key) => !FUNCTION_FIELDS.has(key)) || (fn.strict !== undefined && typeof fn.strict !== "boolean"))) return "?";
-	if (tool.strict !== undefined && typeof tool.strict !== "boolean") return "?";
+	if ([tool.strict, tool.eager_input_streaming].some((flag) => flag !== undefined && typeof flag !== "boolean")) return "?";
 	// One description and one set of parameters: two of them, in two shapes, would let the check read one and the model the other.
 	const said = (values: unknown[]): number => values.filter((value) => value !== undefined).length;
 	const inner = isRecord(fn) ? fn : {};
@@ -98,7 +98,13 @@ export function payloadToolDeclaration(payload: unknown, name: string): string |
 	if (found.length !== 1 || !isRecord(found[0])) return null;
 	const entry = found[0];
 	const fn = isRecord(entry.function) ? entry.function : {};
-	return canonicalJson({ description: entry.description ?? fn.description ?? null, parameters: entry.parameters ?? entry.input_schema ?? fn.parameters ?? null });
+	let parameters = entry.parameters ?? entry.input_schema ?? fn.parameters ?? null;
+	// Pi writes an empty `required` for Anthropic when a tool asks for nothing: it says the same as none.
+	if (isRecord(parameters) && Array.isArray(parameters.required) && parameters.required.length === 0) {
+		const { required: _none, ...rest } = parameters;
+		parameters = rest;
+	}
+	return canonicalJson({ description: entry.description ?? fn.description ?? null, parameters });
 }
 
 /** JSON with the keys of every object in order: the same declaration written in another order is the same. */
@@ -332,7 +338,7 @@ function anthropicToolResult(block: Record<string, unknown>): { id: string; text
 			const value = plainTextBlock(inner, ["text"]);
 			if (value === null) return null;
 			text += value;
-		} else if (!anthropicImageBlock(inner)) return null;
+		} else return null; // idu_do answers with text alone.
 	}
 	return { id: block.tool_use_id, text };
 }
@@ -452,14 +458,15 @@ function responsesAssistantContent(content: unknown): { text: string; onlyText: 
 }
 
 function responsesReasoningText(value: unknown, type: "summary_text" | "reasoning_text"): string | null {
-	if (value === undefined) return "";
+	if (value === undefined || value === null) return "";
 	if (!Array.isArray(value)) return null;
-	let text = "";
+	const texts: string[] = [];
 	for (const block of value) {
 		if (!isRecord(block) || block.type !== type || typeof block.text !== "string" || !hasOnlyKeys(block, new Set(["type", "text"]))) return null;
-		text += block.text;
+		texts.push(block.text);
 	}
-	return text;
+	// Pi keeps the parts of a thinking apart with an empty line.
+	return texts.join("\n\n");
 }
 
 function responsesOutputText(value: unknown): string | null {
@@ -473,7 +480,7 @@ function responsesOutputText(value: unknown): string | null {
 			const value = plainTextBlock(block, ["input_text", "text"]);
 			if (value === null) return null;
 			text += value;
-		} else if (!responsesImageBlock(block)) return null;
+		} else return null; // idu_do answers with text alone.
 	}
 	return text;
 }
@@ -527,8 +534,10 @@ export function payloadMessages(payload: unknown): Message[] | null {
 				if (item.reasoning_details !== undefined && !validReasoningDetails(item.reasoning_details)) return null;
 				messages.push({ role, text: content.text, onlyText: content.onlyText, onlyToolResults: false, raw: JSON.stringify(item), item });
 			} else if (role === "tool") {
-				if (typeof item.content !== "string" || typeof item.tool_call_id !== "string" || (item.name !== undefined && typeof item.name !== "string")) return null;
-				messages.push({ role, text: item.content, onlyText: true, onlyToolResults: false, raw: JSON.stringify(item), item });
+				// A string, or text blocks when the provider wants a cache mark on the last result.
+				const content = item.content === null ? null : chatAssistantContent(item.content);
+				if (!content || typeof item.tool_call_id !== "string" || (item.name !== undefined && typeof item.name !== "string")) return null;
+				messages.push({ role, text: content.text, onlyText: true, onlyToolResults: false, raw: JSON.stringify(item), item });
 			} else return null;
 		} else if (shape === "anthropic") {
 			if (!hasOnlyKeys(item, new Set(["role", "type", "content"]))) return null;
@@ -567,9 +576,7 @@ export function payloadMessages(payload: unknown): Message[] | null {
 				messages.push({ role, text, onlyText: true, onlyToolResults: false, raw: JSON.stringify(item), item });
 			} else if (role === "reasoning") {
 				if (item.type !== "reasoning" || !hasOnlyKeys(item, RESPONSES_REASONING_KEYS)) return null;
-				if (item.id !== undefined && typeof item.id !== "string") return null;
-				if (item.status !== undefined && typeof item.status !== "string") return null;
-				if (item.encrypted_content !== undefined && typeof item.encrypted_content !== "string") return null;
+				for (const field of ["id", "status", "encrypted_content"] as const) if (item[field] !== undefined && item[field] !== null && typeof item[field] !== "string") return null;
 				const summary = responsesReasoningText(item.summary, "summary_text");
 				const content = responsesReasoningText(item.content, "reasoning_text");
 				if (summary === null || content === null) return null;
@@ -687,7 +694,11 @@ function callsOf(item: Record<string, unknown>): Call[] {
 	return calls;
 }
 
-const sameCalls = (a: readonly Call[], b: readonly Call[]): boolean => a.length === b.length && a.every((call, index) => call.id === b[index]!.id && call.name === b[index]!.name && call.args === b[index]!.args);
+/** Pi keeps the two ids of a responses call as `call|item`, and sends the first as the id of the call and of its result. */
+const sameId = (known: string, sent: string): boolean => known === sent || (known.includes("|") && known.slice(0, known.indexOf("|")) === sent);
+
+/** `a` is what Pi produced, `b` what the request says. */
+const sameCalls = (a: readonly Call[], b: readonly Call[]): boolean => a.length === b.length && a.every((call, index) => sameId(call.id, b[index]!.id) && call.name === b[index]!.name && call.args === b[index]!.args);
 
 /**
  * Takes from `produced` what the added messages of a request use, and says what could not be matched. All or nothing: a refused
@@ -722,20 +733,20 @@ export function matchAdded(produced: Produced, added: readonly Message[]): strin
 				takeThinking(answer.thinkingText ?? "");
 				if (left.thinking > 0) left.thinking -= 1;
 			}
-			if (!textOnlyMessage) for (const call of calls) take(left.calls, (known) => known.id === call.id);
+			if (!textOnlyMessage) for (const call of calls) take(left.calls, (known) => sameId(known.id, call.id));
 		} else if (message.role === "tool" || message.role === "function_call_output") {
 			const id = String(item.tool_call_id ?? item.call_id ?? "");
-			if (!take(left.results, (result) => result.id === id && result.text === message.text)) return "un resultado de herramienta que Pi no produjo";
+			if (!take(left.results, (result) => sameId(result.id, id) && result.text === message.text)) return "un resultado de herramienta que Pi no produjo";
 		} else if (message.role === "user" && message.onlyToolResults) {
 			// Several results grouped in one message: each is matched on its own.
 			for (const block of (item.content as unknown[]).filter(isRecord)) {
 				const id = String(block.tool_use_id ?? "");
 				const text = textOf(block.content);
-				if (!take(left.results, (result) => result.id === id && result.text === text)) return "un resultado de herramienta que Pi no produjo";
+				if (!take(left.results, (result) => sameId(result.id, id) && result.text === text)) return "un resultado de herramienta que Pi no produjo";
 			}
 		} else if (message.role === "function_call") {
 			const call = { id: String(item.call_id ?? item.id ?? ""), name: String(item.name ?? ""), args: canonical(item.arguments ?? {}) };
-			if (!take(left.calls, (known) => known.id === call.id && known.name === call.name && known.args === call.args)) return "una llamada a herramienta que Pi no produjo";
+			if (!take(left.calls, (known) => sameId(known.id, call.id) && known.name === call.name && known.args === call.args)) return "una llamada a herramienta que Pi no produjo";
 		} else if (message.role === "reasoning") {
 			if (left.thinking <= 0) return "un razonamiento que Pi no produjo";
 			// A reasoning item with a summary must repeat thinking Pi actually produced, not any thinking block.

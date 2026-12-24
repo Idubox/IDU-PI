@@ -2898,6 +2898,15 @@ test("PODA terminal: codex, mcode, commandcode, antigravity, kimi, and qwen reci
 	const agyGemDir = agy.args[agy.args.indexOf("--gemini-dir") + 1]!;
 	assert.equal(existsSync(join(agyGemDir, "antigravity-unified-session")), true);
 	assert.equal(existsSync(join(agyGemDir, "antigravity-cli")), false, "must not leak user antigravity-cli folder");
+	// Its own tools that act are refused by a hook before they run, and are no part of a clean session either.
+	const agyHook = JSON.parse(readFileSync(join(agyGemDir, "config", "hooks.json"), "utf8")).poda.PreToolUse[0];
+	assert.match(agyHook.hooks[0].command, /^(type|cat) poda-denied\.json$/);
+	assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(agyGemDir, "config", "poda-denied.json"), "utf8"))), ["decision", "reason"]);
+	for (const own of ["run_command", "write_file", "edit_file", "invoke_subagent"]) {
+		assert.match(own, new RegExp(`^(?:${agyHook.matcher})$`));
+		assert.equal(agy.allowedTools!.has(own), false);
+	}
+	assert.doesNotMatch("call_mcp_tool", new RegExp(`^(?:${agyHook.matcher})$`));
 
 	const kimi = CLEAN_RECIPES.kimi!(base);
 	assert.equal(kimi.env.KIMI_CODE_EXPERIMENTAL_FLAG, "1");
@@ -3749,6 +3758,44 @@ test("PODA terminal: the extension of Pi still lets clean requests of the shapes
 		"thinking, calls and grouped results as Anthropic blocks",
 	);
 	assert.equal(anthropic.aborts(), 0);
+
+	// What Pi writes by itself for each provider, read in its code: the two ids of a responses call, thinking in several parts, empty
+	// fields as null, the flags of an Anthropic tool, and a cache mark on a tool result.
+	const twoIds = loadExtension("hola");
+	twoIds.start();
+	twoIds.request(RESPONSES_REQUEST());
+	twoIds.produced("assistant", "", {}, [{ type: "thinking", thinking: "uno\n\ndos" }, { type: "toolCall", id: "call_1|fc_1", name: "idu_do", arguments: { need: "x" } }]);
+	twoIds.produced("toolResult", "A", { toolCallId: "call_1|fc_1" });
+	const answered = (callId: string) =>
+		RESPONSES_REQUEST(undefined, [
+			{ type: "reasoning", id: "rs_1", content: null, encrypted_content: null, summary: [{ type: "summary_text", text: "uno" }, { type: "summary_text", text: "dos" }] },
+			{ type: "function_call", id: "fc_1", call_id: callId, name: "idu_do", arguments: '{"need":"x"}' },
+			{ type: "function_call_output", call_id: callId, output: "A" },
+		]);
+	assert.equal(twoIds.request(answered("call_1")), undefined, "the id of the call without the one of the item");
+	assert.equal(twoIds.aborts(), 0);
+	const eager = loadExtension("hola");
+	eager.start();
+	const schema = DO_FN.parameters as Record<string, unknown>;
+	const eagerPayload = { ...anthropicPayload(), tools: [{ name: "idu_do", description: DO_FN.description, eager_input_streaming: true, input_schema: { ...schema, required: schema.required ?? [] } }] };
+	assert.equal(eager.request(eagerPayload), undefined, "the flags Pi adds to an Anthropic tool");
+	const marked = loadExtension("hola");
+	marked.start();
+	marked.request(REQUEST());
+	marked.produced("assistant", "", {}, [{ type: "toolCall", id: "c", name: "idu_do", arguments: {} }]);
+	marked.produced("toolResult", "A", { toolCallId: "c" });
+	const mark = { type: "ephemeral" };
+	assert.equal(marked.request(REQUEST([{ role: "assistant", content: null, tool_calls: [{ id: "c", type: "function", function: { name: "idu_do", arguments: "{}" } }] }, { role: "tool", tool_call_id: "c", content: [{ type: "text", text: "A", cache_control: mark }] }])), undefined, "a tool result with a cache mark");
+
+	const other = loadExtension("hola");
+	other.start();
+	other.request(RESPONSES_REQUEST());
+	other.produced("assistant", "", {}, [{ type: "thinking", thinking: "uno\n\ndos" }, { type: "toolCall", id: "call_1|fc_1", name: "idu_do", arguments: { need: "x" } }]);
+	other.produced("toolResult", "A", { toolCallId: "call_1|fc_1" });
+	other.request(answered("fc_1"));
+	assert.equal(other.aborts(), 1, "another id is still refused");
+	const image = { type: "input_image", image_url: "data:x" };
+	assert.equal(payloadMessages({ input: [{ type: "function_call_output", call_id: "a", output: [{ type: "input_text", text: "A" }, image] }] }), null, "idu_do answers with text: a picture in its result is not its own");
 });
 
 test("PODA terminal: idu_do must reach the model as PODA declared it, word for word, in every shape of request", () => {
