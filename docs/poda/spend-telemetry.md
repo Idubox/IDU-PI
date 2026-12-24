@@ -117,7 +117,9 @@ reproduce each difference to a millionth of a dollar.
 
 What it cannot tell: work done in the same session outside PODA falls into the next turn; two screens with the same session where one ends
 a turn within the seconds that the other takes to write its own could count it twice; and a counter that started again and has already
-passed every figure of the total before it looks like any other. None of the three was seen in the record.
+passed every figure of the total before it looks like any other. None of the three was seen in the record. They stay as they are, by decision:
+the first two leave the total of the session right, and nothing in what Claude reports tells the third one apart. A lock between screens or a
+guess would cost more than the error.
 
 **The turns without a cost.** The records of that session kept the total of the session as if it were of the turn, so PODA shows them as
 unknown. They are not rewritten. The transcript does prove what each one cost, by matching its time and its requests one to one with the
@@ -134,6 +136,24 @@ record (19 of 19 turns, session total 110.06 USD equivalent, `claude-opus-5-6`):
 | 13 | 5.3352 | 20 | 11.6317 | | |
 
 This is what those tokens are worth at API prices, not money charged: the account is a subscription.
+
+**Reconciliation.** Turns 1 to 6 came before PODA recorded turns, so they are not in the table. Claude's own totals do have them:
+
+| Turns | USD |
+| --- | ---: |
+| 1 | 5.948066 |
+| 2 | 1.488157 |
+| 3 | 12.849633 |
+| 4 | 2.618761 |
+| 5 | 4.524498 |
+| 6 | 7.432304 |
+| **1 to 6** | **34.861419** |
+| **7 to 25** | **75.203497** |
+| **Whole session** | **110.064916** |
+
+Nothing is missing. The difference of 34.8563 that comes out of the published figures is 0.0051 short because the total was written with two
+decimals (110.06). An independent check: the record of turn 7 kept the total of the session as it was then, 39.980653, which is the sum of
+turns 1 to 6 plus turn 7.
 
 ## Limits
 

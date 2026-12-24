@@ -1,15 +1,15 @@
 # Trabajos pendientes
 
-Al día del 2026-12-23. Cada uno se aborda por separado y ninguno está empezado, salvo que se diga.
+Al día del 2026-12-24. Cada uno se aborda por separado y ninguno está empezado, salvo que se diga.
 
 ## Pedidos
 
 | Trabajo | Qué falta |
 | --- | --- |
-| Issue #842 | Control de admisión y límites del broker. |
-| Issue #834 | Validación de las solicitudes limpias de Pi. |
-| Issue #795 | En marcha, en sombra: estado, datos y condiciones para activarla en `adaptive-learning.md`. Falta que haya auditorías atribuidas y peticiones por rol. |
-| OpenCode Go | Incorporarlo a la flota. |
+| Issue #842 | Hecho y probado en local: el broker vuelve a comprobar la admisión después de leer el cuerpo. Falta publicarlo y cerrar la issue. |
+| Issue #834 | Hecho y probado en local: las solicitudes limpias de Pi se validan con listas de lo permitido. Falta una ejecución real con Pi. El formato de Google sigue rechazado. |
+| Issue #795 | En marcha, en sombra: estado, datos y condiciones para activarla en `adaptive-learning.md`. Ya se atribuyen las auditorías y las peticiones por rol se reparten; faltan datos nuevos. |
+| OpenCode Go | La cuenta funciona, pero agotó su límite mensual y se renueva hacia el 2027-01-05. Entonces: `idu-pi fleet set-agent work-1 --fleet critico --harness opencode --model opencode-go/deepseek-v4.1-flash --effort max`. No hace falta quitar a nadie antes de probarlo. |
 | Competencia | Diseño y consumo estimado en `competition-design.md`. No ejecutarla sin autorización. |
 | OpenClaw, DeepSeek dsh y Context7 | En pausa por decisión del usuario. |
 | Actualizaciones del PC | Preparadas; las aplica el usuario con PODA cerrado. |
@@ -31,8 +31,8 @@ Al día del 2026-12-23. Cada uno se aborda por separado y ninguno está empezado
 Hecho y medido en `performance-2026-12.md`, también la segunda etapa. Queda:
 
 1. El registro de una sesión activa se reescribe cada 10 s, y la cola de su log se vuelve a leer.
-2. Un Job Object de Windows por ejecución, para garantizar que al pararla no sobreviva nada. Los límites actuales están en ese documento.
-3. Las carpetas `idu-*` y `poda-*` que las pruebas dejaron en la carpeta temporal de Windows: 42 158 y unos 7,5 GB el 2026-12-23. Las corridas nuevas ya no las acumulan. El limpiador está listo y probado en simulación (16.333 carpetas, 2,65 GB); con PODA y los agentes cerrados: `node scripts/temp-folders-clean.mjs --apply`. Ver `temp-folders.md`.
+2. Job Object de Windows por ejecución: evaluado, no se incorpora por ahora. Crearlo desde Node cuesta más de un segundo, no alcanza a los nietos tempranos y cerraría un servicio compartido que naciera dentro. Medidas y límites en `process-ownership.md`.
+3. Las carpetas `idu-*` y `poda-*` que las pruebas dejaron en la carpeta temporal de Windows: 42 158 y unos 7,5 GB el 2026-12-23. Las corridas nuevas ya no las acumulan. El limpiador está listo y probado en simulación (14.530 carpetas, 2,8 GB, el 2026-12-24); no se ha borrado nada. Con PODA y los agentes cerrados: `node scripts/temp-folders-clean.mjs --apply`. Ver `temp-folders.md`.
 4. La mochila, las claves y el estado de actualizaciones reemplazan su archivo sin reintentar si Windows lo tiene ocupado. Dan un error, no pierden nada en silencio.
 
 ## Encontrados al medir el tiempo de los turnos
@@ -43,20 +43,27 @@ Datos y método en `turn-time-2026-12.md`.
 | --- | --- | --- |
 | Costo del orquestador con Claude | Resuelto; falta verlo en un turno real | Reiniciar PODA. El primer turno de una sesión ya abierta sale sin costo una sola vez. Ver `spend-telemetry.md`. |
 | Agente que termina y no cierra | Resuelto con pruebas simuladas; falta verlo en uno real | Eran 5 esperas a un proceso en segundo plano (15.748 s) y 17 cierres tardíos (1.540 s). OpenCode se cierra a los 20 s de su mensaje final, o tras 10 min sin nada si espera a algo en segundo plano. |
-| `idu-pi-parent-protocol` en trabajadores | Resuelto en el proyecto | La guía pasó de 25,9 a 8,7 KB, con cinco anexos que se leen si hacen falta, y `AGENTS.md` la pide solo al orquestador. Las copias globales siguen con la versión vieja: actualizarlas con `node scripts/install-protocol-skill.mjs` si se decide. Ver `instructions-map.md`. |
+| `idu-pi-parent-protocol` en trabajadores | Resuelto en el proyecto | La guía pasó de 25,9 a 8,7 KB, con cinco anexos que se leen si hacen falta, y `AGENTS.md` la pide solo al orquestador. Las ocho copias globales están al día desde el 2026-12-24, con copia de seguridad y sin tocar otras skills. Ver `instructions-map.md`. |
 | Velocidad en el aprendizaje (#795) | Resuelto, en sombra | Se guarda cuánto paró cada ejecución al orquestador (`waited`). Necesita ejecuciones nuevas. Ver `adaptive-learning.md`. |
-| Elección por rol (#795) | Pendiente | Solo 3 de 83 elecciones posibles nombraban un rol, así que la sombra casi no aprende. |
-| Mensajes del usuario durante un turno | Comprobado; pendiente de decisión | Claude Code 2.1.356 los admite por su propio canal, separados de los resultados de herramientas. El diseño y sus riesgos, en `live-messages.md`. Cambia cómo se abre cada turno, así que espera permiso. Codex, OpenCode y Pi: solo documentado. |
+| Elección por rol (#795) | En sombra | Solo 3 de 83 elecciones posibles nombraban un rol, así que la sombra casi no aprende. No se obliga a pedir por rol. |
+| Mensajes del usuario durante un turno | Hecho con Claude; falta verlo en un turno real | Activado en la instalación del usuario desde el siguiente reinicio. Se vuelve atrás con `/mensajes normal`. Codex, OpenCode y Pi: solo diseño. Ver `live-messages.md`. |
+| Cierre de procesos ajenos | Resuelto con pruebas en el sistema real | PODA solo cierra lo que puede probar que es suyo y avisa si un agente cerró otra cosa. La consola de un agente no es una frontera de seguridad. Ver `process-ownership.md`. |
+| Comparar versiones de PODA | Hecho; faltan turnos | `/resultados versiones`, desde cinco turnos por versión. |
 | Límite de `wait` en las otras CLI | Pendiente | Medir cuánto espera cada una a una herramienta, con un proveedor simulado, antes de pasar de 30 s. |
-| Primer agente de un rol | Pendiente | `resolvePodaAgent` toma el primero aunque no esté disponible; el cambio llega después, al arrancar. |
+| Primer agente de un rol | Resuelto | Se descartan los que no tienen cuota o no arrancan y se reparte entre los demás. Ver `adaptive-learning.md`. |
+| audit-2 (Antigravity) | Pendiente de decisión | No ha dado ninguna respuesta en ninguno de sus arranques. Ya no se elige por rol, pero nombrarlo sigue esperando hasta que vence su límite de inactividad. |
 | Fallos en pruebas de un trabajador | Resuelto | La suite heredaba `IDU_FLEET` del trabajador y fallaban cinco pruebas. |
 
 ## Comprobaciones de Command Code con una solicitud real
 
 El identificador de sesión es obligatorio desde el 2026-12-23 a las 23:59 UTC. En local, con proveedores simulados, cada conversación
-mantiene el suyo y una nueva recibe otro. Falta un mensaje corto después de esa hora por cada camino:
+mantiene el suyo y una nueva recibe otro. Con un mensaje corto real después de esa hora:
 
-1. Pi con un modelo de Command Code.
-2. OpenCode con un modelo de Command Code.
-3. La CLI propia de Command Code.
-4. El broker de PODA, en un piloto aislado.
+| Camino | Resultado |
+| --- | --- |
+| Pi con un modelo de Command Code | Aceptado |
+| OpenCode con un modelo de Command Code | Aceptado |
+| La CLI propia de Command Code | Aceptado |
+| El broker de PODA, en un piloto aislado | Sin probar: necesita una misión con Docker. El código envía el identificador |
+
+Que el servicio acepte la solicitud es la prueba; no se capturó la cabecera por el camino.

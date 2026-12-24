@@ -30,6 +30,34 @@ queda anotado. Calcular la situación de todos los agentes y elegir tarda 0,25 m
 
 Por eso la elección sigue en sombra. Activarla hoy sería añadir azar.
 
+## Qué significa cada palabra
+
+| Término | Qué es | Qué no es |
+| --- | --- | --- |
+| Probabilidad estimada | Los aciertos vistos, con más peso a los recientes | Una garantía |
+| Rango | Entre qué valores estaría esa probabilidad con los datos que hay (90 %). Con pocas ejecuciones es ancho | Un margen de calidad |
+| Estabilidad (`wins`) | Cuántos de 200 sorteos iguales eligen al mismo agente | Que la elección sea correcta |
+| Calidad verificada | Ejecuciones respaldadas por pruebas, auditoría o tu corrección | Que el agente diga que terminó |
+| Disponibilidad | Si puede trabajar ahora: cuota, y si arranca | Calidad |
+| Tiempo de bloqueo | Lo que paró al orquestador | Lo que tardó el agente |
+| Velocidad prevista y observada | El rango anotado antes de empezar y el tiempo real | Lo mismo |
+
+`/aprendizaje` avisa cuando el historial leído no llega a cubrir los días que dice mirar. Una auditoría se atribuye a un trabajo por la
+ejecución o por los archivos que revisó (`reviewed`), sin que nadie tenga que anotarlo.
+
+## Cuando se pide un rol y no un agente
+
+Pedir `audit` o `explore` mandaba siempre al primero de la lista. En `audit` era audit-2, que en sus cuatro arranques no dio ninguna
+respuesta. Ahora, solo en ese caso (`role-pick.ts`):
+
+1. Fuera los que no tienen cuota y los que vienen de fallar al arrancar, salvo que no quede ninguno.
+2. Fuera los claramente peores (15 puntos), y se prefiere a los que están libres.
+3. Entre los demás, el que lleva más tiempo sin trabajar. No hay sorteo: con los mismos datos sale el mismo.
+4. Un agente con menos de tres ejecuciones recibe una de cada cuatro peticiones por rol, y solo si es de lectura.
+
+La misma petición repetida va al mismo agente. Nombrar un agente exacto manda siempre y nadie está obligado a pedir por rol. Esto está
+activo; lo que sigue, la elección aprendida, continúa en sombra.
+
 ## Cómo elige la política en sombra
 
 1. Solo entre agentes del mismo rol, con el mismo permiso de escritura, sin bloqueo de cuota y con tres ejecuciones o más.
@@ -42,8 +70,8 @@ Por eso la elección sigue en sombra. Activarla hoy sería añadir azar.
 5. Se anota la elección, su seguridad (`wins`: cuántos de 200 sorteos iguales eligen lo mismo) y los tiempos que esperaba.
 
 **Sin autorrefuerzo**: que el orquestador use mucho a un agente no lo hace mejor, porque cuenta la proporción de aciertos y no el número. Un
-agente nuevo no entra en el sorteo hasta tener tres ejecuciones; hoy solo las consigue si el orquestador lo nombra. Si algún día se activa,
-la exploración debería limitarse a tareas de solo lectura y pequeñas.
+agente nuevo no entra en el sorteo hasta tener tres ejecuciones; las consigue si el orquestador lo nombra o, en los roles de lectura, con su
+turno en las peticiones por rol.
 
 ### Cuándo se podría activar
 

@@ -66,8 +66,16 @@ equivalentes de API, no dinero cobrado.
 
 Con tres repeticiones solo se ven diferencias grandes. Una de menos del 30 % en tiempo se debe dar por empate.
 
+## Lo que ya se compara sin gastar nada
+
+`/resultados versiones` compara los turnos normales de antes y después de un cambio de PODA: tiempo, coste, tokens y esperas, separados por
+código, modelo y canal de mensajes. No junta turnos distintos y no compara con menos de cinco por grupo. Los turnos anteriores a esta versión
+no llevan esa marca y solo se cuentan. Las tareas de cada turno son otras, así que orienta; no demuestra una causa.
+
 ## Antes de empezar
 
+- Ver en uso normal, con cinco turnos o más: coste del orquestador sin huecos, mensajes directos sin pérdidas y agentes que se cierran al
+  terminar.
 - Reiniciar PODA con la contabilidad nueva y comprobar un turno real con Codex.
 - Tener Gentle Shell instalado y saber cómo informa de sus tokens. Si no los da, se comparan tiempo, resultado y bajada de cuota.
 - Escribir y validar las pruebas ocultas y el juez, sin gastar cuota de los dos competidores.
