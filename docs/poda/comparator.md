@@ -42,8 +42,12 @@ La elección aprendida entre agentes (`learning.ts`) es otra pieza y sigue en so
    clasificación, lo muestra en `unknownFields`. A igual puntuación gana la que declara su sobrecosto.
 
 **Recomendar no es ejecutar.** El comparador solo recomienda. Cuando PODA arranca un agente, vuelve a mirar pausa, cuota y bloqueos en ese momento, también
-al reanudar una sesión. Con los proveedores cuya cuota no se puede leer sin abrir su clave (OpenCode Go, OpenRouter, Vercel), el agente arranca, falla si no
-queda cuota, y desde ahí queda bloqueado.
+al reanudar una sesión. Antes de arrancar solo se lee la cuota de Claude, Codex, Antigravity y Command Code. Con OpenCode Go, OpenRouter y Vercel, que piden
+abrir su clave, el agente arranca, falla si no queda cuota, y desde ahí queda bloqueado. La vista de cuotas sí puede leerlos; el reparto no usa esa lectura.
+
+**Una cuota desconocida nunca se presenta como garantizada.** El motivo de la recomendación dice `Its quota is NOT guaranteed` y qué falta, en lugar de
+contarla entre los límites superados. Con `--fail-closed-quota`, esa ruta se rechaza, sea de suscripción, de saldo o gratuita, y también si calla qué
+cuenta usa. Solo se libra lo que no sale del equipo.
 
 ## Resultados
 

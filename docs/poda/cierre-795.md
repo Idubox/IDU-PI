@@ -93,7 +93,8 @@ Cómo está comprobado: **S** simulación o prueba local, **H** registros histó
 
 | Qué | Resultado |
 | --- | --- |
-| `pnpm test` (compila y corre `scripts/run-tests-isolated.mjs`), código final | **2.179 pruebas: 2.106 bien, 0 fallos, 73 omitidas**, 258 s |
+| `pnpm test` (compila y corre `scripts/run-tests-isolated.mjs`), código final | **2.180 pruebas: 2.107 bien, 0 fallos, 73 omitidas**, 214 s |
+| Corrida anterior, sobre `a47d79e` | 2.179 pruebas: 2.106 bien, 0 fallos, 73 omitidas |
 | Primera corrida de la CI del PR #857 | Fallos que en el PC no se ven: dos pruebas exigían la copia de Pi de los pilotos en vez de omitirse, dos simulaban en Linux algo que solo pasa en Windows, y `idu_do test` no admitía en Linux una ruta con `\`. CodeQL señaló dos líneas de los scripts del laboratorio. Corregido |
 | Tras quitar Engram del PC | Una prueba dependía de que el equipo lo tuviera configurado en OpenCode. Ahora usa una configuración propia |
 | Corrida anterior del mismo día | 2.172 pruebas: 2.099 bien, 0 fallos, 73 omitidas |
@@ -111,6 +112,16 @@ Cómo está comprobado: **S** simulación o prueba local, **H** registros histó
 
 El hallazgo que no se corrigió entero: si leer las cuotas tarda más de 3 s, un agente agotado puede salir elegido por rol. idu-pi lo vuelve a
 comprobar antes de arrancarlo y pone a otro o se niega, así que no gasta. Las pausas sí se saben siempre.
+
+## Última revisión antes de fusionar
+
+| Punto | Resultado |
+| --- | --- |
+| Media por turno de `/resultados` | Era un error. La cabecera leía la cifra cruda del registro: solo contaba los turnos que la tenían, y en los registros antiguos de Claude esa cifra era el acumulado de toda la sesión. Ahora sale de la misma cuenta que la fila del orquestador y dice sobre cuántos turnos se calcula cada media. Prueba con sesiones antiguas, sesiones reanudadas, registros sin costo y un turno guardado dos veces. Ver `spend-telemetry.md` |
+| Horas distintas entre la fila y la espera | No era un error: la espera se compara solo con los turnos que la midieron. Ahora la línea dice cuántos no lo hicieron y cuánto duraron |
+| Cuotas de OpenCode Go, OpenRouter y Vercel | Limitación confirmada: el reparto no las lee. El comparador tenía dos defectos frente al criterio 3, corregidos: el motivo contaba la cuota entre los límites superados aunque fuera desconocida, y en modo estricto una ruta de saldo o gratuita que callaba su cuenta no se rechazaba. Ver `comparator.md` |
+| Dos alertas de Dependabot | `github.com/klauspost/compress` 1.18.0, que usa `tools/poda-sh`: GHSA-259r-337f-4rfw (corregida en 1.18.7) y GHSA-fpmh-frq8-7rj8 (en 1.20.2). Subida a 1.20.2. Afectan a los paquetes `s2` y `zstd`, que `poda-sh` no incluye: solo usa `flate`. Compila sin cambiar otras dependencias; comprimir y descomprimir da el mismo archivo; pruebas del sandbox: 31 bien y 1 omitida. Las alertas se cierran al llegar a `main`. `pnpm audit`: ninguna |
+| Limpieza de Gentle AI y Engram en el PC | Terminada. Siguen funcionando IDU-PI, las tres flotas, las cinco CLI, la memoria de PODA y la guía del orquestador en cada CLI. El repositorio no perdió ningún archivo |
 
 ## Qué está en sombra o en pausa
 

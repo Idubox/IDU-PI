@@ -75,6 +75,12 @@ By function it also shows the new tokens (input and output), the cache read and 
 long it had the orchestrator stopped. The times worked of agents side by side add up to more than the clock; the times stopped do not
 overlap. A line below splits the cost of the task between the orchestrator, the agents and the auxiliary calls.
 
+**The average per turn is the row of the orchestrator divided.** Both take the money from `turnAccount` and `costParts` (`costs.ts`), and each
+turn counts once although it was saved twice. When an average does not cover every turn it says so: `en 21 de 23 turnos`. Until 2026-12-24 the
+heading read the raw figure of the record: it averaged only the turns that had one, and in the old records of Claude that figure was the total
+of the whole session, not of the turn. The share of time waiting is measured against the turns that measured it, and the line says how many
+did not and how long they were: that is why its hours can be fewer than those of the row.
+
 **Finished is not verified.** A task says how its last turn ended and, apart, what backs it: a clean audit of everything it wrote, tests
 that pass after its last change, problems found, a correction of the user, or nothing. The word of the agent that did it is not evidence.
 

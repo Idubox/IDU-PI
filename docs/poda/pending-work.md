@@ -64,7 +64,7 @@ Datos y método en `turn-time-2026-12.md`.
 | --- | --- | --- |
 | Pi como orquestador, otros formatos (#834) | Pi con una cuenta de Claude por OAuth (dos bloques de sistema), tras cambiar de modelo a mitad de sesión o tras compactar solo, se rechaza aunque sea legítimo. Google, siempre | Capturar esas solicitudes de Pi y admitirlas una a una. Falla hacia lo seguro |
 | Lo que la validación de Pi no compara (#834) | El texto de razonamiento en formato de chat y de Anthropic, y los mensajes anteriores de una sesión reanudada, se comprueban en su forma y no en su contenido. Solo Pi podría cambiarlos | Nada urgente: Pi arranca sin extensiones ajenas |
-| Cuota de OpenCode Go, OpenRouter y Vercel | No se lee antes de arrancar un agente: se sabe agotada cuando el proveedor contesta que lo está | Leerla si el proveedor la ofrece |
+| Cuota de OpenCode Go, OpenRouter y Vercel | No se lee antes de arrancar un agente: se sabe agotada cuando el proveedor contesta que lo está. El comparador lo dice y, en modo estricto, no la recomienda | Usar en el reparto la lectura que ya tiene la vista de cuotas. No es un criterio de #795 |
 | Credencial de OpenCode Go guardada en Pi | Contesta 401. No es de PODA | Volver a iniciar sesión en Pi con ese proveedor |
 | Servicio compartido de OpenCode | Si se queda averiado tras una actualización, `opencode` contesta error a todo. PODA ya no depende de él para conversar ni listar modelos; un agente que escribe, sí | `opencode service stop` con PODA cerrado, o reiniciar |
 | Command Code deja `.commandcode/taste/` en el proyecto | Un archivo suelto, también de un agente que solo lee | Ignorarlo en git si molesta |
