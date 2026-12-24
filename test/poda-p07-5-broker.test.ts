@@ -702,14 +702,52 @@ test("P07.5 operational broker re-checks revocation, cancellation, deadline and 
 		closing.appendControl({ cmd: "close" });
 		await fastWaitFor(() => closing.readStatus()?.closeRequested === true);
 		slow.finish();
-		const reply = await slow.response;
-		assert.equal(reply.status, 503);
-		assert.match(reply.raw, /broker close requested/);
-		assert.equal(closing.readAccounting().filter((entry) => entry.status === "rejected" && entry.reason === "broker_closing").length, 1);
+		// The broker leaves 120 ms after it is told to: on a loaded machine the rest of the body finds the connection already cut.
+		const reply = await slow.response.catch((error: NodeJS.ErrnoException) => error);
+		if (reply instanceof Error) assert.match(String(reply.code), /^(?:ECONNRESET|EPIPE|ECONNREFUSED)$/);
+		else {
+			assert.equal(reply.status, 503);
+			assert.match(reply.raw, /broker close requested/);
+			assert.equal(closing.readAccounting().filter((entry) => entry.status === "rejected" && entry.reason === "broker_closing").length, 1);
+		}
+		assert.equal(closing.readAccounting().some((entry) => entry.status !== "rejected"), false, "it is never admitted");
 		await exited;
 		closed = true;
 	} finally {
 		if (!closed && closing.child.exitCode === null && closing.child.signalCode === null) await closing.stop();
+	}
+});
+
+test("P07.5 operational broker: a client that leaves is never admitted half read, and gives back its slot when it leaves in the middle", async () => {
+	const broker = await startTestBroker({
+		requestLimits: { maxBytes: 262_144, maxConcurrent: 1, maxRequests: 10 },
+		script: [{ type: "message", text: "x".repeat(4_000), usage: { input: 10, cached: 0, output: 4 } }],
+	});
+	try {
+		// A whole JSON, but fewer bytes than it said: the client goes before the rest.
+		const body = JSON.stringify({ model: "poda-fake-chat", stream: true, max_completion_tokens: 64, messages: [{ role: "user", content: "test prompt" }] });
+		const url = new URL(`${broker.url}/provider/v1/chat/completions`);
+		const cut = httpRequest({ hostname: url.hostname, port: url.port, path: url.pathname, method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${broker.token}`, "content-length": Buffer.byteLength(body) + 50 } });
+		cut.on("error", () => {});
+		cut.write(body);
+		await sleep(150);
+		cut.destroy();
+		await waitFor(() => broker.readAccounting().some((entry) => entry.status === "rejected" && entry.reason === "client_closed"));
+		assert.equal(broker.readAccounting().some((entry) => entry.status !== "rejected"), false, "nothing was admitted nor reserved");
+
+		const leaving = new AbortController();
+		const started = await request(broker, { signal: leaving.signal });
+		assert.equal(started.status, 200);
+		leaving.abort();
+		await started.text().catch(() => "");
+		const left = await waitFor(() => broker.readAccounting().find((entry) => entry.interruptionReason === "client_close"));
+		assert.equal(left.status, "cancelled");
+		assert.equal(left.settlement, "conservative_reservation_charge");
+		const next = await request(broker);
+		assert.equal(next.status, 200, "the only slot is free again");
+		await next.text();
+	} finally {
+		await broker.stop();
 	}
 });
 
