@@ -309,6 +309,42 @@ test("Protocol Guard: SKILL.md documents exactly the 7 canonical tools with zero
 	assert.ok(p1.equals(p2), "Project-local SKILL.md copies must be byte-identical");
 });
 
+test("Protocol Guard: SKILL.md is compact, references exist in both mirrors, and non-orchestrators are told to stop", async () => {
+	const { existsSync, readFileSync } = await import("node:fs");
+	const { resolve } = await import("node:path");
+
+	const canonical = readFileSync(resolve("skills-bundle/idu-pi-parent-protocol/SKILL.md"), "utf8");
+	assert.ok(
+		Buffer.byteLength(canonical, "utf8") < 10_000,
+		"SKILL.md must stay under 10 KB so an orchestrator session does not carry every detail",
+	);
+	assert.match(canonical, /IDU_WORKER=true/u, "SKILL.md must stop delegated workers");
+	assert.match(canonical, /PODA/u, "SKILL.md must stop PODA orchestrator sessions");
+	assert.match(canonical, /Read this file when/u, "SKILL.md must point to on-demand references");
+
+	const referenceFiles = [
+		"compatibility.md",
+		"references/delegation.md",
+		"references/recovery.md",
+		"references/providers.md",
+		"references/memory.md",
+		"references/diagnostics.md",
+	];
+	for (const file of referenceFiles) {
+		const bundlePath = resolve("skills-bundle/idu-pi-parent-protocol", file);
+		assert.ok(existsSync(bundlePath), `missing canonical reference ${file}`);
+		const canonicalBytes = readFileSync(bundlePath);
+		for (const mirror of [".agents/skills", ".pi/skills"]) {
+			const mirrorPath = resolve(mirror, "idu-pi-parent-protocol", file);
+			assert.ok(existsSync(mirrorPath), `missing mirror ${mirrorPath}`);
+			assert.ok(
+				readFileSync(mirrorPath).equals(canonicalBytes),
+				`${mirrorPath} must be byte-identical to the canonical bundle`,
+			);
+		}
+	}
+});
+
 test("matchesExpectedFile precision and runPostflight records audit decision", async () => {
 	const { matchesExpectedFile, runPostflight } = await import("../src/quality.js");
 	const { listDecisions } = await import("../src/decision-ledger.js");

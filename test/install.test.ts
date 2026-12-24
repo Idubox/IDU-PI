@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,6 +20,17 @@ import { fileURLToPath } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(here, "..", "..");
 const INSTALLER = join(repoRoot, "scripts", "install.mjs");
+const PROTOCOL_INSTALLER = join(repoRoot, "scripts", "install-protocol-skill.mjs");
+const PROTOCOL_SOURCE = join(repoRoot, "skills-bundle", "idu-pi-parent-protocol");
+const PROTOCOL_FILES = [
+	"SKILL.md",
+	"compatibility.md",
+	"references/delegation.md",
+	"references/recovery.md",
+	"references/providers.md",
+	"references/memory.md",
+	"references/diagnostics.md",
+];
 const IS_WINDOWS = process.platform === "win32";
 
 const MOCK_TOOLS = JSON.stringify({
@@ -193,6 +204,53 @@ test("installer plan documents optional multimedia/web tools and bundled vs exte
 	assert.match(stdout, /ffmpeg \(render\/audio\/motion gate\): present/u);
 	assert.match(stdout, /22 incluidas en skills-bundle/u);
 	assert.match(stdout, /idu-pi video probe \| idu-pi web probe/u);
+});
+
+test("protocol installer upgrades an old installed copy in a temp home and copies references into subfolders", () => {
+	const home = mkdtempSync(join(tmpdir(), "idu-protocol-home-"));
+	try {
+		// Simulate a harness that already has the old two-file copy installed.
+		const installedDir = join(home, ".claude", "skills", "idu-pi-parent-protocol");
+		mkdirSync(installedDir, { recursive: true });
+		writeFileSync(join(installedDir, "SKILL.md"), "old SKILL.md\n", "utf8");
+		writeFileSync(join(installedDir, "compatibility.md"), "old compatibility.md\n", "utf8");
+
+		const res = spawnSync(process.execPath, [PROTOCOL_INSTALLER], {
+			cwd: repoRoot,
+			encoding: "utf8",
+			env: { ...process.env, HOME: home, USERPROFILE: home },
+		});
+		assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`);
+
+		for (const file of PROTOCOL_FILES) {
+			const dest = join(installedDir, file);
+			assert.ok(existsSync(dest), `expected ${file} to be installed`);
+			assert.ok(
+				readFileSync(dest).equals(readFileSync(join(PROTOCOL_SOURCE, file))),
+				`${file} in the temp home must match the canonical source`,
+			);
+		}
+
+		// The installed copy is now current: --check passes without writing.
+		const check = spawnSync(process.execPath, [PROTOCOL_INSTALLER, "--check"], {
+			cwd: repoRoot,
+			encoding: "utf8",
+			env: { ...process.env, HOME: home, USERPROFILE: home },
+		});
+		assert.equal(check.status, 0, `${check.stdout}\n${check.stderr}`);
+
+		// A missing reference is reported as MISSING and fails --check.
+		rmSync(join(installedDir, "references", "memory.md"));
+		const stale = spawnSync(process.execPath, [PROTOCOL_INSTALLER, "--check"], {
+			cwd: repoRoot,
+			encoding: "utf8",
+			env: { ...process.env, HOME: home, USERPROFILE: home },
+		});
+		assert.equal(stale.status, 1, `${stale.stdout}\n${stale.stderr}`);
+		assert.match(stale.stdout, /MISSING.*references[\\/]memory\.md/u);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
 });
 
 test("installer without corepack (Node 25+) plans pnpm from PATH, and stops with a fix when there is no pnpm", () => {

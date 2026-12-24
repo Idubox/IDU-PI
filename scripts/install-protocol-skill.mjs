@@ -34,7 +34,18 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const skills = [
 	{
 		name: "idu-pi-parent-protocol",
-		files: ["SKILL.md", "compatibility.md"],
+		// SKILL.md last: if an upgrade is interrupted, the previous SKILL.md is
+		// left with extra reference files instead of a new SKILL.md whose
+		// references were not copied yet.
+		files: [
+			"compatibility.md",
+			"references/delegation.md",
+			"references/recovery.md",
+			"references/providers.md",
+			"references/memory.md",
+			"references/diagnostics.md",
+			"SKILL.md",
+		],
 	},
 	{
 		name: "ecosystem-citizen",
