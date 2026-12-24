@@ -794,7 +794,7 @@ async function main(): Promise<void> {
 						"  --reserve-5h <n>      Reserva minima de cuota 5h en pp (default: 20)",
 						"  --reserve-week <n>    Reserva minima de cuota semanal en pp (default: 25)",
 						"  --min-quality <0..1>  Umbral minimo de calidad verificada (default: 0.6)",
-						"  --fail-closed-quota   Bloquear cuentas de suscripcion con cuota desconocida",
+						"  --fail-closed-quota   Rechazar las rutas con cuota desconocida",
 						"  --json                Salida estructurada JSON",
 					].join("\n"),
 				);
@@ -909,7 +909,7 @@ async function main(): Promise<void> {
 						"  --reserve-5h <n>                        Reserva minima de cuota 5h en pp (default: 20)",
 						"  --reserve-week <n>                      Reserva minima de cuota semanal en pp (default: 25)",
 						"  --min-quality <0..1>                    Umbral minimo de calidad verificada (default: 0.6)",
-						"  --fail-closed-quota                     Bloquear cuentas de suscripcion con cuota desconocida",
+						"  --fail-closed-quota                     Rechazar las rutas con cuota desconocida",
 						"  --json                                  Salida estructurada JSON",
 					].join("\n"),
 				);

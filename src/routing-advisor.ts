@@ -786,10 +786,12 @@ export function evaluateRouting(params: {
 		const accountKeys = new Set(Object.keys(candidate.economics.quotaDeltaByAccount));
 		if (effectiveAccount) accountKeys.add(effectiveAccount);
 		// Naming what it takes from another account, such as the one of the orchestrator, does not say which is its own.
-		if (!effectiveAccount && candidate.billingKind === "subscription") {
-			const reason = `"${candidate.candidateId}" spends a subscription and does not say which: its quota cannot be checked.`;
+		const subscription = candidate.billingKind === "subscription";
+		// Credit and free plans run out too; what never leaves the computer has no account.
+		if (!effectiveAccount && (subscription || (candidate.billingKind !== "none" && candidate.privacy.egress !== "local_only"))) {
+			const reason = `"${candidate.candidateId}" spends ${subscription ? "a subscription" : "an account"} and does not say which: its quota cannot be checked.`;
 			unknownFields.push("effectiveAccount");
-			quotaDeltaUnknown.push("unnamed account");
+			if (subscription) quotaDeltaUnknown.push("unnamed account");
 			if (policy.failClosedOnUnknownQuota) violations.push({ code: "QUOTA_UNKNOWN_FAIL_CLOSED", detail: reason });
 			else warnings.push(reason);
 		}
@@ -1165,6 +1167,10 @@ export function evaluateRouting(params: {
 		? ` Winner has unknown weighted data (${winner.unknownFields.join(", ") || "unknown"}); no known-cost eligible candidate existed.`
 		: "";
 	const winnerMissing = winner.unknownFields;
+	// A quota that nobody could read was not passed: it is said, not counted among the gates.
+	const quotaUnknown = winnerMissing.filter((field) => field === "effectiveAccount" || /^quota(Delta)?\./.test(field));
+	const gates = quotaUnknown.length ? "privacy, security, budget, and quality gates" : "privacy, security, quota, budget, and quality gates";
+	const quotaNote = quotaUnknown.length ? ` Its quota is NOT guaranteed: ${quotaUnknown.join(", ")} unknown, so it may have none left.` : "";
 
 	const riskReasons: string[] = [];
 	if (winner.routeClass === "R2_COMPOSITE_DELEGATE") riskReasons.push("delegated work");
@@ -1190,7 +1196,7 @@ export function evaluateRouting(params: {
 		recommendedRoute: winner.routeClass,
 		recommendedMechanism: winner.mechanism,
 		selectedCandidateId: winner.candidateId,
-		rationale: `Selected "${winner.candidateId}" (${winner.routeClass} via ${winner.mechanism}) with preference score ${winner.score ?? "N/D"} after passing all hard privacy, security, quota, budget, and quality gates.${runnerUpNote}${winnerNote}`,
+		rationale: `Selected "${winner.candidateId}" (${winner.routeClass} via ${winner.mechanism}) with preference score ${winner.score ?? "N/D"} after passing all hard ${gates}.${quotaNote}${runnerUpNote}${winnerNote}`,
 		alternatives: evaluated,
 		warnings: [...globalWarnings, ...winner.warnings],
 		decisions: {

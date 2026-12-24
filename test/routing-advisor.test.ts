@@ -806,6 +806,24 @@ test("What a route does not say never helps it: overhead, account, quota to take
 	const named = choose([{ ...hidden, economics: { ...hidden.economics, quotaDeltaByAccount: { mine: { window5hPp: 1, windowWeeklyPp: 0 } } } }], { ...strict, accounts, task: d0 });
 	assert.equal(named.recommendedRoute, "R3_ABSTAIN");
 
+	// Vercel, OpenRouter or OpenCode Go: nobody reads their quota, so it is never told as passed; and with a mandatory reserve they are refused, also when they hide the account.
+	for (const billingKind of ["subscription", "low_cost_api", "premium_api", "free"] as const)
+		for (const effectiveAccount of ["opencode-go", null]) {
+			const base = route("unread");
+			const unread = { ...base, billingKind, privacy: { ...base.privacy, effectiveAccount } };
+			const offered = choose([unread], { task: d0 });
+			assert.equal(offered.selectedCandidateId, "unread");
+			assert.match(offered.rationale, /quota is NOT guaranteed/);
+			assert.doesNotMatch(offered.rationale, /security, quota/);
+			assert.ok(offered.warnings.some((one) => /quota/i.test(one)));
+			const refused = choose([unread], { ...strict, task: d0 });
+			assert.equal(refused.recommendedRoute, "R3_ABSTAIN");
+			assert.ok(refused.alternatives[0]!.violations.some((one) => one.code === "QUOTA_UNKNOWN_FAIL_CLOSED"));
+		}
+	assert.match(choose([subscription("mine", 1)], { accounts, task: d0 }).rationale, /security, quota, budget/);
+	const inHouse = route("in-house");
+	assert.equal(choose([{ ...inHouse, billingKind: "free", privacy: { ...inHouse.privacy, egress: "local_only", effectiveAccount: null } }], { ...strict, task: d0 }).selectedCandidateId, "in-house");
+
 	// A local model with a remote tool still takes D2 data out of the machine.
 	const local = route("local");
 	const remoteTool = { name: "remote", egress: "remote_endpoint" as const, training: "deny" as const, retention: "zero" as const, policyVerified: true, effectiveEndpoint: "https://tool.example" };
