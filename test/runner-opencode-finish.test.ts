@@ -392,6 +392,12 @@ test("OpenCodeFinishTracker parses incrementally and only accepts a finished, no
 		"stop",
 	);
 
+	const half = new OpenCodeFinishTracker();
+	half.feed(`${JSON.stringify(text("hi"))}\n${JSON.stringify(finish("stop"))}\n`);
+	assert.equal(half.finishKind(), "stop");
+	half.feed('{"type":"step_st');
+	assert.equal(half.finishKind(), null, "another step is being written: it goes on");
+
 	const broken = new OpenCodeFinishTracker();
 	broken.feed(`${JSON.stringify(text("hi"))}\n${JSON.stringify(finish("stop"))}\n{"broken\n`);
 	assert.equal(broken.disabled, true);

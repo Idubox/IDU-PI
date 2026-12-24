@@ -32,6 +32,8 @@ test("shared services and server processes are told apart from work by their own
 	assert.equal(runProcessKind("C:\\x\\lua-language-server.exe -E main.lua"), "server");
 	assert.equal(runProcessKind("node C:\\x\\mcp-server.js"), "server");
 	assert.equal(runProcessKind("engram mcp --tools=agent"), "server");
+	assert.equal(runProcessKind('"C:\\x\\codegraph.exe" serve --path C:\\p --mcp'), "server");
+	assert.equal(runProcessKind("node build.js --mcp"), "work", "an option of a build does not make it a server");
 	assert.equal(runProcessKind("node build.js"), "work");
 	assert.equal(runProcessKind("\\??\\C:\\WINDOWS\\system32\\conhost.exe 0x4"), "server", "the console of a hidden program is not work");
 	assert.equal(runProcessKind('"C:\\x\\opencode.exe" run --format json', true), "server", "what the launcher starts is the agent itself");

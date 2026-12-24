@@ -222,8 +222,10 @@ test("idu_do: warns with a shortened command when a recursive delete targets out
 	assert.match(said, /Aviso: borrado recursivo fuera del proyecto y de su carpeta temporal:/);
 	assert.ok(!said.includes(`${runDir}/ok`), "the run temp folder is its own");
 	assert.ok(!said.includes(join(project, "dist")), "the project is its own");
-	assert.ok(said.includes(join(home, "elsewhere")));
-	assert.ok(said.includes(join(home, "elsewhere2")));
+	// Only its end: with a long temp folder the middle of the path is cut, and what is deleted still has to be told.
+	assert.match(said, /Remove-Item -Recurse -Force .*[\\/]elsewhere$/m);
+	assert.match(said, /rd \/s \/q .*[\\/]elsewhere2$/m);
+	assert.match(said, /rm -rf .*…y+$/m, "the end of a long command stays");
 	assert.ok(said.includes("…"), "the long command is shortened");
 	assert.ok(!said.includes(longCommand), "the whole long command is not copied");
 	const tmpWarning = said.includes(`/tmp/${"x".repeat(10)}`);

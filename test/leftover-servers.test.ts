@@ -26,6 +26,8 @@ test("only a language server whose owner is gone is a candidate, with what it op
 		proc(13, "x.exe lsp", { ppid: 12 }),
 		proc(20, "core.exe", { ppid: 1, startTime: at(6_000) }),
 		proc(21, "older.exe", { ppid: 1, startTime: at(4_000) }),
+		proc(30, '"C:\\x\\opencode.exe" serve --service', { ppid: 1, startTime: at(6_000) }),
+		proc(31, "node of-the-service.js", { ppid: 30, startTime: at(7_000) }),
 	]);
 	assert.deepEqual(found.map((p) => p.pid), [1, 2, 3, 13, 20]);
 });

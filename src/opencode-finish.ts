@@ -56,7 +56,8 @@ export class OpenCodeFinishTracker {
 
 	/** The kind of finished answer the last events describe, or null when it is not safe to close. */
 	public finishKind(): OpenCodeFinishKind | null {
-		if (this.failed || !this.hasAnswer || this.openTools.size > 0) return null;
+		// An event cut in half says that it goes on, whatever the last whole one said.
+		if (this.failed || !this.hasAnswer || this.openTools.size > 0 || this.pending.trim()) return null;
 		if (this.marker === "stop") return "stop";
 		if (this.marker === "background_wait") return "background_wait";
 		return null;

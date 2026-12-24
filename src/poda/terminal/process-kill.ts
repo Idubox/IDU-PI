@@ -34,8 +34,8 @@ export function sharedServiceName(commandLine: string): string | null {
 
 /** `x lsp`, `x --stdio` or a program called like `lua-language-server`: each talks only to whoever opened it. */
 const LANGUAGE_SERVER_RE = /(?:^|[\s"])(?:(?:--)?lsp|--stdio|(?:[^\s"]*[\\/])?[\w.-]*(?:language-server|langserver)(?:\.\w+)?)(?=$|[\s"])/i;
-/** An MCP server, by its own command line: `engram mcp`, `x serve --mcp`, `mcp-server.js`. */
-const MCP_SERVER_RE = /--mcp(?:\s|$)|(?:^|[\s"'\\/])mcp(?:-server)?(?:\.[cm]?js|\.exe)?(?:\s|$)|modelcontextprotocol/i;
+/** An MCP server, by its own command line: `engram mcp`, `x serve --mcp`, `mcp-server.js`. `build.js --mcp` is work. */
+const MCP_SERVER_RE = /\s(?:serve|server|start)\s(?:.*\s)?--mcp(?:\s|$)|(?:^|[\s"'\\/])mcp(?:-server)?(?:\.[cm]?js|\.exe)?(?:\s|$)|modelcontextprotocol/i;
 
 /** The window that Windows gives to every console program, also to a hidden one. */
 const CONSOLE_HOST_RE = /^"?(?:[^"]*[\\/])?conhost\.exe"?(?:\s|$)/i;

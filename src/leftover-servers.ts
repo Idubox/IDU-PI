@@ -2,6 +2,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { createNativeOsAdapter } from "./ecosystem/adapters/index.js";
 import type { LiveProcessInfo } from "./ecosystem/types.js";
+import { sharedServiceName } from "./poda/terminal/process-kill.js";
 import { windowsPowerShell } from "./process-start.js";
 
 /** `x lsp`, `x --stdio` or a program called like `lua-language-server`: each talks only to whoever opened it. */
@@ -25,7 +26,8 @@ export function ownerlessServers(processes: LiveProcessInfo[]): LiveProcessInfo[
 	const pids = new Set(found.map((p) => p.pid));
 	for (const parent of found) {
 		for (const p of processes) {
-			if (pids.has(p.pid) || ownedBy(p) !== parent.pid) continue;
+			// A service shared by the machine is nobody's leftover, nor is what hangs from it, though it was born with the mark of the run.
+			if (pids.has(p.pid) || ownedBy(p) !== parent.pid || sharedServiceName(p.commandLine)) continue;
 			pids.add(p.pid);
 			found.push(p);
 		}
