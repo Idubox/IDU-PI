@@ -11,6 +11,7 @@ import { dirname, join } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
 import { redactSecretsInText } from "../../security-scan.js";
 import type { AwaitedTime } from "./agent-runs.js";
+import type { PodaTurnBuild } from "./build-info.js";
 import type { PodaTurnLink } from "./intent.js";
 import type { PodaQuotaReading } from "./limits.js";
 import type { PodaSpendSource } from "./spend.js";
@@ -149,6 +150,8 @@ export interface PodaDelegationRecord {
 	readonly exclusive?: boolean;
 	/** For an audit: the run of the work it reviewed, and the problems it reported in it. */
 	readonly audited?: string;
+	/** For an audit that got the changes from PODA: every run whose changed files were all among them. */
+	readonly reviewed?: readonly string[];
 	readonly defects?: number;
 	/** For an audit that split its problems among several runs, by run id. */
 	readonly attributed?: Readonly<Record<string, number>>;
@@ -194,6 +197,10 @@ export interface PodaTurnRecord {
 	readonly quota: PodaTurnQuota | null;
 	/** What its session had spent when it ended, for a CLI that only says that. Records from before it lack it. */
 	readonly session?: PodaSessionTotal;
+	/** Which PODA did it and with which settings. Records from before it lack it, and are not compared with the rest. */
+	readonly build?: PodaTurnBuild;
+	/** What became of the messages that the user wrote during the turn, only when there were. */
+	readonly messages?: { readonly delivered: number; readonly unconfirmed: number; readonly returned: number };
 }
 
 /** The total that a CLI gave of a whole session. Without `account` or `spent`, the turn ended without saying it. */
@@ -332,6 +339,22 @@ export function readPodaDelegations(path: string = podaDelegationsPath()): PodaD
 		return [...tailOf(`${path}.1`, TAIL_BYTES - size), ...tailOf(path, TAIL_BYTES)];
 	} catch {
 		return [];
+	}
+}
+
+/**
+ * The days that the part of the record that is read goes back, when it is not all there is; null when nothing is left out. A record set
+ * aside is replaced by the next one, so with one full the past before it may be gone too. Never throws.
+ */
+export function podaHistoryDays(nowMs: number = Date.now(), path: string = podaDelegationsPath(), bytes: number = TAIL_BYTES): number | null {
+	try {
+		const sizeOf = (file: string): number => (existsSync(file) ? statSync(file).size : 0);
+		if (sizeOf(path) + sizeOf(`${path}.1`) <= bytes) return null;
+		const first = [...tailOf(`${path}.1`, bytes - sizeOf(path)), ...tailOf(path, bytes)][0];
+		const at = first ? Date.parse(first.at) : Number.NaN;
+		return Number.isFinite(at) ? Math.max(0, (nowMs - at) / 86_400_000) : 0;
+	} catch {
+		return null;
 	}
 }
 

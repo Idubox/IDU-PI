@@ -37,6 +37,8 @@ export type AuditEvidence =
 			readonly text: string;
 			/** `partial`: some of the changes could not be shown. `none`: none could, and it goes only for the files it was given. */
 			readonly coverage: "full" | "partial" | "none";
+			/** The files whose changes it was given. */
+			readonly files?: readonly string[];
 			/** One line for the orchestrator. */
 			readonly note: string;
 	  };
@@ -313,7 +315,7 @@ export function auditEvidence(params: {
 		...(others.length ? [`left out, name them in \`files\` to include them: ${names(others)}`] : []),
 		...(lost.length ? [`not shown to it: ${names(lost)}`] : []),
 	].join("; ");
-	return { kind: "ready", text: lines.join("\n"), coverage: lost.length ? "partial" : "full", note };
+	return { kind: "ready", text: lines.join("\n"), coverage: lost.length ? "partial" : "full", files: [...shown.map(({ path }) => path), ...readWhole], note };
 }
 
 /** A new file as the diff would show it, or why it cannot be shown. */

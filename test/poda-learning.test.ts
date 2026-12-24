@@ -160,8 +160,8 @@ test("learning: the listing says how each agent did lately and which of a role h
 	const listed = say(await callDelegateTool({}, options));
 	assert.match(listed, /explore-1 .* · lately 1 of 5 went well \(0 verified\)\n/, "one run that went well does not say what is usual");
 	assert.match(listed, /explore-2 .* · lately 5 of 5 went well \(0 verified\), usually 40k tokens/);
-	assert.match(listed, /Learned from earlier delegations \(yours to weigh, nothing is changed by it\):\nexplore: explore-2 has gone best lately \(5 of 5 went well\)\./);
-	assert.match(listed, /A role alone .* picks its first slot that is available\./, "a role still goes to its first slot: what was learned is only said");
+	assert.match(listed, /Learned from earlier delegations \(yours to weigh when you name a slot\):\nexplore: explore-2 has gone best lately \(5 of 5 went well\)\./);
+	assert.match(listed, /Any of a role will do\? Ask for the role .* Name a slot when it has to be that one\./);
 });
 
 test("learning: work an auditor found problems in did not go well, and a pinched run did, told apart", () => {

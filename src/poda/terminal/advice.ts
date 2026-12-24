@@ -5,7 +5,7 @@
  */
 import { isCodeFile } from "./delegate-server.js";
 import { outcomeOf, type PodaDelegationRecord } from "./delegations.js";
-import { AUDIT_LINK_MS, changesCited, DAY_MS, defectsByRun, LATELY_DAYS, median, minutesBetween, profileOf, quantile, ranSlotOf, roleOf, screenOf } from "./learning.js";
+import { AUDIT_LINK_MS, changesCited, DAY_MS, defectsByRun, judgedByAudit, LATELY_DAYS, median, minutesBetween, profileOf, quantile, ranSlotOf, roleOf, screenOf } from "./learning.js";
 
 /** Files where a mistake costs more than the audit. */
 const DELICATE = /(?:^|[/._-])(?:auth|credentials?|secrets?|security|permissions?|sandbox|kill|delete|migrations?|migrate|crypto|payments?|billing)(?=$|[/._-])/i;
@@ -45,7 +45,7 @@ export interface AuditAdviceTally {
 /** The advice against the audits that were made. Of work that nobody audited, nothing is known. */
 export function auditAdviceTally(records: readonly PodaDelegationRecord[]): AuditAdviceTally {
 	const defects = defectsByRun(records);
-	const audited = new Set(records.flatMap((record) => [...(record.audited ? [record.audited] : []), ...Object.keys(record.attributed ?? {})]));
+	const audited = new Set(records.flatMap(judgedByAudit));
 	const tally = { works: 0, advised: { delicate: 0, many_files: 0, halfway: 0 }, yes: { audited: 0, found: 0 }, no: { audited: 0, found: 0 } };
 	for (const record of records) {
 		if (record.kind !== "run" || record.wrote !== true || !record.changed?.length) continue;

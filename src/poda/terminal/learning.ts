@@ -389,11 +389,41 @@ export function defectsByRun(history: readonly PodaDelegationRecord[]): Map<stri
 	return found;
 }
 
+/**
+ * The runs whose work an audit was shown whole: they wrote in the same screen lately, left an answer, and every file they changed is
+ * among those whose changes PODA gave to the auditor.
+ */
+export function reviewedRuns(history: readonly PodaDelegationRecord[], parent: string | null | undefined, startedMs: number, shown: readonly string[]): string[] {
+	const screen = screenOf(parent);
+	if (!screen || shown.length === 0) return [];
+	const files = new Set(shown.map(pathKey));
+	return history.flatMap((record) => {
+		const at = Date.parse(record.at);
+		if (record.kind !== "run" || !record.runId || record.wrote !== true || !record.changed?.length || screenOf(record.parent) !== screen) return [];
+		if (!(at <= startedMs && startedMs - at <= AUDIT_LINK_MS) || !["finished", "incomplete"].includes(outcomeOf(record))) return [];
+		return record.changed.every((path) => files.has(pathKey(path))) ? [record.runId] : [];
+	});
+}
+
+/** The runs that an audit judged. One with problems that belong to nobody says nothing sure of the runs that it was shown. */
+export const judgedByAudit = (record: PodaDelegationRecord): string[] => [...(record.audited ? [record.audited] : []), ...Object.keys(record.attributed ?? {}), ...((record.unattributed ?? 0) > 0 ? [] : (record.reviewed ?? []))];
+
 /** The runs with evidence that they are right: a finished audit found nothing and said so, no other found anything, and the user did not correct them. */
 export function verifiedRuns(history: readonly PodaDelegationRecord[]): Set<string> {
 	const defects = defectsByRun(history);
 	const corrected = new Set([...correctedRuns(history)].map((record) => record.runId));
-	return new Set(history.flatMap((record) => (record.audited && record.clean === true && outcomeOf(record) === "finished" && !defects.has(record.audited) && !corrected.has(record.audited) ? [record.audited] : [])));
+	return new Set(history.flatMap((record) => (record.clean === true && outcomeOf(record) === "finished" ? judgedByAudit(record).filter((runId) => !defects.has(runId) && !corrected.has(runId)) : [])));
+}
+
+/** Where the true share of good runs is, nine times of ten, when `good` of `runs` went well: few runs say little (Wilson). */
+export function successRange(good: number, runs: number): { readonly low: number; readonly high: number } {
+	if (runs <= 0) return { low: 0, high: 1 };
+	const z = 1.645;
+	const share = good / runs;
+	const centre = share + (z * z) / (2 * runs);
+	const spread = z * Math.sqrt((share * (1 - share)) / runs + (z * z) / (4 * runs * runs));
+	const scale = 1 + (z * z) / runs;
+	return { low: Math.max(0, (centre - spread) / scale), high: Math.min(1, (centre + spread) / scale) };
 }
 
 export interface PodaAgentStanding {
@@ -466,6 +496,7 @@ function shadowLines(history: readonly PodaDelegationRecord[], lately: readonly 
 	// Where PODA would choose: requests for a role. And judged only where the agent asked for is the one that worked: a run
 	// idu-pi gave to another says nothing of the choice.
 	const decided = even.filter((record) => record.shadow!.byRole && (record.ranSlot ?? record.slot) === record.slot);
+	const steady = even.filter((record) => typeof record.shadow!.wins === "number");
 	const agreed = decided.filter((record) => record.shadow!.pick === record.slot);
 	const differed = decided.filter((record) => record.shadow!.pick !== record.slot);
 	const well = (records: readonly PodaDelegationRecord[]): string => {
@@ -477,6 +508,7 @@ function shadowLines(history: readonly PodaDelegationRecord[], lately: readonly 
 		"Elección en sombra (PODA anota a quién habría elegido entre agentes parejos; todavía no cambia nada):",
 		`· ${even.length} veces había agentes parejos; en ${decided.length} se pidió un rol, donde PODA elegiría. Habría elegido el mismo agente en ${agreed.length}.`,
 		`· Cuando coincidieron salieron bien ${well(agreed)}; cuando no, ${well(differed)}.`,
+		...(steady.length > 0 ? [`· Al repetir el sorteo salió el mismo agente el ${Math.round((steady.reduce((total, record) => total + record.shadow!.wins!, 0) / steady.length) * 100)} % de las veces: dice lo parejos que están, no si la elección acierta.`] : []),
 		...(decided.length < SHADOW_MIN_DECIDED ? [`· Con menos de ${SHADOW_MIN_DECIDED} casos no se puede juzgar: lo que habría hecho el otro agente nunca se vio.`] : []),
 	];
 }
@@ -660,7 +692,7 @@ export function shortTokens(value: number): string {
 }
 
 /** Runs an agent needs lately before what it did is said. */
-const MIN_RUNS_TO_SAY = 3;
+export const MIN_RUNS_TO_SAY = 3;
 /** Times in a row without starting before that is said: once may be anything. */
 export const MIN_START_FAILURES_TO_SAY = 2;
 /** Agents of a role whose chances are closer than this are even: neither is clearly better. */
@@ -871,7 +903,7 @@ export function learningSummary(history: readonly PodaDelegationRecord[], nowMs:
 	const known = agentStandings(history, nowMs);
 	const standings = [...known.values()].sort((a, b) => b.runs - a.runs);
 	if (standings.length) {
-		lines.push("", "Por agente (ejecuciones que cuentan, bien, gasto usual, pellizcos, problemas que encontraron los auditores, correcciones tuyas):");
+		lines.push("", "Por agente (ejecuciones que cuentan, bien y entre qué porcentajes puede estar su acierto real, gasto usual, pellizcos, problemas que encontraron los auditores, correcciones tuyas).", "«Bien» es que terminó y nadie le encontró un problema; solo «verificadas» es calidad comprobada:");
 		for (const standing of standings) {
 			const apart = [
 				[standing.incomplete, "incompletas"],
@@ -881,8 +913,10 @@ export function learningSummary(history: readonly PodaDelegationRecord[], nowMs:
 				[standing.unknown, "sin saberse"],
 			].flatMap(([times, what]) => (times ? [` · ${times} ${what}`] : []));
 			const unattributed = standing.unattributed > 0 ? ` · ${standing.unattributed} problem${standing.unattributed === 1 ? "" : "s"} unattributed` : "";
+			const range = successRange(standing.good, standing.runs);
+			const sure = standing.runs > 0 ? ` (${Math.round(range.low * 100)}-${Math.round(range.high * 100)} %)` : "";
 			lines.push(
-				`${standing.slot.padEnd(11)} ${String(standing.runs).padStart(3)} · ${standing.good} bien · ${standing.usualTokens !== null ? `${shortTokens(standing.usualTokens)} tokens` : "gasto sin datos"} · ${standing.overconsumed} pellizcos · ${standing.defects} problemas · ${standing.corrected} correcciones${unattributed}${apart.join("")}`,
+				`${standing.slot.padEnd(11)} ${String(standing.runs).padStart(3)} · ${standing.good} bien${sure} · ${standing.usualTokens !== null ? `${shortTokens(standing.usualTokens)} tokens` : "gasto sin datos"} · ${standing.overconsumed} pellizcos · ${standing.defects} problemas · ${standing.corrected} correcciones${unattributed}${apart.join("")}`,
 			);
 		}
 	}
