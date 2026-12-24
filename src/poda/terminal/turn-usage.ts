@@ -963,6 +963,14 @@ function unionLength(intervals: readonly { readonly start: number; readonly end:
 }
 
 /**
+ * Whether the totals by model of a turn are those of its whole session. Claude Code gives them so when it resumes one, unless what
+ * was spent before was taken off (`accumulated: false`); records from before PODA knew it kept them as if they were of the turn.
+ */
+export function ofWholeSession(cli: string, usage: TurnUsage, resumed: boolean): boolean {
+	return cli === "claude" && (usage.accumulated ?? resumed);
+}
+
+/**
  * Orchestrator plus its agents of one turn: token categories, reported API cost (and how many runs lack it),
  * wall time and waiting. Unknown values stay null and are counted apart, never turned into zero.
  * Real elapsed time, orchestrator waiting and accumulated agent time are different views and never added together.
@@ -972,7 +980,8 @@ export function turnTotals(history: readonly PodaDelegationRecord[], parent: str
 	const turn = turnRecords[turnRecords.length - 1]?.turn ?? null;
 	const runs = uniqueRuns(history.filter((record) => record.kind === "run" && record.parent === parent));
 	const accounts: TokenAccount[] = [];
-	const own = turn?.usage?.everyone ?? turn?.usage?.account ?? null;
+	const whole = turn?.usage ? ofWholeSession(turn.cli, turn.usage, turn.resumed) : false;
+	const own = whole ? (turn!.usage!.account ? { ...turn!.usage!.account, costUsd: null, costOrigin: null } : null) : (turn?.usage?.everyone ?? turn?.usage?.account ?? null);
 	if (own) accounts.push(own);
 	let runsWithoutAccounting = 0;
 	let runsWithoutCost = 0;

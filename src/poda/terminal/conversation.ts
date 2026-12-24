@@ -274,7 +274,7 @@ export class PodaConversation {
 	/** The stops going on, by turn: the one of a turn that ended does not hold the one of the turn that is being cancelled. */
 	private readonly stops = new Map<string, Promise<void>>();
 	/** The turn of the orchestrator that goes on, and what the user writes to it meanwhile. */
-	private live: { readonly turnId: string; readonly outbox: PodaTurnOutbox; native?: boolean; call?: PodaOrchestratorCall } | null = null;
+	private live: { readonly turnId: string; readonly outbox: PodaTurnOutbox; native?: boolean; call?: PodaOrchestratorCall; returned?: number } | null = null;
 	/** What was already pointed out of each agent at work, so that it is said once until it changes. */
 	private readonly warned = new Map<string, { readonly idle: boolean; readonly action: string | null }>();
 	/** Last action read from each agent at work, from the same log read as its signs. */
@@ -408,7 +408,11 @@ export class PodaConversation {
 		// What the orchestrator started in this turn does not go on alone: read now, from the runs, who is its own.
 		this.cancelledTurn = this.currentTurn;
 		this.chainStop(this.currentTurn);
-		if (this.live) this.giveBack(this.live.outbox.withdraw());
+		if (this.live) {
+			const held = this.live.outbox.withdraw();
+			this.live.returned = (this.live.returned ?? 0) + held.length;
+			this.giveBack(held);
+		}
 		return true;
 	}
 
@@ -2356,7 +2360,7 @@ export class PodaConversation {
 		const link = last && tied ? { kind: tied, turn: last.parent } : undefined;
 		const task = link ? last!.task : parent;
 		this.lastOrchestratorTurn = { parent, epoch: this.conversationEpoch, task, said };
-		const live: { readonly turnId: string; readonly outbox: PodaTurnOutbox; native?: boolean; call?: PodaOrchestratorCall } = { turnId, outbox: new PodaTurnOutbox() };
+		const live: { readonly turnId: string; readonly outbox: PodaTurnOutbox; native?: boolean; call?: PodaOrchestratorCall; returned?: number } = { turnId, outbox: new PodaTurnOutbox() };
 		this.live = live;
 		// Anything the user said that asks for paid models only holds for what the orchestrator delegates afterwards.
 		const startedAt = Date.now();
@@ -2411,7 +2415,7 @@ export class PodaConversation {
 				// Nothing of what follows waits, so a message is either among these or written when the turn is over.
 				const undelivered = live.outbox.withdraw();
 				this.live = null;
-				const messages = { delivered: live.outbox.delivered.length, unconfirmed: live.outbox.unconfirmed.length, returned: undelivered.length };
+				const messages = { delivered: live.outbox.delivered.length, unconfirmed: live.outbox.unconfirmed.length, returned: undelivered.length + (live.returned ?? 0) };
 				this.closeTurn({ parent, task, link, source, config, reply, session: this.sessionTotal, resumed, before: beforeQuota, askedBefore: () => askedBefore, cancelled: this.cancelledTurn === turnId, startedAt, endedAt: Date.now(), build, messages });
 				if (call.native === true && claudeNativeFallbackActive()) this.say("system", "El canal directo de mensajes con Claude falló en este turno. Hasta que reinicies PODA uso el de antes: lo que escribas a mitad de turno llegará con el siguiente resultado.");
 				this.markHeld(live.outbox.delivered, "delivered");

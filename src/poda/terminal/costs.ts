@@ -11,8 +11,8 @@ import { loadModelsDevJson, lookupModelPrice, type ModelPrice } from "../../opti
 import { outcomeOf, type PodaDelegationLedger, type PodaDelegationRecord } from "./delegations.js";
 import { ranSlotOf, roleOf } from "./learning.js";
 import { accountUse, BALANCE, sourceOf, tasksOf, type AccountUse, type PodaSpendSource } from "./spend.js";
-import { accountInput, accountOutput, type TokenAccount } from "./token-accounting.js";
-import type { TurnUsage } from "./turn-usage.js";
+import { accountInput, accountOutput, tokenAccount, type TokenAccount } from "./token-accounting.js";
+import { ofWholeSession, type TurnModelUsage, type TurnUsage } from "./turn-usage.js";
 
 // ------------------------------------------------------------ prices
 
@@ -245,13 +245,8 @@ export function workCost(account: TokenAccount | null | undefined, subject: Cost
 	return { usd: round6(usd / 1e6), kind: "estimated", ...bound(atLeast), list: found.list, ...(found.own ? {} : { reference: true as const }) };
 }
 
-/**
- * Whether the totals by model of a turn are those of its whole session. Claude Code gives them so when it resumes one, unless what
- * was spent before was taken off (`accumulated: false`); records from before PODA knew it kept them as if they were of the turn.
- */
-function ofWholeSession(cli: string, usage: TurnUsage, resumed: boolean): boolean {
-	return cli === "claude" && (usage.accumulated ?? resumed);
-}
+/** A model that worked and says zero is one whose price its CLI does not know. */
+const noPrice = (usage: TurnModelUsage, free: boolean): boolean => !free && usage.costUsd === 0 && [usage.newInput, usage.cacheRead, usage.cacheWrite, usage.output].some((value) => (value ?? 0) > 0);
 
 /** What the orchestrator itself spent in a turn, native subagents included when its CLI counts them. */
 export function turnCost(turn: { readonly cli: string; readonly model: string; readonly resumed: boolean; readonly usage: TurnUsage | null }, source: PodaSpendSource | null, book: PriceBook): WorkCost {
@@ -264,8 +259,8 @@ export function turnCost(turn: { readonly cli: string; readonly model: string; r
 		model: usage.model ?? turn.model,
 		free: source?.free === true,
 		peakContext: usage.peakContext,
-		// Without the breakdown by model, what the native subagents spent is missing.
-		incomplete: usage.partial || (session && (usage.subagentRequests ?? 0) > 0),
+		// Without the breakdown by model, what the native subagents spent is missing; with it, so is what a model without price did.
+		incomplete: usage.partial || (session ? (usage.subagentRequests ?? 0) > 0 : Object.values(usage.models ?? {}).some((model) => noPrice(model, source?.free === true))),
 	}, book);
 }
 
@@ -344,9 +339,18 @@ export function costParts(records: readonly PodaDelegationRecord[], history: rea
 			const models = turn.usage && !ofWholeSession(turn.cli, turn.usage, turn.resumed) ? Object.entries(turn.usage.models ?? {}) : [];
 			// With helper models or native subagents, each model has its own share of the turn.
 			if (models.length > 1 && models.every(([, usage]) => usage.costUsd !== null)) {
-				models.forEach(([model, usage]) =>
-					parts.push({ ...shared, model: modelName(model), newInput: usage.newInput, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite, output: usage.output, cost: { usd: usage.costUsd, kind: "reported", ...(turn.usage!.partial ? { atLeast: true as const } : {}) }, ms: model === asked ? ms : null }),
-				);
+				const free = source?.free === true;
+				models.forEach(([model, usage]) => {
+					const partial = turn.usage!.partial;
+					let cost: WorkCost = { usd: usage.costUsd, kind: "reported", ...(partial ? { atLeast: true as const } : {}) };
+					if (noPrice(usage, free)) {
+						const own = tokenAccount(turn.cli, { harness: turn.cli, captured: true, incomplete: partial, reportedCostUsd: null, tokens: { inputTokens: usage.newInput, outputTokens: usage.output, reasoningTokens: null, cacheReadTokens: usage.cacheRead, cacheWriteTokens: usage.cacheWrite, totalTokens: null } });
+						// The price kept with the turn is that of its main model.
+						cost = workCost(own, { provider, model, incomplete: partial }, book);
+						if (cost.kind === "estimated") cost = { ...cost, today: true };
+					}
+					parts.push({ ...shared, model: modelName(model), newInput: usage.newInput, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite, output: usage.output, cost, ms: model === asked ? ms : null });
+				});
 				continue;
 			}
 			const account = turn.usage ? (ofWholeSession(turn.cli, turn.usage, turn.resumed) ? turn.usage.account : (turn.usage.everyone ?? turn.usage.account)) : null;

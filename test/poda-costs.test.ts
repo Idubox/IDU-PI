@@ -6,7 +6,7 @@ import test from "node:test";
 import { costBreakdown, costParts, modelName, priceBook, pricedLedger, recordsOfTask, workCost, type PriceBook } from "../src/poda/terminal/costs.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
 import { tokenAccount, type TokenAccount } from "../src/poda/terminal/token-accounting.js";
-import { readTurnUsage, type TurnUsage } from "../src/poda/terminal/turn-usage.js";
+import { readTurnUsage, turnTotals, type TurnUsage } from "../src/poda/terminal/turn-usage.js";
 
 const T0 = Date.parse("2026-12-23T12:00:00Z");
 const iso = (seconds: number): string => new Date(T0 + seconds * 1000).toISOString();
@@ -127,7 +127,13 @@ test("cost: a resumed Claude session gives its whole cost at every turn, and tha
 	const old: TurnUsage = { ...readTurnUsage("claude", [line], { resumed: false }), resumed: true };
 	assert.equal(old.account?.costUsd, 40);
 	assert.equal(costParts([turn(P, "claude", "opus", old, {}, true)], [], prices)[0]!.cost.usd, 1.204);
+	assert.equal(turnTotals([turn(P, "claude", "opus", old, {}, true)], P).costUsd, null, "nor in the totals of the turn: 40 is what the session spent");
 	// The first turn of a session is its whole cost.
+	// A helper model whose price Claude Code does not know says zero: it is unknown, and the total, a lower bound.
+	const model = (costUsd: number) => ({ newInput: 1_000, cacheRead: 0, cacheWrite: 0, output: 100, costUsd });
+	const mixed = turn(P, "claude", "opus", { ...readTurnUsage("claude", [line], { resumed: false }), models: { "claude-opus-5-6": model(0.25), "unheard-of": model(0) } });
+	assert.deepEqual(costParts([mixed], [], prices).map((one) => one.cost), [{ usd: 0.25, kind: "reported" }, { usd: null, kind: "unknown", why: "no_price" }]);
+	assert.equal(costBreakdown([mixed], [], prices).total.unpriced, 1);
 	assert.deepEqual(costParts([turn(P, "claude", "opus", readTurnUsage("claude", [line], { resumed: false }))], [], prices)[0]!.cost, { usd: 40, kind: "reported" });
 });
 
