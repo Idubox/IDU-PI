@@ -6,32 +6,26 @@
 // ratio that the measured growth gives). Unknown: hidden reasoning, which the transcript does not keep.
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const [file, which = "all", out] = process.argv.slice(2);
-if (!file) {
+const mainPath = process.argv[1] ? resolve(process.argv[1]) : "";
+const thisPath = fileURLToPath(import.meta.url);
+const isMain = mainPath !== "" && (mainPath === thisPath || (process.platform === "win32" && mainPath.toLowerCase() === thisPath.toLowerCase()));
+const [file, which = "all", out] = isMain ? process.argv.slice(2) : [];
+if (isMain && !file) {
 	console.error("Usage: node scripts/poda-bench/turn-anatomy.mjs <transcript.jsonl> [turn number | all] [out.json]");
 	process.exit(2);
 }
-const { priceBook } = await import(pathToFileURL(join(process.cwd(), "dist", "src", "poda", "terminal", "costs.js")).href);
-const book = priceBook();
-const costStates = [];
+const book = isMain ? (await import(pathToFileURL(join(process.cwd(), "dist", "src", "poda", "terminal", "costs.js")).href)).priceBook() : null;
 const IDLE_GAP_MS = 5 * 60_000;
 
-const lines = readFileSync(file, "utf8").split("\n").flatMap((line) => {
-	try {
-		return [JSON.parse(line)];
-	} catch {
-		return [];
-	}
-});
-const textOf = (content) => (typeof content === "string" ? content : Array.isArray(content) ? content.map((part) => (typeof part === "string" ? part : (part?.text ?? ""))).join("\n") : "");
+export const textOf = (content) => (typeof content === "string" ? content : Array.isArray(content) ? content.map((part) => (typeof part === "string" ? part : (part?.text ?? ""))).join("\n") : "");
 const sum = (list) => list.reduce((total, value) => total + value, 0);
 const round = (value, digits = 1) => Math.round(value * 10 ** digits) / 10 ** digits;
 const quantile = (list, q) => (list.length ? [...list].sort((a, b) => a - b)[Math.min(list.length - 1, Math.floor(list.length * q))] : null);
 
-function keyOf(block) {
+export function keyOf(block) {
 	if (!/idu[-_]do$/i.test(block.name)) return block.name;
 	const input = block.input ?? {};
 	if (input.action) return input.action === "start" ? "start" : String(input.action);
@@ -54,76 +48,116 @@ function waitGave(text) {
 	return "answer";
 }
 
-const turns = [];
-let turn = null;
-const calls = new Map();
-for (const line of lines) {
-	if (line.isSidechain) continue;
-	if (line.type === "cost-state") {
-		if (line.modelUsage && typeof line.modelUsage === "object") costStates.push(line.modelUsage);
-		continue;
-	}
-	const at = Date.parse(line.timestamp ?? "");
-	if (line.type === "system" && line.subtype === "compact_boundary") {
-		turn?.events.push({ kind: "compaction", at, before: line.compactMetadata?.preTokens ?? null });
-		continue;
-	}
-	if (line.type === "user") {
-		const content = line.message?.content;
-		const results = Array.isArray(content) ? content.filter((part) => part?.type === "tool_result") : [];
-		if (results.length > 0) {
-			for (const result of results) {
-				const call = calls.get(result.tool_use_id);
-				if (!call) continue;
-				const text = textOf(result.content);
-				Object.assign(call, { endedAt: at, resultChars: text.length, hash: createHash("sha256").update(text).digest("hex"), gave: call.key === "wait" ? waitGave(text) : null, started: /^Started (\S+) \(/m.exec(text)?.[1] ?? null });
-				turn?.events.push({ kind: "result", at, call });
+function targetOf(block) {
+	const input = block.input ?? {};
+	let raw = null;
+	if (/idu[-_]do$/i.test(block.name)) raw = input.look ?? null;
+	else if (block.name === "Read") raw = input.file_path ?? input.path ?? input.file ?? null;
+	else if (block.name === "Grep" || block.name === "Glob") raw = input.path ?? input.glob ?? ".";
+	if (raw === null || raw === undefined || raw === "") return null;
+	return String(raw).replace(/[?].*$/, "").replace(/:\d+(?:-\d+)?$/, "");
+}
+
+export function parseTranscript(lines) {
+	const costStates = [];
+	const turns = [];
+	let turn = null;
+	const calls = new Map();
+	let contextWindow = null;
+	for (const line of lines) {
+		if (line.isSidechain) continue;
+		if (line.type === "cost-state") {
+			if (line.modelUsage && typeof line.modelUsage === "object") costStates.push(line.modelUsage);
+			continue;
+		}
+		const at = Date.parse(line.timestamp ?? "");
+		if (line.type === "result") {
+			const byModel = line.modelUsage ?? line.model_usage;
+			if (byModel && typeof byModel === "object") {
+				for (const one of Object.values(byModel)) {
+					const window = Number(one?.contextWindow ?? one?.context_window);
+					if (Number.isFinite(window) && window > 0) contextWindow = contextWindow === null ? window : Math.max(contextWindow, window);
+				}
 			}
 			continue;
 		}
-		const text = textOf(content);
-		if (line.isCompactSummary) {
-			turn?.events.push({ kind: "summary", at, chars: text.length });
+		if (line.type === "system" && line.subtype === "compact_boundary") {
+			const meta = line.compactMetadata ?? line.compact_metadata;
+			turn?.events.push({ kind: "compaction", at, before: line.compactMetadata?.preTokens ?? null, postTokens: meta?.postTokens ?? meta?.post_tokens ?? null, summaryTokens: meta?.summaryTokens ?? meta?.summary_tokens ?? null });
 			continue;
 		}
-		if (line.isMeta) {
-			turn?.events.push({ kind: "meta", at, chars: text.length });
+		if (line.type === "user") {
+			const content = line.message?.content;
+			const results = Array.isArray(content) ? content.filter((part) => part?.type === "tool_result") : [];
+			if (results.length > 0) {
+				for (const result of results) {
+					const call = calls.get(result.tool_use_id);
+					if (!call) continue;
+					const text = textOf(result.content);
+					Object.assign(call, { endedAt: at, resultChars: text.length, hash: createHash("sha256").update(text).digest("hex"), gave: call.key === "wait" ? waitGave(text) : null, started: /^Started (\S+) \(/m.exec(text)?.[1] ?? null });
+					turn?.events.push({ kind: "result", at, call });
+				}
+				continue;
+			}
+			const text = textOf(content);
+			if (line.isCompactSummary) {
+				turn?.events.push({ kind: "summary", at, chars: text.length, tokens: line.tokens ?? line.token_count ?? null });
+				continue;
+			}
+			if (line.isMeta) {
+				turn?.events.push({ kind: "meta", at, chars: text.length });
+				continue;
+			}
+			if (!text.trim()) continue;
+			turn = { at, promptChars: text.length, events: [], requests: [], byId: new Map() };
+			turns.push(turn);
 			continue;
 		}
-		if (!text.trim()) continue;
-		turn = { at, promptChars: text.length, events: [], requests: [], byId: new Map() };
-		turns.push(turn);
-		continue;
-	}
-	if (line.type !== "assistant" || !turn || !line.message) continue;
-	const { message } = line;
-	if (message.model === "<synthetic>") continue;
-	let request = turn.byId.get(message.id);
-	if (!request) {
-		request = { id: message.id, model: message.model, firstAt: at, lastAt: at, usageAt: at, calls: [], textChars: 0, thinkingChars: 0, hiddenThinking: 0, usage: null, from: turn.events.length };
-		turn.byId.set(message.id, request);
-		turn.requests.push(request);
-		turn.events.push({ kind: "request", at, request });
-	}
-	request.firstAt = Math.min(request.firstAt, at);
-	request.lastAt = Math.max(request.lastAt, at);
-	if (request.usage === null || at >= request.usageAt) {
-		request.usage = message.usage ?? request.usage;
-		request.usageAt = at;
-	}
-	if (!request.model && message.model) request.model = message.model;
-	for (const block of Array.isArray(message.content) ? message.content : []) {
-		if (block.type === "text") request.textChars += block.text?.length ?? 0;
-		else if (block.type === "thinking") {
-			request.thinkingChars += block.thinking?.length ?? 0;
-			if (!block.thinking) request.hiddenThinking += 1;
-		} else if (block.type === "tool_use") {
-			const call = { id: block.id, key: keyOf(block), run: block.input?.run ?? null, look: block.input?.look ?? null, inputChars: JSON.stringify(block.input ?? {}).length, askedAt: at, endedAt: null, resultChars: 0 };
-			calls.set(block.id, call);
-			request.calls.push(call);
+		if (line.type !== "assistant" || !turn || !line.message) continue;
+		const { message } = line;
+		if (message.model === "<synthetic>") continue;
+		let request = turn.byId.get(message.id);
+		if (!request) {
+			request = { id: message.id, model: message.model, firstAt: at, lastAt: at, usageAt: at, calls: [], textChars: 0, thinkingChars: 0, hiddenThinking: 0, usage: null, from: turn.events.length };
+			turn.byId.set(message.id, request);
+			turn.requests.push(request);
+			turn.events.push({ kind: "request", at, request });
+		}
+		request.firstAt = Math.min(request.firstAt, at);
+		request.lastAt = Math.max(request.lastAt, at);
+		if (request.usage === null || at >= request.usageAt) {
+			request.usage = message.usage ?? request.usage;
+			request.usageAt = at;
+		}
+		if (!request.model && message.model) request.model = message.model;
+		for (const block of Array.isArray(message.content) ? message.content : []) {
+			if (block.type === "text") request.textChars += block.text?.length ?? 0;
+			else if (block.type === "thinking") {
+				request.thinkingChars += block.thinking?.length ?? 0;
+				if (!block.thinking) request.hiddenThinking += 1;
+			} else if (block.type === "tool_use") {
+				const call = { id: block.id, name: block.name, key: keyOf(block), run: block.input?.run ?? null, look: block.input?.look ?? null, target: targetOf(block), inputChars: JSON.stringify(block.input ?? {}).length, inputHash: createHash("sha256").update(JSON.stringify(block.input ?? {})).digest("hex"), askedAt: at, endedAt: null, resultChars: 0 };
+				calls.set(block.id, call);
+				request.calls.push(call);
+			}
 		}
 	}
+	return { turns, costStates, contextWindow };
 }
+
+export function readTranscript(file) {
+	const lines = readFileSync(file, "utf8").split("\n").flatMap((line) => {
+		try {
+			return [JSON.parse(line)];
+		} catch {
+			return [];
+		}
+	});
+	return parseTranscript(lines);
+}
+
+const parsed = isMain ? readTranscript(file) : { turns: [], costStates: [], contextWindow: null };
+const { turns, costStates } = parsed;
 
 /** Prices per million tokens, read from the rising cost-state lines when the price list does not know the model. */
 function ratesFromCostStates(states) {
@@ -189,7 +223,7 @@ const priceOf = (model) => {
 	return inferredRates[model] ?? inferredRates[String(model).replace(/^.*\//, "")] ?? null;
 };
 
-const inputOf = (usage) => (usage?.input_tokens ?? 0) + (usage?.cache_creation_input_tokens ?? 0) + (usage?.cache_read_input_tokens ?? 0);
+export const inputOf = (usage) => (usage?.input_tokens ?? 0) + (usage?.cache_creation_input_tokens ?? 0) + (usage?.cache_read_input_tokens ?? 0);
 function usd(requests) {
 	let total = 0;
 	for (const { model, usage } of requests) {
@@ -359,12 +393,14 @@ function describe(turn, number) {
 	};
 }
 
-const described = turns.map((one, index) => [one, index + 1]).filter(([, number]) => which === "all" || Number(which) === number).map(([one, number]) => describe(one, number));
-if (out) writeFileSync(out, `${JSON.stringify(described, null, "\t")}\n`);
-if (which === "all") {
-	for (const one of described) {
-		const noNews = (one.waits.gave["still working"] ?? 0) + (one.waits.gave["already given"] ?? 0);
-		const away = one.idleSeconds > 0 ? ` · idle ${Math.round(one.idleSeconds)} s` : "";
-		console.log(`${String(one.turn).padStart(3)} ${one.at} · ${String(Math.round(one.wallSeconds)).padStart(5)} s · model ${Math.round(one.modelSeconds)} s · tools ${Math.round(one.toolSeconds)} s (waits ${Math.round(one.waits.seconds)}) · ${one.spent.requests} requests · ${one.waits.calls} waits (${noNews} without news, ${one.waits.requestsWokenWithNothingNew.requests} requests for nothing) · compactions ${one.context.length - 1}${away} · $${one.spent.equivalentUsd}`);
-	}
-} else console.log(JSON.stringify(described[0], null, 1));
+if (isMain) {
+	const described = turns.map((one, index) => [one, index + 1]).filter(([, number]) => which === "all" || Number(which) === number).map(([one, number]) => describe(one, number));
+	if (out) writeFileSync(out, `${JSON.stringify(described, null, "\t")}\n`);
+	if (which === "all") {
+		for (const one of described) {
+			const noNews = (one.waits.gave["still working"] ?? 0) + (one.waits.gave["already given"] ?? 0);
+			const away = one.idleSeconds > 0 ? ` · idle ${Math.round(one.idleSeconds)} s` : "";
+			console.log(`${String(one.turn).padStart(3)} ${one.at} · ${String(Math.round(one.wallSeconds)).padStart(5)} s · model ${Math.round(one.modelSeconds)} s · tools ${Math.round(one.toolSeconds)} s (waits ${Math.round(one.waits.seconds)}) · ${one.spent.requests} requests · ${one.waits.calls} waits (${noNews} without news, ${one.waits.requestsWokenWithNothingNew.requests} requests for nothing) · compactions ${one.context.length - 1}${away} · $${one.spent.equivalentUsd}`);
+		}
+	} else console.log(JSON.stringify(described[0], null, 1));
+}
