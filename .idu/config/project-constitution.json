@@ -1,5 +1,5 @@
 {
-  "version": "2.5.0",
+  "version": "2.6.0",
   "projectName": "idu-cross-cli",
   "runtimeEnforced": false,
   "governanceNote": "Non-runtime human/orchestrator governance reference. Runtime TCB enforcement lives in src/quality.ts, src/mcp-server.ts, src/worker-memory.ts, and scripts/check-*.mjs.",

@@ -8,7 +8,7 @@ description: |
   idu-pi tools.
 ---
 
-# idu-pi Parent Protocol (v2.5.0)
+# idu-pi Parent Protocol (v2.6.0)
 
 > **Audience**: a classic orchestrator session with the 7 idu-pi MCP tools (`idu_project`,
 > `idu_delegate`, ...). It implements work locally and delegates bounded tasks.
