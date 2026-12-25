@@ -886,7 +886,7 @@ código vive en el tag `legacy-archive-pre-purge` y ya no ocupa el árbol de tra
 </details>
 
 <details open>
-<summary><strong>Novedades v2.6.0 (en preparación)</strong></summary>
+<summary><strong>Novedades v2.6.0</strong></summary>
 
 1. **Editar agentes sin salir de PODA** (`/agentes`): Enter sobre un agente abre modelo, CLI, esfuerzo, función y permisos. Pasarlo a otra
    CLI o proveedor se hace en un paso, con su modelo. Cambiar la función nunca amplía los permisos.
