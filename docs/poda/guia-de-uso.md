@@ -16,12 +16,22 @@
 | --- | --- |
 | Escribirle | Tu próximo mensaje va a ese agente. Es la primera: Enter dos veces desde la lista |
 | Usar como orquestador | Abre una conversación nueva con su CLI, modelo y esfuerzo |
-| Cambiar modelo, esfuerzo o CLI | Si la combinación no vale, dice por qué y no cambia nada |
+| Cambiar modelo o esfuerzo | Los modelos de la CLI que usa ahora. Arriba, **Otra CLI o proveedor…** |
+| Cambiar CLI | Eliges la CLI y después uno de sus modelos. Se guardan juntos |
 | Cambiar función (rol) | Le da un nombre de esa función: `audit-2` pasa a `work-4` |
 | Cambiar permisos | Solo lee, o escribe |
 | Probar agente | Una petición real corta: gasta de esa cuenta |
 
 **Esc** vuelve a la lista anterior sin cambiar nada. Los atajos siguen: Ctrl+E modelo, Ctrl+G acciones, Ctrl+F flotas, Ctrl+O orquestador.
+
+**Pasar un agente a otra CLI o proveedor.** Ejemplo: `design-1`, de Gemini en Antigravity a Opus en Claude Code.
+
+1. `/agentes` → `design-1` → **Cambiar CLI** → `claude`. También vale **Cambiar modelo** → **Otra CLI o proveedor…**
+2. Elige el modelo en la lista de `claude`, o escribe su nombre y pulsa Enter. Hasta aquí no se ha guardado nada; Esc vuelve a las CLI.
+3. PODA guarda las dos cosas a la vez. Si la combinación no vale, dice por qué y el agente queda como estaba.
+4. **Probar agente** confirma que contesta.
+
+Si la otra CLI también puede usar el modelo actual, sale en la lista como «el que usa ahora». Una CLI que no está instalada no se puede elegir.
 
 Lo que conviene saber:
 

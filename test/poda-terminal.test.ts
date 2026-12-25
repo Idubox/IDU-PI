@@ -88,7 +88,7 @@ function harness(options: { readonly registered?: boolean; readonly mission?: Po
 	const fake = {
 		runs: [] as PodaRunInfo[],
 		setModels: [] as { slot: string; model: string; workingDir: string; previous: string }[],
-		configured: [] as { slot: string; effort?: string; harness?: string; permissions?: string }[],
+		configured: [] as { slot: string; model?: string; effort?: string; harness?: string; permissions?: string }[],
 		/** What a new role answers; a test says it. */
 		moveTo: (_slot: string, _role: string): { ok: boolean; message: string; slot?: string } => ({ ok: false, message: "no esperado" }),
 		agents: null as readonly PodaAgentInfo[] | null,
@@ -216,7 +216,7 @@ function harness(options: { readonly registered?: boolean; readonly mission?: Po
 			},
 			configureAgent: async (params) => {
 				if (params.role) return fake.moveTo(params.slot, params.role);
-				fake.configured.push({ slot: params.slot, ...(params.effort ? { effort: params.effort } : {}), ...(params.harness ? { harness: params.harness } : {}), ...(params.permissions ? { permissions: params.permissions } : {}) });
+				fake.configured.push({ slot: params.slot, ...(params.model ? { model: params.model } : {}), ...(params.effort ? { effort: params.effort } : {}), ...(params.harness ? { harness: params.harness } : {}), ...(params.permissions ? { permissions: params.permissions } : {}) });
 				return { ok: true, message: "ok" };
 			},
 			fleets: () => ({
@@ -4194,6 +4194,78 @@ test("PODA terminal: Enter on an agent opens all that can be done with it, Esc g
 	assert.match(plain(h.draw()).replace(/\s+/g, " "), /consult-3 ahora es work-3/);
 	assert.match(h.chat().entries.at(-1)!.text, /mismos permisos: solo lee\. Ya no queda ningún agente para @consult/);
 	assert.deepEqual(h.fake.configured, []);
+});
+
+test("PODA terminal: an agent moves to another CLI together with a model of that CLI, in one change", async () => {
+	const agents: readonly PodaAgentInfo[] = [
+		{ slot: "design-1", harness: "antigravity", model: "antigravity/gemini-helium-high", effort: null, role: "Diseño", canWrite: false },
+		{ slot: "work-1", harness: "opencode", model: "nan/kimi-k3.1-pro", effort: null, role: "Trabajo", canWrite: true },
+	];
+	const h = harness({ agents, clis: [...["claude", "opencode", "antigravity", "commandcode"].map((name) => ({ name, available: true, clean: true })), { name: "kimi", available: false, clean: false }] });
+	const at = () => h.chat().picker!.items[h.chat().picker!.index]?.id;
+	const goTo = async (id: string) => {
+		for (let n = 0; n < 40 && at() !== id; n++) await h.app.press(undefined, { name: "down" });
+		assert.equal(at(), id);
+	};
+	const enter = () => h.app.press("\r", { name: "return" });
+	const esc = () => h.app.press(undefined, { name: "escape" });
+	await h.say("/agentes");
+	await goTo("design-1");
+	await enter();
+	await goTo("model");
+	await enter();
+	// The models of its CLI, with the way to another one on top; the first Enter would still be for a model.
+	assert.equal(h.chat().picker!.items[0]!.id, "__harness");
+	assert.notEqual(at(), "__harness");
+	await goTo("__harness");
+	await enter();
+	assert.equal(h.chat().picker!.kind, "agent-harness");
+	await goTo("claude");
+	await enter();
+	assert.equal(h.chat().picker!.kind, "agent-model");
+	assert.match(h.chat().picker!.title, /design-1 en claude/);
+	assert.deepEqual(h.chat().picker!.items.map((item) => item.id), ["opus", "sonnet", "haiku"], "the models of Claude, and not the one of Google");
+	assert.deepEqual([h.fake.configured, h.fake.setModels], [[], []], "nothing is saved until the model is chosen");
+	// Esc: another CLI, and leaving altogether forgets the one that was chosen.
+	await esc();
+	assert.equal(h.chat().picker!.kind, "agent-harness");
+	await esc();
+	await goTo("model");
+	await enter();
+	assert.match(h.chat().picker!.title, /design-1 \(antigravity\)/);
+	await esc();
+	await goTo("harness");
+	await enter();
+	await goTo("claude");
+	await enter();
+	await goTo("opus");
+	await enter();
+	await h.settle();
+	assert.deepEqual([h.fake.configured, h.fake.setModels], [[{ slot: "design-1", model: "opus", harness: "claude" }], []]);
+	assert.match(h.chat().entries.at(-1)!.text, /design-1 actualizado \(CLI claude, modelo opus\)/);
+
+	// A model that the other CLI can also run is offered; the CLI it has and one that is not installed change nothing.
+	const open = async () => {
+		await h.say("/agentes");
+		await goTo("work-1");
+		await enter();
+		await goTo("harness");
+		await enter();
+	};
+	await open();
+	await goTo("commandcode");
+	await enter();
+	assert.deepEqual([at(), h.chat().picker!.items[0]!.detail], ["nan/kimi-k3.1-pro", "el que usa ahora"]);
+	await enter();
+	await h.settle();
+	assert.deepEqual(h.fake.configured.at(-1), { slot: "work-1", model: "nan/kimi-k3.1-pro", harness: "commandcode" });
+	for (const [id, said] of [["opencode", /ya usa opencode/], ["kimi", /kimi no está instalada/]] as const) {
+		await open();
+		await goTo(id);
+		await enter();
+		assert.match(h.app.state.notice ?? "", said);
+	}
+	assert.equal(h.fake.configured.length, 2);
 });
 
 test("PODA terminal: editor text is selectable/copyable without the cursor glyph and has a blank row before model chips", async () => {

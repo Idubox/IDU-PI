@@ -101,6 +101,22 @@ test("effort keeps the name, and what cannot be is explained and changes nothing
 	assert.deepEqual(f.saved(), before);
 });
 
+test("another CLI alone is refused when it cannot run the model; with a model of its own both are saved, and the way back too", async (t) => {
+	const f = temporaryFleet(t);
+	const port = idupiAgentPort();
+	const google = await port.configureAgent!({ slot: "audit-1", workingDir: f.project, harness: "antigravity", model: "gemini-helium-high" });
+	assert.equal(google.ok, true, google.message);
+	const alone = await port.configureAgent!({ slot: "audit-1", workingDir: f.project, harness: "claude" });
+	assert.equal(alone.ok, false, "the model of Google stays, and Claude cannot run it");
+	const seen = port.list(f.project).find((agent) => agent.slot === "audit-1")!;
+	const both = await port.configureAgent!({ slot: "audit-1", workingDir: f.project, harness: "claude", model: "opus", seen });
+	assert.equal(both.ok, true, both.message);
+	const now = f.saved()["audit-1"]!;
+	assert.deepEqual([now.harness, now.provider, now.model, now.permissions, now.timeoutMs], ["claude", "anthropic", "opus", "read-only", 1234567]);
+	const back = await port.configureAgent!({ slot: "audit-1", workingDir: f.project, harness: "antigravity", model: "gemini-helium-high" });
+	assert.deepEqual([back.ok, f.saved()["audit-1"]!.harness, f.saved()["audit-1"]!.provider], [true, "antigravity", undefined], back.message);
+});
+
 test("an agent that comes with idu-pi is not moved in a fleet that would bring it back", async (t) => {
 	const f = temporaryFleet(t, false);
 	const before = f.saved();

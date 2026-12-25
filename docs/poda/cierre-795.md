@@ -1,6 +1,7 @@
 # Cierre de la issue #795: estado punto por punto
 
-2026-12-24, rama `feat/poda-turn-ledger`, publicada para revisión y sin fusionar. Índice de toda la documentación: `README.md` de esta carpeta.
+2026-12-24, rama `feat/poda-turn-ledger`. **Fusionada después en `main` (PR #857), después de la versión 2.5.0; la issue está cerrada.** Lo que sigue
+es el informe tal como se escribió antes de fusionar. Índice de toda la documentación: `README.md` de esta carpeta.
 
 ## Veredicto
 
