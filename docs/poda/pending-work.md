@@ -1,16 +1,16 @@
 # Trabajos pendientes
 
-Al día del 2026-12-24. Cada uno se aborda por separado y ninguno está empezado, salvo que se diga.
+Al día del 2026-12-25. Cada uno se aborda por separado y ninguno está empezado, salvo que se diga.
 
 ## Pedidos
 
 | Trabajo | Qué falta |
 | --- | --- |
-| Issue #842 | Hecho y probado en local: el broker vuelve a comprobar la admisión después de leer el cuerpo, y un cliente que se va devuelve su hueco. Falta fusionarlo y cerrar la issue. |
-| Issue #834 | Hecho: las solicitudes limpias de Pi se validan con listas de lo permitido, con una ejecución real correcta en formato de chat. Falta fusionarlo. Límites conocidos, abajo. |
-| Issue #795 | Comparador terminado (`comparator.md`); elección aprendida y consejo de auditoría en sombra (`adaptive-learning.md`). Punto por punto en `cierre-795.md`. Falta tu revisión. |
+| Issue #842 | Hecho y probado en local: el broker vuelve a comprobar la admisión después de leer el cuerpo, y un cliente que se va devuelve su hueco. Fusionado y cerrada. |
+| Issue #834 | Hecho: las solicitudes limpias de Pi se validan con listas de lo permitido, con una ejecución real correcta en formato de chat. Fusionado. La issue sigue abierta por los límites conocidos, abajo. |
+| Issue #795 | Comparador terminado (`comparator.md`); elección aprendida y consejo de auditoría en sombra (`adaptive-learning.md`). Punto por punto en `cierre-795.md`. Fusionado y cerrada. |
 | OpenCode Go | La cuenta funciona, pero agotó su límite mensual y se renueva hacia el 2027-01-05. Entonces: `idu-pi fleet set-agent work-1 --fleet critico --harness opencode --model opencode-go/deepseek-v4.1-flash --effort max`. No hace falta quitar a nadie antes de probarlo. |
-| Editar agentes desde `/agentes` | Hecho y probado con una flota temporal y el comando real de IDU-PI. Falta verlo en tu uso. Un agente no tiene instrucciones propias guardadas: van en cada encargo. |
+| Editar agentes desde `/agentes` | Hecho y visto en uso real. Ese uso encontró que no se podía pasar un agente a otra CLI: cada cambio por separado se rechazaba. Corregido: la CLI y el modelo se guardan juntos. Un agente no tiene instrucciones propias guardadas: van en cada encargo. |
 | Antigravity como orquestador | Falta una prueba real en la que revise el trabajo de un agente que escribe. |
 | Competencia | Diseño y consumo estimado en `competition-design.md`. No ejecutarla sin autorización. |
 | OpenClaw, DeepSeek dsh y Context7 | En pausa por decisión del usuario. |

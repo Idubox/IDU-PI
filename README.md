@@ -32,6 +32,7 @@ sola herramienta, `idu_do`, y reparte el trabajo entre los agentes de tu flota.
 ## Índice
 
 - [Instalación rápida](#instalación-rápida)
+- [PODA, la terminal](#poda-la-terminal)
 - [Dependencias opcionales por capacidad](#dependencias-opcionales-por-capacidad)
 - [Skills incluidas y skills externas](#skills-incluidas-y-skills-externas)
 - [Por qué existe](#por-qué-existe)
@@ -62,8 +63,8 @@ sola herramienta, `idu_do`, y reparte el trabajo entre los agentes de tu flota.
 
 ```bash
 # 1. Clonar
-git clone https://github.com/Idubox/IDU-PI.git
-cd IDU-PI
+git clone https://github.com/Idubox/PODA.git
+cd PODA
 
 # 2. Activar pnpm y compilar
 # Node 24 (trae corepack):
@@ -226,6 +227,38 @@ Tu sistema o cliente puede contar además con skills complementarias que **no** 
 
 ---
 
+## PODA, la terminal
+
+```bash
+cd ruta/de/tu/proyecto
+poda
+```
+
+No hay que instalar nada en el proyecto. Escribes lo que quieres y cómo se comprueba; el orquestador decide si lo hace él o lo
+encarga a un agente de tu flota. `/` muestra todos los comandos y `@work-1` habla con un agente concreto.
+
+| Quiero | Comando |
+| :--- | :--- |
+| Cambiar la CLI, el modelo o el esfuerzo del orquestador | `/terminal`, `/modelo`, `/esfuerzo` |
+| Editar un agente: modelo, CLI, esfuerzo, función o permisos | `/agentes` |
+| Cambiar de flota, o vincular una a este proyecto | `/flotas` |
+| Ver quién trabaja, abrir su terminal o detenerlo | `/trabajando`, `/ir work-1`, `/detener work-1` |
+| Ver los archivos modificados y su diff | `/cambios` |
+| Retomar una conversación anterior (Claude Code) | `/resumen` |
+| Saber cuánto queda en cada cuenta y poner un máximo por turno | `/cuota`, `/limite` |
+| Saber qué costó cada tarea y cómo salió | `/resultados` |
+| Aprobar un script nuevo de `package.json` para que se pueda ejecutar | `/pruebas` |
+| Servidores MCP y skills para los agentes | `/mochila` |
+| Actualizar las CLIs y lo que usa PODA | `/actualizaciones` |
+
+**Cambiar un agente de CLI o de proveedor.** `/agentes` → el agente → **Cambiar modelo** → **Otra CLI o proveedor…** → la CLI → uno
+de sus modelos. La CLI y el modelo se guardan juntos: casi todos los modelos funcionan en una sola CLI, y cambiar solo una de las
+dos cosas se rechazaría. Por ejemplo, así pasa `design-1` de un modelo de Gemini en Antigravity a Opus en Claude Code.
+
+Guía completa: [docs/poda/guia-de-uso.md](docs/poda/guia-de-uso.md).
+
+---
+
 ## Por qué existe
 
 Cada CLI trae su propio **arnés** — reglas, memoria, permisos y contratos distintos — y eso
@@ -265,7 +298,8 @@ lanzar agentes en paralelo o cambiar de modelo según la tarea y la cuota.
 | **Auditoría** | `audit-1` · `audit-2` · `audit-3` · `audit-4` · `audit-5` | No |
 | **Trabajo** | `work-1` · `work-2` · `work-3` | Sí (código) |
 
-Los roles read-only no editan nada: su garantía está en el prompt del worker, no en un flag.
+Los roles read-only no editan nada. En OpenCode, Codex y Antigravity lo impone la propia CLI con la configuración que le da idu-pi; en
+Command Code depende de las instrucciones del encargo, porque su modo de consulta también bloquea comandos de lectura.
 
 **El esfuerzo se declara con `effort` en el perfil o en la TUI (`idupi` -> `e`)** (`off`, `low`,
 `medium`, `high`, `xhigh`, `max`), y `idu-pi` lo traduce automáticamente al flag nativo de cada
@@ -689,6 +723,7 @@ Detalle completo: [docs/mcp-server.md](docs/mcp-server.md).
 ## Comandos CLI
 
 ```bash
+poda                                # terminal de PODA en la carpeta actual (--version muestra la versión)
 idupi                               # TUI interactiva con la flota por rol (--plain / --json)
 idupi optimize                      # Stage 1: descubrimiento + shortlist sin gasto
 idupi optimize --run-bench          # Stage 2: mini-benchmark aislado en shortlist
@@ -828,6 +863,8 @@ El protocolo operativo completo está en
 | :--- | :--- |
 | [AGENTS.md](AGENTS.md) | Puntero de entrada para cualquier orquestador |
 | [SECURITY.md](SECURITY.md) | Alcance real de la ONE ORCHESTRATOR RULE y sus límites |
+| [docs/poda/guia-de-uso.md](docs/poda/guia-de-uso.md) | Usar PODA en tus proyectos: agentes, orquestador, retomar trabajos y problemas comunes |
+| [docs/poda/README.md](docs/poda/README.md) | Índice de toda la documentación de PODA |
 | [docs/architecture.md](docs/architecture.md) | Arquitectura vigente |
 | [docs/mcp-server.md](docs/mcp-server.md) | Configuración por cliente |
 | [openspec/](openspec/) | Intención canónica: propuestas, specs y criterios de aceptación |
@@ -849,6 +886,28 @@ código vive en el tag `legacy-archive-pre-purge` y ya no ocupa el árbol de tra
 </details>
 
 <details open>
+<summary><strong>Novedades v2.6.0 (en preparación)</strong></summary>
+
+1. **Editar agentes sin salir de PODA** (`/agentes`): Enter sobre un agente abre modelo, CLI, esfuerzo, función y permisos. Pasarlo a otra
+   CLI o proveedor se hace en un paso, con su modelo. Cambiar la función nunca amplía los permisos.
+2. **Costo por turno, con el orquestador incluido**: `/resultados` separa lo cobrado, el equivalente en precio de API y lo que cubre una
+   suscripción; abre el desglose de cada tarea y compara versiones de PODA.
+3. **Pedir un rol no elige a quien no puede trabajar**: se saltan los agentes sin cuota o en pausa y se dice quién sustituye a quién. Si no
+   queda ninguno, no arranca a nadie y explica por qué.
+4. **Seguir un trabajo desde otra CLI**: «¿dónde quedamos?» recupera las decisiones y lo pendiente con la memoria de PODA, sin Engram.
+   Probado entre Claude Code, Antigravity y OpenCode.
+5. **Mensajes a mitad de turno** con Claude Code: `/mensajes directo` los entrega mientras trabaja. Viene apagado.
+6. **Solo lectura impuesta por la CLI** en OpenCode, Codex y Antigravity.
+7. **PODA solo cierra procesos que puede probar que son suyos.**
+8. **Una CLI que cambió se comprueba** en local, sin gastar cuota, antes de usarla con un agente.
+9. **Consejo de reparto** (`idu-pi advise`, `idu-pi replay`): compara hacerlo directo, delegar o abstenerse. Es una consulta: no decide ni
+   arranca nada.
+
+**Al actualizar:** corre `idu-pi update`, y reinicia PODA, los CLIs y los clientes MCP abiertos.
+
+</details>
+
+<details>
 <summary><strong>Novedades v2.5.0</strong></summary>
 
 **PODA, una terminal para trabajar con todos tus agentes.** Se abre con `poda` dentro de tu proyecto. Hablas con un orquestador (Claude Code, Codex, Pi u otra CLI) que tiene una sola herramienta, `idu_do`, y reparte el trabajo entre los agentes de tu flota.
